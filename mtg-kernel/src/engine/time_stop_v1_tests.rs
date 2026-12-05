@@ -760,3 +760,64 @@ fn paid_heartfire_disposal_cannot_gain_a_second_finished_or_live_outcome_both_se
         }
     }
 }
+
+/// Time Stop's journal keeps the worlds its end-turn disposal replays, and
+/// the range check does not read inside them. A saved world whose top spell
+/// names an object outside that world stops the replay partway. Restore
+/// refuses the game with the backstop's own reason instead.
+#[test]
+fn restore_refuses_time_stop_world_whose_spell_is_outside_it() {
+    let player = PlayerId::P0;
+    let mut state = ready(player);
+    cast(&mut state, player, "Thousand-Year Storm", &[], 6);
+    finish(&mut state);
+    cast(&mut state, player, "Think Twice", &[], 2);
+    finish(&mut state);
+    let original = cast(&mut state, player, "Time Stop", &[], 6);
+    until(&mut state, |s| {
+        s.stack.iter().any(|r| {
+            r.is_copy && r.source != original && definition(s.objects.get(r.source).card_def)
+        })
+    });
+    end_turn(&mut state);
+    let mut reloaded = restore(&state);
+    next(&mut reloaded);
+
+    let mut altered = state.clone();
+    let history = &mut altered.engine.event_history;
+    let at = (0..history.len())
+        .find(|&at| {
+            matches!(
+                &history[at],
+                CommittedEvent::TimeStopJournalV1 { journal }
+                    if matches!(journal.operation, OperationV1::Dispose { .. })
+            )
+        })
+        .expect("the end-turn disposal is recorded");
+    let CommittedEvent::TimeStopJournalV1 { journal } = &mut history[at] else {
+        unreachable!();
+    };
+    let mut world: GameState = serde_json::from_slice(&journal.original.bytes).unwrap();
+    let absent = ObjectId(u32::try_from(world.objects.len()).unwrap());
+    let OperationV1::Dispose { item } = &mut journal.operation else {
+        unreachable!();
+    };
+    let top = world
+        .stack
+        .last_mut()
+        .expect("the disposed spell is on top");
+    assert_eq!(*top, **item);
+    top.source = absent;
+    item.source = absent;
+    journal.original.bytes = serde_json::to_vec(&world).unwrap();
+
+    let error = step(&mut restore(&altered), Action::Pass).unwrap_err();
+    assert!(
+        error.contains("restore validation stopped on an inconsistent saved game"),
+        "{error}"
+    );
+    assert!(matches!(
+        advance_until_decision(&mut restore(&altered)),
+        Decision::Halted { .. }
+    ));
+}

@@ -43460,6 +43460,61 @@ mod tests {
         assert!(error.contains(expected), "{error}");
     }
 
+    /// Restore entries refuse a saved game with a value outside its tables
+    /// through the range check, before any other check reads the value:
+    /// advancing halts, and an action is refused with the range reason.
+    fn assert_restore_entries_refuse_outside_value(state: &GameState, expected: &str) {
+        let mut restored = serde_round_trip(state);
+        assert!(matches!(
+            advance_until_decision(&mut restored),
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                ..
+            }
+        ));
+        let error = step(&mut restored, Action::Pass).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+
+    /// A Storm trigger counts the casts after its spell. A later cast whose
+    /// caster is outside the game is refused by the range check before
+    /// Storm counts it.
+    #[test]
+    fn restore_entries_refuse_later_caster_outside_the_game_before_storm_counts_casts() {
+        // FDN builds alone cannot place Weather the Storm's trigger.
+        if cfg!(all(
+            feature = "limited-fdn-fixtures",
+            not(feature = "standard-magezero-fixtures")
+        )) {
+            return;
+        }
+        let mut state = ready_game_in_main1(0);
+        put_on_battlefield(&mut state, PlayerId::P0, "Guttersnipe");
+        let weather = put_in_hand(&mut state, PlayerId::P0, "Weather the Storm");
+        let other = put_in_hand(&mut state, PlayerId::P1, "Lightning Bolt");
+        state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+        step(&mut state, Action::CastSpell(weather)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::OrderTriggers {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+        assert!(state
+            .engine
+            .pending_triggers
+            .iter()
+            .any(|row| row.source == weather
+                && matches!(row.effect, EffectOp::CreateStormCopies { .. })));
+        state.engine.event_history.push(CommittedEvent::SpellCast {
+            spell: other,
+            controller: PlayerId(2),
+        });
+        assert_restore_entries_refuse_outside_value(&state, "player outside the game");
+    }
+
     #[test]
     fn cast_receipt_restore_refuses_unknown_printing_on_optional_cost_battlefield_list() {
         let (mut state, _) = highway_robbery_waiting_for_discard_or_sacrifice();
@@ -43477,9 +43532,10 @@ mod tests {
         assert_restore_refuses_outside_value(&state, "object outside the game");
     }
 
+    /// Highway Robbery cast by retrace, its caster then moved to a seat
+    /// outside the game in every record that names it.
     #[cfg(feature = "eternal-fixtures")]
-    #[test]
-    fn cast_receipt_restore_refuses_retrace_caster_outside_the_game() {
+    fn retrace_robbery_with_caster_outside_the_game() -> GameState {
         let mut state = ready_game_in_main1(0);
         crate::eternal_vintage_e7b_v1::e7b_state(&mut state).wrenn_emblems[0] = 1;
         let robbery = put_in_graveyard(&mut state, PlayerId::P0, "Highway Robbery");
@@ -43534,7 +43590,135 @@ mod tests {
                 _ => {}
             }
         }
-        assert_restore_refuses_outside_value(&state, "player outside the game");
+        state
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn cast_receipt_restore_refuses_retrace_caster_outside_the_game() {
+        assert_restore_refuses_outside_value(
+            &retrace_robbery_with_caster_outside_the_game(),
+            "player outside the game",
+        );
+    }
+
+    /// Advancing a restored game reads a retrace caster's emblems before
+    /// the cast checks run. The range check refuses the seat first.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn restore_entries_refuse_retrace_caster_outside_the_game() {
+        assert_restore_entries_refuse_outside_value(
+            &retrace_robbery_with_caster_outside_the_game(),
+            "player outside the game",
+        );
+    }
+
+    /// Advancing a restored game reads the life payer's battlefield before
+    /// the cast checks run. The range check refuses the seat first.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn restore_entries_refuse_life_payment_player_outside_the_game() {
+        let (mut state, covenant) = fire_covenant_with_life_paid_for_x();
+        let history = &mut state.engine.event_history;
+        let at = history
+            .iter()
+            .position(|event| {
+                matches!(event, CommittedEvent::CastLifeXPaidV1 { spell, .. } if *spell == covenant)
+            })
+            .unwrap();
+        let CommittedEvent::CastLifeXPaidV1 { player, .. } = &mut history[at] else {
+            unreachable!();
+        };
+        *player = PlayerId(2);
+        assert_restore_entries_refuse_outside_value(&state, "player outside the game");
+    }
+
+    /// A battlefield list naming an object outside the arena, with a life
+    /// payment for X on the stack, is refused before the payment is read.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn restore_entries_refuse_missing_object_on_life_payers_battlefield_list() {
+        let (mut state, _) = fire_covenant_with_life_paid_for_x();
+        let absent = ObjectId(u32::try_from(state.objects.len()).unwrap());
+        state.players[0].battlefield.push(absent);
+        assert_restore_entries_refuse_outside_value(&state, "object outside the game");
+    }
+
+    /// A spell-copy trigger keeps a snapshot of Stifle, whose target is
+    /// compared with the stack row it names. A saved row that records
+    /// neither its ability source nor its spell source cannot be compared;
+    /// restore refuses the snapshot as malformed instead of stopping.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn restore_refuses_copy_snapshot_target_whose_row_records_no_source() {
+        let mut state = ready_game_in_main1(0);
+        let snipe = put_on_battlefield(&mut state, PlayerId::P0, "Guttersnipe");
+        let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
+        let stifle = put_in_hand(&mut state, PlayerId::P0, "Stifle");
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
+        step(&mut state, Action::CastSpell(bolt)).unwrap();
+        advance_until_decision(&mut state);
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        advance_until_decision(&mut state);
+        let trigger = state.stack.last().unwrap().clone();
+        assert_eq!(trigger.kind, StackItemKind::TriggeredAbility);
+        assert_eq!(trigger.source, snipe);
+        step(&mut state, Action::CastSpell(stifle)).unwrap();
+        advance_until_decision(&mut state);
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::StackItem(trigger.v4.stack_item_id)),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let row = state.stack.last().unwrap().clone();
+        assert_eq!(row.source, stifle);
+        validate_restored_cast_receipts_v1(&mut serde_round_trip(&state)).unwrap();
+
+        // Another triggered ability, from Guttersnipe, whose row records no
+        // source at all.
+        let orphan_id = StackItemId(99);
+        let mut orphan = trigger.clone();
+        orphan.v4.stack_item_id = orphan_id;
+        orphan.v4.ability_source_contract = None;
+        orphan.v4.source_contract = None;
+        // Stifle's snapshot, retargeted at that row.
+        let mut snapshot = row.clone();
+        snapshot.targets[0] = Target::StackItem(orphan_id);
+        let StackTargetContractV4::StackItem { stack_item_id, .. } =
+            &mut snapshot.v4.target_contracts[0]
+        else {
+            panic!("Stifle targets a triggered ability");
+        };
+        *stack_item_id = orphan_id;
+        // A sibling of Stifle: a trigger of the spell that copies it.
+        let mut sibling = trigger.clone();
+        sibling.source = stifle;
+        sibling.controller = row.controller;
+        sibling.targets.clear();
+        sibling.v4.target_contracts.clear();
+        sibling.v4.stack_item_id = StackItemId(98);
+        sibling.v4.ability_source_contract = None;
+        sibling.v4.source_contract = row.v4.source_contract;
+        sibling.inline_effect = Some(EffectOp::CopySpellSnapshot {
+            spell: Box::new(snapshot),
+        });
+        state.engine.next_stack_item_id = state.engine.next_stack_item_id.max(100);
+        state.stack.insert(0, orphan);
+        let below_stifle = state.stack.len() - 1;
+        state.stack.insert(below_stifle, sibling);
+
+        let mut restored = serde_round_trip(&state);
+        let error = step(&mut restored, Action::Pass).unwrap_err();
+        assert!(error.contains("structurally malformed"), "{error}");
     }
 
     #[cfg(feature = "eternal-fixtures")]

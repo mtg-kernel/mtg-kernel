@@ -1196,3 +1196,50 @@ fn forced_scans_multi_spell_storm_count_preserves_prior_casts_both_seats() {
         }
     });
 }
+
+/// A Storm copy of a countered Lightning Bolt keeps its original's target
+/// faces. In a build with no face-down printing, a saved game can still
+/// turn that target face down. Restore refuses the face it cannot name
+/// instead of stopping.
+#[test]
+fn restore_refuses_storm_target_face_down_in_a_build_with_no_face_down_card() {
+    assert!(crate::card_def::card_id_by_name("Face-down card").is_none());
+    let p = PlayerId::P0;
+    let mut s = ready(p, "Island");
+    s.thousand_year_storm_consumer_v1 = true;
+    let elves = cast(&mut s, p, "Llanowar Elves", &[], 1);
+    finish(&mut s);
+    bolt(&mut s, p);
+    paid_storm(&mut s, p);
+    let original = cast(&mut s, p, "Lightning Bolt", &[Target::Object(elves)], 1);
+    cast(
+        &mut s,
+        p.opponent(),
+        "Counterspell",
+        &[Target::Object(original)],
+        2,
+    );
+    for _ in 0..32 {
+        if s.objects.get(original).zone == Zone::Graveyard && s.stack.iter().any(|row| row.is_copy)
+        {
+            break;
+        }
+        let d = next(&mut s);
+        answer(&mut s, d);
+    }
+    assert_eq!(s.objects.get(original).zone, Zone::Graveyard);
+    let copy = s.stack.iter().find(|row| row.is_copy).unwrap();
+    assert_eq!(copy.targets.first(), Some(&Target::Object(elves)));
+    assert_eq!(s.objects.get(elves).zone, Zone::Battlefield);
+    restore(&s);
+
+    s.objects.get_mut(elves).v4.face_down_v1 = Some(crate::state::FaceDownV1 {
+        disguised: false,
+        lookers: 0,
+        hidden_by: None,
+        hidden_by_source: None,
+    });
+    let mut restored: GameState = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    let error = engine::step(&mut restored, Action::Pass).unwrap_err();
+    assert!(error.contains("face down"), "{error}");
+}
