@@ -33759,7 +33759,7 @@ pub(crate) fn step_without_linked_aura_v1(
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
-                collect_and_queue_triggers(state);
+                step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
@@ -38897,7 +38897,10 @@ fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMeth
                 .expect("an aborted public stack spell just returned to hand");
         }
     }
-    collect_and_queue_triggers(state);
+    step_bound_v1::with_processing_source_v1(state, pending.spell, collect_and_queue_triggers);
+    if stop_crossed_at_v1(state, pending.spell) {
+        return;
+    }
     reset_priority(state);
 }
 
