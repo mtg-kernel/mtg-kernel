@@ -114,11 +114,15 @@ pub(crate) fn publish_fixture_cast(
     source: StackSourceContractV4,
     stack_item_id: StackItemId,
 ) {
-    publish(state, source, stack_item_id, None, None);
-    state.engine.event_history.push(CommittedEvent::SpellCast {
-        spell: source.source,
-        controller: source.controller,
-    });
+    publish(state, source, stack_item_id, None, None).unwrap();
+    state
+        .engine
+        .event_history
+        .push(CommittedEvent::SpellCast {
+            spell: source.source,
+            controller: source.controller,
+        })
+        .unwrap();
 }
 
 /// Original public casting identity of a stale link's current battlefield object.

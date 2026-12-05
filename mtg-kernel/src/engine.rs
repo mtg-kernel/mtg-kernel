@@ -3102,7 +3102,7 @@ fn record_spell_copy_creation_v1(
     state: &mut GameState,
     copy: ObjectId,
     stack_item_id: StackItemId,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
     let origin = state
         .objects
         .get(copy)
@@ -3115,7 +3115,7 @@ fn record_spell_copy_creation_v1(
             copy,
             stack_item_id,
             origin,
-        });
+        })
 }
 
 /// Whether `origin` names the parent its copy `child` was created from.
@@ -28804,19 +28804,28 @@ fn apply_spell_departure(state: &mut GameState, departure: SpellDeparture) -> Re
             }
             crate::eternal_vintage_e7b_v1::forget_prepare_copy(state, source);
             if let Some(stack_item_id) = prepare_cast {
-                state
+                if let Err(crossed) = state
                     .engine
                     .event_history
-                    .push(CommittedEvent::PrepareCopyCeasedV1 { stack_item_id });
+                    .push(CommittedEvent::PrepareCopyCeasedV1 { stack_item_id })
+                {
+                    crossed.settle_at(state, source);
+                    return Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into());
+                }
             }
             if let Some(stack_item_id) = spell_copy {
-                state
-                    .engine
-                    .event_history
-                    .push(CommittedEvent::SpellCopyCeasedV1 {
-                        copy: source,
-                        stack_item_id,
-                    });
+                if let Err(crossed) =
+                    state
+                        .engine
+                        .event_history
+                        .push(CommittedEvent::SpellCopyCeasedV1 {
+                            copy: source,
+                            stack_item_id,
+                        })
+                {
+                    crossed.settle_at(state, source);
+                    return Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into());
+                }
             }
         }
     }
@@ -31015,13 +31024,17 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             // `PendingOptionalCost::spell_resume`'s doc for where the
             // deferred move actually happens once that's all done.
             poc.spell_resume = Some((item.source, to_zone));
-            state
-                .engine
-                .event_history
-                .push(CommittedEvent::SpellResolutionOptionalCostOfferedV1 {
+            if let Err(crossed) = state.engine.event_history.push(
+                CommittedEvent::SpellResolutionOptionalCostOfferedV1 {
                     stack_item_id: item.v4.stack_item_id,
                     item: Box::new(item.clone()),
-                });
+                },
+            ) {
+                // The offer's record is the crossing: the spell settles it
+                // and nothing is kept or offered after it.
+                crossed.settle_at(state, item.source);
+                return ResolutionProgress::Suspended;
+            }
             keep_spell_on_stack_until_resolved(state, item);
         } else {
             if finish_resolved_stack_item(state, &item).is_err() {
@@ -37619,7 +37632,10 @@ pub(crate) fn copy_spell_for(
     copy.v4.source_contract = Some(source_contract);
     copy.v4.paid_cost_refs = Vec::new();
     copy.v4.optional_additional_cost_paid = None;
-    record_spell_copy_creation_v1(state, copy_source, copy_stack_item);
+    // A crossing at the record stops before the copy is published.
+    if record_spell_copy_creation_v1(state, copy_source, copy_stack_item).is_err() {
+        return None;
+    }
     state.stack.push(copy);
     if crate::extra_turn_v1::record_publication(state, copy_stack_item).is_err() {
         return None;
@@ -37977,7 +37993,8 @@ pub(crate) fn copy_resolving_spell_for_v1(
             ..StackStateV4::default()
         },
     };
-    record_spell_copy_creation_v1(&mut staged, copy_source, stack_item_id);
+    record_spell_copy_creation_v1(&mut staged, copy_source, stack_item_id)
+        .map_err(|crossed| crossed.into_native_v1())?;
     staged.stack.push(copy.clone());
     validate_spell_stack_source(&staged, &copy)?;
     validated_stack_item_target_spec(&copy, &staged)?;
@@ -38069,7 +38086,10 @@ fn create_spell_copy(state: &mut GameState, pending: &PendingSpellCopy) -> (Obje
         copy_stack_item,
         source_contract,
     );
-    record_spell_copy_creation_v1(state, copy_source, copy_stack_item);
+    // A crossing at the record stops before the copy is published.
+    if record_spell_copy_creation_v1(state, copy_source, copy_stack_item).is_err() {
+        return (copy_source, copy_stack_item);
+    }
     state.stack.push(copy);
     if crate::extra_turn_v1::record_publication(state, copy_stack_item).is_err() {
         return (copy_source, copy_stack_item);
@@ -38165,7 +38185,8 @@ pub(crate) fn create_storm_spell_copies(
                 ..StackStateV4::default()
             },
         };
-        record_spell_copy_creation_v1(&mut staged, copy_source, stack_item_id);
+        record_spell_copy_creation_v1(&mut staged, copy_source, stack_item_id)
+            .map_err(|crossed| crossed.into_native_v1())?;
         staged.stack.push(copy.clone());
         validate_spell_stack_source(&staged, &copy)?;
         validated_stack_item_target_spec(&copy, &staged)?;
@@ -38244,7 +38265,8 @@ pub(crate) fn create_targeted_storm_copies_v1(
                 ..StackStateV4::default()
             },
         };
-        record_spell_copy_creation_v1(&mut staged, copy_source, stack_item_id);
+        record_spell_copy_creation_v1(&mut staged, copy_source, stack_item_id)
+            .map_err(|crossed| crossed.into_native_v1())?;
         staged.stack.push(copy.clone());
         validate_spell_stack_source(&staged, &copy)?;
         validated_stack_item_target_spec(&copy, &staged)?;
@@ -46430,10 +46452,14 @@ mod tests {
             && matches!(row.inline_effect, Some(EffectOp::CreateStormCopies { .. }))));
         // The same Storm trigger, also still pending.
         state.engine.pending_triggers.push(pending);
-        state.engine.event_history.push(CommittedEvent::SpellCast {
-            spell: other,
-            controller: PlayerId(2),
-        });
+        state
+            .engine
+            .event_history
+            .push(CommittedEvent::SpellCast {
+                spell: other,
+                controller: PlayerId(2),
+            })
+            .unwrap();
         state
     }
 
@@ -47151,7 +47177,7 @@ mod tests {
             .unwrap()
             .clone();
         let mut duplicate = state.clone();
-        duplicate.engine.event_history.push(offer_record);
+        duplicate.engine.event_history.push(offer_record).unwrap();
         let mut duplicate = serde_resolving_spell(&duplicate, robbery);
         assert!(step(
             &mut duplicate.clone(),
@@ -50500,7 +50526,7 @@ mod tests {
             let mut edited = state.clone();
             let receipt = edited.engine.event_history.remove(receipt_at);
             if move_receipt {
-                edited.engine.event_history.push(receipt);
+                edited.engine.event_history.push(receipt).unwrap();
             }
             let before = edited.clone();
             assert!(validate_spell_stack_source(&edited, edited.stack.last().unwrap()).is_err());
@@ -50511,16 +50537,24 @@ mod tests {
         // A matching pair from an earlier incarnation is insufficient even
         // when its receipt names a valid export placeholder.
         let mut stale = placeholder_state(chain_def, |_, _, _| {});
-        stale.engine.event_history.push(CommittedEvent::ZoneChange {
-            object: chain,
-            from: Zone::Stack,
-            to: Zone::Graveyard,
-            controller_before: PlayerId::P0,
-        });
-        stale.engine.event_history.push(CommittedEvent::SpellCast {
-            spell: chain,
-            controller: PlayerId::P0,
-        });
+        stale
+            .engine
+            .event_history
+            .push(CommittedEvent::ZoneChange {
+                object: chain,
+                from: Zone::Stack,
+                to: Zone::Graveyard,
+                controller_before: PlayerId::P0,
+            })
+            .unwrap();
+        stale
+            .engine
+            .event_history
+            .push(CommittedEvent::SpellCast {
+                spell: chain,
+                controller: PlayerId::P0,
+            })
+            .unwrap();
         let before = stale.clone();
         assert!(validate_spell_stack_source(&stale, stale.stack.last().unwrap()).is_err());
         assert!(step(&mut stale, Action::ChooseSpellCopyPayment(false)).is_err());
@@ -50539,7 +50573,7 @@ mod tests {
             CommittedEvent::PaidCostCardCastAbortedV1 { restored },
         ] {
             let mut stale = placeholder_state(chain_def, |_, _, _| {});
-            stale.engine.event_history.push(reversal);
+            stale.engine.event_history.push(reversal).unwrap();
             assert!(validate_spell_stack_source(&stale, stale.stack.last().unwrap()).is_err());
         }
 
@@ -50590,7 +50624,8 @@ mod tests {
                 malformed
                     .engine
                     .event_history
-                    .push(CommittedEvent::PublishedCastIdentityV1 { receipt });
+                    .push(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                    .unwrap();
             }
             malformed
                 .engine
@@ -50598,7 +50633,8 @@ mod tests {
                 .push(CommittedEvent::SpellCast {
                     spell: chain,
                     controller: PlayerId::P0,
-                });
+                })
+                .unwrap();
             assert!(
                 validate_spell_stack_source(&malformed, malformed.stack.last().unwrap()).is_err()
             );
@@ -50993,7 +51029,9 @@ mod tests {
         let mut departure = serde_json::to_value(history.remove(at)).unwrap();
         let id = &mut departure["SpellCopyCeasedV1"]["stack_item_id"];
         *id = serde_json::json!(id.as_u64().unwrap() + 100);
-        history.insert(at, serde_json::from_value(departure).unwrap());
+        history
+            .insert(at, serde_json::from_value(departure).unwrap())
+            .unwrap();
         let mut moved_departure = serde_round_trip(&moved_departure);
         assert!(step(&mut moved_departure.clone(), Action::Pass)
             .unwrap_err()
@@ -51143,7 +51181,9 @@ mod tests {
             if let Some(recorded) = fields.get_mut("origin") {
                 *recorded = serde_json::to_value(origin).unwrap();
             }
-            history.insert(at, serde_json::from_value(event).unwrap());
+            history
+                .insert(at, serde_json::from_value(event).unwrap())
+                .unwrap();
         }
         state
     }
@@ -51220,7 +51260,9 @@ mod tests {
             .unwrap();
         let mut event = serde_json::to_value(history.remove(at)).unwrap();
         event[name]["copy"] = serde_json::json!(named.0);
-        history.insert(at, serde_json::from_value(event).unwrap());
+        history
+            .insert(at, serde_json::from_value(event).unwrap())
+            .unwrap();
     }
 
     /// Every copy record names the object it describes, as each copy names
@@ -51497,7 +51539,9 @@ mod tests {
             };
             event[name.as_str()]["copy"] = serde_json::json!(other.0);
             history.remove(at);
-            history.insert(at, serde_json::from_value(event).unwrap());
+            history
+                .insert(at, serde_json::from_value(event).unwrap())
+                .unwrap();
             exchanged += 1;
         }
         exchanged
@@ -51588,8 +51632,8 @@ mod tests {
         };
         let late_event = history.remove(late);
         let early_event = history.remove(early);
-        history.insert(early, late_event);
-        history.insert(late, early_event);
+        history.insert(early, late_event).unwrap();
+        history.insert(late, early_event).unwrap();
     }
 
     #[test]
@@ -51613,7 +51657,11 @@ mod tests {
 
         let mut altered = redacted;
         let departure = altered.engine.event_history.remove(ceased_at);
-        altered.engine.event_history.insert(created_at, departure);
+        altered
+            .engine
+            .event_history
+            .insert(created_at, departure)
+            .unwrap();
         let mut restored = serde_round_trip(&altered);
         assert_eq!(
             validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
@@ -51639,7 +51687,8 @@ mod tests {
                 .push(CommittedEvent::SpellCopyCeasedV1 {
                     copy: template,
                     stack_item_id: invalid,
-                });
+                })
+                .unwrap();
             let mut restored = serde_round_trip(&altered);
             assert_eq!(
                 validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
@@ -51675,7 +51724,11 @@ mod tests {
                     stack_item_id,
                 }
             };
-            altered.engine.event_history.insert(created_at, record);
+            altered
+                .engine
+                .event_history
+                .insert(created_at, record)
+                .unwrap();
             let mut restored = serde_round_trip(&altered);
             assert_eq!(
                 validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
@@ -51701,14 +51754,18 @@ mod tests {
         // The altered departures make the rule ask whether the spell named
         // by the template could have removed the lower copy.
         swap_copy_departures(&mut altered);
-        altered.engine.event_history.insert(
-            created_at + 1,
-            CommittedEvent::SpellCopyCreatedV1 {
-                copy: template,
-                stack_item_id,
-                origin,
-            },
-        );
+        altered
+            .engine
+            .event_history
+            .insert(
+                created_at + 1,
+                CommittedEvent::SpellCopyCreatedV1 {
+                    copy: template,
+                    stack_item_id,
+                    origin,
+                },
+            )
+            .unwrap();
         let mut restored = serde_round_trip(&altered);
         assert_eq!(
             validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
@@ -51916,15 +51973,17 @@ mod tests {
             };
             let history = &mut altered.engine.event_history;
             history[receipt_at] = CommittedEvent::PublishedCastIdentityV1 { receipt };
-            history.insert(receipt_at, first);
-            history.insert(
-                receipt_at + 1,
-                CommittedEvent::SpellCopyCreatedV1 {
-                    copy: template,
-                    stack_item_id: hidden_id,
-                    origin,
-                },
-            );
+            history.insert(receipt_at, first).unwrap();
+            history
+                .insert(
+                    receipt_at + 1,
+                    CommittedEvent::SpellCopyCreatedV1 {
+                        copy: template,
+                        stack_item_id: hidden_id,
+                        origin,
+                    },
+                )
+                .unwrap();
             let mut restored = serde_round_trip(&altered);
             assert_eq!(
                 validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
@@ -51939,12 +51998,16 @@ mod tests {
         let (mut state, [_, second]) = bolt_with_two_ceased_sibling_copies();
         let (second_at, _, _) = spell_copy_creation_v1(&state, second).unwrap().unwrap();
         swap_copy_departures(&mut state);
-        state.engine.event_history.insert(
-            second_at,
-            CommittedEvent::PrepareCopyCeasedV1 {
-                stack_item_id: StackItemId(0),
-            },
-        );
+        state
+            .engine
+            .event_history
+            .insert(
+                second_at,
+                CommittedEvent::PrepareCopyCeasedV1 {
+                    stack_item_id: StackItemId(0),
+                },
+            )
+            .unwrap();
         let mut restored = serde_round_trip(&state);
         assert_eq!(
             validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
@@ -51964,21 +52027,29 @@ mod tests {
         let template = push_history_template(&mut state, PlayerId::P0);
         let stack_item_id = next_stack_item_id(&mut state);
         swap_copy_departures(&mut state);
-        state.engine.event_history.insert(
-            second_at,
-            CommittedEvent::SpellCopyCeasedV1 {
-                copy: template,
-                stack_item_id,
-            },
-        );
-        state.engine.event_history.insert(
-            first_at,
-            CommittedEvent::SpellCopyCreatedV1 {
-                copy: template,
-                stack_item_id,
-                origin,
-            },
-        );
+        state
+            .engine
+            .event_history
+            .insert(
+                second_at,
+                CommittedEvent::SpellCopyCeasedV1 {
+                    copy: template,
+                    stack_item_id,
+                },
+            )
+            .unwrap();
+        state
+            .engine
+            .event_history
+            .insert(
+                first_at,
+                CommittedEvent::SpellCopyCreatedV1 {
+                    copy: template,
+                    stack_item_id,
+                    origin,
+                },
+            )
+            .unwrap();
         let mut restored = serde_round_trip(&state);
         assert_eq!(
             validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
@@ -52073,7 +52144,7 @@ mod tests {
             let mut altered = state.clone();
             let history = &mut altered.engine.event_history;
             let event = history.remove(from);
-            history.insert(to, event);
+            history.insert(to, event).unwrap();
             let mut restored = serde_round_trip(&altered);
             assert_eq!(
                 validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
@@ -52363,7 +52434,8 @@ mod tests {
             .event_history
             .push(CommittedEvent::PublishedCastIdentityV1 {
                 receipt: later_receipt,
-            });
+            })
+            .unwrap();
         assert_eq!(
             validate_spell_copy_departure_order_v1(&later)
                 .unwrap_err()
@@ -52385,10 +52457,14 @@ mod tests {
             })
             .unwrap();
         let mut concealed = bolt_above.clone();
-        bolt_above.engine.event_history.insert(
-            departure,
-            CommittedEvent::PublishedCastIdentityV1 { receipt },
-        );
+        bolt_above
+            .engine
+            .event_history
+            .insert(
+                departure,
+                CommittedEvent::PublishedCastIdentityV1 { receipt },
+            )
+            .unwrap();
         assert_eq!(
             validate_spell_copy_departure_order_v1(&bolt_above)
                 .unwrap_err()
@@ -52397,10 +52473,14 @@ mod tests {
         );
         receipt.public_identity =
             crate::cast_identity_v1::PublicIdentityV1::Concealed { disguised: false };
-        concealed.engine.event_history.insert(
-            departure,
-            CommittedEvent::PublishedCastIdentityV1 { receipt },
-        );
+        concealed
+            .engine
+            .event_history
+            .insert(
+                departure,
+                CommittedEvent::PublishedCastIdentityV1 { receipt },
+            )
+            .unwrap();
         assert!(validate_spell_copy_departure_order_v1(&concealed).is_ok());
     }
 
@@ -52445,7 +52525,8 @@ mod tests {
                 .push(CommittedEvent::SpellCopyCeasedV1 {
                     copy,
                     stack_item_id,
-                });
+                })
+                .unwrap();
         }
         altered.engine.linked_aura_operation_v1.pending = Some(linked_aura_choice_checkpoint(
             original,
@@ -53220,7 +53301,7 @@ mod tests {
             })
             .unwrap();
         let record = history.remove(departure);
-        history.insert(0, record);
+        history.insert(0, record).unwrap();
         assert_eq!(
             validate_ceased_spell_copy_v1(&early, first).unwrap_err(),
             "spell copy departure precedes its parent"
@@ -53279,12 +53360,15 @@ mod tests {
         );
         // A copy's targeting recorded after it left.
         let mut late = state.clone();
-        late.engine.event_history.push(CommittedEvent::Targeted {
-            target: bolt_target_object(&state),
-            target_zone_change_count: 0,
-            targeting_stack_item: first_id,
-            targeting_controller: PlayerId::P0,
-        });
+        late.engine
+            .event_history
+            .push(CommittedEvent::Targeted {
+                target: bolt_target_object(&state),
+                target_zone_change_count: 0,
+                targeting_stack_item: first_id,
+                targeting_controller: PlayerId::P0,
+            })
+            .unwrap();
         assert_eq!(
             validate_spell_copy_departure_order_v1(&late).unwrap_err(),
             (
@@ -53296,12 +53380,16 @@ mod tests {
         let (created_at, _, origin) = spell_copy_creation_v1(&state, second).unwrap().unwrap();
         assert!(copy_follows_its_parent_v1(&state, origin, created_at).unwrap());
         let mut stepped = state.clone();
-        stepped.engine.event_history.insert(
-            created_at,
-            CommittedEvent::UpkeepBegan {
-                player: PlayerId::P0,
-            },
-        );
+        stepped
+            .engine
+            .event_history
+            .insert(
+                created_at,
+                CommittedEvent::UpkeepBegan {
+                    player: PlayerId::P0,
+                },
+            )
+            .unwrap();
         assert!(!copy_follows_its_parent_v1(&stepped, origin, created_at + 1).unwrap());
     }
 
@@ -53349,7 +53437,9 @@ mod tests {
             }
             event[name.as_str()]["stack_item_id"] = serde_json::json!(id);
             history.remove(at);
-            history.insert(at, serde_json::from_value(event).unwrap());
+            history
+                .insert(at, serde_json::from_value(event).unwrap())
+                .unwrap();
             changed += 1;
         }
         changed
@@ -53448,13 +53538,17 @@ mod tests {
             assert!(spell_copy_parent_cast_v1(&state, named(count)).is_err());
         }
         let mut earlier = state.clone();
-        earlier.engine.event_history.insert(
-            0,
-            CommittedEvent::SpellCast {
-                spell: bolt,
-                controller: PlayerId::P0,
-            },
-        );
+        earlier
+            .engine
+            .event_history
+            .insert(
+                0,
+                CommittedEvent::SpellCast {
+                    spell: bolt,
+                    controller: PlayerId::P0,
+                },
+            )
+            .unwrap();
         assert!(spell_copy_parent_cast_v1(&earlier, named(cast - 2))
             .unwrap()
             .is_none());
@@ -56962,7 +57056,7 @@ mod tests {
             .unwrap();
         assert!(created < entry);
         let record = history.remove(created);
-        history.insert(entry, record);
+        history.insert(entry, record).unwrap();
         let mut late = serde_round_trip(&late);
         assert_eq!(
             validate_restored_cast_receipts_v1(&mut late.clone()).unwrap_err(),

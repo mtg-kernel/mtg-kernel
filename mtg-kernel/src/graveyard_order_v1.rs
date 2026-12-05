@@ -1958,7 +1958,9 @@ mod tests {
         let mut creation = serde_json::to_value(history.remove(at)).unwrap();
         let id = &mut creation["SpellCopyCreatedV1"]["stack_item_id"];
         *id = serde_json::json!(id.as_u64().unwrap() + 100);
-        history.insert(at, serde_json::from_value(creation).unwrap());
+        history
+            .insert(at, serde_json::from_value(creation).unwrap())
+            .unwrap();
         let mut moved = round_trip(&moved);
         assert!(step(&mut moved, answer)
             .unwrap_err()

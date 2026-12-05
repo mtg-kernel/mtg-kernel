@@ -5909,7 +5909,7 @@ mod runner_serde_tests {
                 stack_item_id: other_stack_item,
             },
         ] {
-            state.engine.event_history.push(event);
+            state.engine.event_history.push(event).unwrap();
         }
         assert!(!row_left_stack_since_v1(&state, &row, 0));
 
@@ -5928,7 +5928,7 @@ mod runner_serde_tests {
             CommittedEvent::PrepareCopyCeasedV1 { stack_item_id },
         ] {
             let mut state = state.clone();
-            state.engine.event_history.push(event);
+            state.engine.event_history.push(event).unwrap();
             assert!(row_left_stack_since_v1(&state, &row, from));
             assert!(!row_left_stack_since_v1(&state, &row, from + 1));
         }
