@@ -43770,6 +43770,10 @@ mod tests {
                 announced = true;
                 Action::ChooseEffectOption(1)
             }
+            // Consign's replicate trigger and Guttersnipe's trigger.
+            Decision::OrderTriggers { pending, .. } => {
+                Action::OrderTriggers((0..pending.len()).collect())
+            }
             Decision::CastSpellOrPass { .. } => Action::Pass,
             other => panic!("unexpected decision before the copy's targets: {other:?}"),
         });
