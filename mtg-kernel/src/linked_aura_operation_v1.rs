@@ -2774,14 +2774,14 @@ fn validate_entry_checkpoint(
         Ok(())
     })
 }
-fn hallow_decision_source(choice: &HallowChoiceV1) -> ObjectId {
+fn hallow_decision_source(choice: &HallowChoiceV1) -> crate::ids::ObjectId {
     choice
         .redirect_sources
         .as_ref()
         .map_or(choice.damage.source, |redirect| redirect.receiver.object)
 }
 
-fn general_choice_source(choice: &GeneralChoiceV36) -> Option<ObjectId> {
+fn general_choice_source(choice: &GeneralChoiceV36) -> Option<crate::ids::ObjectId> {
     let entering = |proposal: &ProposedEvent| match proposal {
         ProposedEvent::ZoneChange(change) => Some(change.object),
         // A token's as-enters choice can precede its object allocation.
@@ -2804,7 +2804,7 @@ fn general_choice_source(choice: &GeneralChoiceV36) -> Option<ObjectId> {
     }
 }
 
-pub(crate) fn pending_decision_source_v1(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn pending_decision_source_v1(state: &GameState) -> Option<crate::ids::ObjectId> {
     let linked = &state.engine.linked_aura_operation_v1;
     if let Some(pending) = &linked.pending_hallow_v1 {
         return Some(hallow_decision_source(&pending.choice));

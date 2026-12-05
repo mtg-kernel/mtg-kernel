@@ -95,7 +95,7 @@ pub(crate) fn has_pending_assignment(state: &GameState) -> bool {
         .is_some_and(|rules| rules.pending.is_some())
 }
 
-pub(crate) fn pending_decision_source_v1(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn pending_decision_source_v1(state: &GameState) -> Option<crate::ids::ObjectId> {
     let pending = state
         .engine
         .combat

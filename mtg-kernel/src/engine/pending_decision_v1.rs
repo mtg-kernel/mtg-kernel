@@ -115,7 +115,7 @@ pub(crate) fn rebuild(state: &mut GameState) {
 }
 
 #[cfg(feature = "eternal-fixtures")]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct EternalOwnersV1 {
     entry: Option<ObjectId>,
     miracle: Option<ObjectLinkV4>,
