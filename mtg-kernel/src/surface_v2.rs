@@ -1164,6 +1164,9 @@ impl HarnessSurfaceV2 {
         state: &mut GameState,
         max_stack_objects: Option<u32>,
     ) -> SurfaceDecision {
+        if let Some(decision) = engine::restore_preflight_halt_v1(state) {
+            return SurfaceDecision::Decision(decision);
+        }
         if self.has_cached_subdecision() {
             if let Some(decision) = engine::halt_on_invalid_storm_cast_receipt_v1(state) {
                 return SurfaceDecision::Decision(decision);
@@ -1592,6 +1595,7 @@ impl HarnessSurfaceV2 {
 
     /// See `HarnessSurfaceV1::apply`.
     pub fn apply(&mut self, state: &mut GameState, action: SurfaceAction) -> Result<(), String> {
+        engine::restore_preflight_v1(state).map_err(|(_, error)| error)?;
         engine::validate_storm_cast_receipts_v1(state)?;
         if self.has_cached_subdecision() {
             engine::validate_cached_cast_receipts_v1(state).map_err(|(_, error)| error)?;

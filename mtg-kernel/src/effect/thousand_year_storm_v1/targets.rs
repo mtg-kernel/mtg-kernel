@@ -76,6 +76,11 @@ fn object(contract: C) -> Option<(crate::ids::ObjectId, u16, u32)> {
     }
 }
 
+/// A face-down Storm target in a build with no face-down printing has no
+/// public face to compare; only a saved game can hold one.
+const FACE_DOWN_WITHOUT_PRINTING: &str =
+    "Storm target is face down in a build with no face-down card";
+
 fn capture_face(state: &GameState, contract: C) -> Result<FaceV1, String> {
     let public_card_def = match object(contract) {
         None => None,
@@ -87,7 +92,10 @@ fn capture_face(state: &GameState, contract: C) -> Result<FaceV1, String> {
             if live.zone_change_count != generation || live.card_def != card_def {
                 return Err("Storm new target face is not current".into());
             }
-            Some(crate::rl::projected_card_def(state, id, generation))
+            Some(
+                crate::rl::try_projected_card_def(state, id, generation)
+                    .ok_or(FACE_DOWN_WITHOUT_PRINTING)?,
+            )
         }
     };
     Ok(FaceV1 {
@@ -208,9 +216,12 @@ fn validate_current_face(state: &GameState, index: usize, face: &FaceV1) -> Resu
         .objects
         .try_get(id)
         .ok_or("Storm historical target absent")?;
-    if live.zone_change_count != generation
-        || Some(crate::rl::projected_card_def(state, id, generation)) == face.public_card_def
-    {
+    if live.zone_change_count != generation {
+        return Ok(());
+    }
+    let projected = crate::rl::try_projected_card_def(state, id, generation)
+        .ok_or(FACE_DOWN_WITHOUT_PRINTING)?;
+    if Some(projected) == face.public_card_def {
         return Ok(());
     }
     let was_concealed = ["Face-down creature", "Face-down card"].iter().any(|name| {

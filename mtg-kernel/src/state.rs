@@ -1261,43 +1261,8 @@ pub enum StackTargetContractV4 {
 impl StackTargetContractV4 {
     pub fn capture(state: &GameState, target: Target) -> StackTargetContractV4 {
         match target {
-            Target::StackItem(stack_item_id) => {
-                let item = state
-                    .stack
-                    .iter()
-                    .find(|item| item.v4.stack_item_id == stack_item_id)
-                    .expect("captured stack target exists");
-                let (card_def, owner, source_zone, source_zone_change_count) =
-                    if let Some(source) = item.v4.ability_source_contract {
-                        (
-                            source.card_def,
-                            source.owner,
-                            source.zone,
-                            source.zone_change_count,
-                        )
-                    } else {
-                        let source = item
-                            .v4
-                            .source_contract
-                            .expect("spell stack target has provenance");
-                        (
-                            source.card_def,
-                            source.owner,
-                            Zone::Stack,
-                            source.zone_change_count,
-                        )
-                    };
-                StackTargetContractV4::StackItem {
-                    stack_item_id,
-                    source: item.source,
-                    card_def,
-                    owner,
-                    controller: item.controller,
-                    source_zone,
-                    source_zone_change_count,
-                    kind: item.kind,
-                }
-            }
+            Target::StackItem(stack_item_id) => Self::capture_stack_item(state, stack_item_id)
+                .expect("captured stack target exists and records its source"),
             Target::Player(player) => StackTargetContractV4::Player(player),
             Target::Object(object) => {
                 let live = state.objects.get(object);
@@ -1312,6 +1277,54 @@ impl StackTargetContractV4 {
                 }
             }
         }
+    }
+
+    /// [`Self::capture`], or `None` for a stack target with no row, or whose
+    /// row records neither its ability source nor its spell source. A saved
+    /// game can name such a row; restore checks compare against this and
+    /// refuse rather than stop.
+    pub(crate) fn try_capture(state: &GameState, target: Target) -> Option<StackTargetContractV4> {
+        match target {
+            Target::StackItem(stack_item_id) => Self::capture_stack_item(state, stack_item_id),
+            _ => Some(Self::capture(state, target)),
+        }
+    }
+
+    fn capture_stack_item(
+        state: &GameState,
+        stack_item_id: StackItemId,
+    ) -> Option<StackTargetContractV4> {
+        let item = state
+            .stack
+            .iter()
+            .find(|item| item.v4.stack_item_id == stack_item_id)?;
+        let (card_def, owner, source_zone, source_zone_change_count) =
+            if let Some(source) = item.v4.ability_source_contract {
+                (
+                    source.card_def,
+                    source.owner,
+                    source.zone,
+                    source.zone_change_count,
+                )
+            } else {
+                let source = item.v4.source_contract?;
+                (
+                    source.card_def,
+                    source.owner,
+                    Zone::Stack,
+                    source.zone_change_count,
+                )
+            };
+        Some(StackTargetContractV4::StackItem {
+            stack_item_id,
+            source: item.source,
+            card_def,
+            owner,
+            controller: item.controller,
+            source_zone,
+            source_zone_change_count,
+            kind: item.kind,
+        })
     }
 
     pub const fn target(self) -> Target {
@@ -1466,7 +1479,9 @@ fn stack_target_contract_shape(
                 .stack
                 .iter()
                 .find(|item| item.v4.stack_item_id == stack_item_id)
-                .is_none_or(|_| StackTargetContractV4::capture(state, target) == contract);
+                .is_none_or(|_| {
+                    StackTargetContractV4::try_capture(state, target) == Some(contract)
+                });
     }
     if let TargetSpec::StandardV1(filter) = spec {
         if target_index >= usize::from(filter.counts().0) {

@@ -1343,6 +1343,11 @@ impl PolicySurfaceV5 {
         binding_mode: EnvironmentBindingModeV5,
         max_stack_objects: Option<u32>,
     ) -> Result<PolicyDecisionV5, String> {
+        if let Some(decision) = engine::restore_preflight_halt_v1(state) {
+            return Ok(PolicyDecisionV5::Surface(SurfaceDecision::Decision(
+                decision,
+            )));
+        }
         if self.hunter_order_v45.is_some() || self.scan.is_some() {
             if let Some(decision) = engine::halt_on_invalid_storm_cast_receipt_v1(state) {
                 return Ok(PolicyDecisionV5::Surface(SurfaceDecision::Decision(
@@ -1683,6 +1688,7 @@ impl PolicySurfaceV5 {
         binding_mode: EnvironmentBindingModeV5,
         next_owned_revision: Option<u64>,
     ) -> Result<(), String> {
+        engine::restore_preflight_v1(state).map_err(|(_, error)| error)?;
         if self.hunter_order_v45.is_some() || self.scan.is_some() {
             engine::validate_storm_cast_receipts_v1(state)?;
             crate::engine::validate_cached_cast_receipts_v1(state).map_err(|(_, error)| error)?;

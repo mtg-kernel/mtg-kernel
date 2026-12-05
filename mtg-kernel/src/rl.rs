@@ -11232,6 +11232,17 @@ fn player_status_v1(player: &crate::state::PlayerState) -> PlayerStatusV1 {
 }
 
 pub(crate) fn projected_card_def(state: &GameState, id: ObjectId, generation: u32) -> u16 {
+    try_projected_card_def(state, id, generation).expect("face-down sentinel registered")
+}
+
+/// [`projected_card_def`], or `None` for a face-down card in a build whose
+/// catalog has no face-down printing. Only a saved game can place a
+/// face-down card in such a build.
+pub(crate) fn try_projected_card_def(
+    state: &GameState,
+    id: ObjectId,
+    generation: u32,
+) -> Option<u16> {
     let object = state.objects.get(id);
     if object.zone_change_count == generation {
         if let Some(face) = object.v4.face_down_v1 {
@@ -11239,11 +11250,10 @@ pub(crate) fn projected_card_def(state: &GameState, id: ObjectId, generation: u3
                 "Face-down creature"
             } else {
                 "Face-down card"
-            })
-            .expect("face-down sentinel registered");
+            });
         }
     }
-    object.card_def
+    Some(object.card_def)
 }
 fn known_face_down_cards_v1(
     state: &GameState,

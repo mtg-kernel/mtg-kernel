@@ -388,6 +388,9 @@ impl HarnessSurfaceV1 {
     }
 
     fn next_decision_inner(&mut self, state: &mut GameState) -> SurfaceDecision {
+        if let Some(decision) = engine::restore_preflight_halt_v1(state) {
+            return SurfaceDecision::Decision(decision);
+        }
         if self.blockers.is_some() {
             if let Some(decision) = engine::halt_on_invalid_storm_cast_receipt_v1(state) {
                 return SurfaceDecision::Decision(decision);
@@ -516,6 +519,7 @@ impl HarnessSurfaceV1 {
 
     /// Applies the answer to the most recently returned [`SurfaceDecision`].
     pub fn apply(&mut self, state: &mut GameState, action: SurfaceAction) -> Result<(), String> {
+        engine::restore_preflight_v1(state).map_err(|(_, error)| error)?;
         if self.blockers.is_some() {
             engine::validate_storm_cast_receipts_v1(state)?;
         }

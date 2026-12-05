@@ -2300,7 +2300,7 @@ pub(crate) fn target_contract_matches_live(
                 .stack
                 .iter()
                 .any(|item| item.v4.stack_item_id == stack_item_id)
-                && StackTargetContractV4::capture(state, target) == contract
+                && StackTargetContractV4::try_capture(state, target) == Some(contract)
         }
         StackTargetContractV4::Player(_) => true,
         StackTargetContractV4::Object {
@@ -6150,6 +6150,14 @@ fn checked_original_storm_cast_receipt(
 }
 
 fn invalid_storm_cast_receipt_v1(state: &GameState) -> Option<(ObjectId, &'static str)> {
+    // A Storm check that stops partway on a saved game refuses it.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        unguarded_invalid_storm_cast_receipt_v1(state)
+    }))
+    .unwrap_or(Some((ObjectId(0), RESTORE_CHECK_STOPPED_V1)))
+}
+
+fn unguarded_invalid_storm_cast_receipt_v1(state: &GameState) -> Option<(ObjectId, &'static str)> {
     // A restored cast and a receipt-stripped cast can have the same bytes.
     // Check the enclosing trigger as well as its receipt before offering a decision.
     let validate_placed =
@@ -7213,6 +7221,49 @@ fn has_recorded_permanent_copy_layer(state: &GameState, host: ObjectLinkV4) -> b
         })
 }
 
+/// Why a restore check refused a saved game it could not read through: a
+/// check stopped partway on values that contradict each other.
+pub(crate) const RESTORE_CHECK_STOPPED_V1: &str =
+    "restore validation stopped on an inconsistent saved game";
+
+/// Runs a read-only restore check. A check that stops partway (a Rust panic)
+/// refuses the saved game with [`RESTORE_CHECK_STOPPED_V1`] instead. The
+/// check reads the game only, so nothing is left half-changed.
+pub(crate) fn guarded_restore_check_v1<T>(
+    check: impl FnOnce() -> Result<T, (ObjectId, String)>,
+) -> Result<T, (ObjectId, String)> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
+        .unwrap_or_else(|_| Err((ObjectId(0), RESTORE_CHECK_STOPPED_V1.into())))
+}
+
+/// The first check at every restore entry: refuse a saved game whose seats,
+/// printings or object references fall outside their tables before any other
+/// check reads them. A native game, or one whose restore checks already
+/// passed, skips it.
+pub(crate) fn restore_preflight_v1(state: &GameState) -> Result<(), (ObjectId, String)> {
+    if !state.restored_cast_receipts_v1.0 {
+        return Ok(());
+    }
+    guarded_restore_check_v1(|| restore_value_ranges::validate(state))
+}
+
+/// Time Stop's journal check replays the saved worlds its records decode
+/// (clones, never the game itself). One that stops partway refuses the game.
+fn guarded_time_stop_validate_v1(state: &GameState) -> Result<(), String> {
+    guarded_restore_check_v1(|| time_stop_v1::validate(state).map_err(|error| (ObjectId(0), error)))
+        .map_err(|(_, error)| error)
+}
+
+/// [`restore_preflight_v1`] for the decision entries: the refusal is a halt.
+pub(crate) fn restore_preflight_halt_v1(state: &GameState) -> Option<Decision> {
+    restore_preflight_v1(state)
+        .err()
+        .map(|(source, _)| Decision::Halted {
+            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+            source,
+        })
+}
+
 /// Check deserialized spells before the first decision or state mutation.
 pub(crate) fn validate_restored_cast_receipts_v1(
     state: &mut GameState,
@@ -7220,8 +7271,15 @@ pub(crate) fn validate_restored_cast_receipts_v1(
     if !state.restored_cast_receipts_v1.0 {
         return Ok(());
     }
-    restore_value_ranges::validate(state)?;
+    restore_preflight_v1(state)?;
+    let checked: &GameState = state;
+    guarded_restore_check_v1(|| check_restored_cast_receipts_v1(checked))?;
+    state.restored_cast_receipts_v1.0 = false;
+    Ok(())
+}
 
+/// The read-only body of [`validate_restored_cast_receipts_v1`].
+fn check_restored_cast_receipts_v1(state: &GameState) -> Result<(), (ObjectId, String)> {
     // Use resolution order when several rows fail validation. A later
     // cast can claim an earlier spell's receipt and invalidate both.
     for item in state
@@ -7358,9 +7416,7 @@ pub(crate) fn validate_restored_cast_receipts_v1(
         .map_err(|error| (object, error))?;
     }
     validate_spell_copy_records_v1(state)?;
-    validate_spell_copy_departure_order_v1(state)?;
-    state.restored_cast_receipts_v1.0 = false;
-    Ok(())
+    validate_spell_copy_departure_order_v1(state)
 }
 
 pub(crate) fn validate_cached_cast_receipts_v1(
@@ -19207,6 +19263,9 @@ pub fn advance_until_decision(state: &mut GameState) -> Decision {
 pub(crate) fn advance_until_decision_in_driver_v1(state: &mut GameState) -> Decision {
     use crate::full_text_v1::{donor_refusal_at, DonorCheckSiteV1};
 
+    if let Some(halt) = restore_preflight_halt_v1(state) {
+        return halt;
+    }
     // A game drawn by a mandatory loop (104.4b) is over: no automatic work
     // runs and only its terminal is reported again.
     if state.mandatory_loop_draw_v1.is_some() {
@@ -19259,7 +19318,7 @@ fn advance_until_decision_unaudited(state: &mut GameState) -> Decision {
 }
 
 fn advance_until_decision_historical(state: &mut GameState) -> Decision {
-    if let Err(_error) = time_stop_v1::validate(state)
+    if let Err(_error) = guarded_time_stop_validate_v1(state)
         .and_then(|_| ordinary_cleanup_v1::validate(state))
         .and_then(|()| effect::genesis_wave_v1::validate_state(state))
         .and_then(|()| {
@@ -33539,6 +33598,7 @@ fn action_matches_pending_activation_stage(
 /// `advance_until_decision`. Returns `Err` for an action that isn't
 /// currently legal (caller bug); never silently no-ops.
 pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
+    restore_preflight_v1(state).map_err(|(_, error)| error)?;
     if state.mandatory_loop_draw_v1.is_some() {
         return Err("the game is over: a mandatory loop made it a draw (rule 104.4b)".into());
     }
@@ -33552,7 +33612,7 @@ pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
     }
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_e5a_v1::permissions::validate_published_library_overloads(state)?;
-    time_stop_v1::validate(state)?;
+    guarded_time_stop_validate_v1(state)?;
     ordinary_cleanup_v1::validate(state)?;
     effect::genesis_wave_v1::validate_state(state)?;
     effect::kaito_cunning_v75::validate_state(state)

@@ -199,6 +199,8 @@ impl PayloadV1 {
         }
         let mut state: crate::state::GameState = serde_json::from_value(self.state.clone())
             .map_err(|e| format!("payload state: {e}"))?;
+        crate::engine::restore_preflight_v1(&state)
+            .map_err(|(_, error)| format!("payload state: {error}"))?;
         if self.schema == super::INFOSET_SCHEMA_REVEAL_V4 {
             let viewer = PlayerId(self.viewer);
             validate_reveal_knowledge_v4(&state, viewer)?;

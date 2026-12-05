@@ -2354,7 +2354,9 @@ fn export_versioned(
 fn stack_continuation_assertions(out: &GameState) -> Result<(), ExportErrorV1> {
     let mut restored = out.clone();
     restored.restored_cast_receipts_v1.0 = true;
-    crate::engine::validate_storm_cast_receipts_v1(&restored)
+    crate::engine::restore_preflight_v1(&restored)
+        .map_err(|(_, error)| error)
+        .and_then(|()| crate::engine::validate_storm_cast_receipts_v1(&restored))
         .and_then(|()| {
             crate::engine::validate_restored_cast_receipts_v1(&mut restored)
                 .map_err(|(_, error)| error)
