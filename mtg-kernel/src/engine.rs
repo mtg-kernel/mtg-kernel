@@ -27352,6 +27352,61 @@ fn execute_resolving_program_in_scope(
     }
 }
 
+/// T17: the object whose operation owns a decision the driver is still
+/// finishing, named through that decision's own record: a paused
+/// resolution's discard, Chain Lightning copy payment or optional cost, a
+/// pending activation, or a pending land play. A record that names its
+/// resolving row by stack incarnation is looked up by that id, never by the
+/// row's place on the stack. `None` when no such record is waiting.
+pub(crate) fn pending_decision_owner_v1(state: &GameState) -> Option<ObjectId> {
+    let engine = &state.engine;
+    let discard_owner = engine
+        .pending_discard
+        .as_ref()
+        .and_then(|pending| match &pending.resume {
+            DiscardResume::FinishActivation { source, .. }
+            | DiscardResume::FinishSpellResolution { source, .. }
+            | DiscardResume::FinishOptionalCost { source, .. }
+            | DiscardResume::FinishResumedSpellDiscard { source } => Some(*source),
+            DiscardResume::FinishAbilityResolution { stack_item_id }
+            | DiscardResume::FinishEffectContinuation { stack_item_id, .. } => state
+                .stack
+                .iter()
+                .find(|item| item.v4.stack_item_id == *stack_item_id)
+                .map(|item| item.source),
+            // A cast's discard names its spell through the pending cast.
+            DiscardResume::FinishCast { .. }
+            | DiscardResume::TimeStopCleanupV1
+            | DiscardResume::None => None,
+        });
+    discard_owner
+        .or_else(|| {
+            engine
+                .pending_spell_copy
+                .as_ref()
+                .map(|copy| copy.resolving_source)
+        })
+        .or_else(|| {
+            engine
+                .pending_optional_cost
+                .as_ref()
+                .map(|cost| cost.source)
+        })
+        .or_else(|| {
+            engine
+                .pending_optional_cost_sacrifice
+                .as_ref()
+                .map(|cost| cost.source)
+        })
+        .or_else(|| {
+            engine
+                .pending_activation
+                .as_ref()
+                .map(|activation| activation.source)
+        })
+        .or_else(|| engine.pending_land_play.as_ref().map(|play| play.source))
+}
+
 /// 608.2: a triggered or activated ability whose program ended by staging
 /// a discard (`EffectOp::DiscardCards` returns before the discard is
 /// chosen) is still resolving. Keep it on the stack, bound to the pending
@@ -52586,6 +52641,10 @@ mod t17_r17_w3_tests;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_r17_s_tests.rs"]
 mod t17_r17_s_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_r18_tests.rs"]
+mod t17_r18_tests;
 
 #[cfg(all(
     test,

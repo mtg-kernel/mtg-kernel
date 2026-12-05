@@ -675,6 +675,12 @@ pub(crate) fn with_resolving_source_v1<T>(
     work: impl FnOnce(&mut GameState) -> T,
 ) -> T {
     let mut budget = state.engine.event_history.step_budget_v1();
+    // No resolution runs inside a processing scope: the scope would outrank
+    // the mark, and the settlement below would name the scope's object.
+    debug_assert!(
+        budget.processing_source.is_none(),
+        "a resolution or resume ran inside a processing scope"
+    );
     let previous = budget.resolving_source.replace(source);
     state.engine.event_history.set_step_budget_v1(budget);
     let result = work(state);
@@ -1587,6 +1593,9 @@ fn halt_source(
                 .as_ref()
                 .map(|pending| pending.spell)
         })
+        // So is a paused resolution, activation or land play whose decision
+        // the driver issues next: its record names the owning object.
+        .or_else(|| world.and_then(crate::engine::pending_decision_owner_v1))
         .or(budget.resolving_source)
 }
 
