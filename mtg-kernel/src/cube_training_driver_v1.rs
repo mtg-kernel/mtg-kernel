@@ -9,7 +9,17 @@ use model::update_model;
 #[path = "cube_training_tripwire_v1.rs"]
 mod tripwire;
 use tripwire::{tripwire_window_sizes, CensusRates, TripwireTracker};
-pub use tripwire::{CensusBaselineFiles, CensusBaselinePin};
+pub use tripwire::{
+    CensusBaselineFiles, CensusBaselinePin, CENSUS_ELIGIBLE_SCHEMA_V2, M5_CENSUS_DRAFTED_BLOCKS,
+    M5_CENSUS_DRAFTED_GAMES,
+};
+#[path = "cube_training_m5_v1.rs"]
+mod m5;
+pub use m5::{
+    m5_pilot_config_sha256, m5_run_id, m5_run_phase, M5Phase, M5RunBinding, M5Sizing,
+    M4_SMOKE_LABEL, M4_SMOKE_NAMESPACE, M4_SMOKE_UPDATES, M5_K2_UPDATES, M5_LABEL, M5_NAMESPACE,
+    M5_PILOT_SAMPLE_DENOM,
+};
 #[path = "cube_training_resume_v1.rs"]
 mod resume;
 pub use resume::ResumeAuthorization;
@@ -463,6 +473,13 @@ pub struct RunConfig {
     /// when `v2`.
     #[serde(default, skip_serializing_if = "is_v2_record_version")]
     pub pod_record_version: PodRecordVersion,
+    /// M5 build, pilot-config, sizing and lineage pins (omitted outside M5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub m5: Option<M5RunBinding>,
+    /// Lead ruling 3: the host running this process, written only to the timing
+    /// sidecar. An M5 resume entry must name it; it never enters `run.json`.
+    #[serde(skip)]
+    pub runtime_host: Option<String>,
 }
 
 impl RunConfig {
@@ -556,6 +573,8 @@ impl RunConfig {
             host_loss_policy: HostLossPolicy::AbandonTouchedBatch,
             pilot_sample_denom: 0,
             pod_record_version: PodRecordVersion::V2,
+            m5: None,
+            runtime_host: None,
         }
     }
 
@@ -579,6 +598,36 @@ impl RunConfig {
         cfg.pod_record_version = PodRecordVersion::V3;
         cfg.marks = CheckpointMarks::default();
         cfg
+    }
+
+    /// The admitted M5 plan of `run` (D11.4, D11.5, D11.8): the phase length and
+    /// marks from the Q8 record, the binding, and Full mode on `baseline`.
+    pub fn m5_admitted(
+        root: impl Into<PathBuf>,
+        run: &str,
+        initial_pilot: PilotPin,
+        binding: M5RunBinding,
+        baseline: CensusBaselinePin,
+    ) -> Result<Self, TrainingDriverError> {
+        let (phase, lineage) = m5_run_phase(run).ok_or_else(|| invalid("invalid M5 run id"))?;
+        if lineage != binding.lineage {
+            return Err(invalid("M5 run id differs from its restart lineage"));
+        }
+        binding.sizing.verify()?;
+        let mut cfg = Self::m5(
+            root,
+            run,
+            phase.segment(),
+            binding.sizing.updates(phase),
+            PilotSchedule {
+                initial: PilotSelection::Checkpoint { pin: initial_pilot },
+                switch: None,
+            },
+        );
+        cfg.marks = binding.sizing.marks(phase);
+        cfg.tripwire = TripwireMode::Full { baseline };
+        cfg.m5 = Some(binding);
+        Ok(cfg)
     }
 
     fn validate(&self) -> Result<(), TrainingDriverError> {
@@ -616,10 +665,19 @@ impl RunConfig {
                 "invalid watchdog liveness or nonboundary pilot switch",
             ));
         }
-        if self.label != "shakedown" && matches!(self.pilot.initial, PilotSelection::Uniform) {
+        m5::validate_smoke(self)?;
+        if self.label != "shakedown"
+            && self.label != M4_SMOKE_LABEL
+            && matches!(self.pilot.initial, PilotSelection::Uniform)
+        {
             return Err(invalid(
                 "a non-shakedown run cannot start from a uniform-pilot lineage",
             ));
+        }
+        if self.namespace == M5_NAMESPACE {
+            m5::validate_m5(self)?;
+        } else if self.m5.is_some() {
+            return Err(invalid("an M5 binding outside the m5-train namespace"));
         }
         Ok(())
     }
@@ -1186,7 +1244,8 @@ fn check_run_plan(saved: &RunConfig, proposed: &RunConfig) -> Result<(), Trainin
         || saved.platform != proposed.platform
         || saved.host != proposed.host
         || saved.build_profile != proposed.build_profile
-        || (proposed.host.is_some() && saved.workers != proposed.workers)
+        || ((proposed.host.is_some() || proposed.namespace == M5_NAMESPACE)
+            && saved.workers != proposed.workers)
         || saved.metadata != proposed.metadata
         || saved.tripwire_window_games != proposed.tripwire_window_games
         || saved.tripwire != proposed.tripwire
@@ -1196,6 +1255,7 @@ fn check_run_plan(saved: &RunConfig, proposed: &RunConfig) -> Result<(), Trainin
         || saved.host_loss_policy != proposed.host_loss_policy
         || saved.pilot_sample_denom != proposed.pilot_sample_denom
         || saved.pod_record_version != proposed.pod_record_version
+        || !m5::compatible_binding(&saved.m5, &proposed.m5)
         || !saved.pilot.compatible_resume(&proposed.pilot)
     {
         return Err(invalid("resume changed a run pin, plan or tripwire mode"));
@@ -1554,11 +1614,28 @@ fn restore_update_pilot_path(
     replace_bytes(&dest, &bytes)
 }
 
+/// D11.7 item 3: a sampled run pins `pilot_path.json` in every commit.
+fn run_samples_pilot_path(root: &Path) -> Result<bool, TrainingDriverError> {
+    let path = root.join("run.json");
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    Ok(read_json::<RunConfig>(&path)?.pilot_sample_denom > 0)
+}
+
+fn check_sampled_commit(sampled: bool, commit: &CommitManifest) -> Result<(), TrainingDriverError> {
+    if sampled && !commit.files.contains_key("pilot_path.json") {
+        return Err(invalid("a sampled run's commit lacks pilot_path.json"));
+    }
+    Ok(())
+}
+
 fn recover(root: &Path, replay_uncommitted_batch: Option<u64>) -> Result<(), TrainingDriverError> {
     let pending = root.join("pending");
     let updates = root.join("updates");
     fs::create_dir_all(&pending)?;
     fs::create_dir_all(&updates)?;
+    let sampled = run_samples_pilot_path(root)?;
     for directory in update_directories(&pending)? {
         let name = directory
             .file_name()
@@ -1568,7 +1645,8 @@ fn recover(root: &Path, replay_uncommitted_batch: Option<u64>) -> Result<(), Tra
             .strip_prefix("update-")
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or_else(|| invalid("invalid pending update name"))?;
-        if read_commit(&directory, update, false)?.is_some() {
+        if let Some(commit) = read_commit(&directory, update, false)? {
+            check_sampled_commit(sampled, &commit)?;
             let destination = updates.join(name);
             if destination.exists() {
                 if fs::read(destination.join("commit.json"))?
@@ -1587,10 +1665,16 @@ fn recover(root: &Path, replay_uncommitted_batch: Option<u64>) -> Result<(), Tra
             published_stop(root, &destination, update)?;
             continue;
         }
-        if ledger_path_for_update(root, update)?.is_none()
-            && replay_uncommitted_batch != Some(update)
-        {
-            return Err(invalid("unfinished batch has no stop ledger record"));
+        if ledger_path_for_update(root, update)?.is_none() {
+            if replay_uncommitted_batch != Some(update) {
+                return Err(invalid("unfinished batch has no stop ledger record"));
+            }
+            // D11.6 item 4: replay only a batch that has no commit file.
+            if directory.join("commit.json").try_exists()? {
+                return Err(invalid(
+                    "an unfinished batch holds a damaged commit.json; replay refused",
+                ));
+            }
         }
         fs::remove_dir_all(&directory)?;
         sync_directory(&pending)?;
@@ -1628,13 +1712,14 @@ fn published_update_indices(root: &Path) -> Result<Vec<u64>, TrainingDriverError
         .map(|path| Ok((index_from_update_path(&path)?, path)))
         .collect::<Result<Vec<_>, TrainingDriverError>>()?;
     entries.sort_by_key(|(index, _)| *index);
+    let sampled = run_samples_pilot_path(root)?;
     for (position, (index, path)) in entries.iter().enumerate() {
         if *index != position as u64 {
             return Err(invalid("published updates are not contiguous from zero"));
         }
-        if read_commit(path, *index, position + 1 < entries.len())?.is_none() {
-            return Err(invalid("published update has an invalid commit"));
-        }
+        let commit = read_commit(path, *index, position + 1 < entries.len())?
+            .ok_or_else(|| invalid("published update has an invalid commit"))?;
+        check_sampled_commit(sampled, &commit)?;
     }
     Ok(entries.into_iter().map(|(index, _)| index).collect())
 }
@@ -1675,7 +1760,8 @@ fn rebuild_tripwire(
     Ok(tracker)
 }
 
-fn pin_reasons(config: &RunConfig, checkpoint: u64) -> Vec<CheckpointPinReason> {
+/// Why checkpoint `checkpoint` of `config`'s segment is pinned against pruning.
+pub fn pin_reasons(config: &RunConfig, checkpoint: u64) -> Vec<CheckpointPinReason> {
     let mut reasons = Vec::new();
     if checkpoint == 0 {
         reasons.push(CheckpointPinReason::SegmentStart);
@@ -2149,12 +2235,23 @@ impl TrainingDriver {
             ));
         }
         config.validate()?;
+        let m5_namespace = config.namespace == M5_NAMESPACE;
         let census_rates = match &config.tripwire {
-            TripwireMode::Full { baseline } if baseline.matches(&config.pins) => {
+            TripwireMode::Full { baseline }
+                if (m5_namespace && m5::m5_baseline_matches(&config, baseline))
+                    || (!m5_namespace && baseline.matches(&config.pins)) =>
+            {
                 let files = config.tripwire_files.as_ref().ok_or_else(|| {
                     invalid("matching census-b baseline needs its pinned evidence")
                 })?;
                 Some(baseline.load(files)?)
+            }
+            // D11.2 item 5 and D11.6 item 5: M5 runs in Full mode from game 0; a
+            // mismatched baseline is refused, never downgraded to Q9.
+            TripwireMode::Full { .. } if m5_namespace => {
+                return Err(invalid(
+                    "the M5 census baseline differs from the run's build record or fence",
+                ));
             }
             _ => {
                 config.tripwire = TripwireMode::Q9;
@@ -2173,6 +2270,7 @@ impl TrainingDriver {
         }
         config.tripwire_window_games = window_sizes;
         if config.label != "shakedown"
+            && config.label != M4_SMOKE_LABEL
             && initial_lineage
                 .iter()
                 .any(|entry| entry.pilots.contains(&PilotKind::Uniform))
@@ -2538,6 +2636,7 @@ impl TrainingDriver {
             || config.platform != previous.config.platform
             || config.metadata != previous.config.metadata
             || config.launch_pins != previous.config.launch_pins
+            || config.m5 != previous.config.m5
         {
             return Err(invalid("the segment boundary changed model or input pins"));
         }
@@ -2780,7 +2879,12 @@ impl TrainingDriver {
         let options = TrainingPodOptions {
             record_version: self.config.pod_record_version,
             pilot_sample_denom: self.config.pilot_sample_denom,
-            host: self.config.host.as_deref().unwrap_or("local"),
+            host: self
+                .config
+                .runtime_host
+                .as_deref()
+                .or(self.config.host.as_deref())
+                .unwrap_or("local"),
         };
         run_training_pod_with_options(pool, &config, &mut chairs, pilot, &options, pair)
     }
@@ -3276,13 +3380,17 @@ impl TrainingDriver {
                 Ok((name.to_owned(), sha256_hex(&bytes)))
             })
             .collect::<Result<BTreeMap<_, _>, TrainingDriverError>>()?;
-        write_synced(
-            &pending.join("commit.json"),
-            &json_bytes(&CommitManifest {
-                batch_index: update,
-                files,
-            })?,
-        )?;
+        let commit_bytes = json_bytes(&CommitManifest {
+            batch_index: update,
+            files,
+        })?;
+        if self.config.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch {
+            // L3 publishes commit.json atomically, so a present one is complete and
+            // a damaged one is never mistaken for an interrupted batch.
+            replace_bytes(&pending.join("commit.json"), &commit_bytes)?;
+        } else {
+            write_synced(&pending.join("commit.json"), &commit_bytes)?;
+        }
         sync_directory(pending)?;
         sync_directory(&self.config.root.join("pending"))?;
         let published = self.config.root.join("updates").join(update_name(update));
