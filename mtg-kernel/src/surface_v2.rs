@@ -1991,6 +1991,29 @@ mod tests {
         GameState::new_from_libraries(&[], &[], |c| format!("card-{c}"), 1)
     }
 
+    /// The surface walk diagnostic names each stack row's source. A saved
+    /// row naming an object outside the game is reported, not a panic.
+    #[test]
+    fn surface_walk_snapshot_reports_a_stack_source_outside_the_game() {
+        let mut state = empty_game();
+        let absent = ObjectId(u32::try_from(state.objects.len()).unwrap());
+        state.stack.push(crate::state::StackItem {
+            kind: crate::state::StackItemKind::Spell,
+            source: absent,
+            controller: PlayerId::P0,
+            targets: Vec::new(),
+            is_copy: false,
+            inline_effect: None,
+            discarded: Vec::new(),
+            is_flashback: false,
+            mode_chosen: 0,
+            madness_offer: false,
+            kicked: false,
+            v4: crate::state::StackStateV4::spell(crate::state::CastMethodV4::Normal),
+        });
+        assert!(walk_state_snapshot(&state).contains("<object outside the game>"));
+    }
+
     /// Sources of this game's committed combat damage to a player, in
     /// commit order. The combat record is cleared as the end of combat step
     /// ends (511.3), so a test whose commit auto-advanced past combat reads

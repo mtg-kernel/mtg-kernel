@@ -43489,19 +43489,19 @@ mod tests {
         assert!(error.contains(expected), "{error}");
     }
 
-    /// A placed Storm trigger counts the casts after its spell. Checking a
-    /// pending Storm trigger checks its spell, and so the placed trigger
-    /// beside it. A later cast whose caster is outside the game is refused
-    /// by the range check before Storm counts it.
-    #[test]
-    fn restore_entries_refuse_later_caster_outside_the_game_before_storm_counts_casts() {
-        // FDN builds alone cannot place Weather the Storm's trigger.
-        if cfg!(all(
+    /// FDN builds alone cannot place Weather the Storm's trigger.
+    fn fdn_only_build() -> bool {
+        cfg!(all(
             feature = "limited-fdn-fixtures",
             not(feature = "standard-magezero-fixtures")
-        )) {
-            return;
-        }
+        ))
+    }
+
+    /// Weather the Storm with its Storm trigger both placed and still
+    /// pending, and a later cast by a seat outside the game. Checking the
+    /// pending trigger checks its spell, and so the placed trigger beside
+    /// it, which counts the casts after the spell.
+    fn weather_storm_with_later_caster_outside_the_game() -> GameState {
         let mut state = ready_game_in_main1(0);
         put_on_battlefield(&mut state, PlayerId::P0, "Guttersnipe");
         let weather = put_in_hand(&mut state, PlayerId::P0, "Weather the Storm");
@@ -43535,7 +43535,91 @@ mod tests {
             spell: other,
             controller: PlayerId(2),
         });
-        assert_restore_entries_refuse_outside_value(&state, "player outside the game");
+        state
+    }
+
+    /// A later cast whose caster is outside the game is refused by the
+    /// range check before Storm counts it.
+    #[test]
+    fn restore_entries_refuse_later_caster_outside_the_game_before_storm_counts_casts() {
+        if fdn_only_build() {
+            return;
+        }
+        assert_restore_entries_refuse_outside_value(
+            &weather_storm_with_later_caster_outside_the_game(),
+            "player outside the game",
+        );
+    }
+
+    /// The range check runs only on a restored game, so in a game played
+    /// here Storm reads the outside caster and stops partway. That is a
+    /// refusal on every entry: advancing halts even though a player has
+    /// lost, and an action is refused with the same reason.
+    #[test]
+    fn storm_check_that_stops_partway_halts_advance_as_it_refuses_step() {
+        if fdn_only_build() {
+            return;
+        }
+        let mut state = weather_storm_with_later_caster_outside_the_game();
+        state.players[1].has_lost = true;
+        let error = step(&mut state.clone(), Action::Pass).unwrap_err();
+        assert!(
+            error.contains("restore validation stopped on an inconsistent saved game"),
+            "{error}"
+        );
+        let decision = advance_until_decision(&mut state);
+        assert!(
+            matches!(
+                decision,
+                Decision::Halted {
+                    mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                    ..
+                }
+            ),
+            "{decision:?}"
+        );
+    }
+
+    /// Stifle can be offered a triggered ability whose saved row records
+    /// neither its ability source nor its spell source. Choosing it is
+    /// refused: its target contract cannot be captured.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn choosing_a_stack_target_whose_row_records_no_source_is_refused() {
+        let mut state = ready_game_in_main1(0);
+        let snipe = put_on_battlefield(&mut state, PlayerId::P0, "Guttersnipe");
+        let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
+        let stifle = put_in_hand(&mut state, PlayerId::P0, "Stifle");
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
+        step(&mut state, Action::CastSpell(bolt)).unwrap();
+        advance_until_decision(&mut state);
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        advance_until_decision(&mut state);
+        let at = state
+            .stack
+            .iter()
+            .position(|row| row.kind == StackItemKind::TriggeredAbility && row.source == snipe)
+            .expect("Guttersnipe's trigger is on the stack");
+        let row = &mut state.stack[at];
+        row.v4.ability_source_contract = None;
+        row.v4.source_contract = None;
+        let target = Target::StackItem(row.v4.stack_item_id);
+
+        let mut restored = serde_round_trip(&state);
+        step(&mut restored, Action::CastSpell(stifle)).unwrap();
+        let offer = advance_until_decision(&mut restored);
+        assert!(
+            matches!(&offer, Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&target)),
+            "{offer:?}"
+        );
+        let error = step(&mut restored, Action::ChooseTarget(target)).unwrap_err();
+        assert!(error.contains("records no source"), "{error}");
     }
 
     #[test]
