@@ -43370,6 +43370,170 @@ mod tests {
         ));
     }
 
+    fn highway_robbery_waiting_for_discard_or_sacrifice() -> (GameState, ObjectId) {
+        let mut state = ready_game_in_main1(0);
+        let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
+        put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 2;
+        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        assert_highway_robbery_discard_offer(&mut state);
+        (state, robbery)
+    }
+
+    fn assert_highway_robbery_discard_offer(state: &mut GameState) {
+        assert!(matches!(
+            pass_until_stack_resolves(state),
+            Decision::ChooseOptionalCost {
+                player: PlayerId::P0,
+                discard_payable: true,
+                sacrifice_payable: false,
+                ..
+            }
+        ));
+    }
+
+    fn assert_restore_refuses_outside_value(state: &GameState, expected: &str) {
+        let mut restored = serde_round_trip(state);
+        let (_, error) = validate_restored_cast_receipts_v1(&mut restored).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+
+    #[test]
+    fn cast_receipt_restore_refuses_unknown_printing_on_optional_cost_battlefield_list() {
+        let (mut state, _) = highway_robbery_waiting_for_discard_or_sacrifice();
+        let card = put_in_graveyard(&mut state, PlayerId::P0, "Mountain");
+        state.objects.get_mut(card).card_def = u16::try_from(card_def::CARD_DEFS.len()).unwrap();
+        state.players[0].battlefield.push(card);
+        assert_restore_refuses_outside_value(&state, "card printing outside the catalog");
+    }
+
+    #[test]
+    fn cast_receipt_restore_refuses_missing_object_on_optional_cost_battlefield_list() {
+        let (mut state, _) = highway_robbery_waiting_for_discard_or_sacrifice();
+        let absent = ObjectId(u32::try_from(state.objects.len()).unwrap());
+        state.players[0].battlefield.push(absent);
+        assert_restore_refuses_outside_value(&state, "object outside the game");
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn cast_receipt_restore_refuses_retrace_caster_outside_the_game() {
+        let mut state = ready_game_in_main1(0);
+        crate::eternal_vintage_e7b_v1::e7b_state(&mut state).wrenn_emblems[0] = 1;
+        let robbery = put_in_graveyard(&mut state, PlayerId::P0, "Highway Robbery");
+        let land = put_in_hand(&mut state, PlayerId::P0, "Mountain");
+        put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 2;
+        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseCostTargets { candidates, .. } if candidates.contains(&land)
+        ));
+        step(&mut state, Action::ChooseCostTarget(land)).unwrap();
+        assert_highway_robbery_discard_offer(&mut state);
+        validate_restored_cast_receipts_v1(&mut serde_resolving_spell(&state, robbery)).unwrap();
+
+        let absent = PlayerId(2);
+        let source = state.objects.get_mut(robbery);
+        assert_eq!(
+            source.v4.spell_cast_origin.unwrap().route,
+            SpellCastRouteV4::RetraceV1
+        );
+        source.owner = absent;
+        source.controller = absent;
+        let row = state.stack.last_mut().unwrap();
+        row.controller = absent;
+        let contract = row.v4.source_contract.as_mut().unwrap();
+        contract.owner = absent;
+        contract.controller = absent;
+        let row = row.clone();
+        state.engine.pending_optional_cost.as_mut().unwrap().player = absent;
+        let history = &mut state.engine.event_history;
+        for at in 0..history.len() {
+            match &mut history[at] {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == robbery => {
+                    receipt.owner = absent;
+                    receipt.controller = absent;
+                }
+                CommittedEvent::SpellCast { spell, controller } if *spell == robbery => {
+                    *controller = absent;
+                }
+                CommittedEvent::SpellResolutionOptionalCostOfferedV1 {
+                    stack_item_id,
+                    item,
+                } if *stack_item_id == row.v4.stack_item_id => {
+                    **item = row.clone();
+                }
+                _ => {}
+            }
+        }
+        assert_restore_refuses_outside_value(&state, "player outside the game");
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn fire_covenant_with_life_paid_for_x() -> (GameState, ObjectId) {
+        let mut state = ready_game_in_main1(0);
+        state.active_player = PlayerId::P1;
+        let wall = put_on_battlefield(&mut state, PlayerId::P1, "Wall of Roots");
+        let covenant = put_in_hand(&mut state, PlayerId::P0, "Fire Covenant");
+        fence_pool(&mut state, PlayerId::P0, &[ManaColor::B, ManaColor::R], 1);
+        step(&mut state, Action::CastSpell(covenant)).unwrap();
+        advance_until_decision(&mut state);
+        step(&mut state, Action::ChooseTarget(Target::Object(wall))).unwrap();
+        advance_until_decision(&mut state);
+        step(&mut state, Action::FinishEffectSelection).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.stack.last().unwrap().source, covenant);
+        assert_eq!(state.players[0].life, 19);
+        validate_restored_cast_receipts_v1(&mut serde_round_trip(&state)).unwrap();
+        (state, covenant)
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn cast_receipt_restore_refuses_life_payment_player_outside_the_game() {
+        let (mut state, covenant) = fire_covenant_with_life_paid_for_x();
+        let history = &mut state.engine.event_history;
+        let at = history
+            .iter()
+            .position(|event| {
+                matches!(event, CommittedEvent::CastLifeXPaidV1 { spell, .. } if *spell == covenant)
+            })
+            .unwrap();
+        let CommittedEvent::CastLifeXPaidV1 { player, .. } = &mut history[at] else {
+            unreachable!();
+        };
+        *player = PlayerId(2);
+        assert_restore_refuses_outside_value(&state, "player outside the game");
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn cast_receipt_restore_refuses_missing_object_on_life_payers_battlefield_list() {
+        let (mut state, _) = fire_covenant_with_life_paid_for_x();
+        let absent = ObjectId(u32::try_from(state.objects.len()).unwrap());
+        state.players[0].battlefield.push(absent);
+        assert_restore_refuses_outside_value(&state, "object outside the game");
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn cast_receipt_restore_refuses_missing_battlefield_object_after_dress_down_enters() {
+        let (mut state, _) = fire_covenant_with_life_paid_for_x();
+        let dress_down = put_in_hand(&mut state, PlayerId::P1, "Dress Down");
+        crate::event::propose_and_commit(
+            &mut state,
+            crate::event::ProposedEvent::zone_change(dress_down, Zone::Battlefield),
+        );
+        validate_restored_cast_receipts_v1(&mut serde_round_trip(&state)).unwrap();
+        let absent = ObjectId(u32::try_from(state.objects.len()).unwrap());
+        state.players[1].battlefield.push(absent);
+        assert_restore_refuses_outside_value(&state, "object outside the game");
+    }
+
     #[test]
     fn cast_receipt_restore_refuses_optional_cost_payer_outside_the_game() {
         let mut state = ready_game_in_main1(2);
