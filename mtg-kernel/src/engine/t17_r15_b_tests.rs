@@ -584,7 +584,12 @@ fn partial_collection_returns_the_removed_row_loan_and_names_its_source() {
                 assert_eq!(captures.len(), 2);
                 assert!(captures.iter().all(|trigger| trigger.source == tutelage));
             } else {
-                // A crossed collection hands no trigger back to its caller.
+                // A crossed collection settles at the held row's source
+                // before it returns, and hands no trigger back.
+                assert_eq!(
+                    branch.engine.halted,
+                    Some((UnsupportedMechanic::StepBoundExceeded, ctx.source))
+                );
                 assert!(captures.is_empty());
             }
         },
