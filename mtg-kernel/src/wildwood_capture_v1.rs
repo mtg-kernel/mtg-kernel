@@ -43,14 +43,13 @@ pub(crate) fn capture(
     observers: Vec<AbilitySourceContractV4>,
 ) -> usize {
     use crate::card_def::{CardType, Subtype};
-    use crate::state::Target;
     let CommittedEvent::PlusOneCountersAdded { object, .. } = event else {
         unreachable!("counter capture hook")
     };
     let record = CaptureV1 {
         event_index: state.engine.event_history.len() - 1,
         event: Box::new(event.clone()),
-        recipient: StackTargetContractV4::capture(state, Target::Object(*object)),
+        recipient: StackTargetContractV4::of_object(state, *object),
         recipient_face_down: state.objects.get(*object).v4.face_down_v1.is_some(),
         recipient_disguised: state
             .objects

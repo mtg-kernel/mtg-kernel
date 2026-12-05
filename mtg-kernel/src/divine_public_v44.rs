@@ -126,9 +126,9 @@ fn context_v44(
             .map(|c| target_ref_v44(state, c))
             .collect::<Result<Vec<_>, _>>()?;
         for reference in legal_choices {
-            let contract = crate::state::StackTargetContractV4::capture(
+            let contract = crate::state::StackTargetContractV4::of_object(
                 state,
-                Target::Object(crate::ids::ObjectId(reference.arena_id)),
+                crate::ids::ObjectId(reference.arena_id),
             );
             *reference = target_ref_v44(state, contract)?;
         }

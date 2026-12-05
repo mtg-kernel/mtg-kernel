@@ -6702,10 +6702,7 @@ fn triggers_from_events(
                         {
                             continue;
                         }
-                        let ward_target = crate::state::StackTargetContractV4::capture(
-                            state,
-                            crate::state::Target::Object(id),
-                        );
+                        let ward_target = crate::state::StackTargetContractV4::of_object(state, id);
                         new_triggers.push(PendingTrigger {
                             controller: obj.controller,
                             source: id,
@@ -6786,10 +6783,7 @@ fn triggers_from_events(
         }
         let controller = live.controller;
         for generic in crate::standard_statics_v1::granted_ward_generics(state, *target) {
-            let ward_target = crate::state::StackTargetContractV4::capture(
-                state,
-                crate::state::Target::Object(*target),
-            );
+            let ward_target = crate::state::StackTargetContractV4::of_object(state, *target);
             new_triggers.push(PendingTrigger {
                 controller,
                 source: *target,
@@ -6836,10 +6830,7 @@ fn triggers_from_events(
         }
         let controller = live.controller;
         for _ in 0..crate::eternal_lurrus_v1::granted_life_wards(state, *target) {
-            let ward_target = crate::state::StackTargetContractV4::capture(
-                state,
-                crate::state::Target::Object(*target),
-            );
+            let ward_target = crate::state::StackTargetContractV4::of_object(state, *target);
             new_triggers.push(PendingTrigger {
                 controller,
                 source: *target,

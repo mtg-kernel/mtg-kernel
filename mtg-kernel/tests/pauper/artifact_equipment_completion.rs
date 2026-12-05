@@ -564,7 +564,7 @@ fn unexpected_fangs_counters_are_permanent_lifelink_and_incarnation_bound() {
         "Voldaren Epicure",
         Zone::Battlefield,
     );
-    let old_contract = StackTargetContractV4::capture(&stale, Target::Object(target));
+    let old_contract = StackTargetContractV4::try_capture(&stale, Target::Object(target)).unwrap();
     event::propose_and_commit(
         &mut stale,
         ProposedEvent::zone_change(target, Zone::Graveyard),
@@ -675,7 +675,8 @@ fn attach_effect_rejects_a_stale_target_incarnation_without_mutation() {
         Zone::Battlefield,
     );
     let source_contract = AbilitySourceContractV4::capture(&state, equipment);
-    let target_contract = StackTargetContractV4::capture(&state, Target::Object(target));
+    let target_contract =
+        StackTargetContractV4::try_capture(&state, Target::Object(target)).unwrap();
     event::propose_and_commit(
         &mut state,
         ProposedEvent::zone_change(target, Zone::Graveyard),

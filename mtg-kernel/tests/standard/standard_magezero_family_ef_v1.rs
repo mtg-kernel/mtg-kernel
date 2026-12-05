@@ -3879,10 +3879,11 @@ fn aegis_controller_chooses_among_exiled_cards_at_resolution() {
         &state, aegis,
     ));
     ctx.targets = vec![Target::Object(channeler)];
-    ctx.target_contracts = vec![mtg_kernel::state::StackTargetContractV4::capture(
+    ctx.target_contracts = vec![mtg_kernel::state::StackTargetContractV4::try_capture(
         &state,
         Target::Object(channeler),
-    )];
+    )
+    .unwrap()];
     mtg_kernel::effect::execute(
         &mtg_kernel::effect::EffectOp::ExileTargetLinkedToSource {
             object: mtg_kernel::effect::ObjectRef::Target(0),

@@ -50,6 +50,9 @@ mod tests;
 #[cfg(test)]
 mod transcript;
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(crate) use tests::reanimated_glint_hawk_offer;
+
 pub(crate) use export::export_reveal_v4_from_journal;
 pub use export::{export_reveal_v4, export_v2, export_v3, ExportInputV1, InfosetV1};
 pub(crate) use export::{export_v1, ExportOptionsV1, MutantV1};

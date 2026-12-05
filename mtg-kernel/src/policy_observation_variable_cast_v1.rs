@@ -330,7 +330,11 @@ fn targets_context(
     }
     let legal_choices = legal
         .iter()
-        .map(|target| captured_target_ref(StackTargetContractV4::capture(state, *target)))
+        .map(|target| {
+            StackTargetContractV4::try_capture(state, *target)
+                .ok_or_else(|| RlContractError("a legal target records no source".into()))
+                .and_then(captured_target_ref)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let kicked = pending
         .kicked

@@ -192,6 +192,15 @@ pub(crate) fn owns_operation(state: &GameState) -> bool {
         && state.engine.graveyard_order_v1.runner.is_none()
 }
 
+pub(crate) fn pending_original(state: &GameState) -> Option<&GameState> {
+    state
+        .engine
+        .graveyard_order_v1
+        .pending
+        .as_ref()
+        .map(|pending| pending.original.as_ref())
+}
+
 pub(crate) fn paused(state: &GameState) -> bool {
     state
         .engine
@@ -1046,6 +1055,205 @@ mod tests {
         assert!(restored.engine.graveyard_order_v1.is_empty());
         assert_eq!(restored.objects.get(keep).zone, Zone::Battlefield);
         assert_eq!(restored.players[owner.index()].graveyard, [dying, lose]);
+    }
+
+    #[test]
+    fn cast_receipt_restore_accepts_a_spell_held_by_graveyard_order_replay() {
+        let owner = PlayerId::P0;
+        let mut state = ready(owner);
+        let first = put(&mut state, owner, "Birds of Paradise", Zone::Battlefield);
+        let second = put(&mut state, owner, "Wall of Roots", Zone::Battlefield);
+        let wrath = put(&mut state, owner, "Wrath of God", Zone::Hand);
+        state.players[owner.index()].mana_pool[crate::mana::ManaColor::W.pool_index()] = 4;
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&wrath)
+        ));
+        step(&mut state, Action::CastSpell(wrath)).unwrap();
+        for _ in 0..2 {
+            let decision = advance_until_decision(&mut state);
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { .. }),
+                "expected priority with Wrath on the stack, got {decision:?}"
+            );
+            step(&mut state, Action::Pass).unwrap();
+        }
+        let decision = advance_until_decision(&mut state);
+        assert!(
+            matches!(decision, Decision::ChooseEffectTargets { .. }),
+            "expected Wrath to suspend for graveyard order, got {decision:?}"
+        );
+        assert_eq!(state.objects.get(wrath).zone, Zone::Stack);
+        assert!(!state.stack.iter().any(|item| item.source == wrath));
+
+        let mut missing_receipt = state.clone();
+        let receipt_index = missing_receipt
+            .engine
+            .event_history
+            .iter()
+            .position(|event| {
+                matches!(event,
+                    CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == wrath
+                )
+            })
+            .unwrap();
+        missing_receipt.engine.event_history.remove(receipt_index);
+        let mut invalid =
+            serde_json::from_slice(&serde_json::to_vec(&missing_receipt).unwrap()).unwrap();
+        assert!(step(
+            &mut invalid,
+            Action::ChooseEffectTarget(Target::Object(second))
+        )
+        .unwrap_err()
+        .contains("lost its cast identity receipt"));
+        assert_eq!(invalid, missing_receipt);
+
+        let mut restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        pick_next(&mut restored, owner, &[first, second], second);
+        assert_eq!(restored.objects.get(wrath).zone, Zone::Graveyard);
+        assert_eq!(
+            restored.players[owner.index()].graveyard,
+            [second, first, wrath]
+        );
+    }
+
+    /// The serialized variant name of `event`, so the test also builds
+    /// against a build whose copy records have other fields.
+    fn event_name(event: &CommittedEvent) -> String {
+        serde_json::to_value(event)
+            .unwrap()
+            .as_object()
+            .and_then(|fields| fields.keys().next().cloned())
+            .unwrap_or_default()
+    }
+
+    /// A virtual copy of Wrath of God resolving its batch: the checkpoint
+    /// holds the copy's creation record, no row and no departure yet, while
+    /// the original operation still holds its row. That copy is detached,
+    /// not lost: the checkpoint restores and the copy then ceases. An
+    /// original operation without that row, or a creation naming another
+    /// stack incarnation, is refused; a checkpoint from before the copy
+    /// records restores as before.
+    #[test]
+    fn cast_receipt_restore_accepts_a_spell_copy_held_by_graveyard_order_replay() {
+        let owner = PlayerId::P0;
+        let mut state = ready(owner);
+        let first = put(&mut state, owner, "Birds of Paradise", Zone::Battlefield);
+        let second = put(&mut state, owner, "Wall of Roots", Zone::Battlefield);
+        let wrath = put(&mut state, owner, "Wrath of God", Zone::Hand);
+        state.players[owner.index()].mana_pool[crate::mana::ManaColor::W.pool_index()] = 4;
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&wrath)
+        ));
+        step(&mut state, Action::CastSpell(wrath)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let (copy, copy_row) = crate::engine::copy_spell_for(&mut state, wrath, owner).unwrap();
+        for _ in 0..2 {
+            let decision = advance_until_decision(&mut state);
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { .. }),
+                "expected priority with the copy on the stack, got {decision:?}"
+            );
+            step(&mut state, Action::Pass).unwrap();
+        }
+        let decision = advance_until_decision(&mut state);
+        assert!(
+            matches!(decision, Decision::ChooseEffectTargets { .. }),
+            "expected the copy to suspend for graveyard order, got {decision:?}"
+        );
+        assert_eq!(state.objects.get(copy).zone, Zone::Stack);
+        assert_eq!(
+            state
+                .stack
+                .iter()
+                .map(|item| item.source)
+                .collect::<Vec<_>>(),
+            [wrath]
+        );
+        let names = |state: &GameState| {
+            state
+                .engine
+                .event_history
+                .iter()
+                .map(event_name)
+                .filter(|name| name.starts_with("SpellCopy"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&state), ["SpellCopyCreatedV1"]);
+        let original = pending_original(&state).unwrap();
+        assert!(original
+            .stack
+            .iter()
+            .any(|item| item.source == copy && item.v4.stack_item_id == copy_row));
+
+        let round_trip = |state: &GameState| -> GameState {
+            serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+        };
+        let mut restored = round_trip(&state);
+        pick_next(&mut restored, owner, &[first, second], second);
+        assert_eq!(restored.players[owner.index()].graveyard, [second, first]);
+        assert_eq!(
+            restored
+                .stack
+                .iter()
+                .map(|item| item.source)
+                .collect::<Vec<_>>(),
+            [wrath]
+        );
+        assert_eq!(
+            names(&restored),
+            ["SpellCopyCreatedV1", "SpellCopyCeasedV1"]
+        );
+
+        let answer = Action::ChooseEffectTarget(Target::Object(second));
+        let mut lost = state.clone();
+        lost.engine
+            .graveyard_order_v1
+            .pending
+            .as_mut()
+            .unwrap()
+            .original
+            .stack
+            .retain(|item| item.source != copy);
+        let mut lost = round_trip(&lost);
+        assert!(step(&mut lost, answer.clone())
+            .unwrap_err()
+            .contains("lost its stack row"));
+
+        let mut moved = state.clone();
+        let history = &mut moved.engine.event_history;
+        let at = (0..history.len())
+            .find(|&at| event_name(history.get(at).unwrap()) == "SpellCopyCreatedV1")
+            .unwrap();
+        let mut creation = serde_json::to_value(history.remove(at)).unwrap();
+        let id = &mut creation["SpellCopyCreatedV1"]["stack_item_id"];
+        *id = serde_json::json!(id.as_u64().unwrap() + 100);
+        history.insert(at, serde_json::from_value(creation).unwrap());
+        let mut moved = round_trip(&moved);
+        assert!(step(&mut moved, answer)
+            .unwrap_err()
+            .contains("differs from its creation"));
+
+        // A build before the records reaches this checkpoint without the
+        // creation record, so its choice also counts one event fewer.
+        let mut legacy = state.clone();
+        let strip = |state: &mut GameState| {
+            let history = &mut state.engine.event_history;
+            let before = history.len();
+            history.retain(|event| !event_name(event).starts_with("SpellCopy"));
+            before - history.len()
+        };
+        assert_eq!(strip(&mut legacy), 1);
+        let pending = legacy.engine.graveyard_order_v1.pending.as_mut().unwrap();
+        assert_eq!(strip(pending.original.as_mut()), 1);
+        pending.choice.history_len -= 1;
+        let mut legacy = round_trip(&legacy);
+        pick_next(&mut legacy, owner, &[first, second], second);
+        assert_eq!(legacy.players[owner.index()].graveyard, [second, first]);
     }
 
     #[test]
