@@ -43424,15 +43424,20 @@ mod tests {
         crate::eternal_vintage_e7b_v1::e7b_state(&mut state).wrenn_emblems[0] = 1;
         let robbery = put_in_graveyard(&mut state, PlayerId::P0, "Highway Robbery");
         let land = put_in_hand(&mut state, PlayerId::P0, "Mountain");
+        // The engine automatically chooses a land if only one can pay for retrace.
+        let other_land = put_in_hand(&mut state, PlayerId::P0, "Plains");
         put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
-        state.players[0].mana_pool[ManaColor::R.pool_index()] = 2;
+        fence_pool(&mut state, PlayerId::P0, &[ManaColor::R], 1);
         step(&mut state, Action::CastSpell(robbery)).unwrap();
-        assert!(matches!(
-            advance_until_decision(&mut state),
-            Decision::ChooseCostTargets { candidates, .. } if candidates.contains(&land)
-        ));
+        let choice = advance_until_decision(&mut state);
+        assert!(
+            matches!(&choice, Decision::ChooseCostTargets { candidates, .. }
+                if candidates.contains(&land) && candidates.contains(&other_land)),
+            "{choice:?}"
+        );
         step(&mut state, Action::ChooseCostTarget(land)).unwrap();
         assert_highway_robbery_discard_offer(&mut state);
+        assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
         validate_restored_cast_receipts_v1(&mut serde_resolving_spell(&state, robbery)).unwrap();
 
         let absent = PlayerId(2);
