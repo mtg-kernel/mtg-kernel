@@ -1,8 +1,8 @@
 use super::{
-    check_stop_ledger, index_from_update_path, invalid, json_bytes, publish_bytes,
-    publish_fresh_bytes, published_update_indices, read_commit, read_json, record_process_death,
-    replace_bytes, sha256_hex, stop_paths, sync_directory, update_directories, HostLossPolicy,
-    RunConfig, StopRecord, TrainingDriverError,
+    check_sampled_commit, check_stop_ledger, index_from_update_path, invalid, json_bytes,
+    publish_bytes, publish_fresh_bytes, published_update_indices, read_commit, read_json,
+    record_process_death, replace_bytes, run_samples_pilot_path, sha256_hex, stop_paths,
+    sync_directory, update_directories, HostLossPolicy, RunConfig, StopRecord, TrainingDriverError,
 };
 #[path = "cube_training_manifest_v1.rs"]
 mod manifest;
@@ -175,6 +175,7 @@ pub(super) fn check_resume(
         }
         completed.insert(batch);
     }
+    let mut pending_commits = Vec::new();
     let mut abandoned: Option<(u64, PathBuf)> = None;
     let mut multiple_abandoned = false;
     for path in pending {
@@ -201,6 +202,7 @@ pub(super) fn check_resume(
             return Ok(None);
         }
         completed.insert(batch);
+        pending_commits.push(commit);
     }
     if !stops.is_empty() {
         if abandoned.is_some() {
@@ -251,6 +253,14 @@ pub(super) fn check_resume(
                 }
             }
         }
+    }
+    // Validate the committed prefix before the receipt or marker is written, so a
+    // refused resume never consumes its entry (D11.7 item 3: sampled commits pin
+    // pilot_path.json).
+    published_update_indices(root)?;
+    let sampled = run_samples_pilot_path(root)?;
+    for commit in &pending_commits {
+        check_sampled_commit(sampled, commit)?;
     }
     if receipt_path(root, proof.entry_seq).try_exists()? {
         return Err(invalid("resume entry was already used"));

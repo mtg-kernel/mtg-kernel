@@ -158,9 +158,12 @@ pub struct M5Sizing {
     pub k1_dose_step: u64,
 }
 
-/// The fields the launcher takes from `deck_signal_summary.Q8Sizing.to_record()`.
+/// `deck_signal_summary.Q8Sizing.to_record()`, every field required and typed.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Q8Record {
+    spread: String,
+    f_raw: String,
     f: String,
     b1_updates: u64,
     k1_updates: u64,
@@ -168,6 +171,29 @@ struct Q8Record {
     k2_updates: u64,
     b1_dose_step: u64,
     k1_dose_step: u64,
+    halt_share: String,
+    requires_spread_sign_off: bool,
+    requires_halt_authorization: bool,
+    marks: Q8Marks,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Q8Marks {
+    b1: CheckpointMarks,
+    k1: CheckpointMarks,
+    k2: CheckpointMarks,
+}
+
+/// An exact positive rational as Python's `str(Fraction)` writes it.
+fn is_positive_ratio_text(text: &str) -> bool {
+    let digits = |part: &str| {
+        !part.is_empty() && !part.starts_with('0') && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    match text.split_once('/') {
+        Some((p, q)) => digits(p) && digits(q) && q != "1",
+        None => digits(text),
+    }
 }
 
 fn parse_ratio(text: &str) -> Option<(u128, u128)> {
@@ -202,12 +228,15 @@ fn mark_steps(end: u64, step: u64) -> Vec<u64> {
 }
 
 impl M5Sizing {
-    /// Read the Gate 4 Q8 record and check every integer against its exact `f`.
-    pub fn from_q8_record(record: &Value) -> Result<Self, TrainingDriverError> {
+    /// Read the Gate 4 Q8 record. Every integer must match its exact `f`, the
+    /// sign-off flags must match the recorded spread and halt share, and the
+    /// recorded marks of all three phases must match the sizes. Returns the sizes
+    /// and whether the record needs the research lead's sign-off.
+    pub fn from_q8_record(record: &Value) -> Result<(Self, bool), TrainingDriverError> {
         let record: Q8Record = serde_json::from_value(record.clone())
             .map_err(|error| invalid(format!("invalid Q8 record: {error}")))?;
         let sizing = Self {
-            f: record.f,
+            f: record.f.clone(),
             b1_updates: record.b1_updates,
             k1_updates: record.k1_updates,
             switch_update: record.switch_update,
@@ -216,7 +245,37 @@ impl M5Sizing {
             k1_dose_step: record.k1_dose_step,
         };
         sizing.verify()?;
-        Ok(sizing)
+        // D11.4 case C: an undefined spread records its reason, sizes at the cap and
+        // needs sign-off. Case B: a defined spread records exact rationals.
+        let spread_consistent = if record.spread.starts_with("undefined: ") {
+            record.f_raw == record.spread && record.f == "4" && record.requires_spread_sign_off
+        } else {
+            is_positive_ratio_text(&record.spread)
+                && is_positive_ratio_text(&record.f_raw)
+                && !record.requires_spread_sign_off
+        };
+        // D11.4 case B2: halts above 5% of the 1,024 planned games need a decision.
+        let halts_over = match record.halt_share.as_str() {
+            "0" => Some(false),
+            share => parse_ratio(share)
+                .filter(|&(p, q)| q <= 1024 && 1024 % q == 0 && p <= q)
+                .map(|(p, q)| p * 20 > q),
+        };
+        if !spread_consistent || halts_over != Some(record.requires_halt_authorization) {
+            return Err(invalid(
+                "the Q8 record's sign-off flags differ from its spread or halt share",
+            ));
+        }
+        if record.marks.b1 != sizing.marks(M5Phase::B1)
+            || record.marks.k1 != sizing.marks(M5Phase::K1)
+            || record.marks.k2 != sizing.marks(M5Phase::K2)
+        {
+            return Err(invalid(
+                "the Q8 record's checkpoint marks differ from its sizes",
+            ));
+        }
+        let needs_sign_off = record.requires_spread_sign_off || record.requires_halt_authorization;
+        Ok((sizing, needs_sign_off))
     }
 
     /// D11.4 item 2: `f = clamp(f_raw, 0.5, 4.0)`, `U_B1 = ceil(128 f)`,
@@ -333,7 +392,13 @@ pub(super) fn validate_m5(config: &RunConfig) -> Result<(), TrainingDriverError>
         return Err(invalid("an M5 run.json never records a host"));
     }
     let Some(binding) = &config.m5 else {
-        return Ok(());
+        // Only driver fixtures open an M5 plan without its binding.
+        if config.unbound_m5_fixture {
+            return Ok(());
+        }
+        return Err(invalid(
+            "an M5 run needs its binding of build, pilot config, Q8 sizes and lineage",
+        ));
     };
     let (phase, lineage) = m5_run_phase(&config.run).ok_or_else(|| invalid("invalid M5 run id"))?;
     binding.sizing.verify()?;

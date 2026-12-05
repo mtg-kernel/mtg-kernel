@@ -621,6 +621,7 @@ fn uniform_pilot_lineage_is_refused_outside_shakedown() {
     let mut config = config(&temp.join("m5"), "b2", Segment::PickPhase, 1);
     config.label = "training".to_owned();
     config.namespace = "m5-train".to_owned();
+    config.unbound_m5_fixture = true;
     config.pilot = PilotSchedule {
         initial: PilotSelection::Checkpoint { pin: pilot_pin() },
         switch: None,
@@ -642,6 +643,7 @@ fn missing_gate_pin_pauses_before_touching_a_batch() {
     let mut config = config(&temp.join("k2"), "k2", Segment::BuilderOnly, 1);
     config.label = "training".to_owned();
     config.namespace = "m5-train".to_owned();
+    config.unbound_m5_fixture = true;
     config.pilot = PilotSchedule {
         initial: PilotSelection::Checkpoint { pin: pilot_pin() },
         switch: Some(PilotSwitch {
@@ -2550,7 +2552,7 @@ fn m5_l3_host_loss_replays_interrupted_batch_with_exact_checkpoint_and_straddlin
     }
 
     let make_m5_cfg = |root: &Path| {
-        let mut cfg = RunConfig::m5(
+        let mut cfg = RunConfig::m5_unbound_fixture(
             root,
             "b1",
             Segment::BuilderOnly,
@@ -2728,7 +2730,7 @@ fn m5_l3_host_loss_preserves_execution_zero_watchdog_and_enforces_hang_on_second
     let temp = TempTestDir::new("m5-l3-watchdog-distinct");
     let root = temp.join("b1");
     let make_cfg = || {
-        let mut cfg = RunConfig::m5(
+        let mut cfg = RunConfig::m5_unbound_fixture(
             &root,
             "b1",
             Segment::BuilderOnly,
@@ -2888,7 +2890,7 @@ fn m5_v3_null_attribution_worker_parity_and_fill_pod_tails_ordered_stop() {
 
     let run_with_workers = |name: &str, workers: usize| {
         let root = temp.join(name);
-        let mut cfg = RunConfig::m5(
+        let mut cfg = RunConfig::m5_unbound_fixture(
             &root,
             "b1",
             Segment::BuilderOnly,
@@ -2956,7 +2958,7 @@ fn m5_v3_null_attribution_worker_parity_and_fill_pod_tails_ordered_stop() {
         }
     }
     let uninst_root = temp.join("uninstrumented-r3");
-    let mut uninst_cfg = RunConfig::m5(
+    let mut uninst_cfg = RunConfig::m5_unbound_fixture(
         &uninst_root,
         "b1",
         Segment::BuilderOnly,
@@ -3069,7 +3071,7 @@ fn m5_v3_null_attribution_worker_parity_and_fill_pod_tails_ordered_stop() {
 
     let run_stop = |name: &str, fill_pod_tails: bool| {
         let root = temp.join(name);
-        let mut cfg = RunConfig::m5(
+        let mut cfg = RunConfig::m5_unbound_fixture(
             &root,
             "b1",
             Segment::BuilderOnly,
@@ -3193,7 +3195,7 @@ impl GamePilot for SampledPilot {
 }
 
 fn m5_store_config(root: &Path, updates: u64) -> RunConfig {
-    let mut cfg = RunConfig::m5(
+    let mut cfg = RunConfig::m5_unbound_fixture(
         root,
         "b1",
         Segment::BuilderOnly,
@@ -3501,6 +3503,7 @@ fn smoke_weights_never_seed_an_m5_lineage() {
     let mut config = config(&temp.join("m5"), "b2", Segment::PickPhase, 1);
     config.label = "m5".to_owned();
     config.namespace = "m5-train".to_owned();
+    config.unbound_m5_fixture = true;
     let lineage = vec![LineageSegment {
         segment: Segment::BuilderOnly,
         run: "smoke".to_owned(),
@@ -3521,4 +3524,73 @@ fn smoke_weights_never_seed_an_m5_lineage() {
         .expect("the smoke plan is fixed")
         .to_string()
         .contains("two uniform builder updates"));
+}
+
+#[test]
+fn m5_refused_resume_keeps_its_entry_for_a_retry() {
+    let temp = TempTestDir::new("m5-resume-retry");
+    let root = temp.join("b1");
+    m5_published_store(&root, 2);
+    // The batch reached a self-consistent commit that omits pilot_path.json.
+    let pending = root.join("pending/update-0001");
+    fs::create_dir_all(root.join("pending")).unwrap();
+    fs::rename(root.join("updates/update-0001"), &pending).unwrap();
+    let commit_bytes = fs::read(pending.join("commit.json")).unwrap();
+    let sample_bytes = fs::read(pending.join("pilot_path.json")).unwrap();
+    let mut commit = read_value(&pending.join("commit.json"));
+    commit["files"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pilot_path.json")
+        .expect("sampled commit pins pilot_path.json");
+    fs::write(
+        pending.join("commit.json"),
+        serde_json::to_vec_pretty(&commit).unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(pending.join("pilot_path.json")).unwrap();
+    fs::remove_file(root.join("pilot_path/update-0001.json")).unwrap();
+    fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+    let proof = m5_manifest_resume(&temp.join("retry.md"), "m5-train/b1", 2, M5_TEST_HOST);
+
+    // Refused before any receipt, marker or index is written.
+    let before = directory_bytes(&root);
+    let mut resume = m5_store_config(&root, 2);
+    resume.resume = Some(proof.clone());
+    let error = TrainingDriver::open(resume, model_rows(), 1234)
+        .err()
+        .expect("a sampled commit must pin pilot_path.json");
+    assert!(
+        error.to_string().contains("lacks pilot_path.json"),
+        "{error}"
+    );
+    assert_eq!(directory_bytes(&root), before);
+
+    // Once the batch is repaired, the same proof still authorizes the resume.
+    fs::write(pending.join("commit.json"), &commit_bytes).unwrap();
+    fs::write(pending.join("pilot_path.json"), &sample_bytes).unwrap();
+    let mut retry = m5_store_config(&root, 2);
+    retry.resume = Some(proof);
+    let resumed = TrainingDriver::open(retry, model_rows(), 1234).expect("retry");
+    assert_eq!(resumed.next_update(), 2);
+}
+
+#[test]
+fn m5_plan_without_binding_is_refused() {
+    let temp = TempTestDir::new("m5-unbound");
+    let config = RunConfig::m5(
+        temp.join("b1"),
+        "b1",
+        Segment::BuilderOnly,
+        1,
+        PilotSchedule {
+            initial: PilotSelection::Checkpoint { pin: pilot_pin() },
+            switch: None,
+        },
+    );
+    let error = TrainingDriver::open(config, model_rows(), 1234)
+        .err()
+        .expect("a library caller cannot open an unbound M5 plan");
+    assert!(error.to_string().contains("needs its binding"), "{error}");
+    assert!(!temp.join("b1/run.json").exists());
 }

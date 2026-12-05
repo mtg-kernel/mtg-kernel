@@ -1,8 +1,8 @@
 //! M5 admission for `m5-prepare`, `m5-run` and the D15 `m4-smoke` (D11.2, D11.4,
 //! D11.5, D11.6; lead rulings 1 to 3 of 2026-12-05).
 //!
-//! INPUTS.json holds `host` (the host running this process; it reaches only the
-//! timing sidecar), the D15 pins `cube_table`, `cube_list`, `ordered_pool`,
+//! The runtime host is this machine's own name (`hostname`), never an input
+//! (ruling 3); it reaches only the timing sidecar. INPUTS.json holds the D15 pins `cube_table`, `cube_list`, `ordered_pool`,
 //! `card_database`, `fence` and `read_plan`, `card_index_sha256`,
 //! `initial_state_sha256`, `manifest` (`M5-MANIFEST.md`) with
 //! `manifest_prefix_sha256`, and `build_record`. M5 runs also give `pilot_config`
@@ -24,12 +24,13 @@
 //!   `lead_authorization` with `note_path` and `note_sha256`.
 //! - `restart` (D11.5 item 4): `lineage`, `signature_line`, `note_path`,
 //!   `note_sha256`, `initial_state_sha256`, and optionally
-//!   `initial_checkpoint_sha256` and the lineage's own `q8`.
+//!   `initial_checkpoint_sha256`, the lineage's own `q8`, and `host`, a
+//!   same-platform replacement host for a planned move.
 //!
 //! As D0 requires of restart entries, a signature or sign-off line authorizes
-//! only if it begins "Research lead," and appears verbatim in the note at
-//! `note_path` (relative to the manifest's directory), whose sha256 is
-//! `note_sha256`. A planned host move uses a restart lineage; a resume entry
+//! only if it begins "Research lead,", is not a pending placeholder, and equals a
+//! complete line of the note at `note_path` (relative to the manifest's
+//! directory), whose sha256 is `note_sha256`. A planned host move uses a restart lineage; a resume entry
 //! naming a replacement host only recovers an unrecorded exit.
 //! - `training_run`: `run_id` `m5-train/<run>`, `tripwire` and `run.json` in `files`.
 //! - `resume`: as D0's, plus `host` (ruling 3).
@@ -60,7 +61,6 @@ const LEAD_SIGNATURE: &str = "Research lead,";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct M5Inputs {
-    host: String,
     cube_table: Pinned,
     cube_list: Pinned,
     ordered_pool: Pinned,
@@ -100,6 +100,8 @@ pub(super) struct Admitted {
     launcher_sha256: String,
     profile: String,
     pinned_host: String,
+    /// Ruling 3: this machine's own name, read from the operating system.
+    machine_host: String,
     /// Signed notes are named relative to the manifest's directory.
     manifest_dir: PathBuf,
 }
@@ -125,12 +127,27 @@ fn unique<'a>(
     Ok(first)
 }
 
-/// D0's restart rule: `entry[line_field]` begins "Research lead," and appears
-/// verbatim in the note at `note_path`, whose sha256 equals `note_sha256`.
+/// Ruling 3: the executing machine's own name, never a value carried by inputs.
+pub(super) fn machine_host() -> ResultBox<String> {
+    let output = std::process::Command::new("hostname").output()?;
+    let name = String::from_utf8(output.stdout)?.trim().to_owned();
+    if !output.status.success() || name.is_empty() {
+        return Err("cannot read this machine's host name".into());
+    }
+    Ok(name)
+}
+
+/// D0's restart rule: `entry[line_field]` begins "Research lead,", is not a
+/// pending placeholder, and equals a complete line of the note at `note_path`,
+/// whose sha256 equals `note_sha256`.
 fn check_lead_signature(entry: &Value, line_field: &str, manifest_dir: &Path) -> ResultBox<()> {
     let line = entry[line_field]
         .as_str()
-        .filter(|line| line.starts_with(LEAD_SIGNATURE))
+        .filter(|line| {
+            line.starts_with(LEAD_SIGNATURE)
+                && !line[LEAD_SIGNATURE.len()..].trim().is_empty()
+                && !line.to_ascii_lowercase().contains("pending")
+        })
         .ok_or_else(|| format!("{line_field} lacks the research lead's signature line"))?;
     let note = entry["note_path"]
         .as_str()
@@ -143,8 +160,11 @@ fn check_lead_signature(entry: &Value, line_field: &str, manifest_dir: &Path) ->
     if sha256_hex(&bytes) != pin {
         return Err("the signed note's sha256 differs from its entry".into());
     }
-    if !std::str::from_utf8(&bytes)?.contains(line) {
-        return Err("the signature line does not appear in its signed note".into());
+    if !std::str::from_utf8(&bytes)?
+        .lines()
+        .any(|note_line| note_line.trim_end_matches('\r') == line)
+    {
+        return Err("the signature line is not a complete line of its signed note".into());
     }
     Ok(())
 }
@@ -158,9 +178,6 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
     // D11.2 [LA5]: M5 runs on x86-64 until a pinned arm64 byte check admits a Mac.
     if env::consts::ARCH != "x86_64" {
         return Err("M5 runs on x86-64 hosts (D11.2, LA5)".into());
-    }
-    if inputs.host.trim().is_empty() {
-        return Err("host must be supplied".into());
     }
     let build: BuildRecord = serde_json::from_slice(&inputs.build_record.read()?)?;
     if build.schema != BUILD_RECORD_SCHEMA
@@ -224,6 +241,7 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
         launcher_sha256,
         profile: build.profile,
         pinned_host,
+        machine_host: machine_host()?,
         manifest_dir: inputs
             .manifest
             .path
@@ -287,13 +305,11 @@ fn lineage_plan(
         .ok_or("M5-MANIFEST.md has no Gate 4 Q8 record")?;
     // D11.4 cases B2 and C: a flagged record needs the lead's launch authorization.
     let q8 = |entry: &Value| -> ResultBox<M5Sizing> {
-        let record = &entry["q8"];
-        if record["requires_spread_sign_off"] == true
-            || record["requires_halt_authorization"] == true
-        {
+        let (sizing, needs_sign_off) = M5Sizing::from_q8_record(&entry["q8"])?;
+        if needs_sign_off {
             check_lead_signature(entry, "lead_authorization", &admitted.manifest_dir)?;
         }
-        Ok(M5Sizing::from_q8_record(record)?)
+        Ok(sizing)
     };
     if lineage == 1 {
         let state = sizing["initial_state_sha256"]
@@ -313,10 +329,36 @@ fn lineage_plan(
     let state = restart["initial_state_sha256"]
         .as_str()
         .ok_or("the restart entry lacks its checkpoint-0 state")?;
-    let checkpoint = restart["initial_checkpoint_sha256"]
-        .as_str()
-        .map(str::to_owned);
+    // A present pin must be a sha256; it never falls back to fresh genesis.
+    let checkpoint = match restart.get("initial_checkpoint_sha256") {
+        None => None,
+        Some(pin) => Some(
+            pin.as_str()
+                .filter(|pin| lower_hex(pin, 64))
+                .ok_or("the restart entry's initial_checkpoint_sha256 is not a sha256")?
+                .to_owned(),
+        ),
+    };
     Ok((plan, state.to_owned(), checkpoint))
+}
+
+/// Ruling 3: the host a lineage runs on without a resume entry. Lineage 1 runs on
+/// the build entry's host; a signed restart entry may name a same-platform
+/// replacement host for a planned move.
+pub(super) fn lineage_host(admitted: &Admitted, lineage: u64) -> ResultBox<String> {
+    if lineage > 1 {
+        let restart = unique(&admitted.entries, "restart", |e| e["lineage"] == lineage)?
+            .ok_or_else(|| format!("restart lineage {lineage} has no restart entry"))?;
+        check_lead_signature(restart, "signature_line", &admitted.manifest_dir)?;
+        if let Some(host) = restart.get("host") {
+            return Ok(host
+                .as_str()
+                .filter(|host| !host.trim().is_empty())
+                .ok_or("the restart entry's host is not a host name")?
+                .to_owned());
+        }
+    }
+    Ok(admitted.pinned_host.clone())
 }
 
 pub(super) fn config(
@@ -350,7 +392,7 @@ pub(super) fn config(
     };
     let mut cfg = RunConfig::m5_admitted(args.root.join(run), run, pin, binding, baseline)?;
     cfg.workers = args.threads;
-    cfg.runtime_host = Some(inputs.host.clone());
+    cfg.runtime_host = Some(admitted.machine_host.clone());
     cfg.build_profile = Some(admitted.profile.clone());
     cfg.open_intent = open_intent;
     set_pins(&mut cfg, inputs, admitted);
@@ -430,9 +472,13 @@ pub(super) fn execute(
             "K2 waits for the certified gate pin (Gate 5); this launcher admits B1 and K1".into(),
         );
     }
-    // Ruling 3: without a resume entry naming another host, M5 runs on the pinned host.
-    if args.resume.is_none() && inputs.host != admitted.pinned_host {
-        return Err("a replacement host needs a lead resume entry that names it".into());
+    // Ruling 3: without a resume entry (whose host the driver checks), the run is on
+    // its lineage's authorized host, compared with this machine's own name.
+    if args.resume.is_none() && admitted.machine_host != lineage_host(&admitted, lineage)? {
+        return Err(
+            "this machine is not the lineage's authorized host; a move needs a signed restart or resume entry"
+                .into(),
+        );
     }
     let intent = if args.prepare {
         OpenIntent::PrepareFresh
@@ -573,12 +619,12 @@ fn smoke(
     {
         return Err("the smoke takes no pilot, census, checkpoint or resume".into());
     }
-    if inputs.host != admitted.pinned_host {
+    if admitted.machine_host != admitted.pinned_host {
         return Err("the smoke runs on the build entry's host".into());
     }
     let mut cfg = RunConfig::m4_smoke(args.root.join(&args.run), args.run.as_str());
     cfg.workers = args.threads;
-    cfg.runtime_host = Some(inputs.host.clone());
+    cfg.runtime_host = Some(admitted.machine_host.clone());
     cfg.build_profile = Some(admitted.profile.clone());
     cfg.open_intent = OpenIntent::PrepareFresh;
     set_pins(&mut cfg, inputs, &admitted);

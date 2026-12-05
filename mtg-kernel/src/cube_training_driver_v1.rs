@@ -480,6 +480,11 @@ pub struct RunConfig {
     /// sidecar. An M5 resume entry must name it; it never enters `run.json`.
     #[serde(skip)]
     pub runtime_host: Option<String>,
+    /// Set only by [`RunConfig::m5_unbound_fixture`]: driver fixtures may open an
+    /// `m5-train` plan without its binding. Never set by a launcher.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub unbound_m5_fixture: bool,
 }
 
 impl RunConfig {
@@ -575,6 +580,7 @@ impl RunConfig {
             pod_record_version: PodRecordVersion::V2,
             m5: None,
             runtime_host: None,
+            unbound_m5_fixture: false,
         }
     }
 
@@ -597,6 +603,21 @@ impl RunConfig {
         cfg.pilot_sample_denom = 16;
         cfg.pod_record_version = PodRecordVersion::V3;
         cfg.marks = CheckpointMarks::default();
+        cfg
+    }
+
+    /// Driver fixtures only: [`RunConfig::m5`] with permission to open without an
+    /// M5 binding. Every launcher plan carries its binding.
+    #[doc(hidden)]
+    pub fn m5_unbound_fixture(
+        root: impl Into<PathBuf>,
+        run: impl Into<String>,
+        segment: Segment,
+        updates: u64,
+        pilot: PilotSchedule,
+    ) -> Self {
+        let mut cfg = Self::m5(root, run, segment, updates, pilot);
+        cfg.unbound_m5_fixture = true;
         cfg
     }
 
@@ -1124,6 +1145,8 @@ fn update_name(update: u64) -> String {
     format!("update-{update:04}")
 }
 
+/// Directory sync is a no-op on Windows, which has no portable handle for it, so
+/// power-loss durability of a rename there rests on the filesystem.
 fn sync_directory(path: &Path) -> Result<(), TrainingDriverError> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
@@ -1679,11 +1702,8 @@ fn recover(root: &Path, replay_uncommitted_batch: Option<u64>) -> Result<(), Tra
         fs::remove_dir_all(&directory)?;
         sync_directory(&pending)?;
     }
-    for entry in fs::read_dir(&updates)? {
-        let directory = entry?.path();
-        if !directory.is_dir() {
-            continue;
-        }
+    // Sorted, so repair writes happen in the same order on every platform.
+    for directory in update_directories(&updates)? {
         let update = index_from_update_path(&directory)?;
         restore_update_league_snapshot(root, &directory)?;
         restore_update_pilot_path(root, &directory, update)?;
@@ -2080,6 +2100,20 @@ impl TrainingDriver {
             return Err(invalid(
                 "archived initial checkpoint is not an untrained builder checkpoint 0",
             ));
+        }
+        // D11.5 item 4: an M5 restart starts from an earlier M5 lineage's B1
+        // checkpoint 0, never from a smoke or other namespace's checkpoint.
+        if config.namespace == M5_NAMESPACE {
+            let earlier = match (m5_run_phase(&source_checkpoint.run), &config.m5) {
+                (Some((M5Phase::B1, source)), Some(binding)) => source < binding.lineage,
+                (Some((M5Phase::B1, _)), None) => config.unbound_m5_fixture,
+                _ => false,
+            };
+            if !earlier {
+                return Err(invalid(
+                    "an M5 restart's checkpoint 0 must come from an earlier M5 b<n> lineage",
+                ));
+            }
         }
         if source_checkpoint.card_index_sha256 != config.pins.card_index
             || source_checkpoint.cube_table_sha256 != config.pins.cube_table
