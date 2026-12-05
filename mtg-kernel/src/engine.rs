@@ -2577,7 +2577,10 @@ fn copies_itself_on_the_stack_v1(card_def: u16) -> bool {
 /// with nothing recorded between them (a triggered copy of the root, then a
 /// chain copy after discarding nothing).
 fn printing_copies_itself_resolving_v1(card_def: u16) -> bool {
-    let effect = (crate::card_def::CARD_DEFS[usize::from(card_def)].spell_effect)();
+    let Some(def) = crate::card_def::CARD_DEFS.get(usize::from(card_def)) else {
+        return false;
+    };
+    let effect = (def.spell_effect)();
     effect == Some(crate::eternal_cube_c1b_v1::chain_of_smog())
         || effect == Some(crate::eternal_vintage_e7b_v1::chain_of_vapor())
 }
@@ -2639,8 +2642,9 @@ fn target_spec_may_name_spell_v1(spec: TargetSpec) -> bool {
 
 /// Whether any form of a spell with this printing can target a spell.
 fn printing_may_target_spell_v1(card_def: u16) -> bool {
-    printing_target_specs_v1(&crate::card_def::CARD_DEFS[usize::from(card_def)])
-        .any(target_spec_may_name_spell_v1)
+    crate::card_def::CARD_DEFS
+        .get(usize::from(card_def))
+        .is_some_and(|def| printing_target_specs_v1(def).any(target_spec_may_name_spell_v1))
 }
 
 /// Whether the history records each spell a spell with this printing
@@ -2649,8 +2653,11 @@ fn printing_may_target_spell_v1(card_def: u16) -> bool {
 /// a stack-object target is a stack item, which is never recorded.
 fn printing_spell_targets_recorded_v1(card_def: u16) -> bool {
     cfg!(feature = "standard-magezero-fixtures")
-        && printing_target_specs_v1(&crate::card_def::CARD_DEFS[usize::from(card_def)])
-            .all(|spec| spec != TargetSpec::StackObject)
+        && crate::card_def::CARD_DEFS
+            .get(usize::from(card_def))
+            .is_none_or(|def| {
+                printing_target_specs_v1(def).all(|spec| spec != TargetSpec::StackObject)
+            })
 }
 
 /// Whether control of a spell with this printing can change while it is on
@@ -2705,6 +2712,13 @@ fn spell_copy_origin_chain(
             .objects
             .try_get(origin.parent)
             .ok_or("spell copy parent object no longer exists")?;
+        // Every printing below may index the card table: refuse one outside it.
+        if [child_card_def, origin.parent_card_def, parent.card_def]
+            .into_iter()
+            .any(|printing| usize::from(printing) >= card_def::CARD_DEFS.len())
+        {
+            return Err("spell copy ancestry names a printing outside the card table".into());
+        }
         if !origin.parent_was_copy {
             spell_copy_parent_cast_v1(state, origin)?;
         }
@@ -7101,6 +7115,11 @@ fn optional_cost_resume_matches_v1(
     resume: OptionalCostSpellResumeV1<'_>,
     instruction: Option<&EffectOp>,
 ) -> bool {
+    // A recorded payer outside the game pays nothing: refuse before any
+    // per-player read.
+    if payer.index() >= state.players.len() {
+        return false;
+    }
     let Some(EffectOp::MayPayCostThen {
         discard,
         sacrifice_lands,

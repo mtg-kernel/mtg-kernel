@@ -266,7 +266,10 @@ fn validate_snapshot_types_full(
     for (id, object) in nodes {
         *replay.objects.get_mut(id) = object.clone();
         if object.zone == Zone::Battlefield {
-            replay.players[object.controller.index()]
+            replay
+                .players
+                .get_mut(object.controller.index())
+                .ok_or("source-type snapshot names a controller outside the game")?
                 .battlefield
                 .push(id);
         }
@@ -366,7 +369,9 @@ pub(crate) fn current_types(state: &GameState, object: ObjectId) -> Result<Sourc
             return Err("copy lost immutable source-type projection".into());
         }
     }
-    let def = &CARD_DEFS[usize::from(live.card_def)];
+    let def = CARD_DEFS
+        .get(usize::from(live.card_def))
+        .ok_or("source printing is outside the card table")?;
     if let Some(pending) = state
         .engine
         .pending_cast
@@ -447,7 +452,12 @@ pub(crate) fn validate_retained_spell_types(
     if !enabled() {
         return Ok(());
     }
-    let expected = spell_types(&CARD_DEFS[usize::from(source.card_def)], source.cast_method)?;
+    let expected = spell_types(
+        CARD_DEFS
+            .get(usize::from(source.card_def))
+            .ok_or("retained spell printing is outside the card table")?,
+        source.cast_method,
+    )?;
     if let Some(origin) = source.spell_copy_origin {
         let object = state
             .objects
