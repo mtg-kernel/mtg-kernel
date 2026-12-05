@@ -583,6 +583,9 @@ fn partial_collection_returns_the_removed_row_loan_and_names_its_source() {
             if crossed_v1(branch).is_ok() {
                 assert_eq!(captures.len(), 2);
                 assert!(captures.iter().all(|trigger| trigger.source == tutelage));
+            } else {
+                // A crossed collection hands no trigger back to its caller.
+                assert!(captures.is_empty());
             }
         },
         |event| matches!(event, CommittedEvent::SphinxsTutelageCollectedV1 { .. }),
