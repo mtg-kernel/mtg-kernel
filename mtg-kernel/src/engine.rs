@@ -1421,6 +1421,9 @@ pub enum DiscardResume {
     },
     /// Native 514.1 discard, before the ending-turn owner expires 514.2 effects.
     TimeStopCleanupV1,
+    /// The resumed spell has already departed. Its terminal discard and the
+    /// following trigger checkpoint still belong to that spell.
+    FinishResumedSpellDiscard { source: ObjectId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -19183,6 +19186,7 @@ fn validate_pending_discard_preflight_v1(
         DiscardResume::TimeStopCleanupV1 => unreachable!("validated native end-turn discard"),
         DiscardResume::None
         | DiscardResume::FinishSpellResolution { .. }
+        | DiscardResume::FinishResumedSpellDiscard { .. }
         | DiscardResume::FinishOptionalCost { .. } => Ok(()),
     }
 }
@@ -19513,7 +19517,8 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
     };
     let discard_crossed = match pending_discard.resume {
         DiscardResume::FinishActivation { source, .. }
-        | DiscardResume::FinishSpellResolution { source, .. } => {
+        | DiscardResume::FinishSpellResolution { source, .. }
+        | DiscardResume::FinishResumedSpellDiscard { source } => {
             step_bound_v1::with_processing_source_v1(state, source, discard);
             stop_crossed_at_v1(state, source)
         }
@@ -19553,6 +19558,10 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
         }
         DiscardResume::TimeStopCleanupV1 => unreachable!("owned native end-turn discard"),
         DiscardResume::None => collect_and_queue_triggers(state),
+        DiscardResume::FinishResumedSpellDiscard { source } => {
+            step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
+            stop_crossed_at_v1(state, source);
+        }
         DiscardResume::FinishAbilityResolution { stack_item_id } => {
             #[cfg(feature = "standard-magezero-fixtures")]
             if crate::standard_cards_v1::stage_queued_discard(state, stack_item_id) {
@@ -20079,6 +20088,7 @@ fn resume_owned_pending_effect(state: &mut GameState) -> Option<Decision> {
         }
     }
 
+    let had_pending_discard = state.engine.pending_discard.is_some();
     let resuming_kaito = kaito_owner.is_some();
     let progress = if let Some(owner) = edict_owner {
         effect::blasphemous_edict_v1::resume(state, owner)
@@ -20205,6 +20215,18 @@ fn resume_owned_pending_effect(state: &mut GameState) -> Option<Decision> {
                 }
             }
             reset_priority(state);
+            if !had_pending_discard && item.kind == StackItemKind::Spell {
+                if let Some(pending) = state
+                    .engine
+                    .pending_discard
+                    .as_mut()
+                    .filter(|pending| pending.resume == DiscardResume::None)
+                {
+                    pending.resume = DiscardResume::FinishResumedSpellDiscard {
+                        source: item.source,
+                    };
+                }
+            }
         }
         Ok(effect::ResumableProgress::Suspended) => {
             #[cfg(test)]

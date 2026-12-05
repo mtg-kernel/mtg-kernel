@@ -2747,6 +2747,7 @@ fn validate_same_turn_discard_conservation(state: &GameState) -> Result<(), Stri
                         crate::engine::DiscardResume::None
                             | crate::engine::DiscardResume::FinishAbilityResolution { .. }
                             | crate::engine::DiscardResume::FinishEffectContinuation { .. }
+                            | crate::engine::DiscardResume::FinishResumedSpellDiscard { .. }
                     )
             })
             .map_or(0usize, |p| p.count as usize);
