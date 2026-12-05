@@ -9,6 +9,41 @@ use std::process::{Command, Output, Stdio};
 
 const MANIFEST_PATH: &str =
     "LANES/lead/reviews/cube-briefs-20261122/decl-20261124/d0/SHAKEDOWN-MANIFEST.md";
+/// Lead ruling 1: `M5-MANIFEST.md` sits beside D11 and uses D0's entry format.
+const M5_MANIFEST_PATH: &str =
+    "LANES/lead/reviews/cube-briefs-20261122/decl-20261124/d11/M5-MANIFEST.md";
+
+/// Which append-only records manifest authorizes a resume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecordsManifest {
+    /// D0.3b's `SHAKEDOWN-MANIFEST.md`, opened by entry 1 `d0_signed`.
+    Shakedown,
+    /// D11's `M5-MANIFEST.md`, opened by entry 1 `d11_signed`.
+    M5,
+}
+
+impl RecordsManifest {
+    fn file_name(self) -> &'static str {
+        match self {
+            Self::Shakedown => "SHAKEDOWN-MANIFEST.md",
+            Self::M5 => "M5-MANIFEST.md",
+        }
+    }
+
+    fn repository_path(self) -> &'static str {
+        match self {
+            Self::Shakedown => MANIFEST_PATH,
+            Self::M5 => M5_MANIFEST_PATH,
+        }
+    }
+
+    fn first_kind(self) -> &'static str {
+        match self {
+            Self::Shakedown => "d0_signed",
+            Self::M5 => "d11_signed",
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct CommonEntry {
@@ -25,6 +60,10 @@ pub(super) struct ResumeFields {
     pub(super) host_loss_evidence: String,
     pub(super) last_published_update: u64,
     pub(super) resume_batch: u64,
+    /// Lead ruling 3: an M5 resume entry names the host that resumes, either the
+    /// pinned host after a new boot or claim, or a same-platform replacement.
+    #[serde(default)]
+    pub(super) host: Option<String>,
 }
 
 pub(super) struct EntryProof {
@@ -33,6 +72,7 @@ pub(super) struct EntryProof {
     entry_one: Range<usize>,
     seq: u64,
     lead_branch: String,
+    records: RecordsManifest,
     pub(super) resume: ResumeFields,
 }
 
@@ -46,6 +86,7 @@ struct Section<'a> {
 pub(super) fn read_resume_entry(
     manifest: &[u8],
     seq: u64,
+    records: RecordsManifest,
 ) -> Result<EntryProof, TrainingDriverError> {
     let entries = parse_entries(manifest)?;
     let first = &entries[0];
@@ -59,8 +100,11 @@ pub(super) fn read_resume_entry(
     struct D0Signed {
         lead_branch: String,
     }
-    if first.common.kind != "d0_signed" {
-        return Err(invalid("manifest entry 1 must be d0_signed"));
+    if first.common.kind != records.first_kind() {
+        return Err(invalid(format!(
+            "manifest entry 1 must be {}",
+            records.first_kind()
+        )));
     }
     let D0Signed { lead_branch } = decode_entry(first.body)?;
     if lead_branch.is_empty()
@@ -77,6 +121,7 @@ pub(super) fn read_resume_entry(
         entry_one: first.range.clone(),
         seq,
         lead_branch,
+        records,
         resume: decode_entry(selected.body)?,
     })
 }
@@ -203,10 +248,11 @@ pub(super) fn verify_entry_commit(
     manifest: &[u8],
     entry: &EntryProof,
 ) -> Result<(), TrainingDriverError> {
-    if manifest_path.file_name().and_then(|name| name.to_str()) != Some("SHAKEDOWN-MANIFEST.md") {
-        return Err(invalid(
-            "resume must use the fixed SHAKEDOWN-MANIFEST.md path",
-        ));
+    if manifest_path.file_name().and_then(|name| name.to_str()) != Some(entry.records.file_name()) {
+        return Err(invalid(format!(
+            "resume must use the fixed {} path",
+            entry.records.file_name()
+        )));
     }
     let top = git(repository, &["rev-parse", "--show-toplevel"])?;
     let top = std::str::from_utf8(&top).map_err(|_| invalid("invalid records repository root"))?;
@@ -217,7 +263,7 @@ pub(super) fn verify_entry_commit(
         .strip_prefix(canonical_root)
         .map_err(|_| invalid("resume manifest is outside the records repository"))?;
     let relative = git_path(relative)?;
-    if relative != MANIFEST_PATH {
+    if relative != entry.records.repository_path() {
         return Err(invalid(
             "resume manifest is not at its fixed repository path",
         ));

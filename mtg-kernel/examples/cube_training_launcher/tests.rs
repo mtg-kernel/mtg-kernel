@@ -991,3 +991,598 @@ fn restart_run_ids_parse_and_prepare_after_stopped_b1() {
     assert!(err.contains("completed builder segment"), "{err}");
     assert!(!root.0.join("k2/run.json").exists());
 }
+
+// ---------------------------------------------------------------------------
+// M5 admission (D11; lead rulings 1 to 3). These refuse before any game.
+
+const M5_Q8_S_0_09: &str = r#"{"spread":"3242591731706757/36028797018963968","f_raw":"324518553658426726783156020576256/262860028463325629238805986426225","f":"324518553658426726783156020576256/262860028463325629238805986426225","b1_updates":159,"k1_updates":317,"switch_update":476,"k2_updates":256,"b1_dose_step":40,"k1_dose_step":80,"halt_share":"0","requires_spread_sign_off":false,"requires_halt_authorization":false}"#;
+
+fn m5_p1() -> PilotPin {
+    use mtg_kernel::cube_pilot_adapter_v1::D9DecodingMode;
+    PilotPin {
+        checkpoint_sha256: "11".repeat(32),
+        after_state_sha256: "22".repeat(32),
+        card_database_sha256: format!("{KERNEL_CARDDB_HASH:016x}"),
+        table_sha256: "44".repeat(32),
+        training_math: "portable-math-v1".to_owned(),
+        source_binary_sha256: "55".repeat(32),
+        decoding: D9DecodingMode::SampleTemp1Wide.as_str().to_owned(),
+    }
+}
+
+fn m5_pilot_config_bytes(pin: PilotPin, keep_offset: f32) -> Vec<u8> {
+    use mtg_kernel::cube_pilot_adapter_v1::{D9DecodingMode, D9PilotConfig};
+    let config =
+        D9PilotConfig::for_compiled_kernel(pin, D9DecodingMode::SampleTemp1Wide, keep_offset);
+    mtg_kernel::cube_read_plan_v1::to_canonical_compact_json(&config)
+        .unwrap()
+        .into_bytes()
+}
+
+/// Gate 2 evidence for a confirming census of `build` with `games` drafted games.
+fn m5_baseline(root: &Path, build: &Value, fence: &Value, run: &str, games: u64) -> Value {
+    let summary = json!({"games":games,"completed":games,"halted":0,"stop_kinds":[],"cards":[],"order_errors":[],"stop_kind_mismatches":[],
+        "tripwire":{"schema":"mtg-kernel-census-b-eligible/v2","games":games,"cards":[]}});
+    // Distinct file names keep every fixture's evidence intact.
+    let tag = format!("{run}-{games}-{}", &build.as_str().unwrap()[..8]);
+    let summary = write_pin(
+        root,
+        &format!("m5-summary-{tag}"),
+        summary.to_string().as_bytes(),
+    );
+    let auth = write_pin(
+        root,
+        &format!("m5-authorization-{tag}"),
+        b"Research lead, fixture authorization",
+    );
+    let mut pin = json!({"run":run,"build_sha256":build,"fence_sha256":fence,"summary_sha256":summary["sha256"],"authorization_sha256":auth["sha256"]});
+    let manifest = write_pin(
+        root,
+        &format!("m5-census-manifest-{tag}"),
+        pin.to_string().as_bytes(),
+    );
+    pin["manifest_sha256"] = manifest["sha256"].clone();
+    json!({"pin":pin,"summary":summary["path"],"manifest":manifest["path"],"authorization":auth["path"]})
+}
+
+/// The M5 manifest through Gate 4, with `census` overriding the census entry fields.
+fn m5_manifest(spec: &Value, census: Value, initial_state: &str) -> String {
+    let mut manifest = "# M5 manifest\n\n".to_owned();
+    append_entry(
+        &mut manifest,
+        1,
+        "d11_signed",
+        json!({"lead_branch":"lead"}),
+    );
+    let record = &spec["build_record"]["sha256"];
+    append_entry(
+        &mut manifest,
+        2,
+        "m5_build",
+        json!({"build_record_sha256":record,"host":"fixture-host",
+            "platform":format!("{}-{}", env::consts::ARCH, env::consts::OS),
+            "files":{"build-record.json":record}}),
+    );
+    let mut entry = json!({"census":spec["baseline"]["pin"],"scope":"drafted","drafted_blocks":15,
+        "drafted_games":200004,"accepted":true});
+    for (key, value) in census.as_object().unwrap() {
+        entry[key] = value.clone();
+    }
+    append_entry(&mut manifest, 3, "m5_census", entry);
+    append_entry(
+        &mut manifest,
+        4,
+        "m5_pilot",
+        json!({"role":"p1","pin":m5_p1(),"config_sha256":spec["pilot_config"]["sha256"]}),
+    );
+    let q8: Value = serde_json::from_str(M5_Q8_S_0_09).unwrap();
+    append_entry(
+        &mut manifest,
+        5,
+        "m5_sizing",
+        json!({"q8":q8,"initial_state_sha256":initial_state}),
+    );
+    manifest
+}
+
+fn m5_write_manifest(root: &Path, spec: &mut Value, census: Value, initial_state: &str) {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let manifest = m5_manifest(spec, census, initial_state);
+    let name = format!("M5-MANIFEST-{}.md", SEQ.fetch_add(1, Ordering::Relaxed));
+    spec["manifest"] = write_pin(root, &name, manifest.as_bytes());
+    spec["manifest_prefix_sha256"] = spec["manifest"]["sha256"].clone();
+    spec["initial_state_sha256"] = json!(initial_state);
+}
+
+fn m5_args(root: &Path, stage: &str, run: &str) -> Args {
+    let argv = [
+        stage.to_owned(),
+        root.display().to_string(),
+        run.to_owned(),
+        root.join("m5-inputs").display().to_string(),
+        "--threads".into(),
+        "1".into(),
+    ];
+    Args::parse(&argv).unwrap()
+}
+
+fn m5_genesis(args: &Args, spec: &Value) -> String {
+    let inputs: m5::M5Inputs = serde_json::from_value(spec.clone()).unwrap();
+    let admitted = m5::admit(&inputs).unwrap();
+    let config = m5::config(args, &inputs, &admitted, "b1", OpenIntent::PrepareFresh).unwrap();
+    let init = seed(&[
+        SeedPart::Str("m5-train"),
+        SeedPart::Str("pod"),
+        SeedPart::Str("i1"),
+        SeedPart::Int(0),
+    ])
+    .unwrap();
+    let inputs_rows = TablePins {
+        cube_table: &inputs_pinned(spec, "cube_table"),
+        cube_list: &inputs_pinned(spec, "cube_list"),
+        ordered_pool: &inputs_pinned(spec, "ordered_pool"),
+        card_database: &inputs_pinned(spec, "card_database"),
+        fence: &inputs_pinned(spec, "fence"),
+        read_plan: &inputs_pinned(spec, "read_plan"),
+        card_index_sha256: spec["card_index_sha256"].as_str().unwrap(),
+    }
+    .load()
+    .unwrap()
+    .rows;
+    TrainingDriver::initial_state_sha256(&config, &inputs_rows, init).unwrap()
+}
+
+fn inputs_pinned(spec: &Value, key: &str) -> Pinned {
+    serde_json::from_value(spec[key].clone()).unwrap()
+}
+
+/// A complete M5 b1 admission fixture at s = 0.09 with its true genesis digest.
+fn m5_fixture(root: &Path) -> (Args, Value) {
+    let (_, d8, _) = fixture(root);
+    let build = json!({"schema":"mtg-kernel-m5-build-record/v1","source_commit":"ab".repeat(20),
+        "crate_tree":"cd".repeat(20),"profile":"test","fence_sha256":d8["fence"]["sha256"],
+        "executables":{"training_launcher":d8["binary_sha256"]}});
+    let build_record = write_pin(root, "build-record.json", build.to_string().as_bytes());
+    let pilot_config = write_pin(root, "p1-config.json", &m5_pilot_config_bytes(m5_p1(), 0.0));
+    let baseline = m5_baseline(
+        root,
+        &build_record["sha256"],
+        &d8["fence"]["sha256"],
+        "census-b-r1",
+        200_004,
+    );
+    let mut spec = json!({
+        "host":"fixture-host",
+        "cube_table":d8["cube_table"],"cube_list":d8["cube_list"],"ordered_pool":d8["ordered_pool"],
+        "card_database":d8["card_database"],"fence":d8["fence"],"read_plan":d8["read_plan"],
+        "card_index_sha256":d8["card_index_sha256"],
+        "build_record":build_record,"pilot_config":pilot_config,"baseline":baseline,
+    });
+    let args = m5_args(root, "m5-prepare", "b1");
+    // The genesis digest does not depend on the pinned initial-state label.
+    m5_write_manifest(root, &mut spec, json!({}), &"00".repeat(32));
+    let genesis = m5_genesis(&args, &spec);
+    m5_write_manifest(root, &mut spec, json!({}), &genesis);
+    (args, spec)
+}
+
+fn m5_launch(args: &Args, spec: &Value) -> ResultBox<Vec<Value>> {
+    fs::write(&args.inputs, spec.to_string())?;
+    let mut receipts = Vec::new();
+    m5::launch(args, &Fixture, |receipt| {
+        receipts.push(receipt);
+        Ok(())
+    })?;
+    Ok(receipts)
+}
+
+#[test]
+fn m5_run_ids_reserve_k2_and_never_name_a_k1_restart() {
+    use mtg_kernel::cube_training_driver_v1::{m5_run_id, m5_run_phase, M5Phase};
+    assert_eq!(m5_run_phase("b1"), Some((M5Phase::B1, 1)));
+    assert_eq!(m5_run_phase("b2"), Some((M5Phase::B1, 2)));
+    assert_eq!(m5_run_phase("k1"), Some((M5Phase::K1, 1)));
+    assert_eq!(m5_run_phase("k1r2"), Some((M5Phase::K1, 2)));
+    assert_eq!(m5_run_phase("k2"), Some((M5Phase::K2, 1)));
+    assert_eq!(m5_run_phase("k2r3"), Some((M5Phase::K2, 3)));
+    for bad in [
+        "", "b", "b0", "b01", "k", "k0", "k3", "k1r", "k1r1", "k1r02", "k2r1", "k12", "k1x2", "x1",
+    ] {
+        assert_eq!(m5_run_phase(bad), None, "{bad}");
+    }
+    // D11.5 item 1: the K1 restart of lineage 2 is k1r2; k2 is never a K1 restart.
+    assert_eq!(m5_run_id(M5Phase::K1, 2), "k1r2");
+    assert_ne!(
+        m5_run_phase("k2").map(|(phase, _)| phase),
+        Some(M5Phase::K1)
+    );
+    // D8 keeps its own grammar, where k2 is the second pick phase.
+    assert_eq!(parse_training_run("k2"), Some((Segment::PickPhase, 2)));
+    assert!(Args::parse(&[
+        "m5-prepare".into(),
+        "root".into(),
+        "k1r2".into(),
+        "inputs".into(),
+        "--threads".into(),
+        "1".into()
+    ])
+    .is_ok());
+    assert!(Args::parse(&[
+        "prepare".into(),
+        "root".into(),
+        "k1r2".into(),
+        "inputs".into(),
+        "--threads".into(),
+        "1".into()
+    ])
+    .is_err());
+    // M5 refuses the D8 runtime flags: no tail filling, no uniform transport.
+    for flag in ["--fill-pod-tails", "--typed-uniform-pilot"] {
+        assert!(Args::parse(&[
+            "m5-run".into(),
+            "root".into(),
+            "b1".into(),
+            "inputs".into(),
+            "--threads".into(),
+            "1".into(),
+            flag.into()
+        ])
+        .is_err());
+    }
+
+    // k2 is admitted only as K2, which waits for Gate 5.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k2"), &spec).unwrap_err();
+    assert!(error.to_string().contains("Gate 5"), "{error}");
+    assert!(!root.0.join("k2").exists());
+}
+
+#[test]
+fn m5_genesis_is_seeded_in_the_m5_namespace() {
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let m5_state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    // D11.5 item 1: seed(["m5-train","pod","i1",0]), not D8's shakedown-pods seed.
+    assert_ne!(
+        m5_state,
+        "90cff6d7f7c58ad606c71d14274457a2cbe2836e2113e192d8012eec9fd2016f"
+    );
+    let mut shakedown_seed = spec.clone();
+    m5_write_manifest(
+        &root.0,
+        &mut shakedown_seed,
+        json!({}),
+        "90cff6d7f7c58ad606c71d14274457a2cbe2836e2113e192d8012eec9fd2016f",
+    );
+    let error = m5_launch(&args, &shakedown_seed).unwrap_err();
+    assert!(
+        error.to_string().contains("state sha256 mismatch"),
+        "{error}"
+    );
+    assert!(!root.0.join("b1").exists());
+
+    fs::write(&args.inputs, spec.to_string()).unwrap();
+    let mut spec = spec;
+    m5_write_manifest(&root.0, &mut spec, json!({}), &m5_state);
+    let prepared = m5_launch(&args, &spec).unwrap().pop().unwrap();
+    assert_eq!(prepared["status"], "prepared");
+    assert_eq!(prepared["run_id"], "m5-train/b1");
+    assert_eq!(prepared["checkpoint_state_sha256"], json!(m5_state));
+    assert_eq!(prepared["tripwire"]["mode"], "full");
+    let stored: Value =
+        serde_json::from_slice(&fs::read(root.0.join("b1/initial/checkpoint.json")).unwrap())
+            .unwrap();
+    assert_eq!(stored["state_sha256"], json!(m5_state));
+}
+
+#[test]
+fn m5_admission_pins_the_binding_marks_and_no_host() {
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let prepared = m5_launch(&args, &spec).unwrap().pop().unwrap();
+    let run: Value =
+        serde_json::from_slice(&fs::read(root.0.join("b1/run.json")).unwrap()).unwrap();
+    assert_eq!(
+        prepared["run_json_sha256"],
+        pinned(&root.0.join("b1/run.json"))["sha256"]
+    );
+    // Ruling 3: no host in run.json; ruling 2: P1's config digest is bound.
+    assert!(run.get("host").is_none());
+    assert_eq!(run["namespace"], "m5-train");
+    assert_eq!(run["label"], "m5");
+    assert_eq!(run["update_range"], json!([0, 159]));
+    assert_eq!(run["pod_record_version"], "v3");
+    assert_eq!(run["pilot_sample_denom"], 16);
+    assert_eq!(run["host_loss_policy"], "replay_interrupted_batch");
+    assert_eq!(run["tripwire"]["mode"], "full");
+    assert_eq!(run["tripwire"]["baseline"]["run"], "census-b-r1");
+    assert_eq!(
+        run["m5"]["pilot_config_sha256"],
+        spec["pilot_config"]["sha256"]
+    );
+    assert_eq!(
+        run["m5"]["build_record_sha256"],
+        spec["build_record"]["sha256"]
+    );
+    assert_eq!(run["m5"]["sizing"]["switch_update"], 476);
+    assert_eq!(run["pilot"]["initial"]["pin"], json!(m5_p1()));
+    // P4: marks from the Q8 record at s = 0.09, off the 16-update league grid.
+    assert_eq!(run["marks"]["dose_reads"], json!([40, 80, 120, 159]));
+    assert_eq!(run["marks"]["owner_views"], json!([159]));
+    let config: RunConfig = serde_json::from_value(run).unwrap();
+    for checkpoint in [40, 120] {
+        assert!(
+            mtg_kernel::cube_training_driver_v1::pin_reasons(&config, checkpoint)
+                .contains(&mtg_kernel::cube_training_driver_v1::CheckpointPinReason::DoseRead)
+        );
+    }
+    let k1 = m5::config(
+        &m5_args(&root.0, "m5-prepare", "k1"),
+        &serde_json::from_value(spec.clone()).unwrap(),
+        &m5::admit(&serde_json::from_value(spec.clone()).unwrap()).unwrap(),
+        "k1",
+        OpenIntent::PrepareFresh,
+    )
+    .unwrap();
+    assert_eq!(k1.update_range, [0, 317]);
+    assert_eq!(k1.marks.dose_reads, vec![80, 160, 240, 317]);
+    assert_eq!(k1.marks.owner_views, vec![158, 317]);
+    assert_eq!(k1.marks.read_candidates, vec![317]);
+    let reasons = mtg_kernel::cube_training_driver_v1::pin_reasons(&k1, 158);
+    assert!(reasons.contains(&mtg_kernel::cube_training_driver_v1::CheckpointPinReason::OwnerView));
+
+    // K1 cannot prepare before b1 completes.
+    let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k1"), &spec).unwrap_err();
+    assert!(error.to_string().contains("missing b1 entry"), "{error}");
+    assert!(!root.0.join("k1").exists());
+}
+
+#[test]
+fn m5_prepare_refuses_a_wrong_prefix_host_or_override() {
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let mut wrong_prefix = spec.clone();
+    wrong_prefix["manifest_prefix_sha256"] = json!("0".repeat(64));
+    assert!(m5_launch(&args, &wrong_prefix)
+        .unwrap_err()
+        .to_string()
+        .contains("exact manifest prefix"));
+    // Ruling 3: another host needs a resume entry that names it.
+    let mut other_host = spec.clone();
+    other_host["host"] = json!("replacement-host");
+    assert!(m5_launch(&args, &other_host)
+        .unwrap_err()
+        .to_string()
+        .contains("replacement host"));
+    // No input overrides v3, sampling, L3 or tail filling.
+    for (key, value) in [
+        ("pod_record_version", json!("v2")),
+        ("pilot_sample_denom", json!(0)),
+        ("host_loss_policy", json!("abandon_touched_batch")),
+        ("fill_pod_tails", json!(true)),
+    ] {
+        let mut overridden = spec.clone();
+        overridden[key] = value;
+        assert!(m5_launch(&args, &overridden).is_err(), "{key}");
+    }
+    // Ruling 2: the London keep offset is exactly +0.0; negative zero is refused.
+    let mut negative_zero = spec.clone();
+    negative_zero["pilot_config"] = write_pin(
+        &root.0,
+        "p1-config-negative-zero.json",
+        &m5_pilot_config_bytes(m5_p1(), -0.0),
+    );
+    assert!(m5_launch(&args, &negative_zero)
+        .unwrap_err()
+        .to_string()
+        .contains("London keep offset"));
+    assert!(!root.0.join("b1").exists());
+}
+
+#[test]
+fn m5_census_must_be_complete_current_and_drafted() {
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let refuse = |spec: &Value, needle: &str| {
+        let error = m5_launch(&args, spec).unwrap_err().to_string();
+        assert!(error.contains(needle), "{needle}: {error}");
+        assert!(!root.0.join("b1").exists());
+    };
+    // Incomplete: 14 drafted blocks, or a summary short of 200,004 games.
+    let mut short_blocks = spec.clone();
+    m5_write_manifest(
+        &root.0,
+        &mut short_blocks,
+        json!({"drafted_blocks":14}),
+        &state,
+    );
+    refuse(&short_blocks, "incomplete");
+    let mut short_summary = spec.clone();
+    short_summary["baseline"] = m5_baseline(
+        &root.0,
+        &spec["build_record"]["sha256"],
+        &spec["fence"]["sha256"],
+        "census-b-r1",
+        199_999,
+    );
+    m5_write_manifest(&root.0, &mut short_summary, json!({}), &state);
+    refuse(&short_summary, "incomplete");
+    // Dealt: never a drafted-pod tripwire baseline.
+    let mut dealt = spec.clone();
+    m5_write_manifest(&root.0, &mut dealt, json!({"scope":"dealt"}), &state);
+    refuse(&dealt, "dealt");
+    // Stale: a census of an earlier build record.
+    let mut stale = spec.clone();
+    stale["baseline"] = m5_baseline(
+        &root.0,
+        &json!("ee".repeat(32)),
+        &spec["fence"]["sha256"],
+        "census-b-r1",
+        200_004,
+    );
+    m5_write_manifest(&root.0, &mut stale, json!({}), &state);
+    refuse(&stale, "stale");
+    // Unauthorized: evidence the manifest does not name.
+    let mut unlisted = spec.clone();
+    unlisted["baseline"] = m5_baseline(
+        &root.0,
+        &spec["build_record"]["sha256"],
+        &spec["fence"]["sha256"],
+        "census-b-r2",
+        200_004,
+    );
+    refuse(&unlisted, "does not authorize");
+    // The fixture itself is admitted.
+    assert!(m5_launch(&args, &spec).is_ok());
+}
+
+#[test]
+fn m5_smoke_weights_never_seed_an_m5_restart_lineage() {
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    // D15's isolated two-update uniform smoke.
+    let mut smoke_spec = spec.clone();
+    for key in ["pilot_config", "baseline"] {
+        smoke_spec.as_object_mut().unwrap().remove(key);
+    }
+    let smoke_args = m5_args(&root.0, "m4-smoke", "smoke");
+    let receipts = m5_launch(&smoke_args, &smoke_spec).unwrap();
+    let end = receipts.last().unwrap();
+    assert_eq!(end["status"], "complete");
+    assert_eq!(end["run_id"], "m4-smoke/smoke");
+    assert_eq!(end["checkpoint"], 2);
+    let smoke_run: Value =
+        serde_json::from_slice(&fs::read(root.0.join("smoke/run.json")).unwrap()).unwrap();
+    assert_eq!(smoke_run["namespace"], "m4-smoke");
+    assert!(smoke_run.get("m5").is_none());
+
+    // A restart entry naming the smoke's checkpoint cannot seed lineage 2.
+    let checkpoint = root.0.join("smoke/updates/update-0001/checkpoint.json");
+    let checkpoint_pin = pinned(&checkpoint);
+    let state: Value = serde_json::from_slice(&fs::read(&checkpoint).unwrap()).unwrap();
+    let state = state["state_sha256"].as_str().unwrap().to_owned();
+    let mut restart = spec.clone();
+    let mut manifest = m5_manifest(
+        &restart,
+        json!({}),
+        spec["initial_state_sha256"].as_str().unwrap(),
+    );
+    append_entry(
+        &mut manifest,
+        6,
+        "restart",
+        json!({"lineage":2,"signature_line":"Research lead, fixture restart",
+            "initial_state_sha256":state,"initial_checkpoint_sha256":checkpoint_pin["sha256"]}),
+    );
+    restart["manifest"] = write_pin(&root.0, "M5-MANIFEST-restart.md", manifest.as_bytes());
+    restart["manifest_prefix_sha256"] = restart["manifest"]["sha256"].clone();
+    restart["initial_state_sha256"] = json!(state);
+    restart["initial_checkpoint"] = checkpoint_pin;
+    assert!(m5_launch(&m5_args(&root.0, "m5-prepare", "b2"), &restart).is_err());
+    assert!(!root.0.join("b2/run.json").exists());
+}
+
+fn execute_with(
+    args: &Args,
+    spec: &Value,
+    adjust: impl FnOnce(&mut RunConfig),
+) -> ResultBox<Vec<Value>> {
+    fs::write(&args.inputs, spec.to_string())?;
+    let inputs: Inputs = serde_json::from_slice(&fs::read(&args.inputs)?)?;
+    let data = inputs.load()?;
+    let mut config = inputs.config(args, &data)?;
+    adjust(&mut config);
+    let mut receipts = Vec::new();
+    assert!(execute(args, &inputs, data, config, &Fixture, |r| {
+        receipts.push(r);
+        Ok(())
+    })?);
+    Ok(receipts)
+}
+
+#[test]
+fn k1_rebuilds_the_builder_plan_from_its_verified_run_json() {
+    // A5: b1's run.json records a plan the inputs would not rebuild, as M5's Q8
+    // marks are. K1 opens b1 with the verified recorded plan.
+    let root = Scratch::new();
+    let (mut args, mut spec, _) = fixture(&root.0);
+    let plan = |config: &mut RunConfig| {
+        config.update_range = [0, 1];
+        config.marks.dose_reads = vec![1];
+        config.marks.owner_views = vec![1];
+    };
+    let prepared = execute_with(&args, &spec, plan).unwrap();
+    append_training(&mut spec, 5, &prepared[0]);
+    args.prepare = false;
+    let builder_end = execute_with(&args, &spec, plan).unwrap().pop().unwrap();
+    assert_eq!(builder_end["status"], "complete");
+
+    args.prepare = true;
+    args.run = "k1".into();
+    spec["manifest_prefix_sha256"] = spec["manifest"]["sha256"].clone();
+    let pick = run_with_updates(&args, &spec, 2).unwrap();
+    assert_eq!(pick[0]["status"], "prepared");
+    let record: Value =
+        serde_json::from_slice(&fs::read(root.0.join("k1/run.json")).unwrap()).unwrap();
+    assert_eq!(
+        record["boundary"]["builder_final_state_sha256"],
+        builder_end["checkpoint_state_sha256"]
+    );
+}
+
+#[test]
+fn restart_pick_phase_uses_the_restarted_builders_length() {
+    // A4: the restart path (b<n> to its pick phase) with unequal segment lengths.
+    let root = Scratch::new();
+    let (mut args, mut spec, _) = fixture(&root.0);
+    fs::write(&args.inputs, spec.to_string()).unwrap();
+    assert!(launch(&args).unwrap());
+    let b1_init_pin = pinned(&root.0.join("b1/initial/checkpoint.json"));
+    let b1_run_pin = pinned(&root.0.join("b1/run.json"))["sha256"].clone();
+    let mut manifest = fs::read_to_string(root.0.join("manifest")).unwrap();
+    append_entry(
+        &mut manifest,
+        5,
+        "training_run",
+        json!({"run_id":"shakedown-pods/b1","tripwire":{"mode":"q9"},"files":{"b1/run.json":b1_run_pin}}),
+    );
+    append_entry(
+        &mut manifest,
+        6,
+        "stop",
+        json!({"run_id":"shakedown-pods/b1","stop_kind":"tripwire"}),
+    );
+    spec["manifest"] = write_pin(&root.0, "manifest", manifest.as_bytes());
+    spec["manifest_prefix_sha256"] = spec["manifest"]["sha256"].clone();
+    spec["initial_checkpoint"] = b1_init_pin;
+
+    args.run = "b2".into();
+    let one = |config: &mut RunConfig| config.update_range = [0, 1];
+    let prepared = execute_with(&args, &spec, one).unwrap();
+    append_training(&mut spec, 7, &prepared[0]);
+    args.prepare = false;
+    let builder_end = execute_with(&args, &spec, one).unwrap().pop().unwrap();
+    assert_eq!(builder_end["status"], "complete");
+    assert_eq!(builder_end["checkpoint"], 1);
+
+    args.prepare = true;
+    args.run = "k2".into();
+    spec["manifest_prefix_sha256"] = spec["manifest"]["sha256"].clone();
+    let pick = run_with_updates(&args, &spec, 2).unwrap();
+    assert_eq!(pick[0]["status"], "prepared");
+    let record: Value =
+        serde_json::from_slice(&fs::read(root.0.join("k2/run.json")).unwrap()).unwrap();
+    assert_eq!(record["update_range"], json!([0, 2]));
+    assert_eq!(record["boundary"]["builder_run"], "b2");
+    assert_eq!(
+        record["boundary"]["builder_final_state_sha256"],
+        builder_end["checkpoint_state_sha256"]
+    );
+    append_training(&mut spec, 8, &pick[0]);
+    args.prepare = false;
+    let pick_end = run_with_updates(&args, &spec, 2).unwrap().pop().unwrap();
+    assert_eq!(pick_end["status"], "complete");
+    assert_eq!(pick_end["checkpoint"], 2);
+}

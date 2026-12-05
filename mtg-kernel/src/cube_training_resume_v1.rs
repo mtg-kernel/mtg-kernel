@@ -6,7 +6,7 @@ use super::{
 };
 #[path = "cube_training_manifest_v1.rs"]
 mod manifest;
-use manifest::{read_resume_entry, verify_entry_commit};
+use manifest::{read_resume_entry, verify_entry_commit, RecordsManifest};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -79,16 +79,22 @@ pub(super) struct ResumeReceipt {
 impl ResumeAuthorization {
     fn verify(
         &self,
-        run_id: &str,
+        config: &RunConfig,
         next_batch: u64,
         previous: Option<ResumeReceipt>,
     ) -> Result<ResumeReceipt, TrainingDriverError> {
+        let run_id = format!("{}/{}", config.namespace, config.run);
+        let records = if config.namespace == super::M5_NAMESPACE {
+            RecordsManifest::M5
+        } else {
+            RecordsManifest::Shakedown
+        };
         let manifest = fs::read(&self.manifest)?;
         let digest = sha256_hex(&manifest);
         if digest != self.manifest_sha256 {
             return Err(invalid("resume manifest sha256 differs from the D0.3b pin"));
         }
-        let entry = read_resume_entry(&manifest, self.entry_seq)?;
+        let entry = read_resume_entry(&manifest, self.entry_seq, records)?;
         if let Some(previous) = previous {
             if entry.start < previous.manifest_len
                 || sha256_hex(&manifest[..previous.manifest_len]) != previous.manifest_sha256
@@ -107,6 +113,15 @@ impl ResumeAuthorization {
             return Err(invalid(
                 "resume entry differs from the run or next untouched batch",
             ));
+        }
+        // Lead ruling 3: the entry names the resuming host, which must be the host
+        // this process records in its timing sidecar. A shakedown entry names none.
+        let named = entry.resume.host.as_deref();
+        if (records == RecordsManifest::M5
+            && (named.is_none_or(|host| host.trim().is_empty())
+                || named != config.runtime_host.as_deref()))
+        {
+            return Err(invalid("resume entry does not name this process's host"));
         }
         verify_entry_commit(&self.records_repository, &self.manifest, &manifest, &entry)?;
         Ok(ResumeReceipt {
@@ -127,6 +142,14 @@ pub(super) fn check_resume(
     let root = &config.root;
     let marker = root.join(RUNNER_MARKER);
     let stops = stop_paths(root)?;
+    // D11.6 item 4: L3 never replays past a stop. Under L3 a resume entry offered
+    // for a stopped run is refused before any recovery, ledger or index write.
+    let refuse_proof_over_stop = config.resume.is_some()
+        && config.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch;
+    let stopped = || invalid("a resume entry cannot reopen a run whose batch holds a stop record");
+    if refuse_proof_over_stop && !stops.is_empty() {
+        return Err(stopped());
+    }
     if stops
         .iter()
         .any(|path| read_json::<StopRecord>(path).is_ok_and(|stop| stop.kind == "process_death"))
@@ -144,6 +167,9 @@ pub(super) fn check_resume(
     for path in update_directories(&root.join("updates"))? {
         let batch = index_from_update_path(&path)?;
         if path.join("stop.json").exists() {
+            if refuse_proof_over_stop {
+                return Err(stopped());
+            }
             // Recovery verifies and mirrors the committed stop before refusing.
             return Ok(None);
         }
@@ -154,6 +180,13 @@ pub(super) fn check_resume(
     for path in pending {
         let batch = index_from_update_path(&path)?;
         let Some(commit) = read_commit(&path, batch, false)? else {
+            // L3 replays only uncommitted work: a commit.json that fails validation
+            // is damage, never an interrupted batch (L3 publishes it atomically).
+            if saved_policy_replays(root)? && path.join("commit.json").try_exists()? {
+                return Err(invalid(
+                    "an unfinished batch holds a damaged commit.json; replay refused",
+                ));
+            }
             if abandoned.is_some() {
                 multiple_abandoned = true;
             } else {
@@ -162,6 +195,9 @@ pub(super) fn check_resume(
             continue;
         };
         if commit.files.contains_key("stop.json") {
+            if refuse_proof_over_stop {
+                return Err(stopped());
+            }
             return Ok(None);
         }
         completed.insert(batch);
@@ -224,8 +260,15 @@ pub(super) fn check_resume(
     } else {
         None
     };
-    let run_id = format!("{}/{}", config.namespace, config.run);
-    proof.verify(&run_id, next, previous).map(Some)
+    proof.verify(config, next, previous).map(Some)
+}
+
+fn saved_policy_replays(root: &Path) -> Result<bool, TrainingDriverError> {
+    let path = root.join("run.json");
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    Ok(read_json::<RunConfig>(&path)?.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch)
 }
 
 /// The file survives a process exit which cannot run the driver's cleanup.

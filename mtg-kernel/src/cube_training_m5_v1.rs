@@ -1,0 +1,366 @@
+//! M5 run binding: run IDs, Q8 sizes, checkpoint marks and the build, pilot and
+//! census pins fixed in `run.json` (D11.2 item 5, D11.4, D11.5, D11.8; lead
+//! rulings 1 to 3 of 2026-12-05).
+
+use super::{
+    invalid, CensusBaselinePin, CheckpointMarks, HostLossPolicy, PilotPin, PilotSchedule,
+    RunConfig, Segment, TrainingDriverError, TripwireMode,
+};
+use crate::cube_pilot_adapter_v1::D9PilotConfig;
+use crate::cube_pod_runner_v1::{is_sha256_hex, PodRecordVersion};
+use crate::cube_read_plan_v1::{sha256_hex, to_canonical_compact_json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// D11.5 item 1: the M5 training namespace.
+pub const M5_NAMESPACE: &str = "m5-train";
+pub const M5_LABEL: &str = "m5";
+/// D11.7 item 3: logical-ID sampling denominator.
+pub const M5_PILOT_SAMPLE_DENOM: u64 = 16;
+/// D11.4 item 2: `U_K2 = 256` updates.
+pub const M5_K2_UPDATES: u64 = 256;
+/// D11.2 Gate 1 item 3: the isolated D15 uniform smoke, whose weights are discarded.
+pub const M4_SMOKE_NAMESPACE: &str = "m4-smoke";
+pub const M4_SMOKE_LABEL: &str = "smoke";
+/// 32 pods at 16 pods per update.
+pub const M4_SMOKE_UPDATES: u64 = 2;
+
+/// Ruling 2: check a `D9PilotConfig` file against its manifest `PilotPin` and
+/// return the digest every run and read binding carries. The file must be the
+/// canonical compact JSON of the struct, so its sha256 is the config hash. M3 fixes
+/// the London keep offset at positive zero: bits `0x00000000`, never negative zero.
+pub fn m5_pilot_config_sha256(bytes: &[u8], pin: &PilotPin) -> Result<String, TrainingDriverError> {
+    let config: D9PilotConfig = serde_json::from_slice(bytes)
+        .map_err(|error| invalid(format!("invalid D9PilotConfig: {error}")))?;
+    config.validate()?;
+    if config.london_keep_offset_bits != 0 {
+        return Err(invalid(
+            "the London keep offset must be exactly +0.0 (bits 0x00000000)",
+        ));
+    }
+    if &config.pin != pin {
+        return Err(invalid(
+            "D9PilotConfig pin differs from the manifest PilotPin",
+        ));
+    }
+    if to_canonical_compact_json(&config)?.as_bytes() != bytes {
+        return Err(invalid("D9PilotConfig is not canonical compact JSON"));
+    }
+    Ok(sha256_hex(bytes))
+}
+
+impl RunConfig {
+    /// D11.2 Gate 1 item 3: the labelled two-update uniform smoke on the frozen D15
+    /// pins, in its own namespace. Every `m5-train` run refuses its weights, since
+    /// their lineage holds a uniform-pilot segment.
+    pub fn m4_smoke(root: impl Into<std::path::PathBuf>, run: impl Into<String>) -> Self {
+        let mut cfg = Self::m5(
+            root,
+            run,
+            Segment::BuilderOnly,
+            M4_SMOKE_UPDATES,
+            PilotSchedule::uniform(),
+        );
+        cfg.label = M4_SMOKE_LABEL.to_owned();
+        cfg.namespace = M4_SMOKE_NAMESPACE.to_owned();
+        // D11.7 item 3 samples M5 training updates and reads. The smoke is neither,
+        // so it keeps v3 records without the sampled sidecar.
+        cfg.pilot_sample_denom = 0;
+        cfg
+    }
+}
+
+/// The smoke label, namespace and plan agree, and only the smoke may use the
+/// uniform pilot outside the D8 shakedown.
+pub(super) fn validate_smoke(config: &RunConfig) -> Result<(), TrainingDriverError> {
+    let smoke = config.namespace == M4_SMOKE_NAMESPACE;
+    if smoke != (config.label == M4_SMOKE_LABEL) {
+        return Err(invalid("the smoke label and namespace must agree"));
+    }
+    if smoke
+        && (config.update_range != [0, M4_SMOKE_UPDATES]
+            || config.segment != Segment::BuilderOnly
+            || config.pilot != PilotSchedule::uniform()
+            || config.m5.is_some())
+    {
+        return Err(invalid("the D15 smoke is two uniform builder updates"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum M5Phase {
+    B1,
+    K1,
+    K2,
+}
+
+impl M5Phase {
+    pub fn segment(self) -> Segment {
+        match self {
+            Self::B1 => Segment::BuilderOnly,
+            Self::K1 | Self::K2 => Segment::PickPhase,
+        }
+    }
+}
+
+fn positive_decimal(digits: &str) -> Option<u64> {
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// D11.5 item 1 run IDs: `b<n>` (n >= 1), and `k1`, `k2` with their restarts
+/// `k1r<n>`, `k2r<n>` (n >= 2). Returns the phase and restart lineage `n`. `k2` is
+/// reserved for the initial K2 segment and never names a K1 restart.
+pub fn m5_run_phase(run: &str) -> Option<(M5Phase, u64)> {
+    if let Some(rest) = run.strip_prefix('b') {
+        return positive_decimal(rest).map(|n| (M5Phase::B1, n));
+    }
+    let (phase, rest) = if let Some(rest) = run.strip_prefix("k1") {
+        (M5Phase::K1, rest)
+    } else if let Some(rest) = run.strip_prefix("k2") {
+        (M5Phase::K2, rest)
+    } else {
+        return None;
+    };
+    if rest.is_empty() {
+        return Some((phase, 1));
+    }
+    positive_decimal(rest.strip_prefix('r')?)
+        .filter(|&n| n >= 2)
+        .map(|n| (phase, n))
+}
+
+/// The single-use run ID of a phase in restart lineage `n`.
+pub fn m5_run_id(phase: M5Phase, lineage: u64) -> String {
+    match (phase, lineage) {
+        (M5Phase::B1, n) => format!("b{n}"),
+        (M5Phase::K1, 1) => "k1".to_owned(),
+        (M5Phase::K1, n) => format!("k1r{n}"),
+        (M5Phase::K2, 1) => "k2".to_owned(),
+        (M5Phase::K2, n) => format!("k2r{n}"),
+    }
+}
+
+/// D11.4 Q8 sizes and dose steps, fixed in `run.json` before B1 update 0 (Gate 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M5Sizing {
+    /// Exact clamped `f` as a reduced rational, `"p/q"` or `"p"`.
+    pub f: String,
+    pub b1_updates: u64,
+    pub k1_updates: u64,
+    pub switch_update: u64,
+    pub k2_updates: u64,
+    pub b1_dose_step: u64,
+    pub k1_dose_step: u64,
+}
+
+/// The fields the launcher takes from `deck_signal_summary.Q8Sizing.to_record()`.
+#[derive(Deserialize)]
+struct Q8Record {
+    f: String,
+    b1_updates: u64,
+    k1_updates: u64,
+    switch_update: u64,
+    k2_updates: u64,
+    b1_dose_step: u64,
+    k1_dose_step: u64,
+}
+
+fn parse_ratio(text: &str) -> Option<(u128, u128)> {
+    let digits = |part: &str| -> Option<u128> {
+        if part.is_empty()
+            || part.starts_with('0')
+            || !part.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let (p, q) = match text.split_once('/') {
+        // Python's str(Fraction) writes an integer without "/1".
+        Some((p, q)) => (digits(p)?, digits(q).filter(|&q| q > 1)?),
+        None => (digits(text)?, 1),
+    };
+    let (mut a, mut b) = (p, q);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    (a == 1).then_some((p, q))
+}
+
+fn mark_steps(end: u64, step: u64) -> Vec<u64> {
+    let step = step.max(1);
+    (1..)
+        .map(|i: u64| i * step)
+        .take_while(|&mark| mark < end)
+        .chain([end])
+        .collect()
+}
+
+impl M5Sizing {
+    /// Read the Gate 4 Q8 record and check every integer against its exact `f`.
+    pub fn from_q8_record(record: &Value) -> Result<Self, TrainingDriverError> {
+        let record: Q8Record = serde_json::from_value(record.clone())
+            .map_err(|error| invalid(format!("invalid Q8 record: {error}")))?;
+        let sizing = Self {
+            f: record.f,
+            b1_updates: record.b1_updates,
+            k1_updates: record.k1_updates,
+            switch_update: record.switch_update,
+            k2_updates: record.k2_updates,
+            b1_dose_step: record.b1_dose_step,
+            k1_dose_step: record.k1_dose_step,
+        };
+        sizing.verify()?;
+        Ok(sizing)
+    }
+
+    /// D11.4 item 2: `f = clamp(f_raw, 0.5, 4.0)`, `U_B1 = ceil(128 f)`,
+    /// `U_K1 = ceil(256 f)`, switch `U_B1 + U_K1`, `U_K2 = 256`; D11.8 item 1 dose
+    /// steps `ceil(32 f)` and `ceil(64 f)`. All in exact integer arithmetic.
+    pub fn verify(&self) -> Result<(), TrainingDriverError> {
+        let (p, q) =
+            parse_ratio(&self.f).ok_or_else(|| invalid("Q8 f is not an exact reduced rational"))?;
+        let in_range = p.checked_mul(2).is_some_and(|twice| twice >= q)
+            && q.checked_mul(4).is_some_and(|four| p <= four);
+        let ceil = |n: u128| -> Option<u64> {
+            let product = p.checked_mul(n)?;
+            u64::try_from(product.div_ceil(q)).ok()
+        };
+        if !in_range
+            || Some(self.b1_updates) != ceil(128)
+            || Some(self.k1_updates) != ceil(256)
+            || Some(self.b1_dose_step) != ceil(32)
+            || Some(self.k1_dose_step) != ceil(64)
+            || self.k2_updates != M5_K2_UPDATES
+            || self.b1_updates.checked_add(self.k1_updates) != Some(self.switch_update)
+        {
+            return Err(invalid("Q8 sizes differ from their exact f"));
+        }
+        Ok(())
+    }
+
+    pub fn updates(&self, phase: M5Phase) -> u64 {
+        match phase {
+            M5Phase::B1 => self.b1_updates,
+            M5Phase::K1 => self.k1_updates,
+            M5Phase::K2 => self.k2_updates,
+        }
+    }
+
+    /// Checkpoints a phase pins so that pruning never removes them: dose reads
+    /// (D11.8 item 1, each step below the end plus the end), owner views (item 5:
+    /// `U_B1`; `floor(U_K1 / 2)` and `U_K1`; K2 128 and 256) and the predeclared
+    /// candidates (item 2: `U_K1` and K2's 256).
+    pub fn marks(&self, phase: M5Phase) -> CheckpointMarks {
+        match phase {
+            M5Phase::B1 => CheckpointMarks {
+                dose_reads: mark_steps(self.b1_updates, self.b1_dose_step),
+                owner_views: vec![self.b1_updates],
+                read_candidates: Vec::new(),
+            },
+            M5Phase::K1 => CheckpointMarks {
+                dose_reads: mark_steps(self.k1_updates, self.k1_dose_step),
+                owner_views: vec![self.k1_updates / 2, self.k1_updates],
+                read_candidates: vec![self.k1_updates],
+            },
+            M5Phase::K2 => CheckpointMarks {
+                dose_reads: mark_steps(self.k2_updates, 64),
+                owner_views: vec![self.k2_updates / 2, self.k2_updates],
+                read_candidates: vec![self.k2_updates],
+            },
+        }
+    }
+}
+
+/// Pins every M5 `run.json` carries beside the PodPins, pilot schedule and census
+/// baseline. Its schema is fixed once here, ahead of the D9 provider (review P2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M5RunBinding {
+    /// Ruling 1: digest of the canonical build record; D11.2 item 5's build field.
+    pub build_record_sha256: String,
+    /// Ruling 2: digest of the canonical `D9PilotConfig` JSON of the initial pilot.
+    pub pilot_config_sha256: String,
+    /// The gate pilot's `D9PilotConfig` digest, fixed with the gate pin (Gate 5).
+    pub gate_config_sha256: Option<String>,
+    pub sizing: M5Sizing,
+    /// D11.5 item 4: restart lineage `n`.
+    pub lineage: u64,
+}
+
+impl M5RunBinding {
+    /// A resume or later open may add the gate config once; nothing else changes.
+    pub(super) fn compatible_resume(&self, proposed: &Self) -> bool {
+        self.build_record_sha256 == proposed.build_record_sha256
+            && self.pilot_config_sha256 == proposed.pilot_config_sha256
+            && self.sizing == proposed.sizing
+            && self.lineage == proposed.lineage
+            && (self.gate_config_sha256.is_none()
+                || proposed.gate_config_sha256.is_none()
+                || self.gate_config_sha256 == proposed.gate_config_sha256)
+    }
+}
+
+pub(super) fn compatible_binding(
+    saved: &Option<M5RunBinding>,
+    proposed: &Option<M5RunBinding>,
+) -> bool {
+    match (saved, proposed) {
+        (None, None) => true,
+        (Some(saved), Some(proposed)) => saved.compatible_resume(proposed),
+        _ => false,
+    }
+}
+
+/// D11.2 item 5 / D11.6 item 5: an M5 Full baseline binds the build record and fence.
+pub(super) fn m5_baseline_matches(config: &RunConfig, baseline: &CensusBaselinePin) -> bool {
+    config
+        .m5
+        .as_ref()
+        .is_some_and(|binding| binding.build_record_sha256 == baseline.build_sha256)
+        && config.pins.fence_record.as_deref() == Some(baseline.fence_sha256.as_str())
+}
+
+/// Checks every M5 configuration. Ruling 3 keeps the host out of `run.json`. With
+/// its binding, the run admits only the signed M5 plan.
+pub(super) fn validate_m5(config: &RunConfig) -> Result<(), TrainingDriverError> {
+    if config.host.is_some() {
+        return Err(invalid("an M5 run.json never records a host"));
+    }
+    let Some(binding) = &config.m5 else {
+        return Ok(());
+    };
+    let (phase, lineage) = m5_run_phase(&config.run).ok_or_else(|| invalid("invalid M5 run id"))?;
+    binding.sizing.verify()?;
+    if [&binding.build_record_sha256, &binding.pilot_config_sha256]
+        .into_iter()
+        .chain(binding.gate_config_sha256.as_ref())
+        .any(|pin| !is_sha256_hex(pin))
+    {
+        return Err(invalid("invalid M5 build or pilot config pin"));
+    }
+    if config.label != M5_LABEL
+        || config.segment != phase.segment()
+        || binding.lineage != lineage
+        || config.update_range != [0, binding.sizing.updates(phase)]
+        || config.marks != binding.sizing.marks(phase)
+    {
+        return Err(invalid("M5 run plan differs from its run id or Q8 record"));
+    }
+    if config.pod_record_version != PodRecordVersion::V3
+        || config.pilot_sample_denom != M5_PILOT_SAMPLE_DENOM
+        || config.host_loss_policy != HostLossPolicy::ReplayInterruptedBatch
+        || config.fill_pod_tails
+        || !matches!(config.tripwire, TripwireMode::Full { .. })
+    {
+        return Err(invalid(
+            "M5 requires v3 records, 1/16 sampling, L3 recovery, Full mode and no tail filling",
+        ));
+    }
+    Ok(())
+}

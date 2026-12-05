@@ -17,6 +17,11 @@
 //! and files containing the run.json path and sha256. For run, update only
 //! manifest.sha256 to cover the appended bytes. Keep the original prefix pin.
 //! After b1 completes, prepare k1 under the same ROOT with its new prefix.
+//!
+//! M5 (D11) uses its own stages and inputs:
+//! `cube_training_launcher_v1 m5-prepare|m5-run ROOT b<n>|k1|k1r<n> INPUTS.json --threads N`,
+//! and `m4-smoke ROOT smoke INPUTS.json --threads N` for D15's isolated uniform smoke.
+//! See `cube_training_launcher/m5.rs` for the M5 inputs and manifest entries.
 
 mtg_kernel::fast_global_allocator!();
 
@@ -44,6 +49,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "cube_training_launcher/m5.rs"]
+mod m5;
 #[path = "cube_pod_runner/worker.rs"]
 mod worker;
 type Fallible<T> = Result<T, String>;
@@ -139,14 +146,25 @@ struct Data {
     entries: Vec<Value>,
 }
 
-impl Inputs {
-    fn load(&self) -> ResultBox<Data> {
-        if env::consts::ARCH != "x86_64" {
-            return Err("D0.25 requires an x86-64 shakedown host".into());
-        }
-        if sha256_hex(&fs::read(env::current_exe()?)?) != self.binary_sha256 {
-            return Err("launcher binary sha256 mismatch".into());
-        }
+/// D0.4 / D15 table, index, pool, card-database and read-plan pins, shared by D8 and M5.
+struct TablePins<'a> {
+    cube_table: &'a Pinned,
+    cube_list: &'a Pinned,
+    ordered_pool: &'a Pinned,
+    card_database: &'a Pinned,
+    fence: &'a Pinned,
+    read_plan: &'a Pinned,
+    card_index_sha256: &'a str,
+}
+
+struct Tables {
+    pool: CubePool,
+    rows: Arc<ModelCardRowsV1>,
+    table: mtg_kernel::cube_training_driver_v1::CubeTableV1,
+}
+
+impl TablePins<'_> {
+    fn load(&self) -> ResultBox<Tables> {
         let source = CubeTableSourceV1::read_v1(&self.cube_table.path, &self.cube_table.sha256)?;
         let list = self.cube_list.read()?;
         let list = std::str::from_utf8(&list)?;
@@ -199,6 +217,50 @@ impl Inputs {
         if !std::str::from_utf8(&self.read_plan.read()?)?.contains("mtg-kernel-cube-read-plan/v3") {
             return Err("expected the v3 D8 read plan".into());
         }
+        let table = source.bind_v1(&index)?;
+        let rows = Arc::new(ModelCardRowsV1::with_registry_basics_v1(
+            index.ids().to_vec(),
+            table.vector_width(),
+            table.scaled_rows().to_vec(),
+            table.dense_columns().len(),
+            table.dense_rows().to_vec(),
+        )?);
+        Ok(Tables { pool, rows, table })
+    }
+}
+
+fn valid_lead_branch(branch: &str) -> bool {
+    !(branch.is_empty()
+        || branch == "@"
+        || branch.ends_with('.')
+        || branch.contains("..")
+        || branch.contains("@{")
+        || branch.contains(['~', '^', ':', '?', '*', '[', '\\'])
+        || branch
+            .split('/')
+            .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
+        || branch.starts_with('-')
+        || branch.chars().any(|c| c.is_whitespace() || c.is_control()))
+}
+
+impl Inputs {
+    fn load(&self) -> ResultBox<Data> {
+        if env::consts::ARCH != "x86_64" {
+            return Err("D0.25 requires an x86-64 shakedown host".into());
+        }
+        if sha256_hex(&fs::read(env::current_exe()?)?) != self.binary_sha256 {
+            return Err("launcher binary sha256 mismatch".into());
+        }
+        let Tables { pool, rows, table } = TablePins {
+            cube_table: &self.cube_table,
+            cube_list: &self.cube_list,
+            ordered_pool: &self.ordered_pool,
+            card_database: &self.card_database,
+            fence: &self.fence,
+            read_plan: &self.read_plan,
+            card_index_sha256: &self.card_index_sha256,
+        }
+        .load()?;
         let manifest = self.manifest.read()?;
         if !manifest.ends_with(b"\n") {
             return Err("manifest must end with LF".into());
@@ -216,21 +278,9 @@ impl Inputs {
         let branch = entries[0]["lead_branch"]
             .as_str()
             .ok_or("manifest lacks lead_branch")?;
-        if branch.is_empty()
-            || branch == "@"
-            || branch.ends_with('.')
-            || branch.contains("..")
-            || branch.contains("@{")
-            || branch.contains(['~', '^', ':', '?', '*', '[', '\\'])
-            || branch
-                .split('/')
-                .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
-            || branch.starts_with('-')
-            || branch.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
+        if !valid_lead_branch(branch) {
             return Err("invalid manifest lead_branch".into());
         }
-        let table = source.bind_v1(&index)?;
         for baseline in self.baseline.iter().chain(&self.builder_baseline) {
             if baseline.pin.build_sha256 != self.binary_sha256
                 || baseline.pin.fence_sha256 != self.fence.sha256
@@ -239,13 +289,6 @@ impl Inputs {
             }
             baseline.pin.verify_files(&baseline.files())?;
         }
-        let rows = Arc::new(ModelCardRowsV1::with_registry_basics_v1(
-            index.ids().to_vec(),
-            table.vector_width(),
-            table.scaled_rows().to_vec(),
-            table.dense_columns().len(),
-            table.dense_rows().to_vec(),
-        )?);
         Ok(Data {
             pool,
             rows,
@@ -302,14 +345,7 @@ impl Inputs {
             cfg.launch_pins
                 .insert("initial_checkpoint".to_owned(), ic.sha256.clone());
         }
-        cfg.metadata.card_database_sha256 = format!("{KERNEL_CARDDB_HASH:016x}");
-        cfg.metadata.column_scales = data.table.divisors().iter().map(|&v| v as u32).collect();
-        cfg.metadata.dense_fields = data
-            .table
-            .dense_columns()
-            .iter()
-            .map(|f| f.token.clone())
-            .collect();
+        set_table_metadata(&mut cfg, &data.table);
         if let Some(b) = &self.baseline {
             cfg.tripwire = TripwireMode::Full {
                 baseline: b.pin.clone(),
@@ -324,6 +360,19 @@ impl Inputs {
         });
         Ok(cfg)
     }
+}
+
+fn set_table_metadata(
+    cfg: &mut RunConfig,
+    table: &mtg_kernel::cube_training_driver_v1::CubeTableV1,
+) {
+    cfg.metadata.card_database_sha256 = format!("{KERNEL_CARDDB_HASH:016x}");
+    cfg.metadata.column_scales = table.divisors().iter().map(|&v| v as u32).collect();
+    cfg.metadata.dense_fields = table
+        .dense_columns()
+        .iter()
+        .map(|f| f.token.clone())
+        .collect();
 }
 
 fn parse_training_run(run: &str) -> Option<(Segment, u64)> {
@@ -341,8 +390,16 @@ fn parse_training_run(run: &str) -> Option<(Segment, u64)> {
     (generation >= 1).then_some((segment, generation))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    D8,
+    M5,
+    Smoke,
+}
+
 #[derive(Clone)]
 struct Args {
+    mode: Mode,
     prepare: bool,
     root: PathBuf,
     run: String,
@@ -358,11 +415,20 @@ impl Args {
             return Err("usage: prepare|run ROOT b<n>|k<n> INPUTS.json --threads N [--resume-entry SEQ --records-repository PATH] [--typed-uniform-pilot] [--fill-pod-tails]".into());
         };
         let threads = threads.parse()?;
-        if !matches!(stage.as_str(), "prepare" | "run")
-            || parse_training_run(run).is_none()
-            || threads_flag != "--threads"
-            || threads == 0
-        {
+        let (mode, prepare) = match stage.as_str() {
+            "prepare" => (Mode::D8, true),
+            "run" => (Mode::D8, false),
+            "m5-prepare" => (Mode::M5, true),
+            "m5-run" => (Mode::M5, false),
+            "m4-smoke" => (Mode::Smoke, false),
+            _ => return Err("invalid stage, segment or thread count".into()),
+        };
+        let valid_run = match mode {
+            Mode::D8 => parse_training_run(run).is_some(),
+            Mode::M5 => mtg_kernel::cube_training_driver_v1::m5_run_phase(run).is_some(),
+            Mode::Smoke => run == "smoke",
+        };
+        if !valid_run || threads_flag != "--threads" || threads == 0 {
             return Err("invalid stage, segment or thread count".into());
         }
         let mut rest = rest;
@@ -381,14 +447,17 @@ impl Args {
         let resume = match rest {
             [] => None,
             [flag, seq, repo, path]
-                if stage == "run" && flag == "--resume-entry" && repo == "--records-repository" =>
+                if matches!(stage.as_str(), "run" | "m5-run")
+                    && flag == "--resume-entry"
+                    && repo == "--records-repository" =>
             {
                 Some((seq.parse()?, PathBuf::from(path)))
             }
             _ => return Err("invalid resume arguments".into()),
         };
         Ok(Self {
-            prepare: stage == "prepare",
+            mode,
+            prepare,
             root: root.into(),
             run: run.clone(),
             inputs: inputs.into(),
@@ -439,12 +508,27 @@ fn verify_run(config: &RunConfig, entry: &Value) -> ResultBox<RunConfig> {
         || saved.host_loss_policy != config.host_loss_policy
         || saved.pod_record_version != config.pod_record_version
         || saved.pilot_sample_denom != config.pilot_sample_denom
+        || saved.m5 != config.m5
         || (config.open_intent != OpenIntent::ReadCompletedBuilder
             && (saved.host != config.host || saved.workers != config.workers))
     {
         return Err("run pin, host, worker count or build profile differs from run.json".into());
     }
     Ok(saved)
+}
+
+/// A5: the predecessor opens with the plan its verified run.json records, keeping
+/// only this process's runtime fields (paths, intent, evidence files, host).
+fn predecessor_plan(previous: RunConfig, saved: RunConfig) -> RunConfig {
+    RunConfig {
+        open_intent: previous.open_intent,
+        root: previous.root,
+        tripwire_files: previous.tripwire_files,
+        resume: None,
+        fill_pod_tails: previous.fill_pod_tails,
+        runtime_host: previous.runtime_host,
+        ..saved
+    }
 }
 
 #[derive(Deserialize)]
@@ -464,7 +548,7 @@ fn emit(value: Value) -> ResultBox<()> {
 
 fn advance(
     driver: &mut TrainingDriver,
-    run: &str,
+    run_id: &str,
     pool: &CubePool,
     pilots: &dyn PilotProvider,
     mut output: impl FnMut(Value) -> ResultBox<()>,
@@ -477,7 +561,7 @@ fn advance(
             RunOutcome::Completed => ("complete", driver.next_update(), None),
             RunOutcome::Paused { update } => ("paused", *update, None),
         };
-        let mut receipt = json!({"event":"update","run_id":format!("shakedown-pods/{run}"),"update":update,"checkpoint":driver.next_update(),"checkpoint_state_sha256":driver.checkpoint_state_sha256(),"stop_kind":stop});
+        let mut receipt = json!({"event":"update","run_id":run_id,"update":update,"checkpoint":driver.next_update(),"checkpoint_state_sha256":driver.checkpoint_state_sha256(),"stop_kind":stop});
         if matches!(
             outcome,
             RunOutcome::Published { .. } | RunOutcome::Stopped { .. }
@@ -495,6 +579,15 @@ fn advance(
 }
 
 fn launch(args: &Args) -> ResultBox<bool> {
+    if args.mode != Mode::D8 {
+        return m5::launch(
+            args,
+            &Supervised {
+                typed_uniform_pilot: false,
+            },
+            emit,
+        );
+    }
     launch_with_pilots(
         args,
         &Supervised {
@@ -597,9 +690,7 @@ fn execute(
                 previous.tripwire_files = Some(evidence.files());
             }
             let saved = verify_run(&previous, builder_entry)?;
-            previous.update_range = saved.update_range;
-            previous.workers = saved.workers;
-            previous.host = saved.host;
+            let previous = predecessor_plan(previous, saved);
             previous.preflight_open()?;
             let builder = TrainingDriver::open(previous, data.rows.clone(), init)?;
             TrainingDriver::start_pick_phase(&builder, config)?
@@ -664,9 +755,7 @@ fn execute(
                 previous.tripwire_files = Some(evidence.files());
             }
             let saved = verify_run(&previous, builder_entry)?;
-            previous.update_range = saved.update_range;
-            previous.workers = saved.workers;
-            previous.host = saved.host;
+            let previous = predecessor_plan(previous, saved);
             previous.preflight_open()?;
             let builder = TrainingDriver::open_from_initial_checkpoint(
                 previous,
@@ -697,7 +786,13 @@ fn execute(
             },
             entry.ok_or("missing training_run entry")?,
         )?;
-        advance(&mut driver, &args.run, &data.pool, pilots, output)
+        advance(
+            &mut driver,
+            &format!("shakedown-pods/{}", args.run),
+            &data.pool,
+            pilots,
+            output,
+        )
     }
 }
 
@@ -740,7 +835,12 @@ fn main() -> ExitCode {
 
 fn failure_receipt(args: &Args, error: &dyn std::error::Error) -> Value {
     let root = args.root.join(&args.run);
-    let mut receipt = json!({"event":"exit","status":"error","error":error.to_string(),"run_id":format!("shakedown-pods/{}",args.run),"update":null,"checkpoint_state_sha256":null,"stop_kind":null});
+    let namespace = match args.mode {
+        Mode::D8 => "shakedown-pods",
+        Mode::M5 => mtg_kernel::cube_training_driver_v1::M5_NAMESPACE,
+        Mode::Smoke => mtg_kernel::cube_training_driver_v1::M4_SMOKE_NAMESPACE,
+    };
+    let mut receipt = json!({"event":"exit","status":"error","error":error.to_string(),"run_id":format!("{namespace}/{}",args.run),"update":null,"checkpoint_state_sha256":null,"stop_kind":null});
     // D6 may have recorded the cause during open, before returning a driver.
     let Ok(files) = fs::read_dir(root.join("stops")) else {
         return receipt;

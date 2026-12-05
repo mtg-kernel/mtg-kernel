@@ -2560,7 +2560,7 @@ fn m5_l3_host_loss_replays_interrupted_batch_with_exact_checkpoint_and_straddlin
                 switch: None,
             },
         );
-        cfg.host = Some("m5-test-host".to_owned());
+        cfg.runtime_host = Some(M5_TEST_HOST.to_owned());
         cfg
     };
 
@@ -2627,10 +2627,11 @@ fn m5_l3_host_loss_replays_interrupted_batch_with_exact_checkpoint_and_straddlin
     assert_eq!(resume_cfg.pod_record_version, PodRecordVersion::V3);
     assert_eq!(resume_cfg.interfaces, M4_INTERFACES_VERSION_V3);
     assert!(!resume_cfg.fill_pod_tails);
-    resume_cfg.resume = Some(manifest_resume(
+    resume_cfg.resume = Some(m5_manifest_resume(
         &temp.join("m5-resume.md"),
         "m5-train/b1",
         1,
+        M5_TEST_HOST,
     ));
 
     let mut resumed = TrainingDriver::open(resume_cfg, model_rows(), 1234).unwrap();
@@ -2727,7 +2728,7 @@ fn m5_l3_host_loss_preserves_execution_zero_watchdog_and_enforces_hang_on_second
     let temp = TempTestDir::new("m5-l3-watchdog-distinct");
     let root = temp.join("b1");
     let make_cfg = || {
-        RunConfig::m5(
+        let mut cfg = RunConfig::m5(
             &root,
             "b1",
             Segment::BuilderOnly,
@@ -2736,7 +2737,9 @@ fn m5_l3_host_loss_preserves_execution_zero_watchdog_and_enforces_hang_on_second
                 initial: PilotSelection::Checkpoint { pin: pilot_pin() },
                 switch: None,
             },
-        )
+        );
+        cfg.runtime_host = Some(M5_TEST_HOST.to_owned());
+        cfg
     };
     let mut driver = TrainingDriver::open(make_cfg(), model_rows(), 1234).unwrap();
     drop(driver);
@@ -2773,10 +2776,11 @@ fn m5_l3_host_loss_preserves_execution_zero_watchdog_and_enforces_hang_on_second
     fs::write(root.join("runner-active.json"), b"null\n").unwrap();
 
     let mut resume_cfg = make_cfg();
-    resume_cfg.resume = Some(manifest_resume(
+    resume_cfg.resume = Some(m5_manifest_resume(
         &temp.join("wd-resume.md"),
         "m5-train/b1",
         0,
+        M5_TEST_HOST,
     ));
     driver = TrainingDriver::open(resume_cfg, model_rows(), 1234).unwrap();
     let pilot = FixturePilot(Arc::new(AlwaysWatchdogPilot));
@@ -2795,6 +2799,26 @@ fn m5_l3_host_loss_preserves_execution_zero_watchdog_and_enforces_hang_on_second
     assert_eq!(stop["second_watchdog_pod"], 0);
     assert_eq!(stop["second_watchdog_game"], 0);
     assert_eq!(stop["firing"]["rule"]["target"], "hang");
+    drop(driver);
+
+    // Ledger precedence over the watchdog budget: a later host loss with a resume
+    // entry never reopens the stopped batch. Nothing in the store changes, and the
+    // execution-0 watchdog record and the ledgered stop stay as they are.
+    fs::create_dir_all(root.join("pending/update-0000/partial")).unwrap();
+    fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+    let before = directory_bytes(&root);
+    let mut again = make_cfg();
+    again.resume = Some(m5_manifest_resume(
+        &temp.join("wd-resume-again.md"),
+        "m5-train/b1",
+        0,
+        M5_TEST_HOST,
+    ));
+    let error = TrainingDriver::open(again, model_rows(), 1234)
+        .err()
+        .expect("a ledgered stop is never resumed");
+    assert!(error.to_string().contains("holds a stop record"), "{error}");
+    assert_eq!(directory_bytes(&root), before);
 }
 
 #[test]
@@ -3075,4 +3099,426 @@ fn m5_v3_null_attribution_worker_parity_and_fill_pod_tails_ordered_stop() {
     assert_eq!(stop_tailed["pod"], 0);
     assert_eq!(stop_tailed["game"], 0);
     assert_eq!(stop_tailed["batch"].as_array().unwrap().len(), 1);
+}
+
+const M5_MANIFEST_REPO_PATH: &str =
+    "LANES/lead/reviews/cube-briefs-20261122/decl-20261124/d11/M5-MANIFEST.md";
+const M5_TEST_HOST: &str = "m5-test-host";
+
+/// A lead-branch `M5-MANIFEST.md` whose entry 2 resumes `run_id` at `next` on `host`.
+/// With `altered`, a later lead commit edits that entry's host.
+fn m5_manifest_resume_with(
+    manifest: &Path,
+    run_id: &str,
+    next: u64,
+    host: &str,
+    altered: bool,
+) -> ResumeAuthorization {
+    let repo = manifest.with_extension(format!(
+        "repo-{}",
+        TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&repo).unwrap();
+    manifest_git(&repo, &["init", "-q", "-b", "lead"]);
+    let manifest = repo.join(M5_MANIFEST_REPO_PATH);
+    fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    let mut bytes = "# M5 manifest\n\n".to_owned();
+    append_manifest_entry(
+        &mut bytes,
+        1,
+        "d11_signed",
+        serde_json::json!({"lead_branch": "lead"}),
+    );
+    fs::write(&manifest, &bytes).unwrap();
+    manifest_git(&repo, &["add", "--", M5_MANIFEST_REPO_PATH]);
+    manifest_git(&repo, &["commit", "-qm", "Pin D11"]);
+    append_manifest_entry(
+        &mut bytes,
+        2,
+        "resume",
+        serde_json::json!({
+            "run_id": run_id,
+            "host_loss_evidence": "fixture host boot record",
+            "last_published_update": next.saturating_sub(1),
+            "resume_batch": next,
+            "host": if altered { "other-host" } else { host },
+        }),
+    );
+    fs::write(&manifest, &bytes).unwrap();
+    manifest_git(&repo, &["add", "--", M5_MANIFEST_REPO_PATH]);
+    manifest_git(&repo, &["commit", "-qm", "Record host loss"]);
+    if altered {
+        bytes = bytes.replace("\"other-host\"", &format!("\"{host}\""));
+        fs::write(&manifest, &bytes).unwrap();
+        manifest_git(&repo, &["add", "--", M5_MANIFEST_REPO_PATH]);
+        manifest_git(&repo, &["commit", "-qm", "Edit the recorded host"]);
+    }
+    ResumeAuthorization {
+        manifest,
+        manifest_sha256: sha256_hex(bytes.as_bytes()),
+        entry_seq: 2,
+        records_repository: repo,
+    }
+}
+
+fn m5_manifest_resume(manifest: &Path, run_id: &str, next: u64, host: &str) -> ResumeAuthorization {
+    m5_manifest_resume_with(manifest, run_id, next, host, false)
+}
+
+/// A learned-pilot fixture that reports sampled pilot-path counts.
+struct SampledPilot;
+
+impl GamePilot for SampledPilot {
+    fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
+        let mut counts = mtg_kernel::cube_seat_v1::PilotSampleCounts::default();
+        let card = spec.decks[0].card_ids()[0];
+        counts.decisions = 2;
+        counts.offered_decisions_by_card.insert(card, 2);
+        counts.offered_actions_by_card.insert(card, 3);
+        counts.chosen_by_card.insert(card, 1);
+        AttemptOutcome {
+            decisions: 2,
+            physical_decisions: Some(2),
+            policy_steps: Some(2),
+            end: GameEnd::Natural {
+                winner_seat: Some(spec.seats[(spec.action_seed % 2) as usize]),
+                reason: "m5-l3-fixture".to_owned(),
+            },
+            last_action_source: Some(card),
+            first_player_seat: Some(spec.seats[0]),
+            last_acting_seat: Some(spec.seats[(spec.action_seed % 2) as usize]),
+            pilot_sample: Some(counts),
+        }
+    }
+}
+
+fn m5_store_config(root: &Path, updates: u64) -> RunConfig {
+    let mut cfg = RunConfig::m5(
+        root,
+        "b1",
+        Segment::BuilderOnly,
+        updates,
+        PilotSchedule {
+            initial: PilotSelection::Checkpoint { pin: pilot_pin() },
+            switch: None,
+        },
+    );
+    cfg.runtime_host = Some(M5_TEST_HOST.to_owned());
+    cfg
+}
+
+fn m5_published_store(root: &Path, updates: u64) -> String {
+    let pilot = FixturePilot(Arc::new(SampledPilot));
+    let mut driver = TrainingDriver::open(m5_store_config(root, updates), model_rows(), 1234)
+        .expect("open M5 store");
+    for update in 0..updates {
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update })
+        );
+    }
+    driver.checkpoint_state_sha256().to_owned()
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let target = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_tree(&path, &target);
+        } else if fs::metadata(&path).unwrap().len() == 0 {
+            fs::write(&target, b"").unwrap();
+        } else {
+            fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+/// The committed store: updates, the index copies, league and ledger.
+fn store_bytes(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut output = BTreeMap::new();
+    for directory in ["updates", "pilot_path", "league", "stops", "watchdog"] {
+        let path = root.join(directory);
+        if path.exists() {
+            for (key, value) in directory_bytes(&path) {
+                output.insert(Path::new(directory).join(key), value);
+            }
+        }
+    }
+    output
+}
+
+#[test]
+fn m5_l3_four_scratch_kill_points_recover_the_committed_update() {
+    let temp = TempTestDir::new("m5-l3-kill-points");
+    let reference = temp.join("reference");
+    let reference_state = m5_published_store(&reference, 2);
+    let expected = store_bytes(&reference);
+    let expected_games = tripwire_games_for_test(&reference).unwrap();
+    let pilot = FixturePilot(Arc::new(SampledPilot));
+    // D11.9 item 1, on scratch copies: killed before commit.json, between
+    // commit.json and the rename, between the rename and the index copies, and
+    // after the copies.
+    for (point, resume_batch) in [
+        ("before-commit", 1),
+        ("before-rename", 2),
+        ("before-index-copies", 2),
+        ("after-index-copies", 2),
+    ] {
+        let root = temp.join(point);
+        copy_tree(&reference, &root);
+        let published = root.join("updates/update-0001");
+        let pending = root.join("pending/update-0001");
+        if matches!(point, "before-commit" | "before-rename") {
+            fs::create_dir_all(root.join("pending")).unwrap();
+            fs::rename(&published, &pending).unwrap();
+        }
+        if point == "before-commit" {
+            fs::remove_file(pending.join("commit.json")).unwrap();
+        }
+        if point != "after-index-copies" {
+            fs::remove_file(root.join("pilot_path/update-0001.json")).unwrap();
+        }
+        fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+
+        // Without proof the relaunch fails closed and changes no byte of the run.
+        let before = directory_bytes(&root);
+        assert_eq!(
+            TrainingDriver::open(m5_store_config(&root, 2), model_rows(), 1234).err(),
+            Some(TrainingDriverError::ResumeAuthorizationRequired),
+            "{point}"
+        );
+        assert_eq!(directory_bytes(&root), before, "{point}");
+
+        let mut resume = m5_store_config(&root, 2);
+        resume.resume = Some(m5_manifest_resume(
+            &temp.join(format!("{point}.md")),
+            "m5-train/b1",
+            resume_batch,
+            M5_TEST_HOST,
+        ));
+        let mut resumed = TrainingDriver::open(resume, model_rows(), 1234).expect(point);
+        if resume_batch == 1 {
+            assert_eq!(
+                resumed.run_next_update(&pool(), &pilot),
+                Ok(RunOutcome::Published { update: 1 }),
+                "{point}"
+            );
+        }
+        assert_eq!(resumed.next_update(), 2, "{point}");
+        assert_eq!(
+            resumed.checkpoint_state_sha256(),
+            reference_state,
+            "{point}"
+        );
+        drop(resumed);
+        assert!(!pending.exists(), "{point}");
+        assert_eq!(store_bytes(&root), expected, "{point}");
+        assert_eq!(
+            tripwire_games_for_test(&root).unwrap(),
+            expected_games,
+            "{point}"
+        );
+    }
+}
+
+#[test]
+fn m5_l3_refuses_to_replay_a_damaged_commit() {
+    let temp = TempTestDir::new("m5-l3-damaged-commit");
+    let root = temp.join("b1");
+    m5_published_store(&root, 2);
+    // The batch reached commit.json, but a committed file no longer matches it.
+    fs::create_dir_all(root.join("pending")).unwrap();
+    fs::rename(
+        root.join("updates/update-0001"),
+        root.join("pending/update-0001"),
+    )
+    .unwrap();
+    fs::remove_file(root.join("pilot_path/update-0001.json")).unwrap();
+    fs::write(root.join("pending/update-0001/update.json"), b"{}\n").unwrap();
+    fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+    let before = directory_bytes(&root);
+    let mut resume = m5_store_config(&root, 2);
+    resume.resume = Some(m5_manifest_resume(
+        &temp.join("damaged.md"),
+        "m5-train/b1",
+        1,
+        M5_TEST_HOST,
+    ));
+    let error = TrainingDriver::open(resume, model_rows(), 1234)
+        .err()
+        .expect("a damaged commit is never replayed");
+    assert!(error.to_string().contains("damaged commit.json"), "{error}");
+    assert_eq!(directory_bytes(&root), before);
+}
+
+#[test]
+fn m5_sampled_commit_without_pilot_path_is_refused() {
+    let temp = TempTestDir::new("m5-missing-sample");
+    let root = temp.join("b1");
+    let pilot = FixturePilot(Arc::new(SampledPilot));
+    let mut driver = TrainingDriver::open(m5_store_config(&root, 2), model_rows(), 1234).unwrap();
+    assert_eq!(
+        driver.run_next_update(&pool(), &pilot),
+        Ok(RunOutcome::Published { update: 0 })
+    );
+    drop(driver);
+    // A commit that pins no pilot_path.json, consistent with its own files.
+    let update = root.join("updates/update-0000");
+    let mut commit = read_value(&update.join("commit.json"));
+    commit["files"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pilot_path.json")
+        .expect("sampled commit pins pilot_path.json");
+    fs::write(
+        update.join("commit.json"),
+        serde_json::to_vec_pretty(&commit).unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(update.join("pilot_path.json")).unwrap();
+    fs::remove_file(root.join("pilot_path/update-0000.json")).unwrap();
+    let before = directory_bytes(&root);
+    let error = TrainingDriver::open(m5_store_config(&root, 2), model_rows(), 1234)
+        .err()
+        .expect("a sampled commit must pin pilot_path.json");
+    assert!(
+        error.to_string().contains("lacks pilot_path.json"),
+        "{error}"
+    );
+    assert_eq!(directory_bytes(&root), before);
+}
+
+#[test]
+fn m5_resume_entry_names_the_host_and_never_changes_run_json() {
+    let temp = TempTestDir::new("m5-replacement-host");
+    let root = temp.join("b1");
+    let pilot = FixturePilot(Arc::new(SampledPilot));
+    let mut driver = TrainingDriver::open(m5_store_config(&root, 2), model_rows(), 1234).unwrap();
+    assert_eq!(
+        driver.run_next_update(&pool(), &pilot),
+        Ok(RunOutcome::Published { update: 0 })
+    );
+    drop(driver);
+    let run_json = fs::read(root.join("run.json")).unwrap();
+    assert!(read_value(&root.join("run.json")).get("host").is_none());
+    fs::create_dir_all(root.join("pending/update-0001/partial")).unwrap();
+    fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+    let before = directory_bytes(&root);
+
+    // An entry naming another host does not authorize this process.
+    let mut unnamed = m5_store_config(&root, 2);
+    unnamed.runtime_host = Some("replacement-host".to_owned());
+    unnamed.resume = Some(m5_manifest_resume(
+        &temp.join("unnamed.md"),
+        "m5-train/b1",
+        1,
+        M5_TEST_HOST,
+    ));
+    let error = TrainingDriver::open(unnamed, model_rows(), 1234)
+        .err()
+        .expect("the entry must name the replacement host");
+    assert!(error.to_string().contains("does not name"), "{error}");
+    assert_eq!(directory_bytes(&root), before);
+
+    // An entry edited after its lead commit never authorizes.
+    let mut altered = m5_store_config(&root, 2);
+    altered.runtime_host = Some("replacement-host".to_owned());
+    altered.resume = Some(m5_manifest_resume_with(
+        &temp.join("altered.md"),
+        "m5-train/b1",
+        1,
+        "replacement-host",
+        true,
+    ));
+    assert!(TrainingDriver::open(altered, model_rows(), 1234).is_err());
+    assert_eq!(directory_bytes(&root), before);
+
+    // The lead's entry names the replacement host: the run resumes there, and only
+    // the timing sidecar records it.
+    let mut named = m5_store_config(&root, 2);
+    named.runtime_host = Some("replacement-host".to_owned());
+    named.resume = Some(m5_manifest_resume(
+        &temp.join("named.md"),
+        "m5-train/b1",
+        1,
+        "replacement-host",
+    ));
+    let mut resumed = TrainingDriver::open(named, model_rows(), 1234).unwrap();
+    assert_eq!(
+        resumed.run_next_update(&pool(), &pilot),
+        Ok(RunOutcome::Published { update: 1 })
+    );
+    drop(resumed);
+    assert_eq!(fs::read(root.join("run.json")).unwrap(), run_json);
+    let timing = fs::read_to_string(root.join("timing/update-0001/pod-000016.jsonl")).unwrap();
+    assert!(!timing.is_empty());
+    assert!(timing
+        .lines()
+        .all(|line| line.contains("\"host\":\"replacement-host\"")));
+}
+
+#[test]
+fn m5_full_baseline_mismatch_is_refused_not_downgraded() {
+    let temp = TempTestDir::new("m5-full-baseline");
+    let bytes = br#"{"games":1,"completed":1,"halted":0,"stop_kinds":[],"cards":[],"order_errors":[],"stop_kind_mismatches":[]}"#;
+    let (baseline, files) = baseline_fixture(&temp, "census-b-r2", bytes);
+    let root = temp.join("b1");
+    let mut config = m5_store_config(&root, 1);
+    // D8 would fall back to Q9 here, because the fence differs from the census's.
+    config.pins.binary = Some(baseline.build_sha256.clone());
+    config.pins.fence_record = Some("44".repeat(32));
+    config.tripwire = TripwireMode::Full { baseline };
+    config.tripwire_files = Some(files);
+    let error = TrainingDriver::open(config, model_rows(), 1234)
+        .err()
+        .expect("M5 never downgrades a Full baseline to Q9");
+    assert!(
+        error.to_string().contains("census baseline differs"),
+        "{error}"
+    );
+    assert!(!root.join("run.json").exists());
+}
+
+#[test]
+fn m5_run_json_never_records_a_host() {
+    let temp = TempTestDir::new("m5-no-host");
+    let mut config = m5_store_config(&temp.join("b1"), 1);
+    config.host = Some(M5_TEST_HOST.to_owned());
+    let error = TrainingDriver::open(config, model_rows(), 1234)
+        .err()
+        .expect("ruling 3 keeps the host out of run.json");
+    assert!(
+        error.to_string().contains("never records a host"),
+        "{error}"
+    );
+}
+
+#[test]
+fn smoke_weights_never_seed_an_m5_lineage() {
+    let temp = TempTestDir::new("m4-smoke-lineage");
+    let mut config = config(&temp.join("m5"), "b2", Segment::PickPhase, 1);
+    config.label = "m5".to_owned();
+    config.namespace = "m5-train".to_owned();
+    let lineage = vec![LineageSegment {
+        segment: Segment::BuilderOnly,
+        run: "smoke".to_owned(),
+        pilots: vec![mtg_kernel::cube_pod_runner_v1::PilotKind::Uniform],
+    }];
+    let error = TrainingDriver::open_with_lineage(config, model_rows(), 1234, lineage)
+        .err()
+        .expect("an m4-smoke lineage must fail");
+    assert!(error.to_string().contains("uniform-pilot lineage"));
+    // The smoke itself is two uniform builder updates in its own namespace.
+    let smoke = RunConfig::m4_smoke(temp.join("smoke"), "smoke");
+    assert_eq!(smoke.namespace, "m4-smoke");
+    assert_eq!(smoke.update_range, [0, 2]);
+    let mut longer = smoke.clone();
+    longer.update_range = [0, 3];
+    assert!(TrainingDriver::open(longer, model_rows(), 1234)
+        .err()
+        .expect("the smoke plan is fixed")
+        .to_string()
+        .contains("two uniform builder updates"));
 }

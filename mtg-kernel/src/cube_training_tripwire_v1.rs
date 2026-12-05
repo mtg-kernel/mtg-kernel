@@ -86,10 +86,59 @@ fn pinned_bytes(path: &Path, pin: &str, artifact: &str) -> Result<Vec<u8>, Train
     Ok(bytes)
 }
 
+/// D11.2 Gate 2 item 2: the confirming census's 15 drafted blocks.
+pub const M5_CENSUS_DRAFTED_BLOCKS: u64 = 15;
+/// D11.2 Gate 2 item 2: 200,004 drafted games.
+pub const M5_CENSUS_DRAFTED_GAMES: u64 = 200_004;
+pub const CENSUS_ELIGIBLE_SCHEMA_V2: &str = ELIGIBLE_SUMMARY_SCHEMA;
+
 impl CensusBaselinePin {
     /// Validate the declared census inputs without opening or mutating a run.
     pub fn verify_files(&self, files: &CensusBaselineFiles) -> Result<(), TrainingDriverError> {
         self.load(files).map(drop)
+    }
+
+    /// D11.2 Gate 2 and item 5, for M5 training and M5 read admission alike: the
+    /// pin names a confirming drafted census (`census-b-r<k>`) of this build record
+    /// and fence, and its pinned summary covers all 200,004 drafted games with
+    /// eligible denominators. A dealt, partial or earlier-build census is refused.
+    pub fn verify_m5(
+        &self,
+        files: &CensusBaselineFiles,
+        build_record_sha256: &str,
+        fence_sha256: &str,
+    ) -> Result<(), TrainingDriverError> {
+        let confirming = self
+            .run
+            .strip_prefix("census-b-r")
+            .is_some_and(|k| !k.starts_with('0') && k.parse::<u64>().is_ok_and(|k| k > 0));
+        if !confirming {
+            return Err(invalid(
+                "an M5 baseline must be a confirming census-b-r<k> run",
+            ));
+        }
+        if self.build_sha256 != build_record_sha256 || self.fence_sha256 != fence_sha256 {
+            return Err(invalid(
+                "the census baseline is stale: its build record or fence differs",
+            ));
+        }
+        self.load(files)?;
+        let summary: CensusSummary = serde_json::from_slice(&pinned_bytes(
+            &files.summary,
+            &self.summary_sha256,
+            "summary",
+        )?)?;
+        if summary.games != M5_CENSUS_DRAFTED_GAMES
+            || summary
+                .tripwire
+                .as_ref()
+                .is_none_or(|eligible| eligible.schema != CENSUS_ELIGIBLE_SCHEMA_V2)
+        {
+            return Err(invalid(
+                "the census summary is incomplete: it needs all 200,004 drafted games and eligible counts",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn matches(&self, pins: &PodPins) -> bool {
