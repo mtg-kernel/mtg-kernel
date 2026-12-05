@@ -96,6 +96,7 @@ pub(crate) use standard_spell_copy::{
 
 pub(crate) mod niv_mizzet_resolution_v1;
 pub mod ordinary_cleanup_v1;
+mod restore_value_ranges;
 pub mod time_stop_v1;
 mod waiting_placement_v1;
 #[cfg(all(test, feature = "eternal-fixtures"))]
@@ -7219,6 +7220,7 @@ pub(crate) fn validate_restored_cast_receipts_v1(
     if !state.restored_cast_receipts_v1.0 {
         return Ok(());
     }
+    restore_value_ranges::validate(state)?;
 
     // Use resolution order when several rows fail validation. A later
     // cast can claim an earlier spell's receipt and invalidate both.
@@ -43585,10 +43587,7 @@ mod tests {
         let mut restored = serde_resolving_spell(&state, robbery);
         assert_eq!(
             validate_restored_cast_receipts_v1(&mut restored),
-            Err((
-                robbery,
-                "resolving spell continuation changed its printed payment or effect".into()
-            ))
+            Err((robbery, "saved card names a player outside the game".into()))
         );
     }
 
@@ -47201,7 +47200,7 @@ mod tests {
                 validate_restored_cast_receipts_v1(&mut restored),
                 Err((
                     copy_id,
-                    "spell copy ancestry names a printing outside the card table".into()
+                    "saved card names a card printing outside the catalog".into()
                 )),
                 "creation recorded: {with_creation}"
             );
@@ -47589,7 +47588,10 @@ mod tests {
             );
             assert_restores(&recordless);
             // A halt names the object a record names, or no particular one.
-            for (named, halted) in [(bolt, bolt), (ObjectId(u32::MAX), ObjectId(0))] {
+            for (named, halted, expected) in [
+                (bolt, bolt, "names no matching virtual copy"),
+                (ObjectId(u32::MAX), ObjectId(0), "object outside the game"),
+            ] {
                 let mut moved = base.clone();
                 for name in records {
                     move_copy_record(&mut moved, name, copy, named);
@@ -47597,7 +47599,7 @@ mod tests {
                 let mut moved = serde_round_trip(&moved);
                 assert!(step(&mut moved.clone(), Action::Pass)
                     .unwrap_err()
-                    .contains("names no matching virtual copy"));
+                    .contains(expected));
                 assert_restore_halts(&mut moved, halted);
             }
         }
@@ -48036,7 +48038,7 @@ mod tests {
             validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
             (
                 template,
-                "a spell copy record names no matching parent printing".to_string()
+                "spell copy origin names a card printing outside the catalog".to_string()
             )
         );
         assert_restore_halts(&mut restored, template);
@@ -48062,7 +48064,7 @@ mod tests {
             validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
             (
                 token,
-                "a spell copy record names no matching parent printing".into()
+                "saved card names a card printing outside the catalog".into()
             )
         );
         assert_restore_halts(&mut restored, token);
@@ -48101,7 +48103,7 @@ mod tests {
             validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
             (
                 counter,
-                "a cast identity receipt names no matching printing".into()
+                "cast receipt names a card printing outside the catalog".into()
             )
         );
         assert_restore_halts(&mut restored, counter);
