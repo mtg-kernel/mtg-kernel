@@ -3642,8 +3642,10 @@ fn paused_resolution_items_v1(state: &GameState) -> std::collections::BTreeSet<u
             } => ids.extend(spell_rows(*source)),
             // No resolving row: cleanup's discard, a cast's or an
             // activation's cost, an optional cost outside a spell's
-            // resolution, and Time Stop's cleanup discard.
+            // resolution, Time Stop's cleanup discard, and a resumed
+            // spell's terminal discard (the spell already left the stack).
             DiscardResume::None
+            | DiscardResume::FinishResumedSpellDiscard { .. }
             | DiscardResume::FinishCast { .. }
             | DiscardResume::FinishActivation { .. }
             | DiscardResume::FinishOptionalCost {
@@ -20256,17 +20258,15 @@ fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId
     {
         return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
-    // Established continuation validators still own their refusal state.
-    // Enforce restored receipts before any gameplay work or menu is exposed.
-    if let Some(halt) = restored_cast_receipt_halt_v1(state) {
-        return halt;
-    }
-    if crate::twinflame_tyrant_v1::combat::has_pending(state)
-        && effect::validate_pending_effect_choice(state).is_err()
-    {
-        return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-    }
     None
+}
+
+/// The saved-state check after main's restored-receipt check: a Twinflame
+/// combat packet's pending choice. Read only, in its own metered frame.
+fn preflight_twinflame_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId)> {
+    (crate::twinflame_tyrant_v1::combat::has_pending(state)
+        && effect::validate_pending_effect_choice(state).is_err())
+    .then_some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)))
 }
 
 fn advance_historical_preflight(
@@ -20286,6 +20286,27 @@ fn advance_historical_preflight(
             return crossed.settle_decision(state);
         }
         // The checks never refuse: each failure is a halt.
+        Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+            Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)))
+        }
+    };
+    if let Some((mechanic, source)) = halt {
+        state.engine.halted = Some((mechanic, source));
+        return Decision::Halted { mechanic, source };
+    }
+    // Established continuation validators still own their refusal state.
+    // Enforce restored receipts before any gameplay work or menu is exposed
+    // (main's check, unchanged: its refusal is returned, not recorded).
+    if let Some(halt) = restored_cast_receipt_halt_v1(state) {
+        return halt;
+    }
+    let halt = match crate::step_bound_v1::validate_metered_v1(state, |state| {
+        Ok(preflight_twinflame_halt_v1(state))
+    }) {
+        Ok(halt) => halt,
+        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
+            return crossed.settle_decision(state);
+        }
         Err(crate::step_bound_v1::StopV1::Refused(_)) => {
             Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)))
         }
@@ -35657,8 +35678,10 @@ fn admit_issued_offer_v1(state: &mut GameState, action: &Action) -> Result<Admis
     Ok(AdmissionV1::Admitted(issuance))
 }
 
-/// The checks every answer meets before its route: read only, uncharged.
-fn validate_step_world_v1(state: &GameState) -> Result<(), String> {
+/// The checks every answer meets before its route, uncharged. A refusal
+/// leaves the world untouched; a pass only clears main's one-time
+/// restored-receipt flag.
+fn validate_step_world_v1(state: &mut GameState) -> Result<(), String> {
     restore_preflight_v1(state).map_err(|(_, error)| error)?;
     if state.mandatory_loop_draw_v1.is_some() {
         return Err("the game is over: a mandatory loop made it a draw (rule 104.4b)".into());
