@@ -4,6 +4,8 @@ use crate::engine::{self, Action, Decision};
 use crate::ids::PlayerId;
 use crate::mana::ManaColor;
 use crate::policy_observation_v6::tests::put;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub(crate) fn ready(actor: PlayerId) -> GameState {
     let mut state = crate::policy_observation_v6::tests::ready_state_for(actor);
@@ -26,12 +28,22 @@ pub(crate) fn settle(state: &mut GameState) {
     for _ in 0..80 {
         match next(state) {
             Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+            }
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap();
+                engine::issue_and_step_for_test(
+                    state,
+                    Action::OrderTriggers((0..pending.len()).collect()),
+                )
+                .unwrap();
             }
             Decision::ChooseLegendPermanent { candidates, .. } => {
-                engine::step(state, Action::ChooseLegendPermanent(candidates[0])).unwrap();
+                engine::issue_and_step_for_test(
+                    state,
+                    Action::ChooseLegendPermanent(candidates[0]),
+                )
+                .unwrap();
             }
             other => panic!("unexpected real entry stage {other:?}"),
         }
@@ -46,7 +58,7 @@ pub(crate) fn cast(state: &mut GameState, actor: PlayerId) -> ObjectId {
         matches!(next(state), Decision::CastSpellOrPass {player,castable_spells,..}
         if player == actor && castable_spells.contains(&source))
     );
-    engine::step(state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
     settle(state);
     assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
     source
@@ -69,7 +81,7 @@ fn readonly(state: &GameState) {
     for _ in 0..2 {
         let mut bad = restore(state);
         let before = serde_json::to_vec(&bad).unwrap();
-        assert!(engine::step(&mut bad, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
         assert_eq!(serde_json::to_vec(&bad).unwrap(), before);
     }
 }
@@ -84,9 +96,11 @@ pub(crate) fn published(state: &mut GameState) -> StackItem {
             return item.clone();
         }
         match next(state) {
-            Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
-            }
+            Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
+                state,
+                Action::OrderTriggers((0..pending.len()).collect()),
+            )
+            .unwrap(),
             Decision::CastSpellOrPass { .. } => {}
             other => panic!("unexpected actual publication {other:?}"),
         }
@@ -315,14 +329,16 @@ fn genuine_uncollected_held_published_closed_owners_refuse_erasure_and_replay() 
                 capture_history_index: index,
                 item: Box::new(item.clone()),
                 kind: RemovalKindV1::Countered,
-            });
+            })
+            .defer_crossing_v1();
         bad.engine
             .event_history
             .push(CommittedEvent::ArahboTokenCompletedV1 {
                 capture_history_index: index,
                 removal_history_index: removed,
                 token_history_index: None,
-            });
+            })
+            .defer_crossing_v1();
         readonly(&bad);
         for field in 0..3 {
             let mut bad = state.clone();
@@ -396,7 +412,7 @@ fn genuine_garruk_and_arahbo_rows_publish_independently_of_authority_leaf() {
         state.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = 1;
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 2;
         next(&mut state);
-        engine::step(&mut state, Action::CastSpell(uprising)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(uprising)).unwrap();
         settle(&mut state);
         cast(&mut state, actor);
         let hand = state.players[actor.index()].hand.len();
@@ -408,7 +424,7 @@ fn genuine_garruk_and_arahbo_rows_publish_independently_of_authority_leaf() {
         let ready = crate::trigger::collect_and_process(&mut state);
         state.engine.pending_triggers.extend(ready);
         match next(&mut state) {
-            Decision::OrderTriggers { pending, .. } => engine::step(
+            Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                 &mut state,
                 Action::OrderTriggers((0..pending.len()).collect()),
             )

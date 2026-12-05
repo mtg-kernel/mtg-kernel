@@ -26,7 +26,7 @@ fn genuine_v64_paid_cast_meaning_and_full_public_form_restore_both_seats() {
             .any(|r| r.object == artist.0));
         mana(&mut state, actor, "Swamp", 1);
         mana(&mut state, actor, "Mountain", 2);
-        engine::step(&mut state, Action::CastSpell(artist)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(artist)).unwrap();
         assert!(
             matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
         );
@@ -108,13 +108,13 @@ fn genuine_v64_raid_sacrifice_discard_privacy_and_answered_restore_both_seats() 
                 assert!(choice.may_decline);
             }
             if mode == 0 {
-                engine::step(
+                engine::issue_and_step_for_test(
                     &mut state,
                     Action::ChooseEffectTarget(Target::Object(permanent)),
                 )
                 .unwrap();
             } else {
-                engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
                 assert_eq!(payment(&mut state, payer), vec![Target::Object(card)]);
                 let hidden = public::capture(&state, actor).unwrap();
                 let shown = public::capture(&state, payer).unwrap();
@@ -141,10 +141,14 @@ fn genuine_v64_raid_sacrifice_discard_privacy_and_answered_restore_both_seats() 
                 assert_eq!(public::capture(&hidden_world, actor).unwrap(), hidden);
                 assert_ne!(public::capture(&hidden_world, payer).unwrap(), shown);
                 if mode == 1 {
-                    engine::step(&mut state, Action::ChooseEffectTarget(Target::Object(card)))
-                        .unwrap();
+                    engine::issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseEffectTarget(Target::Object(card)),
+                    )
+                    .unwrap();
                 } else {
-                    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection)
+                        .unwrap();
                 }
             }
             let mut copy = restored(&state);
@@ -228,12 +232,13 @@ fn genuine_v64_paid_control_response_keeps_original_raid_controller_and_public_r
             matches!(next(&mut state), Decision::CastSpellOrPass { player, castable_spells, .. }
             if player == payer && castable_spells.contains(&employment))
         );
-        engine::step(&mut state, Action::CastSpell(employment)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(employment)).unwrap();
         assert!(
             matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. }
             if legal_targets.contains(&Target::Object(artist)))
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(artist))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(artist)))
+            .unwrap();
         let mut copy = restored(&state);
         for game in [&mut state, &mut copy] {
             resolve_response(game, employment);
@@ -264,7 +269,11 @@ fn genuine_v64_paid_control_response_keeps_original_raid_controller_and_public_r
                 .unwrap()
                 .iter()
                 .any(|r| r.object == artist.0 && r.controller == payer.into()));
-            engine::step(game, Action::ChooseEffectTarget(Target::Object(artist))).unwrap();
+            engine::issue_and_step_for_test(
+                game,
+                Action::ChooseEffectTarget(Target::Object(artist)),
+            )
+            .unwrap();
             drain(game);
             assert_eq!(game.objects.get(artist).zone, Zone::Graveyard);
             assert!(game.players[actor.index()].graveyard.contains(&artist));
@@ -287,7 +296,7 @@ fn quiet(state: &mut GameState, decision: Decision) {
         }
         other => panic!("unexpected Artist decision {other:?}"),
     };
-    engine::step(state, action).unwrap();
+    engine::issue_and_step_for_test(state, action).unwrap();
 }
 fn restored(state: &GameState) -> GameState {
     let bytes = serde_json::to_vec(state).unwrap();
@@ -314,7 +323,7 @@ pub(crate) fn paid(actor: PlayerId) -> (GameState, ObjectId) {
     assert!(card_def::preflight_fully_supported_deck(&[460]).is_err());
     mana(&mut state, actor, "Swamp", 1);
     mana(&mut state, actor, "Mountain", 2);
-    engine::step(&mut state, Action::CastSpell(artist)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(artist)).unwrap();
     assert!(
         matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
     );
@@ -418,25 +427,25 @@ fn genuine_paid_sacrifice_discard_decline_and_empty_rosters_restore_both_seats()
             let mut prompt_restore = restored(&state);
             for game in [&mut state, &mut prompt_restore] {
                 if mode == 0 {
-                    engine::step(
+                    engine::issue_and_step_for_test(
                         game,
                         Action::ChooseEffectTarget(Target::Object(permanent.unwrap())),
                     )
                     .unwrap();
                 } else if mode < 3 {
-                    engine::step(game, Action::FinishEffectSelection).unwrap();
+                    engine::issue_and_step_for_test(game, Action::FinishEffectSelection).unwrap();
                     assert_eq!(payment(game, payer), vec![Target::Object(card.unwrap())]);
                 } else if mode == 3 {
                     assert_eq!(payment(game, payer), vec![Target::Object(card.unwrap())]);
                 }
                 if mode == 1 || mode == 3 {
-                    engine::step(
+                    engine::issue_and_step_for_test(
                         game,
                         Action::ChooseEffectTarget(Target::Object(card.unwrap())),
                     )
                     .unwrap();
                 } else if mode == 2 {
-                    engine::step(game, Action::FinishEffectSelection).unwrap();
+                    engine::issue_and_step_for_test(game, Action::FinishEffectSelection).unwrap();
                 }
             }
             assert_same(&state, &prompt_restore);
@@ -477,7 +486,7 @@ fn genuine_non_target_nonland_roster_includes_hexproof_and_excludes_paid_animate
         // battlefield support fixtures using their represented printed types.
         let land = put(&mut state, payer, "Soulstone Sanctuary", Zone::Battlefield);
         mana(&mut state, payer, "Mountain", 4);
-        engine::step(&mut state, Action::ActivateAbility(land, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(land, 0)).unwrap();
         drain(&mut state);
         assert!(engine::object_has_type(&state, land, CardType::Land));
         assert!(engine::object_has_type(&state, land, CardType::Creature));
@@ -498,11 +507,13 @@ fn genuine_non_target_nonland_roster_includes_hexproof_and_excludes_paid_animate
         assert!(!legal.contains(&Target::Object(land)));
         assert!(!legal.contains(&Target::Object(artist)));
         let before = serde_json::to_vec(&state).unwrap();
-        assert!(
-            engine::step(&mut state, Action::ChooseEffectTarget(Target::Object(land))).is_err()
-        );
+        assert!(engine::issue_and_step_for_test(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(land))
+        )
+        .is_err());
         assert_eq!(serde_json::to_vec(&state).unwrap(), before);
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseEffectTarget(Target::Object(hexproof)),
         )
@@ -533,11 +544,12 @@ fn genuine_paid_flash_control_response_keeps_captured_payer_and_allows_source_sa
             matches!(next(&mut state), Decision::CastSpellOrPass { player, castable_spells, .. }
             if player == payer && castable_spells.contains(&employment))
         );
-        engine::step(&mut state, Action::CastSpell(employment)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(employment)).unwrap();
         assert!(
             matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(artist)))
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(artist))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(artist)))
+            .unwrap();
         let mut response_restore = restored(&state);
         for game in [&mut state, &mut response_restore] {
             resolve_response(game, employment);
@@ -545,7 +557,11 @@ fn genuine_paid_flash_control_response_keeps_captured_payer_and_allows_source_sa
             assert_eq!(game.objects.get(artist).owner, actor);
             assert_eq!(game.stack.last(), Some(&original));
             assert!(payment(game, payer).contains(&Target::Object(artist)));
-            engine::step(game, Action::ChooseEffectTarget(Target::Object(artist))).unwrap();
+            engine::issue_and_step_for_test(
+                game,
+                Action::ChooseEffectTarget(Target::Object(artist)),
+            )
+            .unwrap();
         }
         assert_same(&state, &response_restore);
         let mut answer_restore = restored(&state);
@@ -594,15 +610,17 @@ fn genuine_no_attack_and_paid_source_departure_reentry_preserve_original_trigger
         );
         let bounce = put(&mut state, actor, "Run Away Together", Zone::Hand);
         mana(&mut state, actor, "Island", 2);
-        engine::step(&mut state, Action::CastSpell(bounce)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(bounce)).unwrap();
         assert!(
             matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(artist)))
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(artist))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(artist)))
+            .unwrap();
         assert!(
             matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(other)))
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(other))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(other)))
+            .unwrap();
         resolve_response(&mut state, bounce);
         assert_eq!(state.objects.get(artist).zone, Zone::Hand);
         priority(&mut state, actor);
@@ -610,7 +628,7 @@ fn genuine_no_attack_and_paid_source_departure_reentry_preserve_original_trigger
         // cost, so that payment cannot consume Artist's only black unit.
         mana(&mut state, actor, "Swamp", 1);
         mana(&mut state, actor, "Mountain", 2);
-        engine::step(&mut state, Action::CastSpell(artist)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(artist)).unwrap();
         for _ in 0..16 {
             let decision = next(&mut state);
             if state.objects.get(artist).zone == Zone::Battlefield {
@@ -627,7 +645,11 @@ fn genuine_no_attack_and_paid_source_departure_reentry_preserve_original_trigger
         );
         let mut copy = restored(&state);
         for game in [&mut state, &mut copy] {
-            engine::step(game, Action::ChooseEffectTarget(Target::Object(victim))).unwrap();
+            engine::issue_and_step_for_test(
+                game,
+                Action::ChooseEffectTarget(Target::Object(victim)),
+            )
+            .unwrap();
             drain(game);
             assert_eq!(game.objects.get(artist).zone, Zone::Battlefield);
             assert_eq!(game.objects.get(victim).zone, Zone::Graveyard);
@@ -732,7 +754,7 @@ fn genuine_paid_restore_forgery_refusals_and_consumed_row_cleanup_both_seats() {
             }
             refuses_readonly(forged, &format!("waiting forgery mode {mode}"));
         }
-        engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
         // The private native handoff authenticates unique ownership of the
         // ready public row. A duplicate still has a structurally valid top
         // row, so test that rejection at the actual acquisition boundary.
@@ -785,7 +807,7 @@ fn genuine_paid_restore_forgery_refusals_and_consumed_row_cleanup_both_seats() {
         *path = vec![0];
         choice.path = vec![0];
         refuses_readonly(forged, "discard path changed");
-        engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
         let item = state
             .engine
             .pending_effect
@@ -822,11 +844,12 @@ fn genuine_paid_fiery_sacrifice_replacement_and_discard_madness_keep_cost_paid_b
         raid(&mut state, actor, artist, true);
         let fiery = put(&mut state, actor, "Fiery Annihilation", Zone::Hand);
         mana(&mut state, actor, "Mountain", 3);
-        engine::step(&mut state, Action::CastSpell(fiery)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(fiery)).unwrap();
         assert!(
             matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(victim)))
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(victim)))
+            .unwrap();
         assert!(matches!(
             next(&mut state),
             Decision::ChooseTargets {
@@ -834,14 +857,14 @@ fn genuine_paid_fiery_sacrifice_replacement_and_discard_madness_keep_cost_paid_b
                 ..
             }
         ));
-        engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
         resolve_response(&mut state, fiery);
         assert_eq!(state.objects.get(victim).damage, 5);
         assert_eq!(state.objects.get(victim).zone, Zone::Battlefield);
         event::validate_exile_if_dies_replacements(&state).unwrap();
         assert_eq!(payment(&mut state, payer), vec![Target::Object(victim)]);
         let life = state.players[payer.index()].life;
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseEffectTarget(Target::Object(victim)),
         )
@@ -861,7 +884,7 @@ fn genuine_paid_fiery_sacrifice_replacement_and_discard_madness_keep_cost_paid_b
         raid(&mut state, actor, artist, true);
         assert_eq!(payment(&mut state, payer), vec![Target::Object(temper)]);
         let life = state.players[payer.index()].life;
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseEffectTarget(Target::Object(temper)),
         )
@@ -876,7 +899,8 @@ fn genuine_paid_fiery_sacrifice_replacement_and_discard_madness_keep_cost_paid_b
                     assert!(game.engine.pending_effect.is_none());
                     assert_eq!(game.objects.get(temper).zone, Zone::Exile);
                     offered = true;
-                    engine::step(game, Action::ChooseMadnessCast(false)).unwrap();
+                    engine::issue_and_step_for_test(game, Action::ChooseMadnessCast(false))
+                        .unwrap();
                     break;
                 }
                 quiet(game, decision);

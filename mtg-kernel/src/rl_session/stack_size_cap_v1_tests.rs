@@ -60,7 +60,8 @@ pub(super) fn untap_stack(items: usize) -> (GameState, ObjectId) {
             } => assert!(activatable_abilities.contains(&(monolith, 0))),
             other => panic!("expected priority, got {other:?}"),
         }
-        crate::engine::step(&mut state, Action::ActivateAbility(monolith, 0)).unwrap();
+        crate::engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(monolith, 0))
+            .unwrap();
     }
     // The last activation is still staged until the engine advances.
     assert!(matches!(
@@ -331,7 +332,8 @@ fn stack_size_cap_names_first_item_beyond_cap_and_preserves_prior_terminal() {
     assert_ne!(monolith_a, monolith_b);
     for source in [monolith_b, monolith_a] {
         state.players[0].mana_pool[ManaColor::C.pool_index()] += 1;
-        crate::engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        crate::engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0))
+            .unwrap();
         assert!(matches!(
             crate::engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }

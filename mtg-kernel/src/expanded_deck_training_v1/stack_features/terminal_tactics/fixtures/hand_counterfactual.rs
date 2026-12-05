@@ -31,7 +31,7 @@ fn position(actor: u8, bolt: bool, reverse: bool) -> FastActorSessionV1 {
         }
     }
     state.players[own.index()].mana_pool[ManaColor::R.pool_index()] = 2;
-    engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }

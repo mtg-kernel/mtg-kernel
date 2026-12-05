@@ -183,6 +183,9 @@ pub(crate) fn note_attempt(
     let Ok(root) = crate::effect::validated_definition_owned_root_effect(state, pending) else {
         return;
     };
+    // Tests: these history scans must not run after a crossing (a42db810a).
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "staged draw attempt scan");
     let start = attempts(state, pending, path)
         .0
         .unwrap_or(state.engine.event_history.len());
@@ -375,7 +378,8 @@ pub(crate) fn begin(
             return Err("Occult Epiphany changed its original draw count".into());
         }
         super::require_new_instruction(state, pending)?;
-        start_instruction(state, pending, instruction, source, count, extra);
+        start_instruction(state, pending, instruction, source, count, extra)
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     } else {
         super::start_with(state, pending, instruction, source, count, |started| {
             JournalV1::StartedLeafV1 {
@@ -383,7 +387,8 @@ pub(crate) fn begin(
                 extra,
                 path: path.to_vec(),
             }
-        });
+        })
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     }
     Ok(true)
 }

@@ -88,6 +88,31 @@ class ShardPlanTests(unittest.TestCase):
             self.assertEqual(default, 1.0)
 
 
+class SuiteModulesTests(unittest.TestCase):
+    def test_a_helper_placed_outside_the_suite_directory_is_not_a_suite_module(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            tests = root / "mtg-kernel" / "tests"
+            (tests / "fdn").mkdir(parents=True)
+            (tests / "common").mkdir()
+            for name in ("alpha", "helper"):
+                (tests / "fdn" / f"{name}.rs").write_text("")
+            (tests / "common" / "issue_v1.rs").write_text("")
+            (tests / "fdn_integration.rs").write_text(
+                '#[path = "common/issue_v1.rs"]\nmod issue_v1;\n\nmod alpha;\n'
+                '#[path = "fdn/helper.rs"]\nmod helper;\n'
+            )
+            self.assertEqual(integration.suite_modules(root, "fdn_integration"), ["alpha", "helper"])
+            # A suite file still has to declare every source of its directory.
+            (tests / "fdn" / "beta.rs").write_text("")
+            with self.assertRaisesRegex(ValueError, "module declarations do not match"):
+                integration.suite_modules(root, "fdn_integration")
+
+    def test_every_suite_of_the_repository_matches_its_inventory(self):
+        for suite in integration.SUITES:
+            self.assertTrue(integration.suite_modules(ROOT, suite), suite)
+
+
 class CheckedInTableTests(unittest.TestCase):
     def test_the_eternal_shards_of_ci_cover_the_real_inventory(self):
         modules = integration.suite_modules(ROOT, "eternal_integration")

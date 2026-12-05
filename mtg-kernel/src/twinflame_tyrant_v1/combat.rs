@@ -1,12 +1,15 @@
 //! Stackless combat replacement ordering. Only the actual engine wave can publish.
 use crate::effect::crystal_prevention_v1::{BatchDamageV2, BatchOutcomeV2, ChoiceV1, PreventionV1};
-use crate::engine::{CombatState, Decision};
+use crate::engine::{Action, CombatState, Decision};
 use crate::event::{
     ActiveReplacement, CommittedEvent as E, DamageProposed, ProposedEvent, ReplacementEffectKind,
 };
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{GameObject, GameState, Step, Target};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
+use crate::step_bound_v1::{append_v1, crossed_v1, inner_pass, StopV1};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +237,14 @@ fn decision_for(p: &PendingV38) -> Result<Option<Decision>, String> {
     }
     Ok(None)
 }
+
+pub(crate) fn pending_decision_source_v1(state: &GameState) -> Option<ObjectId> {
+    let pending = state.engine.twinflame_combat_v38.0.as_ref()?;
+    // Choosing which simultaneous packet to allocate has no single owner.
+    // Once selected, the packet itself owns any remaining replacement choice.
+    Some(pending.packets.get(pending.selected?)?.source)
+}
+
 fn transition(
     original: &PublicationV38,
     before: &PendingV38,
@@ -345,6 +356,42 @@ fn survivors(outcomes: &[BatchOutcomeV2]) -> Result<Vec<ProposedEvent>, String> 
 }
 pub(crate) fn has_pending(state: &GameState) -> bool {
     state.engine.twinflame_combat_v38.0.is_some()
+}
+/// The driver answers this owner itself unless Drake custody routes the
+/// combat answer through the linked operation.
+pub(crate) fn native_route(state: &GameState) -> bool {
+    has_pending(state) && !crate::drake_hatcher_v1::custody::relevant(state)
+}
+/// The width of the menu `decision_for` offers for this saved owner, read
+/// without building a decision or narrowing the width to `u16`. `None` when
+/// the owner offers no menu, including when a saved packet index does not
+/// resolve (such an owner exposes nothing, so nothing can answer it).
+fn offered_width(p: &PendingV38) -> Option<usize> {
+    if p.remaining.iter().any(|at| *at >= p.packets.len()) {
+        return None;
+    }
+    let width = match p.selected {
+        Some(at) => {
+            let packet = p.packets.get(at)?;
+            needs_order(packet).then_some(packet.options.len())?
+        }
+        None => allocation_choices(p).len(),
+    };
+    (width > 0).then_some(width)
+}
+/// Admission equals the menu `decision_for` would offer from the saved
+/// owner: the selected packet's replacement options only when they need an
+/// order, else the leading chooser's group only when it shares a shield.
+/// Read-only and width-exact, so an unoffered index is refused before the
+/// checkpoint authentication that may charge the meter; `answer` still
+/// applies the exact menu after authentication.
+pub(crate) fn saved_menu_offers(state: &GameState, action: &Action) -> bool {
+    let (Some(pending), Action::ChooseEffectOption(index)) =
+        (state.engine.twinflame_combat_v38.0.as_ref(), action)
+    else {
+        return false;
+    };
+    offered_width(pending).is_some_and(|width| usize::from(*index) < width)
 }
 pub(crate) fn shield_is_owned(state: &GameState, replacement: &ActiveReplacement) -> bool {
     state
@@ -482,10 +529,45 @@ pub(crate) fn begin(
         .event_history
         .push(E::TwinflameCombatPublishedV38 {
             publication: Box::new(original),
-        });
+        })
+        .defer_crossing_v1();
     state.engine.twinflame_combat_v38.0 = Some(pending);
-    drive(state)?;
+    // The publication append may be the crossing: the owner it installs is
+    // bookkeeping, and nothing sizes a menu or performs a packet after it.
+    let driven = crossed_v1(state)
+        .map_err(StopV1::from)
+        .and_then(|()| drive(state));
+    settle_at_boundary(state, driven)?;
     Ok(true)
+}
+
+/// The combat operation's boundary with the driver. A crossing anywhere in
+/// the operation propagates here with `?` and is settled on the live world;
+/// the driver returns the recorded halt at its next boundary.
+fn settle_at_boundary(state: &mut GameState, result: Result<(), StopV1>) -> Result<(), String> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(StopV1::Crossed(crossed)) => {
+            crossed.settle(state);
+            Ok(())
+        }
+        Err(StopV1::Refused(refusal)) => Err(refusal),
+    }
+}
+/// The menu `decision_for` builds from the saved owner, unvalidated (tests
+/// only): the decision a driver issues for a genuine owner of this shape.
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+pub(crate) fn saved_menu_decision_for_test(state: &GameState) -> Option<Decision> {
+    state
+        .engine
+        .twinflame_combat_v38
+        .0
+        .as_ref()
+        .and_then(|pending| decision_for(pending).ok().flatten())
 }
 pub(crate) fn decision(state: &GameState) -> Result<Option<Decision>, String> {
     validate(state)?;
@@ -499,7 +581,11 @@ pub(crate) fn decision(state: &GameState) -> Result<Option<Decision>, String> {
         .as_ref()
         .map_or(Ok(None), decision_for)
 }
-fn perform(state: &mut GameState, kind: InputKindV38, chosen: bool) -> Result<(), String> {
+/// Every charge here either propagates its crossing at once or is the last
+/// work: the input append, the shield the replacement applies, the commit and
+/// its finishing events, and the operation append (after which only the
+/// owner bookkeeping that names that operation runs).
+fn perform(state: &mut GameState, kind: InputKindV38, chosen: bool) -> Result<(), StopV1> {
     let before = state
         .engine
         .twinflame_combat_v38
@@ -510,14 +596,17 @@ fn perform(state: &mut GameState, kind: InputKindV38, chosen: bool) -> Result<()
     let mut after = transition(&original, &before, &kind, chosen)?;
     let input = u32::try_from(state.engine.event_history.len())
         .map_err(|_| "combat input index exceeds u32")?;
-    state.engine.event_history.push(E::TwinflameCombatInputV38 {
-        input: Box::new(InputV38 {
-            index: input,
-            before: before.clone(),
-            kind: kind.clone(),
-            chosen,
-        }),
-    });
+    append_v1(
+        state,
+        E::TwinflameCombatInputV38 {
+            input: Box::new(InputV38 {
+                index: input,
+                before: before.clone(),
+                kind: kind.clone(),
+                chosen,
+            }),
+        },
+    )?;
     if let InputKindV38::Replacement(option) = kind {
         let at = before.selected.unwrap();
         if let PreventionV1::Replacement(r) = &before.packets[at].options[option as usize] {
@@ -526,6 +615,7 @@ fn perform(state: &mut GameState, kind: InputKindV38, chosen: bool) -> Result<()
                 ProposedEvent::Damage(proposed(&before.packets[at])),
                 state,
             );
+            crossed_v1(state)?;
             let amount = match result {
                 Some(ProposedEvent::Damage(d)) => d.amount,
                 None => 0,
@@ -546,6 +636,7 @@ fn perform(state: &mut GameState, kind: InputKindV38, chosen: bool) -> Result<()
         let log_start = state.engine.event_log.len();
         crate::event::commit_twinflame_prepared_combat(state, survivors(&after.outcomes)?, &owner)?;
         crate::engine::finish_combat_damage_events_v38(state, log_start);
+        crossed_v1(state)?;
     }
     let index = u32::try_from(state.engine.event_history.len())
         .map_err(|_| "combat operation index exceeds u32")?;
@@ -578,20 +669,50 @@ fn perform(state: &mut GameState, kind: InputKindV38, chosen: bool) -> Result<()
         gains: indices(1)?,
         combat_player_damage: indices(2)?,
     };
+    // The owner names the operation before its receipt is journaled, so the
+    // receipt append is the last write: when it is the crossing, nothing
+    // after it (no owner change, no legacy combat) touches the world.
+    state.engine.twinflame_combat_v38.0 = saved;
     state
         .engine
         .event_history
         .push(E::TwinflameCombatOperationV38 {
             operation: Box::new(operation),
-        });
-    state.engine.twinflame_combat_v38.0 = saved;
+        })?;
     if complete && original.legacy_normal_after {
         crate::engine::resume_legacy_combat_normal_v38(state);
     }
     Ok(())
 }
-fn drive(state: &mut GameState) -> Result<(), String> {
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+thread_local! {
+    static DRIVE_MENUS_V1: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Menus the combat driver began to size since the last call (tests only).
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+pub(crate) fn take_drive_menus_v1() -> u64 {
+    DRIVE_MENUS_V1.with(|count| count.replace(0))
+}
+fn drive(state: &mut GameState) -> Result<(), StopV1> {
     while let Some(pending) = state.engine.twinflame_combat_v38.0.as_ref() {
+        // Every charge before this point propagated its own crossing; this
+        // guards the entry of a drive whose caller's work was unmetered.
+        crossed_v1(state)?;
+        #[cfg(all(
+            test,
+            feature = "limited-fdn-fixtures",
+            not(feature = "standard-magezero-fixtures")
+        ))]
+        DRIVE_MENUS_V1.with(|count| count.set(count.get() + 1));
         if decision_for(pending)?.is_some() {
             break;
         }
@@ -612,9 +733,7 @@ fn drive(state: &mut GameState) -> Result<(), String> {
         };
         perform(state, kind, false)?;
         // An inner loop of the decision driver: bounded by `step_bound_v1`.
-        if crate::step_bound_v1::inner_pass(state) {
-            return Err("step bound exceeded".to_string());
-        }
+        inner_pass(state)?;
     }
     Ok(())
 }
@@ -644,8 +763,8 @@ pub(crate) fn answer(state: &mut GameState, index: u16) -> Result<(), String> {
         &kind,
         true,
     )?;
-    perform(state, kind, true)?;
-    drive(state)
+    let result = perform(state, kind, true).and_then(|()| drive(state));
+    settle_at_boundary(state, result)
 }
 
 pub(crate) fn validate(state: &GameState) -> Result<(), String> {

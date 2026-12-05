@@ -42,6 +42,7 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
@@ -428,18 +429,21 @@ pub(crate) fn delayed_effect_matches(name: &str, effect: &EffectOp) -> bool {
 }
 // ---- Effect leaves ------------------------------------------------------------------
 
-pub(crate) fn execute(op: &P2cOpV1, ctx: &ExecCtx, state: &mut GameState) {
+pub(crate) fn execute(op: &P2cOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     match op {
         P2cOpV1::DeathV1 => {
             let Some(card) =
                 legal_object_target(ctx, state, 0, TargetSpec::CreatureCardInOwnGraveyard)
             else {
-                return;
+                return Ok(());
             };
             let value = CARD_DEFS
                 .get(usize::from(state.objects.get(card).card_def))
                 .map_or(0, |def| i32::from(def.mana_value));
-            event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Battlefield));
+            event::try_propose_and_commit(
+                state,
+                ProposedEvent::zone_change(card, Zone::Battlefield),
+            )?;
             if value > 0 {
                 event::propose_and_commit(state, ProposedEvent::life_loss(ctx.controller, value));
             }
@@ -456,7 +460,7 @@ pub(crate) fn execute(op: &P2cOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 })
                 .collect::<Vec<_>>();
             if lands.is_empty() {
-                return;
+                return Ok(());
             }
             let timestamp = crate::engine::next_timestamp(state);
             let now = TurnV1::now(state);
@@ -472,7 +476,7 @@ pub(crate) fn execute(op: &P2cOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         P2cOpV1::DestroyNoRegenV1 => {
             let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::Creature) else {
-                return;
+                return Ok(());
             };
             // "It can't be regenerated" for this destruction only.
             let record = (live_link(state, object), TurnV1::now(state));
@@ -481,7 +485,7 @@ pub(crate) fn execute(op: &P2cOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if added {
                 forbid_regeneration(state, object);
             }
-            destroy(ctx, state, object);
+            destroy(ctx, state, object)?;
             if added {
                 crate::eternal_premodern_p1a_v1::p1a_state(state)
                     .no_regeneration
@@ -506,7 +510,7 @@ pub(crate) fn execute(op: &P2cOpV1, ctx: &ExecCtx, state: &mut GameState) {
         P2cOpV1::PetradonReturnV1 => petradon_return(ctx, state),
         P2cOpV1::DevourerCountersV1 => {
             let Some(devourer) = live_ability_source(ctx, state) else {
-                return;
+                return Ok(());
             };
             let value = ctx
                 .paid_cost_refs
@@ -521,10 +525,10 @@ pub(crate) fn execute(op: &P2cOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         P2cOpV1::SacrificeSourceV1 => {
             let Some(source) = live_ability_source(ctx, state) else {
-                return;
+                return Ok(());
             };
             if state.objects.get(source).controller != ctx.controller {
-                return;
+                return Ok(());
             }
             event::log_sacrifice(state, source);
             event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Graveyard));
@@ -542,6 +546,7 @@ pub(crate) fn execute(op: &P2cOpV1, ctx: &ExecCtx, state: &mut GameState) {
         // Choices run in `drive`.
         P2cOpV1::ExhumeV1 | P2cOpV1::DonatedTriggerV1 { .. } => halt(state, ctx.source),
     }
+    crossed_v1(state)
 }
 
 /// Hermit Druid: reveal cards from the top of the library until a basic land
@@ -601,13 +606,17 @@ fn petradon_exile(ctx: &ExecCtx, state: &mut GameState) {
     if lands.is_empty() {
         return;
     }
-    event::propose_and_commit_batch(
+    if event::try_propose_and_commit_batch(
         state,
         lands
             .iter()
             .map(|&land| ProposedEvent::zone_change(land, Zone::Exile))
             .collect(),
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     // If Petradon already left, nothing will return the lands.
     let Some(petradon) = live_ability_source(ctx, state) else {
         return;
@@ -766,7 +775,9 @@ pub(crate) fn drive(
             )
         }
         other => {
-            execute(other, &continuation.ctx, state);
+            // A crossing stays latched in the state, as before `execute`
+            // returned it; the staging caller reads the latch and settles.
+            let _crossed = execute(other, &continuation.ctx, state);
             Ok(false)
         }
     }

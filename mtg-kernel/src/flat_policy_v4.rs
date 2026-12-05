@@ -326,11 +326,11 @@ mod tests {
         if land_in_hand {
             put(&mut state, PlayerId::P0, "Mountain", Zone::Hand);
         }
-        engine::step(&mut state, Action::CastSpell(mox)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(mox)).unwrap();
         let option_count = loop {
             match engine::advance_until_decision(&mut state) {
                 Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
-                    engine::step(&mut state, Action::Pass).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 }
                 Decision::ChooseEffectOption {
                     player,
@@ -411,8 +411,12 @@ mod tests {
         }
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 8;
         for spell in spells {
-            engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
@@ -485,12 +489,14 @@ mod tests {
                     Decision::CastSpellOrPass { activatable_abilities, .. }
                         if activatable_abilities.contains(&(source, 0))
                 ));
-                engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0))
+                    .unwrap();
                 if let Decision::ChooseCostTargets { candidates, .. } =
                     engine::advance_until_decision(&mut state)
                 {
                     assert!(candidates.contains(&returned));
-                    engine::step(&mut state, Action::ChooseCostTarget(returned)).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(returned))
+                        .unwrap();
                 }
                 assert!(matches!(
                     engine::advance_until_decision(&mut state),
@@ -502,11 +508,11 @@ mod tests {
             assert_eq!(state.objects.get(ninja).zone, Zone::Hand);
 
             if state.priority_player == actor {
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert_eq!(state.priority_player, observer);
             let stacked = state.clone();
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
@@ -514,7 +520,7 @@ mod tests {
             assert_eq!(state.stack.len(), usize::from(activate_twice));
             assert_eq!(state.objects.get(ninja).zone, Zone::Battlefield);
             if state.priority_player == actor {
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert_eq!(state.priority_player, observer);
             [stacked, state]
@@ -644,12 +650,13 @@ mod tests {
         put(&mut initial, observer, "Lightning Bolt", Zone::Hand);
         initial.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = 2;
         initial.players[observer.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-        engine::step(&mut initial, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut initial, Action::CastSpell(spell)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut initial),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(&mut initial, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut initial, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut initial),
             Decision::ChooseEffectOption {
@@ -657,7 +664,7 @@ mod tests {
                 ..
             }
         ));
-        engine::step(&mut initial, Action::ChooseEffectOption(1)).unwrap();
+        engine::issue_and_step_for_test(&mut initial, Action::ChooseEffectOption(1)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut initial),
             Decision::ChooseCostTargets { .. }
@@ -666,7 +673,7 @@ mod tests {
         let mut encoder = FlatDecisionEncoderV4::default();
         let tensors = [known, hidden].map(|chosen| {
             let mut state = initial.clone();
-            engine::step(&mut state, Action::ChooseCostTarget(chosen)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(chosen)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
@@ -676,7 +683,7 @@ mod tests {
             assert_eq!(paid.object, chosen);
             assert!(paid.visible_to(observer));
             if state.priority_player == actor {
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             let (owned, decision) = issue567_encode(state, observer, &mut encoder);
             let [cost] = decision
@@ -854,19 +861,20 @@ mod tests {
         put(&mut state, PlayerId::P1, "Lightning Bolt", Zone::Hand);
         state.players[0].mana_pool[ManaColor::U.pool_index()] = 6;
         state.players[1].mana_pool[ManaColor::R.pool_index()] = 1;
-        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
         ));
         assert_eq!(state.objects.get(source).zone, Zone::Graveyard);
         if state.priority_player == PlayerId::P0 {
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         let session = FastActorSessionV1::from_v3_fixture_state(state.clone());
         let FastActorResponseV1::Decision(current) = session.current_response() else {
@@ -957,14 +965,17 @@ mod tests {
                     player: PlayerId::P1,
                     ..
                 } => {
-                    engine::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(0))
+                        .unwrap();
                 }
                 Decision::CastSpellOrPass { .. }
                     if state.step == Step::Main1 && state.stack.is_empty() =>
                 {
                     break
                 }
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("expected opening reveal or priority, got {other:?}"),
             }
         }
@@ -983,14 +994,16 @@ mod tests {
 
         let mox = put(&mut state, PlayerId::P0, "Mox Pearl", Zone::Hand);
         state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(mox)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(mox)).unwrap();
         for _ in 0..16 {
             match engine::advance_until_decision(&mut state) {
                 Decision::ChooseEffectOption {
                     player: PlayerId::P0,
                     ..
                 } => break,
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("expected Chancellor tax or priority, got {other:?}"),
             }
         }
@@ -1260,16 +1273,20 @@ mod tests {
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 8;
         match scenario {
             "player" => {
-                engine::step(&mut state, Action::CastSpell(source)).unwrap();
-                engine::step(&mut state, Action::ChooseTarget(Target::Player(opponent))).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut state,
+                    Action::ChooseTarget(Target::Player(opponent)),
+                )
+                .unwrap();
             }
             "kicked" => {
-                engine::step(&mut state, Action::CastSpell(source)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
                 assert!(matches!(
                     engine::advance_until_decision(&mut state),
                     Decision::ChooseKicker { .. }
                 ));
-                engine::step(&mut state, Action::ChooseKicker(true)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::ChooseKicker(true)).unwrap();
             }
             "empty" => {}
             _ => panic!("unknown scenario"),
@@ -1449,12 +1466,12 @@ mod tests {
             state.players[0].mana_pool[ManaColor::R.pool_index()] = 5;
             let spell = put(&mut state, PlayerId::P0, "Goblin Bushwhacker", Zone::Hand);
             put(&mut state, PlayerId::P0, "Lightning Bolt", Zone::Hand);
-            engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseKicker { .. }
             ));
-            engine::step(&mut state, Action::ChooseKicker(kicked)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseKicker(kicked)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }

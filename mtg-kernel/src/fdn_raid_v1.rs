@@ -79,7 +79,11 @@ mod printed_entry_predicate_tests {
                     crate::policy_observation_v6::tests::ready_state_with_turn_authority(player);
                 state.step = Step::DeclareAttackers;
                 let attacker = put(&mut state, player, "Guttersnipe", Zone::Battlefield);
-                engine::step(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut state,
+                    Action::DeclareAttackers(vec![attacker]),
+                )
+                .unwrap();
                 state.engine.event_log.clear();
                 let source = put(&mut state, player, name, Zone::Battlefield);
                 let aura = put(&mut state, player, "Witness Protection", Zone::Battlefield);

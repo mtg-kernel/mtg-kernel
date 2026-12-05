@@ -218,8 +218,10 @@ pub(crate) fn answer(
                     crate::event::ProposedEvent::life_payment(ctx.controller, 2),
                 );
             }
-            if !crate::engine::pay_effect_mana(ctx.controller, &colored, 0, &mut projected) {
-                return Err("creature payment became unaffordable".into());
+            match crate::engine::pay_effect_mana(ctx.controller, &colored, 0, &mut projected) {
+                Ok(true) => {}
+                Ok(false) => return Err("creature payment became unaffordable".into()),
+                Err(crossed) => return Err(crossed.into_native_v1()),
             }
             let source = ctx
                 .ability_source_contract

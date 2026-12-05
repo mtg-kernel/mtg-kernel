@@ -255,7 +255,9 @@ pub(crate) fn execute(op: &P3bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             // "Its mana value" as it was destroyed: read before the
             // destruction, which it may survive (indestructible, regenerated).
             let mana_value = crate::engine::object_mana_value(state, artifact);
-            destroy(ctx, state, artifact);
+            if destroy(ctx, state, artifact).is_err() {
+                return;
+            }
             let Some(tinkerer) = live_ability_source(ctx, state) else {
                 return;
             };

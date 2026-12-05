@@ -5,8 +5,11 @@
 
 use crate::engine::{Action, Decision};
 use crate::event::{self, ProposedEvent};
+#[cfg(feature = "eternal-fixtures")]
+use crate::ids::ObjectId;
 use crate::ids::PlayerId;
 use crate::state::{GameState, ObjectLinkV4, Step, Zone};
+use crate::step_bound_v1::{crossed_v1, StopV1};
 use serde::{Deserialize, Serialize};
 
 const HAND_SIZE: u8 = 7;
@@ -74,6 +77,7 @@ fn hand_bindings(state: &GameState, player: PlayerId) -> Vec<ObjectLinkV4> {
 /// Opt in after the normal initial seven event draws, before engine advance.
 /// This preserves the initial-deal identity of all existing reset modes.
 pub fn enable_london_mulligans_v1(state: &mut GameState) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if state.london_mulligans_v1.is_some()
         || !matches!(state.starting_player, PlayerId::P0 | PlayerId::P1)
         || state.turn != 1
@@ -100,7 +104,32 @@ pub fn enable_london_mulligans_v1(state: &mut GameState) -> Result<(), String> {
         hands,
         stage: StageV1::Announce { next: 0 },
     });
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::stage_london_decision_owner_v1(state);
     Ok(())
+}
+
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn powder_source_at_staging_v1(state: &GameState) -> Option<ObjectId> {
+    let pregame = state.london_mulligans_v1.as_ref()?;
+    let StageV1::Announce { next } = pregame.stage else {
+        return None;
+    };
+    if !matches!(pregame.starting_player, PlayerId::P0 | PlayerId::P1) {
+        return None;
+    }
+    let player = (next..2).map(|next| pregame.player(next)).find(|player| {
+        let index = player.index();
+        !pregame.kept[index] && pregame.counts[index] < HAND_SIZE
+    })?;
+    let hand = &state.players[player.index()].hand;
+    if hand
+        .iter()
+        .any(|&card| state.objects.try_get(card).is_none())
+    {
+        return None;
+    }
+    crate::eternal_vintage_e7b_v1::statics::serum_powder_offer(state, player)
 }
 
 pub(crate) fn has_pending(state: &GameState) -> bool {
@@ -143,6 +172,15 @@ fn validate(state: &GameState) -> Result<(), String> {
 }
 
 pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>, String> {
+    match try_drain_or_decide(state) {
+        Ok(decision) => Ok(decision),
+        Err(StopV1::Crossed(crossed)) => Ok(Some(crossed.settle_decision(state))),
+        Err(StopV1::Refused(reason)) => Err(reason),
+    }
+}
+
+fn try_drain_or_decide(state: &mut GameState) -> Result<Option<Decision>, StopV1> {
+    crossed_v1(state)?;
     while has_pending(state) {
         validate(state)?;
         let pregame = state.london_mulligans_v1.as_ref().unwrap();
@@ -157,9 +195,7 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
                 }
                 let mulligan_count = pregame.counts[player.index()];
                 #[cfg(feature = "eternal-fixtures")]
-                if let Some(powder) =
-                    crate::eternal_vintage_e7b_v1::statics::serum_powder_offer(state, player)
-                {
+                if let Some(powder) = powder_source_at_staging_v1(state) {
                     // 0 keeps this hand for the mulligan choice, 1 exiles it
                     // and draws that many cards.
                     return Ok(Some(Decision::ChooseEffectOption {
@@ -193,16 +229,16 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
                     }
                     let hand = state.players[player.index()].hand.clone();
                     for card in hand {
-                        event::propose_and_commit(
+                        event::try_propose_and_commit(
                             state,
                             ProposedEvent::zone_change(card, Zone::Library),
-                        );
+                        )?;
                     }
                     state
                         .shuffle_library(player)
                         .map_err(|error| format!("mulligan shuffle failed: {error:?}"))?;
                     for _ in 0..HAND_SIZE {
-                        event::propose_and_commit(state, ProposedEvent::draw(player));
+                        event::try_propose_and_commit(state, ProposedEvent::draw(player))?;
                     }
                     let bindings = hand_bindings(state, player);
                     let pregame = state.london_mulligans_v1.as_mut().unwrap();
@@ -213,6 +249,8 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
                     next: 0,
                     remaining: 0,
                 };
+                #[cfg(feature = "eternal-fixtures")]
+                crate::engine::stage_london_decision_owner_v1(state);
             }
             StageV1::Bottom { next, remaining } if next < 2 => {
                 let player = pregame.player(next);
@@ -240,6 +278,8 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
                 let pregame = state.london_mulligans_v1.as_mut().unwrap();
                 pregame.mulligan_this_round = [false; 2];
                 pregame.stage = StageV1::Announce { next: 0 };
+                #[cfg(feature = "eternal-fixtures")]
+                crate::engine::stage_london_decision_owner_v1(state);
             }
             _ => return Err("invalid London mulligan stage".into()),
         }
@@ -253,7 +293,7 @@ fn answer_serum_powder(
     state: &mut GameState,
     player: PlayerId,
     action: Action,
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     match action {
         Action::ChooseEffectOption(0) => {
             crate::eternal_vintage_e7b_v1::statics::decline_serum_powder(state, player);
@@ -261,14 +301,14 @@ fn answer_serum_powder(
         }
         Action::ChooseEffectOption(1) => {
             let hand = state.players[player.index()].hand.clone();
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 hand.iter()
                     .map(|&card| ProposedEvent::zone_change(card, Zone::Exile))
                     .collect(),
-            );
+            )?;
             for _ in 0..hand.len() {
-                event::propose_and_commit(state, ProposedEvent::draw(player));
+                event::try_propose_and_commit(state, ProposedEvent::draw(player))?;
             }
             let bindings = hand_bindings(state, player);
             state.london_mulligans_v1.as_mut().unwrap().hands[player.index()] = bindings;
@@ -279,18 +319,42 @@ fn answer_serum_powder(
 }
 
 pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String> {
+    match try_answer(state, action) {
+        Err(StopV1::Crossed(crossed)) => {
+            crossed.settle(state);
+            Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into())
+        }
+        Err(StopV1::Refused(reason)) => Err(reason),
+        Ok(()) => {
+            #[cfg(feature = "eternal-fixtures")]
+            if !crate::step_bound_v1::work_exceeded_v1(state) {
+                crate::engine::stage_london_decision_owner_v1(state);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn try_answer(state: &mut GameState, action: Action) -> Result<(), StopV1> {
+    crossed_v1(state)?;
     validate(state)?;
     let pregame = state.london_mulligans_v1.as_ref().unwrap();
     #[cfg(feature = "eternal-fixtures")]
     if let StageV1::Announce { next } = pregame.stage {
         if next < 2 {
             let player = pregame.player(next);
-            if !pregame.kept[player.index()]
-                && pregame.counts[player.index()] < HAND_SIZE
-                && crate::eternal_vintage_e7b_v1::statics::serum_powder_offer(state, player)
-                    .is_some()
-            {
-                return answer_serum_powder(state, player, action);
+            if !pregame.kept[player.index()] && pregame.counts[player.index()] < HAND_SIZE {
+                if let Some(source) =
+                    crate::eternal_vintage_e7b_v1::statics::serum_powder_offer(state, player)
+                {
+                    return match answer_serum_powder(state, player, action) {
+                        Err(StopV1::Crossed(crossed)) => {
+                            crossed.settle_at(state, source);
+                            Ok(())
+                        }
+                        result => result,
+                    };
+                }
             }
         }
     }
@@ -313,7 +377,10 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
             if !state.players[player.index()].hand.contains(&card) {
                 return Err("bottom choice is not a card in the acting player's hand".into());
             }
-            event::propose_and_commit(state, ProposedEvent::private_bottom_library_insert(card));
+            event::try_propose_and_commit(
+                state,
+                ProposedEvent::private_bottom_library_insert(card),
+            )?;
             let bindings = hand_bindings(state, player);
             let pregame = state.london_mulligans_v1.as_mut().unwrap();
             pregame.hands[player.index()] = bindings;
@@ -377,3 +444,7 @@ pub(crate) fn retained_eternal_keeps_v1(
     }
     Ok(&opening.hands)
 }
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "london_mulligan_bound_tests.rs"]
+mod opening_bound_tests;

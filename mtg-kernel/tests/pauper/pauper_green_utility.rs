@@ -73,7 +73,7 @@ where
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision during bounded resolution: {other:?}"),
         }
     }
@@ -155,7 +155,7 @@ fn pulse_targets_only_creature_or_land_cards_in_either_graveyard() {
     let opposing_land = put_object(&mut state, PlayerId::P1, "Mountain", Zone::Graveyard);
     let excluded_instant = put_object(&mut state, PlayerId::P1, "Lightning Bolt", Zone::Graveyard);
 
-    engine::step(&mut state, Action::CastSpell(pulse)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(pulse)).unwrap();
     let Decision::ChooseTargets { legal_targets, .. } = engine::advance_until_decision(&mut state)
     else {
         panic!("Pulse must choose a graveyard target");
@@ -164,7 +164,7 @@ fn pulse_targets_only_creature_or_land_cards_in_either_graveyard() {
     assert!(legal_targets.contains(&Target::Object(opposing_land)));
     assert!(!legal_targets.contains(&Target::Object(excluded_instant)));
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Object(opposing_land)),
     )
@@ -183,12 +183,12 @@ fn pulse_fizzles_entirely_when_its_only_target_changes_incarnation() {
     add_green(&mut state, 3);
     let pulse = put_object(&mut state, PlayerId::P0, "Pulse of Murasa", Zone::Hand);
     let target = put_object(&mut state, PlayerId::P0, "Elvish Mystic", Zone::Graveyard);
-    engine::step(&mut state, Action::CastSpell(pulse)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(pulse)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -212,7 +212,7 @@ fn gatecreeper_etb_searches_basic_lands_or_gates_and_reveals_the_choice() {
     let vine = put_object(&mut state, PlayerId::P0, "Gatecreeper Vine", Zone::Hand);
     add_green(&mut state, 2);
 
-    engine::step(&mut state, Action::CastSpell(vine)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(vine)).unwrap();
     let decision = pass_until(&mut state, |_, decision| {
         matches!(decision, Decision::ChooseEffectTargets { .. })
     });
@@ -224,7 +224,7 @@ fn gatecreeper_etb_searches_basic_lands_or_gates_and_reveals_the_choice() {
     assert!(!legal_targets.contains(&Target::Object(nonbasic_forest)));
     assert!(!legal_targets.contains(&Target::Object(nonland)));
 
-    engine::step(&mut state, Action::ChooseEffectTarget(Target::Object(gate))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectTarget(Target::Object(gate))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -247,7 +247,7 @@ fn healer_and_paladin_gain_three_life_when_their_entry_triggers_resolve() {
         let mut state = ready_main(0x4c49_4645_0000_0000 + case);
         add_green(&mut state, mana);
         let creature = put_object(&mut state, PlayerId::P0, name, Zone::Hand);
-        engine::step(&mut state, Action::CastSpell(creature)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(creature)).unwrap();
         pass_until(&mut state, |state, _| {
             state.objects.get(creature).zone == Zone::Battlefield && state.players[0].life == 23
         });

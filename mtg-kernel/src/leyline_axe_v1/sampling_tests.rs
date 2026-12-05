@@ -52,7 +52,7 @@ fn answer(state: &mut GameState, player: PlayerId, accept: bool) -> ObjectId {
         panic!("genuine opening choice unavailable")
     };
     assert_eq!(chooser, player);
-    engine::step(state, Action::ChooseEffectOption(u16::from(accept))).unwrap();
+    engine::issue_and_step_for_test(state, Action::ChooseEffectOption(u16::from(accept))).unwrap();
     source
 }
 
@@ -186,7 +186,9 @@ fn closed_opening(
             Decision::CastSpellOrPass { player, .. } if player == viewer => {
                 return (state, accepted, mana, spell)
             }
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("expected actual priority after the opening: {other:?}"),
         }
     }

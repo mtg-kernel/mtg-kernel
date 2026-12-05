@@ -424,11 +424,12 @@ fn five_untargeted_printings_actual_paid_cast_resolution_numeric_parity_and_rest
                     engine::advance_until_decision(&mut s),
                     Decision::DeclareAttackers { .. }
                 ));
-                engine::step(&mut s, Action::DeclareAttackers(vec![opposing])).unwrap();
+                engine::issue_and_step_for_test(&mut s, Action::DeclareAttackers(vec![opposing]))
+                    .unwrap();
                 assert!(
                     matches!(engine::advance_until_decision(&mut s), Decision::CastSpellOrPass { player, .. } if player == active)
                 );
-                engine::step(&mut s, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut s, Action::Pass).unwrap();
                 assert!(
                     matches!(engine::advance_until_decision(&mut s), Decision::CastSpellOrPass { player, .. } if player == p)
                 );
@@ -604,10 +605,14 @@ fn check_targeted_printings(names: &[&str]) {
                 assert!(matches!(engine::advance_until_decision(&mut s),
                     engine::Decision::DeclareAttackers { player, ref eligible }
                     if player == p.opponent() && eligible.contains(&opposing)));
-                engine::step(&mut s, engine::Action::DeclareAttackers(vec![opposing])).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut s,
+                    engine::Action::DeclareAttackers(vec![opposing]),
+                )
+                .unwrap();
                 assert!(matches!(engine::advance_until_decision(&mut s),
                     engine::Decision::CastSpellOrPass { player, .. } if player == p.opponent()));
-                engine::step(&mut s, engine::Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut s, engine::Action::Pass).unwrap();
                 assert!(matches!(engine::advance_until_decision(&mut s),
                     engine::Decision::CastSpellOrPass { player, .. } if player == p));
             }
@@ -820,14 +825,14 @@ fn check_target_departure_skips_secondary_resolution(name: &str) {
             s.step = Step::DeclareAttackers;
             assert!(matches!(crate::engine::advance_until_decision(&mut s),
                 crate::engine::Decision::DeclareAttackers { ref eligible, .. } if eligible.contains(&target)));
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut s,
                 crate::engine::Action::DeclareAttackers(vec![target]),
             )
             .unwrap();
             assert!(matches!(crate::engine::advance_until_decision(&mut s),
                 crate::engine::Decision::CastSpellOrPass { player, .. } if player == p.opponent()));
-            crate::engine::step(&mut s, crate::engine::Action::Pass).unwrap();
+            crate::engine::issue_and_step_for_test(&mut s, crate::engine::Action::Pass).unwrap();
             assert!(matches!(crate::engine::advance_until_decision(&mut s),
                 crate::engine::Decision::CastSpellOrPass { player, .. } if player == p));
         }

@@ -21,6 +21,7 @@ use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, StackItemKind, StackTargetContractV4, Target,
     Zone,
 };
+use crate::step_bound_v1::{self, ChargeV1, StopV1};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -762,6 +763,24 @@ fn target_key(target: &Target) -> (u8, u64) {
     }
 }
 
+/// A native refusal leaves a held continuation through the same interface as
+/// a crossing. Keep the resolving source while that continuation is off-stack.
+pub(crate) fn settle_resolution_result<T>(
+    state: &mut GameState,
+    source: ObjectId,
+    result: Result<T, StopV1>,
+) -> Result<T, String> {
+    let crossed = match result {
+        Err(StopV1::Crossed(crossed)) => crossed,
+        other => match step_bound_v1::crossed_v1(state) {
+            Ok(()) => return other.map_err(StopV1::into_native_v1),
+            Err(crossed) => crossed,
+        },
+    };
+    crossed.settle_at(state, source);
+    Err(step_bound_v1::RECONSTRUCTION_CROSSED_V1.into())
+}
+
 /// Applies an answered choice. `Ok(true)` when it staged a further choice.
 pub(crate) fn finish_selection(
     state: &mut GameState,
@@ -769,6 +788,17 @@ pub(crate) fn finish_selection(
     choice: &E3ChoiceV1,
     selected: &[Target],
 ) -> Result<bool, String> {
+    let result = try_finish_selection(state, continuation, choice, selected);
+    settle_resolution_result(state, continuation.ctx.source, result)
+}
+
+fn try_finish_selection(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    choice: &E3ChoiceV1,
+    selected: &[Target],
+) -> Result<bool, StopV1> {
+    step_bound_v1::crossed_v1(state)?;
     if continuation.frames != choice.remaining
         || selected.len() > usize::from(choice.max)
         || selected.len() < usize::from(choice.min).min(choice.candidates.len())
@@ -776,7 +806,7 @@ pub(crate) fn finish_selection(
             !choice.candidates.contains(target) || selected[..index].contains(target)
         })
     {
-        return Err("eternal choice answer changed".to_string());
+        return Err("eternal choice answer changed".into());
     }
     let bindings = selected
         .iter()
@@ -786,12 +816,12 @@ pub(crate) fn finish_selection(
         .iter()
         .any(|binding| !binding_live(state, *binding))
     {
-        return Err("eternal choice answer is stale".to_string());
+        return Err("eternal choice answer is stale".into());
     }
     match &choice.kind {
         E3ChoiceKindV1::ImprintV1 { mox } => {
             if let Some(card) = bindings.first() {
-                imprint(state, *mox, card.object);
+                imprint(state, *mox, card.object)?;
             }
             Ok(false)
         }
@@ -835,7 +865,7 @@ pub(crate) fn finish_selection(
             Ok(false)
         }
         E3ChoiceKindV1::AnnihilatorV1 => {
-            sacrifice_all(state, choice.player, &bindings);
+            sacrifice_all(state, choice.player, &bindings)?;
             Ok(false)
         }
         E3ChoiceKindV1::ScryV1 { .. }
@@ -866,21 +896,25 @@ pub(crate) fn finish_selection(
             kind,
             bindings,
         ),
-        E3ChoiceKindV1::E7bV1(kind) => crate::eternal_vintage_e7b_v1::finish_selection(
-            state,
-            continuation,
-            choice,
-            kind,
-            bindings,
-            selected,
-        ),
-        E3ChoiceKindV1::E8aV1(kind) => crate::eternal_legacy_e8a_v1::finish_selection(
-            state,
-            continuation,
-            choice,
-            kind,
-            bindings,
-        ),
+        E3ChoiceKindV1::E7bV1(kind) => {
+            return crate::eternal_vintage_e7b_v1::finish_selection(
+                state,
+                continuation,
+                choice,
+                kind,
+                bindings,
+                selected,
+            )
+        }
+        E3ChoiceKindV1::E8aV1(kind) => {
+            return crate::eternal_legacy_e8a_v1::finish_selection(
+                state,
+                continuation,
+                choice,
+                kind,
+                bindings,
+            )
+        }
         E3ChoiceKindV1::E9aV1(kind) => crate::eternal_legacy_e9a_v1::finish_selection(
             state,
             continuation,
@@ -927,7 +961,7 @@ pub(crate) fn finish_selection(
             let mut picked = picked.clone();
             let done = bindings.is_empty();
             picked.extend(bindings.first().copied());
-            stage_atraxa(
+            return stage_atraxa(
                 state,
                 continuation,
                 choice.player,
@@ -935,7 +969,7 @@ pub(crate) fn finish_selection(
                 picked,
                 choice.path.clone(),
                 done,
-            )
+            );
         }
         E3ChoiceKindV1::E5aV1(kind) => {
             crate::eternal_e5a_v1::choices::finish(state, continuation, choice, kind, bindings)
@@ -971,13 +1005,15 @@ pub(crate) fn finish_selection(
             kind,
             bindings,
         ),
-        E3ChoiceKindV1::C1aV1(kind) => crate::eternal_cube_c1a_v1::finish_selection(
-            state,
-            continuation,
-            choice,
-            kind,
-            bindings,
-        ),
+        E3ChoiceKindV1::C1aV1(kind) => {
+            return crate::eternal_cube_c1a_v1::finish_selection(
+                state,
+                continuation,
+                choice,
+                kind,
+                bindings,
+            );
+        }
         E3ChoiceKindV1::C1cV1(kind) => crate::eternal_cube_c1c_v1::finish_selection(
             state,
             continuation,
@@ -1105,6 +1141,7 @@ pub(crate) fn finish_selection(
             bindings,
         ),
     }
+    .map_err(StopV1::from)
 }
 
 /// Runs an E3 leaf inside the resumable interpreter. `Ok(true)` when it
@@ -1115,6 +1152,17 @@ pub(crate) fn drive(
     op: &EternalOpV1,
     path: Vec<u16>,
 ) -> Result<bool, String> {
+    let result = try_drive(state, continuation, op, path);
+    settle_resolution_result(state, continuation.ctx.source, result)
+}
+
+fn try_drive(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    op: &EternalOpV1,
+    path: Vec<u16>,
+) -> Result<bool, StopV1> {
+    step_bound_v1::crossed_v1(state)?;
     match op {
         op if super::owned_draws_v1::recognizes(op) => {
             super::owned_draws_v1::begin(state, continuation, op, &path)?;
@@ -1126,7 +1174,7 @@ pub(crate) fn drive(
         }
         EternalOpV1::MayImprintFromHandV1 => {
             let Some(contract) = continuation.ctx.ability_source_contract else {
-                return Err("imprint lost its source".to_string());
+                return Err("imprint lost its source".into());
             };
             let player = continuation.ctx.controller;
             let cards = hand_bindings(state, player, |def| {
@@ -1324,7 +1372,7 @@ pub(crate) fn drive(
             }
             let permanents = controlled_permanents(state, defender);
             if permanents.len() <= usize::from(*count) {
-                sacrifice_all(state, defender, &permanents);
+                sacrifice_all(state, defender, &permanents)?;
                 return Ok(false);
             }
             offer(
@@ -1355,7 +1403,7 @@ pub(crate) fn drive(
                 .iter()
                 .map(|&card| bind(state, card))
                 .collect();
-            stage_atraxa(
+            return stage_atraxa(
                 state,
                 continuation,
                 player,
@@ -1363,7 +1411,7 @@ pub(crate) fn drive(
                 Vec::new(),
                 path,
                 false,
-            )
+            );
         }
         EternalOpV1::ShowAndTellV1 => {
             use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::show_and_tell;
@@ -1371,7 +1419,8 @@ pub(crate) fn drive(
                 if !path.is_empty() {
                     return Err("Show and Tell changed its native root".into());
                 }
-                return crate::linked_aura_operation_v1::resolve_show_and_tell(state, continuation);
+                return crate::linked_aura_operation_v1::resolve_show_and_tell(state, continuation)
+                    .map_err(StopV1::from);
             }
             let first = state.active_player;
             stage_show_and_tell(
@@ -1384,7 +1433,7 @@ pub(crate) fn drive(
         }
         EternalOpV1::SneakAttackV1 => {
             let Some(source) = continuation.ctx.ability_source_contract else {
-                return Err("Sneak Attack lost its source".to_string());
+                return Err("Sneak Attack lost its source".into());
             };
             let player = continuation.ctx.controller;
             let cards = hand_bindings(
@@ -1430,13 +1479,13 @@ pub(crate) fn drive(
             crate::eternal_legacy_e7a_v1::drive(state, continuation, op, path)
         }
         EternalOpV1::E7bV1(op) => {
-            crate::eternal_vintage_e7b_v1::drive(state, continuation, op, path)
+            return crate::eternal_vintage_e7b_v1::drive(state, continuation, op, path);
         }
         EternalOpV1::E8bV1(op) => {
             crate::eternal_pauper_e8b_v1::drive(state, continuation, op, path)
         }
         EternalOpV1::E8aV1(op) => {
-            crate::eternal_legacy_e8a_v1::drive(state, continuation, op, path)
+            return crate::eternal_legacy_e8a_v1::drive(state, continuation, op, path);
         }
         EternalOpV1::E9bV1(op) => crate::eternal_e9b_v1::drive(state, continuation, op, path),
         EternalOpV1::S1dV1(op) => {
@@ -1580,10 +1629,11 @@ pub(crate) fn drive(
             crate::eternal_outside_game_v1::drive(state, continuation, op, path)
         }
         other => {
-            super::execute(other, &continuation.ctx, state);
+            super::execute(other, &continuation.ctx, state)?;
             Ok(false)
         }
     }
+    .map_err(StopV1::from)
 }
 
 /// Whether `op` may stage a choice, so its program enters the interpreter.
@@ -1633,10 +1683,12 @@ fn graveyard_card_ids(state: &GameState, player: PlayerId) -> Vec<ObjectId> {
 /// "The player wins the game": in a two-player game the opponent loses,
 /// unless an opponent's effect forbids `player` from winning.
 fn win_game(state: &mut GameState, player: PlayerId) {
-    if crate::game_outcome_protection_v1::cannot_win(state, player) {
-        return;
+    // The crossing guard first: a crossed interval scans no protection.
+    if crate::step_bound_v1::allow_natural_terminal_v1(state)
+        && !crate::game_outcome_protection_v1::cannot_win(state, player)
+    {
+        state.players[player.opponent().index()].has_lost = true;
     }
-    state.players[player.opponent().index()].has_lost = true;
 }
 
 // ---- Doomsday ----------------------------------------------------------------------
@@ -1659,7 +1711,7 @@ fn apply_doomsday(
     state: &mut GameState,
     player: PlayerId,
     chosen: &[ObjectId],
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     let exiled = state.players[player.index()]
         .library
         .iter()
@@ -1669,18 +1721,19 @@ fn apply_doomsday(
         .map(|card| ProposedEvent::zone_change(card, Zone::Exile))
         .collect::<Vec<_>>();
     if !exiled.is_empty() {
-        event::propose_and_commit_batch(state, exiled);
+        event::try_propose_and_commit_batch(state, exiled)?;
     }
     for &card in chosen {
         if state.objects.get(card).zone == Zone::Graveyard {
-            event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Library));
+            event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Library))?;
         }
     }
     let library = &state.players[player.index()].library;
     if library.len() != chosen.len() || chosen.iter().any(|card| !library.contains(card)) {
-        return Err("Doomsday's pile is not the whole library".to_string());
+        return Err("Doomsday's pile is not the whole library".into());
     }
     state.reorder_library_top(player, chosen, &[player])?;
+    step_bound_v1::crossed_v1(state)?;
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c8c_v1::note_library_searched(state, player);
     Ok(())
@@ -1937,11 +1990,11 @@ fn chrome_mox_imprint() -> EffectOp {
     eternal(EternalOpV1::MayImprintFromHandV1)
 }
 
-fn imprint(state: &mut GameState, mox: ObjectLinkV4, card: ObjectId) {
-    event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+fn imprint(state: &mut GameState, mox: ObjectLinkV4, card: ObjectId) -> ChargeV1 {
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))?;
     let live = state.objects.get(card);
     if live.zone != Zone::Exile {
-        return;
+        return Ok(());
     }
     let exiled = ObjectLinkV4 {
         object: card,
@@ -1950,6 +2003,7 @@ fn imprint(state: &mut GameState, mox: ObjectLinkV4, card: ObjectId) {
     let e3 = e3_mut(state);
     e3.imprints.retain(|(entry, _)| *entry != mox);
     e3.imprints.push((mox, exiled));
+    Ok(())
 }
 
 /// "{T}: Add one mana of any of the exiled card's colors." The colors a
@@ -2029,16 +2083,23 @@ pub(crate) fn playable_land_back_face(state: &GameState, card: ObjectId) -> bool
 /// Plays the land face of a modal double-faced card. "As this land enters,
 /// you may pay 3 life. If you don't, it enters tapped." is asked right after
 /// it enters, before anything else happens.
-pub(crate) fn play_land_back_face(state: &mut GameState, player: PlayerId, card: ObjectId) {
-    event::propose_and_commit(
+pub(crate) fn play_land_back_face(
+    state: &mut GameState,
+    player: PlayerId,
+    card: ObjectId,
+) -> ChargeV1 {
+    event::try_propose_and_commit(
         state,
         ProposedEvent::transformed_battlefield_return(card, 1, player),
-    );
+    )?;
     let live = state.objects.get(card);
     if live.zone == Zone::Battlefield && live.v4.face_index == 1 {
         let entering = link(state, card);
         e3_mut(state).springs_entering.push(entering);
+        #[cfg(feature = "eternal-fixtures")]
+        crate::engine::stage_eternal_entry_owner_v1(state);
     }
+    Ok(())
 }
 
 /// The mana value of a permanent showing a modal double-faced card's back
@@ -2124,6 +2185,45 @@ pub(crate) fn cavern_permits(state: &GameState, cavern: ObjectId, spell_subtypes
 /// decision for the next one.
 pub(crate) fn entry_choice_decision(state: &GameState) -> Option<crate::engine::Decision> {
     entry_choice_issuer_v1(state).map(|(_, decision)| decision)
+}
+
+/// The legacy entry chain selects its live records while staging. Settlement
+/// uses the staged source, so its cost does not depend on either the number
+/// of possible entries or the size of a choice's menu.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn entry_choice_source_at_staging_v1(state: &GameState) -> Option<ObjectId> {
+    use crate::eternal_legacy_e9a_v1::statics as e9a;
+
+    let mox = || {
+        let mox = crate::eternal_legacy_e7a_v1::live_mox_entry(state)?;
+        let player = state.objects.try_get(mox.object)?.controller;
+        let hand_len = state.players.get(player.index())?.hand.len();
+        (hand_len < usize::from(u16::MAX)
+            || crate::eternal_legacy_e7a_v1::hand_land_cards(state, player).len()
+                < usize::from(u16::MAX))
+        .then_some(mox.object)
+    };
+    mox()
+        .or_else(|| live_springs_entry(state).map(|entry| entry.object))
+        .or_else(|| crate::eternal_lurrus_v1::needle_needing_name(state))
+        .or_else(|| crate::eternal_e5a_v1::statics::emissary_needing_type(state))
+        .or_else(|| crate::eternal_vintage_e7b_v1::dredge::choice_source_at_staging_v1(state))
+        .or_else(|| crate::eternal_vintage_e7b_v1::statics::revoker_needing_name(state))
+        .or_else(|| crate::eternal_legacy_e8a_v1::statics::lair_needing_color(state))
+        .or_else(|| e9a::deeps_needing_choice(state))
+        .or_else(|| e9a::painter_needing_color(state))
+        .or_else(|| crate::eternal_premodern_p2a_v1::statics::pending_entry_source_v1(state))
+        .or_else(|| crate::eternal_premodern_p2d_v1::statics::triumph_needing_type(state))
+        .or_else(|| crate::eternal_premodern_p3b_v1::statics::plague_needing_type(state))
+        .or_else(|| crate::eternal_premodern_p3e_v1::pending_entry_source_v1(state))
+        .or_else(|| crate::eternal_premodern_p3f_v1::processor_needing_payment(state))
+        .or_else(|| crate::eternal_sideboard_s1g_v1::moon_needing_name(state))
+        .or_else(|| {
+            crate::eternal_cube_c2a_v1::live_passage_pending(state).map(|entry| entry.object)
+        })
+        .or_else(|| crate::eternal_cube_c7b_v1::pending_combo_mana_source_v1(state))
+        .or_else(|| crate::eternal_cube_c8b_v1::entry_choice_source_at_staging_v1(state))
+        .or_else(|| cavern_needing_type(state))
 }
 
 /// Which issuer of this chain owns a pending as-enters or Miracle choice
@@ -2304,6 +2404,8 @@ pub(crate) fn note_life_entry(state: &mut GameState, object: ObjectId) {
         let list = &mut e3_mut(state).springs_entering;
         if !list.contains(&entering) {
             list.push(entering);
+            #[cfg(feature = "eternal-fixtures")]
+            crate::engine::stage_eternal_entry_owner_v1(state);
         }
     } else {
         state.objects.get_mut(object).tapped = true;
@@ -2317,6 +2419,15 @@ pub(crate) fn entry_choice_pending(state: &GameState) -> bool {
 
 /// Answers the pending as-enters choice.
 pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<(), String> {
+    let result = answer_entry_choice_inner(state, option);
+    #[cfg(feature = "eternal-fixtures")]
+    if result.is_ok() && !crate::step_bound_v1::work_exceeded_v1(state) {
+        crate::engine::stage_eternal_entry_owner_v1(state);
+    }
+    result
+}
+
+fn answer_entry_choice_inner(state: &mut GameState, option: u16) -> Result<(), String> {
     if crate::eternal_legacy_e7a_v1::answer_entry_choice(state, option)? {
         return Ok(());
     }
@@ -3387,12 +3498,8 @@ pub fn sneak_attack() -> EffectOp {
 
 /// Puts the chosen creature card onto the battlefield with haste and its
 /// end-step sacrifice, controlled by the ability's controller.
-fn sneak_in(
-    state: &mut GameState,
-    source: AbilitySourceContractV4,
-    card: ObjectId,
-) -> Result<(), String> {
-    event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Battlefield));
+fn sneak_in(state: &mut GameState, source: AbilitySourceContractV4, card: ObjectId) -> ChargeV1 {
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Battlefield))?;
     let live = state.objects.get(card);
     if live.zone != Zone::Battlefield {
         return Ok(());
@@ -3449,7 +3556,11 @@ fn controlled_permanents(state: &GameState, player: PlayerId) -> Vec<EffectObjec
 
 /// Sacrifices every still-live permanent in `chosen` that `player`
 /// controls, at once.
-fn sacrifice_all(state: &mut GameState, player: PlayerId, chosen: &[EffectObjectBinding]) {
+fn sacrifice_all(
+    state: &mut GameState,
+    player: PlayerId,
+    chosen: &[EffectObjectBinding],
+) -> ChargeV1 {
     let live = chosen
         .iter()
         .copied()
@@ -3457,17 +3568,22 @@ fn sacrifice_all(state: &mut GameState, player: PlayerId, chosen: &[EffectObject
             binding_live(state, *binding) && state.objects.get(binding.object).controller == player
         })
         .collect::<Vec<_>>();
+    if live.is_empty() {
+        return Ok(());
+    }
     for binding in &live {
-        event::log_sacrifice(state, binding.object);
+        #[cfg(test)]
+        step_bound_v1::late_writes_v1::note_if_crossed(state, "annihilator sacrifice iteration");
+        event::log_sacrifice_owned(state, binding.object, None)?;
     }
-    if !live.is_empty() {
-        event::propose_and_commit_batch(
-            state,
-            live.iter()
-                .map(|binding| ProposedEvent::zone_change(binding.object, Zone::Graveyard))
-                .collect(),
-        );
-    }
+    #[cfg(test)]
+    step_bound_v1::late_writes_v1::note_if_crossed(state, "annihilator sacrifice batch proposal");
+    event::try_propose_and_commit_batch(
+        state,
+        live.iter()
+            .map(|binding| ProposedEvent::zone_change(binding.object, Zone::Graveyard))
+            .collect(),
+    )
 }
 
 // ---- Atraxa, Grand Unifier ----------------------------------------------------------
@@ -3522,12 +3638,12 @@ fn stage_atraxa(
     picked: Vec<EffectObjectBinding>,
     path: Vec<u16>,
     done: bool,
-) -> Result<bool, String> {
+) -> Result<bool, StopV1> {
     if revealed
         .iter()
         .any(|binding| !binding_live(state, *binding))
     {
-        return Err("an Atraxa card left the library".to_string());
+        return Err("an Atraxa card left the library".into());
     }
     let chosen = picked
         .iter()
@@ -3565,7 +3681,7 @@ fn stage_atraxa(
         return Ok(true);
     }
     for card in &chosen {
-        event::propose_and_commit(state, ProposedEvent::zone_change(*card, Zone::Hand));
+        event::try_propose_and_commit(state, ProposedEvent::zone_change(*card, Zone::Hand))?;
     }
     let rest = revealed
         .iter()

@@ -1,6 +1,8 @@
 //! Direct opcode tests; no catalog admission or definition substitution.
 use super::*;
 use crate::policy_observation_v6::tests::{put, ready_state};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 fn fixture(
     caster: PlayerId,
@@ -166,15 +168,19 @@ fn run_away_primitive_original_departure_lki_survives_reentry_and_restore() {
                     // This direct opcode fixture has no printed spell on the
                     // stack. Supply its departure authority explicitly; printed
                     // integration tests exercise actual engine emission.
-                    state.engine.event_history.push(
-                        event::CommittedEvent::DifferentControllerTargetDepartureV1 {
-                            target: StackTargetContractV4::capture(
-                                &state,
-                                Target::Object(departed),
-                            ),
-                            controller_before: state.objects.get(departed).controller,
-                        },
-                    );
+                    state
+                        .engine
+                        .event_history
+                        .push(
+                            event::CommittedEvent::DifferentControllerTargetDepartureV1 {
+                                target: StackTargetContractV4::capture(
+                                    &state,
+                                    Target::Object(departed),
+                                ),
+                                controller_before: state.objects.get(departed).controller,
+                            },
+                        )
+                        .defer_crossing_v1();
                     event::propose_and_commit(
                         &mut state,
                         event::ProposedEvent::zone_change(departed, Zone::Graveyard),
@@ -286,7 +292,11 @@ fn run_away_primitive_missing_duplicate_or_mutable_log_lki_cannot_authorize_retu
                 );
                 match corrupt {
                     0 => {} // Missing immutable receipt.
-                    1 => state.engine.event_history.extend([marker.clone(), marker]),
+                    1 => state
+                        .engine
+                        .event_history
+                        .try_extend([marker.clone(), marker])
+                        .defer_crossing_v1(),
                     _ => state.engine.event_log.push(marker),
                 }
                 let before = serde_json::to_vec(&state).unwrap();

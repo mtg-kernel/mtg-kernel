@@ -206,14 +206,15 @@ fn reveal_v4_real_aborted_cast_refills_by_public_name_in_paired_worlds() {
         state.players[owner.index()].mana_pool[ManaColor::B.pool_index()] = 2;
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&spell)));
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         assert_eq!(state.objects.get(spell).zone, Zone::Stack);
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
         state.players[owner.index()].mana_pool.fill(0);
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         let _ = engine::advance_until_decision(&mut state);
         assert_eq!(state.objects.get(spell).zone, Zone::Hand);
         assert!(state.engine.pending_cast.is_none());

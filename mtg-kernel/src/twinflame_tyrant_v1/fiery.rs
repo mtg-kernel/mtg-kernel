@@ -3,6 +3,8 @@ use crate::effect::{EffectFrame, EffectOp, ExecCtx};
 use crate::event::{CommittedEvent as E, DamageProposed, ReplacementEffectKind};
 use crate::event_history_v1::EventKindV1;
 use crate::state::{AbilitySourceContractV4, GameObject, GameState, StackItem, Target, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CaptureV38 {
@@ -107,7 +109,8 @@ pub(crate) fn capture(
         .event_history
         .push(E::TwinflameFieryCaptureV38 {
             capture: Box::new(row),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn damage(
@@ -203,7 +206,8 @@ pub(crate) fn finish(
         .event_history
         .push(E::TwinflameFieryFinishedV38 {
             operation: Box::new(row),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn validate_finish(

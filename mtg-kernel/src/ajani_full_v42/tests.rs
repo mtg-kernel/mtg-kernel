@@ -5,6 +5,8 @@ use crate::engine;
 use crate::ids::PlayerId;
 use crate::policy_observation_v6::tests::{put, ready_state_for};
 use crate::state::{GameState, StackTargetContractV4, Target};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[test]
 fn registered_optional_creature_pool_and_controller_life_preserve_exact_bounds_both_seats() {
@@ -151,7 +153,9 @@ mod future {
                 return;
             }
             match d {
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 other => panic!("unexpected traversal {other:?}"),
             }
         }
@@ -164,7 +168,7 @@ mod future {
         assert!(
             matches!(next(state),Decision::CastSpellOrPass{castable_spells,..} if castable_spells.contains(&source))
         );
-        engine::step(state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
         finish(state);
         assert_eq!(crate::planeswalker_v1::loyalty(state, source), Some(4));
         source
@@ -178,10 +182,10 @@ mod future {
         assert!(
             matches!(next(state),Decision::CastSpellOrPass{activatable_abilities,..} if activatable_abilities.contains(&(source,index)))
         );
-        engine::step(state, Action::ActivateAbility(source, index)).unwrap();
+        engine::issue_and_step_for_test(state, Action::ActivateAbility(source, index)).unwrap();
         match next(state) {
             Decision::ChooseEffectTargets { .. } => {
-                engine::step(
+                engine::issue_and_step_for_test(
                     state,
                     target.map_or(Action::FinishEffectSelection, |t| {
                         Action::ChooseEffectTarget(Target::Object(t))
@@ -190,7 +194,11 @@ mod future {
                 .unwrap();
             }
             Decision::ChooseTargets { .. } => {
-                engine::step(state, Action::ChooseTarget(Target::Object(target.unwrap()))).unwrap();
+                engine::issue_and_step_for_test(
+                    state,
+                    Action::ChooseTarget(Target::Object(target.unwrap())),
+                )
+                .unwrap();
             }
             Decision::CastSpellOrPass { .. } => {}
             other => panic!("unexpected actual loyalty target stage {other:?}"),
@@ -210,7 +218,7 @@ mod future {
     fn refuses(mut state: GameState) {
         let bytes = serde_json::to_vec(&state).unwrap();
         assert!(lifecycle::validate_state(&state).is_err());
-        assert!(engine::step(&mut state, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut state, Action::Pass).is_err());
         assert_eq!(serde_json::to_vec(&state).unwrap(), bytes);
         assert!(lifecycle::validate_state(&restored(&state)).is_err());
     }
@@ -230,7 +238,11 @@ mod future {
                 let item = activate(&mut state, source, 0, targeted.then_some(elf));
                 assert_eq!(crate::planeswalker_v1::loyalty(&state, source), Some(5));
                 let bytes = serde_json::to_vec(&state).unwrap();
-                assert!(engine::step(&mut state, Action::ActivateAbility(source, 1)).is_err());
+                assert!(engine::issue_and_step_for_test(
+                    &mut state,
+                    Action::ActivateAbility(source, 1)
+                )
+                .is_err());
                 assert_eq!(serde_json::to_vec(&state).unwrap(), bytes);
                 let mut replay = restored(&state);
                 finish(&mut state);
@@ -289,11 +301,13 @@ mod future {
                         }
                         match d {
                             Decision::CastSpellOrPass { .. } => {
-                                engine::step(&mut state, Action::Pass).unwrap()
+                                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                             }
-                            Decision::DeclareAttackers { .. } => {
-                                engine::step(&mut state, Action::DeclareAttackers(vec![])).unwrap()
-                            }
+                            Decision::DeclareAttackers { .. } => engine::issue_and_step_for_test(
+                                &mut state,
+                                Action::DeclareAttackers(vec![]),
+                            )
+                            .unwrap(),
                             other => panic!("{other:?}"),
                         }
                     }
@@ -406,7 +420,7 @@ mod future {
         assert!(
             matches!(next(state),Decision::CastSpellOrPass{player,castable_spells,..} if player==actor && castable_spells.contains(&source))
         );
-        engine::step(state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
         next(state);
         if CARD_DEFS[usize::from(state.objects.get(source).card_def)].target_spec
             == TargetSpec::None
@@ -552,7 +566,8 @@ mod future {
             assert_eq!(public.ajani.permanents.len(), 2);
             let mut replay = restored(&state);
             for branch in [&mut state, &mut replay] {
-                engine::step(branch, Action::ChooseLegendPermanent(token)).unwrap();
+                engine::issue_and_step_for_test(branch, Action::ChooseLegendPermanent(token))
+                    .unwrap();
                 next(branch);
                 assert_eq!(branch.objects.get(source).zone, Zone::Graveyard);
                 assert_eq!(crate::planeswalker_v1::loyalty(branch, token), Some(4));
@@ -585,7 +600,7 @@ mod future {
                 assert!(
                     matches!(next(&mut state),Decision::CastSpellOrPass{player,..} if player==actor)
                 );
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 let bolt = cast_named(
                     &mut state,
                     actor.opponent(),
@@ -596,7 +611,11 @@ mod future {
                 assert!(
                     matches!(next(&mut state),Decision::ChooseTargets{legal_targets,..} if legal_targets.contains(&Target::Object(source)))
                 );
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(source))).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut state,
+                    Action::ChooseTarget(Target::Object(source)),
+                )
+                .unwrap();
                 next(&mut state);
                 let public = genuine_public_and_owning_restore(&state, state.priority_player);
                 if doubled {
@@ -653,11 +672,13 @@ mod future {
                     }
                     match d {
                         Decision::CastSpellOrPass { .. } => {
-                            engine::step(branch, Action::Pass).unwrap()
+                            engine::issue_and_step_for_test(branch, Action::Pass).unwrap()
                         }
-                        Decision::DeclareAttackers { .. } => {
-                            engine::step(branch, Action::DeclareAttackers(vec![])).unwrap()
-                        }
+                        Decision::DeclareAttackers { .. } => engine::issue_and_step_for_test(
+                            branch,
+                            Action::DeclareAttackers(vec![]),
+                        )
+                        .unwrap(),
                         other => panic!("unexpected actual extra-turn traversal {other:?}"),
                     }
                 }
@@ -670,7 +691,11 @@ mod future {
                 assert_eq!(crate::planeswalker_v1::loyalty(branch, source), Some(6));
                 assert!(lifecycle::used(branch, source));
                 let before = serde_json::to_vec(branch).unwrap();
-                assert!(engine::step(branch, Action::ActivateAbility(source, 0)).is_err());
+                assert!(engine::issue_and_step_for_test(
+                    branch,
+                    Action::ActivateAbility(source, 0)
+                )
+                .is_err());
                 assert_eq!(serde_json::to_vec(branch).unwrap(), before);
             }
             assert_eq!(state, replay);
@@ -688,7 +713,11 @@ mod future {
             // planeswalker support or fabricated source/cast receipts is asserted.
             crate::standard_cards_v1::gain_control(&mut state, source, controller);
             let before = serde_json::to_vec(&state).unwrap();
-            assert!(engine::step(&mut state, Action::ActivateAbility(source, 0)).is_err());
+            assert!(engine::issue_and_step_for_test(
+                &mut state,
+                Action::ActivateAbility(source, 0)
+            )
+            .is_err());
             assert_eq!(serde_json::to_vec(&state).unwrap(), before);
             for _ in 0..90 {
                 let d = next(&mut state);
@@ -703,11 +732,13 @@ mod future {
                 }
                 match d {
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
-                    Decision::DeclareAttackers { .. } => {
-                        engine::step(&mut state, Action::DeclareAttackers(vec![])).unwrap()
-                    }
+                    Decision::DeclareAttackers { .. } => engine::issue_and_step_for_test(
+                        &mut state,
+                        Action::DeclareAttackers(vec![]),
+                    )
+                    .unwrap(),
                     other => panic!("unexpected actual control/turn traversal {other:?}"),
                 }
             }
@@ -781,10 +812,15 @@ mod future {
             let second = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
             genuine_public_and_owning_restore(&state, actor);
             assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
-            engine::step(&mut state, Action::ActivateAbility(source, 1)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 1))
+                .unwrap();
             assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
             genuine_public_and_owning_restore(&state, actor);
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(first))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(first)),
+            )
+            .unwrap();
             assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
             assert_eq!(crate::planeswalker_v1::loyalty(&state, source), Some(1));
             genuine_public_and_owning_restore(&state, actor);
@@ -818,7 +854,8 @@ mod future {
                         input: i - 1,
                         boosts: boosts.clone(),
                     }),
-                });
+                })
+                .defer_crossing_v1();
             assert_eq!(
                 &early.engine.event_history[..original_history.len()],
                 original_history.as_slice()
@@ -840,7 +877,7 @@ mod future {
                         }
                         other => panic!("{other:?}"),
                     };
-                    engine::step(current, action).unwrap();
+                    engine::issue_and_step_for_test(current, action).unwrap();
                 }
                 assert_ne!(current.active_player, actor);
                 lifecycle::validate_state(current).unwrap();
@@ -905,7 +942,7 @@ mod future {
         for _ in 0..3 {
             let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
             assert!(lifecycle::validate_state(&restored).is_err());
-            assert!(engine::step(&mut restored, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut restored, Action::Pass).is_err());
             assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
             assert!(matches!(
                 engine::advance_until_decision(&mut restored),

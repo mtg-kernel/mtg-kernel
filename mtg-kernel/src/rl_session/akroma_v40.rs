@@ -546,7 +546,7 @@ mod tests {
             put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
             let memorial = put(&mut state, actor, "Akroma's Memorial", Zone::Hand);
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 7;
-            engine::step(&mut state, Action::CastSpell(memorial)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(memorial)).unwrap();
             for _ in 0..40 {
                 let decision = engine::advance_until_decision(&mut state);
                 assert!(
@@ -556,7 +556,7 @@ mod tests {
                 if state.stack.is_empty() && state.engine.pending_cast.is_none() {
                     break;
                 }
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert_eq!(state.objects.get(memorial).zone, Zone::Battlefield);
             let session = FastActorSessionV1::from_akroma_v40_fixture_state(state);

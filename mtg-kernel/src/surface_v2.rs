@@ -1201,8 +1201,13 @@ impl HarnessSurfaceV2 {
                 self.awaiting_loop_pass = false;
             } else if !self.awaiting_loop_pass {
                 if let Some(draw) = self.forced_loop.observe(state) {
-                    state.mandatory_loop_draw_v1 = Some(draw);
-                    return SurfaceDecision::Decision(Decision::GameOver { winner: None });
+                    if crate::step_bound_v1::allow_natural_terminal_v1(state) {
+                        state.mandatory_loop_draw_v1 = Some(draw);
+                        return SurfaceDecision::Decision(Decision::GameOver { winner: None });
+                    }
+                    if let Some((mechanic, source)) = state.engine.halted {
+                        return SurfaceDecision::Decision(Decision::Halted { mechanic, source });
+                    }
                 }
             }
             if self.debug_surface_walk {
@@ -1375,8 +1380,13 @@ impl HarnessSurfaceV2 {
                                 self.engine_window = Some(SuppressionReason::StackTopIsCastersOwn);
                                 break 'harness;
                             }
-                            engine::step(state, Action::Pass)
-                                .expect("Pass is always legal in an offered priority window");
+                            if let Some(terminal) = forced_step_terminal_v1(
+                                state,
+                                Action::Pass,
+                                "Pass is always legal in an offered priority window",
+                            ) {
+                                return terminal;
+                            }
                             self.record(
                                 SuppressionReason::StackTopIsCastersOwn,
                                 || "Pass (forced: caster's own cast/activation/mana-ability still the last thing that happened this round)".to_string(),
@@ -1417,8 +1427,13 @@ impl HarnessSurfaceV2 {
                                     Some(SuppressionReason::CombatPriorityActionSpent);
                                 break 'harness;
                             }
-                            engine::step(state, Action::Pass)
-                                .expect("Pass is always legal in an offered priority window");
+                            if let Some(terminal) = forced_step_terminal_v1(
+                                state,
+                                Action::Pass,
+                                "Pass is always legal in an offered priority window",
+                            ) {
+                                return terminal;
+                            }
                             self.record(
                                 SuppressionReason::CombatPriorityActionSpent,
                                 || "Pass (forced: one action per round already taken)".to_string(),
@@ -1433,8 +1448,13 @@ impl HarnessSurfaceV2 {
                             self.engine_window = Some(SuppressionReason::StackTopIsCastersOwn);
                             break 'harness;
                         }
-                        engine::step(state, Action::Pass)
-                            .expect("Pass is always legal in an offered priority window");
+                        if let Some(terminal) = forced_step_terminal_v1(
+                            state,
+                            Action::Pass,
+                            "Pass is always legal in an offered priority window",
+                        ) {
+                            return terminal;
+                        }
                         self.record(
                             SuppressionReason::StackTopIsCastersOwn,
                             || "Pass (forced: caster's own cast/activation still unresolved on the stack this round)".to_string(),
@@ -1458,8 +1478,13 @@ impl HarnessSurfaceV2 {
                             self.engine_window = Some(reason);
                             break 'harness;
                         }
-                        engine::step(state, Action::Pass)
-                            .expect("Pass is always legal in an offered priority window");
+                        if let Some(terminal) = forced_step_terminal_v1(
+                            state,
+                            Action::Pass,
+                            "Pass is always legal in an offered priority window",
+                        ) {
+                            return terminal;
+                        }
                         self.record(reason, || "Pass".to_string(), before, state);
                         continue 'decisions;
                     }
@@ -1468,8 +1493,13 @@ impl HarnessSurfaceV2 {
                     // Recorded under `NoRealOption` (the audit's reasons are
                     // HarnessV2's and stay fixed).
                     if action_windows::withhold_v1(rule, state, &options) {
-                        engine::step(state, Action::Pass)
-                            .expect("Pass is always legal in an offered priority window");
+                        if let Some(terminal) = forced_step_terminal_v1(
+                            state,
+                            Action::Pass,
+                            "Pass is always legal in an offered priority window",
+                        ) {
+                            return terminal;
+                        }
                         self.record(
                             SuppressionReason::NoRealOption,
                             || {
@@ -1484,8 +1514,13 @@ impl HarnessSurfaceV2 {
                 }
                 Decision::DeclareAttackers { eligible, .. } => {
                     if eligible.is_empty() {
-                        engine::step(state, Action::DeclareAttackers(Vec::new()))
-                            .expect("declaring zero attackers is always legal here");
+                        if let Some(terminal) = forced_step_terminal_v1(
+                            state,
+                            Action::DeclareAttackers(Vec::new()),
+                            "declaring zero attackers is always legal here",
+                        ) {
+                            return terminal;
+                        }
                         self.record(
                             SuppressionReason::NoEligibleAttacker,
                             || "DeclareAttackers([])".to_string(),
@@ -1582,6 +1617,10 @@ impl HarnessSurfaceV2 {
 
     /// See `HarnessSurfaceV1::apply`.
     pub fn apply(&mut self, state: &mut GameState, action: SurfaceAction) -> Result<(), String> {
+        // An interval that already crossed admits no answer: settled here,
+        // before the reshape's blocks are cloned or validated, and before the
+        // Storm receipt check scans the stack.
+        crate::step_bound_v1::refuse_crossed_entry_v1(state)?;
         if self.has_cached_subdecision() {
             engine::validate_storm_cast_receipts_v1(state)?;
         }
@@ -1879,8 +1918,9 @@ impl HarnessSurfaceV2 {
         loop {
             let popped = self.blockers.as_mut()?.remaining.pop_front();
             let Some((attacker, legal_blockers)) = popped else {
-                self.finish_blockers_reshape(state);
-                return None;
+                // The drained reshape applies its combined pick; a crossing
+                // is returned at once (no record, hash or advance after it).
+                return self.finish_blockers_reshape(state);
             };
             let already_used: Vec<ObjectId> = self
                 .blockers
@@ -1911,7 +1951,10 @@ impl HarnessSurfaceV2 {
         }
     }
 
-    fn finish_blockers_reshape(&mut self, state: &mut GameState) {
+    /// Applies the combined pick. The terminal when its work crossed the
+    /// bound: the caller returns it with no suppression record, hash or
+    /// further advance (`step_bound_v1`).
+    fn finish_blockers_reshape(&mut self, state: &mut GameState) -> Option<SurfaceDecision> {
         let reshape = self
             .blockers
             .take()
@@ -1920,8 +1963,11 @@ impl HarnessSurfaceV2 {
             reshape.remaining.is_empty(),
             "finish_blockers_reshape called before every attacker was asked"
         );
-        engine::step(state, Action::DeclareBlockers(reshape.accumulated))
-            .expect("accumulated blocks were already checked legal one attacker at a time");
+        forced_step_terminal_v1(
+            state,
+            Action::DeclareBlockers(reshape.accumulated),
+            "accumulated blocks were already checked legal one attacker at a time",
+        )
     }
 
     /// See `DiscardReshape`'s doc. Re-presents the in-progress reshape's
@@ -1957,6 +2003,18 @@ impl HarnessSurfaceV2 {
             return_permanent_payable: false,
         }))
     }
+}
+
+/// A forced answer inside one driver call. When its work crossed the bound,
+/// the call returns the terminal at once: no suppression record, hash or
+/// further advance runs after the crossing (`step_bound_v1`).
+fn forced_step_terminal_v1(
+    state: &mut GameState,
+    action: Action,
+    legal: &str,
+) -> Option<SurfaceDecision> {
+    engine::step(state, action).expect(legal);
+    crate::step_bound_v1::crossed_terminal_v1(state).map(SurfaceDecision::Decision)
 }
 
 #[cfg(test)]
@@ -2190,6 +2248,67 @@ mod tests {
             assert_eq!(engine.engine_window_seats_v1(), [false, false]);
         }
         assert!(engine.set_engine_window_seats_v1([false, false]).is_ok());
+    }
+
+    /// T17: an answer to a blocker reshape on an interval that already
+    /// crossed is refused at `apply`'s entry, before the reshape's blocks
+    /// are cloned, validated or recorded: the reshape keeps its blocks and
+    /// current attacker, and the world gets only the bound halt.
+    #[test]
+    fn a_crossed_interval_refuses_a_blocker_reshape_answer_untouched() {
+        let mut state = empty_game();
+        let attacker_a = put_on_battlefield(&mut state, PlayerId::P0, "Guttersnipe");
+        let attacker_b = put_on_battlefield(&mut state, PlayerId::P0, "Voldaren Epicure");
+        let blocker_a = put_on_battlefield(&mut state, PlayerId::P1, "Masked Meower");
+        put_on_battlefield(&mut state, PlayerId::P1, "Masked Meower");
+        state.objects.get_mut(attacker_a).controller = PlayerId::P0;
+        state.objects.get_mut(attacker_b).controller = PlayerId::P0;
+        state.active_player = PlayerId::P0;
+        state.step = Step::DeclareBlockers;
+        state.engine.combat.attackers_declared = true;
+        state.engine.combat.attackers = vec![attacker_a, attacker_b];
+        state.priority_player = PlayerId::P0;
+
+        let mut surface = HarnessSurfaceV2::new();
+        assert!(matches!(
+            surface.next_decision(&mut state),
+            SurfaceDecision::DeclareBlockersForAttacker { attacker, .. } if attacker == attacker_a
+        ));
+        let reshape = |surface: &HarnessSurfaceV2| {
+            surface.blockers.as_ref().map(|reshape| {
+                (
+                    reshape.accumulated.clone(),
+                    reshape.current_attacker,
+                    reshape.remaining.clone(),
+                )
+            })
+        };
+        let before = reshape(&surface);
+        assert!(before
+            .as_ref()
+            .is_some_and(|(_, _, remaining)| !remaining.is_empty()));
+        let mut expected = state.clone();
+        crate::step_bound_v1::with_bound_v1(0, || {
+            use crate::step_bound_v1::DeferCrossingV1 as _;
+            state
+                .engine
+                .event_history
+                .note_step_v1()
+                .defer_crossing_v1();
+            assert!(surface
+                .apply(
+                    &mut state,
+                    SurfaceAction::DeclareBlockersForAttacker(vec![blocker_a]),
+                )
+                .is_err());
+        });
+        assert_eq!(reshape(&surface), before);
+        assert!(matches!(
+            state.engine.halted,
+            Some((crate::engine::UnsupportedMechanic::StepBoundExceeded, _))
+        ));
+        expected.engine.halted = state.engine.halted;
+        assert_eq!(state, expected);
     }
 
     /// Mirrors `surface::tests::declare_blockers_is_reshaped_per_attacker_and_skips_the_ineligible_one`.

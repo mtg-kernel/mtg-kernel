@@ -5,6 +5,8 @@ use crate::ids::{PlayerId, StackItemId};
 use crate::state::{
     AbilitySourceContractV4, AttackDeclarationTurnV1, GameState, StackItem, StackItemKind, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -95,7 +97,8 @@ pub(crate) fn record_started(state: &mut GameState, id: StackItemId) -> Result<(
                 first_boundary,
                 item,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -125,17 +128,24 @@ fn expected(source: AbilitySourceContractV4) -> PendingTrigger {
         paid_cost_refs: vec![],
     }
 }
-pub(crate) fn capture_entry(state: &mut GameState, entry_capture: usize) {
+pub(crate) fn capture_entry(
+    state: &mut GameState,
+    entry_capture: usize,
+) -> crate::step_bound_v1::ChargeV1 {
     let Some(CommittedEvent::RaidEntrySourceV1 { source, .. }) =
         state.engine.event_history.get(entry_capture)
     else {
-        return;
+        return Ok(());
     };
     let source = *source;
     if !definition(source) {
-        return;
+        return Ok(());
     }
-    if state.engine.event_history.scan_for_v1(&[EventKindV1::RaidEntryCaptureV1]).iter().any(|e|matches!(e,CommittedEvent::RaidEntryCaptureV1 {capture} if capture.entry_capture==entry_capture)){return;}
+    if state.engine.event_history.scan_for_v1(&[EventKindV1::RaidEntryCaptureV1]).iter().any(|event| {
+        matches!(event, CommittedEvent::RaidEntryCaptureV1 { capture } if capture.entry_capture == entry_capture)
+    }) {
+        return Ok(());
+    }
     let live = state.objects.get(source.source);
     let face_index = live.v4.face_index;
     let printed_active = live.zone == Zone::Battlefield
@@ -164,15 +174,19 @@ pub(crate) fn capture_entry(state: &mut GameState, entry_capture: usize) {
                 face_index,
                 pending: pending.clone(),
             }),
-        });
+        })?;
     if let Some(pending) = pending {
         state
             .raid_waiting_v1
             .get_or_insert_with(Vec::new)
             .push(*pending);
     }
+    Ok(())
 }
-pub(crate) fn capture_batch_entries(state: &mut GameState, from: usize) {
+pub(crate) fn capture_batch_entries(
+    state: &mut GameState,
+    from: usize,
+) -> crate::step_bound_v1::ChargeV1 {
     let entries = state
         .engine
         .event_history
@@ -184,8 +198,9 @@ pub(crate) fn capture_batch_entries(state: &mut GameState, from: usize) {
         })
         .collect::<Vec<_>>();
     for index in entries {
-        capture_entry(state, index);
+        capture_entry(state, index)?;
     }
+    Ok(())
 }
 pub(crate) fn take_captures(state: &mut GameState) -> Vec<PendingTrigger> {
     state.raid_waiting_v1.take().unwrap_or_default()
@@ -298,7 +313,8 @@ pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), Stri
                 capture,
                 item,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 fn published(state: &GameState, index: u32) -> Result<&PublishedV1, String> {
@@ -449,7 +465,8 @@ pub(crate) fn record_countered(
                 publication: owner.publication,
                 item: Box::new(owner.item),
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn record_drop(state: &mut GameState, pending: &PendingTrigger) -> Result<(), String> {
@@ -478,7 +495,8 @@ pub(crate) fn record_drop(state: &mut GameState, pending: &PendingTrigger) -> Re
                 capture,
                 pending: Box::new(pending.clone()),
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 fn private_record(e: &CommittedEvent) -> bool {
@@ -785,8 +803,8 @@ mod tests {
             );
             let before = serde_json::to_vec(&state).unwrap();
             let hash = state.state_hash();
-            capture_entry(&mut state, usize::MAX);
-            capture_batch_entries(&mut state, 0);
+            capture_entry(&mut state, usize::MAX).unwrap();
+            capture_batch_entries(&mut state, 0).unwrap();
             validate(&state).unwrap();
             assert!(take_captures(&mut state).is_empty());
             assert_eq!(before, serde_json::to_vec(&state).unwrap());
@@ -828,7 +846,7 @@ mod tests {
             crate::engine::advance_until_decision(&mut state),
             crate::engine::Decision::DeclareAttackers { .. }
         ));
-        crate::engine::step(
+        crate::engine::issue_and_step_for_test(
             &mut state,
             crate::engine::Action::DeclareAttackers(if attacks { vec![attacker] } else { vec![] }),
         )
@@ -865,7 +883,11 @@ mod tests {
                         let mut bad = restored;
                         bad.raid_waiting_v1 = None;
                         let before = serde_json::to_vec(&bad).unwrap();
-                        assert!(crate::engine::step(&mut bad, crate::engine::Action::Pass).is_err());
+                        assert!(crate::engine::issue_and_step_for_test(
+                            &mut bad,
+                            crate::engine::Action::Pass
+                        )
+                        .is_err());
                         assert_eq!(before, serde_json::to_vec(&bad).unwrap());
                         assert_advance_halt_only(bad);
                     }
@@ -919,7 +941,11 @@ mod tests {
                 .retain(|e| !matches!(e, CommittedEvent::RaidEntryCounteredV1 { .. }));
             let malformed = serde_json::to_vec(&state).unwrap();
             assert_ne!(before, malformed);
-            assert!(crate::engine::step(&mut state, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut state,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(malformed, serde_json::to_vec(&state).unwrap());
         }
     }
@@ -968,11 +994,17 @@ mod tests {
             let mut bad = restored.clone();
             bad.pending_legend_rule_v1 = None;
             let before = serde_json::to_vec(&bad).unwrap();
-            assert!(crate::engine::step(&mut bad, crate::engine::Action::Pass).is_err());
+            assert!(
+                crate::engine::issue_and_step_for_test(&mut bad, crate::engine::Action::Pass)
+                    .is_err()
+            );
             assert_eq!(before, serde_json::to_vec(&bad).unwrap());
             for current in [&mut state, &mut restored] {
-                crate::engine::step(current, crate::engine::Action::ChooseLegendPermanent(first))
-                    .unwrap();
+                crate::engine::issue_and_step_for_test(
+                    current,
+                    crate::engine::Action::ChooseLegendPermanent(first),
+                )
+                .unwrap();
                 let _ = crate::engine::advance_until_decision(current);
                 validate(current).unwrap();
                 assert!(current.stack.iter().any(|item| item.source == source));
@@ -1018,7 +1050,7 @@ mod tests {
                 loop {
                     match crate::engine::advance_until_decision(&mut state) {
                         crate::engine::Decision::ChooseTargets { legal_targets, .. } => {
-                            crate::engine::step(
+                            crate::engine::issue_and_step_for_test(
                                 &mut state,
                                 crate::engine::Action::ChooseTarget(legal_targets[0]),
                             )
@@ -1044,7 +1076,11 @@ mod tests {
                 bad.stack
                     .retain(|i| i.v4.stack_item_id != item.v4.stack_item_id);
                 let before = serde_json::to_vec(&bad).unwrap();
-                assert!(crate::engine::step(&mut bad, crate::engine::Action::Pass).is_err());
+                assert!(crate::engine::issue_and_step_for_test(
+                    &mut bad,
+                    crate::engine::Action::Pass
+                )
+                .is_err());
                 assert_eq!(before, serde_json::to_vec(&bad).unwrap());
                 assert_advance_halt_only(bad);
             }
@@ -1071,13 +1107,16 @@ mod tests {
                 panic!("genuine printed conditional");
             }
             let before = serde_json::to_vec(&bad).unwrap();
-            assert!(crate::engine::step(&mut bad, crate::engine::Action::Pass).is_err());
+            assert!(
+                crate::engine::issue_and_step_for_test(&mut bad, crate::engine::Action::Pass)
+                    .is_err()
+            );
             assert_eq!(before, serde_json::to_vec(&bad).unwrap());
             assert_advance_halt_only(bad);
             assert!(matches!(crate::engine::advance_until_decision(&mut state),
                 crate::engine::Decision::ChooseTargets { legal_targets, .. }
                 if legal_targets.contains(&crate::state::Target::Player(actor.opponent()))));
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut state,
                 crate::engine::Action::ChooseTarget(crate::state::Target::Player(actor.opponent())),
             )
@@ -1110,7 +1149,11 @@ mod tests {
                 .retain(|e| !matches!(e, CommittedEvent::GorehornPublishedV1 { .. }));
             let before = serde_json::to_vec(&restored).unwrap();
             assert!(crate::engine::validated_stack_item_target_spec(&item, &restored).is_err());
-            assert!(crate::engine::step(&mut restored, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut restored,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(before, serde_json::to_vec(&restored).unwrap());
             assert_advance_halt_only(restored);
         }

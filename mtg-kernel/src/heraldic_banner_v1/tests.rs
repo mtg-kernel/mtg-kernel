@@ -24,7 +24,7 @@ fn registered_absence_retains_original_linked_state_bytes_and_gate_semantics() {
         let mut state = ready_state_with_turn_authority(actor);
         let land = put(&mut state, actor, "Forest", Zone::Hand);
         let mut original = state.clone();
-        engine::step(&mut state, Action::PlayLand(land)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::PlayLand(land)).unwrap();
         engine::step_without_linked_aura_v1(&mut original, Action::PlayLand(land)).unwrap();
         assert_eq!(
             serde_json::to_vec(&state).unwrap(),
@@ -59,7 +59,9 @@ mod future_printed {
                     assert_eq!(colors, COLORS);
                     return player;
                 }
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 other => panic!("actual entry color {other:?}"),
             }
         }
@@ -73,7 +75,7 @@ mod future_printed {
                 let mut state = ready(actor);
                 let banner = put(&mut state, actor, "Heraldic Banner", Zone::Hand);
                 state.players[actor.index()].mana_pool[crate::mana::ManaColor::C.pool_index()] = 3;
-                engine::step(&mut state, Action::CastSpell(banner)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(banner)).unwrap();
                 assert_eq!(reach_color(&mut state), actor);
                 if index == 0 {
                     crate::drake_hatcher_v1::custody::compare_owned_pending_replay_for_test(&state);
@@ -82,11 +84,18 @@ mod future_printed {
                 let bytes = serde_json::to_vec(&state).unwrap();
                 let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
                 for branch in [&mut state, &mut restored] {
-                    assert!(engine::step(branch, Action::Pass).is_err());
+                    assert!(engine::issue_and_step_for_test(branch, Action::Pass).is_err());
                     assert_eq!(serde_json::to_vec(branch).unwrap(), bytes);
-                    assert!(engine::step(branch, Action::ChooseEffectOption(5)).is_err());
+                    assert!(
+                        engine::issue_and_step_for_test(branch, Action::ChooseEffectOption(5))
+                            .is_err()
+                    );
                     assert_eq!(serde_json::to_vec(branch).unwrap(), bytes);
-                    engine::step(branch, Action::ChooseEffectOption(index as u16)).unwrap();
+                    engine::issue_and_step_for_test(
+                        branch,
+                        Action::ChooseEffectOption(index as u16),
+                    )
+                    .unwrap();
                     assert_eq!(branch.objects.get(banner).zone, Zone::Battlefield);
                     assert_eq!(authenticated_color(branch, banner).unwrap(), color);
                     validate_state(branch).unwrap();
@@ -96,10 +105,15 @@ mod future_printed {
                         engine::available_mana_ability_choices(actor, banner, branch).is_empty()
                     );
                     let full = serde_json::to_vec(branch).unwrap();
-                    assert!(engine::step(branch, Action::ActivateManaAbility(banner)).is_err());
+                    assert!(engine::issue_and_step_for_test(
+                        branch,
+                        Action::ActivateManaAbility(banner)
+                    )
+                    .is_err());
                     assert_eq!(serde_json::to_vec(branch).unwrap(), full);
                     branch.players[actor.index()].mana_pool[color.pool_index()] = 0;
-                    engine::step(branch, Action::ActivateManaAbility(banner)).unwrap();
+                    engine::issue_and_step_for_test(branch, Action::ActivateManaAbility(banner))
+                        .unwrap();
                     assert!(branch.objects.get(banner).tapped);
                     assert_eq!(
                         branch.players[actor.index()].mana_pool[color.pool_index()],
@@ -136,7 +150,7 @@ mod future_printed {
                 crate::banner_observation_v1::observe_v1(&state, &surface, actor, 0, 0, 0, 1)
                     .unwrap();
             assert!(first.prior_entry_colors.is_empty());
-            engine::step(&mut state, Action::ChooseEffectOption(4)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(4)).unwrap();
             assert_eq!(reach_color(&mut state), actor.opponent());
             let later = crate::banner_observation_v1::observe_v1(
                 &state,
@@ -192,7 +206,7 @@ mod future_printed {
                 1
             )
             .is_err());
-            assert!(engine::step(&mut altered, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut altered, Action::Pass).is_err());
             assert_eq!(serde_json::to_vec(&altered).unwrap(), before);
             let mut restored: GameState =
                 serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
@@ -208,7 +222,7 @@ mod future_printed {
                 )
                 .unwrap();
                 assert_eq!(actual.prior_entry_colors, later.prior_entry_colors);
-                engine::step(branch, Action::ChooseEffectOption(3)).unwrap();
+                engine::issue_and_step_for_test(branch, Action::ChooseEffectOption(3)).unwrap();
                 assert_eq!(authenticated_color(branch, own).unwrap(), ManaColor::G);
                 assert_eq!(authenticated_color(branch, opponent).unwrap(), ManaColor::R);
                 validate_state(branch).unwrap();
@@ -260,10 +274,10 @@ mod future_printed {
                 let mut bad: GameState =
                     serde_json::from_slice(&serde_json::to_vec(&bad).unwrap()).unwrap();
                 let bytes = serde_json::to_vec(&bad).unwrap();
-                assert!(engine::step(&mut bad, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&bad).unwrap(), bytes);
             }
-            engine::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(0)).unwrap();
             crate::event::propose_and_commit(
                 &mut state,
                 ProposedEvent::zone_change(banner, Zone::Hand),
@@ -273,7 +287,7 @@ mod future_printed {
                 ProposedEvent::zone_change(banner, Zone::Battlefield),
             );
             assert_eq!(reach_color(&mut state), actor);
-            engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
             assert_eq!(authenticated_color(&state, banner).unwrap(), ManaColor::U);
             validate_state(&state).unwrap();
         }
@@ -288,7 +302,7 @@ mod future_printed {
                 &mut state,
                 ProposedEvent::zone_change(banner, Zone::Battlefield),
             );
-            engine::step(&mut state, Action::ChooseEffectOption(4)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(4)).unwrap();
             let before = state.objects.len();
             // Genuine accepted copy allocator, not a claimed printed FDN
             // spell which copies arbitrary artifacts.
@@ -303,7 +317,7 @@ mod future_printed {
             let mut restored: GameState =
                 serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
             for branch in [&mut state, &mut restored] {
-                engine::step(branch, Action::ChooseEffectOption(3)).unwrap();
+                engine::issue_and_step_for_test(branch, Action::ChooseEffectOption(3)).unwrap();
                 let token = branch
                     .objects
                     .iter()
@@ -335,12 +349,14 @@ mod future_printed {
             let mut state = ready(actor);
             let banner = put(&mut state, actor, "Heraldic Banner", Zone::Hand);
             let before = serde_json::to_vec(&state).unwrap();
-            assert!(engine::step(&mut state, Action::CastSpell(banner)).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(banner)).is_err()
+            );
             assert_eq!(serde_json::to_vec(&state).unwrap(), before);
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 3;
             let counter = put(&mut state, actor.opponent(), "Counterspell", Zone::Hand);
             state.players[actor.opponent().index()].mana_pool[ManaColor::U.pool_index()] = 2;
-            engine::step(&mut state, Action::CastSpell(banner)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(banner)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
@@ -349,17 +365,17 @@ mod future_printed {
                 if state.priority_player == actor.opponent() {
                     break;
                 }
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 assert!(matches!(
                     engine::advance_until_decision(&mut state),
                     Decision::CastSpellOrPass { .. }
                 ));
             }
             assert_eq!(state.priority_player, actor.opponent());
-            engine::step(&mut state, Action::CastSpell(counter)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(counter)).unwrap();
             assert!(matches!(engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { legal_targets, .. } if legal_targets == [crate::state::Target::Object(banner)]));
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(crate::state::Target::Object(banner)),
             )
@@ -374,7 +390,7 @@ mod future_printed {
                     break;
                 }
                 assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert_eq!(state.objects.get(banner).zone, Zone::Graveyard);
             assert!(!state
@@ -390,16 +406,16 @@ mod future_printed {
                 &mut state,
                 ProposedEvent::zone_change(banner, Zone::Battlefield),
             );
-            engine::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(0)).unwrap();
             assert_eq!(engine::effective_power(&state, elf), 1);
             let witness = put(&mut state, actor, "Witness Protection", Zone::Hand);
             state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
-            engine::step(&mut state, Action::CastSpell(witness)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(witness)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { .. }
             ));
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(crate::state::Target::Object(elf)),
             )
@@ -413,7 +429,7 @@ mod future_printed {
                         break;
                     }
                     assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-                    engine::step(branch, Action::Pass).unwrap();
+                    engine::issue_and_step_for_test(branch, Action::Pass).unwrap();
                 }
                 assert_eq!(
                     engine::object_color_mask(branch, elf),

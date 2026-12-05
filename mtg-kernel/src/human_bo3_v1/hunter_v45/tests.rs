@@ -213,7 +213,7 @@ fn actual_paid_hunter_optional_menu_and_closed_draw_safe_source_restore_retry_an
                 crate::card_def::Keywords::HASTE,
             );
             state.step = crate::state::Step::DeclareAttackers;
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut state,
                 crate::engine::Action::DeclareAttackers(vec![source]),
             )

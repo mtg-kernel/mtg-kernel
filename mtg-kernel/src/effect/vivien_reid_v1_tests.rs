@@ -50,7 +50,7 @@ fn paid(s: &mut GameState, p: PlayerId, name: &str, targets: &[Target], cost: us
         matches!(next(s),Decision::CastSpellOrPass{castable_spells,..}if castable_spells.contains(&card))
     );
     let before = tapped(s, p);
-    engine::step(s, Action::CastSpell(card)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(card)).unwrap();
     let mut chosen = 0;
     for _ in 0..32 {
         match next(s) {
@@ -61,7 +61,7 @@ fn paid(s: &mut GameState, p: PlayerId, name: &str, targets: &[Target], cost: us
             } => {
                 assert_eq!(player, p);
                 assert!(legal_targets.contains(&targets[chosen]));
-                engine::step(s, Action::ChooseTarget(targets[chosen])).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseTarget(targets[chosen])).unwrap();
                 chosen += 1;
             }
             Decision::CastSpellOrPass { player, .. } => {
@@ -112,7 +112,7 @@ pub(crate) fn activate(
         crate::doubling_season_v48::CounterOriginV48::Cost,
     )
     .unwrap();
-    engine::step(s, Action::ActivateAbility(v, index)).unwrap();
+    engine::issue_and_step_for_test(s, Action::ActivateAbility(v, index)).unwrap();
     let mut chosen = false;
     for _ in 0..32 {
         match next(s) {
@@ -124,7 +124,7 @@ pub(crate) fn activate(
                 assert_eq!(player, p);
                 assert!(!chosen);
                 assert!(legal_targets.contains(&target.unwrap()));
-                engine::step(s, Action::ChooseTarget(target.unwrap())).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseTarget(target.unwrap())).unwrap();
                 chosen = true;
             }
             Decision::CastSpellOrPass { player, .. } => {
@@ -208,7 +208,7 @@ fn refuses(s: &GameState) {
     let mut bad = restore(s);
     let before = bad.clone();
     assert!(validate_state(&bad).is_err());
-    assert!(engine::step(&mut bad, Action::Pass).is_err());
+    assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
     assert_eq!(bad, before);
 }
 
@@ -240,10 +240,13 @@ fn paid_optional_top_four_reveal_random_bottom_and_answered_restore_both_seats()
             let mut replay = restore(&s);
             for b in [&mut s, &mut replay] {
                 if choose {
-                    engine::step(b, Action::ChooseEffectTarget(Target::Object(original[0])))
-                        .unwrap();
+                    engine::issue_and_step_for_test(
+                        b,
+                        Action::ChooseEffectTarget(Target::Object(original[0])),
+                    )
+                    .unwrap();
                 } else {
-                    engine::step(b, Action::FinishEffectSelection).unwrap();
+                    engine::issue_and_step_for_test(b, Action::FinishEffectSelection).unwrap();
                 }
                 validate_pending_effect_choice(b).unwrap();
                 let mut answered = restore(b);
@@ -288,7 +291,10 @@ fn paid_optional_top_four_reveal_random_bottom_and_answered_restore_both_seats()
                 let before = bad.clone();
                 assert!(resume_resumable_resolution(&mut bad).is_err());
                 assert_eq!(bad, before);
-                assert!(engine::step(&mut bad, Action::FinishEffectSelection).is_err());
+                assert!(
+                    engine::issue_and_step_for_test(&mut bad, Action::FinishEffectSelection)
+                        .is_err()
+                );
                 assert_eq!(bad, before);
             }
             let mut bad = pending.clone();
@@ -302,7 +308,9 @@ fn paid_optional_top_four_reveal_random_bottom_and_answered_restore_both_seats()
                 panic!("actual Vivien library purpose absent");
             }
             let before = bad.clone();
-            assert!(engine::step(&mut bad, Action::FinishEffectSelection).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut bad, Action::FinishEffectSelection).is_err()
+            );
             assert_eq!(bad, before);
             let mut bad = pending.clone();
             let ctx = super::super::crystal_prevention_v1::context(&row);
@@ -328,7 +336,7 @@ fn paid_short_empty_and_no_eligible_library_decline_without_exposing_other_libra
             // ineligible prefix still issues the explicit zero-target finish.
             if !lib.is_empty() {
                 assert_eq!(prompt(&mut s, p).len(), usize::from(lib == ["Forest"]));
-                engine::step(&mut s, Action::FinishEffectSelection).unwrap();
+                engine::issue_and_step_for_test(&mut s, Action::FinishEffectSelection).unwrap();
             }
             finish(&mut s);
             assert!(s.players[p.index()].hand.is_empty());
@@ -605,7 +613,7 @@ fn paid_journal_echo_tamper_private_dispatch_and_full_u32_loyalty_refuse_readonl
             !matches!(next(&mut s),Decision::CastSpellOrPass{activatable_abilities,..}if activatable_abilities.contains(&(v,0)))
         );
         let before = s.clone();
-        assert!(engine::step(&mut s, Action::ActivateAbility(v, 0)).is_err());
+        assert!(engine::issue_and_step_for_test(&mut s, Action::ActivateAbility(v, 0)).is_err());
         assert_eq!(s, before);
 
         let mut s = ready(p, &["Forest"; 8], &[NAME, "Llanowar Elves"], "Island");
@@ -710,7 +718,7 @@ fn independently_initialized_hidden_worlds_and_source_departure_keep_original_pr
             menus.push(prompt(s, p));
             let mut replay = restore(s);
             for b in [s, &mut replay] {
-                engine::step(b, Action::FinishEffectSelection).unwrap();
+                engine::issue_and_step_for_test(b, Action::FinishEffectSelection).unwrap();
                 finish(b);
                 validate_state(b).unwrap();
             }
@@ -745,7 +753,7 @@ fn paid_completed_look_pup_bounce_and_same_card_recast_has_fresh_native_occurren
         let old_generation = s.objects.get(v).zone_change_count;
         let old = activate(&mut s, p, v, 0, None);
         prompt(&mut s, p);
-        engine::step(&mut s, Action::FinishEffectSelection).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::FinishEffectSelection).unwrap();
         finish(&mut s);
         assert!(s.engine.pending_effect.is_none());
         assert!(!s
@@ -788,7 +796,8 @@ fn paid_completed_look_pup_bounce_and_same_card_recast_has_fresh_native_occurren
                 assert_eq!((player, spell), (p, pup));
                 assert!(can_finish);
                 assert!(legal_targets.contains(&Target::Object(v)));
-                engine::step(&mut s, Action::ChooseTarget(Target::Object(v))).unwrap();
+                engine::issue_and_step_for_test(&mut s, Action::ChooseTarget(Target::Object(v)))
+                    .unwrap();
                 issued = true;
                 break;
             }

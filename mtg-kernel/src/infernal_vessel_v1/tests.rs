@@ -37,7 +37,7 @@ fn quiet(s: &mut GameState, d: Decision) {
         }
         other => panic!("unexpected actual native choice:{other:?}"),
     };
-    engine::step(s, action).unwrap();
+    engine::issue_and_step_for_test(s, action).unwrap();
     assert!(s.engine.halted.is_none());
 }
 fn settle(s: &mut GameState) {
@@ -78,12 +78,12 @@ fn cast(s: &mut GameState, actor: PlayerId, spell: ObjectId, target: Option<Obje
         .filter(|id| s.objects.get(**id).tapped)
         .count();
     let mv = card_def::CARD_DEFS[s.objects.get(spell).card_def as usize].mana_value;
-    engine::step(s, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(spell)).unwrap();
     if let Some(target) = target {
         assert!(
             matches!(engine::advance_until_decision(s),Decision::ChooseTargets{legal_targets,..}if legal_targets.contains(&Target::Object(target)))
         );
-        engine::step(s, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(s, Action::ChooseTarget(Target::Object(target))).unwrap();
         if card_def::CARD_DEFS[s.objects.get(spell).card_def as usize].target_spec
             == card_def::TargetSpec::CreatureThenUpToOneAttachedEquipment
         {
@@ -96,7 +96,7 @@ fn cast(s: &mut GameState, actor: PlayerId, spell: ObjectId, target: Option<Obje
                 s.engine.pending_cast.as_ref().unwrap().targets_chosen,
                 vec![Target::Object(target)]
             );
-            engine::step(s, Action::FinishEffectSelection).unwrap();
+            engine::issue_and_step_for_test(s, Action::FinishEffectSelection).unwrap();
         }
     }
     // Native Step announces the cast/target; Advance finalizes the pending

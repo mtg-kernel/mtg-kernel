@@ -69,14 +69,14 @@ fn settle(state: &mut GameState) {
             return;
         }
         assert!(matches!(d, Decision::CastSpellOrPass { .. }));
-        engine::step(state, Action::Pass).unwrap();
+        crate::issue_v1::step(state, Action::Pass).unwrap();
     }
     panic!("ability did not settle")
 }
 
 fn activate(state: &mut GameState, source: ObjectId) {
     assert!(offered(state, source));
-    engine::step(state, Action::ActivateAbility(source, 0)).unwrap();
+    crate::issue_v1::step(state, Action::ActivateAbility(source, 0)).unwrap();
     assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
     assert!(state.engine.pending_activation.is_none());
     assert!(!state.stack.is_empty());
@@ -187,7 +187,7 @@ fn skeleton_can_activate_at_opponents_end_step() {
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
     let opponent_mana = state.players[1].mana_pool;
     assert_eq!(state.priority_player, PlayerId::P1);
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert_eq!(state.active_player, PlayerId::P1);
     assert_eq!(state.step, Step::End);
     assert_eq!(state.priority_player, PlayerId::P0);

@@ -54,6 +54,11 @@ impl PreparedNonmanaActionV1 {
                     .expect("synchronous prepared hand reveal remains live");
             }
             Self::RevealHandCard(object) => {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "prepared creature reveal",
+                );
                 // spellbench-public-reveal: the chosen creature is revealed as a cost.
                 for observer in [PlayerId::P0, PlayerId::P1] {
                     state
@@ -72,6 +77,10 @@ impl PreparedSpellNonmanaV1 {
 
     fn apply(&self, state: &mut GameState, player: PlayerId, source: ObjectId) {
         for action in &self.actions {
+            // A crossing ends the payment: no further cost action runs.
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return;
+            }
             action.commit(state, player, source);
         }
     }
@@ -80,13 +89,19 @@ impl PreparedSpellNonmanaV1 {
 /// Prepare against the resource state after the caller's frozen mana/discard
 /// payment. A private projection applies each ordered component so later
 /// groups cannot double-spend counters, life or departing objects. The caller
-/// validates chosen-creature and optional-cost bindings separately.
+/// validates chosen-creature and optional-cost bindings separately. The
+/// projection is a discarded world whose commits charge `meter`; a crossing
+/// there returns `None` (the caller carries the meter and settles).
 pub(super) fn prepare_spell_nonmana_v1(
     state: &GameState,
     player: PlayerId,
     source: ObjectId,
     groups: &[(&[CostComponent], &[ObjectId])],
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Option<PreparedSpellNonmanaV1> {
+    if meter.crossed() {
+        return None;
+    }
     let mut projected = state.clone();
     let mut actions = Vec::new();
     for (components, chosen) in groups {
@@ -135,7 +150,12 @@ pub(super) fn prepare_spell_nonmana_v1(
                 }
                 _ => PreparedNonmanaActionV1::Component(component, chosen.to_vec()),
             };
-            action.commit(&mut projected, player, source);
+            meter.run(&mut projected, |projected| {
+                action.commit(projected, player, source);
+            });
+            if meter.crossed() {
+                return None;
+            }
             actions.push(action);
         }
     }
@@ -1360,6 +1380,12 @@ fn selected_spell_mana_costs_for_source_grant_v1(
 /// Complete the current pipeline's single supported object family without
 /// changing state. Tap picks reserve mana sources; sacrifices may use their
 /// mana abilities first, and mandatory exile cannot also pay Delve.
+///
+/// Every quote names the meter its compound-cost preview charges: a carried
+/// one inside a driver call (STANDARD criterion 5), a detached one for a
+/// read-only check outside it. A quote on a meter that already crossed
+/// returns `None` at once, so a menu that runs several quotes does no work
+/// after its first crossing; its caller carries the meter and settles.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn selected_spell_quote_v1(
     definition: &card_def::CardDef,
@@ -1374,6 +1400,7 @@ pub(super) fn selected_spell_quote_v1(
     player: PlayerId,
     state: &GameState,
     reserved_graveyard: &[ObjectId],
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Option<SpellManaPaymentV1> {
     selected_spell_quote_wide_x_v59(
         definition,
@@ -1388,6 +1415,7 @@ pub(super) fn selected_spell_quote_v1(
         player,
         state,
         reserved_graveyard,
+        meter,
     )
 }
 
@@ -1405,6 +1433,7 @@ pub(super) fn selected_spell_quote_wide_x_v59(
     player: PlayerId,
     state: &GameState,
     reserved_graveyard: &[ObjectId],
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Option<SpellManaPaymentV1> {
     selected_spell_quote_with_grant_wide_x_v59(
         definition,
@@ -1420,6 +1449,7 @@ pub(super) fn selected_spell_quote_wide_x_v59(
         state,
         reserved_graveyard,
         super::sphinx_lore_cast_v1::CostGrant::selected(state, source),
+        meter,
     )
 }
 
@@ -1438,6 +1468,7 @@ pub(super) fn selected_spell_quote_with_grant_v1(
     state: &GameState,
     reserved_graveyard: &[ObjectId],
     grant: Option<super::sphinx_lore_cast_v1::CostGrant>,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Option<SpellManaPaymentV1> {
     selected_spell_quote_with_grant_wide_x_v59(
         definition,
@@ -1453,6 +1484,7 @@ pub(super) fn selected_spell_quote_with_grant_v1(
         state,
         reserved_graveyard,
         grant,
+        meter,
     )
 }
 
@@ -1471,6 +1503,7 @@ pub(super) fn selected_spell_quote_with_grant_wide_x_v59(
     state: &GameState,
     reserved_graveyard: &[ObjectId],
     grant: Option<super::sphinx_lore_cast_v1::CostGrant>,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Option<SpellManaPaymentV1> {
     let bitter =
         crate::eternal_legacy_e8a_v1::graveyard_life_choice(definition, origin_zone, method);
@@ -1508,6 +1541,7 @@ pub(super) fn selected_spell_quote_with_grant_wide_x_v59(
                     reserved_graveyard,
                     Some(branch),
                     grant,
+                    meter,
                 )
             });
     }
@@ -1526,6 +1560,7 @@ pub(super) fn selected_spell_quote_with_grant_wide_x_v59(
         reserved_graveyard,
         None,
         grant,
+        meter,
     )
 }
 
@@ -1544,6 +1579,7 @@ pub(super) fn selected_spell_quote_branch_wide_x_v59(
     state: &GameState,
     reserved_graveyard: &[ObjectId],
     forced_branch: Option<bool>,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Option<SpellManaPaymentV1> {
     selected_spell_quote_branch_grant_v1(
         definition,
@@ -1560,6 +1596,7 @@ pub(super) fn selected_spell_quote_branch_wide_x_v59(
         reserved_graveyard,
         forced_branch,
         super::sphinx_lore_cast_v1::CostGrant::selected(state, source),
+        meter,
     )
 }
 
@@ -1579,7 +1616,12 @@ fn selected_spell_quote_branch_grant_v1(
     reserved_graveyard: &[ObjectId],
     forced_branch: Option<bool>,
     grant: Option<super::sphinx_lore_cast_v1::CostGrant>,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Option<SpellManaPaymentV1> {
+    // A preview that crossed runs no further quote.
+    if meter.crossed() {
+        return None;
+    }
     // Every route, including resolution-time permissions and X menus, uses
     // this quote. Evaluate cast restrictions with the selected form and X.
     #[cfg(feature = "eternal-fixtures")]
@@ -1708,8 +1750,10 @@ fn selected_spell_quote_branch_grant_v1(
                 chosen_prefix,
                 order,
                 reserved_graveyard,
+                meter,
             );
-            if joint.is_some() || choice == Some(true) {
+            // A crossing in the joint preview ends the quote.
+            if joint.is_some() || choice == Some(true) || meter.crossed() {
                 return joint.map(|(mana, _)| mana);
             }
         }
@@ -1725,6 +1769,7 @@ fn selected_spell_quote_branch_grant_v1(
             chosen_prefix,
             order,
             reserved_graveyard,
+            meter,
         )?;
         return Some(mana);
     }
@@ -2003,9 +2048,16 @@ pub(super) struct PreparedSpellPaymentV1 {
 }
 
 impl SpellManaPaymentV1 {
+    /// A crossing in any of its commits ends the payment there (nothing
+    /// more is tapped, added, spent or exiled); the caller stops at the same
+    /// latch (`step_bound_v1`).
     pub(super) fn commit(&self, state: &mut GameState, player: PlayerId, source: ObjectId) -> u32 {
         for &object in &self.convoke_tapped {
-            super::event::propose_and_commit(state, super::ProposedEvent::tap(object));
+            if super::event::try_propose_and_commit(state, super::ProposedEvent::tap(object))
+                .is_err()
+            {
+                return 0;
+            }
         }
         if !self.convoke_tapped.is_empty() {
             state.objects.get_mut(source).v4.convoked_creatures_v1 =
@@ -2016,6 +2068,9 @@ impl SpellManaPaymentV1 {
         } else {
             u32::from(super::pay_plan(state, player, &self.mana))
         };
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return spent;
+        }
         if !self.delve_exiled.is_empty() {
             super::commit_graveyard_exile(state, &self.delve_exiled);
         }
@@ -2143,6 +2198,11 @@ impl PreparedSpellPaymentV1 {
         source: ObjectId,
     ) -> (u32, Vec<super::PaidCostRefV4>) {
         let spent = self.mana.commit(state, player, source);
+        // Each stage may be the crossing: the payment stops there and the
+        // caller stops at the same latch (`step_bound_v1`).
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return (spent, Vec::new());
+        }
         // Fling: the sacrificed creature's power as it last exists on the
         // battlefield, after mana abilities changed the board and just before
         // the sacrifice (Pauper field wave Pf1c).
@@ -2152,12 +2212,24 @@ impl PreparedSpellPaymentV1 {
             .compound
             .as_ref()
             .map_or_else(Vec::new, |payment| payment.commit(state, player, source));
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return (spent, receipts);
+        }
         self.base.apply(state, player, source);
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return (spent, receipts);
+        }
         if let Some(object) = self.chosen_reveal {
             PreparedNonmanaActionV1::RevealHandCard(object).commit(state, player, source);
         }
         self.additional.apply(state, player, source);
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return (spent, receipts);
+        }
         self.commit_optional(state);
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return (spent, receipts);
+        }
         if let Some(plan) = self.greatwurm {
             plan.apply_committed(state);
         }
@@ -2168,13 +2240,18 @@ impl PreparedSpellPaymentV1 {
 /// Targets, timing and PendingCast bindings are independently authenticated by
 /// the caller. Freeze modifiers before projecting discard, including Madness;
 /// prepare all subsequent resource actions before the caller changes real state.
+///
+/// The discard projection and the compound-cost preview are discarded worlds
+/// whose charges go to `meter`. A crossing there returns `None`: the caller
+/// carries the meter and settles before reading `None` as unpayable.
 pub(super) fn prepare_final_spell_payment_v1(
     state: &GameState,
     pending: &super::PendingCast,
     method: CastMethodV4,
     discarded: &[ObjectId],
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Option<PreparedSpellPaymentV1> {
-    if super::sphinx_lore_cast_v1::waiting(pending) {
+    if super::sphinx_lore_cast_v1::waiting(pending) || meter.crossed() {
         return None;
     }
     let definition = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
@@ -2302,8 +2379,17 @@ pub(super) fn prepare_final_spell_payment_v1(
         let mut projected = state.clone();
         projected.engine.pending_cast = None;
         projected.engine.pending_discard = None;
-        for &object in discarded {
-            super::commit_discarded_card(&mut projected, object);
+        meter.run(&mut projected, |projected| {
+            for &object in discarded {
+                super::commit_discarded_card(projected, object);
+                if crate::step_bound_v1::work_exceeded_v1(projected) {
+                    break;
+                }
+            }
+        });
+        // A crossing in the projected discard ends the preparation.
+        if meter.crossed() {
+            return None;
         }
         Some(projected)
     };
@@ -2322,6 +2408,7 @@ pub(super) fn prepare_final_spell_payment_v1(
             &pending.sacrifice_chosen,
             Some(pending.graveyard_cost_first_v1?),
             optional_graveyard,
+            meter,
         )?;
         (mana, Some(payment))
     } else {
@@ -2394,10 +2481,19 @@ pub(super) fn prepare_final_spell_payment_v1(
     projected.engine.pending_cast = None;
     projected.engine.pending_discard = None;
     // Delve may use an actual graveyard discard, but a Madness card enters exile.
-    // Its original frozen total is unchanged by either projection.
-    prepared.mana.commit(&mut projected, player, source);
-    if let Some(payment) = &prepared.compound {
-        payment.commit(&mut projected, player, source);
+    // Its original frozen total is unchanged by either projection. Every
+    // commit below is on this discarded world and charges `meter`; a crossing
+    // ends the preparation.
+    meter.run(&mut projected, |projected| {
+        prepared.mana.commit(projected, player, source);
+        if let Some(payment) = &prepared.compound {
+            if !crate::step_bound_v1::work_exceeded_v1(projected) {
+                payment.commit(projected, player, source);
+            }
+        }
+    });
+    if meter.crossed() {
+        return None;
     }
     let base_count = usize::from(
         prepared.compound.is_none()
@@ -2412,8 +2508,14 @@ pub(super) fn prepare_final_spell_payment_v1(
         .zip(&group_choices)
         .map(|(components, chosen)| (*components, *chosen))
         .collect::<Vec<_>>();
-    prepared.base = prepare_spell_nonmana_v1(&projected, player, source, &groups[..base_count])?;
-    prepared.base.apply(&mut projected, player, source);
+    prepared.base =
+        prepare_spell_nonmana_v1(&projected, player, source, &groups[..base_count], meter)?;
+    meter.run(&mut projected, |projected| {
+        prepared.base.apply(projected, player, source);
+    });
+    if meter.crossed() {
+        return None;
+    }
     if let Some(binding) = pending.chosen_creature_cost {
         let zone = pending.chosen_creature_cost_zone?;
         if !super::chosen_creature_cost_candidates(player, zone, &projected).contains(&binding) {
@@ -2421,11 +2523,13 @@ pub(super) fn prepare_final_spell_payment_v1(
         }
         if zone == super::ChosenCreatureCostZoneV1::Hand {
             prepared.chosen_reveal = Some(binding.object);
-            PreparedNonmanaActionV1::RevealHandCard(binding.object).commit(
-                &mut projected,
-                player,
-                source,
-            );
+            meter.run(&mut projected, |projected| {
+                PreparedNonmanaActionV1::RevealHandCard(binding.object)
+                    .commit(projected, player, source);
+            });
+            if meter.crossed() {
+                return None;
+            }
         }
         // Capture the revealed hand incarnation before retrace discards its land.
         // A creature land can pay both costs and has two distinct receipts.
@@ -2448,8 +2552,13 @@ pub(super) fn prepare_final_spell_payment_v1(
         prepared.chosen_creature = Some(chosen);
     }
     prepared.additional =
-        prepare_spell_nonmana_v1(&projected, player, source, &groups[base_count..])?;
-    prepared.additional.apply(&mut projected, player, source);
+        prepare_spell_nonmana_v1(&projected, player, source, &groups[base_count..], meter)?;
+    meter.run(&mut projected, |projected| {
+        prepared.additional.apply(projected, player, source);
+    });
+    if meter.crossed() {
+        return None;
+    }
     super::mandatory_cast_cost_v1::validate_paid_creature(&projected, pending).ok()?;
     if let Some(kind) = optional_kind {
         if pending
@@ -2472,7 +2581,12 @@ pub(super) fn prepare_final_spell_payment_v1(
             }
         }
     }
-    prepared.commit_optional(&mut projected);
+    meter.run(&mut projected, |projected| {
+        prepared.commit_optional(projected)
+    });
+    if meter.crossed() {
+        return None;
+    }
     if prepared.greatwurm.is_some() {
         // Counts and exact incarnations were prepared before any real payment.
         // Automatic mana/base costs may not silently spend the same selected
@@ -2487,7 +2601,11 @@ pub(super) fn prepare_final_spell_payment_v1(
                 return None;
             }
         }
-        super::greatwurm_cast_v1::prepare(&projected, pending)?.apply(&mut projected);
+        let greatwurm = super::greatwurm_cast_v1::prepare(&projected, pending)?;
+        meter.run(&mut projected, |projected| greatwurm.apply(projected));
+        if meter.crossed() {
+            return None;
+        }
         super::validate_battlefield_pt(&projected).ok()?;
     }
     Some(prepared)
@@ -2987,6 +3105,7 @@ mod tests {
             pending.controller,
             state,
             reserved,
+            &crate::step_bound_v1::PreviewMeterV1::detached(),
         )
     }
 
@@ -3105,7 +3224,8 @@ mod tests {
                 &state,
                 &pending,
                 CastMethodV4::Normal,
-                &[discarded]
+                &[discarded],
+                &crate::step_bound_v1::PreviewMeterV1::detached(),
             )
             .is_none());
             assert_eq!(serde_json::to_value(&state).unwrap(), before);
@@ -3116,6 +3236,7 @@ mod tests {
                 &pending,
                 CastMethodV4::Normal,
                 &[discarded],
+                &crate::step_bound_v1::PreviewMeterV1::detached(),
             )
             .unwrap();
             assert_eq!(serde_json::to_value(&state).unwrap(), funded);
@@ -3144,8 +3265,14 @@ mod tests {
         assert!(state.move_hand_to_battlefield(PlayerId::P0, land));
         pending.sacrifice_chosen = vec![land];
         let before = serde_json::to_value(&state).unwrap();
-        let payment =
-            prepare_final_spell_payment_v1(&state, &pending, CastMethodV4::Normal, &[]).unwrap();
+        let payment = prepare_final_spell_payment_v1(
+            &state,
+            &pending,
+            CastMethodV4::Normal,
+            &[],
+            &crate::step_bound_v1::PreviewMeterV1::detached(),
+        )
+        .unwrap();
         assert_eq!(payment.ordered_objects, vec![land]);
         assert_eq!(serde_json::to_value(&state).unwrap(), before);
         state.engine.pending_cast = None;
@@ -3195,6 +3322,7 @@ mod tests {
                 PlayerId::P0,
                 object,
                 &[(&[component], &chosen), (&[component], &chosen)],
+                &crate::step_bound_v1::PreviewMeterV1::detached(),
             )
             .is_none());
             assert_eq!(serde_json::to_value(&state).unwrap(), before);
@@ -3217,6 +3345,7 @@ mod tests {
                     &[object],
                 ),
             ],
+            &crate::step_bound_v1::PreviewMeterV1::detached(),
         )
         .unwrap();
         assert_eq!(serde_json::to_value(&state).unwrap(), before);
@@ -3246,6 +3375,7 @@ mod tests {
                 )],
                 &[selected],
             )],
+            &crate::step_bound_v1::PreviewMeterV1::detached(),
         )
         .unwrap();
         assert_eq!(state, before);
@@ -3284,6 +3414,7 @@ mod tests {
                     &[creature]
                 ),
             ],
+            &crate::step_bound_v1::PreviewMeterV1::detached(),
         )
         .is_none());
         assert_eq!(serde_json::to_value(&state).unwrap(), before);
@@ -3304,7 +3435,14 @@ mod tests {
             ),
         ];
         let before = serde_json::to_value(&state).unwrap();
-        let prepared = prepare_spell_nonmana_v1(&state, PlayerId::P0, source, groups).unwrap();
+        let prepared = prepare_spell_nonmana_v1(
+            &state,
+            PlayerId::P0,
+            source,
+            groups,
+            &crate::step_bound_v1::PreviewMeterV1::detached(),
+        )
+        .unwrap();
         assert_eq!(serde_json::to_value(&state).unwrap(), before);
         prepared.commit(&mut state, PlayerId::P0, source);
         assert_eq!(state.players[0].life, 19);
@@ -3321,7 +3459,14 @@ mod tests {
                 _ => unreachable!(),
             }
             let corrupt = serde_json::to_value(&forged).unwrap();
-            assert!(prepare_spell_nonmana_v1(&forged, PlayerId::P0, source, groups).is_none());
+            assert!(prepare_spell_nonmana_v1(
+                &forged,
+                PlayerId::P0,
+                source,
+                groups,
+                &crate::step_bound_v1::PreviewMeterV1::detached()
+            )
+            .is_none());
             assert_eq!(serde_json::to_value(&forged).unwrap(), corrupt);
         }
     }
@@ -3343,7 +3488,14 @@ mod tests {
             )],
             &[],
         )];
-        let prepared = prepare_spell_nonmana_v1(&state, player, first, groups).unwrap();
+        let prepared = prepare_spell_nonmana_v1(
+            &state,
+            player,
+            first,
+            groups,
+            &crate::step_bound_v1::PreviewMeterV1::detached(),
+        )
+        .unwrap();
         prepared.commit(&mut state, player, first);
         let known = state.known_hand_cards(observer, player);
         assert_eq!(known.len(), 2);

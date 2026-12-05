@@ -3,7 +3,7 @@
 use super::{E7bOpV1, MINSC_AND_BOO};
 use crate::card_def::{card_id_by_name, Subtype, TargetSpec};
 use crate::effect::{EffectContinuation, EffectOp, ExecCtx};
-use crate::eternal_cards_v1::owned_draws_v1::{record, JournalV1};
+use crate::eternal_cards_v1::owned_draws_v1::{record, try_record, JournalV1};
 use crate::eternal_cards_v1::EternalOpV1;
 use crate::event::{self, CommittedEvent, HistoricalDamageSourceV1, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
@@ -13,6 +13,7 @@ use crate::state::{
     AbilitySourceContractV4, GameState, StackItem, StackItemKind, StackTargetContractV4, Target,
     Zone,
 };
+use crate::step_bound_v1::StopV1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,7 +76,7 @@ pub(crate) fn record_sacrifice(
     creature: AbilitySourceContractV4,
     sacrifice_at: usize,
     power: u32,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<usize>, StopV1> {
     let row = &pending.resolving_item;
     let Some(source) = row
         .v4
@@ -119,7 +120,7 @@ pub(crate) fn record_sacrifice(
     if !actual_sacrifice(state, proof, at) {
         return Err("Minsc & Boo lost its actual Hamster sacrifice".into());
     }
-    record(state, JournalV1::MinscSacrifice(proof));
+    try_record(state, JournalV1::MinscSacrifice(proof))?;
     Ok(Some(at))
 }
 
@@ -158,7 +159,9 @@ fn announced(item: &StackItem) -> Option<PublicationV1> {
     })
 }
 
-pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), String> {
+/// Records the reflexive trigger's target publication. A crossing record
+/// returns its crossing: the caller logs no targeting marker after it.
+pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), StopV1> {
     let Some(publication) = announced(item) else {
         return Ok(());
     };
@@ -167,7 +170,7 @@ pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), Str
     {
         return Err("Minsc & Boo reflexive trigger lost its original sacrifice".into());
     }
-    record(state, JournalV1::MinscTarget(publication));
+    try_record(state, JournalV1::MinscTarget(publication))?;
     Ok(())
 }
 
@@ -359,6 +362,16 @@ pub(crate) fn damage_once(
     pending: &EffectContinuation,
     sacrifice: usize,
 ) -> Result<Option<u32>, String> {
+    let result = try_damage_once(state, pending, sacrifice);
+    crate::eternal_cards_v1::e3::settle_resolution_result(state, pending.ctx.source, result)
+}
+
+pub(crate) fn try_damage_once(
+    state: &mut GameState,
+    pending: &EffectContinuation,
+    sacrifice: usize,
+) -> Result<Option<u32>, StopV1> {
+    crate::step_bound_v1::crossed_v1(state)?;
     let (published_at, row) = publication(state, &pending.resolving_item, sacrifice)
         .ok_or("Minsc & Boo lost its native reflexive target")?;
     let power = count(state, &pending.ctx, sacrifice)
@@ -378,20 +391,20 @@ pub(crate) fn damage_once(
             DamageLoanV1(proof.facts),
         ));
     }
-    event::propose_and_commit(state, proposal);
+    event::try_propose_and_commit(state, proposal)?;
     if state.engine.halted.is_some() || crate::linked_aura_operation_v1::has_pending(state) {
         return Err("Minsc & Boo damage did not complete".into());
     }
     if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state) {
         return Ok(None);
     }
-    record(
+    try_record(
         state,
         JournalV1::MinscDamageCompleted {
             item: row.item,
             published_at,
         },
-    );
+    )?;
     Ok(Some(power))
 }
 

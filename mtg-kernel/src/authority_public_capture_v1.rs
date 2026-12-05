@@ -36,7 +36,10 @@ pub struct EntryPublicFactsV1 {
     pub(crate) entrant_snapshot: String,
 }
 
-pub(crate) fn record_entry(state: &mut GameState, observer_authority_index: u64) {
+pub(crate) fn record_entry(
+    state: &mut GameState,
+    observer_authority_index: u64,
+) -> crate::step_bound_v1::ChargeV1 {
     let CommittedEvent::AuthorityEntryObserversV1 { entrant, .. } =
         &state.engine.event_history[observer_authority_index as usize]
     else {
@@ -56,7 +59,7 @@ pub(crate) fn record_entry(state: &mut GameState, observer_authority_index: u64)
     state
         .engine
         .event_history
-        .push(CommittedEvent::AuthorityEntryPublicFactsV1 { capture });
+        .push(CommittedEvent::AuthorityEntryPublicFactsV1 { capture })
 }
 
 pub(crate) fn facts_at(

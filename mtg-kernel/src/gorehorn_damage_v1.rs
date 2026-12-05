@@ -8,6 +8,8 @@ use crate::state::{
     AbilitySourceContractV4, AttackDeclarationTurnV1, GameObject, GameState, StackItem,
     StackItemKind, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DepartureV1 {
@@ -197,9 +199,9 @@ fn is_record(e: &CommittedEvent) -> bool {
 pub(crate) fn before_batch_departures(
     state: &mut GameState,
     events: &[crate::event::ProposedEvent],
-) {
+) -> crate::step_bound_v1::ChargeV1 {
     if !enabled() {
-        return;
+        return Ok(());
     }
     let mut seen = Vec::new();
     for event in events {
@@ -212,15 +214,19 @@ pub(crate) fn before_batch_departures(
                 && !seen.contains(&change.object)
             {
                 seen.push(change.object);
-                before_departure(state, change.object);
+                before_departure(state, change.object)?;
             }
         }
     }
+    Ok(())
 }
 
-pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {
+pub(crate) fn before_departure(
+    state: &mut GameState,
+    id: ObjectId,
+) -> crate::step_bound_v1::ChargeV1 {
     if !enabled() {
-        return;
+        return Ok(());
     }
     let live = state.objects.get(id);
     let same = |s: AbilitySourceContractV4| {
@@ -255,7 +261,7 @@ pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {
             )
             .any(|p| p.source_contract.is_some_and(same));
     if !owned {
-        return;
+        return Ok(());
     }
     // A simultaneous batch froze this incarnation before any member moved.
     if state
@@ -272,7 +278,7 @@ pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {
             CommittedEvent::ZoneChange { object, .. } if *object==id)))
         })
     {
-        return;
+        return Ok(());
     }
     let index = u32::try_from(state.engine.event_history.len())
         .expect("bounded Gorehorn departure history");
@@ -287,7 +293,7 @@ pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {
                 snapshot,
                 facts,
             }),
-        });
+        })
 }
 pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), String> {
     let row = state
@@ -327,7 +333,8 @@ pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), Stri
         .event_history
         .push(CommittedEvent::GorehornPublishedV1 {
             publication: Box::new(PublicationV1 { index, item }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 fn publication(state: &GameState, id: StackItemId) -> Result<&PublicationV1, String> {
@@ -674,6 +681,9 @@ pub(crate) fn execute_owned(
     let mut damage_operation = None;
     if met {
         let index = record_preparation(state, owner, ctx)?;
+        // A crossing preparation receipt proposes no damage (the caller
+        // settles it).
+        crate::step_bound_v1::crossed_native_v1(state)?;
         let d = crate::event::DamageProposed {
             source: ctx.source,
             target: ctx.targets[0],
@@ -688,6 +698,8 @@ pub(crate) fn execute_owned(
             state, d, index, owner,
         )?);
     }
+    // A crossing damage commit scans and records no operation.
+    crate::step_bound_v1::crossed_native_v1(state)?;
     record_operation(
         state,
         owner,
@@ -744,7 +756,8 @@ fn record_preparation(
                 departure,
                 snapshot,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(index)
 }
 fn record_operation(
@@ -779,7 +792,8 @@ fn record_operation(
                 raid_result: result,
                 damage_operation,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn record_removed(
@@ -1064,7 +1078,7 @@ mod tests {
             );
             let before = serde_json::to_vec(&state).unwrap();
             let hash = state.state_hash();
-            before_departure(&mut state, object);
+            before_departure(&mut state, object).unwrap();
             validate_state(&state).unwrap();
             assert!(public_sources(&state).unwrap().is_empty());
             assert_eq!(before, serde_json::to_vec(&state).unwrap());

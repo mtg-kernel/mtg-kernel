@@ -185,7 +185,7 @@ fn paid_target_choice(actor: PlayerId, hidden: &str) -> (GameState, ObjectId, Ob
         player, ..
     } if player != actor)
     {
-        engine::step(&mut state, engine::Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, engine::Action::Pass).unwrap();
     }
     assert!(
         matches!(engine::advance_until_decision(&mut state), engine::Decision::CastSpellOrPass {
@@ -193,7 +193,7 @@ fn paid_target_choice(actor: PlayerId, hidden: &str) -> (GameState, ObjectId, Ob
     } if player == actor)
     );
     let source = put(&mut state, actor, public::NAME, Zone::Hand);
-    engine::step(&mut state, engine::Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(&mut state, engine::Action::CastSpell(source)).unwrap();
     assert!(
         matches!(engine::advance_until_decision(&mut state), engine::Decision::ChooseTargets {
         spell, player, ..
@@ -207,7 +207,7 @@ fn sampled_paid_moon_uses_exact_published_target_without_rebinding() {
     for caster in [PlayerId::P0, PlayerId::P1] {
         let (mut original, host, moon) = paid_target_choice(caster, "Island");
         let paid_before = native::tapped(&original, caster);
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut original,
             engine::Action::ChooseTarget(crate::state::Target::Object(host)),
         )

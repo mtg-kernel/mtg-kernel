@@ -1,4 +1,6 @@
 //! Source-bound native Edict payment and simultaneous departure receipts.
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     cast_identity_v1::PublicIdentityV1,
     effect::EffectObjectBinding,
@@ -106,7 +108,8 @@ fn push(state: &mut GameState, journal: JournalV1) {
         .event_history
         .push(E::BlasphemousEdictReceiptV1 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn record_mana_committed(
@@ -343,7 +346,9 @@ pub(crate) fn record_sacrifice(
         ),
     };
     let event_at = state.engine.event_history.len();
-    crate::event::log_sacrifice(state, binding.object);
+    if crate::event::log_sacrifice_owned(state, binding.object, None).is_err() {
+        return Ok(());
+    }
     push(
         state,
         JournalV1::Sacrifice {

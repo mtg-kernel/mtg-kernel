@@ -60,7 +60,7 @@ fn resolve_spell(state: &mut GameState, spell: ObjectId) {
             return;
         }
         match engine::advance_until_decision(state) {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving spell: {other:?}"),
         }
     }
@@ -98,12 +98,12 @@ fn azorius_lands_have_exact_types_mana_and_entry_contracts() {
     for (name, _) in expected {
         let mut state = ready_main1();
         let land = put_object(&mut state, name, Zone::Hand);
-        engine::step(&mut state, Action::PlayLand(land)).unwrap();
+        crate::issue_v1::step(&mut state, Action::PlayLand(land)).unwrap();
         assert_eq!(state.objects.get(land).zone, Zone::Battlefield, "{name}");
         assert!(state.objects.get(land).tapped, "{name}");
 
         state.objects.get_mut(land).tapped = false;
-        engine::step(
+        crate::issue_v1::step(
             &mut state,
             Action::ActivateManaAbilityChoice(land, ManaColor::U),
         )
@@ -151,7 +151,7 @@ fn of_one_mind_pays_one_blue_and_draws_exactly_two() {
     let spell = put_object(&mut state, "Of One Mind", Zone::Hand);
 
     assert_castable(&mut state, spell, true);
-    engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(spell)).unwrap();
     resolve_spell(&mut state, spell);
 
     assert_eq!(state.players[0].mana_pool, [0; 6]);

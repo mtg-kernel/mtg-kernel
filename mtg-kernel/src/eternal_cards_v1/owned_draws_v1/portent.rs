@@ -135,6 +135,7 @@ pub(crate) fn record_cast(state: &mut GameState, item: StackItemId) -> Result<()
     if !cfg!(feature = "eternal-fixtures") {
         return Ok(());
     }
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let Some(row) = state.stack.iter().find(|row| row.v4.stack_item_id == item) else {
         return Err("Portent cast lost its native row".into());
     };
@@ -158,7 +159,7 @@ pub(crate) fn record_cast(state: &mut GameState, item: StackItemId) -> Result<()
             stack_sha256,
         },
     );
-    Ok(())
+    crate::step_bound_v1::crossed_native_v1(state)
 }
 fn paid(state: &GameState, pending: &EffectContinuation) -> Option<(usize, StackSourceContractV4)> {
     let row = &pending.resolving_item;
@@ -293,6 +294,7 @@ pub(crate) fn begin_look(
     pending: &EffectContinuation,
     path: &[u16],
 ) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let (paid_at, _) = paid(state, pending).ok_or("Portent look lacks its actual paid cast")?;
     if path != [0]
         || pending.frames != remainder(0)
@@ -326,7 +328,7 @@ pub(crate) fn begin_look(
             top,
         },
     );
-    Ok(())
+    crate::step_bound_v1::crossed_native_v1(state)
 }
 /// Restored public/private menus must still be the actual paid spell's
 /// original look or optional shuffle, including its untouched scheduling tail.
@@ -490,6 +492,9 @@ pub(crate) fn queue_due(
     state: &mut GameState,
     active: PlayerId,
 ) -> Result<(), crate::ids::ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     let now = TurnV1::now(state);
     let due: Vec<_> = rows(state).filter_map(|(at, row)| match row {
         JournalV1::Scheduled { turn, source, .. } if turn != now && !rows(state).any(|(_, row)| matches!(row, JournalV1::Queued { scheduled_at, .. } if scheduled_at == at)) => Some((at, source.source)),
@@ -509,6 +514,12 @@ pub(crate) fn queue_due(
                 turn: now,
             },
         );
+        if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+            crossed.settle_at(state, source_id);
+            return Err(source_id);
+        }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Portent queue");
         // P1a's historical queue stores an ability-shaped transport. The bound
         // recipe is converted to a spell-sourced pending trigger on collection;
         // this transport is never published as an ability source contract.
@@ -584,6 +595,7 @@ pub(crate) fn validate_trigger(
     Ok(())
 }
 pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let Some(item) = state.stack.iter().find(|item| item.v4.stack_item_id == id) else {
         return Err("Portent publication lost its actual stack row".into());
     };
@@ -602,7 +614,7 @@ pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), Stri
             stack_sha256,
         },
     );
-    Ok(())
+    crate::step_bound_v1::crossed_native_v1(state)
 }
 pub(super) fn owns(state: &GameState, item: &StackItem, queued_at: usize) -> bool {
     if !trigger_matches(state, item, queued_at) {

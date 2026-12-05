@@ -25,6 +25,8 @@ use crate::standard_cards_v1::StandardOpV1;
 use crate::state::{
     AbilityKindV4, AbilitySourceContractV4, GameState, ObjectLinkV4, StackItem, StackItemKind, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 
@@ -317,10 +319,13 @@ pub(crate) fn donor_refusal_at(
 /// Refuses a Shapeshifter's entry with the typed donor halt.
 fn refuse_entry(state: &mut GameState, source: ObjectId) {
     if !donor_check_site_disabled(DonorCheckSiteV1::Entry) && state.engine.halted.is_none() {
-        state.engine.halted = Some((
-            crate::engine::UnsupportedMechanic::FullTextDonorOutsideSetV1,
-            source,
-        ));
+        crate::step_bound_v1::establish_halt_v1(
+            state,
+            (
+                crate::engine::UnsupportedMechanic::FullTextDonorOutsideSetV1,
+                source,
+            ),
+        );
     }
 }
 
@@ -365,6 +370,30 @@ fn donor_refusal_deferred(state: &GameState) -> bool {
         || !state.engine.graveyard_order_v1.is_empty()
 }
 
+/// Battlefield scans for an unsupported donor that ran after the interval
+/// crossed (tests only): the scan reads every permanent, so after a crossing
+/// it is work the step bound forbids, though it charges nothing.
+#[cfg(test)]
+pub(crate) mod late_donor_scans_v1 {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LATE: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note(state: &crate::state::GameState) {
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            LATE.with(|late| late.set(late.get() + 1));
+        }
+    }
+
+    /// The late scans since the last take, and clears them.
+    #[allow(dead_code)] // Its users are Eternal fixtures.
+    pub(crate) fn take() -> u64 {
+        LATE.with(|late| late.replace(0))
+    }
+}
+
 /// Halt with the typed donor refusal when an unsupported donor is in place.
 /// Returns the halt when the game is halted by it, now or earlier, so that a
 /// caller can report it before any other decision or terminal.
@@ -384,10 +413,16 @@ pub(crate) fn donor_refusal(
     if donor_refusal_deferred(state) {
         return None;
     }
+    // After a crossing the latched terminal is the call's result: no scan of
+    // the battlefield for a donor follows it, at any site (`step_bound_v1`).
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return None;
+    }
+    #[cfg(test)]
+    late_donor_scans_v1::note(state);
     let host = refused_donor(state)?;
     let halt = (UnsupportedMechanic::FullTextDonorOutsideSetV1, host);
-    state.engine.halted = Some(halt);
-    Some(halt)
+    Some(crate::step_bound_v1::establish_halt_v1(state, halt))
 }
 
 impl FullTextV1 {
@@ -417,7 +452,7 @@ impl FullTextV1 {
 
     pub(crate) fn record_wall_mana_use(self, state: &mut GameState) {
         let used = restricted_use_event(state, self.host, self.donor, AbilityKindV4::Mana, 0);
-        state.engine.event_history.push(used);
+        state.engine.event_history.push(used).defer_crossing_v1();
     }
 
     fn restricted_use(self, state: &GameState, kind: AbilityKindV4, index: u8) -> bool {
@@ -797,7 +832,11 @@ fn entry_trigger_suppressed(state: &GameState, index: usize, source: ObjectId) -
 /// A real control transfer matters even if the permanent currently has no
 /// echo. This record describes only the public transfer, independent of its
 /// printing, face and current donor.
-pub(crate) fn record_control_gained(state: &mut GameState, object: ObjectId) {
+pub(crate) fn record_control_gained(
+    state: &mut GameState,
+    object: ObjectId,
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     if crate::graveyard_order_v1::enabled(state) {
         let live = state.objects.get(object);
         state
@@ -809,10 +848,13 @@ pub(crate) fn record_control_gained(state: &mut GameState, object: ObjectId) {
                     zone_change_count: live.zone_change_count,
                 },
                 controller: live.controller,
-            });
+            })?;
     }
     // A new controller makes a Shapeshifter read that player's graveyard.
     let _ = donor_refusal_at(state, DonorCheckSiteV1::ControlChange);
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::refresh_staged_eternal_entry_v1(state);
+    Ok(())
 }
 
 fn echo_custody(state: &GameState, host: AbilitySourceContractV4, upkeep: u64) -> Option<u64> {
@@ -925,12 +967,17 @@ fn queue_donated_trigger(
     let captured = text.freeze_trigger(state, kind)?;
     let capture = u64::try_from(state.engine.event_history.len())
         .map_err(|_| "full-text trigger capture exceeds u64")?;
-    state
+    // The capture receipt may be the crossing: nothing is queued after it.
+    if state
         .engine
         .event_history
         .push(CommittedEvent::FullTextTriggerCapturedV1 {
             capture: Box::new(captured),
-        });
+        })
+        .is_err()
+    {
+        return Ok(());
+    }
     let target = kind.target_spec();
     crate::eternal_premodern_p1a_v1::queue_trigger(
         state,
@@ -1001,7 +1048,7 @@ pub(crate) fn record_entry_trigger(
         // Freeze the native entry and its text now, then evaluate trigger
         // suppression with all simultaneous entrants and departures applied.
         batch.push(u64::try_from(state.engine.event_history.len()).map_err(|_| source)?);
-        state.engine.event_history.push(marker);
+        state.engine.event_history.push(marker).defer_crossing_v1();
         return Ok(());
     }
     if entry_trigger_suppressed(state, index, source) {
@@ -1792,7 +1839,7 @@ impl FullTextActivationRecordV1 {
             };
             let event =
                 restricted_use_event(state, record.host, donor, AbilityKindV4::Activated, printed);
-            state.engine.event_history.push(event);
+            state.engine.event_history.push(event).defer_crossing_v1();
         }
     }
 

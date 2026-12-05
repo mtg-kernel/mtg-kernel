@@ -379,7 +379,10 @@ pub(super) fn apply_selection(
                     return Err("transformation requires exactly five tapped permanents".into());
                 }
                 for binding in selected {
-                    event::propose_and_commit(state, event::ProposedEvent::tap(binding.object));
+                    event::try_propose_and_commit(state, event::ProposedEvent::tap(binding.object))
+                        .map_err(BoundCrossedV1::into_native_v1)?;
+                    #[cfg(test)]
+                    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Smithy tap loop");
                 }
                 super::execute(
                     &crate::standard_cards_v1::transform_source(),

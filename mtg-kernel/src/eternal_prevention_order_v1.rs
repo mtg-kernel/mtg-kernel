@@ -394,7 +394,28 @@ impl PreparedDamageBatchV1 {
     pub(crate) fn new(events: Vec<Option<DamageProposed>>) -> Self {
         Self(events)
     }
-    pub(crate) fn apply(
+    pub(crate) fn survivors(
+        &self,
+        state: &mut GameState,
+        events: Vec<ProposedEvent>,
+    ) -> Result<Vec<ProposedEvent>, crate::step_bound_v1::BoundCrossedV1> {
+        #[cfg(feature = "eternal-fixtures")]
+        let nishoba_batch =
+            crate::eternal_premodern_p2c_v1::statics::begin_damage_batch(state, &events);
+        let mut survivors = Vec::new();
+        for (at, event) in events.into_iter().enumerate() {
+            let survivor = self.apply(state, at, event);
+            crate::step_bound_v1::crossed_v1(state)?;
+            if let Some(event) = survivor {
+                survivors.push(event);
+            }
+        }
+        #[cfg(feature = "eternal-fixtures")]
+        crate::eternal_premodern_p2c_v1::statics::end_damage_batch(state, nishoba_batch);
+        Ok(survivors)
+    }
+
+    fn apply(
         &self,
         state: &mut GameState,
         at: usize,

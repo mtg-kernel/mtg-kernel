@@ -66,14 +66,15 @@ pub(crate) fn actual_attack(actor: PlayerId) -> (GameState, ObjectId, ObjectId) 
         let decision = engine::advance_until_decision(&mut state);
         if let Decision::DeclareAttackers { eligible, .. } = decision {
             assert!(eligible.contains(&source));
-            engine::step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![source]))
+                .unwrap();
             break;
         }
         assert!(
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     }
     assert!(matches!(engine::advance_until_decision(&mut state),
         Decision::ChooseTargets {spell,..} if spell==source));
@@ -87,7 +88,8 @@ pub(crate) fn actual_targeted_attack(actor: PlayerId) -> (GameState, ObjectId, O
     use crate::engine::{self, Action, Decision};
     use crate::state::Target;
     let (mut state, source, recipient) = actual_attack(actor);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(recipient)))
+        .unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -112,7 +114,7 @@ pub(crate) fn actual_payment(actor: PlayerId) -> (GameState, ObjectId, ObjectId)
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     }
     panic!("actual attack payment not reached");
 }
@@ -215,10 +217,10 @@ fn printed_public_payment_closed_restriction_restore_and_receipt_forgeries() {
             let bytes = serde_json::to_vec(&corrupt).unwrap();
             assert!(observe_v1(&corrupt, &surface, actor, 0, 0, 0, 1).is_err());
             assert_eq!(serde_json::to_vec(&corrupt).unwrap(), bytes);
-            assert!(engine::step(&mut corrupt, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut corrupt, Action::Pass).is_err());
             assert_eq!(serde_json::to_vec(&corrupt).unwrap(), bytes);
         }
-        engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
         let decision = engine::advance_until_decision(&mut state);
         assert!(
             matches!(decision, Decision::CastSpellOrPass { .. }),
@@ -315,7 +317,10 @@ fn genuine_published_owner_cannot_be_replaced_by_an_unrelated_registered_activat
         crate::engine::validated_stack_item_target_spec(corrupt.stack.last().unwrap(), &corrupt)
             .unwrap();
         let before = serde_json::to_vec(&corrupt).unwrap();
-        assert!(crate::engine::step(&mut corrupt, crate::engine::Action::Pass).is_err());
+        assert!(
+            crate::engine::issue_and_step_for_test(&mut corrupt, crate::engine::Action::Pass)
+                .is_err()
+        );
         assert_eq!(serde_json::to_vec(&corrupt).unwrap(), before);
         assert!(observe_v1(&corrupt, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).is_err());
         assert_eq!(serde_json::to_vec(&corrupt).unwrap(), before);

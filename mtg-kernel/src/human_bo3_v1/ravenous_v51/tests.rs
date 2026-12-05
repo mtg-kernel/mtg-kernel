@@ -627,19 +627,24 @@ fn paid_pole_and_longbow_grants_on_paid_animated_amulet_keep_their_own_labels_an
         for (name, equip_cost) in [("Fishing Pole", 2), ("Viridian Longbow", 3)] {
             let equipment = put(&mut state, actor, name, Zone::Hand);
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-            engine::step(&mut state, Action::CastSpell(equipment)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(equipment)).unwrap();
             finish(&mut state);
             assert_eq!(
                 state.players[actor.index()].mana_pool[ManaColor::C.pool_index()],
                 0
             );
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = equip_cost;
-            engine::step(&mut state, Action::ActivateAbility(equipment, 0)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(equipment, 0))
+                .unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { .. }
             ));
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(amulet))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(amulet)),
+            )
+            .unwrap();
             finish(&mut state);
             assert_eq!(
                 state.players[actor.index()].mana_pool[ManaColor::C.pool_index()],

@@ -90,7 +90,7 @@ mod future_printed {
             matches!(next(state),Decision::CastSpellOrPass {player,castable_spells,..}
             if player==actor && castable_spells.contains(&source))
         );
-        engine::step(state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
         let priority = next(state);
         assert!(
             matches!(priority, Decision::CastSpellOrPass { player, .. } if player == actor),
@@ -118,7 +118,7 @@ mod future_printed {
                 matches!(decision, Decision::CastSpellOrPass { .. }),
                 "{decision:?}"
             );
-            engine::step(state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(state, Action::Pass).unwrap();
         }
         panic!("actual spell did not create tokens")
     }
@@ -130,12 +130,13 @@ mod future_printed {
                 return;
             }
             assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-            engine::step(state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(state, Action::Pass).unwrap();
         }
         panic!("actual reflexive did not complete")
     }
     fn finalize_reflexive_target(state: &mut GameState, target: crate::ids::ObjectId) {
-        engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         let decision = next(state);
         assert!(
             matches!(decision, Decision::CastSpellOrPass { .. }),
@@ -152,7 +153,7 @@ mod future_printed {
     fn refused(state: &GameState) {
         let wire = serde_json::to_vec(state).unwrap();
         let mut restored: GameState = serde_json::from_slice(&wire).unwrap();
-        assert!(engine::step(&mut restored, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut restored, Action::Pass).is_err());
         assert_eq!(serde_json::to_vec(&restored).unwrap(), wire);
         assert!(matches!(
             engine::advance_until_decision(&mut restored),
@@ -350,7 +351,9 @@ mod future_printed {
             state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
             let before = serde_json::to_vec(&state).unwrap();
-            assert!(engine::step(&mut state, Action::CastSpell(source)).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).is_err()
+            );
             assert_eq!(serde_json::to_vec(&state).unwrap(), before);
             let mut state = ready(actor);
             let target = put(
@@ -445,7 +448,7 @@ mod future_printed {
                     matches!(decision, Decision::CastSpellOrPass { .. }),
                     "{decision:?}"
                 );
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             finalize_reflexive_target(&mut state, opposing);
             let original_reflexive = state.stack.last().unwrap().clone();
@@ -505,7 +508,7 @@ mod future_printed {
             assert!(
                 matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
             );
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             let offer = put(
                 &mut state,
                 actor.opponent(),
@@ -517,11 +520,11 @@ mod future_printed {
             assert!(
                 matches!(next(&mut state), Decision::CastSpellOrPass { player, castable_spells, .. } if player == actor.opponent() && castable_spells.contains(&offer))
             );
-            engine::step(&mut state, Action::CastSpell(offer)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(offer)).unwrap();
             assert!(
                 matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets == vec![Target::Object(spell.source)])
             );
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(Target::Object(spell.source)),
             )

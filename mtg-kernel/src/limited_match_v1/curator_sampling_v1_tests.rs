@@ -278,12 +278,14 @@ fn archived_curator_name_minima_resample_hand_slots_and_keep_native_receipts_bot
         let viewer = controller.opponent();
         let (mut state, prefix) = look(controller, false);
         partition(&mut state, controller, &prefix, false);
-        engine::step(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
         native::finish(&mut state);
         for _ in 0..4 {
             match engine::advance_until_decision(&mut state) {
                 Decision::CastSpellOrPass { player, .. } if player == viewer => break,
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("expected genuine post-Curator priority: {other:?}"),
             }
         }

@@ -92,7 +92,7 @@ pub(crate) mod registered {
         assert!(state
             .known_library_cards(actor.opponent(), actor)
             .is_empty());
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         for _ in 0..16 {
             let decision = engine::advance_until_decision(&mut state);
             if matches!(
@@ -115,7 +115,7 @@ pub(crate) mod registered {
                 matches!(decision, Decision::CastSpellOrPass { .. }),
                 "{decision:?}"
             );
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         panic!("genuine private mill choice not reached")
     }
@@ -135,7 +135,11 @@ pub(crate) mod registered {
                 let Decision::ChooseEffectTargets { legal_targets, .. } = decision else {
                     panic!("actual mill: {decision:?}")
                 };
-                engine::step(&mut state, Action::ChooseEffectTarget(legal_targets[0])).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut state,
+                    Action::ChooseEffectTarget(legal_targets[0]),
+                )
+                .unwrap();
             }
             let row = current_choice(&state, actor).unwrap().unwrap();
             assert_eq!(row.phase, PhaseV1::ReturnCard);
@@ -144,7 +148,7 @@ pub(crate) mod registered {
             let bytes = serde_json::to_vec(&state).unwrap();
             let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
             for branch in [&mut state, &mut restored] {
-                engine::step(branch, Action::FinishEffectSelection).unwrap();
+                engine::issue_and_step_for_test(branch, Action::FinishEffectSelection).unwrap();
                 assert!(matches!(
                     engine::advance_until_decision(branch),
                     Decision::CastSpellOrPass { .. }
@@ -213,7 +217,11 @@ pub(crate) mod registered {
                     let Decision::ChooseEffectTargets { legal_targets, .. } = d else {
                         panic!("actual mill ordering: {d:?}")
                     };
-                    engine::step(branch, Action::ChooseEffectTarget(legal_targets[0])).unwrap();
+                    engine::issue_and_step_for_test(
+                        branch,
+                        Action::ChooseEffectTarget(legal_targets[0]),
+                    )
+                    .unwrap();
                 }
                 let c = current_choice(branch, actor).unwrap().unwrap();
                 assert_eq!(c.phase, PhaseV1::ReturnCard);
@@ -229,9 +237,11 @@ pub(crate) mod registered {
                     "two milled spell cards and one existing Counterspell"
                 );
                 let before = serde_json::to_vec(branch).unwrap();
-                assert!(engine::step(branch, Action::FinishEffectSelection).is_err());
+                assert!(
+                    engine::issue_and_step_for_test(branch, Action::FinishEffectSelection).is_err()
+                );
                 assert_eq!(serde_json::to_vec(branch).unwrap(), before);
-                engine::step(
+                engine::issue_and_step_for_test(
                     branch,
                     Action::ChooseEffectTarget(Target::Object(ObjectId(c.legal[0].arena_id))),
                 )

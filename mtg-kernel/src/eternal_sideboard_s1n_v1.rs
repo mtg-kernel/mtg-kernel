@@ -296,7 +296,9 @@ fn resolve_apostles_blessing(ctx: &ExecCtx, state: &mut GameState, protection: S
 /// Simultaneously destroys every non-indestructible nonbasic land on the
 /// battlefield (allowing regeneration shields per 701.8), returning how many
 /// lands each player controlled among those actually destroyed (`[P0, P1]`).
-fn destroy_all_nonbasic_lands(state: &mut GameState) -> [usize; 2] {
+fn destroy_all_nonbasic_lands(
+    state: &mut GameState,
+) -> Result<[usize; 2], crate::step_bound_v1::BoundCrossedV1> {
     let candidates = [PlayerId::P0, PlayerId::P1]
         .into_iter()
         .flat_map(|player| state.players[player.index()].battlefield.iter().copied())
@@ -310,7 +312,7 @@ fn destroy_all_nonbasic_lands(state: &mut GameState) -> [usize; 2] {
         .collect::<Vec<_>>();
     let doomed = crate::effect::without_regenerated_v1(state, candidates);
     if doomed.is_empty() {
-        return [0, 0];
+        return Ok([0, 0]);
     }
     let tracked = doomed
         .iter()
@@ -321,23 +323,25 @@ fn destroy_all_nonbasic_lands(state: &mut GameState) -> [usize; 2] {
             )
         })
         .collect::<Vec<_>>();
-    event::propose_and_commit_batch(
+    event::try_propose_and_commit_batch(
         state,
         doomed
             .into_iter()
             .map(|object| ProposedEvent::zone_change(object, Zone::Graveyard))
             .collect(),
-    );
+    )?;
     if state.engine.halted.is_some() || crate::graveyard_order_v1::paused(state) {
-        return [0, 0];
+        return Ok([0, 0]);
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "From the Ashes destroyed roster");
     let mut destroyed = [0usize; 2];
     for (link, controller) in tracked {
         if !link_live_in(state, link, Zone::Battlefield) {
             destroyed[controller.index()] += 1;
         }
     }
-    destroyed
+    Ok(destroyed)
 }
 
 /// Returns each still-legal target enchantment of Kiora's Dismissal to its
@@ -403,7 +407,8 @@ pub(crate) fn drive(
             Ok(false)
         }
         S1nOpV1::FromTheAshesV1 => {
-            let destroyed = destroy_all_nonbasic_lands(state);
+            let destroyed = destroy_all_nonbasic_lands(state)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             if state.engine.halted.is_some() || crate::graveyard_order_v1::paused(state) {
                 return Ok(false);
             }

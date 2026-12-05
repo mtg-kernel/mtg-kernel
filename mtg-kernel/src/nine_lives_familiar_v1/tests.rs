@@ -30,7 +30,7 @@ fn pass(state: &mut GameState, decision: Decision) {
         }
         other => panic!("unexpected choice while settling Nine-Lives: {other:?}"),
     };
-    engine::step(state, action).unwrap();
+    engine::issue_and_step_for_test(state, action).unwrap();
     assert!(state.engine.halted.is_none());
 }
 
@@ -66,7 +66,7 @@ fn paid_cast(state: &mut GameState, actor: PlayerId, spell: ObjectId, target: Op
         matches!(decision, Decision::CastSpellOrPass { castable_spells, .. }
         if castable_spells.contains(&spell))
     );
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
     if let Some(target) = target {
         let mut choice = engine::advance_until_decision(state);
         if let Decision::ChooseSpellMode {
@@ -84,7 +84,7 @@ fn paid_cast(state: &mut GameState, actor: PlayerId, spell: ObjectId, target: Op
             );
             assert_eq!((*player, *pending, *mode_count), (actor, spell, 2));
             assert_eq!(legal_modes.as_slice(), &[0, 1]);
-            engine::step(state, Action::ChooseSpellMode(0)).unwrap();
+            engine::issue_and_step_for_test(state, Action::ChooseSpellMode(0)).unwrap();
             choice = engine::advance_until_decision(state);
         }
         assert!(
@@ -92,7 +92,8 @@ fn paid_cast(state: &mut GameState, actor: PlayerId, spell: ObjectId, target: Op
             if *player == actor && *pending == spell && legal_targets.contains(&Target::Object(target))),
             "expected the paid spell's original target choice: {choice:?}"
         );
-        engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
     }
     settle(state);
 }

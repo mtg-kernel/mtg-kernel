@@ -182,7 +182,7 @@ fn resolve_one_item_until_choice(state: &mut GameState) -> Decision {
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => return other,
         }
     }
@@ -423,7 +423,7 @@ fn cleansing_wildfire_destroys_then_privately_searches_tapped_and_draws() {
     );
     assert_eq!(state.objects.get(target_land).zone, Zone::Graveyard);
     assert_eq!(action_candidates(&state, &boolean).len(), 2);
-    engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
 
     let search = engine::advance_until_decision(&mut state);
     assert!(matches!(
@@ -482,7 +482,7 @@ fn cleansing_wildfire_destroys_then_privately_searches_tapped_and_draws() {
         }
     ));
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(basic)),
     )
@@ -590,7 +590,7 @@ fn duress_reveals_the_exact_hand_and_only_discards_noncreature_nonland() {
         }
     ));
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(eligible)),
     )
@@ -643,7 +643,7 @@ fn lembas_scries_then_draws_and_its_food_payment_uses_incarnation_bound_shuffle(
             ..
         } if source == lembas && legal_targets == &vec![Target::Object(top)]
     ));
-    engine::step(&mut etb, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut etb, Action::FinishEffectSelection).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut etb),
         Decision::CastSpellOrPass { .. }
@@ -667,7 +667,7 @@ fn lembas_scries_then_draws_and_its_food_payment_uses_incarnation_bound_shuffle(
     );
     state.players[0].life = 17;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
-    engine::step(&mut state, Action::ActivateAbility(lembas, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(lembas, 0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -725,7 +725,9 @@ fn lembas_scries_then_draws_and_its_food_payment_uses_incarnation_bound_shuffle(
 
     for _ in 0..4 {
         match engine::advance_until_decision(&mut corrupted) {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut corrupted, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut corrupted, Action::Pass).unwrap()
+            }
             Decision::Halted { .. } => break,
             other => panic!("unexpected decision for malformed Lembas generation: {other:?}"),
         }
@@ -806,7 +808,7 @@ fn lembas_rejects_another_owners_trigger_contract_before_shuffling() {
         state.players[owner.index()].mana_pool[ManaColor::C.pool_index()] = 2;
         put_object(&mut state, owner, owner, "Lembas", Zone::Battlefield)
     });
-    engine::step(&mut state, Action::ActivateAbility(first, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(first, 0)).unwrap();
     if matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -814,7 +816,7 @@ fn lembas_rejects_another_owners_trigger_contract_before_shuffling() {
             ..
         }
     ) {
-        engine::step(&mut state, Action::Pass).unwrap();
+        crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     }
     assert!(matches!(
         engine::advance_until_decision(&mut state),
@@ -823,7 +825,7 @@ fn lembas_rejects_another_owners_trigger_contract_before_shuffling() {
             ..
         }
     ));
-    engine::step(&mut state, Action::ActivateAbility(second, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(second, 0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -949,7 +951,7 @@ fn toxin_analysis_binds_keywords_and_investigates_with_an_exact_clue_payment() {
 
     state.objects.get_mut(clue).tapped = true;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
-    engine::step(&mut state, Action::ActivateAbility(clue, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(clue, 0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -969,7 +971,7 @@ fn twisted_landscape_makes_colorless_searches_exact_basic_types_tapped_and_cycle
         "Twisted Landscape",
         Zone::Battlefield,
     );
-    engine::step(&mut mana_state, Action::ActivateManaAbility(mana_land)).unwrap();
+    crate::issue_v1::step(&mut mana_state, Action::ActivateManaAbility(mana_land)).unwrap();
     assert!(mana_state.objects.get(mana_land).tapped);
     assert_eq!(
         mana_state.players[0].mana_pool[ManaColor::C.pool_index()],
@@ -998,7 +1000,7 @@ fn twisted_landscape_makes_colorless_searches_exact_basic_types_tapped_and_cycle
         "Twisted Landscape",
         Zone::Battlefield,
     );
-    engine::step(&mut search_state, Action::ActivateAbility(search_land, 0)).unwrap();
+    crate::issue_v1::step(&mut search_state, Action::ActivateAbility(search_land, 0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut search_state),
         Decision::CastSpellOrPass { .. }
@@ -1077,7 +1079,7 @@ fn twisted_landscape_makes_colorless_searches_exact_basic_types_tapped_and_cycle
         }
     ));
 
-    engine::step(
+    crate::issue_v1::step(
         &mut search_state,
         Action::ChooseEffectTarget(Target::Object(forest)),
     )
@@ -1108,7 +1110,7 @@ fn twisted_landscape_makes_colorless_searches_exact_basic_types_tapped_and_cycle
     cycling_state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
     cycling_state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
     cycling_state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
-    engine::step(&mut cycling_state, Action::ActivateAbility(cycling_land, 1)).unwrap();
+    crate::issue_v1::step(&mut cycling_state, Action::ActivateAbility(cycling_land, 1)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut cycling_state),
         Decision::CastSpellOrPass { .. }
@@ -1164,7 +1166,7 @@ fn weather_storm_is_cross_player_frozen_survives_countering_and_rejects_tamper()
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { ref castable_spells, .. } if castable_spells.contains(&weather)
     ));
-    engine::step(&mut state, Action::CastSpell(weather)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(weather)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }

@@ -238,7 +238,8 @@ fn paid_three_printing_raid(actor: PlayerId) -> (GameState, ObjectId, ObjectId, 
         if matches!(decision, Decision::DeclareAttackers { player, .. }
             if player == actor && state.turn > turn)
         {
-            engine::step(&mut state, Action::DeclareAttackers(vec![alesha])).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![alesha]))
+                .unwrap();
             attacked = true;
             break;
         }

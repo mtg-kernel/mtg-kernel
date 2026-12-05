@@ -70,7 +70,7 @@ fn settle(state: &mut GameState) {
             }
             other => panic!("unexpected Condemn decision: {other:?}"),
         };
-        engine::step(state, action).unwrap();
+        crate::issue_v1::step(state, action).unwrap();
     }
     panic!("Condemn resolution did not settle");
 }
@@ -92,11 +92,11 @@ fn combat(caster: PlayerId, owner: PlayerId, name: &str) -> (GameState, ObjectId
     assert!(
         matches!(next(&mut state), Decision::DeclareAttackers { eligible, .. } if eligible.contains(&target))
     );
-    engine::step(&mut state, Action::DeclareAttackers(vec![target])).unwrap();
+    crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![target])).unwrap();
     assert!(
         matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == controller)
     );
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert!(
         matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == caster)
     );
@@ -109,7 +109,7 @@ fn announce(state: &mut GameState, caster: PlayerId, target: ObjectId) -> Object
     assert!(
         matches!(next(state), Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&spell))
     );
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
     let legal = match next(state) {
         Decision::ChooseTargets { legal_targets, .. } => legal_targets,
         other => panic!("{other:?}"),
@@ -118,7 +118,7 @@ fn announce(state: &mut GameState, caster: PlayerId, target: ObjectId) -> Object
     let before = state.state_hash();
     assert!(engine::step(state, Action::ChooseTarget(Target::Player(caster))).is_err());
     assert_eq!(state.state_hash(), before);
-    engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
     assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
     assert!(state.stack.iter().any(|item| item.source == spell));
     spell
@@ -198,16 +198,17 @@ fn condemn_target_menu_excludes_idle_and_blocking_only_creatures_and_refuses_the
         );
         let land = put(&mut state, caster, "Forest", Zone::Battlefield);
         // Give Condemn its real post-blockers priority window.
-        engine::step(&mut state, Action::Pass).unwrap();
+        crate::issue_v1::step(&mut state, Action::Pass).unwrap();
         assert!(matches!(next(&mut state), Decision::DeclareBlockers { .. }));
-        engine::step(&mut state, Action::DeclareBlockers(vec![(blocker, target)])).unwrap();
+        crate::issue_v1::step(&mut state, Action::DeclareBlockers(vec![(blocker, target)]))
+            .unwrap();
         assert!(
             matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == caster.opponent())
         );
-        engine::step(&mut state, Action::Pass).unwrap();
+        crate::issue_v1::step(&mut state, Action::Pass).unwrap();
         let spell = put(&mut state, caster, "Condemn", Zone::Hand);
         state.players[caster.index()].mana_pool[ManaColor::W.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(spell)).unwrap();
         let legal = match next(&mut state) {
             Decision::ChooseTargets { legal_targets, .. } => legal_targets,
             other => panic!("{other:?}"),
@@ -220,7 +221,7 @@ fn condemn_target_menu_excludes_idle_and_blocking_only_creatures_and_refuses_the
             );
             assert_eq!(serde_json::to_vec(&state).unwrap(), before);
         }
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
         state = copy(&state);
         settle(&mut state);
         assert_eq!(state.objects.get(target).zone, Zone::Library);
@@ -237,11 +238,11 @@ fn condemn_samples_response_growth_and_plus_one_counters_at_resolution_before_mo
         announce(&mut state, caster, target);
         let growth = put(&mut state, caster, "Giant Growth", Zone::Hand);
         state.players[caster.index()].mana_pool[ManaColor::G.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(growth)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(growth)).unwrap();
         assert!(
             matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(target)))
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
         assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
         state = copy(&state);
         settle(&mut state);
@@ -354,11 +355,12 @@ fn condemn_can_target_own_attacker_and_uses_witness_override_lki_before_aura_dep
                     assert!(
                         matches!(next(&mut state), Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&aura))
                     );
-                    engine::step(&mut state, Action::CastSpell(aura)).unwrap();
+                    crate::issue_v1::step(&mut state, Action::CastSpell(aura)).unwrap();
                     assert!(
                         matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(target)))
                     );
-                    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+                    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target)))
+                        .unwrap();
                     settle(&mut state);
                     Some(aura)
                 } else {
@@ -370,7 +372,7 @@ fn condemn_can_target_own_attacker_and_uses_witness_override_lki_before_aura_dep
                 assert!(
                     matches!(next(&mut state), Decision::DeclareAttackers { eligible, .. } if eligible.contains(&target))
                 );
-                engine::step(&mut state, Action::DeclareAttackers(vec![target])).unwrap();
+                crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![target])).unwrap();
                 assert!(
                     matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == caster)
                 );

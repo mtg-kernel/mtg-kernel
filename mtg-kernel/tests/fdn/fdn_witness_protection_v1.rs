@@ -60,7 +60,7 @@ fn finish(state: &mut GameState) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected resolution decision: {other:?}"),
         }
     }
@@ -71,9 +71,9 @@ fn announce(state: &mut GameState, name: &str, target: ObjectId) -> ObjectId {
     let spell = put(state, PlayerId::P0, name, Zone::Hand);
     state.players[0].mana_pool = [5; 6];
     next(state);
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
     assert!(matches!(next(state), Decision::ChooseTargets { .. }));
-    engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
     spell
 }
 
@@ -87,15 +87,15 @@ fn armor(state: &mut GameState, target: ObjectId) -> ObjectId {
     let equipment = put(state, PlayerId::P0, "Celestial Armor", Zone::Hand);
     state.players[0].mana_pool = [5; 6];
     next(state);
-    engine::step(state, Action::CastSpell(equipment)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(equipment)).unwrap();
     for _ in 0..30 {
         match next(state) {
             Decision::ChooseTargets { .. } => {
-                engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+                crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
                 finish(state);
                 return equipment;
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected Armor decision: {other:?}"),
         }
     }
@@ -158,11 +158,11 @@ fn a_noncreature_is_not_a_legal_target() {
     let aura = put(&mut state, PlayerId::P0, "Witness Protection", Zone::Hand);
     state.players[0].mana_pool[1] = 1;
     next(&mut state);
-    engine::step(&mut state, Action::CastSpell(aura)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(aura)).unwrap();
     let before = state.state_hash();
     assert!(engine::step(&mut state, Action::ChooseTarget(Target::Object(land))).is_err());
     assert_eq!(state.state_hash(), before);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
     finish(&mut state);
 }
 
@@ -520,12 +520,12 @@ fn pending_targeting_restores_and_replays_identically() {
     let aura = put(&mut state, PlayerId::P0, "Witness Protection", Zone::Hand);
     state.players[0].mana_pool[1] = 1;
     next(&mut state);
-    engine::step(&mut state, Action::CastSpell(aura)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(aura)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
     let mut restored = restored(&state);
     assert_eq!(state.state_hash(), restored.state_hash());
     for state in [&mut state, &mut restored] {
-        engine::step(state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+        crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(creature))).unwrap();
         finish(state);
     }
     assert_eq!(state.state_hash(), restored.state_hash());
@@ -559,7 +559,7 @@ fn different_legends_renamed_to_businessperson_require_a_keep_choice() {
                 assert_eq!(candidates, vec![dwynen, koma]);
                 let mut restored = restored(&state);
                 for state in [&mut state, &mut restored] {
-                    engine::step(state, Action::ChooseLegendPermanent(koma)).unwrap();
+                    crate::issue_v1::step(state, Action::ChooseLegendPermanent(koma)).unwrap();
                     finish(state);
                     assert_eq!(state.objects.get(dwynen).zone, Zone::Graveyard);
                     assert_eq!(state.objects.get(koma).zone, Zone::Battlefield);
@@ -567,7 +567,9 @@ fn different_legends_renamed_to_businessperson_require_a_keep_choice() {
                 assert_eq!(state.state_hash(), restored.state_hash());
                 return;
             }
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected legend resolution: {other:?}"),
         }
     }
@@ -585,7 +587,7 @@ fn a_draw_activation_already_on_the_stack_resolves_after_ability_removal() {
     );
     state.players[0].mana_pool = [5; 6];
     next(&mut state);
-    engine::step(&mut state, Action::ActivateAbility(sailor, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(sailor, 0)).unwrap();
     // Isolate ability independence by installing a normally attached Aura
     // while this activated ability remains on the stack. The standard Aura
     // targeting/entry path is covered by the casting tests above.
@@ -627,7 +629,7 @@ fn transformed_koma_does_not_trigger_ward_for_the_next_opponent_spell() {
     let bolt = put(&mut state, PlayerId::P1, "Lightning Bolt", Zone::Hand);
     state.players[1].mana_pool[3] = 1;
     next(&mut state);
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert!(matches!(
         next(&mut state),
         Decision::CastSpellOrPass {
@@ -635,9 +637,9 @@ fn transformed_koma_does_not_trigger_ward_for_the_next_opponent_spell() {
             ..
         }
     ));
-    engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(bolt)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(koma))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(koma))).unwrap();
     finish(&mut state);
     assert_eq!(state.objects.get(koma).zone, Zone::Graveyard);
     assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
@@ -679,9 +681,9 @@ fn removing_witness_before_percussionist_dies_restores_its_death_trigger() {
 fn equip(state: &mut GameState, equipment: ObjectId, target: ObjectId) {
     state.players[0].mana_pool = [5; 6];
     next(state);
-    engine::step(state, Action::ActivateAbility(equipment, 0)).unwrap();
+    crate::issue_v1::step(state, Action::ActivateAbility(equipment, 0)).unwrap();
     assert!(matches!(next(state), Decision::ChooseTargets { .. }));
-    engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
     finish(state);
 }
 

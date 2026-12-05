@@ -84,7 +84,7 @@ where
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision during bounded resolution: {other:?}"),
         }
     }
@@ -95,7 +95,7 @@ fn activate_landcycling_to_search(
     state: &mut GameState,
     source: ObjectId,
 ) -> (ObjectId, Vec<Target>) {
-    engine::step(state, Action::ActivateAbility(source, 0)).unwrap();
+    crate::issue_v1::step(state, Action::ActivateAbility(source, 0)).unwrap();
     let decision = engine::advance_until_decision(state);
     assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
     assert_eq!(state.objects.get(source).zone, Zone::Graveyard);
@@ -285,12 +285,12 @@ fn forestcycling_and_swampcycling_pay_from_hand_and_search_the_right_subtype() {
             _ => unreachable!(),
         };
         let mut replay = state.clone();
-        engine::step(
+        crate::issue_v1::step(
             &mut state,
             Action::ChooseEffectTarget(Target::Object(selected)),
         )
         .unwrap();
-        engine::step(
+        crate::issue_v1::step(
             &mut replay,
             Action::ChooseEffectTarget(Target::Object(selected)),
         )
@@ -337,7 +337,7 @@ fn revealed_and_drawn_snow_forests(by_name: bool) -> (GameState, ObjectId, Objec
     let Target::Object(revealed) = legal[0] else {
         panic!("the search offers library objects");
     };
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(revealed)),
     )
@@ -374,7 +374,7 @@ fn a_same_name_land_drop_ends_the_revealed_forest_row_by_name() {
             } else {
                 (drawn, revealed)
             };
-            engine::step(&mut state, Action::PlayLand(played)).unwrap();
+            crate::issue_v1::step(&mut state, Action::PlayLand(played)).unwrap();
             engine::advance_until_decision(&mut state);
             assert_eq!(state.objects.get(played).zone, Zone::Battlefield);
             assert!(state.players[0].hand.contains(&kept));
@@ -400,7 +400,7 @@ fn issue567_public_search_results_add_distinct_same_name_arrivals() {
         add_mana(&mut state, ManaColor::C, 1);
         let ent = put_object(&mut state, PlayerId::P0, "Generous Ent", Zone::Hand);
         let (_, legal) = activate_landcycling_to_search(&mut state, ent);
-        engine::step(&mut state, Action::ChooseEffectTarget(legal[0])).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseEffectTarget(legal[0])).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -433,7 +433,7 @@ fn landcycling_rejects_missing_cost_and_wrong_zone_and_may_fail_to_find() {
     let ent = put_object(&mut no_hit, PlayerId::P0, "Generous Ent", Zone::Hand);
     let (_, legal) = activate_landcycling_to_search(&mut no_hit, ent);
     assert!(legal.is_empty());
-    engine::step(&mut no_hit, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut no_hit, Action::FinishEffectSelection).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut no_hit),
         Decision::CastSpellOrPass { .. }
@@ -448,7 +448,7 @@ fn normal_creature_casts_resolve_with_keywords_etbs_and_food_activation() {
     let mut ent_state = ready_main(&["Mountain"], 0x4e4f_524d_414c_0001);
     add_mana(&mut ent_state, ManaColor::G, 6);
     let ent = put_object(&mut ent_state, PlayerId::P0, "Generous Ent", Zone::Hand);
-    engine::step(&mut ent_state, Action::CastSpell(ent)).unwrap();
+    crate::issue_v1::step(&mut ent_state, Action::CastSpell(ent)).unwrap();
     pass_until(&mut ent_state, |state, _| {
         state.players[0]
             .battlefield
@@ -467,19 +467,19 @@ fn normal_creature_casts_resolve_with_keywords_etbs_and_food_activation() {
         .expect("Ent ETB Food");
 
     add_mana(&mut ent_state, ManaColor::C, 2);
-    engine::step(&mut ent_state, Action::ActivateAbility(food, 0)).unwrap();
+    crate::issue_v1::step(&mut ent_state, Action::ActivateAbility(food, 0)).unwrap();
     pass_until(&mut ent_state, |state, _| state.players[0].life == 23);
     assert!(!ent_state.players[0].battlefield.contains(&food));
 
     let mut sagu_state = ready_main(&["Mountain"], 0x4e4f_524d_414c_0002);
     add_mana(&mut sagu_state, ManaColor::G, 5);
     let sagu = put_object(&mut sagu_state, PlayerId::P0, "Sagu Wildling", Zone::Hand);
-    engine::step(&mut sagu_state, Action::CastSpell(sagu)).unwrap();
+    crate::issue_v1::step(&mut sagu_state, Action::CastSpell(sagu)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut sagu_state),
         Decision::ChooseSpellMode { mode_count: 2, .. }
     ));
-    engine::step(&mut sagu_state, Action::ChooseSpellMode(0)).unwrap();
+    crate::issue_v1::step(&mut sagu_state, Action::ChooseSpellMode(0)).unwrap();
     pass_until(&mut sagu_state, |state, _| {
         state.objects.get(sagu).zone == Zone::Battlefield && state.players[0].life == 23
     });
@@ -495,7 +495,7 @@ fn normal_creature_casts_resolve_with_keywords_etbs_and_food_activation() {
         "Troll of Khazad-dum",
         Zone::Hand,
     );
-    engine::step(&mut troll_state, Action::CastSpell(troll)).unwrap();
+    crate::issue_v1::step(&mut troll_state, Action::CastSpell(troll)).unwrap();
     pass_until(&mut troll_state, |state, _| {
         state.objects.get(troll).zone == Zone::Battlefield
     });
@@ -512,7 +512,7 @@ fn omen_is_a_sorcery_cast_method_searches_only_basic_lands_and_shuffles_source()
     let guttersnipe = put_object(&mut state, PlayerId::P0, "Guttersnipe", Zone::Battlefield);
     let sagu = put_object(&mut state, PlayerId::P0, "Sagu Wildling", Zone::Hand);
 
-    engine::step(&mut state, Action::CastSpell(sagu)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(sagu)).unwrap();
     let staged_bytes = serde_json::to_vec(&state).unwrap();
     let mut staged_round_trip: GameState = serde_json::from_slice(&staged_bytes).unwrap();
     assert_eq!(state, staged_round_trip);
@@ -575,12 +575,12 @@ fn omen_is_a_sorcery_cast_method_searches_only_basic_lands_and_shuffles_source()
 
     let pending_bytes = serde_json::to_vec(&state).unwrap();
     let mut replay: GameState = serde_json::from_slice(&pending_bytes).unwrap();
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(selected)),
     )
     .unwrap();
-    engine::step(
+    crate::issue_v1::step(
         &mut replay,
         Action::ChooseEffectTarget(Target::Object(selected)),
     )
@@ -611,7 +611,7 @@ fn omen_mana_value_uses_its_sorcery_form_for_spellstutter_targets() {
     add_mana(&mut state, ManaColor::G, 1);
     let sagu = put_object(&mut state, PlayerId::P0, "Sagu Wildling", Zone::Hand);
     put_object(&mut state, PlayerId::P1, "Faerie Seer", Zone::Battlefield);
-    engine::step(&mut state, Action::CastSpell(sagu)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(sagu)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -633,12 +633,12 @@ fn omen_mana_value_uses_its_sorcery_form_for_spellstutter_targets() {
     add_mana(&mut normal, ManaColor::G, 5);
     let creature = put_object(&mut normal, PlayerId::P0, "Sagu Wildling", Zone::Hand);
     put_object(&mut normal, PlayerId::P1, "Faerie Seer", Zone::Battlefield);
-    engine::step(&mut normal, Action::CastSpell(creature)).unwrap();
+    crate::issue_v1::step(&mut normal, Action::CastSpell(creature)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut normal),
         Decision::ChooseSpellMode { .. }
     ));
-    engine::step(&mut normal, Action::ChooseSpellMode(0)).unwrap();
+    crate::issue_v1::step(&mut normal, Action::ChooseSpellMode(0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut normal),
         Decision::CastSpellOrPass { .. }
@@ -661,7 +661,7 @@ fn omen_may_fail_to_find_and_insufficient_green_cannot_start_either_form() {
     let mut no_hit = ready_main(&["Gingerbread Cabin"], 0x4f4d_454e_0000_0012);
     add_mana(&mut no_hit, ManaColor::G, 1);
     let sagu = put_object(&mut no_hit, PlayerId::P0, "Sagu Wildling", Zone::Hand);
-    engine::step(&mut no_hit, Action::CastSpell(sagu)).unwrap();
+    crate::issue_v1::step(&mut no_hit, Action::CastSpell(sagu)).unwrap();
     let mut search = None;
     pass_until(&mut no_hit, |_, decision| {
         if let Decision::ChooseEffectTargets { legal_targets, .. } = decision {
@@ -672,7 +672,7 @@ fn omen_may_fail_to_find_and_insufficient_green_cannot_start_either_form() {
         }
     });
     assert!(search.expect("Roost Seek search").is_empty());
-    engine::step(&mut no_hit, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut no_hit, Action::FinishEffectSelection).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut no_hit),
         Decision::CastSpellOrPass { .. }
@@ -697,7 +697,7 @@ fn countered_omen_goes_to_the_graveyard_without_searching_or_shuffling() {
     let counterspell = put_object(&mut state, PlayerId::P1, "Counterspell", Zone::Hand);
     let library_before = state.players[PlayerId::P0.index()].library.clone();
 
-    engine::step(&mut state, Action::CastSpell(sagu)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(sagu)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -705,7 +705,7 @@ fn countered_omen_goes_to_the_graveyard_without_searching_or_shuffling() {
             ..
         }
     ));
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -713,7 +713,7 @@ fn countered_omen_goes_to_the_graveyard_without_searching_or_shuffling() {
             ..
         }
     ));
-    engine::step(&mut state, Action::CastSpell(counterspell)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(counterspell)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets {
@@ -722,7 +722,7 @@ fn countered_omen_goes_to_the_graveyard_without_searching_or_shuffling() {
             ..
         } if legal_targets.contains(&Target::Object(sagu))
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(sagu))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(sagu))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -730,7 +730,7 @@ fn countered_omen_goes_to_the_graveyard_without_searching_or_shuffling() {
             ..
         }
     ));
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -738,7 +738,7 @@ fn countered_omen_goes_to_the_graveyard_without_searching_or_shuffling() {
             ..
         }
     ));
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -755,7 +755,7 @@ fn omen_form_choice_and_pending_source_incarnation_are_snapshot_stable() {
     let mut state = ready_main(&["Forest"], 0x4f4d_454e_0000_0020);
     add_mana(&mut state, ManaColor::G, 5);
     let sagu = put_object(&mut state, PlayerId::P0, "Sagu Wildling", Zone::Hand);
-    engine::step(&mut state, Action::CastSpell(sagu)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(sagu)).unwrap();
 
     let bytes = serde_json::to_vec(&state).unwrap();
     let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
@@ -866,7 +866,7 @@ fn troll_requires_zero_or_at_least_three_blockers() {
     )
     .is_err());
     assert_eq!(state, before);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::DeclareBlockers(
             blockers
@@ -907,5 +907,5 @@ fn troll_requires_zero_or_at_least_three_blockers() {
             if legal_blockers == vec![(troll, vec![])]
     ));
     assert!(engine::step(&mut short, Action::DeclareBlockers(vec![(blocker, troll)]),).is_err());
-    engine::step(&mut short, Action::DeclareBlockers(vec![])).unwrap();
+    crate::issue_v1::step(&mut short, Action::DeclareBlockers(vec![])).unwrap();
 }

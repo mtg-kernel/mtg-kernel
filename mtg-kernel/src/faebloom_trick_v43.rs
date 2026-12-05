@@ -6,6 +6,8 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, StackItemId};
 use crate::state::{GameState, StackItem, StackItemKind, StackSourceContractV4, Target, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 
@@ -228,7 +230,8 @@ fn emit(state: &mut GameState, j: JournalV43) -> u64 {
         .event_history
         .push(CommittedEvent::FaebloomJournalV43 {
             journal: Box::new(j),
-        });
+        })
+        .defer_crossing_v1();
     index
 }
 pub(crate) fn capture_of(op: &EffectOp) -> Option<u64> {
@@ -521,6 +524,9 @@ pub(crate) fn resolve(
             removal,
         },
     );
+    if crate::engine::stop_crossed_at_v1(state, owner.item.source) {
+        return Ok(());
+    }
     match removal {
         RemovalV43::Countered => {
             emit(state, JournalV43::Countered { input });
@@ -546,6 +552,9 @@ pub(crate) fn resolve(
                     ProposedEvent::create_token(token, owner.item.controller),
                 ],
             );
+            if crate::engine::stop_crossed_at_v1(state, owner.item.source) {
+                return Ok(());
+            }
             if state.engine.halted.is_some() {
                 return Err("Faebloom genuine token batch halted".into());
             }
@@ -580,6 +589,9 @@ pub(crate) fn resolve(
                     token_events,
                 },
             );
+            if crate::engine::stop_crossed_at_v1(state, owner.item.source) {
+                return Ok(());
+            }
             let source = owner
                 .item
                 .v4
@@ -591,20 +603,26 @@ pub(crate) fn resolve(
                 history_index,
                 source,
             };
-            emit(state, capture.clone());
             state
                 .engine
                 .event_log
                 .push(CommittedEvent::FaebloomJournalV43 {
-                    journal: Box::new(capture),
+                    journal: Box::new(capture.clone()),
                 });
+            emit(state, capture);
+            crate::engine::stop_crossed_at_v1(state, owner.item.source);
         }
         RemovalV43::Resolving { target_legal: true } => {
             let Some(Target::Object(target)) = owner.item.targets.first() else {
                 return Err("Faebloom tap changed target kind".into());
             };
             let before = state.engine.event_history.len();
-            crate::event::propose_and_commit(state, ProposedEvent::tap(*target));
+            if let Err(crossed) =
+                crate::event::try_propose_and_commit(state, ProposedEvent::tap(*target))
+            {
+                crossed.settle_at(state, owner.item.source);
+                return Ok(());
+            }
             let event = state
                 .engine
                 .event_history
@@ -669,6 +687,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     let mut result = Vec::new();
     for event in events {
         let Some(JournalV43::ReflexiveCaptured {
@@ -689,6 +710,11 @@ pub(crate) fn collect(
                 capture: *history_index,
             },
         );
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Faebloom pending trigger");
         result.push(pending_for(*source, *history_index));
     }
     Ok(result)

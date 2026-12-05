@@ -6,6 +6,8 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::event_history_v1::{EventKindV1, ProvedV1};
 use crate::ids::ObjectId;
 use crate::state::{AbilitySourceContractV4, GameObject, GameState, StackItem, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 
@@ -130,7 +132,7 @@ impl EntryBatchV1 {
             });
         }
     }
-    pub(crate) fn finish(self, state: &mut GameState) {
+    pub(crate) fn finish(self, state: &mut GameState) -> crate::step_bound_v1::ChargeV1 {
         for mut entry in self.entries {
             let live = state.objects.get(entry.object);
             if live.zone == Zone::Battlefield
@@ -140,8 +142,9 @@ impl EntryBatchV1 {
                 entry.snapshot = live.clone();
                 entry.snapshot.controller = original_controller;
             }
-            record_entry(state, entry);
+            record_entry(state, entry)?;
         }
+        Ok(())
     }
 }
 /// Whether this catalog records `CommittedEvent::GarrukEntryObservationV1`
@@ -344,7 +347,7 @@ pub(crate) fn record_single_entry(state: &mut GameState, index: usize) {
         return;
     };
     batch.record(state, index);
-    batch.finish(state);
+    batch.finish(state).defer_crossing_v1();
 }
 pub(crate) fn ferocious(state: &GameState, controller: crate::ids::PlayerId) -> bool {
     state.players[controller.index()]
@@ -356,11 +359,11 @@ pub(crate) fn ferocious(state: &GameState, controller: crate::ids::PlayerId) -> 
                 && crate::engine::effective_power(state, object) >= 4
         })
 }
-fn record_entry(state: &mut GameState, entry: EntryV1) {
+fn record_entry(state: &mut GameState, entry: EntryV1) -> crate::step_bound_v1::ChargeV1 {
     let live = state.objects.get(entry.object);
     if live.zone != Zone::Battlefield || live.zone_change_count != entry.snapshot.zone_change_count
     {
-        return;
+        return Ok(());
     }
     let creature = crate::engine::object_has_type(state, entry.object, CardType::Creature);
     let power = creature.then(|| crate::engine::effective_power(state, entry.object));
@@ -395,7 +398,7 @@ fn record_entry(state: &mut GameState, entry: EntryV1) {
             effective_creature: creature,
             effective_power: power,
             sources: sources.clone(),
-        });
+        })?;
     for (source, root) in sources {
         let capture = CaptureV1 {
             history_index: state.engine.event_history.len() as u64,
@@ -404,9 +407,10 @@ fn record_entry(state: &mut GameState, entry: EntryV1) {
             root,
         };
         let marker = CommittedEvent::GarrukDrawCaptureV1 { capture };
-        state.engine.event_history.push(marker.clone());
+        state.engine.event_history.push(marker.clone())?;
         state.engine.event_log.push(marker);
     }
+    Ok(())
 }
 pub(crate) fn capture_at(state: &GameState, index: u64) -> Result<&CaptureV1, String> {
     let at = usize::try_from(index).map_err(|_| "Garruk capture index overflow")?;
@@ -504,6 +508,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     let mut pending = Vec::new();
     let mut used = std::collections::BTreeSet::new();
     for event in events {
@@ -548,12 +555,16 @@ pub(crate) fn collect(
         }
     }
     for capture_history_index in used {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::GarrukDrawCollectedV1 {
                 capture_history_index,
-            });
+            })
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
     }
     Ok(pending)
 }
@@ -708,7 +719,8 @@ pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), Str
         .push(CommittedEvent::GarrukDrawPublishedV1 {
             capture_history_index: index,
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -769,7 +781,8 @@ fn record_removal(
             capture_history_index: owner.index,
             item: Box::new(owner.item.clone()),
             kind,
-        });
+        })
+        .defer_crossing_v1();
     Ok(at)
 }
 pub(crate) fn counter_removed(state: &mut GameState, owner: RemovalOwnerV1) -> Result<(), String> {
@@ -781,7 +794,8 @@ pub(crate) fn counter_removed(state: &mut GameState, owner: RemovalOwnerV1) -> R
             capture_history_index: owner.index,
             removal_history_index: removal as u64,
             draw_history_index: None,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn resolve_removed(
@@ -835,7 +849,8 @@ pub(crate) fn resolve_removed(
             capture_history_index: owner.index,
             removal_history_index: removal as u64,
             draw_history_index: draw,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 

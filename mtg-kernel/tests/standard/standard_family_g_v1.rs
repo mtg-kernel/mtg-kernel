@@ -237,14 +237,15 @@ fn settle(state: &mut GameState) -> Option<Decision> {
     for _ in 0..200 {
         match next(state) {
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             Decision::CastSpellOrPass { .. }
                 if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
             {
                 return None
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => return Some(other),
         }
     }
@@ -265,12 +266,12 @@ fn cast(state: &mut GameState, spell: ObjectId, targets: &[Target]) {
         "{} not castable",
         state.objects.get(spell).name
     );
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
     for &target in targets {
         match next(state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert!(legal_targets.contains(&target), "{target:?} not legal");
-                engine::step(state, Action::ChooseTarget(target)).unwrap();
+                crate::issue_v1::step(state, Action::ChooseTarget(target)).unwrap();
             }
             other => panic!("expected a target choice, got {other:?}"),
         }
@@ -282,9 +283,10 @@ fn cast(state: &mut GameState, spell: ObjectId, targets: &[Target]) {
 fn pass_until_blocks(state: &mut GameState) {
     loop {
         match next(state) {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             Decision::DeclareBlockers { .. } => return,
             other => panic!("unexpected {other:?}"),
@@ -371,7 +373,7 @@ fn sentinel_makes_a_map_on_entering_and_on_attacking() {
         next(&mut state),
         Decision::DeclareAttackers { .. }
     ));
-    engine::step(&mut state, Action::DeclareAttackers(vec![sentinel])).unwrap();
+    crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![sentinel])).unwrap();
     // Vigilance: attacking does not tap it.
     assert!(!state.objects.get(sentinel).tapped);
     pass_until_blocks(&mut state);
@@ -410,7 +412,7 @@ fn cenote_scout_explores_a_nonland_for_a_counter() {
     };
     assert_eq!((player, option_count), (PlayerId::P0, 2));
     // Option 1 puts the revealed card into the graveyard.
-    engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(top).zone, Zone::Graveyard);
     assert_eq!(state.objects.get(scout).counters.plus1_plus1, 1);
@@ -430,7 +432,7 @@ fn cenote_scout_that_left_still_reveals_but_gets_no_counter() {
                 if state.objects.get(scout).zone == Zone::Battlefield {
                     break;
                 }
-                engine::step(&mut state, Action::Pass).unwrap();
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap();
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -448,9 +450,9 @@ fn cast_gatekeeper(state: &mut GameState, kicked: bool) -> ObjectId {
     assert!(
         matches!(next(state), Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&gatekeeper))
     );
-    engine::step(state, Action::CastSpell(gatekeeper)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(gatekeeper)).unwrap();
     assert!(matches!(next(state), Decision::ChooseKicker { .. }));
-    engine::step(state, Action::ChooseKicker(kicked)).unwrap();
+    crate::issue_v1::step(state, Action::ChooseKicker(kicked)).unwrap();
     gatekeeper
 }
 
@@ -462,13 +464,15 @@ fn kicked_gatekeeper_makes_the_target_player_sacrifice() {
     let target = loop {
         match next(&mut state) {
             Decision::ChooseTargets { legal_targets, .. } => break legal_targets,
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected {other:?}"),
         }
     };
     assert!(target.contains(&Target::Player(PlayerId::P0)));
     assert!(target.contains(&Target::Player(PlayerId::P1)));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -499,14 +503,15 @@ fn cast_bat_to_choice(state: &mut GameState) -> (ObjectId, Option<Vec<Target>>) 
         match next(state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert_eq!(legal_targets, vec![Target::Player(PlayerId::P1)]);
-                engine::step(state, Action::ChooseTarget(Target::Player(PlayerId::P1))).unwrap();
+                crate::issue_v1::step(state, Action::ChooseTarget(Target::Player(PlayerId::P1)))
+                    .unwrap();
             }
             Decision::CastSpellOrPass { .. }
                 if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
             {
                 return (bat, None)
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::ChooseEffectTargets {
                 player,
                 min_targets,
@@ -532,7 +537,7 @@ fn deep_cavern_bat_exiles_until_it_leaves() {
     let (bat, legal) = cast_bat_to_choice(&mut state);
     // A single nonland card is still a real "may" choice; lands never qualify.
     assert_eq!(legal, Some(vec![Target::Object(spell)]));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(spell)),
     )
@@ -553,7 +558,7 @@ fn deep_cavern_bat_may_decline() {
     let spell = put(&mut state, PlayerId::P1, "Cenote Scout", Zone::Hand);
     let (_, legal) = cast_bat_to_choice(&mut state);
     assert!(legal.is_some());
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(spell).zone, Zone::Hand);
     assert!(state.engine.linked_exile_records.is_empty());
@@ -578,14 +583,16 @@ fn deep_cavern_bat_gone_before_its_trigger_resolves_exiles_nothing() {
     loop {
         match next(&mut state) {
             Decision::ChooseTargets { .. } => {
-                engine::step(
+                crate::issue_v1::step(
                     &mut state,
                     Action::ChooseTarget(Target::Player(PlayerId::P1)),
                 )
                 .unwrap();
                 break;
             }
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -593,7 +600,7 @@ fn deep_cavern_bat_gone_before_its_trigger_resolves_exiles_nothing() {
     match settle(&mut state) {
         None => {}
         Some(Decision::ChooseEffectTargets { .. }) => {
-            engine::step(
+            crate::issue_v1::step(
                 &mut state,
                 Action::ChooseEffectTarget(Target::Object(spell)),
             )
@@ -701,7 +708,7 @@ fn sharp_eyed_rookie_grows_and_investigates_when_outclassed() {
     while let Some(decision) = settle(&mut state) {
         // Cenote Scout's explore choice, if a nonland is on top.
         assert!(matches!(decision, Decision::ChooseEffectOption { .. }));
-        engine::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
     }
     assert_eq!(state.objects.get(rookie).counters.plus1_plus1, 0);
     assert!(battlefield_tokens(&state, PlayerId::P0, "Clue Token").is_empty());
@@ -818,7 +825,8 @@ fn quirion_beastcaller_distributes_its_counters_when_it_dies() {
             } => {
                 assert_eq!(player, PlayerId::P0);
                 assert!(!legal_targets.contains(&Target::Object(theirs)));
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
+                crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(recipient)))
+                    .unwrap();
             }
             other => panic!("expected announcement allocation, got {other:?}"),
         }
@@ -865,7 +873,7 @@ fn quirion_beastcaller_can_choose_no_targets_even_with_a_legal_creature() {
             ..
         }
     ));
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(other).counters.plus1_plus1, 0);
 }
@@ -884,13 +892,15 @@ fn unstoppable_slasher_halves_the_damaged_players_life() {
         next(&mut state),
         Decision::DeclareAttackers { .. }
     ));
-    engine::step(&mut state, Action::DeclareAttackers(vec![slasher])).unwrap();
+    crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![slasher])).unwrap();
     pass_until_blocks(&mut state);
-    engine::step(&mut state, Action::DeclareBlockers(Vec::new())).unwrap();
+    crate::issue_v1::step(&mut state, Action::DeclareBlockers(Vec::new())).unwrap();
     while state.step != Step::Main2 {
         match next(&mut state) {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
-            Decision::OrderTriggers { pending, .. } => engine::step(
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
+            Decision::OrderTriggers { pending, .. } => crate::issue_v1::step(
                 &mut state,
                 Action::OrderTriggers((0..pending.len()).collect()),
             )
@@ -1006,7 +1016,7 @@ fn opponent_bolts(
             ..
         }
     ) {
-        engine::step(state, Action::Pass).unwrap();
+        crate::issue_v1::step(state, Action::Pass).unwrap();
     }
     cast(state, bolt, &[Target::Object(target)]);
     let mut offers = 0;
@@ -1018,7 +1028,7 @@ fn opponent_bolts(
                 ..
             } => {
                 offers += 1;
-                engine::step(state, Action::ChooseEffectBoolean(pay)).unwrap();
+                crate::issue_v1::step(state, Action::ChooseEffectBoolean(pay)).unwrap();
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -1102,14 +1112,15 @@ fn coppercoat_vanguard_gives_other_humans_ward_one() {
 /// defender block nothing and passes until the second main phase.
 fn attack_unblocked(state: &mut GameState, attackers: Vec<ObjectId>) {
     assert!(matches!(next(state), Decision::DeclareAttackers { .. }));
-    engine::step(state, Action::DeclareAttackers(attackers)).unwrap();
+    crate::issue_v1::step(state, Action::DeclareAttackers(attackers)).unwrap();
     pass_until_blocks(state);
-    engine::step(state, Action::DeclareBlockers(Vec::new())).unwrap();
+    crate::issue_v1::step(state, Action::DeclareBlockers(Vec::new())).unwrap();
     while state.step != Step::Main2 {
         match next(state) {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             Decision::GameOver { .. } => return,
             other => panic!("unexpected {other:?}"),
@@ -1183,7 +1194,7 @@ fn adeline_does_not_trigger_without_attackers() {
         next(&mut state),
         Decision::DeclareAttackers { .. }
     ));
-    engine::step(&mut state, Action::DeclareAttackers(Vec::new())).unwrap();
+    crate::issue_v1::step(&mut state, Action::DeclareAttackers(Vec::new())).unwrap();
     settled(&mut state);
     assert!(battlefield_tokens(&state, PlayerId::P0, "Human Token").is_empty());
 }
@@ -1421,7 +1432,7 @@ fn kellan_upgrades_replace_types_keep_the_impulse_trigger_and_reset_on_zone_chan
     assert!(state.engine.pending_triggers.is_empty());
     // The conditional ability can be activated before its prerequisite is met.
     state.players[0].mana_pool = pool(&[(ManaColor::R, 1)], 2);
-    engine::step(&mut state, Action::ActivateAbility(kellan, 1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(kellan, 1)).unwrap();
     settled(&mut state);
     assert!(engine::has_effective_subtype(
         &state,
@@ -1431,7 +1442,7 @@ fn kellan_upgrades_replace_types_keep_the_impulse_trigger_and_reset_on_zone_chan
     assert_eq!(engine::effective_power(&state, kellan), 2);
 
     state.players[0].mana_pool = pool(&[(ManaColor::R, 1)], 1);
-    engine::step(&mut state, Action::ActivateAbility(kellan, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(kellan, 0)).unwrap();
     settled(&mut state);
     assert!(!engine::has_effective_subtype(
         &state,
@@ -1449,7 +1460,7 @@ fn kellan_upgrades_replace_types_keep_the_impulse_trigger_and_reset_on_zone_chan
         Subtype::Faerie
     ));
     state.players[0].mana_pool = pool(&[(ManaColor::R, 1)], 2);
-    engine::step(&mut state, Action::ActivateAbility(kellan, 1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(kellan, 1)).unwrap();
     settled(&mut state);
     assert!(!engine::has_effective_subtype(
         &state,
@@ -1506,7 +1517,7 @@ fn surge_engine_conditions_and_once_limit_apply_at_activation_even_when_countere
     assert!(choices.contains(&(surge, 0)));
     assert!(!choices.contains(&(surge, 1)));
     assert!(!choices.contains(&(surge, 2)));
-    engine::step(&mut state, Action::ActivateAbility(surge, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(surge, 0)).unwrap();
     settled(&mut state);
     assert!(!engine::has_effective_keyword(
         &state,
@@ -1518,7 +1529,7 @@ fn surge_engine_conditions_and_once_limit_apply_at_activation_even_when_countere
         surge,
         Keywords::CANT_BE_BLOCKED
     ));
-    engine::step(&mut state, Action::ActivateAbility(surge, 1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(surge, 1)).unwrap();
     settled(&mut state);
     assert_eq!(engine::object_color_mask(&state, surge), 2);
     assert_eq!(
@@ -1529,7 +1540,7 @@ fn surge_engine_conditions_and_once_limit_apply_at_activation_even_when_countere
         (5, 4)
     );
     assert!(activatable(&mut state).contains(&(surge, 2)));
-    engine::step(&mut state, Action::ActivateAbility(surge, 2)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(surge, 2)).unwrap();
     next(&mut state);
     // Countering the ability does not refund the once-only activation.
     state.stack.clear();
@@ -1556,7 +1567,7 @@ fn kellan_upgrade_resolving_after_blink_does_not_change_the_new_incarnation() {
         Zone::Battlefield,
     );
     state.players[0].mana_pool = pool(&[(ManaColor::R, 1)], 1);
-    engine::step(&mut state, Action::ActivateAbility(kellan, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(kellan, 0)).unwrap();
     next(&mut state);
     move_to(&mut state, kellan, Zone::Hand);
     move_to(&mut state, kellan, Zone::Battlefield);
@@ -1581,14 +1592,14 @@ fn gingerbrute_evasion_allows_only_hasty_blockers_and_food_costs_work() {
         Zone::Battlefield,
     );
     state.players[0].mana_pool = pool(&[], 1);
-    engine::step(&mut state, Action::ActivateAbility(ginger, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(ginger, 0)).unwrap();
     settled(&mut state);
     state.step = Step::DeclareAttackers;
     assert!(matches!(
         next(&mut state),
         Decision::DeclareAttackers { .. }
     ));
-    engine::step(&mut state, Action::DeclareAttackers(vec![ginger])).unwrap();
+    crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![ginger])).unwrap();
     pass_until_blocks(&mut state);
     let Decision::DeclareBlockers { legal_blockers, .. } = next(&mut state) else {
         panic!("blockers");
@@ -1606,7 +1617,7 @@ fn gingerbrute_evasion_allows_only_hasty_blockers_and_food_costs_work() {
     state.objects.get_mut(ginger).summoning_sick = true;
     state.players[0].mana_pool = pool(&[], 2);
     assert!(activatable(&mut state).contains(&(ginger, 1)));
-    engine::step(&mut state, Action::ActivateAbility(ginger, 1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(ginger, 1)).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(ginger).zone, Zone::Graveyard);
     assert_eq!(state.players[0].life, 23);
@@ -1621,14 +1632,14 @@ fn tough_cookie_makes_food_animates_only_own_noncreature_artifacts_and_expires()
     let food = battlefield_tokens(&state, PlayerId::P0, "Food Token")[0];
     let opponent_food = put(&mut state, PlayerId::P1, "Food Token", Zone::Battlefield);
     state.players[0].mana_pool = pool(&[(ManaColor::G, 1)], 2);
-    engine::step(&mut state, Action::ActivateAbility(cookie, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(cookie, 0)).unwrap();
     let Decision::ChooseTargets { legal_targets, .. } = next(&mut state) else {
         panic!("targets");
     };
     assert!(legal_targets.contains(&Target::Object(food)));
     assert!(!legal_targets.contains(&Target::Object(cookie)));
     assert!(!legal_targets.contains(&Target::Object(opponent_food)));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(food))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(food))).unwrap();
     next(&mut state);
     // The animation does not require its source to survive.
     move_to(&mut state, cookie, Zone::Graveyard);
@@ -1667,9 +1678,9 @@ fn tough_cookie_does_not_animate_a_target_that_has_changed_controller() {
     let cookie = put(&mut state, PlayerId::P0, "Tough Cookie", Zone::Battlefield);
     let food = put(&mut state, PlayerId::P0, "Food Token", Zone::Battlefield);
     state.players[0].mana_pool = pool(&[(ManaColor::G, 1)], 2);
-    engine::step(&mut state, Action::ActivateAbility(cookie, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(cookie, 0)).unwrap();
     next(&mut state);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(food))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(food))).unwrap();
     next(&mut state);
     state.objects.get_mut(food).controller = PlayerId::P1;
     settled(&mut state);
@@ -1694,7 +1705,7 @@ fn faerie_dreamthief_surveils_privately_then_draws_and_loses_life_from_graveyard
         })
     ));
     state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
-    engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(top).zone, Zone::Graveyard);
     assert!(engine::has_effective_keyword(
@@ -1705,7 +1716,7 @@ fn faerie_dreamthief_surveils_privately_then_draws_and_loses_life_from_graveyard
     move_to(&mut state, faerie, Zone::Graveyard);
     state.players[0].mana_pool = pool(&[(ManaColor::B, 1)], 2);
     let hand = state.players[0].hand.len();
-    engine::step(&mut state, Action::ActivateAbility(faerie, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(faerie, 0)).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(faerie).zone, Zone::Exile);
     assert_eq!(state.players[0].hand.len(), hand + 1);
@@ -1734,7 +1745,7 @@ fn wurmlet_counts_first_resolution_not_first_trigger_and_resets_between_player_t
         panic!("order triggers");
     };
     assert_eq!(pending.len(), 2);
-    engine::step(&mut state, Action::OrderTriggers(vec![0, 1])).unwrap();
+    crate::issue_v1::step(&mut state, Action::OrderTriggers(vec![0, 1])).unwrap();
     next(&mut state);
     assert_eq!(state.stack.len(), 2);
     state.stack.pop();
@@ -1785,7 +1796,7 @@ fn surrak_draws_for_opponent_targeting_creature_spells_and_battlefield_creatures
     ));
     let creature = cast_creature(&mut state, "Novice Inspector");
     next(&mut state);
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     let counter = put(&mut state, PlayerId::P1, "Counterspell", Zone::Hand);
     state.players[1].mana_pool = pool(&[(ManaColor::U, 2)], 0);
     let before = state.players[0].hand.len();
@@ -1793,7 +1804,7 @@ fn surrak_draws_for_opponent_targeting_creature_spells_and_battlefield_creatures
     settled(&mut state);
     assert_eq!(state.players[0].hand.len(), before + 1);
     assert_eq!(state.objects.get(creature).zone, Zone::Graveyard);
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     let shock = put(&mut state, PlayerId::P1, "Shock", Zone::Hand);
     state.players[1].mana_pool = pool(&[(ManaColor::R, 1)], 0);
     cast(&mut state, shock, &[Target::Object(surrak)]);
@@ -1821,9 +1832,9 @@ fn bloodtithe_harvester_counts_controlled_blood_tokens_at_resolution() {
     state.step = Step::BeginCombat;
     assert!(!activatable(&mut state).contains(&(harvester, 0)));
     state.step = Step::Main1;
-    engine::step(&mut state, Action::ActivateAbility(harvester, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(harvester, 0)).unwrap();
     next(&mut state);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
     next(&mut state);
     assert_eq!(state.objects.get(harvester).zone, Zone::Graveyard);
     move_to(&mut state, second, Zone::Exile);
@@ -1844,7 +1855,7 @@ fn sandstorm_salvager_boosts_only_current_controlled_creature_tokens() {
     let food = put(&mut state, PlayerId::P0, "Food Token", Zone::Battlefield);
     state.objects.get_mut(salvager).summoning_sick = false;
     state.players[0].mana_pool = pool(&[], 2);
-    engine::step(&mut state, Action::ActivateAbility(salvager, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(salvager, 0)).unwrap();
     next(&mut state);
     move_to(&mut state, salvager, Zone::Graveyard);
     settled(&mut state);
@@ -1908,7 +1919,7 @@ fn preacher_life_comparison_is_evaluated_when_it_attacks_and_ties_trigger_both()
         Zone::Battlefield,
     );
     next(&mut state);
-    engine::step(&mut state, Action::DeclareAttackers(vec![preacher])).unwrap();
+    crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![preacher])).unwrap();
     // Losing the lead after the trigger is created does not cancel it.
     state.players[0].life = 10;
     pass_until_blocks(&mut state);
@@ -1932,15 +1943,17 @@ fn hired_claw_pings_when_lizards_attack() {
         next(&mut state),
         Decision::DeclareAttackers { .. }
     ));
-    engine::step(&mut state, Action::DeclareAttackers(vec![claw])).unwrap();
+    crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![claw])).unwrap();
     // The trigger targets the only opponent.
     loop {
         match next(&mut state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert_eq!(legal_targets, vec![Target::Player(PlayerId::P1)]);
-                engine::step(&mut state, Action::ChooseTarget(legal_targets[0])).unwrap();
+                crate::issue_v1::step(&mut state, Action::ChooseTarget(legal_targets[0])).unwrap();
             }
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             Decision::DeclareBlockers { .. } => break,
             other => panic!("unexpected {other:?}"),
         }
@@ -1961,7 +1974,7 @@ fn hired_claw_grows_once_a_turn_after_an_opponent_lost_life() {
 
     event::propose_and_commit(&mut state, ProposedEvent::life_loss(PlayerId::P1, 1));
     assert!(activatable(&mut state).contains(&(claw, 0)));
-    engine::step(&mut state, Action::ActivateAbility(claw, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(claw, 0)).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(claw).counters.plus1_plus1, 1);
     assert!(!activatable(&mut state).contains(&(claw, 0)));
@@ -2018,7 +2031,7 @@ fn warden_taps_three_artifacts_or_creatures_to_grow_and_scry() {
     state.objects.get_mut(sick).summoning_sick = true;
     let spare = put(&mut state, PlayerId::P0, "Hired Claw", Zone::Battlefield);
     assert!(activatable(&mut state).contains(&(warden, 0)));
-    engine::step(&mut state, Action::ActivateAbility(warden, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(warden, 0)).unwrap();
     for pick in [warden, sick, scout] {
         match next(&mut state) {
             Decision::ChooseCostTargets {
@@ -2027,7 +2040,7 @@ fn warden_taps_three_artifacts_or_creatures_to_grow_and_scry() {
                 ..
             } => {
                 assert!(candidates.contains(&pick) && candidates.contains(&spare));
-                engine::step(&mut state, Action::ChooseCostTarget(pick)).unwrap();
+                crate::issue_v1::step(&mut state, Action::ChooseCostTarget(pick)).unwrap();
             }
             other => panic!("expected a tap-cost pick, got {other:?}"),
         }
@@ -2039,7 +2052,7 @@ fn warden_taps_three_artifacts_or_creatures_to_grow_and_scry() {
             // Scry 1: keep the card on top.
             Decision::ChooseEffectTargets {
                 can_finish: true, ..
-            } => engine::step(&mut state, Action::FinishEffectSelection).unwrap(),
+            } => crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap(),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -2059,7 +2072,7 @@ fn cast_specialist(state: &mut GameState, target: ObjectId) -> ObjectId {
         match settle(state) {
             Some(Decision::ChooseTargets { legal_targets, .. }) => {
                 assert_eq!(legal_targets, vec![Target::Object(target)]);
-                engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+                crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
             }
             None => return specialist,
             Some(other) => panic!("unexpected {other:?}"),
@@ -2133,10 +2146,12 @@ fn extraction_specialist_creature_cannot_block_either() {
         next(&mut state),
         Decision::DeclareAttackers { .. }
     ));
-    engine::step(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
+    crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
     loop {
         match next(&mut state) {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             Decision::DeclareBlockers { legal_blockers, .. } => {
                 let blockers = &legal_blockers
                     .iter()
@@ -2165,9 +2180,12 @@ fn extraction_specialist_gone_before_resolution_returns_unrestricted() {
     // Resolve the creature spell, then answer the trigger's target.
     loop {
         match next(&mut state) {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             Decision::ChooseTargets { .. } => {
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(inspector))).unwrap();
+                crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(inspector)))
+                    .unwrap();
                 break;
             }
             other => panic!("unexpected {other:?}"),
@@ -2184,7 +2202,7 @@ fn extraction_specialist_gone_before_resolution_returns_unrestricted() {
 fn opponent_bolts_face(state: &mut GameState) -> ObjectId {
     let bolt = put(state, PlayerId::P1, "Lightning Bolt", Zone::Hand);
     state.players[1].mana_pool = pool(&[(ManaColor::R, 1)], 0);
-    engine::step(state, Action::Pass).unwrap();
+    crate::issue_v1::step(state, Action::Pass).unwrap();
     cast(state, bolt, &[Target::Player(PlayerId::P0)]);
     assert!(matches!(
         next(state),
@@ -2193,7 +2211,7 @@ fn opponent_bolts_face(state: &mut GameState) -> ObjectId {
             ..
         }
     ));
-    engine::step(state, Action::Pass).unwrap();
+    crate::issue_v1::step(state, Action::Pass).unwrap();
     bolt
 }
 
@@ -2215,11 +2233,11 @@ fn bolt_with_hullbreaker(state: &mut GameState) -> (ObjectId, Vec<u8>) {
 }
 
 fn choose_mode_and_target(state: &mut GameState, mode: u8, target: Target, legal: &[Target]) {
-    engine::step(state, Action::ChooseTriggerMode(mode)).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTriggerMode(mode)).unwrap();
     match next(state) {
         Decision::ChooseTargets { legal_targets, .. } => {
             assert_eq!(legal_targets, legal);
-            engine::step(state, Action::ChooseTarget(target)).unwrap();
+            crate::issue_v1::step(state, Action::ChooseTarget(target)).unwrap();
         }
         other => panic!("expected a target choice, got {other:?}"),
     }
@@ -2243,7 +2261,7 @@ fn hullbreaker_horror_has_flash_and_cannot_be_countered() {
             ..
         }
     ));
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     cast(&mut state, counterspell, &[Target::Object(horror)]);
     settled(&mut state);
     assert_eq!(state.objects.get(horror).zone, Zone::Battlefield);
@@ -2308,7 +2326,7 @@ fn hullbreaker_horror_returns_a_nonland_permanent_or_nothing() {
     // "Up to one": the last mode does nothing.
     let (_, legal_modes) = bolt_with_hullbreaker(&mut state);
     assert_eq!(legal_modes, vec![1, 2]);
-    engine::step(&mut state, Action::ChooseTriggerMode(2)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTriggerMode(2)).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(horror).zone, Zone::Battlefield);
     assert_eq!(state.players[1].life, 14);
@@ -2348,7 +2366,7 @@ fn stack_library_top(state: &mut GameState, names: &[&str]) -> Vec<ObjectId> {
 fn activate_officer(state: &mut GameState, officer: ObjectId) -> Option<Vec<Target>> {
     state.players[0].mana_pool = pool(&[(ManaColor::W, 1)], 3);
     assert!(activatable(state).contains(&(officer, 0)));
-    engine::step(state, Action::ActivateAbility(officer, 0)).unwrap();
+    crate::issue_v1::step(state, Action::ActivateAbility(officer, 0)).unwrap();
     match settle(state) {
         Some(Decision::ChooseEffectTargets {
             player: PlayerId::P0,
@@ -2394,7 +2412,7 @@ fn recruitment_officer_takes_a_cheap_creature_and_bottoms_the_rest() {
         legal,
         vec![Target::Object(inspector), Target::Object(scout)]
     );
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(scout)),
     )
@@ -2403,7 +2421,7 @@ fn recruitment_officer_takes_a_cheap_creature_and_bottoms_the_rest() {
         match decision {
             Decision::ChooseEffectTargets {
                 can_finish: true, ..
-            } => engine::step(&mut state, Action::FinishEffectSelection).unwrap(),
+            } => crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap(),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -2430,7 +2448,7 @@ fn recruitment_officer_may_take_nothing() {
     );
     let hand = state.players[0].hand.len();
     assert!(activate_officer(&mut state, officer).is_some());
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     settled(&mut state);
     assert_eq!(state.players[0].hand.len(), hand);
     assert_same_members(library_bottom(&state, 4), top);
@@ -2616,16 +2634,16 @@ fn djinn_reduces_flashback_and_thalia_increases_it() {
             castable(&mut state).contains(&spell),
             "{djinns}, {thalias}, {generic}"
         );
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(spell)).unwrap();
         loop {
             match next(&mut state) {
-                Decision::ChooseTargets { .. } => engine::step(
+                Decision::ChooseTargets { .. } => crate::issue_v1::step(
                     &mut state,
                     Action::ChooseTarget(Target::Player(PlayerId::P1)),
                 )
                 .unwrap(),
                 Decision::ChooseCostTargets { .. } => {
-                    engine::step(&mut state, Action::ChooseCostTarget(mountain)).unwrap()
+                    crate::issue_v1::step(&mut state, Action::ChooseCostTarget(mountain)).unwrap()
                 }
                 Decision::CastSpellOrPass { .. } => break,
                 other => panic!("{other:?}"),
@@ -2655,11 +2673,11 @@ fn djinn_reduction_includes_kicker_and_floors_after_thalia_tax() {
     // Printed {R} + kicker {4} + tax {1} - two Djinn = {3}{R}.
     state.players[0].mana_pool = pool(&[(ManaColor::R, 1)], 3);
     next(&mut state);
-    engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(spell)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseKicker { .. }));
-    engine::step(&mut state, Action::ChooseKicker(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseKicker(true)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -2777,7 +2795,7 @@ fn quirion_allocations_survive_source_moves_and_do_not_redistribute_illegal_shar
     move_to(&mut state, source, Zone::Graveyard);
     for recipient in [first, first, second] {
         assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
     }
     assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
     assert_eq!(
@@ -2805,7 +2823,7 @@ fn quirion_cannot_finish_a_partly_assigned_distribution() {
     state.objects.get_mut(source).counters.plus1_plus1 = 2;
     move_to(&mut state, source, Zone::Graveyard);
     next(&mut state);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
     assert!(matches!(
         next(&mut state),
         Decision::ChooseTargets {
@@ -2816,7 +2834,7 @@ fn quirion_cannot_finish_a_partly_assigned_distribution() {
     let snapshot = serde_json::to_vec(&state).unwrap();
     assert!(engine::step(&mut state, Action::FinishEffectSelection).is_err());
     assert_eq!(serde_json::to_vec(&state).unwrap(), snapshot);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(recipient).counters.plus1_plus1, 2);
 }
@@ -2825,7 +2843,7 @@ fn cast_form(state: &mut GameState, spell: ObjectId, form: u8) {
     cast(state, spell, &[]);
     if let Decision::ChooseSpellMode { legal_modes, .. } = next(state) {
         assert!(legal_modes.contains(&form));
-        engine::step(state, Action::ChooseSpellMode(form)).unwrap();
+        crate::issue_v1::step(state, Action::ChooseSpellMode(form)).unwrap();
     }
     settled(state);
 }
@@ -2890,9 +2908,9 @@ fn virtue_adventure_and_end_step_counter_then_untap_current_creatures() {
     let theirs = put(&mut state, PlayerId::P1, "Cenote Scout", Zone::Battlefield);
     state.objects.get_mut(theirs).tapped = true;
     state.step = Step::Main2;
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     next(&mut state);
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(knight).counters.plus1_plus1, 1);
     assert!(!state.objects.get(knight).tapped);
@@ -2915,9 +2933,9 @@ fn finish_current_turn(state: &mut GameState) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::DeclareAttackers { .. } => {
-                engine::step(state, Action::DeclareAttackers(Vec::new())).unwrap()
+                crate::issue_v1::step(state, Action::DeclareAttackers(Vec::new())).unwrap()
             }
             other => panic!("unexpected turn-end decision {other:?}"),
         }
@@ -3082,9 +3100,9 @@ fn seek_the_beast_expires_at_start_of_next_own_end_step_even_same_turn() {
     cast_form(&mut state, druid, 1);
     assert_eq!(state.engine.exile_play_permissions.len(), 2);
     state.step = Step::Main2;
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     next(&mut state);
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     next(&mut state);
     assert_eq!(state.step, Step::End);
     assert!(state.engine.exile_play_permissions.is_empty());
@@ -3097,9 +3115,9 @@ fn seek_the_beast_expires_at_start_of_next_own_end_step_even_same_turn() {
     finish_current_turn(&mut state);
     assert_eq!(state.engine.exile_play_permissions.len(), 2);
     state.step = Step::Main2;
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     next(&mut state);
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     next(&mut state);
     assert!(state.engine.exile_play_permissions.is_empty());
 }
@@ -3113,18 +3131,18 @@ fn floodpits_drowner_taps_stuns_then_shuffles_both_owners() {
         settle(&mut state),
         Some(Decision::ChooseTargets { .. })
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
     settled(&mut state);
     assert!(state.objects.get(target).tapped);
     assert_eq!(state.objects.get(target).counters.stun, 1);
     state.objects.get_mut(drowner).summoning_sick = false;
     state.players[0].mana_pool = pool(&[(ManaColor::U, 1)], 1);
     assert!(activatable(&mut state).contains(&(drowner, 0)));
-    engine::step(&mut state, Action::ActivateAbility(drowner, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(drowner, 0)).unwrap();
     assert!(
         matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets == vec![Target::Object(target)])
     );
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(target).zone, Zone::Library);
     assert_eq!(state.objects.get(drowner).zone, Zone::Library);
@@ -3146,9 +3164,9 @@ fn floodpits_illegal_target_counters_whole_ability_but_missing_source_does_not()
         state.objects.get_mut(target).counters.stun = 1;
         state.players[0].mana_pool = pool(&[(ManaColor::U, 1)], 1);
         activatable(&mut state);
-        engine::step(&mut state, Action::ActivateAbility(drowner, 0)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ActivateAbility(drowner, 0)).unwrap();
         next(&mut state);
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
         next(&mut state);
         if remove_counter {
             state.objects.get_mut(target).counters.stun = 0;
@@ -3239,7 +3257,7 @@ fn essence_transfers_all_counter_families_from_departed_incarnation() {
     }
     move_to(&mut state, essence, Zone::Graveyard);
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
     next(&mut state);
     move_to(&mut state, essence, Zone::Exile);
     state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
@@ -3271,17 +3289,17 @@ fn brightglass_search_is_optional_and_filters_two_revealed_cheap_permanents() {
         settle(&mut state),
         Some(Decision::ChooseEffectOption { .. })
     ));
-    engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
     assert!(
         matches!(settle(&mut state), Some(Decision::ChooseEffectTargets { legal_targets, .. }) if legal_targets == vec![Target::Object(top[1]), Target::Object(top[0])])
     );
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(top[0])),
     )
     .unwrap();
     next(&mut state);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(top[1])),
     )
@@ -3299,7 +3317,7 @@ fn brightglass_search_is_optional_and_filters_two_revealed_cheap_permanents() {
         settle(&mut state),
         Some(Decision::ChooseEffectOption { .. })
     ));
-    engine::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
     settled(&mut state);
     assert_eq!(state.players[0].library, library);
 }
@@ -3311,14 +3329,15 @@ fn tidebinder_counters_exact_ability_and_suppresses_source_only_while_it_remains
         let ginger = put(&mut state, PlayerId::P0, "Gingerbrute", Zone::Battlefield);
         state.players[0].mana_pool = pool(&[], 1);
         activatable(&mut state);
-        engine::step(&mut state, Action::ActivateAbility(ginger, 0)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ActivateAbility(ginger, 0)).unwrap();
         next(&mut state);
         let ability = state.stack.last().unwrap().v4.stack_item_id;
         let tidebinder = cast_creature(&mut state, "Tishana's Tidebinder");
         assert!(
             matches!(settle(&mut state), Some(Decision::ChooseTargets { legal_targets, can_finish: true, .. }) if legal_targets.contains(&Target::StackItem(ability)))
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::StackItem(ability))).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::StackItem(ability)))
+            .unwrap();
         next(&mut state);
         if leave_before_resolution {
             move_to(&mut state, tidebinder, Zone::Hand);
@@ -3360,7 +3379,7 @@ fn tidebinder_may_target_nothing() {
     assert!(
         matches!(settle(&mut state), Some(Decision::ChooseTargets { legal_targets, can_finish: true, .. }) if legal_targets.is_empty())
     );
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(tidebinder).zone, Zone::Battlefield);
 }
@@ -3373,7 +3392,7 @@ fn choose_creature_option(state: &mut GameState, answer: u8) {
         panic!("expected creature choice")
     };
     let index = options.iter().position(|op| matches!(op, mtg_kernel::effect::EffectOp::CreatureChoiceAnswerV1 {answer: candidate, ..} if *candidate == answer)).unwrap();
-    engine::step(state, Action::ChooseEffectOption(index as u16)).unwrap();
+    crate::issue_v1::step(state, Action::ChooseEffectOption(index as u16)).unwrap();
 }
 
 #[test]
@@ -3403,9 +3422,9 @@ fn glissa_announces_modes_and_removes_only_three_chosen_counter_kinds() {
         settle(&mut state),
         Some(Decision::ChooseTriggerMode { .. })
     ));
-    engine::step(&mut state, Action::ChooseTriggerMode(2)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTriggerMode(2)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
     for counter in [
         CounterKindV1::Stun,
         CounterKindV1::Finality,
@@ -3449,7 +3468,7 @@ fn glissa_draw_mode_loses_life_and_counter_mode_can_stop_early() {
         settle(&mut state),
         Some(Decision::ChooseTriggerMode { .. })
     ));
-    engine::step(&mut state, Action::ChooseTriggerMode(0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTriggerMode(0)).unwrap();
     settled(&mut state);
     assert_eq!(state.players[0].life, 19);
     assert_eq!(state.players[0].hand.len(), 1);
@@ -3459,9 +3478,9 @@ fn glissa_draw_mode_loses_life_and_counter_mode_can_stop_early() {
         settle(&mut state),
         Some(Decision::ChooseTriggerMode { .. })
     ));
-    engine::step(&mut state, Action::ChooseTriggerMode(2)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTriggerMode(2)).unwrap();
     next(&mut state);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(glissa))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(glissa))).unwrap();
     assert!(matches!(
         settle(&mut state),
         Some(Decision::ChooseEffectOption { .. })
@@ -3500,11 +3519,11 @@ fn frillback_payment_creates_separate_modal_trigger_and_preserves_legal_target()
     ));
     // All three modes are the eighth subset. The payment trigger has finished.
     assert!(state.stack.is_empty());
-    engine::step(&mut state, Action::ChooseTriggerMode(7)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTriggerMode(7)).unwrap();
     next(&mut state);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(artifact))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(artifact))).unwrap();
     next(&mut state);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -3542,7 +3561,7 @@ fn frillback_one_payment_limits_modes_and_decline_creates_no_reflexive_trigger()
             };
             // No artifact exists: mode1 is unavailable, but subset indices stay stable.
             assert!(engine::step(&mut state, Action::ChooseTriggerMode(4)).is_err());
-            engine::step(&mut state, Action::ChooseTriggerMode(3)).unwrap();
+            crate::issue_v1::step(&mut state, Action::ChooseTriggerMode(3)).unwrap();
         }
         settled(&mut state);
         assert_eq!(state.players[0].life, if paid == 1 { 24 } else { 20 });
@@ -3576,7 +3595,7 @@ fn zoraline_payment_targeting_and_finality_survive_source_departure() {
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
     assert_eq!(state.players[0].life, 18);
     assert!(state.stack.is_empty());
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(dead))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(dead))).unwrap();
     assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
     move_to(&mut state, source, Zone::Hand);
     state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
@@ -3620,7 +3639,7 @@ fn zoraline_triggers_once_per_attacking_bat_and_cannot_pay_unavailable_life() {
         next(&mut state),
         Decision::DeclareAttackers { .. }
     ));
-    engine::step(&mut state, Action::DeclareAttackers(vec![zoraline, bat])).unwrap();
+    crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![zoraline, bat])).unwrap();
     assert_eq!(
         state.engine.pending_triggers.len(),
         3,

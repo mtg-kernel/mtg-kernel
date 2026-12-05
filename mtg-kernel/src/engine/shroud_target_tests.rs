@@ -11,7 +11,7 @@ fn shroud_excludes_both_players_and_rechecks_real_announced_spell_readonly() {
         let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
         let creature = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
         state.players[actor.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
         assert!(
             matches!(advance_until_decision(&mut state), Decision::ChooseTargets {
             legal_targets, ..
@@ -47,7 +47,11 @@ fn shroud_excludes_both_players_and_rechecks_real_announced_spell_readonly() {
         let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
         for branch in [&mut state, &mut restored] {
             let before = serde_json::to_vec(branch).unwrap();
-            assert!(step(branch, Action::ChooseTarget(Target::Object(creature))).is_err());
+            assert!(issue_and_step_for_test(
+                branch,
+                Action::ChooseTarget(Target::Object(creature))
+            )
+            .is_err());
             assert!(crate::rl::observe_v1(branch, actor, 0).is_err());
             assert!(crate::rl::observe_v2(
                 branch,
@@ -58,7 +62,7 @@ fn shroud_excludes_both_players_and_rechecks_real_announced_spell_readonly() {
             .is_err());
             assert_eq!(serde_json::to_vec(branch).unwrap(), before);
             // Choosing the genuine player recipient still completes the cast.
-            step(
+            issue_and_step_for_test(
                 branch,
                 Action::ChooseTarget(Target::Player(actor.opponent())),
             )

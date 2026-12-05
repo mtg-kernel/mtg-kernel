@@ -11,6 +11,8 @@ use crate::effect::{EffectObjectBinding, EffectOp};
 use crate::event::{CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::state::{GameState, StackItem, StackItemKind, StackTargetContractV4, Target, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 pub(crate) fn recipe() -> EffectOp {
@@ -247,7 +249,8 @@ pub(crate) fn emit(state: &mut GameState, value: JournalV50) -> u64 {
         .event_history
         .push(CommittedEvent::FakeJournalV50 {
             journal: Box::new(value),
-        });
+        })
+        .defer_crossing_v1();
     index
 }
 fn selected_item(state: &GameState, item: &StackItem) -> bool {

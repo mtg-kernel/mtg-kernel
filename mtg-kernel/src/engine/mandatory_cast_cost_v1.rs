@@ -2,6 +2,8 @@
 //! No optional payment or alternative printed-cost semantics are introduced.
 use super::*;
 use crate::event_history_v1::EventKindV1;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 pub(super) const SACRIFICE: &[CostComponent] = &[CostComponent::SacrificeControlled {
@@ -114,6 +116,9 @@ pub(super) fn branches(state: &GameState, pending: &PendingCast) -> Vec<bool> {
                 state,
                 &[],
                 Some(*branch),
+                // A sacrifice-or-mana cost is no printed object cost, so this
+                // quote forms no compound cost and runs no preview.
+                &crate::step_bound_v1::PreviewMeterV1::detached(),
             )
             .is_some()
         })
@@ -277,7 +282,8 @@ pub(super) fn record_paid(state: &mut GameState, source: StackSourceContractV4) 
                         .expect("validated finalized mandatory cast retains its actual row")
                         .clone(),
                 ),
-            });
+            })
+            .defer_crossing_v1();
     }
 }
 pub(super) fn validate_finalized(
@@ -421,7 +427,8 @@ pub(super) fn record_input(
         .push(CommittedEvent::MandatoryCastPaymentInputV1 {
             pending: Box::new(pending.clone()),
             item: Box::new(original),
-        });
+        })
+        .defer_crossing_v1();
     Some((index, stack_item_id))
 }
 
@@ -679,7 +686,7 @@ mod tests {
             let mut state = ready_state_for(actor);
             let source = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
             state.players[actor.index()].mana_pool[3] = 1;
-            step(&mut state, Action::CastSpell(source)).unwrap();
+            issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
             assert!(matches!(
                 advance_until_decision(&mut state),
                 Decision::ChooseTargets { .. }
@@ -694,7 +701,7 @@ mod tests {
                 creature: None,
             });
             let before = serde_json::to_vec(&state).unwrap();
-            assert!(step(
+            assert!(issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(Target::Player(actor.opponent()))
             )

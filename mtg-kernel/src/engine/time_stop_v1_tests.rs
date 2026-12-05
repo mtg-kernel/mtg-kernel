@@ -2,6 +2,8 @@
 //! explicitly labelled below are native primitives, not invented paid spells.
 use super::*;
 use crate::policy_observation_v6::tests::put;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 fn id(name: &str) -> u16 {
     card_def::card_id_by_name(name).unwrap()
@@ -161,6 +163,76 @@ fn refuses(mut state: GameState) {
 }
 
 #[test]
+fn step_bound_preserves_an_overrun_in_the_staged_time_stop_transaction() {
+    use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+
+    let player = PlayerId::P0;
+    let mut state = ready(player);
+    let source = cast(&mut state, player, "Time Stop", &[], 6);
+    for _ in 0..2 {
+        let decision = next(&mut state);
+        pass(&mut state, decision);
+    }
+    let item = state.stack.last().unwrap().clone();
+    assert_eq!(item.source, source);
+    state.engine.event_history.take_step_budget_v1();
+
+    let mut ordinary = state.clone();
+    begin(&mut ordinary, &item).unwrap();
+    assert_eq!(ordinary.objects.get(source).zone, Zone::Exile);
+    assert!(ordinary.engine.halted.is_none());
+    assert!(matches!(
+        ordinary.engine.event_history.last(),
+        Some(CommittedEvent::TimeStopJournalV1 { .. })
+    ));
+    let steps_with_journal = steps_since_decision_v1(&ordinary);
+    assert!((2..STEP_BOUND_V1).contains(&steps_with_journal));
+    let mut allowed = state.clone();
+    for _ in 0..(STEP_BOUND_V1 - steps_with_journal) {
+        allowed
+            .engine
+            .event_history
+            .note_step_v1()
+            .defer_crossing_v1();
+    }
+    let mut journal_overrun = allowed.clone();
+    begin(&mut allowed, &item).unwrap();
+    assert_eq!(steps_since_decision_v1(&allowed), STEP_BOUND_V1);
+    assert_eq!(allowed, ordinary);
+
+    // Disposal fits. The journal is the only step past the bound, and its
+    // source is the resolving spell even though the staged stack is empty.
+    journal_overrun
+        .engine
+        .event_history
+        .note_step_v1()
+        .defer_crossing_v1();
+    begin(&mut journal_overrun, &item).unwrap();
+    assert_eq!(steps_since_decision_v1(&journal_overrun), STEP_BOUND_V1 + 1);
+    assert_eq!(
+        journal_overrun.engine.event_history,
+        state.engine.event_history
+    );
+    let expected = Decision::Halted {
+        mechanic: UnsupportedMechanic::StepBoundExceeded,
+        source,
+    };
+    assert_eq!(advance_until_decision(&mut journal_overrun), expected);
+
+    for _ in 0..STEP_BOUND_V1 {
+        state
+            .engine
+            .event_history
+            .note_step_v1()
+            .defer_crossing_v1();
+    }
+    begin(&mut state, &item).unwrap();
+    assert_eq!(state.objects.get(source).zone, Zone::Stack);
+    assert!(steps_since_decision_v1(&state) > STEP_BOUND_V1);
+    assert_eq!(advance_until_decision(&mut state), expected);
+}
+
+#[test]
 fn paid_stack_exile_skips_end_step_and_preserves_exact_restore_both_seats() {
     for player in [PlayerId::P0, PlayerId::P1] {
         let mut state = ready(player);
@@ -310,7 +382,11 @@ fn paid_cleanup_discard_precedes_damage_and_duration_expiration_both_seats() {
             .find(|e| matches!(e, CommittedEvent::TimeStopJournalV1 { .. }))
             .unwrap()
             .clone();
-        duplicated.engine.event_history.push(saved);
+        duplicated
+            .engine
+            .event_history
+            .push(saved)
+            .defer_crossing_v1();
         refuses(duplicated);
         let mut phase = before.clone();
         phase.engine.time_stop_v1.0.as_mut().unwrap().phase = PhaseV1::Expiration;
@@ -660,7 +736,8 @@ fn paid_heartfire_disposal_cannot_gain_a_second_finished_or_live_outcome_both_se
                     .event_history
                     .push(CommittedEvent::SourcePowerActivationFinishedV1 {
                         stack_item_id: original.v4.stack_item_id,
-                    });
+                    })
+                    .defer_crossing_v1();
             } else {
                 forged.stack.push(original.clone());
             }
@@ -670,5 +747,73 @@ fn paid_heartfire_disposal_cannot_gain_a_second_finished_or_live_outcome_both_se
             assert_eq!(serde_json::to_vec(&forged).unwrap(), bytes);
             assert!(crate::source_power_activation_v1::validate_state(&restore(&forged)).is_err());
         }
+    }
+}
+
+/// The crossing sweep through an end-turn resolution with a cleanup
+/// discard, its expiration and the turn that follows: every charge of each
+/// interval, made the crossing, ends that interval there.
+#[test]
+fn step_bound_every_charge_through_an_end_turn_ends_its_interval_at_the_crossing() {
+    let mut swept = 0;
+    let mut late = Vec::new();
+    crate::step_bound_v1::unmetered_reconstructions_v1::take();
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready(player);
+        for _ in 0..9 {
+            put(&mut state, player, "Island", Zone::Hand);
+        }
+        cast(&mut state, player, "Time Stop", &[], 6);
+        for seed in 0..2 {
+            let (count, found) = crate::step_bound_v1::sweep_v1::sweep(state.clone(), 30, seed);
+            swept += count;
+            late.extend(found);
+        }
+    }
+    assert!(swept > 50, "{swept}");
+    // The end-turn journal validation's replays are charged to the interval
+    // (`step_bound_v1::validate_metered_v1`), so a crossing inside one ends
+    // the interval at that charge like any other: no interval ends early (a
+    // replay on its own budget used to stop first) and none runs on.
+    let unmetered = crate::step_bound_v1::unmetered_reconstructions_v1::take();
+    let (early, late): (Vec<_>, Vec<_>) = late
+        .into_iter()
+        .partition(|work| work.ended_at < work.crossing_charge);
+    assert!(
+        late.is_empty() && early.is_empty(),
+        "{} late, {} ended early: {:?} {:?}",
+        late.len(),
+        early.len(),
+        late.iter().take(3).collect::<Vec<_>>(),
+        early.iter().take(3).collect::<Vec<_>>()
+    );
+    assert!(
+        unmetered.is_empty(),
+        "unmetered reconstructions: {unmetered:?}"
+    );
+}
+
+/// T17 row 19: the end-turn journal validation the driver runs replays each
+/// saved operation inside its own interval. Under a bound its first replay
+/// (the disposal) charge crosses, and the call halts there with the bound halt
+/// and that operation's own source, the Time Stop (a replay on its own budget
+/// used to stop first and refuse the world).
+#[test]
+fn step_bound_time_stop_journal_replays_are_charged_to_the_interval_both_seats() {
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready(player);
+        let time_stop = cast(&mut state, player, "Time Stop", &[], 6);
+        end_turn(&mut state);
+        let mut bounded = state.clone();
+        let halted =
+            crate::step_bound_v1::with_bound_v1(0, || advance_until_decision(&mut bounded));
+        assert_eq!(
+            halted,
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                source: time_stop,
+            }
+        );
+        assert!(!matches!(next(&mut state), Decision::Halted { .. }));
     }
 }

@@ -34,7 +34,7 @@ fn quiet(state: &mut GameState, decision: Decision) {
         }
         other => panic!("unexpected choice while settling Alesha fixture: {other:?}"),
     };
-    engine::step(state, action).unwrap();
+    engine::issue_and_step_for_test(state, action).unwrap();
     assert!(state.engine.halted.is_none());
 }
 
@@ -80,13 +80,14 @@ fn announce_paid_cast(
     assert!(
         matches!(cast_decision,Decision::CastSpellOrPass{castable_spells,..}if castable_spells.contains(&spell))
     );
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
     if let Some(target) = target {
         let decision = engine::advance_until_decision(state);
         assert!(
             matches!(decision,Decision::ChooseTargets{legal_targets,..}if legal_targets.contains(&Target::Object(target)))
         );
-        engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
     }
     let decision = engine::advance_until_decision(state);
     assert!(matches!(decision, Decision::CastSpellOrPass { player, .. } if player == actor));
@@ -109,12 +110,12 @@ fn paid_cast(state: &mut GameState, actor: PlayerId, spell: ObjectId, target: Op
 fn resolve_top_spell(state: &mut GameState, first_priority: PlayerId, active_player: PlayerId) {
     let first = engine::advance_until_decision(state);
     assert!(matches!(first, Decision::CastSpellOrPass { player, .. } if player == first_priority));
-    engine::step(state, Action::Pass).unwrap();
+    engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     let second = engine::advance_until_decision(state);
     assert!(
         matches!(second, Decision::CastSpellOrPass { player, .. } if player == first_priority.opponent())
     );
-    engine::step(state, Action::Pass).unwrap();
+    engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     let next = engine::advance_until_decision(state);
     assert!(matches!(next, Decision::CastSpellOrPass { player, .. } if player == active_player));
     assert!(state.engine.halted.is_none());
@@ -160,7 +161,8 @@ fn paid_alesha_attack_counter_enables_mv_three_raid_return_after_restore_both_se
         let nighthawk_generation = state.objects.get(nighthawk).zone_change_count;
 
         reach_next_actor_attack(&mut state, actor, initial_turn);
-        engine::step(&mut state, Action::DeclareAttackers(vec![alesha])).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![alesha]))
+            .unwrap();
         settle(&mut state);
         assert_eq!(state.objects.get(alesha).counters.plus1_plus1, 1);
         assert_eq!(engine::effective_power(&state, alesha), 3);
@@ -183,8 +185,8 @@ fn paid_alesha_attack_counter_enables_mv_three_raid_return_after_restore_both_se
         let frozen_prompt = serde_json::to_vec(&state).unwrap();
         let mut replay: GameState = serde_json::from_slice(&frozen_prompt).unwrap();
         let action = Action::ChooseTarget(Target::Object(nighthawk));
-        engine::step(&mut state, action.clone()).unwrap();
-        engine::step(&mut replay, action).unwrap();
+        engine::issue_and_step_for_test(&mut state, action.clone()).unwrap();
+        engine::issue_and_step_for_test(&mut replay, action).unwrap();
         let mut shrink_state = state.clone();
         let mut reentry_state = state.clone();
 
@@ -274,7 +276,8 @@ fn paid_raid_uses_original_source_lki_after_its_own_death_return_both_seats() {
         for expected_counters in 1..=3 {
             reach_next_actor_attack(&mut state, actor, previous_turn);
             previous_turn = state.turn;
-            engine::step(&mut state, Action::DeclareAttackers(vec![alesha])).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![alesha]))
+                .unwrap();
             settle(&mut state);
             assert_eq!(
                 state.objects.get(alesha).counters.plus1_plus1,
@@ -289,7 +292,11 @@ fn paid_raid_uses_original_source_lki_after_its_own_death_return_both_seats() {
             if matches!(&decision, Decision::ChooseTargets { player, legal_targets, .. }
                 if *player == actor && legal_targets.contains(&Target::Object(trainer)))
             {
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(trainer))).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut state,
+                    Action::ChooseTarget(Target::Object(trainer)),
+                )
+                .unwrap();
                 chose_raid_target = true;
                 break;
             }
@@ -418,14 +425,17 @@ fn announced_raid(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
         matches!(engine::advance_until_decision(&mut state),Decision::ChooseTargets { player, legal_targets, .. } if player==actor && legal_targets.contains(&Target::Object(target)))
     );
     let mandatory = serde_json::to_vec(&state).unwrap();
-    assert!(engine::step(&mut state, Action::FinishEffectSelection).is_err());
+    assert!(engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection).is_err());
     assert_eq!(serde_json::to_vec(&state).unwrap(), mandatory);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+        .unwrap();
     assert!(
         matches!(engine::advance_until_decision(&mut state),Decision::CastSpellOrPass { player, .. } if player==actor)
     );
     let response_window = serde_json::to_vec(&state).unwrap();
-    assert!(engine::step(&mut state, Action::ChooseEffectBoolean(false)).is_err());
+    assert!(
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectBoolean(false)).is_err()
+    );
     assert_eq!(serde_json::to_vec(&state).unwrap(), response_window);
     assert!(state
         .stack
@@ -492,11 +502,11 @@ fn paid_raid_costless_accept_decline_pending_and_answered_restore_keep_exact_tar
     for actor in [PlayerId::P0, PlayerId::P1] {
         let (mut state, source, target) = announced_raid(actor);
         // Mandatory target is already on a public root, followed by both players' response windows.
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state),Decision::CastSpellOrPass { player, .. } if player==actor.opponent())
         );
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         reach_optional(&mut state, actor, source);
         assert_eq!(state.objects.get(target).zone, Zone::Graveyard);
         assert_eq!(
@@ -508,7 +518,8 @@ fn paid_raid_costless_accept_decline_pending_and_answered_restore_keep_exact_tar
         let pools = [state.players[0].mana_pool, state.players[1].mana_pool];
         for accept in [false, true] {
             let mut live: GameState = serde_json::from_slice(&pending_bytes).unwrap();
-            engine::step(&mut live, Action::ChooseEffectBoolean(accept)).unwrap();
+            engine::issue_and_step_for_test(&mut live, Action::ChooseEffectBoolean(accept))
+                .unwrap();
             assert_eq!(
                 live.objects.get(target).zone,
                 Zone::Graveyard,
@@ -597,7 +608,7 @@ fn paid_raid_forged_boolean_context_stage_and_public_clone_paths_refuse_readonly
         .is_err());
         assert!(effect::resume_resumable_resolution(&mut public).is_err());
         assert_eq!(serde_json::to_vec(&public).unwrap(), before);
-        engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
         let mut bad = state.clone();
         bad.engine
             .pending_effect
@@ -679,7 +690,7 @@ fn paid_flash_control_response_keeps_original_alesha_optional_chooser_and_physic
         let bytes = serde_json::to_vec(&state).unwrap();
         let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
         for branch in [&mut state, &mut restored] {
-            engine::step(branch, Action::ChooseEffectBoolean(true)).unwrap();
+            engine::issue_and_step_for_test(branch, Action::ChooseEffectBoolean(true)).unwrap();
             settle(branch);
             assert_eq!(branch.objects.get(target).zone, Zone::Battlefield);
             assert_eq!(branch.objects.get(target).owner, actor);

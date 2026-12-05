@@ -258,7 +258,7 @@ fn note_deaths(state: &mut GameState, events: &[CommittedEvent]) {
 // ---- Statics: Phyrexian Processor and its Minions -----------------------------------
 
 /// The Phyrexian Processor that has just entered and has not paid its life.
-fn processor_needing_payment(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn processor_needing_payment(state: &GameState) -> Option<ObjectId> {
     let p3f = read_state(state);
     battlefield(state).find(|&object| {
         let live = state.objects.get(object);

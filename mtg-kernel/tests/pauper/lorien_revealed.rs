@@ -117,7 +117,7 @@ fn ready_inline_search(names: &[&str], seed: u64) -> (GameState, ObjectId, Vec<O
     // give the same substring a legitimate, unrelated reason to appear.
     put_object(&mut state, PlayerId::P0, "Mountain", Zone::Battlefield);
     let lorien = put_object(&mut state, PlayerId::P0, "Lorien Revealed", Zone::Hand);
-    engine::step(&mut state, Action::ActivateAbility(lorien, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(lorien, 0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -125,7 +125,7 @@ fn ready_inline_search(names: &[&str], seed: u64) -> (GameState, ObjectId, Vec<O
             ..
         }
     ));
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -133,7 +133,7 @@ fn ready_inline_search(names: &[&str], seed: u64) -> (GameState, ObjectId, Vec<O
             ..
         }
     ));
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     (state, lorien, library)
 }
 
@@ -215,7 +215,7 @@ fn activation_stages_then_pays_mana_discards_source_and_uses_the_stack() {
     let lorien = put_object(&mut state, PlayerId::P0, "Lorien Revealed", Zone::Hand);
 
     let before = state.clone();
-    engine::step(&mut state, Action::ActivateAbility(lorien, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(lorien, 0)).unwrap();
     assert_eq!(
         state.players, before.players,
         "the action only stages activation"
@@ -338,7 +338,7 @@ fn generated_typecycling_resolves_select_and_finish_end_to_end() {
         ActionSemanticV1::Pass { .. }
     ));
 
-    engine::step(&mut state, Action::ActivateAbility(lorien, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(lorien, 0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -357,7 +357,7 @@ fn generated_typecycling_resolves_select_and_finish_end_to_end() {
         }) if *source == lorien
     ));
 
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -365,7 +365,7 @@ fn generated_typecycling_resolves_select_and_finish_end_to_end() {
             ..
         }
     ));
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     let search = engine::advance_until_decision(&mut state);
     assert!(matches!(search, Decision::ChooseEffectTargets { .. }));
     let search_actions = action_candidates(&state, &search);
@@ -395,7 +395,7 @@ fn generated_typecycling_resolves_select_and_finish_end_to_end() {
 
     let mut finish = state.clone();
     let selected = original_library[2];
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(selected)),
     )
@@ -424,7 +424,7 @@ fn generated_typecycling_resolves_select_and_finish_end_to_end() {
     assert!(state.stack.is_empty());
     assert!(state.engine.pending_effect.is_none());
 
-    engine::step(&mut finish, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut finish, Action::FinishEffectSelection).unwrap();
     let expected_finished_library = reference_shuffle(
         original_library,
         *finish.legacy_rng().expect("legacy state"),
@@ -479,6 +479,39 @@ fn typecycling_is_hand_only_instant_speed_and_casting_stays_sorcery_speed() {
         kicked: false,
         v4: StackStateV4::default(),
     });
+    // The driver issues this step's decisions: the defending player declares
+    // no blocks and the active player passes, until the Lorien's owner holds
+    // priority with the trigger still on the stack, where typecycling is
+    // offered and casting is not.
+    let mut decision = engine::advance_until_decision(&mut instant);
+    for _ in 0..4 {
+        let action = match &decision {
+            Decision::DeclareBlockers {
+                player: PlayerId::P0,
+                ..
+            } => Action::DeclareBlockers(Vec::new()),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P1,
+                ..
+            } => Action::Pass,
+            _ => break,
+        };
+        engine::step(&mut instant, action).unwrap();
+        decision = engine::advance_until_decision(&mut instant);
+    }
+    assert!(
+        matches!(
+            &decision,
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                activatable_abilities,
+                castable_spells,
+                ..
+            } if activatable_abilities.contains(&(lorien, 0)) && !castable_spells.contains(&lorien)
+        ),
+        "{decision:?}"
+    );
+    assert!(!instant.stack.is_empty());
     assert!(engine::step(&mut instant, Action::CastSpell(lorien)).is_err());
     engine::step(&mut instant, Action::ActivateAbility(lorien, 0)).unwrap();
     assert!(instant.engine.pending_activation.is_some());
@@ -627,7 +660,7 @@ fn choose_moves_then_reveals_then_deterministically_shuffles_remaining_library()
     let selected = library[2];
     assert!(matches!(decision, Decision::ChooseEffectTargets { .. }));
     let before_answer = state.clone();
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(selected)),
     )
@@ -688,7 +721,7 @@ fn finish_with_matches_and_zero_match_or_empty_library_all_still_shuffle() {
     );
     engine::advance_until_decision(&mut finish);
     let expected = reference_shuffle(library.clone(), *finish.legacy_rng().expect("legacy state"));
-    engine::step(&mut finish, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut finish, Action::FinishEffectSelection).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut finish),
         Decision::CastSpellOrPass { .. }
@@ -770,7 +803,7 @@ fn finish_with_matches_and_zero_match_or_empty_library_all_still_shuffle() {
         "hidden match existence must not perturb the nonchooser projection hash"
     );
 
-    engine::step(&mut no_match, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut no_match, Action::FinishEffectSelection).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut no_match),
         Decision::CastSpellOrPass { .. }
@@ -795,7 +828,7 @@ fn finish_with_matches_and_zero_match_or_empty_library_all_still_shuffle() {
         empty_actions[0].record.semantic,
         ActionSemanticV1::FinishEffectSelection { .. }
     ));
-    engine::step(&mut empty, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut empty, Action::FinishEffectSelection).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut empty),
         Decision::CastSpellOrPass { .. }
@@ -871,7 +904,7 @@ fn stale_search_prompt_and_completion_frame_fail_closed_before_any_mutation() {
         _ => panic!("search decision"),
     };
     let mut frame = base;
-    engine::step(&mut frame, Action::ChooseEffectTarget(selected)).unwrap();
+    crate::issue_v1::step(&mut frame, Action::ChooseEffectTarget(selected)).unwrap();
     let mut frame_filter = frame.clone();
     let EffectFrame::SearchLibraryToHand { filter, .. } = frame_filter
         .engine
@@ -909,7 +942,7 @@ fn stale_pending_activation_halts_before_mana_discard_or_stack_mutation() {
     let mut state = ready_main(&["Island"], 0x4c4f_5249_454e_0008);
     let island = put_object(&mut state, PlayerId::P0, "Island", Zone::Battlefield);
     let lorien = put_object(&mut state, PlayerId::P0, "Lorien Revealed", Zone::Hand);
-    engine::step(&mut state, Action::ActivateAbility(lorien, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(lorien, 0)).unwrap();
     state
         .engine
         .pending_activation
@@ -940,7 +973,7 @@ fn interactive_activation_cannot_self_authenticate_a_restored_payment() {
     let source = put_object(&mut state, PlayerId::P0, "Masked Meower", Zone::Battlefield);
     let decoy = put_object(&mut state, PlayerId::P0, "Mountain", Zone::Hand);
     put_object(&mut state, PlayerId::P0, "Fiery Temper", Zone::Hand);
-    engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
     state
         .engine
         .pending_activation
@@ -969,7 +1002,7 @@ fn activation_discard_cross_slot_mismatch_halts_before_any_payment_mutation() {
     let source = put_object(&mut state, PlayerId::P0, "Masked Meower", Zone::Battlefield);
     let first = put_object(&mut state, PlayerId::P0, "Mountain", Zone::Hand);
     let second = put_object(&mut state, PlayerId::P0, "Fiery Temper", Zone::Hand);
-    engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::Discard {
@@ -1001,7 +1034,7 @@ fn diagnostic_hash_covers_pending_activation_and_discard_binding() {
     let source = put_object(&mut state, PlayerId::P0, "Masked Meower", Zone::Battlefield);
     put_object(&mut state, PlayerId::P0, "Mountain", Zone::Hand);
     put_object(&mut state, PlayerId::P0, "Fiery Temper", Zone::Hand);
-    engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::Discard {
@@ -1055,7 +1088,7 @@ fn countered_cycling_item_keeps_paid_costs_and_registered_spell_draws_three() {
     let library = cycling.players[0].library.clone();
     let island = put_object(&mut cycling, PlayerId::P0, "Island", Zone::Battlefield);
     let lorien = put_object(&mut cycling, PlayerId::P0, "Lorien Revealed", Zone::Hand);
-    engine::step(&mut cycling, Action::ActivateAbility(lorien, 0)).unwrap();
+    crate::issue_v1::step(&mut cycling, Action::ActivateAbility(lorien, 0)).unwrap();
     engine::advance_until_decision(&mut cycling);
     let rng = *cycling.legacy_rng().expect("legacy state");
     let removed = cycling
@@ -1086,7 +1119,7 @@ fn countered_cycling_item_keeps_paid_costs_and_registered_spell_draws_three() {
         put_object(&mut spell, PlayerId::P0, "Island", Zone::Battlefield);
     }
     let lorien_spell = put_object(&mut spell, PlayerId::P0, "Lorien Revealed", Zone::Hand);
-    engine::step(&mut spell, Action::CastSpell(lorien_spell)).unwrap();
+    crate::issue_v1::step(&mut spell, Action::CastSpell(lorien_spell)).unwrap();
     let hand_before = spell.players[0].hand.len();
     for _ in 0..12 {
         let decision = engine::advance_until_decision(&mut spell);
@@ -1094,7 +1127,9 @@ fn countered_cycling_item_keeps_paid_costs_and_registered_spell_draws_three() {
             break;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut spell, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut spell, Action::Pass).unwrap()
+            }
             other => panic!("unexpected Lorien spell decision: {other:?}"),
         }
     }
@@ -1139,7 +1174,7 @@ fn a_normally_countered_lorien_spell_draws_nothing() {
     let counterspell = put_object(&mut state, PlayerId::P1, "Counterspell", Zone::Hand);
     let library_before = state.players[0].library.clone();
 
-    engine::step(&mut state, Action::CastSpell(lorien)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(lorien)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -1147,7 +1182,7 @@ fn a_normally_countered_lorien_spell_draws_nothing() {
             ..
         }
     ));
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -1155,7 +1190,7 @@ fn a_normally_countered_lorien_spell_draws_nothing() {
             ..
         }
     ));
-    engine::step(&mut state, Action::CastSpell(counterspell)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(counterspell)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets {
@@ -1164,7 +1199,7 @@ fn a_normally_countered_lorien_spell_draws_nothing() {
             ..
         } if legal_targets.contains(&Target::Object(lorien))
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(lorien))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(lorien))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -1172,7 +1207,7 @@ fn a_normally_countered_lorien_spell_draws_nothing() {
             ..
         }
     ));
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -1180,7 +1215,7 @@ fn a_normally_countered_lorien_spell_draws_nothing() {
             ..
         }
     ));
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -1231,7 +1266,7 @@ fn v2_search_commits_the_derived_substream_shuffle_at_the_frame() {
         Decision::ChooseEffectTargets { .. }
     ));
     let selected = library[2];
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(selected)),
     )
@@ -1348,7 +1383,7 @@ fn v2_finish_with_zero_matches_still_consumes_one_ordinal() {
             ..
         } if legal_targets.is_empty()
     ));
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     assert_eq!(
         state
             .environment_randomization_v2()
@@ -1403,7 +1438,7 @@ fn v2_answered_search_frame_survives_serde_round_trip_and_replays_identically() 
         Decision::ChooseEffectTargets { .. }
     ));
     let selected = library[2];
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(selected)),
     )
@@ -1452,7 +1487,7 @@ fn v2_answered_search_with_live_noncandidate_selected_halts_without_any_mutation
                 && !legal_targets.contains(&Target::Object(mountain))
     ));
     let selected = library[2];
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(selected)),
     )
@@ -1588,7 +1623,7 @@ fn v2_answered_search_frame_restored_at_max_preflights_before_move_or_reveal() {
         Decision::ChooseEffectTargets { .. }
     ));
     let selected = library[2];
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(selected)),
     )

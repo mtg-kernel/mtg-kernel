@@ -792,7 +792,8 @@ fn manufactured_closed_boundary_cannot_skip_genuine_accepted_cost() {
             closed.pending = None;
             bad.engine.pending_effect = None;
             bad.stack.retain(|i| i.v4.stack_item_id != id);
-            bad.engine
+            let _ = bad
+                .engine
                 .event_history
                 .push(CommittedEvent::VampireGourmandResolutionBoundaryV1 { receipt: closed });
             assert_eq!(
@@ -866,7 +867,7 @@ fn actual_paid_and_declined_operations_restore_and_reject_missing_draw_or_replay
                             })
                             .unwrap()
                             .clone();
-                        bad.engine.event_history.push(operation);
+                        let _ = bad.engine.event_history.push(operation);
                     }
                     _ if paid => {
                         let CommittedEvent::VampireGourmandCostOperationV2 { operation } = bad
@@ -934,12 +935,13 @@ fn installed_genuine_rule_requires_actual_cleanup_expiry_and_cannot_resurrect() 
                 1 => bad.engine.until_end_of_turn.push(marker.clone()),
                 _ => {
                     bad.engine.until_end_of_turn.retain(|e| *e != marker);
-                    bad.engine
-                        .event_history
-                        .push(CommittedEvent::VampireGourmandExpiredV2 {
-                            operation_history_index: operation,
-                            cleanup_history_index: operation,
-                        });
+                    let _ =
+                        bad.engine
+                            .event_history
+                            .push(CommittedEvent::VampireGourmandExpiredV2 {
+                                operation_history_index: operation,
+                                cleanup_history_index: operation,
+                            });
                 }
             }
             refused_cost_state(&bad);
@@ -983,7 +985,7 @@ fn installed_genuine_rule_requires_actual_cleanup_expiry_and_cannot_resurrect() 
                         .find(|e| matches!(e, CommittedEvent::VampireGourmandExpiredV2 { .. }))
                         .unwrap()
                         .clone();
-                    bad.engine.event_history.push(expired);
+                    let _ = bad.engine.event_history.push(expired);
                 }
             }
             refused_cost_state(&bad);

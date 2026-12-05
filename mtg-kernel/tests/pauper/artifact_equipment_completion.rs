@@ -91,7 +91,7 @@ fn resolve_until_idle(state: &mut GameState) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving: {other:?}"),
         }
     }
@@ -102,7 +102,7 @@ fn pass_until_halted(state: &mut GameState) -> (UnsupportedMechanic, ObjectId) {
     for _ in 0..8 {
         match engine::advance_until_decision(state) {
             Decision::Halted { mechanic, source } => return (mechanic, source),
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision before fail-closed halt: {other:?}"),
         }
     }
@@ -282,7 +282,7 @@ fn equipment_activation_reattaches_and_stale_source_contract_fails_closed() {
     let second = put_object(&mut state, PlayerId::P0, "Guttersnipe", Zone::Battlefield);
 
     add_generic_mana(&mut state, 3);
-    engine::step(&mut state, Action::ActivateAbility(rod, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(rod, 0)).unwrap();
     let choose = engine::advance_until_decision(&mut state);
     assert!(matches!(
         choose,
@@ -290,15 +290,15 @@ fn equipment_activation_reattaches_and_stale_source_contract_fails_closed() {
             if legal_targets.contains(&Target::Object(first))
                 && legal_targets.contains(&Target::Object(second))
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(first))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(first))).unwrap();
     resolve_until_idle(&mut state);
     assert_eq!(state.objects.get(rod).v4.attached_to.unwrap().object, first);
     assert_eq!(state.objects.get(first).attachments, vec![rod]);
 
     add_generic_mana(&mut state, 3);
-    engine::step(&mut state, Action::ActivateAbility(rod, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(rod, 0)).unwrap();
     engine::advance_until_decision(&mut state);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(second))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(second))).unwrap();
     engine::advance_until_decision(&mut state);
     let item = state
         .stack
@@ -417,7 +417,7 @@ fn cryogen_relic_draws_twice_and_stuns_only_an_optional_tapped_creature() {
 
     state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
     add_generic_mana(&mut state, 1);
-    engine::step(&mut state, Action::ActivateAbility(relic, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(relic, 0)).unwrap();
     let choice = engine::advance_until_decision(&mut state);
     assert!(
         matches!(
@@ -431,7 +431,7 @@ fn cryogen_relic_draws_twice_and_stuns_only_an_optional_tapped_creature() {
         ),
         "unexpected Cryogen target decision: {choice:?}"
     );
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(tapped)),
     )
@@ -454,7 +454,7 @@ fn cryogen_relic_draws_twice_and_stuns_only_an_optional_tapped_creature() {
     );
     optional.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
     add_generic_mana(&mut optional, 1);
-    engine::step(&mut optional, Action::ActivateAbility(relic, 0)).unwrap();
+    crate::issue_v1::step(&mut optional, Action::ActivateAbility(relic, 0)).unwrap();
     match engine::advance_until_decision(&mut optional) {
         Decision::ChooseEffectTargets {
             can_finish: true,
@@ -462,7 +462,7 @@ fn cryogen_relic_draws_twice_and_stuns_only_an_optional_tapped_creature() {
             ..
         } => {
             assert!(legal_targets.is_empty());
-            engine::step(&mut optional, Action::FinishEffectSelection).unwrap();
+            crate::issue_v1::step(&mut optional, Action::FinishEffectSelection).unwrap();
         }
         Decision::CastSpellOrPass { .. } => {}
         other => panic!("unexpected optional Cryogen decision: {other:?}"),
@@ -478,7 +478,7 @@ fn gorilla_shaman_binds_double_x_to_noncreature_artifact_mana_value() {
     let furnace = put_object(&mut zero, PlayerId::P1, "Great Furnace", Zone::Battlefield);
     let artifact_creature = put_object(&mut zero, PlayerId::P1, "Myr Enforcer", Zone::Battlefield);
     add_generic_mana(&mut zero, 1);
-    engine::step(&mut zero, Action::ActivateAbility(gorilla, 0)).unwrap();
+    crate::issue_v1::step(&mut zero, Action::ActivateAbility(gorilla, 0)).unwrap();
     let choice = engine::advance_until_decision(&mut zero);
     assert!(matches!(
         choice,
@@ -486,7 +486,7 @@ fn gorilla_shaman_binds_double_x_to_noncreature_artifact_mana_value() {
             if legal_targets.contains(&Target::Object(furnace))
                 && !legal_targets.contains(&Target::Object(artifact_creature))
     ));
-    engine::step(&mut zero, Action::ChooseTarget(Target::Object(furnace))).unwrap();
+    crate::issue_v1::step(&mut zero, Action::ChooseTarget(Target::Object(furnace))).unwrap();
     engine::advance_until_decision(&mut zero);
     assert_eq!(zero.stack.last().unwrap().v4.x_value, 0);
     resolve_until_idle(&mut zero);
@@ -503,9 +503,9 @@ fn gorilla_shaman_binds_double_x_to_noncreature_artifact_mana_value() {
     add_generic_mana(&mut two, 4);
     assert!(engine::step(&mut two, Action::ActivateAbility(gorilla, 0)).is_err());
     add_generic_mana(&mut two, 1);
-    engine::step(&mut two, Action::ActivateAbility(gorilla, 0)).unwrap();
+    crate::issue_v1::step(&mut two, Action::ActivateAbility(gorilla, 0)).unwrap();
     engine::advance_until_decision(&mut two);
-    engine::step(&mut two, Action::ChooseTarget(Target::Object(wellspring))).unwrap();
+    crate::issue_v1::step(&mut two, Action::ChooseTarget(Target::Object(wellspring))).unwrap();
     engine::advance_until_decision(&mut two);
     assert_eq!(two.stack.last().unwrap().v4.x_value, 2);
     assert_eq!(two.players[0].mana_pool[ManaColor::C.pool_index()], 0);
@@ -530,9 +530,9 @@ fn unexpected_fangs_counters_are_permanent_lifelink_and_incarnation_bound() {
     );
     state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
     add_generic_mana(&mut state, 1);
-    engine::step(&mut state, Action::CastSpell(fangs)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(fangs)).unwrap();
     engine::advance_until_decision(&mut state);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
     resolve_until_idle(&mut state);
     assert_eq!(state.objects.get(creature).counters.plus1_plus1, 1);
     assert_eq!(state.objects.get(creature).v4.lifelink_keyword_counters, 1);

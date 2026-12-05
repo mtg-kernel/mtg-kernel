@@ -553,6 +553,7 @@ pub(crate) fn stage(
     // Capture the parent's preceding events before a child cast can change
     // their trigger conditions. Placement still waits for the whole parent.
     let captures = trigger::capture_triggers_without_sba(state);
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if state.engine.halted.is_some() {
         return Err("resolution play could not capture preceding triggers".into());
     }
@@ -916,15 +917,19 @@ mod tests {
     fn settle(state: &mut GameState) -> Option<Decision> {
         for _ in 0..100 {
             match advance_until_decision(state) {
-                Decision::OrderTriggers { pending, .. } => {
-                    step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
-                }
+                Decision::OrderTriggers { pending, .. } => issue_and_step_for_test(
+                    state,
+                    Action::OrderTriggers((0..pending.len()).collect()),
+                )
+                .unwrap(),
                 Decision::CastSpellOrPass { .. }
                     if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
                 {
                     return None
                 }
-                Decision::CastSpellOrPass { .. } => step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 decision => return Some(decision),
             }
         }
@@ -954,7 +959,7 @@ mod tests {
             settle(&mut state),
             Some(Decision::ChooseEffectBoolean { .. })
         ));
-        step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
         assert!(
             matches!(advance_until_decision(&mut state), Decision::ChooseKicker { spell, .. } if spell == child)
         );
@@ -1010,7 +1015,7 @@ mod tests {
             }
             let before = restored.clone();
             assert!(
-                step(&mut restored, Action::ChooseKicker(true)).is_err(),
+                issue_and_step_for_test(&mut restored, Action::ChooseKicker(true)).is_err(),
                 "corruption {corruption}"
             );
             assert_eq!(
@@ -1032,12 +1037,12 @@ mod tests {
         }
         let mut restored: GameState =
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
-        step(&mut restored, Action::ChooseKicker(true)).unwrap();
+        issue_and_step_for_test(&mut restored, Action::ChooseKicker(true)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut restored),
             Decision::ChooseTargets { .. }
         ));
-        step(
+        issue_and_step_for_test(
             &mut restored,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -1058,28 +1063,29 @@ mod tests {
         let land = library_card(&mut state, 1, "Citadel Gate");
         let cage = put(&mut state, "Collector's Cage", Zone::Hand);
         state.players[0].mana_pool = [1, 0, 0, 0, 0, 1];
-        step(&mut state, Action::CastSpell(cage)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(cage)).unwrap();
         assert!(matches!(
             settle(&mut state),
             Some(Decision::ChooseEffectTargets { .. })
         ));
-        step(&mut state, Action::ChooseEffectTarget(Target::Object(land))).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectTarget(Target::Object(land)))
+            .unwrap();
         assert!(settle(&mut state).is_none());
         let target = put(&mut state, "Novice Inspector", Zone::Battlefield);
         put(&mut state, "Monastery Swiftspear", Zone::Battlefield);
         put(&mut state, "Nova Hellkite", Zone::Battlefield);
         state.players[0].mana_pool[5] = 1;
-        step(&mut state, Action::ActivateAbility(cage, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(cage, 0)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
         assert!(matches!(
             settle(&mut state),
             Some(Decision::ChooseEffectBoolean { .. })
         ));
-        step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::ChooseEffectOption { .. }
@@ -1123,7 +1129,7 @@ mod tests {
             }
             let before = restored.clone();
             assert!(
-                step(&mut restored, Action::ChooseEffectOption(0)).is_err(),
+                issue_and_step_for_test(&mut restored, Action::ChooseEffectOption(0)).is_err(),
                 "corruption {corruption}"
             );
             assert_eq!(restored, before);
@@ -1138,7 +1144,7 @@ mod tests {
         }
         let mut restored: GameState =
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
-        step(&mut restored, Action::ChooseEffectOption(0)).unwrap();
+        issue_and_step_for_test(&mut restored, Action::ChooseEffectOption(0)).unwrap();
         assert!(settle(&mut restored).is_none());
         assert_eq!(restored.objects.get(land).zone, Zone::Battlefield);
         assert_eq!(
@@ -1215,7 +1221,15 @@ mod tests {
         begin_cast_ex(&mut state, PlayerId::P0, druid, Some(CastMethodV4::Normal));
         let pending = state.engine.pending_cast.as_ref().unwrap();
         let def = &card_def::CARD_DEFS[state.objects.get(druid).card_def as usize];
-        assert_eq!(viable_pending_spell_forms(def, pending, &state), vec![1]);
+        assert_eq!(
+            viable_pending_spell_forms(
+                def,
+                pending,
+                &state,
+                &crate::step_bound_v1::PreviewMeterV1::detached()
+            ),
+            vec![1]
+        );
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -1242,7 +1256,15 @@ mod tests {
         let pending = state.engine.pending_cast.as_ref().unwrap();
         let def = &card_def::CARD_DEFS[state.objects.get(hydra).card_def as usize];
         assert_eq!(pending.x_value, Some(0));
-        assert_eq!(viable_pending_spell_forms(def, pending, &state), vec![0]);
+        assert_eq!(
+            viable_pending_spell_forms(
+                def,
+                pending,
+                &state,
+                &crate::step_bound_v1::PreviewMeterV1::detached()
+            ),
+            vec![0]
+        );
         assert!(
             pending_cast_quote_v1(def, pending, CastMethodV4::Normal, false, 1, &state).is_none()
         );
@@ -1356,7 +1378,15 @@ mod tests {
             let def = &card_def::CARD_DEFS[state.objects.get(room).card_def as usize];
             assert_eq!(pending.cast_mode, None);
             assert_eq!(pending.x_value, Some(0));
-            assert_eq!(payable_cast_modes(def, pending, &state), expected);
+            assert_eq!(
+                payable_cast_modes(
+                    def,
+                    pending,
+                    &state,
+                    &crate::step_bound_v1::PreviewMeterV1::detached()
+                ),
+                expected
+            );
             for (mode, method) in [
                 (CastMode::Normal, CastMethodV4::Normal),
                 (CastMode::Alternative, CastMethodV4::Alternative),
@@ -1395,7 +1425,7 @@ mod tests {
         assert!(matches!(advance_until_decision(&mut state),
             Decision::ChooseCastMode { ref options, .. }
                 if options == &[CastMode::Normal, CastMode::Alternative]));
-        step(&mut state, Action::ChooseCastMode(CastMode::Alternative)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseCastMode(CastMode::Alternative)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }

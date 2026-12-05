@@ -77,6 +77,7 @@ use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1, StandardTriggerV1
 use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, ObjectStateV4, SpellCastRouteV4, Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 use targets::C8cTargetV1;
@@ -1486,14 +1487,19 @@ pub(crate) fn execute(op: &C8cOpV1, ctx: &ExecCtx, state: &mut GameState) {
             {
                 return;
             }
-            crate::effect::execute(
+            // A crossing in the entry ends the program: no X record follows.
+            if crate::effect::try_execute_v1(
                 &EffectOp::MoveObject {
                     object: ObjectRef::ThisSource,
                     to_zone: Zone::Battlefield,
                 },
                 ctx,
                 state,
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             if ctx.x_value > 0
                 && state
                     .objects
@@ -1512,14 +1518,19 @@ pub(crate) fn execute(op: &C8cOpV1, ctx: &ExecCtx, state: &mut GameState) {
             {
                 return;
             }
-            crate::effect::execute(
+            // A crossing in the entry ends the program: no X record follows.
+            if crate::effect::try_execute_v1(
                 &EffectOp::MoveObject {
                     object: ObjectRef::ThisSource,
                     to_zone: Zone::Battlefield,
                 },
                 ctx,
                 state,
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             if ctx.kicked
                 && ctx.x_value > 0
                 && state
@@ -1549,7 +1560,10 @@ pub(crate) fn execute(op: &C8cOpV1, ctx: &ExecCtx, state: &mut GameState) {
             {
                 return;
             }
-            crate::standard_cards_v1::gain_control(state, artifact, ctx.controller);
+            if crate::standard_cards_v1::try_gain_control(state, artifact, ctx.controller).is_err()
+            {
+                return;
+            }
             // CR 301.5c / 701.3b / 702.151b / 702.16d: attach stolen Equipment
             // (including Reconfigure creatures such as Lion Sash) only when
             // attachment is legal.
@@ -1694,13 +1708,13 @@ pub(crate) fn drive(
                 .unwrap_or(0);
             if x > 0 {
                 if let Some(librarian) = live_ability_source(&continuation.ctx, state) {
-                    event::add_plus_one_counters(
+                    event::try_add_plus_one_counters(
                         state,
                         librarian,
                         continuation.ctx.controller,
                         i32::from(x),
                     )
-                    .map_err(|error| error.to_string())?;
+                    .map_err(StopV1::into_native_v1)?;
                 }
             }
             let draws = u32::from(x / 2);
@@ -1717,8 +1731,8 @@ pub(crate) fn drive(
         }
         C8cOpV1::LibrarianSearchTriggerV1 => {
             if let Some(librarian) = live_ability_source(&continuation.ctx, state) {
-                event::add_plus_one_counters(state, librarian, continuation.ctx.controller, 1)
-                    .map_err(|error| error.to_string())?;
+                event::try_add_plus_one_counters(state, librarian, continuation.ctx.controller, 1)
+                    .map_err(StopV1::into_native_v1)?;
             }
             crate::eternal_vintage_e7b_v1::dredge::drive_draws(
                 state,
@@ -1738,11 +1752,23 @@ pub(crate) fn drive(
 /// Applies an answered C8c resolution choice.
 pub(crate) fn finish_selection(
     state: &mut GameState,
-    _continuation: &mut EffectContinuation,
+    continuation: &mut EffectContinuation,
     _choice: &E3ChoiceV1,
     kind: &C8cChoiceV1,
     bindings: Vec<EffectObjectBinding>,
 ) -> Result<bool, String> {
+    try_finish_selection(state, kind, bindings).map_err(|crossed| {
+        crossed.settle_at(state, continuation.ctx.source);
+        crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+    })
+}
+
+fn try_finish_selection(
+    state: &mut GameState,
+    kind: &C8cChoiceV1,
+    bindings: Vec<EffectObjectBinding>,
+) -> Result<bool, BoundCrossedV1> {
+    crossed_v1(state)?;
     match kind {
         C8cChoiceV1::SpellbinderExileV1 => {
             let Some(chosen) = bindings.first().copied() else {
@@ -1757,10 +1783,10 @@ pub(crate) fn finish_selection(
                 return Ok(false);
             }
             let owner = live.owner;
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change(chosen.object, Zone::Exile),
-            );
+            )?;
             let Some(after) = state.objects.try_get(chosen.object) else {
                 return Ok(false);
             };

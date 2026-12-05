@@ -536,25 +536,38 @@ pub(crate) fn execute(op: &S1fOpV1, ctx: &ExecCtx, state: &mut GameState) {
         S1fOpV1::OverencumberedTokensV1 { player } => {
             let creator = player_ref(ctx, *player);
             for name in OVERENCUMBERED_TOKENS {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "Overencumbered token iteration",
+                );
                 let Some(token_def) = card_id_by_name(name) else {
                     halt(state, ctx.source);
                     return;
                 };
-                crate::effect::execute(
+                if crate::effect::try_execute_v1(
                     &EffectOp::CreateToken {
                         token_def,
                         controller: creator,
                     },
                     ctx,
                     state,
-                );
+                )
+                .is_err()
+                {
+                    return;
+                }
             }
         }
         // Staged by `drive`; the program always runs in the resumable
         // interpreter.
         S1fOpV1::OverencumberedCombatV1 { .. } => halt(state, ctx.source),
         S1fOpV1::OverencumberedPayV1 { player, generic } => {
-            if !crate::engine::pay_effect_mana(*player, &[], *generic, state) {
+            // A crossing in the payment bans nothing (it stays latched).
+            if matches!(
+                crate::engine::pay_effect_mana(*player, &[], *generic, state),
+                Ok(false)
+            ) {
                 ban_attacks(state, ctx.source);
             }
         }

@@ -347,7 +347,8 @@ fn create(
                     zone_change_count: b.expected_zone_change_count,
                 })
                 .collect(),
-        );
+        )
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     } else {
         event::propose_and_commit_batch(state, vec![proposal(t, controller)]);
     }

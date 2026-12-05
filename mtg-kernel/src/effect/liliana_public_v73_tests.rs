@@ -115,7 +115,8 @@ fn paid_minus_four_original_apnap_scene_partial_prefix_batch_and_restore_both_se
         let v = walker(&mut s, p);
         activate(&mut s, p, v, 1);
         prompt(&mut s);
-        engine::step(&mut s, Action::ChooseEffectTarget(Target::Object(own[1]))).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ChooseEffectTarget(Target::Object(own[1])))
+            .unwrap();
         let f = capture(&s, p);
         let r = &f.resolutions[0];
         let c = r.selections.iter().find(|c| c.current).unwrap();

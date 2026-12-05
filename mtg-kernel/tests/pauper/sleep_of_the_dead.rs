@@ -119,7 +119,7 @@ fn is_offered(state: &GameState, spell: ObjectId) -> bool {
 }
 
 fn cast_and_target(state: &mut GameState, sleep: ObjectId, target: ObjectId) -> Decision {
-    engine::step(state, Action::CastSpell(sleep)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(sleep)).unwrap();
     let decision = engine::advance_until_decision(state);
     assert!(matches!(
         decision,
@@ -130,7 +130,7 @@ fn cast_and_target(state: &mut GameState, sleep: ObjectId, target: ObjectId) -> 
             ..
         } if spell == sleep && legal_targets.contains(&Target::Object(target))
     ));
-    engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
     engine::advance_until_decision(state)
 }
 
@@ -144,7 +144,7 @@ fn pass_until_spell_finishes(state: &mut GameState, spell: ObjectId) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving Sleep: {other:?}"),
         }
     }
@@ -248,7 +248,7 @@ fn escape_choices_round_trip_and_commit_exact_provenance() {
 
     let chosen = [graveyard[4], graveyard[1], graveyard[2]];
     let canonical = [graveyard[1], graveyard[2], graveyard[4]];
-    engine::step(&mut state, Action::ChooseCostTarget(chosen[0])).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseCostTarget(chosen[0])).unwrap();
     let second_decision = engine::advance_until_decision(&mut state);
     assert!(matches!(
         second_decision,
@@ -307,12 +307,12 @@ fn escape_choices_round_trip_and_commit_exact_provenance() {
     assert!(engine::step(&mut state, Action::ChooseCostTarget(chosen[0])).is_err());
     assert_eq!(state, before_duplicate);
 
-    engine::step(&mut state, Action::ChooseCostTarget(chosen[1])).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseCostTarget(chosen[1])).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseCostTargets { remaining: 1, .. }
     ));
-    engine::step(&mut state, Action::ChooseCostTarget(chosen[2])).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseCostTarget(chosen[2])).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -355,7 +355,7 @@ fn escape_choices_round_trip_and_commit_exact_provenance() {
         Decision::ChooseCostTargets { .. }
     ));
     for pick in canonical {
-        engine::step(&mut canonical_order_state, Action::ChooseCostTarget(pick)).unwrap();
+        crate::issue_v1::step(&mut canonical_order_state, Action::ChooseCostTarget(pick)).unwrap();
         let _ = engine::advance_until_decision(&mut canonical_order_state);
     }
     assert_eq!(
@@ -390,7 +390,7 @@ fn escape_continuation_loss_aborts_without_partial_payment() {
         cast_and_target(&mut state, sleep, target),
         Decision::ChooseCostTargets { .. }
     ));
-    engine::step(&mut state, Action::ChooseCostTarget(graveyard[0])).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseCostTarget(graveyard[0])).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseCostTargets { remaining: 2, .. }
@@ -425,13 +425,13 @@ fn stale_target_and_countered_escape_return_sleep_to_graveyard() {
         Decision::ChooseCostTargets { candidates, .. } => candidates[0],
         other => panic!("expected Escape cost choice, got {other:?}"),
     };
-    engine::step(&mut stale, Action::ChooseCostTarget(first_pick)).unwrap();
+    crate::issue_v1::step(&mut stale, Action::ChooseCostTarget(first_pick)).unwrap();
     let second = engine::advance_until_decision(&mut stale);
     let second_pick = match second {
         Decision::ChooseCostTargets { candidates, .. } => candidates[0],
         other => panic!("expected second Escape cost choice, got {other:?}"),
     };
-    engine::step(&mut stale, Action::ChooseCostTarget(second_pick)).unwrap();
+    crate::issue_v1::step(&mut stale, Action::ChooseCostTarget(second_pick)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut stale),
         Decision::CastSpellOrPass { .. }
@@ -460,13 +460,13 @@ fn stale_target_and_countered_escape_return_sleep_to_graveyard() {
         Decision::ChooseCostTargets { candidates, .. } => candidates[0],
         other => panic!("expected Escape cost choice, got {other:?}"),
     };
-    engine::step(&mut countered, Action::ChooseCostTarget(first_pick)).unwrap();
+    crate::issue_v1::step(&mut countered, Action::ChooseCostTarget(first_pick)).unwrap();
     let second = engine::advance_until_decision(&mut countered);
     let second_pick = match second {
         Decision::ChooseCostTargets { candidates, .. } => candidates[0],
         other => panic!("expected second Escape cost choice, got {other:?}"),
     };
-    engine::step(&mut countered, Action::ChooseCostTarget(second_pick)).unwrap();
+    crate::issue_v1::step(&mut countered, Action::ChooseCostTarget(second_pick)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut countered),
         Decision::CastSpellOrPass {
@@ -474,7 +474,7 @@ fn stale_target_and_countered_escape_return_sleep_to_graveyard() {
             ..
         }
     ));
-    engine::step(&mut countered, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut countered, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut countered),
         Decision::CastSpellOrPass {
@@ -482,12 +482,12 @@ fn stale_target_and_countered_escape_return_sleep_to_graveyard() {
             ..
         }
     ));
-    engine::step(&mut countered, Action::CastSpell(counterspell)).unwrap();
+    crate::issue_v1::step(&mut countered, Action::CastSpell(counterspell)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut countered),
         Decision::ChooseTargets { spell, .. } if spell == counterspell
     ));
-    engine::step(&mut countered, Action::ChooseTarget(Target::Object(sleep))).unwrap();
+    crate::issue_v1::step(&mut countered, Action::ChooseTarget(Target::Object(sleep))).unwrap();
     pass_until_spell_finishes(&mut countered, sleep);
     assert_eq!(countered.objects.get(sleep).zone, Zone::Graveyard);
     assert!(paid_exiles

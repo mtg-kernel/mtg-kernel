@@ -369,7 +369,7 @@ mod tests {
             put(&mut state, actor.opponent(), "Lightning Bolt", Zone::Hand);
             state.players[actor.index()].mana_pool[crate::mana::ManaColor::C.pool_index()] = 2;
             state.players[actor.index()].mana_pool[crate::mana::ManaColor::W.pool_index()] = 2;
-            engine::step(&mut state, Action::CastSpell(source)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
             let mut surface = PolicySurfaceV5::new_for_session();
             let origin = surface.next_decision(&mut state).unwrap();
             let own = facts(&state, &origin, actor).unwrap();
@@ -395,7 +395,7 @@ mod tests {
             let before = serde_json::to_vec(&state).unwrap();
             assert_eq!(facts(&state, &origin, actor).unwrap(), own);
             assert_eq!(serde_json::to_vec(&state).unwrap(), before);
-            engine::step(&mut state, Action::ChooseKicker(true)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseKicker(true)).unwrap();
             let origin = surface.next_decision(&mut state).unwrap();
             let own = facts(&state, &origin, actor).unwrap();
             let Some(VariableCastContextV1::Targets {
@@ -416,7 +416,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec![first.0, second.0]
             );
-            engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
             let origin = surface.next_decision(&mut state).unwrap();
             assert!(state.engine.pending_cast.is_none());
             let own = facts(&state, &origin, actor).unwrap();

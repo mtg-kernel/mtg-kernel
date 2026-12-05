@@ -6,6 +6,8 @@ use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::ids::ObjectId;
 use crate::state::{AbilitySourceContractV4, GameState, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::{PendingTrigger, TriggerCondition};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -190,7 +192,8 @@ fn active(state: &GameState, source: ObjectId) -> bool {
     feature = "standard-magezero-fixtures"
 ))]
 pub(crate) fn record_begin(state: &mut GameState, begin_history_index: usize) {
-    if !enabled()
+    if crate::step_bound_v1::crossed_v1(state).is_err()
+        || !enabled()
         || !matches!(
             state.engine.event_history.get(begin_history_index),
             Some(CommittedEvent::BeginningEndStep {
@@ -211,13 +214,17 @@ pub(crate) fn record_begin(state: &mut GameState, begin_history_index: usize) {
         return;
     }
     let observer_authority_index = state.engine.event_history.len() as u64;
-    state
+    if state
         .engine
         .event_history
         .push(CommittedEvent::CerberusObserversV1 {
             begin_history_index: begin_history_index as u64,
             sources: sources.clone(),
-        });
+        })
+        .is_err()
+    {
+        return;
+    }
     for source in sources {
         let capture = CerberusCaptureV1 {
             history_index: state.engine.event_history.len() as u64,
@@ -227,7 +234,9 @@ pub(crate) fn record_begin(state: &mut GameState, begin_history_index: usize) {
         };
         let event = CommittedEvent::CerberusCaptureV1 { capture };
         state.engine.event_log.push(event.clone());
-        state.engine.event_history.push(event);
+        if state.engine.event_history.push(event).is_err() {
+            return;
+        }
     }
 }
 pub(crate) fn capture_at(state: &GameState, index: u64) -> Result<&CerberusCaptureV1, String> {
@@ -345,6 +354,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     if !enabled() {
         return Ok(Vec::new());
     }
@@ -401,12 +413,16 @@ pub(crate) fn collect(
         });
     }
     for capture_history_index in used {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::CerberusCollectedV1 {
                 capture_history_index,
-            });
+            })
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
     }
     Ok(pending)
 }
@@ -504,7 +520,8 @@ pub(crate) fn publish(state: &mut GameState, item: &crate::state::StackItem) -> 
         .push(CommittedEvent::CerberusPublishedV1 {
             capture_history_index: *capture_history_index,
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -564,7 +581,8 @@ pub(crate) fn finish(state: &mut GameState, item: &crate::state::StackItem) {
             capture_history_index: *capture_history_index,
             stack_item_id: item.v4.stack_item_id,
             operation_history_index: u64::try_from(*operation_index).expect("bounded history"),
-        });
+        })
+        .defer_crossing_v1();
 }
 
 /// The accepted counter primitive calls this with its validated removed item.
@@ -594,7 +612,8 @@ pub(crate) fn record_countered(state: &mut GameState, item: &crate::state::Stack
             stack_item_id: item.v4.stack_item_id,
             source,
             kind: CerberusOperationKindV1::CounterCommitted,
-        });
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn resolve(state: &mut GameState, ctx: &ExecCtx, capture_history_index: u64) {
@@ -639,7 +658,7 @@ pub(crate) fn resolve(state: &mut GameState, ctx: &ExecCtx, capture_history_inde
     if morbid && same_source.is_some() {
         crate::slumbering_cerberus_v1::untap_captured_source(ctx, state);
     }
-    if state.engine.halted.is_some() {
+    if crate::step_bound_v1::crossed_v1(state).is_err() || state.engine.halted.is_some() {
         return;
     }
     let after = state.objects.try_get(source.source).filter(|live| {
@@ -661,7 +680,8 @@ pub(crate) fn resolve(state: &mut GameState, ctx: &ExecCtx, capture_history_inde
                 after_tapped: after.map(|live| live.tapped),
                 after_stun: after.map(|live| live.counters.stun),
             },
-        });
+        })
+        .defer_crossing_v1();
 }
 
 fn validate_operation(state: &GameState, index: usize) -> Result<(), String> {

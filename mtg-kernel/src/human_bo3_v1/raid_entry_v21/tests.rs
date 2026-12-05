@@ -211,11 +211,14 @@ mod future_printed {
                 {
                     return None
                 }
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
-                Decision::OrderTriggers { pending, .. } => {
-                    engine::step(state, Action::OrderTriggers((0..pending.len()).collect()))
-                        .unwrap()
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
                 }
+                Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
+                    state,
+                    Action::OrderTriggers((0..pending.len()).collect()),
+                )
+                .unwrap(),
                 other => return Some(other),
             }
         }
@@ -227,7 +230,7 @@ mod future_printed {
         assert!(
             matches!(next(state), Decision::DeclareAttackers { player, .. } if player == actor)
         );
-        engine::step(
+        engine::issue_and_step_for_test(
             state,
             Action::DeclareAttackers(if nonempty { vec![attacker] } else { vec![] }),
         )
@@ -240,9 +243,11 @@ mod future_printed {
                 return;
             }
             match decision {
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 Decision::DeclareBlockers { .. } => {
-                    engine::step(state, Action::DeclareBlockers(vec![])).unwrap()
+                    engine::issue_and_step_for_test(state, Action::DeclareBlockers(vec![])).unwrap()
                 }
                 other => panic!("unexpected combat decision {other:?}"),
             }
@@ -257,7 +262,7 @@ mod future_printed {
             matches!(next(state), Decision::CastSpellOrPass { player, castable_spells, .. }
         if player == actor && castable_spells.contains(&source))
         );
-        engine::step(state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
         assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
         assert!(state.stack.iter().any(|item| item.source == source));
         source
@@ -372,7 +377,7 @@ mod future_printed {
                     pending.answered_choice_guard = None;
                 }
                 let before = serde_json::to_vec(&bad).unwrap();
-                assert!(engine::step(&mut bad, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
                 assert_eq!(before, serde_json::to_vec(&bad).unwrap());
             }
         }
@@ -400,7 +405,7 @@ mod future_printed {
             assert!(
                 matches!(next(&mut state),Decision::CastSpellOrPass {player,castable_spells,..} if player==actor && castable_spells.contains(&source))
             );
-            engine::step(&mut state, Action::CastSpell(source)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
             next(&mut state);
             assert!(
                 matches!(settle(&mut state),Some(Decision::ChooseTargets {player,legal_targets,..}) if player==actor && legal_targets.contains(&crate::state::Target::Object(walker)))
@@ -547,13 +552,13 @@ mod future_printed {
             assert!(
                 matches!(next(&mut state),Decision::CastSpellOrPass{player,..} if player==actor)
             );
-            engine::step(&mut state, Action::CastSpell(source)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
             let _ = next(&mut state);
             assert!(matches!(
                 settle(&mut state),
                 Some(Decision::ChooseTargets { .. })
             ));
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(crate::state::Target::Player(actor.opponent())),
             )

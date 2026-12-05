@@ -11,6 +11,8 @@ use crate::policy_observation_v6::tests::{put, ready_state_for};
     not(feature = "standard-magezero-fixtures")
 ))]
 use crate::state::Step;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[cfg(all(
     feature = "limited-fdn-fixtures",
@@ -54,7 +56,11 @@ fn genuine_closed_journals_cannot_transfer_to_a_foreign_catalog_both_seats() {
             for history in [false, true] {
                 let mut foreign = crate::policy_observation_v6::tests::ready_state();
                 if history {
-                    foreign.engine.event_history.push(event.clone());
+                    foreign
+                        .engine
+                        .event_history
+                        .push(event.clone())
+                        .defer_crossing_v1();
                 } else {
                     foreign.engine.event_log.push(event.clone());
                 }
@@ -110,7 +116,7 @@ fn actual_trigger_group(actor: PlayerId, duplicate: bool) -> (GameState, ObjectI
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ));
-    engine::step(&mut state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
     for _ in 0..24 {
         let decision = engine::advance_until_decision(&mut state);
         if state.objects.get(source).zone == Zone::Battlefield {
@@ -120,7 +126,7 @@ fn actual_trigger_group(actor: PlayerId, duplicate: bool) -> (GameState, ObjectI
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     }
     assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
     state.objects.get_mut(source).tapped = true;
@@ -162,7 +168,7 @@ fn actual_trigger_group(actor: PlayerId, duplicate: bool) -> (GameState, ObjectI
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     }
     panic!("real end-step trigger not reached");
 }
@@ -181,7 +187,7 @@ pub(crate) fn resolve_actual(state: &mut GameState) {
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("actual trigger did not resolve");
 }
@@ -240,7 +246,7 @@ fn printed_capture_control_stun_departure_morbid_recheck_and_counter_restore() {
                 .event_history
                 .retain(|event| !matches!(event, CommittedEvent::CerberusCompletedV1 { .. }));
             let bytes = serde_json::to_vec(&corrupt).unwrap();
-            assert!(engine::step(&mut corrupt, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut corrupt, Action::Pass).is_err());
             assert_eq!(serde_json::to_vec(&corrupt).unwrap(), bytes);
         }
     }
@@ -291,7 +297,7 @@ fn committed_capture_publication_and_closed_owner_forgeries_are_readonly() {
                         .find(|event| matches!(event, CommittedEvent::CerberusPublishedV1 { .. }))
                         .cloned()
                         .unwrap();
-                    corrupt.engine.event_history.push(event);
+                    corrupt.engine.event_history.push(event).defer_crossing_v1();
                 }
                 _ => {
                     corrupt.stack.last_mut().unwrap().inline_effect =
@@ -302,7 +308,7 @@ fn committed_capture_publication_and_closed_owner_forgeries_are_readonly() {
             let bytes = serde_json::to_vec(&corrupt).unwrap();
             assert!(validate_state(&corrupt).is_err(), "mode {mode}");
             assert!(
-                engine::step(&mut corrupt, Action::Pass).is_err(),
+                engine::issue_and_step_for_test(&mut corrupt, Action::Pass).is_err(),
                 "mode {mode}"
             );
             assert_eq!(serde_json::to_vec(&corrupt).unwrap(), bytes, "mode {mode}");
@@ -324,10 +330,12 @@ fn genuine_waiting_ordered_trigger_owners_survive_restore_and_cannot_be_dropped(
         let mut corrupt = restored(&state);
         corrupt.engine.pending_triggers.pop();
         let before = serde_json::to_vec(&corrupt).unwrap();
-        assert!(engine::step(&mut corrupt, Action::OrderTriggers(vec![0])).is_err());
+        assert!(
+            engine::issue_and_step_for_test(&mut corrupt, Action::OrderTriggers(vec![0])).is_err()
+        );
         assert_eq!(serde_json::to_vec(&corrupt).unwrap(), before);
         for branch in [&mut state, &mut replay] {
-            engine::step(branch, Action::OrderTriggers(vec![1, 0])).unwrap();
+            engine::issue_and_step_for_test(branch, Action::OrderTriggers(vec![1, 0])).unwrap();
             engine::advance_until_decision(branch);
             validate_state(branch).unwrap();
             assert_eq!(branch.stack.len(), 2);
@@ -389,7 +397,7 @@ fn completed_live_source_cannot_be_rewritten_to_absent_before_or_after_later_dep
                 let mut corrupt = restored(&corrupt);
                 let before = serde_json::to_vec(&corrupt).unwrap();
                 assert!(validate_state(&corrupt).is_err());
-                assert!(engine::step(&mut corrupt, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut corrupt, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&corrupt).unwrap(), before);
                 assert!(matches!(
                     engine::advance_until_decision(&mut corrupt),
@@ -447,7 +455,8 @@ fn closed_cerberus_proof_rejects_live_state_tamper_after_cached_cursor() {
             .event_history
             .push(CommittedEvent::UpkeepBegan {
                 player: PlayerId::P0,
-            });
+            })
+            .defer_crossing_v1();
     }
     let uses_before = proof_tests_v1::uses();
     validate_state(&state).unwrap();

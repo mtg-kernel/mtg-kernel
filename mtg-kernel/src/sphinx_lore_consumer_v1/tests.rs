@@ -212,7 +212,11 @@ fn attack_choice(actor: PlayerId) -> (GameState, crate::ids::ObjectId, crate::id
                 if player == actor && !declared =>
             {
                 assert!(eligible.contains(&source));
-                engine::step(&mut state, NativeAction::DeclareAttackers(vec![source])).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut state,
+                    NativeAction::DeclareAttackers(vec![source]),
+                )
+                .unwrap();
                 declared = true;
             }
             engine::Decision::ChooseTargets { player, spell, .. } if declared => {
@@ -268,7 +272,7 @@ fn paid_attack_original_source_death_and_both_flashback_costs_preserve_all_indic
             let mut state = state.clone();
             native::priority(&mut state, actor);
             let before = tapped(&state, actor);
-            engine::step(&mut state, NativeAction::CastSpell(target)).unwrap();
+            engine::issue_and_step_for_test(&mut state, NativeAction::CastSpell(target)).unwrap();
             assert!(
                 matches!(native::next(&mut state),engine::Decision::ChooseEffectOption {player,source,option_count:2} if player==actor&&source==target)
             );
@@ -410,7 +414,7 @@ fn target_departure_fizzles_and_changed_native_route_source_is_rejected() {
         let (mut state, _, target, _) = native::scenario(actor, "Think Twice");
         native::install(&mut state, actor, target);
         native::priority(&mut state, actor);
-        engine::step(&mut state, NativeAction::CastSpell(target)).unwrap();
+        engine::issue_and_step_for_test(&mut state, NativeAction::CastSpell(target)).unwrap();
         native::next(&mut state);
         let numeric = KaitoSession::from_session(fixture(&state)).unwrap();
         let d = decision(&numeric);

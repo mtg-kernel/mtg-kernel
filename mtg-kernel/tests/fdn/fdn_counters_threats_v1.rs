@@ -204,14 +204,15 @@ fn settle(state: &mut GameState) -> Option<Decision> {
     for _ in 0..100 {
         match next(state) {
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             Decision::CastSpellOrPass { .. }
                 if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
             {
                 return None
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => return Some(other),
         }
     }
@@ -230,12 +231,12 @@ fn cast(state: &mut GameState, spell: ObjectId, target: Option<ObjectId>) {
         "{} not castable",
         state.objects.get(spell).name
     );
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
     if let Some(target) = target {
         assert!(
             matches!(next(state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(target)))
         );
-        engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
     }
     let after = next(state);
     assert!(
@@ -329,7 +330,7 @@ fn permanents_cast_for_their_exact_costs() {
         state.players[0].mana_pool = pool;
         cast(&mut state, permanent, None);
         if let Some(Decision::ChooseTargets { legal_targets, .. }) = settle(&mut state) {
-            engine::step(&mut state, Action::ChooseTarget(legal_targets[0])).unwrap();
+            crate::issue_v1::step(&mut state, Action::ChooseTarget(legal_targets[0])).unwrap();
             settled(&mut state);
         }
         assert_eq!(
@@ -375,7 +376,7 @@ fn crypt_feaster_gets_two_power_attacking_only_with_threshold() {
         let mut state = ready(Step::DeclareAttackers);
         let feaster = put(&mut state, PlayerId::P0, "Crypt Feaster", Zone::Battlefield);
         fill_graveyard(&mut state, cards);
-        engine::step(&mut state, Action::DeclareAttackers(vec![feaster])).unwrap();
+        crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![feaster])).unwrap();
         settled(&mut state);
         assert_eq!(engine::effective_power(&state, feaster), power, "{cards}");
         assert_eq!(engine::effective_toughness(&state, feaster), 4);
@@ -446,7 +447,9 @@ fn phyrexian_arena_draws_and_drains_its_controller_each_upkeep() {
             break;
         }
         match next(&mut state) {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected decision: {other:?}"),
         }
     }
@@ -468,7 +471,7 @@ fn angel_of_finality_exiles_the_target_players_graveyard() {
     };
     assert!(legal_targets.contains(&Target::Player(PlayerId::P0)));
     assert!(legal_targets.contains(&Target::Player(PlayerId::P1)));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -491,7 +494,7 @@ fn bigfin_bouncer_returns_an_opponents_creature_to_hand() {
     };
     assert_eq!(legal_targets, vec![Target::Object(enemy)]);
     assert!(!legal_targets.contains(&Target::Object(own)));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(enemy))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(enemy))).unwrap();
     settled(&mut state);
     let enemy_card = card_id_by_name("Crypt Feaster").unwrap();
     assert!(state.players[1]
@@ -554,7 +557,7 @@ fn refute_counters_any_spell_then_loots() {
     };
     assert_eq!((player, count, choices.len()), (PlayerId::P0, 1, 2));
     let drawn = *choices.iter().find(|&&id| id != kept).unwrap();
-    engine::step(&mut state, Action::Discard(vec![drawn])).unwrap();
+    crate::issue_v1::step(&mut state, Action::Discard(vec![drawn])).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(think).zone, Zone::Graveyard);
     assert_eq!(state.objects.get(refute).zone, Zone::Graveyard);
@@ -572,7 +575,7 @@ fn macabre_waltz_returns_up_to_two_creature_cards_then_discards() {
     let theirs = put(&mut state, PlayerId::P1, "Crypt Feaster", Zone::Graveyard);
     let waltz = put(&mut state, PlayerId::P0, "Macabre Waltz", Zone::Hand);
     state.players[0].mana_pool = mana(&[(ManaColor::B, 1)], 1);
-    engine::step(&mut state, Action::CastSpell(waltz)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(waltz)).unwrap();
     let decision = next(&mut state);
     let Decision::ChooseTargets {
         legal_targets,
@@ -594,8 +597,8 @@ fn macabre_waltz_returns_up_to_two_creature_cards_then_discards() {
     );
     assert!(!legal_targets.contains(&Target::Object(noncreature)));
     assert!(!legal_targets.contains(&Target::Object(theirs)));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(first))).unwrap();
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(second))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(first))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(second))).unwrap();
     let Some(Decision::Discard {
         player,
         count,
@@ -606,7 +609,7 @@ fn macabre_waltz_returns_up_to_two_creature_cards_then_discards() {
     };
     assert_eq!((player, count), (PlayerId::P0, 1));
     assert_eq!(choices, vec![first, second]);
-    engine::step(&mut state, Action::Discard(vec![second])).unwrap();
+    crate::issue_v1::step(&mut state, Action::Discard(vec![second])).unwrap();
     settled(&mut state);
     assert_eq!(state.players[0].hand, vec![first]);
     assert_eq!(state.objects.get(left).zone, Zone::Graveyard);

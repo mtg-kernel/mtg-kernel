@@ -2,6 +2,8 @@
 //! Predecessor programs emit no receipts and retain their existing behavior.
 use super::*;
 use crate::event_history_v1::EventKindV1;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 use crate::event::CommittedEvent;
 use crate::state::{AbilitySourceContractV4, FrenziedGoblinStartedBindingV1};
@@ -454,7 +456,8 @@ pub(super) fn record_begin(state: &mut GameState) -> Result<(), String> {
     state
         .engine
         .event_history
-        .push(CommittedEvent::FrenziedGoblinResolutionBoundaryV1 { receipt });
+        .push(CommittedEvent::FrenziedGoblinResolutionBoundaryV1 { receipt })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -487,7 +490,8 @@ pub(super) fn record_boundary(state: &mut GameState) -> Result<(), String> {
     state
         .engine
         .event_history
-        .push(CommittedEvent::FrenziedGoblinResolutionBoundaryV1 { receipt });
+        .push(CommittedEvent::FrenziedGoblinResolutionBoundaryV1 { receipt })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -694,7 +698,8 @@ pub(crate) fn publish(state: &mut GameState) -> Result<(), String> {
         .event_history
         .push(CommittedEvent::FrenziedGoblinPublishedV1 {
             publication: Box::new(publication),
-        });
+        })
+        .defer_crossing_v1();
     published_at(state, index)?;
     Ok(())
 }
@@ -735,14 +740,16 @@ pub(crate) fn complete_unstarted(
             publication_history_index: publication,
             item: Box::new(item.clone()),
             outcome,
-        });
+        })
+        .defer_crossing_v1();
     state
         .engine
         .event_history
         .push(CommittedEvent::FrenziedGoblinCompletedV1 {
             publication_history_index: publication,
             outcome,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn record_payment(state: &mut GameState, ctx: &ExecCtx) -> Result<(), String> {
@@ -788,7 +795,8 @@ pub(crate) fn record_payment(state: &mut GameState, ctx: &ExecCtx) -> Result<(),
         .event_history
         .push(CommittedEvent::FrenziedGoblinPaymentV1 {
             publication_history_index: publication,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn install(
@@ -847,7 +855,8 @@ pub(crate) fn install(
         .event_history
         .push(CommittedEvent::FrenziedGoblinInstalledV1 {
             capture: Box::new(capture),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn marker_matches(
@@ -869,7 +878,7 @@ pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
     }
     let index = u32::try_from(state.engine.event_history.len())
         .map_err(|_| "Frenzied history exceeds u32")?;
-    state
+    if state
         .engine
         .event_history
         .push(CommittedEvent::FrenziedGoblinCleanupV1 {
@@ -878,15 +887,23 @@ pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
             ending_player: state.active_player,
             step: state.step,
             captures: captures.clone(),
-        });
+        })
+        .is_err()
+    {
+        return Ok(());
+    }
     for capture in captures {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::FrenziedGoblinExpiredV1 {
                 capture: Box::new(capture),
                 cleanup_history_index: index,
-            });
+            })
+            .is_err()
+        {
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -1258,7 +1275,8 @@ fn record_completion(
         .push(CommittedEvent::FrenziedGoblinCompletedV1 {
             publication_history_index: publication,
             outcome,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 

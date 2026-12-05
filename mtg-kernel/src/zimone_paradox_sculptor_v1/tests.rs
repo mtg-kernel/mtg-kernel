@@ -32,7 +32,7 @@ fn quiet(state: &mut GameState, decision: Decision) {
         } => Action::FinishEffectSelection,
         other => panic!("native progress: {other:?}"),
     };
-    engine::step(state, action).unwrap();
+    engine::issue_and_step_for_test(state, action).unwrap();
     assert!(state.engine.halted.is_none());
 }
 
@@ -79,7 +79,7 @@ fn paid(state: &mut GameState, actor: PlayerId, name: &str) -> ObjectId {
     let value =
         card_def::CARD_DEFS[usize::from(state.objects.get(source).card_def)].mana_value as usize;
     let before = tapped_lands(state, actor);
-    engine::step(state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
     // CastSpell stages the spell. Genuine Advance pays and publishes it
     // before returning priority to the caster.
     assert!(matches!(engine::advance_until_decision(state),
@@ -124,7 +124,9 @@ pub(crate) fn paid_ready(actor: PlayerId) -> (GameState, ObjectId) {
     let source = paid(&mut state, actor, "Zimone, Paradox Sculptor");
     priority(&mut state, actor);
     let before = state.clone();
-    assert!(engine::step(&mut state, Action::ActivateAbility(source, 0)).is_err());
+    assert!(
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).is_err()
+    );
     assert_eq!(
         state, before,
         "summoning sickness must refuse before payment"
@@ -141,7 +143,8 @@ fn select_trigger(state: &mut GameState, actor: PlayerId, source: ObjectId, targ
             matches!(decision, Decision::ChooseTargets { player, spell, ref legal_targets, can_finish: true, .. }
             if player == actor && spell == source && legal_targets.contains(&Target::Object(*target)))
         );
-        engine::step(state, Action::ChooseTarget(Target::Object(*target))).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(*target)))
+            .unwrap();
         if index == 0 && targets.len() == 2 {
             assert!(matches!(
                 engine::advance_until_decision(state),
@@ -164,7 +167,7 @@ fn select_trigger(state: &mut GameState, actor: PlayerId, source: ObjectId, targ
                 ..
             }
         ));
-        engine::step(state, Action::FinishEffectSelection).unwrap();
+        engine::issue_and_step_for_test(state, Action::FinishEffectSelection).unwrap();
     }
 }
 
@@ -180,7 +183,8 @@ fn select_activation(
                 ref legal_targets, can_finish: true, .. }
             if player == actor && original == source && usize::from(selected_count) == index
                 && legal_targets.contains(&Target::Object(*target))));
-        engine::step(state, Action::ChooseEffectTarget(Target::Object(*target))).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseEffectTarget(Target::Object(*target)))
+            .unwrap();
         if index == 0 && targets.len() == 2 {
             assert!(matches!(
                 engine::advance_until_decision(state),
@@ -204,7 +208,7 @@ fn select_activation(
                 ..
             }
         ));
-        engine::step(state, Action::FinishEffectSelection).unwrap();
+        engine::issue_and_step_for_test(state, Action::FinishEffectSelection).unwrap();
     }
 }
 
@@ -236,7 +240,7 @@ fn assert_activation_published(
 fn activate(state: &mut GameState, actor: PlayerId, source: ObjectId, targets: &[ObjectId]) {
     priority(state, actor);
     let before = tapped_lands(state, actor);
-    engine::step(state, Action::ActivateAbility(source, 0)).unwrap();
+    engine::issue_and_step_for_test(state, Action::ActivateAbility(source, 0)).unwrap();
     select_activation(state, actor, source, targets);
     assert_activation_published(state, actor, source, targets);
     assert!(state.objects.get(source).tapped);
@@ -302,7 +306,7 @@ fn public_appendix_follows_paid_activation_order_full_widths_and_visibility_both
         );
         priority(&mut state, actor);
         let before = tapped_lands(&state, actor);
-        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseEffectTargets {
@@ -310,7 +314,7 @@ fn public_appendix_follows_paid_activation_order_full_widths_and_visibility_both
                 ..
             }
         ));
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseEffectTarget(Target::Object(second)),
         )
@@ -345,8 +349,8 @@ fn public_appendix_follows_paid_activation_order_full_widths_and_visibility_both
         let mut restored: GameState = serde_json::from_slice(&saved).unwrap();
         public::validate(&restored, actor, &partial).unwrap();
         let next = Action::ChooseEffectTarget(Target::Object(first));
-        engine::step(&mut state, next.clone()).unwrap();
-        engine::step(&mut restored, next).unwrap();
+        engine::issue_and_step_for_test(&mut state, next.clone()).unwrap();
+        engine::issue_and_step_for_test(&mut restored, next).unwrap();
         assert_activation_published(&mut state, actor, source, &[second, first]);
         assert_activation_published(&mut restored, actor, source, &[second, first]);
         assert_eq!(state, restored);
@@ -649,7 +653,7 @@ fn paid_two_target_overflow_keeps_both_counter_ledgers_unchanged_after_cost_both
                     break;
                 }
                 assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-                let result = engine::step(&mut state, Action::Pass);
+                let result = engine::issue_and_step_for_test(&mut state, Action::Pass);
                 assert!(
                     result.is_ok() || state.engine.halted.is_some(),
                     "{result:?}"
@@ -697,26 +701,32 @@ fn paid_target_rejection_original_source_departure_and_simultaneous_control_reen
             .unwrap();
         }
         priority(&mut state, actor);
-        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::ChooseEffectTargets { source: original, selected_count: 0, .. }
                 if original == source));
         let before = state.clone();
-        assert!(engine::step(
+        assert!(engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseEffectTarget(Target::Object(enemy))
         )
         .is_err());
         assert_eq!(state, before);
-        engine::step(&mut state, Action::ChooseEffectTarget(Target::Object(a))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectTarget(Target::Object(a)))
+            .unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::ChooseEffectTargets { ref legal_targets, .. }
             if !legal_targets.contains(&Target::Object(a)))
         );
         let before = state.clone();
-        assert!(engine::step(&mut state, Action::ChooseEffectTarget(Target::Object(a))).is_err());
+        assert!(engine::issue_and_step_for_test(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(a))
+        )
+        .is_err());
         assert_eq!(state, before);
-        engine::step(&mut state, Action::ChooseEffectTarget(Target::Object(b))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectTarget(Target::Object(b)))
+            .unwrap();
         assert_activation_published(&mut state, actor, source, &[a, b]);
         let paid = state.clone();
         assert!(paid.objects.get(source).tapped);

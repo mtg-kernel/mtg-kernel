@@ -255,7 +255,7 @@ fn v7_paid_raid_original_current_and_departure_lki_remain_distinct_both_seats() 
             .unwrap();
         assert_eq!(raid["power"]["amount"], 3);
         assert_eq!(raid["power"]["source"], "CurrentOriginalIncarnation");
-        crate::engine::step(
+        crate::engine::issue_and_step_for_test(
             &mut world,
             crate::engine::Action::ChooseTarget(crate::state::Target::Object(target)),
         )

@@ -2313,7 +2313,7 @@ mod tests {
             assert!(
                 matches!(engine::advance_until_decision(&mut state),Decision::CastSpellOrPass{castable_spells,..} if castable_spells.contains(&spell))
             );
-            engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
             assert!(
                 matches!(engine::advance_until_decision(&mut state),Decision::CastSpellOrPass{player,..} if player==actor)
             );
@@ -2330,7 +2330,7 @@ mod tests {
                     break;
                 }
                 assert!(matches!(d, Decision::CastSpellOrPass { .. }));
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert_eq!(state.objects.get(spell).zone, Zone::Exile);
             assert!(state
@@ -2365,11 +2365,15 @@ mod tests {
             assert!(
                 matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&spell))
             );
-            engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
             assert!(
                 matches!(engine::advance_until_decision(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(target)))
             );
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             assert!(
                 matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
             );
@@ -2455,9 +2459,11 @@ mod tests {
                     let mut forged: GameState = serde_json::from_value(value).unwrap();
                     assert_ne!(forged.state_hash(), original.state_hash());
                     let before = forged.clone();
-                    assert!(
-                        engine::step(&mut forged, Action::Discard(choices[..2].to_vec())).is_err()
-                    );
+                    assert!(engine::issue_and_step_for_test(
+                        &mut forged,
+                        Action::Discard(choices[..2].to_vec())
+                    )
+                    .is_err());
                     assert_eq!(forged, before);
                 }
             });
@@ -2465,7 +2471,11 @@ mod tests {
             // expired. A forged terminal suffix cannot suppress that next
             // mandatory native operation by erasing the transient owner.
             let mut expiration = state.clone();
-            engine::step(&mut expiration, Action::Discard(choices[..2].to_vec())).unwrap();
+            engine::issue_and_step_for_test(
+                &mut expiration,
+                Action::Discard(choices[..2].to_vec()),
+            )
+            .unwrap();
             assert_eq!(
                 engine::checked_effective_pt(&expiration, target).unwrap(),
                 (5, 5)
@@ -2499,7 +2509,7 @@ mod tests {
                     assert!(engine::ordinary_cleanup_v1::validate(&branch).is_err());
                     assert!(conflicts(&branch, &pool, None));
                     let before = branch.clone();
-                    assert!(engine::step(&mut branch, Action::Pass).is_err());
+                    assert!(engine::issue_and_step_for_test(&mut branch, Action::Pass).is_err());
                     assert_eq!(branch, before);
                     assert!(
                         super::super::sampler::redeterminize(&mut branch, actor, 110_516).is_err()
@@ -2509,7 +2519,8 @@ mod tests {
             }
             let mut replay = restored;
             for branch in [&mut state, &mut replay, &mut sampled] {
-                engine::step(branch, Action::Discard(choices[..2].to_vec())).unwrap();
+                engine::issue_and_step_for_test(branch, Action::Discard(choices[..2].to_vec()))
+                    .unwrap();
                 for _ in 0..48 {
                     let decision = engine::advance_until_decision(branch);
                     assert!(!matches!(decision, Decision::Halted { .. }), "{decision:?}");

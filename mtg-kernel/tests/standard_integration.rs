@@ -1,5 +1,8 @@
 //! Consolidated integration tests; CI runs each module in its own process.
 
+#[path = "common/issue_v1.rs"]
+mod issue_v1;
+
 #[path = "standard/standard_cast_forms_completion_v1.rs"]
 mod standard_cast_forms_completion_v1;
 #[path = "standard/standard_characteristics_completion_v1.rs"]
