@@ -1578,6 +1578,15 @@ fn halt_source(
                 .as_ref()
                 .map(|pending| pending.ctx.source)
         })
+        // A cast the driver is still finishing is the operation it resumes:
+        // its own validation, payment and publication passes name the spell.
+        .or_else(|| {
+            world?
+                .engine
+                .pending_cast
+                .as_ref()
+                .map(|pending| pending.spell)
+        })
         .or(budget.resolving_source)
 }
 

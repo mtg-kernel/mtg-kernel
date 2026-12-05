@@ -82,8 +82,15 @@ fn private_draw_commit_refuses_a_crossed_brainstorm_context() {
         &state,
         ctx.source,
         |scene| {
-            event::propose_draw_attempt(scene, ctx.controller);
-            event::commit_without_linked_aura_v1(scene, event::ProposedEvent::draw(ctx.controller));
+            // Brainstorm's resolution steps run directly, so mark that
+            // resolution as `resolve_top_of_stack` does.
+            crate::step_bound_v1::with_resolving_source_v1(scene, ctx.source, |scene| {
+                event::propose_draw_attempt(scene, ctx.controller);
+                event::commit_without_linked_aura_v1(
+                    scene,
+                    event::ProposedEvent::draw(ctx.controller),
+                );
+            });
         },
         |event| matches!(event, CommittedEvent::Draw { object: Some(id), .. } if *id == first),
     );

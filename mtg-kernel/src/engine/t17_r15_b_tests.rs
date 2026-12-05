@@ -45,6 +45,12 @@ fn expect_halt(state: &mut GameState, source: ObjectId) {
 
 fn arm(state: &mut GameState, steps: u64) {
     start_at(state, steps);
+    // These witnesses run the top item's resolution steps directly (see
+    // `driver_context`), so the meter marks that resolution as
+    // `resolve_top_of_stack` does.
+    let mut budget = state.engine.event_history.step_budget_v1();
+    budget.resolving_source = state.stack.last().map(|item| item.source);
+    state.engine.event_history.set_step_budget_v1(budget);
     late_charges_v1::take();
     late_writes_v1::take();
 }
