@@ -36332,6 +36332,8 @@ fn finish_pending_spell_copy_resolution(
     if stop_crossed_at_v1(state, pending.resolving_source) {
         return Ok(());
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "spell departure stack scan");
     if state
         .stack
         .iter()

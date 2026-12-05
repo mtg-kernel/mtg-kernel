@@ -15,7 +15,7 @@ use super::*;
 use crate::mana::ManaColor;
 use crate::policy_observation_v6::tests::put;
 use crate::step_bound_v1::{
-    crossed_v1, late_charges_v1, late_writes_v1, receipt_tests_v1::start_at,
+    crossed_v1, late_charges_v1, late_reads_v1, late_writes_v1, receipt_tests_v1::start_at,
     steps_since_decision_v1, STEP_BOUND_V1,
 };
 
@@ -309,7 +309,16 @@ fn chain_lightning_departure_crossing_after_a_declined_copy_names_the_spell() {
     let ((fit, declined), (crossed, stopped)) = at_bound(
         &state,
         chain,
-        |s: &mut GameState| step(s, Action::ChooseSpellCopyPayment(false)),
+        |s| {
+            late_reads_v1::take();
+            let result = step(s, Action::ChooseSpellCopyPayment(false));
+            let late_reads = late_reads_v1::take();
+            assert!(
+                late_reads.is_empty(),
+                "size-dependent reads after the crossing: {late_reads:?}"
+            );
+            result
+        },
         departure,
     );
     assert_eq!(declined, Ok(()));
@@ -320,10 +329,8 @@ fn chain_lightning_departure_crossing_after_a_declined_copy_names_the_spell() {
         fit.engine.priority_round > state.engine.priority_round,
         "the exact fit opens priority"
     );
-    // The departure is the answer's last work. The stack no longer shows the
-    // spell, so its halt (`at_bound`) names it only through the settlement
-    // at the departure: no stack scan, trigger collection or priority
-    // follows the crossing.
+    // The departure removes the spell from the stack. The halt still names
+    // the spell, and the crossing leaves the priority round untouched.
     assert_eq!(stopped, Ok(()));
     assert_eq!(stage(&crossed), None);
     assert_eq!(crossed.objects.get(chain).zone, Zone::Graveyard);

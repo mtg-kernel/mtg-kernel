@@ -384,6 +384,28 @@ pub(crate) mod late_writes_v1 {
     }
 }
 
+/// Size-dependent reads reached after the interval crossed (tests only).
+#[cfg(test)]
+pub(crate) mod late_reads_v1 {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SITES: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn note_if_crossed(state: &crate::state::GameState, site: &'static str) {
+        if super::work_exceeded_v1(state) {
+            SITES.with(|sites| sites.borrow_mut().push(site));
+        }
+    }
+
+    /// Returns and clears the recorded sites.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(crate) fn take() -> Vec<&'static str> {
+        SITES.with(|sites| std::mem::take(&mut *sites.borrow_mut()))
+    }
+}
+
 /// A world's issuance evidence. Transient exactly like the budget: kept in
 /// `EventHistoryV1`, copied by a clone (an in-process snapshot keeps its
 /// evidence), never serialized, hashed, compared or printed.
