@@ -75,7 +75,10 @@ pub(super) fn candidates(
         let mut targets = choice.targets.clone();
         let mut contracts = choice.contracts.clone();
         targets.push(target);
-        contracts.push(StackTargetContractV4::capture(state, target));
+        contracts.push(
+            StackTargetContractV4::try_capture(state, target)
+                .ok_or("a copy target records no source")?,
+        );
         crate::engine::copy_snapshot_prefix_can_complete(
             state,
             &choice.spell,
@@ -179,7 +182,8 @@ pub(super) fn finish(
         }
         (
             selected.target,
-            StackTargetContractV4::capture(state, selected.target),
+            StackTargetContractV4::try_capture(state, selected.target)
+                .ok_or("the chosen copy target records no source")?,
         )
     } else {
         if !can_keep(state, pending, &choice)? {

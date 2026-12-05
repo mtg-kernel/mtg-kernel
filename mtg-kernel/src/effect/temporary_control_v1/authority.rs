@@ -196,7 +196,7 @@ pub(super) fn install(state: &mut GameState, ctx: &ExecCtx, object: ObjectId, ti
     };
     let capture = InstallationV1 {
         source,
-        target: StackTargetContractV4::capture(state, Target::Object(object)),
+        target: StackTargetContractV4::of_object(state, object),
         recipient_snapshot: serde_json::to_string(state.objects.get(object))
             .expect("recipient serializes"),
         previous_controller: state.objects.get(object).controller,

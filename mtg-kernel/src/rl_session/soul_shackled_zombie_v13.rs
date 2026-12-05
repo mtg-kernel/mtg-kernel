@@ -144,7 +144,11 @@ impl FastActorSessionV1 {
                     let choices = legal_targets
                         .iter()
                         .map(|target| {
-                            selected_ref(&StackTargetContractV4::capture(&self.state, *target))
+                            StackTargetContractV4::try_capture(&self.state, *target)
+                                .ok_or_else(|| {
+                                    RlContractError("a legal target records no source".into())
+                                })
+                                .and_then(|contract| selected_ref(&contract))
                         })
                         .collect::<Result<Vec<_>, RlContractError>>()?;
                     (choices, *can_finish)

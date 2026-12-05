@@ -106,7 +106,7 @@ fn put_stack_spell(
     let target_contracts = targets
         .iter()
         .copied()
-        .map(|target| StackTargetContractV4::capture(state, target))
+        .map(|target| StackTargetContractV4::try_capture(state, target).unwrap())
         .collect();
     state.engine.next_stack_item_id += 1;
     let stack_item_id = StackItemId(state.engine.next_stack_item_id);

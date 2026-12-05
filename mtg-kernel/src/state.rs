@@ -1259,34 +1259,38 @@ pub enum StackTargetContractV4 {
 }
 
 impl StackTargetContractV4 {
+    /// The contract of `target`, for tests: a stack target with no row, or
+    /// whose row records no source, stops the test. Engine code uses
+    /// [`Self::try_capture`] and refuses instead.
+    #[cfg(test)]
     pub fn capture(state: &GameState, target: Target) -> StackTargetContractV4 {
+        Self::try_capture(state, target)
+            .expect("captured stack target exists and records its source")
+    }
+
+    /// The contract of `target`, or `None` for a stack target with no row,
+    /// or whose row records neither its ability source nor its spell source.
+    /// A saved game can name such a row; callers refuse rather than stop.
+    pub fn try_capture(state: &GameState, target: Target) -> Option<StackTargetContractV4> {
         match target {
-            Target::StackItem(stack_item_id) => Self::capture_stack_item(state, stack_item_id)
-                .expect("captured stack target exists and records its source"),
-            Target::Player(player) => StackTargetContractV4::Player(player),
-            Target::Object(object) => {
-                let live = state.objects.get(object);
-                StackTargetContractV4::Object {
-                    object,
-                    card_def: live.card_def,
-                    owner: live.owner,
-                    controller: live.controller,
-                    zone: live.zone,
-                    zone_change_count: live.zone_change_count,
-                    spell_copy_origin: live.spell_copy_origin,
-                }
-            }
+            Target::StackItem(stack_item_id) => Self::capture_stack_item(state, stack_item_id),
+            Target::Player(player) => Some(StackTargetContractV4::Player(player)),
+            Target::Object(object) => Some(Self::of_object(state, object)),
         }
     }
 
-    /// [`Self::capture`], or `None` for a stack target with no row, or whose
-    /// row records neither its ability source nor its spell source. A saved
-    /// game can name such a row; restore checks compare against this and
-    /// refuse rather than stop.
-    pub(crate) fn try_capture(state: &GameState, target: Target) -> Option<StackTargetContractV4> {
-        match target {
-            Target::StackItem(stack_item_id) => Self::capture_stack_item(state, stack_item_id),
-            _ => Some(Self::capture(state, target)),
+    /// The contract of an object target. It names no stack row, so it
+    /// cannot fail; object ids in a restored game are bounded at restore.
+    pub fn of_object(state: &GameState, object: ObjectId) -> StackTargetContractV4 {
+        let live = state.objects.get(object);
+        StackTargetContractV4::Object {
+            object,
+            card_def: live.card_def,
+            owner: live.owner,
+            controller: live.controller,
+            zone: live.zone,
+            zone_change_count: live.zone_change_count,
+            spell_copy_origin: live.spell_copy_origin,
         }
     }
 

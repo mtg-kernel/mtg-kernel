@@ -636,10 +636,11 @@ fn rl_contract_ceased_objects_leave_live_effects_but_remain_historical_stack_tar
                 mtg_kernel::state::StackStateV4::spell(mtg_kernel::state::CastMethodV4::Normal);
             v4.stack_item_id = mtg_kernel::ids::StackItemId(1);
             v4.target_spec = Some(TargetSpec::AnyTarget);
-            v4.target_contracts = vec![mtg_kernel::state::StackTargetContractV4::capture(
+            v4.target_contracts = vec![mtg_kernel::state::StackTargetContractV4::try_capture(
                 &state,
                 Target::Object(token),
-            )];
+            )
+            .unwrap()];
             v4.source_contract = Some(mtg_kernel::state::StackSourceContractV4::capture(
                 &state,
                 source,
@@ -1605,7 +1606,8 @@ fn rl_contract_chain_copy_keeps_historical_target_through_same_generation_contro
     );
     let parent = make_object(&mut state, PlayerId::P0, "Chain Lightning", Zone::Stack);
     let contract =
-        mtg_kernel::state::StackTargetContractV4::capture(&state, Target::Object(target));
+        mtg_kernel::state::StackTargetContractV4::try_capture(&state, Target::Object(target))
+            .unwrap();
     let mut parent_v4 =
         mtg_kernel::state::StackStateV4::spell(mtg_kernel::state::CastMethodV4::Normal);
     parent_v4.stack_item_id = mtg_kernel::ids::StackItemId(1);

@@ -800,7 +800,8 @@ pub(crate) fn drive(
                 state, spell, controller, targets,
             )?;
             for target in replacements {
-                let contract = StackTargetContractV4::capture(state, target);
+                let contract = StackTargetContractV4::try_capture(state, target)
+                    .ok_or("a replacement target records no source")?;
                 if target == spell.targets[slot] && contract == spell.v4.target_contracts[slot] {
                     continue;
                 }
