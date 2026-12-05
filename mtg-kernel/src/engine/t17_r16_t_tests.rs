@@ -193,8 +193,18 @@ fn absorbing_metamorph_bombardment_loan_returns_the_stack_at_a_resumed_crossing(
             source: metamorph,
         }
     );
-    // The loaned row is returned before the crossing propagates: the public
-    // stack is the one the resume started from, the paid activation included.
-    assert_eq!(crossed.stack, paused.stack);
+    // The loaned row is returned before the crossing propagates. The public
+    // stack is the one the resume started from: the paused stack without the
+    // entry trigger the driver holds aside, the paid activation included. The
+    // old order left the loaned trigger row on the stack.
+    let mut resume_entry = paused.stack.clone();
+    let held = resume_entry.pop().expect("the entry trigger is resolving");
+    assert_eq!(held.kind, StackItemKind::TriggeredAbility);
+    assert_eq!(held.source, metamorph);
+    assert_eq!(crossed.stack, resume_entry);
     assert!(crossed.stack.iter().any(|item| item == &activation));
+    assert!(!crossed
+        .stack
+        .iter()
+        .any(|item| item.v4.stack_item_id == held.v4.stack_item_id));
 }
