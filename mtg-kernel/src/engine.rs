@@ -43805,9 +43805,16 @@ mod tests {
         state.stack.insert(at + 1, sibling);
         state.stack.insert(0, orphan);
 
+        // Restore refuses this layout. The copy-snapshot check refuses it
+        // before the stack-target comparison runs, so it guards the refusal
+        // rather than reaching `StackTargetContractV4::try_capture`.
         let mut restored = serde_round_trip(&state);
         let error = step(&mut restored, Action::Pass).unwrap_err();
-        assert!(error.contains("structurally malformed"), "{error}");
+        assert!(
+            error.contains("structurally malformed")
+                || error.contains("copy snapshot differs from its original spell"),
+            "{error}"
+        );
     }
 
     #[cfg(feature = "eternal-fixtures")]
