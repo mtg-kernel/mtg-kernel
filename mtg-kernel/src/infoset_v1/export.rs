@@ -1908,6 +1908,9 @@ fn export_versioned(
                 // The public cast announcement right before SpellCast; an
                 // unlinked reference in it becomes an unnamed tombstone.
                 | crate::event::CommittedEvent::PublishedCastIdentityV1 { .. }
+                // A finished spell's offer can name a card that went back
+                // into a library. Keep the history without linking that card.
+                | crate::event::CommittedEvent::SpellResolutionOptionalCostOfferedV1 { .. }
         )
             // This marker precedes a face-down battlefield departure. It
             // carries only an object/epoch, so v2 can preserve it with an
