@@ -19686,9 +19686,9 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
             // The checkpoint after the departure still belongs to the spell:
             // a crossing in its SBA sweep names the spell.
             step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
-            if stop_crossed_at_v1(state, source) {
-                return;
-            }
+            // A crossing there settles at the spell, and nothing follows this
+            // arm.
+            stop_crossed_at_v1(state, source);
         }
         DiscardResume::FinishOptionalCost {
             source,
