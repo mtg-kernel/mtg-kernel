@@ -295,11 +295,23 @@ SHA-256 `25dd7a46c36a01c5dc92eaccddbc58479a4e7d4753aa4becf010c2ddc233f8e5`.
 | EtaliPrimalStormReceiptV1 | etali_primal_storm_consumer_v1::tests::paid_attack_repeated_free_casts_source_departure_hidden_pair_and_index_parity_both_seats | 9129727aebc9208355f74f26daa17c46a7e35a5d613e2c4e1da1e2405681ac3d |
 
 `MiracleDrawSuspendedV1`, `MiracleDrawResumedV1`, `ResolutionDiscardWaitsV1`,
-`ResolutionDrawChoiceOfferedV1` and `ResolutionDrawChoiceAnsweredV1` (the last
-five rows) are hand-built from their declared fields. They exercise kind
+`ResolutionDrawChoiceOfferedV1` and `ResolutionDrawChoiceAnsweredV1` are
+hand-built from their declared fields. They exercise kind
 indexing and value serialization, not a replayable resolution.
 
-`PaidCostCardCastAbortedV1` (issue #1030, the last row) is hand-built from its
+`PaidCostCardCastAbortedV1` (issue #1030) is hand-built from its
 declared field, reusing the `restored` binding shape of the
 `HarvesterCastReversedV1` sample. It exercises kind indexing and value
 serialization, not a replayable aborted cast.
+
+`PrepareCopyCeasedV1` is a hand-built sample of the stack ID recorded when a
+cast Prepare copy ceases without a zone change.
+
+`SpellResolutionOptionalCostOfferedV1` is a hand-built sample of the stack ID
+and the retained row recorded when a physical spell enters its standalone
+resolution cost prompt, reusing the `ExtraTurnOwnerPublishedV1` sample's row.
+
+`SpellCopyCreatedV1` and `SpellCopyCeasedV1` are hand-built samples of the
+arena object, stack ID and recorded parent origin of a virtual spell copy
+when it is put on the stack (naming the `SpellResolutionOptionalCostOfferedV1`
+sample's spell as its parent), and of the same copy when it ceases to exist.

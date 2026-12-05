@@ -388,9 +388,18 @@ impl HarnessSurfaceV1 {
     }
 
     fn next_decision_inner(&mut self, state: &mut GameState) -> SurfaceDecision {
+        if let Some(decision) = engine::restore_preflight_halt_v1(state) {
+            return SurfaceDecision::Decision(decision);
+        }
         if self.blockers.is_some() {
             if let Some(decision) = engine::halt_on_invalid_storm_cast_receipt_v1(state) {
                 return SurfaceDecision::Decision(decision);
+            }
+            if let Err((source, _)) = engine::validate_cached_cast_receipts_v1(state) {
+                return SurfaceDecision::Decision(Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    source,
+                });
             }
         }
         loop {
@@ -510,12 +519,14 @@ impl HarnessSurfaceV1 {
 
     /// Applies the answer to the most recently returned [`SurfaceDecision`].
     pub fn apply(&mut self, state: &mut GameState, action: SurfaceAction) -> Result<(), String> {
+        engine::restore_preflight_v1(state).map_err(|(_, error)| error)?;
         if self.blockers.is_some() {
             engine::validate_storm_cast_receipts_v1(state)?;
         }
         match action {
             SurfaceAction::Action(a) => engine::step(state, a),
             SurfaceAction::DeclareBlockersForAttacker(blockers) => {
+                engine::validate_cached_cast_receipts_v1(state).map_err(|(_, error)| error)?;
                 let reshape = self
                     .blockers
                     .as_mut()
@@ -859,6 +870,11 @@ mod tests {
                 ..crate::state::StackStateV4::spell(crate::state::CastMethodV4::Normal)
             },
         });
+        crate::cast_identity_v1::publish_fixture_cast(
+            &mut state,
+            source_contract,
+            crate::ids::StackItemId(1),
+        );
 
         // The very next suppression recorded must be P0's forced Pass --
         // not P1 getting asked first, not a real re-surfaced window. What

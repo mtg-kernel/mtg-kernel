@@ -2359,6 +2359,34 @@ pub enum CommittedEvent {
     PaidCostCardCastAbortedV1 {
         restored: crate::effect::EffectObjectBinding,
     },
+    /// An Eternal Prepare cast ceased without moving its arena object.
+    PrepareCopyCeasedV1 {
+        stack_item_id: StackItemId,
+    },
+    /// A physical spell reached its standalone resolution-time cost prompt.
+    /// `item` is the exact row the resolver keeps on top of the stack until
+    /// the cost is answered.
+    SpellResolutionOptionalCostOfferedV1 {
+        stack_item_id: StackItemId,
+        item: Box<crate::state::StackItem>,
+    },
+    /// A virtual spell copy (707.10) was put on the stack: its arena object,
+    /// its stack incarnation, and the origin it recorded for its parent (the
+    /// parent's arena object, that parent's stack incarnation and the
+    /// controller it had then). A copy restores against its own creation,
+    /// not against its parent's later controller (Commandeer changes that
+    /// within one incarnation).
+    SpellCopyCreatedV1 {
+        copy: ObjectId,
+        stack_item_id: StackItemId,
+        origin: crate::state::SpellCopyOriginV4,
+    },
+    /// That virtual spell copy left the stack and ceased to exist. Its arena
+    /// object keeps its last zone, so this is the proof that it left.
+    SpellCopyCeasedV1 {
+        copy: ObjectId,
+        stack_item_id: StackItemId,
+    },
 }
 
 pub use crate::fixed_source_damage_v3::OutcomeV3 as FixedDamageOutcomeV3;

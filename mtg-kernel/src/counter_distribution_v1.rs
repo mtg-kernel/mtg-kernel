@@ -93,7 +93,8 @@ pub(super) fn answer(state: &mut GameState, action: &Action) -> Result<(), Strin
     };
     match action {
         Action::ChooseTarget(target) if legal_targets.contains(target) => {
-            let contract = StackTargetContractV4::capture(state, *target);
+            let contract = StackTargetContractV4::try_capture(state, *target)
+                .ok_or("the chosen target records no source")?;
             let live = &mut state.engine.pending_triggers[0];
             let EffectOp::DistributePlusOneCounters {
                 total,

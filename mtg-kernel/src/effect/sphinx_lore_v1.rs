@@ -407,7 +407,9 @@ pub(crate) fn installation(
     {
         return Err("Sphinx granted original card changed".into());
     }
-    let d = &card_def::CARD_DEFS[usize::from(card_def)];
+    let d = card_def::CARD_DEFS
+        .get(usize::from(card_def))
+        .ok_or("Sphinx grant names no matching printing")?;
     if !d
         .types
         .iter()

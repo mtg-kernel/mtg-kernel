@@ -1422,14 +1422,15 @@ fn sailors_bane_ignores_prepared_spell_copies_in_exile() {
 
 #[test]
 fn prepared_spell_copies_cease_when_removed_from_the_stack() {
-    for (response, colors, generic) in [
-        ("Counterspell", [ManaColor::U, ManaColor::U], 0),
-        ("No More Lies", [ManaColor::W, ManaColor::U], 0),
-        ("Mindbreak Trap", [ManaColor::U, ManaColor::U], 2),
+    for (caster, response, colors, generic) in [
+        (P0, "Counterspell", [ManaColor::U, ManaColor::U], 0),
+        (P0, "No More Lies", [ManaColor::W, ManaColor::U], 0),
+        (P0, "Mindbreak Trap", [ManaColor::U, ManaColor::U], 2),
+        (P1, "Counterspell", [ManaColor::U, ManaColor::U], 0),
     ] {
         let mut state = islands();
         let cultivator = put(&mut state, P0, "Carnivorous Cultivator", Zone::Hand);
-        let response = put(&mut state, P1, response, Zone::Hand);
+        let response = put(&mut state, caster.opponent(), response, Zone::Hand);
         pool(&mut state, P0, &[ManaColor::G], 1);
         cast(&mut state, cultivator, &[]);
         settled(&mut state);
@@ -1439,23 +1440,58 @@ fn prepared_spell_copies_cease_when_removed_from_the_stack() {
             .find(|&&id| name_of(&state, id) == "Enroot")
             .expect("prepared Enroot copy");
 
-        pool(&mut state, P0, &[ManaColor::G], 0);
-        let library = state.players[0].library.len();
+        if caster == P1 {
+            // A control change moves the permission to the new controller,
+            // while the generated spell's owner remains its original creator.
+            state.players[0].battlefield.retain(|&id| id != cultivator);
+            state.players[1].battlefield.push(cultivator);
+            state.objects.get_mut(cultivator).controller = P1;
+            state.active_player = P1;
+            state.priority_player = P1;
+            mtg_kernel::event::propose_and_commit(
+                &mut state,
+                mtg_kernel::event::ProposedEvent::mana_add(caster, vec![ManaColor::G]),
+            );
+            assert!(mtg_kernel::trigger::collect_and_process(&mut state).is_empty());
+        } else {
+            pool(&mut state, caster, &[ManaColor::G], 0);
+        }
+        let library = state.players[caster.index()].library.len();
         cast(&mut state, enroot, &[]);
         next(&mut state);
-        assert_eq!(state.players[0].spells_cast_this_turn, 2);
+        assert_eq!(state.objects.get(enroot).owner, P0);
+        let cast_id = state.stack.last().unwrap().v4.stack_item_id;
+        assert_eq!(
+            state.players[caster.index()].spells_cast_this_turn,
+            1 + u16::from(caster == P0),
+        );
+        let mut stripped = state.clone();
+        assert_eq!(stripped.stack.pop().unwrap().source, enroot);
+        let mut stripped = serde_json::from_slice(&serde_json::to_vec(&stripped).unwrap()).unwrap();
+        assert!(engine::step(&mut stripped, Action::Pass)
+            .unwrap_err()
+            .contains("physical stack source has no spell row"));
+        assert!(matches!(
+            engine::advance_until_decision(&mut stripped),
+            Decision::Halted { mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation, source }
+                if source == enroot
+        ));
+
         act(&mut state, Action::Pass);
-        pool(&mut state, P1, &colors, generic);
+        pool(&mut state, caster.opponent(), &colors, generic);
         cast(&mut state, response, &[Target::Object(enroot)]);
         settle_first(&mut state);
 
-        assert_eq!(state.players[0].library.len(), library);
-        assert!(!state.players[0].graveyard.contains(&enroot));
+        assert_eq!(state.players[caster.index()].library.len(), library);
+        assert!(state
+            .players
+            .iter()
+            .all(|player| !player.graveyard.contains(&enroot)));
         assert!(!state.exile.contains(&enroot));
         assert!(state.stack.is_empty());
         assert!(state.engine.event_history.iter().any(|event| matches!(
             event,
-            CommittedEvent::SpellCast { spell, controller: P0 } if *spell == enroot
+            CommittedEvent::SpellCast { spell, controller } if *spell == enroot && *controller == caster
         )));
         assert!(!state.engine.event_history.iter().any(|event| matches!(
             event,
@@ -1464,6 +1500,43 @@ fn prepared_spell_copies_cease_when_removed_from_the_stack() {
         let prepare = &state.eternal_v1.as_ref().unwrap().e7b;
         assert!(prepare.prepared.is_empty());
         assert!(prepare.prepare_copies.is_empty());
+
+        let mut without_departure = state.clone();
+        let history = &mut without_departure.engine.event_history;
+        let before = history.len();
+        history.retain(|event| {
+            !matches!(event, CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } if *stack_item_id == cast_id)
+        });
+        assert_eq!(history.len() + 1, before);
+        let history = &without_departure.engine.event_history;
+        // Pin the old cast/departure layout independently of arena and
+        // catalog numbering. The genuine cast is present and the arena
+        // object still carries Stack, but no departure proof survives.
+        let source = without_departure.objects.get(enroot);
+        let projection = serde_json::json!([
+            name_of(&without_departure, enroot),
+            source.zone,
+            source.zone_change_count,
+            without_departure.stack.len(),
+            without_departure.eternal_v1.as_ref().unwrap().e7b.prepare_copies.len(),
+            history.iter().filter(|event| matches!(event,
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.stack_item_id == cast_id
+            )).count(),
+            history.iter().filter(|event| matches!(event, CommittedEvent::PrepareCopyCeasedV1 {
+                stack_item_id
+            } if *stack_item_id == cast_id)).count(),
+        ]);
+        assert_eq!(
+            projection,
+            serde_json::json!(["Enroot", "Stack", 1, 0, 0, 1, 0]),
+        );
+        let mut without_departure =
+            serde_json::from_slice(&serde_json::to_vec(&without_departure).unwrap()).unwrap();
+        assert_eq!(next(&mut without_departure), next(&mut state.clone()));
+
+        let mut restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(next(&mut restored), next(&mut state));
+        assert_eq!(restored, state);
     }
 }
 
@@ -1581,6 +1654,78 @@ fn chain_of_vapor_bounces_and_its_controller_may_sacrifice_a_land_to_copy_it() {
     assert_eq!(zone(&state, land), Zone::Graveyard);
     assert!(hand_contains(&state, P0, mine), "the copy returned it");
     assert_eq!(zone(&state, regent), Zone::Battlefield);
+}
+
+/// Two links: P1's copy returns P0's Delver, and P0 then sacrifices a land
+/// to copy the copy onto P1's Murktide Regent. Every copy names the chain's
+/// root, and the second is made while the first resolves, so the first
+/// ceases after the second exists. A save after both ceased restores.
+#[test]
+fn chain_of_vapor_copied_twice_restores_after_both_copies_cease() {
+    let mut state = islands();
+    let chain = put(&mut state, P0, "Chain of Vapor", Zone::Hand);
+    let strix = put(&mut state, P1, "Baleful Strix", Zone::Battlefield);
+    let regent = put(&mut state, P1, "Murktide Regent", Zone::Battlefield);
+    let mine = put(&mut state, P0, "Delver of Secrets", Zone::Battlefield);
+    let land = put(&mut state, P1, "Island", Zone::Battlefield);
+    let my_land = put(&mut state, P0, "Island", Zone::Battlefield);
+    pool(&mut state, P0, &[ManaColor::U], 0);
+    cast(&mut state, chain, &[Target::Object(strix)]);
+    settle_with(&mut state, |_, decision| match decision {
+        Decision::ChooseEffectTargets {
+            player: P1,
+            legal_targets,
+            selected_count: 0,
+            ..
+        } if legal_targets.contains(&Target::Object(land)) => {
+            Action::ChooseEffectTarget(Target::Object(land))
+        }
+        Decision::ChooseEffectTargets {
+            player: P1,
+            legal_targets,
+            selected_count: 0,
+            ..
+        } if legal_targets.contains(&Target::Object(mine)) => {
+            Action::ChooseEffectTarget(Target::Object(mine))
+        }
+        Decision::ChooseEffectTargets {
+            player: P0,
+            legal_targets,
+            selected_count: 0,
+            ..
+        } if legal_targets.contains(&Target::Object(my_land)) => {
+            Action::ChooseEffectTarget(Target::Object(my_land))
+        }
+        Decision::ChooseEffectTargets {
+            player: P0,
+            legal_targets,
+            selected_count: 0,
+            ..
+        } if legal_targets.contains(&Target::Object(regent)) => {
+            Action::ChooseEffectTarget(Target::Object(regent))
+        }
+        Decision::ChooseEffectTargets { .. } => Action::FinishEffectSelection,
+        other => first_answer(other),
+    });
+    assert!(hand_contains(&state, P1, strix));
+    assert!(hand_contains(&state, P0, mine));
+    assert!(
+        hand_contains(&state, P1, regent),
+        "the second copy returned it"
+    );
+    assert_eq!(zone(&state, land), Zone::Graveyard);
+    assert_eq!(zone(&state, my_land), Zone::Graveyard);
+    let copies: Vec<ObjectId> = state
+        .objects
+        .iter()
+        .filter(|(_, object)| object.spell_copy_origin.is_some_and(|o| o.parent == chain))
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(copies.len(), 2, "both copies name the chain's root");
+    let mut restored: GameState =
+        serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+    let decision = engine::advance_until_decision(&mut restored);
+    assert!(!matches!(decision, Decision::Halted { .. }), "{decision:?}");
 }
 
 #[test]

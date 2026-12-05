@@ -504,9 +504,9 @@ fn candidates_current_scope_inner_v68(
                     selected_count,
                     target: crate::divine_public_v44::target_ref_v44(
                         state,
-                        crate::state::StackTargetContractV4::capture(
+                        crate::state::StackTargetContractV4::of_object(
                             state,
-                            crate::state::Target::Object(crate::ids::ObjectId(target.arena_id)),
+                            crate::ids::ObjectId(target.arena_id),
                         ),
                     )?,
                 },
