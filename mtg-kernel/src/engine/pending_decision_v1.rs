@@ -345,7 +345,10 @@ fn miracle_link_live(state: &GameState, offer: ObjectLinkV4) -> bool {
 }
 
 /// Match the driver's pending menu precedence. An owner-free choice stops
-/// the lookup so that choices waiting behind it cannot supply its source.
+/// this lookup, so choices waiting behind it cannot supply its source. A
+/// `None` owner is not `ObjectId(0)`: `step_bound_v1::halt_source` then
+/// falls through to the staged effect, the pending effect, the pending cast
+/// and the resolution mark.
 pub(crate) fn owner(state: &GameState) -> Option<ObjectId> {
     let engine = &state.engine;
     if crate::graveyard_order_v1::paused(state)
