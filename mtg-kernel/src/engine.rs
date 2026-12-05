@@ -43676,6 +43676,134 @@ mod tests {
         );
     }
 
+    /// Drives a restored game with `answer` until play refuses: a halt, or
+    /// an error from a step. Reaching `limit` decisions without one fails.
+    #[cfg(feature = "eternal-fixtures")]
+    fn drive_until_refused(
+        state: &mut GameState,
+        limit: usize,
+        mut answer: impl FnMut(&GameState, &Decision) -> Action,
+    ) -> String {
+        for _ in 0..limit {
+            let decision = advance_until_decision(state);
+            if let Decision::Halted { .. } = decision {
+                return format!("{decision:?}");
+            }
+            let action = answer(state, &decision);
+            if let Err(error) = step(state, action) {
+                return error;
+            }
+        }
+        panic!("play went on without refusing");
+    }
+
+    /// Two Guttersnipe triggers on the stack, from two Lightning Bolts, the
+    /// second with both source contracts cleared. Returns the game, the
+    /// first trigger as a target, and Guttersnipe.
+    #[cfg(feature = "eternal-fixtures")]
+    fn two_guttersnipe_triggers_the_second_without_source(
+        extra_hand: &[&str],
+    ) -> (GameState, Target, Vec<ObjectId>) {
+        let mut state = ready_game_in_main1(0);
+        let snipe = put_on_battlefield(&mut state, PlayerId::P0, "Guttersnipe");
+        let bolts = [
+            put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt"),
+            put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt"),
+        ];
+        let extra: Vec<ObjectId> = extra_hand
+            .iter()
+            .map(|name| put_in_hand(&mut state, PlayerId::P0, name))
+            .collect();
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 4;
+        state.players[0].mana_pool[ManaColor::U.pool_index()] = 4;
+        for bolt in bolts {
+            step(&mut state, Action::CastSpell(bolt)).unwrap();
+            advance_until_decision(&mut state);
+            step(
+                &mut state,
+                Action::ChooseTarget(Target::Player(PlayerId::P1)),
+            )
+            .unwrap();
+            advance_until_decision(&mut state);
+        }
+        let triggers: Vec<usize> = state
+            .stack
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.kind == StackItemKind::TriggeredAbility && row.source == snipe)
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(triggers.len(), 2, "one Guttersnipe trigger per Bolt");
+        let kept = Target::StackItem(state.stack[triggers[0]].v4.stack_item_id);
+        let row = &mut state.stack[triggers[1]];
+        row.v4.ability_source_contract = None;
+        row.v4.source_contract = None;
+        (state, kept, extra)
+    }
+
+    /// A replicated Consign to Memory offers its copy new targets. A restored
+    /// triggered ability that records no source, listed among them, makes
+    /// play refuse instead of stopping.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn replicated_consign_copy_refuses_a_sourceless_trigger_among_its_targets() {
+        let (state, kept, extra) =
+            two_guttersnipe_triggers_the_second_without_source(&["Consign to Memory"]);
+        let consign = extra[0];
+        let mut restored = serde_round_trip(&state);
+        step(&mut restored, Action::CastSpell(consign)).unwrap();
+        let mut chose_target = false;
+        let refusal = drive_until_refused(&mut restored, 12, |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. }
+                if !chose_target && legal_targets.contains(&kept) =>
+            {
+                chose_target = true;
+                Action::ChooseTarget(kept)
+            }
+            Decision::ChooseEffectOption {
+                option_count: 2, ..
+            } => Action::ChooseEffectOption(1),
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            other => panic!("unexpected decision before the copy's targets: {other:?}"),
+        });
+        assert!(
+            refusal.contains("records no source") || refusal.contains("Halted"),
+            "{refusal}"
+        );
+    }
+
+    /// Lutri copies Stifle and offers the copy new targets, though keeping
+    /// the original is legal. A restored triggered ability that records no
+    /// source among them makes play refuse instead of stopping.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn lutri_copy_of_stifle_refuses_a_sourceless_trigger_among_its_targets() {
+        let (mut state, kept, extra) = two_guttersnipe_triggers_the_second_without_source(&[
+            "Stifle",
+            "Lutri, the Spellchaser",
+        ]);
+        let (stifle, lutri) = (extra[0], extra[1]);
+        step(&mut state, Action::CastSpell(stifle)).unwrap();
+        advance_until_decision(&mut state);
+        step(&mut state, Action::ChooseTarget(kept)).unwrap();
+        advance_until_decision(&mut state);
+        let mut restored = serde_round_trip(&state);
+        step(&mut restored, Action::CastSpell(lutri)).unwrap();
+        let refusal = drive_until_refused(&mut restored, 16, |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(stifle)) =>
+            {
+                Action::ChooseTarget(Target::Object(stifle))
+            }
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            other => panic!("unexpected decision before the copy's targets: {other:?}"),
+        });
+        assert!(
+            refusal.contains("records no source") || refusal.contains("Halted"),
+            "{refusal}"
+        );
+    }
+
     #[test]
     fn cast_receipt_restore_refuses_unknown_printing_on_optional_cost_battlefield_list() {
         let (mut state, _) = highway_robbery_waiting_for_discard_or_sacrifice();
