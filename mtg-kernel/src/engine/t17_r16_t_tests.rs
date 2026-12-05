@@ -166,8 +166,9 @@ fn absorbing_metamorph_bombardment_loan_returns_the_stack_at_a_resumed_crossing(
 
     // The search result, the Equipment's move to hand, is the resumed frame's
     // first receipt. The answer records the pick; the driver then resumes the
-    // paused entry trigger, so the watch covers both. The pause holds a staged
-    // source, so only the step count of the budget changes.
+    // paused entry trigger, so the watch covers both. Only the step count of
+    // the budget changes: the rest of the paused meter stays as the pause left
+    // it, as the real answer sees it (`start_at` would reset it).
     let pick_at = |steps: u64| {
         let mut state = paused.clone();
         let mut budget = state.engine.event_history.step_budget_v1();
