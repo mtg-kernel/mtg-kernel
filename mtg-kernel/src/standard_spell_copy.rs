@@ -582,7 +582,7 @@ fn materialize_validated_copy_snapshot(
     copy.v4.optional_additional_cost_paid = None;
     // Additional costs are not paid again; their choices and X are copied.
     let id = copy.v4.stack_item_id;
-    record_spell_copy_creation_v1(state, source, id);
+    record_spell_copy_creation_v1(state, source, id).map_err(|crossed| crossed.into_native_v1())?;
     // The object and source contract exist now; stack membership does not
     // exist until the insertion below. The targeting logger then checks the
     // complete stack contract, including that unique membership.
