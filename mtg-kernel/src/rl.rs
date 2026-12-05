@@ -11716,10 +11716,9 @@ pub(crate) fn stack_item_target_ref(
     if !state.stack.iter().any(|item| item.v4.stack_item_id == id) {
         return Err(RlContractError("stack target no longer exists".into()));
     }
-    stack_item_target_ref_from_contract(
-        state,
-        crate::state::StackTargetContractV4::capture(state, Target::StackItem(id)),
-    )
+    let contract = crate::state::StackTargetContractV4::try_capture(state, Target::StackItem(id))
+        .ok_or_else(|| RlContractError("stack target records no source".into()))?;
+    stack_item_target_ref_from_contract(state, contract)
 }
 
 fn target_ref_visible(

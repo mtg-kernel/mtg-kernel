@@ -35576,8 +35576,11 @@ pub(crate) fn retarget_spell_targets_v1(
 ) -> Result<(), String> {
     let contracts = targets
         .iter()
-        .map(|&target| StackTargetContractV4::capture(state, target))
-        .collect::<Vec<_>>();
+        .map(|&target| {
+            StackTargetContractV4::try_capture(state, target)
+                .ok_or("the chosen stack target records no source")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let item = state
         .stack
         .iter()
@@ -35686,7 +35689,8 @@ pub(crate) fn copy_resolving_spell_for_v1(
     let stack_item_id = next_stack_item_id(&mut staged);
     let source_contract =
         StackSourceContractV4::capture(&staged, copy_source, CastMethodV4::Normal);
-    let contract = StackTargetContractV4::capture(&staged, target);
+    let contract = StackTargetContractV4::try_capture(&staged, target)
+        .ok_or("the chosen stack target records no source")?;
     let copy = StackItem {
         kind: StackItemKind::Spell,
         source: copy_source,
@@ -35755,7 +35759,8 @@ pub(crate) fn finish_spell_copy_targets(
             copy_stack_item,
             Some(target),
         )?;
-        let contract = StackTargetContractV4::capture(state, target);
+        let contract = StackTargetContractV4::try_capture(state, target)
+            .ok_or("the chosen stack target records no source")?;
         let copy = state
             .stack
             .iter_mut()
@@ -36604,7 +36609,8 @@ fn apply_choose_spell_copy_target(state: &mut GameState, target: Target) -> Resu
     let copy_stack_item = pending
         .copy_stack_item
         .ok_or("the target-stage spell copy lacks a stack incarnation")?;
-    let target_contract = StackTargetContractV4::capture(state, target);
+    let target_contract = StackTargetContractV4::try_capture(state, target)
+        .ok_or("the chosen stack target records no source")?;
     crate::fake_your_own_death_v50::spell_custody::record_copy_target_input(
         state,
         copy_stack_item,
