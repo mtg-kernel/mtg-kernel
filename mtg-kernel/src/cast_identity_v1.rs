@@ -106,6 +106,21 @@ pub(crate) fn publish(
         .push(CommittedEvent::PublishedCastIdentityV1 { receipt })
 }
 
+/// Give a synthetic stack fixture the history of a finalized cast without
+/// scheduling gameplay triggers as a side effect of fixture construction.
+#[cfg(test)]
+pub(crate) fn publish_fixture_cast(
+    state: &mut GameState,
+    source: StackSourceContractV4,
+    stack_item_id: StackItemId,
+) {
+    publish(state, source, stack_item_id, None, None);
+    state.engine.event_history.push(CommittedEvent::SpellCast {
+        spell: source.source,
+        controller: source.controller,
+    });
+}
+
 /// Original public casting identity of a stale link's current battlefield object.
 pub(crate) fn archived_battlefield_cast(
     state: &GameState,

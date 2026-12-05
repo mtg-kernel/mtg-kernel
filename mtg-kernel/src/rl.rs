@@ -11240,6 +11240,17 @@ fn player_status_v1(player: &crate::state::PlayerState) -> PlayerStatusV1 {
 }
 
 pub(crate) fn projected_card_def(state: &GameState, id: ObjectId, generation: u32) -> u16 {
+    try_projected_card_def(state, id, generation).expect("face-down sentinel registered")
+}
+
+/// [`projected_card_def`], or `None` for a face-down card in a build whose
+/// catalog has no face-down printing. Only a saved game can place a
+/// face-down card in such a build.
+pub(crate) fn try_projected_card_def(
+    state: &GameState,
+    id: ObjectId,
+    generation: u32,
+) -> Option<u16> {
     let object = state.objects.get(id);
     if object.zone_change_count == generation {
         if let Some(face) = object.v4.face_down_v1 {
@@ -11247,11 +11258,10 @@ pub(crate) fn projected_card_def(state: &GameState, id: ObjectId, generation: u3
                 "Face-down creature"
             } else {
                 "Face-down card"
-            })
-            .expect("face-down sentinel registered");
+            });
         }
     }
-    object.card_def
+    Some(object.card_def)
 }
 fn known_face_down_cards_v1(
     state: &GameState,
@@ -11714,10 +11724,9 @@ pub(crate) fn stack_item_target_ref(
     if !state.stack.iter().any(|item| item.v4.stack_item_id == id) {
         return Err(RlContractError("stack target no longer exists".into()));
     }
-    stack_item_target_ref_from_contract(
-        state,
-        crate::state::StackTargetContractV4::capture(state, Target::StackItem(id)),
-    )
+    let contract = crate::state::StackTargetContractV4::try_capture(state, Target::StackItem(id))
+        .ok_or_else(|| RlContractError("stack target records no source".into()))?;
+    stack_item_target_ref_from_contract(state, contract)
 }
 
 fn target_ref_visible(

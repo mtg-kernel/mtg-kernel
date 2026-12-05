@@ -303,7 +303,7 @@ pub(crate) fn record_removal_input(
         publication: owner.publication,
         item: Box::new(owner.item.clone()),
         outcome,
-        target_now: live.map(|_| StackTargetContractV4::capture(state, Target::Object(target))),
+        target_now: live.map(|_| StackTargetContractV4::of_object(state, target)),
         target_is_zombie_creature: live.is_some_and(|o| {
             CARD_DEFS[usize::from(o.card_def)]
                 .types

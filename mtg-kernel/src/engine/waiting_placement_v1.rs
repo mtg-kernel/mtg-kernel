@@ -16,6 +16,10 @@ use std::hash::{Hash, Hasher};
 pub(super) struct QueueV1(Vec<PendingTrigger>);
 
 impl QueueV1 {
+    pub(super) fn as_slice(&self) -> &[PendingTrigger] {
+        &self.0
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -45,7 +49,7 @@ impl QueueV1 {
 /// - no decision `advance_until_decision` serves ahead of trigger placement;
 /// - only fresh captures: unordered and untargeted, with a valid source.
 pub(super) fn validate(state: &GameState) -> Result<(), String> {
-    let queue = &state.engine.waiting_placement_triggers.0;
+    let queue = state.engine.waiting_placement_triggers.as_slice();
     if queue.is_empty() {
         return Ok(());
     }

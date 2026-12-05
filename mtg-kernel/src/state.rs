@@ -1261,59 +1261,76 @@ pub enum StackTargetContractV4 {
 }
 
 impl StackTargetContractV4 {
+    /// The contract of `target`, for tests: a stack target with no row, or
+    /// whose row records no source, stops the test. Engine code uses
+    /// [`Self::try_capture`] and refuses instead.
+    #[cfg(test)]
     pub fn capture(state: &GameState, target: Target) -> StackTargetContractV4 {
+        Self::try_capture(state, target)
+            .expect("captured stack target exists and records its source")
+    }
+
+    /// The contract of `target`, or `None` for a stack target with no row,
+    /// or whose row records neither its ability source nor its spell source.
+    /// A saved game can name such a row; callers refuse rather than stop.
+    pub fn try_capture(state: &GameState, target: Target) -> Option<StackTargetContractV4> {
         match target {
-            Target::StackItem(stack_item_id) => {
-                let item = state
-                    .stack
-                    .iter()
-                    .find(|item| item.v4.stack_item_id == stack_item_id)
-                    .expect("captured stack target exists");
-                let (card_def, owner, source_zone, source_zone_change_count) =
-                    if let Some(source) = item.v4.ability_source_contract {
-                        (
-                            source.card_def,
-                            source.owner,
-                            source.zone,
-                            source.zone_change_count,
-                        )
-                    } else {
-                        let source = item
-                            .v4
-                            .source_contract
-                            .expect("spell stack target has provenance");
-                        (
-                            source.card_def,
-                            source.owner,
-                            Zone::Stack,
-                            source.zone_change_count,
-                        )
-                    };
-                StackTargetContractV4::StackItem {
-                    stack_item_id,
-                    source: item.source,
-                    card_def,
-                    owner,
-                    controller: item.controller,
-                    source_zone,
-                    source_zone_change_count,
-                    kind: item.kind,
-                }
-            }
-            Target::Player(player) => StackTargetContractV4::Player(player),
-            Target::Object(object) => {
-                let live = state.objects.get(object);
-                StackTargetContractV4::Object {
-                    object,
-                    card_def: live.card_def,
-                    owner: live.owner,
-                    controller: live.controller,
-                    zone: live.zone,
-                    zone_change_count: live.zone_change_count,
-                    spell_copy_origin: live.spell_copy_origin,
-                }
-            }
+            Target::StackItem(stack_item_id) => Self::capture_stack_item(state, stack_item_id),
+            Target::Player(player) => Some(StackTargetContractV4::Player(player)),
+            Target::Object(object) => Some(Self::of_object(state, object)),
         }
+    }
+
+    /// The contract of an object target. It names no stack row, so it
+    /// cannot fail; object ids in a restored game are bounded at restore.
+    pub fn of_object(state: &GameState, object: ObjectId) -> StackTargetContractV4 {
+        let live = state.objects.get(object);
+        StackTargetContractV4::Object {
+            object,
+            card_def: live.card_def,
+            owner: live.owner,
+            controller: live.controller,
+            zone: live.zone,
+            zone_change_count: live.zone_change_count,
+            spell_copy_origin: live.spell_copy_origin,
+        }
+    }
+
+    fn capture_stack_item(
+        state: &GameState,
+        stack_item_id: StackItemId,
+    ) -> Option<StackTargetContractV4> {
+        let item = state
+            .stack
+            .iter()
+            .find(|item| item.v4.stack_item_id == stack_item_id)?;
+        let (card_def, owner, source_zone, source_zone_change_count) =
+            if let Some(source) = item.v4.ability_source_contract {
+                (
+                    source.card_def,
+                    source.owner,
+                    source.zone,
+                    source.zone_change_count,
+                )
+            } else {
+                let source = item.v4.source_contract?;
+                (
+                    source.card_def,
+                    source.owner,
+                    Zone::Stack,
+                    source.zone_change_count,
+                )
+            };
+        Some(StackTargetContractV4::StackItem {
+            stack_item_id,
+            source: item.source,
+            card_def,
+            owner,
+            controller: item.controller,
+            source_zone,
+            source_zone_change_count,
+            kind: item.kind,
+        })
     }
 
     pub const fn target(self) -> Target {
@@ -1468,7 +1485,9 @@ fn stack_target_contract_shape(
                 .stack
                 .iter()
                 .find(|item| item.v4.stack_item_id == stack_item_id)
-                .is_none_or(|_| StackTargetContractV4::capture(state, target) == contract);
+                .is_none_or(|_| {
+                    StackTargetContractV4::try_capture(state, target) == Some(contract)
+                });
     }
     if let TargetSpec::StandardV1(filter) = spec {
         if target_index >= usize::from(filter.counts().0) {
@@ -2583,6 +2602,24 @@ impl PartialEq for ObservationJournalV1 {
 
 impl Eq for ObservationJournalV1 {}
 
+/// Runtime-only marker for the first engine boundary after deserialization.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RestoredCastReceiptValidationV1(pub(crate) bool);
+
+impl RestoredCastReceiptValidationV1 {
+    fn pending() -> Self {
+        Self(true)
+    }
+}
+
+// Whether the read-only restore check ran is bookkeeping, not game state.
+impl PartialEq for RestoredCastReceiptValidationV1 {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+impl Eq for RestoredCastReceiptValidationV1 {}
+
 /// `Hash` is manual (see the `impl Hash for GameState` block below this
 /// struct): it must reproduce the exact pre-existing field-hash sequence for
 /// a legacy P0-first state, the same discipline `starting_player`'s serde
@@ -2767,6 +2804,8 @@ pub struct GameState {
     /// [`ObservationJournalV1`]. Not serialized, hashed or compared.
     #[serde(skip)]
     pub observation_journal: ObservationJournalV1,
+    #[serde(skip, default = "RestoredCastReceiptValidationV1::pending")]
+    pub(crate) restored_cast_receipts_v1: RestoredCastReceiptValidationV1,
     #[serde(skip)]
     pub(crate) reveal_meaning_v3: crate::reveal_meaning_v3::RevealJournalV3,
     /// Compact public name ledger carried only in reveal-v4 search worlds.
@@ -3397,6 +3436,7 @@ impl GameState {
             public_shroud_v1: false,
             flat_v9_history_v1: None,
             observation_journal: ObservationJournalV1::default(),
+            restored_cast_receipts_v1: RestoredCastReceiptValidationV1::default(),
             reveal_meaning_v3: Default::default(),
             reveal_knowledge_v4: None,
             sampled_history_v1: Default::default(),

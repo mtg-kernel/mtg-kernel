@@ -56,6 +56,30 @@ impl PendingLegendRuleV1 {
         &self.waiting_triggers
     }
 
+    pub(crate) fn saved_references(
+        &self,
+    ) -> (
+        impl Iterator<Item = PlayerId> + '_,
+        impl Iterator<Item = ObjectId> + '_,
+    ) {
+        let players = self
+            .pass
+            .groups
+            .iter()
+            .map(|group| group.controller)
+            .chain(self.pass.losses.iter().copied());
+        let objects = self
+            .pass
+            .groups
+            .iter()
+            .flat_map(|group| &group.objects)
+            .chain(&self.pass.graveyard)
+            .chain(&self.pass.ceasing)
+            .chain(&self.kept)
+            .map(|link| link.object);
+        (players, objects)
+    }
+
     pub(crate) fn public_groups(
         &self,
     ) -> impl Iterator<Item = (PlayerId, Vec<ObjectId>, Option<ObjectId>)> + '_ {

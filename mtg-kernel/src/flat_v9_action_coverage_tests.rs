@@ -3498,7 +3498,7 @@ fn stack_order_changes_v1(ids: &[u64], permutation: &std::collections::BTreeMap<
 /// Design v8 B21's renumbering of seed `seed`: a shuffle of the arena ids
 /// and an order-changing shuffle of the stack-item ids in use. Seed 0 is
 /// the identity.
-fn renumbering_v1(
+pub(crate) fn renumbering_v1(
     state: &GameState,
     seed: u64,
 ) -> (Vec<u32>, std::collections::BTreeMap<u64, u64>) {
@@ -3566,7 +3566,7 @@ fn renumbering_from_ids_v1(
 /// (`infoset_v1/recovery.rs`). Lists the engine builds in arena-id order are
 /// rebuilt as it would have built them, and binding fingerprints that hash
 /// ids are recomputed. The result is encoded, never played on.
-fn relabeled_state_v1(
+pub(crate) fn relabeled_state_v1(
     state: &GameState,
     objects: &[u32],
     stack_items: &std::collections::BTreeMap<u64, u64>,
@@ -3859,6 +3859,141 @@ fn relabeled_session_v1(
         relabeled_state_v1(session.game_state(), objects, stack_items),
         objects,
     )
+}
+
+#[test]
+fn flat_v9_rebuild_keeps_renumbered_spell_copy_records() {
+    use crate::event::CommittedEvent;
+    use crate::state::Target;
+
+    let actor = PlayerId::P0;
+    let mut state = ready_v1(actor);
+    let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::R, 1)]);
+    engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+    engine::step(
+        &mut state,
+        Action::ChooseTarget(Target::Player(actor.opponent())),
+    )
+    .unwrap();
+    assert!(matches!(
+        engine::advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    let cast = state.stack.last().unwrap().v4.stack_item_id;
+    let (first, first_row) = engine::copy_spell_for(&mut state, bolt, actor).unwrap();
+    let (second, second_row) = engine::copy_spell_for(&mut state, bolt, actor).unwrap();
+
+    let (mut objects, _) = renumbering_v1(&state, 0);
+    objects.swap(first.0 as usize, second.0 as usize);
+    let stack_items = std::collections::BTreeMap::from([
+        (cast.0, second_row.0),
+        (first_row.0, first_row.0),
+        (second_row.0, cast.0),
+    ]);
+
+    // Rebuild while both copies are live, then again after the top copy
+    // ceases. The same renumbering must apply to its saved departure.
+    for after_departure in [false, true] {
+        if after_departure {
+            for _ in 0..2 {
+                assert!(matches!(
+                    engine::advance_until_decision(&mut state),
+                    Decision::CastSpellOrPass { .. }
+                ));
+                engine::step(&mut state, Action::Pass).unwrap();
+            }
+            engine::advance_until_decision(&mut state);
+            assert!(!state.stack.iter().any(|item| item.source == second));
+        }
+        let run = RunV1::new("copy-record-renumbering".into(), actor, state.clone());
+        let rebuilt = relabeled_session_v1(&run.session, &objects, &stack_items);
+        assert!(matches!(
+            rebuilt.current_response(),
+            crate::rl_session::FastActorResponseV1::Decision(_)
+        ));
+        assert_eq!(
+            rebuilt.diagnostic_current_action_semantics().unwrap(),
+            run.menu()
+        );
+        let restored = rebuilt.game_state();
+        let expected_top = if after_departure { first } else { second };
+        assert_eq!(
+            restored.stack.last().unwrap().source.0,
+            objects[expected_top.0 as usize]
+        );
+        assert_eq!(
+            restored.engine.event_history.iter().any(|event| {
+                matches!(event, CommittedEvent::SpellCopyCeasedV1 { copy, stack_item_id }
+                    if copy.0 == objects[second.0 as usize] && *stack_item_id == cast)
+            }),
+            after_departure
+        );
+    }
+}
+
+#[test]
+fn flat_v9_rebuild_keeps_reanimated_glint_hawk_offer_after_control_changes() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::OptionalCostChoice;
+    use crate::rl_session::FastActorResponseV1;
+
+    let (state, _) = crate::infoset_v1::reanimated_glint_hawk_offer();
+    let hawk = state.engine.pending_optional_cost.as_ref().unwrap().source;
+    let petal = state.players[PlayerId::P1.index()].battlefield[0];
+    assert_eq!(
+        state.objects.get(petal).card_def,
+        card_id_by_name("Lotus Petal").unwrap()
+    );
+    let live = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state);
+    let menu = live.diagnostic_current_action_semantics().unwrap();
+    let pay = menu
+        .iter()
+        .position(|action| {
+            matches!(
+                action,
+                ActionSemanticV1::ChooseOptionalCostWhich {
+                    actor: PlayerSeatV1::P1,
+                    choice: OptionalCostChoice::ReturnPermanent,
+                }
+            )
+        })
+        .expect("P1 can return the artifact");
+
+    let (objects, stack_items) = renumbering_v1(live.game_state(), 1);
+    assert!(objects
+        .iter()
+        .enumerate()
+        .any(|(old, &new)| old != new as usize));
+    let mut rebuilt = relabeled_session_v1(&live, &objects, &stack_items);
+    let decision = decision_v1(&rebuilt);
+    assert_eq!(decision.acting_player, PlayerSeatV1::P1);
+    assert_eq!(rebuilt.diagnostic_current_action_semantics().unwrap(), menu);
+    let hawk = ObjectId(objects[hawk.0 as usize]);
+    let petal = ObjectId(objects[petal.0 as usize]);
+    assert_eq!(
+        rebuilt
+            .game_state()
+            .engine
+            .pending_optional_cost
+            .as_ref()
+            .unwrap()
+            .source,
+        hawk
+    );
+
+    let after = rebuilt
+        .step(decision.episode_id, decision.step, pay as u32)
+        .unwrap();
+    assert!(
+        matches!(after, FastActorResponseV1::Decision(_)),
+        "{after:?}"
+    );
+    let resumed = rebuilt.game_state();
+    assert!(resumed.engine.pending_optional_cost.is_none());
+    assert_eq!(resumed.objects.get(hawk).zone, Zone::Battlefield);
+    assert_eq!(resumed.objects.get(hawk).controller, PlayerId::P0);
+    assert_eq!(resumed.objects.get(petal).zone, Zone::Hand);
 }
 
 /// The FlatV9 tensor digest of a rebuilt session's live decision; B21 needs

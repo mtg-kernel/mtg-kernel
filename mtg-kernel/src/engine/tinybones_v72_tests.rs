@@ -993,3 +993,41 @@ mod public_foundation;
 
 #[path = "tinybones_observation_v72_tests.rs"]
 pub(crate) mod complete_observation;
+
+/// Advancing a restored game checks each Tinybones discard against the
+/// discarder's opponent before the cast checks run. A discarder outside the
+/// game is refused by the range check first.
+#[test]
+fn restore_entries_refuse_tinybones_discarder_outside_the_game() {
+    let p = PlayerId::P0;
+    let mut s = ready(p, "Forest");
+    let tiny = put(&mut s, p, NAME, Zone::Hand);
+    let card = put(&mut s, p.opponent(), "Think Twice", Zone::Hand);
+    paid(&mut s, p, tiny);
+    turn(&mut s, p);
+    stashed(&mut s, p, tiny, card);
+    let (at, _) = v72_rows(&s)
+        .into_iter()
+        .find(|(_, journal)| matches!(journal, JournalV72::Discarded(_)))
+        .expect("the discard is recorded");
+    let CommittedEvent::TinybonesV72 { journal } = &mut s.engine.event_history[at] else {
+        unreachable!();
+    };
+    let JournalV72::Discarded(discard) = journal.as_mut() else {
+        unreachable!();
+    };
+    let absent = PlayerId(2);
+    discard.discarder = absent;
+    discard.card.owner = absent;
+    discard.card.controller = absent;
+    let mut restored: GameState = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    assert!(matches!(
+        advance_until_decision(&mut restored),
+        Decision::Halted {
+            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+            ..
+        }
+    ));
+    let error = step(&mut restored, Action::Pass).unwrap_err();
+    assert!(error.contains("player outside the game"), "{error}");
+}

@@ -3396,7 +3396,8 @@ mod cast_x_routes {
         let mut forged = restore(&state);
         set_final_x(&mut forged, covenant, 3);
         let contract =
-            mtg_kernel::state::StackTargetContractV4::capture(&forged, Target::Object(wall));
+            mtg_kernel::state::StackTargetContractV4::try_capture(&forged, Target::Object(wall))
+                .unwrap();
         let top = forged.stack.last_mut().unwrap();
         top.targets = vec![Target::Object(wall); 3];
         top.v4.target_contracts = vec![contract; 3];
@@ -3433,7 +3434,8 @@ mod cast_x_routes {
         // Append targets to a finalized X = 0 Fire Covenant without changing X.
         let mut forged = restore(&state);
         let contract =
-            mtg_kernel::state::StackTargetContractV4::capture(&forged, Target::Object(wall));
+            mtg_kernel::state::StackTargetContractV4::try_capture(&forged, Target::Object(wall))
+                .unwrap();
         let top = forged.stack.last_mut().unwrap();
         top.targets = vec![Target::Object(wall); 3];
         top.v4.target_contracts = vec![contract; 3];
@@ -3446,8 +3448,11 @@ mod cast_x_routes {
         cast_picking(&mut state_one, spell_one, &[Target::Object(wall_one)]);
         assert_eq!(state_one.stack.last().unwrap().v4.x_value, 1);
         let mut forged = restore(&state_one);
-        let contract =
-            mtg_kernel::state::StackTargetContractV4::capture(&forged, Target::Object(wall_one));
+        let contract = mtg_kernel::state::StackTargetContractV4::try_capture(
+            &forged,
+            Target::Object(wall_one),
+        )
+        .unwrap();
         let top = forged.stack.last_mut().unwrap();
         top.targets.push(Target::Object(wall_one));
         top.v4.target_contracts.push(contract);
@@ -3479,11 +3484,13 @@ mod cast_x_routes {
             // Forged PendingCast forcing Mode 1 targeting the MV 3 creature at X = 0.
             let mut forged = restore(&state);
             let p0_contract =
-                mtg_kernel::state::StackTargetContractV4::capture(&forged, Target::Player(P0));
-            let creature_contract = mtg_kernel::state::StackTargetContractV4::capture(
+                mtg_kernel::state::StackTargetContractV4::try_capture(&forged, Target::Player(P0))
+                    .unwrap();
+            let creature_contract = mtg_kernel::state::StackTargetContractV4::try_capture(
                 &forged,
                 Target::Object(fleshraker),
-            );
+            )
+            .unwrap();
             let pending = forged.engine.pending_cast.as_mut().unwrap();
             pending.mode_chosen = Some(1);
             pending.targets_chosen = vec![Target::Player(P0), Target::Object(fleshraker)];
@@ -3565,10 +3572,11 @@ mod cast_x_routes {
         let _ = next(&mut state);
 
         let mut forged_pending = restore(&state);
-        let ring_contract = mtg_kernel::state::StackTargetContractV4::capture(
+        let ring_contract = mtg_kernel::state::StackTargetContractV4::try_capture(
             &forged_pending,
             Target::Object(ring),
-        );
+        )
+        .unwrap();
         let pending = forged_pending.engine.pending_cast.as_mut().unwrap();
         pending.targets_chosen = vec![Target::Object(ring)];
         pending.target_contracts = vec![ring_contract];
@@ -3579,8 +3587,11 @@ mod cast_x_routes {
         act(&mut state, Action::FinishEffectSelection);
         cast_finished(&mut state);
         let mut forged_stack = restore(&state);
-        let ring_contract =
-            mtg_kernel::state::StackTargetContractV4::capture(&forged_stack, Target::Object(ring));
+        let ring_contract = mtg_kernel::state::StackTargetContractV4::try_capture(
+            &forged_stack,
+            Target::Object(ring),
+        )
+        .unwrap();
         let top = forged_stack.stack.last_mut().unwrap();
         top.targets = vec![Target::Object(ring)];
         top.v4.target_contracts = vec![ring_contract];
@@ -3602,8 +3613,11 @@ mod cast_x_routes {
             other => panic!("expected Dominate target choice, got {other:?}"),
         }
         let mut forged = restore(&state);
-        let fleshraker_contract =
-            mtg_kernel::state::StackTargetContractV4::capture(&forged, Target::Object(fleshraker));
+        let fleshraker_contract = mtg_kernel::state::StackTargetContractV4::try_capture(
+            &forged,
+            Target::Object(fleshraker),
+        )
+        .unwrap();
         let pending = forged.engine.pending_cast.as_mut().unwrap();
         pending.targets_chosen = vec![Target::Object(fleshraker)];
         pending.target_contracts = vec![fleshraker_contract];
@@ -3614,10 +3628,11 @@ mod cast_x_routes {
         act(&mut state, Action::ChooseTarget(Target::Object(ballista)));
         cast_finished(&mut state);
         let mut forged_stack = restore(&state);
-        let fleshraker_contract = mtg_kernel::state::StackTargetContractV4::capture(
+        let fleshraker_contract = mtg_kernel::state::StackTargetContractV4::try_capture(
             &forged_stack,
             Target::Object(fleshraker),
-        );
+        )
+        .unwrap();
         let top = forged_stack.stack.last_mut().unwrap();
         top.targets = vec![Target::Object(fleshraker)];
         top.v4.target_contracts = vec![fleshraker_contract];
@@ -3634,10 +3649,11 @@ mod cast_x_routes {
         act(&mut state, Action::ChooseTarget(Target::Object(ballista)));
         cast_finished(&mut state);
         let mut forged_blue = restore(&state);
-        let fleshraker_contract = mtg_kernel::state::StackTargetContractV4::capture(
+        let fleshraker_contract = mtg_kernel::state::StackTargetContractV4::try_capture(
             &forged_blue,
             Target::Object(fleshraker),
-        );
+        )
+        .unwrap();
         let top = forged_blue.stack.last_mut().unwrap();
         top.targets = vec![Target::Object(fleshraker)];
         top.v4.target_contracts = vec![fleshraker_contract];
@@ -3667,10 +3683,11 @@ mod cast_x_routes {
             }
             cast_finished(&mut state);
             let mut forged_cmd = restore(&state);
-            let fleshraker_contract = mtg_kernel::state::StackTargetContractV4::capture(
+            let fleshraker_contract = mtg_kernel::state::StackTargetContractV4::try_capture(
                 &forged_cmd,
                 Target::Object(fleshraker),
-            );
+            )
+            .unwrap();
             let creature_pos = usize::from(mode_idx == 1 || mode_idx == 3);
             let top = forged_cmd.stack.last_mut().unwrap();
             top.targets[creature_pos] = Target::Object(fleshraker);
@@ -3683,8 +3700,11 @@ mod cast_x_routes {
         // with its pre-exile battlefield contract must be refused.
         let mut state = plains();
         let fleshraker = put(&mut state, P1, "Glaring Fleshraker", Zone::Battlefield);
-        let fleshraker_contract =
-            mtg_kernel::state::StackTargetContractV4::capture(&state, Target::Object(fleshraker));
+        let fleshraker_contract = mtg_kernel::state::StackTargetContractV4::try_capture(
+            &state,
+            Target::Object(fleshraker),
+        )
+        .unwrap();
         let ballista = put(&mut state, P1, "Walking Ballista", Zone::Battlefield);
         state.objects.get_mut(ballista).counters.plus1_plus1 = 1;
         let swords = put(&mut state, P0, "Swords to Plowshares", Zone::Hand);
@@ -3943,10 +3963,11 @@ mod cast_x_routes {
         // while keeping the genuine LifeLoss { player: P0, amount: 6 }.
         let mut forged_six = restore(&state);
         set_final_x(&mut forged_six, covenant, 6);
-        let wall_contract = mtg_kernel::state::StackTargetContractV4::capture(
+        let wall_contract = mtg_kernel::state::StackTargetContractV4::try_capture(
             &forged_six,
             Target::Object(target_creature),
-        );
+        )
+        .unwrap();
         let top = forged_six.stack.last_mut().unwrap();
         top.targets = vec![Target::Object(target_creature); 6];
         top.v4.target_contracts = vec![wall_contract; 6];
@@ -3981,10 +4002,11 @@ mod cast_x_routes {
         assert_eq!(after_removal.stack.len(), 1);
         let mut forged_after_removal = restore(&after_removal);
         set_final_x(&mut forged_after_removal, covenant, 6);
-        let wall_contract = mtg_kernel::state::StackTargetContractV4::capture(
+        let wall_contract = mtg_kernel::state::StackTargetContractV4::try_capture(
             &forged_after_removal,
             Target::Object(target_creature),
-        );
+        )
+        .unwrap();
         let top = forged_after_removal.stack.last_mut().unwrap();
         top.targets = vec![Target::Object(target_creature); 6];
         top.v4.target_contracts = vec![wall_contract; 6];
@@ -4028,10 +4050,11 @@ mod cast_x_routes {
         assert_eq!(zone(&after_dress_down, dress_down), Zone::Battlefield);
         let mut forged_after_dd = restore(&after_dress_down);
         set_final_x(&mut forged_after_dd, covenant, 6);
-        let wall_contract = mtg_kernel::state::StackTargetContractV4::capture(
+        let wall_contract = mtg_kernel::state::StackTargetContractV4::try_capture(
             &forged_after_dd,
             Target::Object(target_creature),
-        );
+        )
+        .unwrap();
         let top = forged_after_dd.stack.last_mut().unwrap();
         top.targets = vec![Target::Object(target_creature); 6];
         top.v4.target_contracts = vec![wall_contract; 6];
@@ -4085,10 +4108,11 @@ mod cast_x_routes {
         );
         let mut forged_six = restore(&state);
         set_final_x(&mut forged_six, covenant, 6);
-        let wall_contract = mtg_kernel::state::StackTargetContractV4::capture(
+        let wall_contract = mtg_kernel::state::StackTargetContractV4::try_capture(
             &forged_six,
             Target::Object(target_creature),
-        );
+        )
+        .unwrap();
         let top = forged_six.stack.last_mut().unwrap();
         top.targets = vec![Target::Object(target_creature); 6];
         top.v4.target_contracts = vec![wall_contract; 6];
@@ -4145,10 +4169,11 @@ mod cast_x_routes {
         assert!(genuine_stolen.engine.halted.is_none());
         let mut forged_stolen = restore(&state);
         set_final_x(&mut forged_stolen, covenant, 6);
-        let wall_contract = mtg_kernel::state::StackTargetContractV4::capture(
+        let wall_contract = mtg_kernel::state::StackTargetContractV4::try_capture(
             &forged_stolen,
             Target::Object(target_creature),
-        );
+        )
+        .unwrap();
         let top = forged_stolen.stack.last_mut().unwrap();
         top.targets = vec![Target::Object(target_creature); 6];
         top.v4.target_contracts = vec![wall_contract; 6];

@@ -1101,6 +1101,31 @@ fn hallow_decision(choice: &HallowChoiceV1) -> Decision {
     }
 }
 
+/// Recognize a stack zone change, virtual spell copy cease, or Prepare copy cease.
+/// No current card reaches the copy forms; defensive.
+fn row_left_stack_since_v1(state: &GameState, row: &crate::state::StackItem, from: usize) -> bool {
+    state
+        .engine
+        .event_history
+        .range_v2(from..)
+        .iter()
+        .any(|event| match event {
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                ..
+            } => *object == row.source,
+            CommittedEvent::SpellCopyCeasedV1 {
+                copy,
+                stack_item_id,
+            } => *copy == row.source && *stack_item_id == row.v4.stack_item_id,
+            CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
+                *stack_item_id == row.v4.stack_item_id
+            }
+            _ => false,
+        })
+}
+
 /// Borrow the genuine enclosing operation at the actual effective damage
 /// checkpoint. Completed answers are replayed, never inferred from a slot.
 pub(crate) fn choose_hallow(
@@ -1151,16 +1176,7 @@ fn request_hallow(
             .stack
             .iter()
             .any(|item| item.v4.stack_item_id == original.v4.stack_item_id);
-        let departed = snapshot
-            .engine
-            .event_history
-            .range_v2(runner.original_history_len..)
-            .iter()
-            .any(|event| {
-                matches!(event, CommittedEvent::ZoneChange {
-                object, from: Zone::Stack, ..
-            } if *object == original.source)
-            });
+        let departed = row_left_stack_since_v1(&snapshot, original, runner.original_history_len);
         if absent && !departed {
             snapshot.stack.insert(
                 runner
@@ -2305,8 +2321,8 @@ fn choose(
                 .stack
                 .iter()
                 .any(|item| item.v4.stack_item_id == original.v4.stack_item_id);
-            let departed=snapshot.engine.event_history.range_v2(runner.original_history_len..).iter().any(|event|
-                matches!(event,CommittedEvent::ZoneChange {object,from:crate::state::Zone::Stack,..} if *object==original.source));
+            let departed =
+                row_left_stack_since_v1(&snapshot, original, runner.original_history_len);
             if absent && !departed {
                 snapshot.stack.insert(
                     runner
@@ -3662,8 +3678,8 @@ fn answer_color_plan(state: &mut GameState, index: usize) -> Result<bool, String
                 .stack
                 .iter()
                 .any(|i| i.v4.stack_item_id == original.v4.stack_item_id);
-            let departed = snapshot.engine.event_history.range_v2(runner.original_history_len..).iter().any(|event|
-                matches!(event, CommittedEvent::ZoneChange { object, from: crate::state::Zone::Stack, .. } if *object == original.source));
+            let departed =
+                row_left_stack_since_v1(&snapshot, original, runner.original_history_len);
             if absent && !departed {
                 snapshot.stack.insert(
                     runner
@@ -3818,8 +3834,7 @@ fn mage_checkpoint_world(state: &GameState, runner: &RunnerV1) -> Result<GameSta
             .stack
             .iter()
             .any(|item| item.v4.stack_item_id == original.v4.stack_item_id);
-        let departed = snapshot.engine.event_history[runner.original_history_len..].iter().any(|event|
-            matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Stack, .. } if *object == original.source));
+        let departed = row_left_stack_since_v1(&snapshot, original, runner.original_history_len);
         if absent && !departed {
             snapshot.stack.insert(
                 runner
@@ -4983,7 +4998,7 @@ fn answer_kinship_plan(state: &mut GameState, index: usize) -> Result<bool, Stri
                 .stack
                 .iter()
                 .any(|i| i.v4.stack_item_id == original.v4.stack_item_id);
-            let departed=snapshot.engine.event_history.range_v2(r.original_history_len..).iter().any(|e|matches!(e,CommittedEvent::ZoneChange{object,from:Zone::Stack,..}if *object==original.source));
+            let departed = row_left_stack_since_v1(&snapshot, original, r.original_history_len);
             if absent && !departed {
                 snapshot.stack.insert(
                     r.original_stack
@@ -5481,7 +5496,8 @@ pub(crate) fn choose_created_token_v48(
                     .stack
                     .iter()
                     .any(|row| row.v4.stack_item_id == original.v4.stack_item_id);
-                let departed = snapshot.engine.event_history.range_v2(runner.original_history_len..).iter().any(|event|matches!(event,CommittedEvent::ZoneChange {object,from:Zone::Stack,..} if *object==original.source));
+                let departed =
+                    row_left_stack_since_v1(&snapshot, original, runner.original_history_len);
                 if absent && !departed {
                     snapshot.stack.insert(
                         runner
@@ -5632,14 +5648,18 @@ pub(crate) fn choose_fake_aura_v50(
                     "Fake Aura choice did not borrow the actually removed original row".into(),
                 );
             }
-            snapshot.stack.insert(
-                runner
-                    .original_stack
-                    .len()
-                    .saturating_sub(1)
-                    .min(snapshot.stack.len()),
-                original.clone(),
-            );
+            let departed =
+                row_left_stack_since_v1(&snapshot, original, runner.original_history_len);
+            if !departed {
+                snapshot.stack.insert(
+                    runner
+                        .original_stack
+                        .len()
+                        .saturating_sub(1)
+                        .min(snapshot.stack.len()),
+                    original.clone(),
+                );
+            }
             snapshot.engine.linked_aura_operation_v1 = StateV1::default();
             state
                 .engine
@@ -5835,6 +5855,84 @@ pub(crate) use genesis_current_slots_v69::sample_genesis_checkpoint_v69;
 #[cfg(test)]
 mod runner_serde_tests {
     use super::*;
+
+    #[test]
+    fn row_departure_binds_to_the_row_and_history_range() {
+        use crate::ids::{ObjectId, StackItemId};
+        use crate::state::{CastMethodV4, StackItem, StackItemKind, StackStateV4};
+
+        let mut state = GameState::new_from_libraries(&[], &[], |_| String::new(), 1);
+        let row = StackItem {
+            kind: StackItemKind::Spell,
+            source: ObjectId(1),
+            controller: PlayerId::P0,
+            targets: Vec::new(),
+            is_copy: false,
+            inline_effect: None,
+            discarded: Vec::new(),
+            is_flashback: false,
+            mode_chosen: 0,
+            madness_offer: false,
+            kicked: false,
+            v4: StackStateV4 {
+                stack_item_id: StackItemId(1),
+                ..StackStateV4::spell(CastMethodV4::Normal)
+            },
+        };
+        let stack_item_id = row.v4.stack_item_id;
+        let other_object = ObjectId(2);
+        let other_stack_item = StackItemId(2);
+
+        assert!(!row_left_stack_since_v1(&state, &row, 0));
+        for event in [
+            CommittedEvent::ZoneChange {
+                object: other_object,
+                from: Zone::Stack,
+                to: Zone::Graveyard,
+                controller_before: row.controller,
+            },
+            CommittedEvent::ZoneChange {
+                object: row.source,
+                from: Zone::Hand,
+                to: Zone::Graveyard,
+                controller_before: row.controller,
+            },
+            CommittedEvent::SpellCopyCeasedV1 {
+                copy: other_object,
+                stack_item_id,
+            },
+            CommittedEvent::SpellCopyCeasedV1 {
+                copy: row.source,
+                stack_item_id: other_stack_item,
+            },
+            CommittedEvent::PrepareCopyCeasedV1 {
+                stack_item_id: other_stack_item,
+            },
+        ] {
+            state.engine.event_history.push(event);
+        }
+        assert!(!row_left_stack_since_v1(&state, &row, 0));
+
+        let from = state.engine.event_history.len();
+        for event in [
+            CommittedEvent::ZoneChange {
+                object: row.source,
+                from: Zone::Stack,
+                to: Zone::Graveyard,
+                controller_before: row.controller,
+            },
+            CommittedEvent::SpellCopyCeasedV1 {
+                copy: row.source,
+                stack_item_id,
+            },
+            CommittedEvent::PrepareCopyCeasedV1 { stack_item_id },
+        ] {
+            let mut state = state.clone();
+            state.engine.event_history.push(event);
+            assert!(row_left_stack_since_v1(&state, &row, from));
+            assert!(!row_left_stack_since_v1(&state, &row, from + 1));
+        }
+    }
 
     fn runner(mage_names_v2: bool) -> RunnerV1 {
         RunnerV1 {

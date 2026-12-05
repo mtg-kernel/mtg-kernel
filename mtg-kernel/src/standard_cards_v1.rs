@@ -6942,6 +6942,19 @@ pub(crate) fn reflection_delayed_is_valid(
 }
 
 impl StandardStateV1 {
+    pub(crate) fn saved_copy_printings_v1(
+        &self,
+    ) -> impl Iterator<Item = (ObjectId, Option<ObjectId>, u16)> + '_ {
+        self.aegis_copies
+            .iter()
+            .map(|copy| (copy.host.0, Some(copy.aegis.0), copy.card_def))
+            .chain(
+                self.copied_card_defs
+                    .iter()
+                    .map(|&(host, _, printing)| (host, None, printing)),
+            )
+    }
+
     /// Exact-incarnation references that prevent hidden-object resampling.
     pub(crate) fn references_incarnation(&self, same: impl Fn(ObjectId, u32) -> bool) -> bool {
         let link = |x: &crate::state::ObjectLinkV4| same(x.object, x.zone_change_count);

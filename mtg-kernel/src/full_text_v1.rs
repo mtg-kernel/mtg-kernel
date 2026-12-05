@@ -1790,6 +1790,10 @@ impl FullTextActivationRecordV1 {
         self.0.is_none()
     }
 
+    pub(crate) fn source_contracts(self) -> Option<[AbilitySourceContractV4; 2]> {
+        self.0.map(|record| [record.host, record.donor])
+    }
+
     pub(crate) fn is_donated_fanatic(self) -> bool {
         cfg!(feature = "eternal-fixtures")
             && self.0.is_some_and(|record| {

@@ -834,6 +834,11 @@ pub(super) fn finish_parent(state: &mut GameState, parent: StackItemId) {
             .extend(context.deferred_triggers);
     }
 }
+/// The stack identity of the resolving parent while a cast made during its
+/// resolution is pending: its row is back on the stack, paused.
+pub(crate) fn paused_parent(state: &GameState) -> Option<StackItemId> {
+    context(state).map(|c| c.parent)
+}
 pub(crate) fn resolving_index(state: &GameState, parent: StackItemId) -> Option<usize> {
     context(state)
         .filter(|c| c.parent == parent)

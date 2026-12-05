@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -332,6 +333,79 @@ def spread(values: Sequence[float], noise: Sequence[float]) -> tuple[float, floa
     raw = math.sqrt(squares / (n - 1))
     corrected = math.sqrt(max(0.0, (squares - sum(noise)) / (n - 1)))
     return raw, corrected
+
+
+def _checkpoint_marks(updates: int, step: int) -> tuple[int, ...]:
+    return (*range(step, updates, step), updates)
+
+
+@dataclass(frozen=True)
+class Q8Sizing:
+    spread: float | None
+    f_raw: float | None
+    f: float
+    b1_updates: int
+    k1_updates: int
+    k2_updates: int
+    halt_share: float
+    requires_spread_sign_off: bool
+    requires_halt_authorization: bool
+
+    @property
+    def switch_update(self) -> int:
+        return self.b1_updates + self.k1_updates
+
+    @property
+    def b1_marks(self) -> tuple[int, ...]:
+        return _checkpoint_marks(self.b1_updates, math.ceil(32 * self.f))
+
+    @property
+    def k1_marks(self) -> tuple[int, ...]:
+        return _checkpoint_marks(self.k1_updates, math.ceil(64 * self.f))
+
+    @property
+    def k2_marks(self) -> tuple[int, ...]:
+        return _checkpoint_marks(self.k2_updates, 64)
+
+
+def q8_sizing(
+    draw_spread: float | None, *, observed: int, halted: int, interruption: str | None
+) -> Q8Sizing | None:
+    """Size M5 from the primary draw sigma_d and the ring outcome. None means void.
+
+    Supply the run-level interruption if process death, a hang, a watchdog stop,
+    or an A2.5 tripwire stopped the ring, even if every planned slot was observed.
+    """
+    planned = EXPECTED_GAMES["B"]
+    if not 0 <= halted <= observed <= planned:
+        raise ValueError("invalid D12 game counts")
+    if observed < planned or interruption is not None:
+        return None
+
+    if draw_spread is not None and not math.isfinite(draw_spread):
+        draw_spread = None
+    # D11.4: "f_raw = (0.10 / s)^2, f = clamp(f_raw, 0.5, 4.0),
+    # U_B1 = ceil(128 * f) ... U_K1 = ceil(256 * f) ... U_K2 = 256 updates".
+    if draw_spread is not None and draw_spread > 0.0:
+        ratio = 0.10 / draw_spread
+        f_raw = ratio * ratio
+        f = min(4.0, max(0.5, f_raw))
+    else:
+        f_raw = None
+        f = 4.0
+
+    halt_share = halted / planned
+    return Q8Sizing(
+        spread=draw_spread,
+        f_raw=f_raw,
+        f=f,
+        b1_updates=math.ceil(128 * f),
+        k1_updates=math.ceil(256 * f),
+        k2_updates=256,
+        halt_share=halt_share,
+        requires_spread_sign_off=f_raw is None,
+        requires_halt_authorization=halt_share > HALT_FAILURE_SHARE,
+    )
 
 
 def culprit_seat(row: dict[str, Any]) -> int | None:

@@ -431,7 +431,9 @@ fn actual_response_target_departure_reentry_control_protection_and_flashback_fiz
                         let mut ctx = ExecCtx::no_targets(source, actor);
                         ctx.targets = vec![Target::Object(target)];
                         ctx.target_contracts =
-                            vec![StackTargetContractV4::capture(&state, ctx.targets[0])];
+                            vec![
+                                StackTargetContractV4::try_capture(&state, ctx.targets[0]).unwrap()
+                            ];
                         mtg_kernel::effect::execute(
                             &EffectOp::GrantKeywordTargetUntilEndOfTurn {
                                 object: ObjectRef::Target(0),

@@ -291,7 +291,7 @@ fn each_target_rechecks_control_protection_and_incarnation_while_other_target_re
                     let mut ctx = ExecCtx::no_targets(first, player);
                     ctx.targets = vec![Target::Object(second)];
                     ctx.target_contracts =
-                        vec![StackTargetContractV4::capture(&state, ctx.targets[0])];
+                        vec![StackTargetContractV4::try_capture(&state, ctx.targets[0]).unwrap()];
                     effect::execute(
                         &EffectOp::GrantKeywordTargetUntilEndOfTurn {
                             object: ObjectRef::Target(0),
@@ -330,7 +330,7 @@ fn returned_source_is_eligible_for_its_older_trigger_and_forged_original_self_is
         refuse(&mut state, Action::ChooseTarget(Target::Object(source)));
         let mut forged = restored(&state);
         let self_target = Target::Object(source);
-        let self_contract = StackTargetContractV4::capture(&forged, self_target);
+        let self_contract = StackTargetContractV4::try_capture(&forged, self_target).unwrap();
         forged.engine.pending_triggers[0].targets = vec![self_target];
         forged.engine.pending_triggers[0].target_contracts = vec![self_contract];
         assert!(matches!(

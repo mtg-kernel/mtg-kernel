@@ -553,6 +553,94 @@ fn paid_storm_virtual_time_stop_exiles_original_and_copy_then_copy_ceases_both_s
             assert!(disposed(branch, &copy).unwrap());
         }
         assert_eq!(state, replay);
+
+        // Review round 10: a save after the copy ceased restores. Its arena
+        // object keeps the exile zone, it records no departure, and the
+        // end-turn journal holds its row with its creation's incarnation.
+        assert_eq!(state.objects.get(copy.source).zone, Zone::Exile);
+        assert!(disposal_of_copy(&state, copy.source, copy.v4.stack_item_id)
+            .unwrap()
+            .is_some());
+        let mut reloaded = restore(&state);
+        next(&mut reloaded);
+        // A departure record for that copy, which the end-turn cease never
+        // writes, is refused on the copy.
+        let mut departed = state.clone();
+        departed
+            .engine
+            .event_history
+            .push(CommittedEvent::SpellCopyCeasedV1 {
+                copy: copy.source,
+                stack_item_id: copy.v4.stack_item_id,
+            });
+        let refusal = |altered: &GameState| {
+            let mut altered = restore(altered);
+            let (object, error) =
+                crate::engine::validate_restored_cast_receipts_v1(&mut altered).unwrap_err();
+            assert_eq!(object, copy.source);
+            error
+        };
+        // Each such change is refused by the disposal check itself, before
+        // the later records check (review of round 10).
+        let disposal = "end-turn spell copy disposal differs from its records";
+        assert_eq!(refusal(&departed), disposal);
+        let mut departed = restore(&departed);
+        assert!(matches!(
+            advance_until_decision(&mut departed),
+            Decision::Halted { source, .. } if source == copy.source
+        ));
+        // A disposed copy outside exile.
+        let mut outside = state.clone();
+        outside.objects.get_mut(copy.source).zone = Zone::Graveyard;
+        assert_eq!(refusal(&outside), disposal);
+        // A disposed copy that moved again after its exile.
+        let mut moved = state.clone();
+        let mut again = moved
+            .engine
+            .event_history
+            .iter()
+            .find(|event| {
+                matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Stack, to: Zone::Exile, .. } if *object == copy.source)
+            })
+            .cloned()
+            .unwrap();
+        if let CommittedEvent::ZoneChange { from, to, .. } = &mut again {
+            *from = Zone::Exile;
+            *to = Zone::Graveyard;
+        }
+        moved.engine.event_history.push(again);
+        assert_eq!(refusal(&moved), disposal);
+
+        let mut listed_in_exile = state.clone();
+        listed_in_exile.exile.push(copy.source);
+        assert_eq!(refusal(&listed_in_exile), disposal);
+
+        let mut wrong_incarnation = state.clone();
+        wrong_incarnation
+            .objects
+            .get_mut(copy.source)
+            .zone_change_count += 1;
+        assert_eq!(refusal(&wrong_incarnation), disposal);
+
+        let mut altered_journal = state.clone();
+        let saved = altered_journal
+            .engine
+            .event_history
+            .iter_mut()
+            .find_map(|event| match event {
+                CommittedEvent::TimeStopJournalV1 { journal }
+                    if matches!(journal.operation, OperationV1::Dispose { .. }) =>
+                {
+                    Some(journal)
+                }
+                _ => None,
+            })
+            .unwrap();
+        saved.output.history_count += 1;
+        assert_eq!(
+            refusal(&altered_journal),
+            "end-turn original input/output index changed"
+        );
     }
 }
 
@@ -816,4 +904,65 @@ fn step_bound_time_stop_journal_replays_are_charged_to_the_interval_both_seats()
         );
         assert!(!matches!(next(&mut state), Decision::Halted { .. }));
     }
+}
+
+/// Time Stop's journal keeps the worlds its end-turn disposal replays, and
+/// the range check does not read inside them. A saved world whose top spell
+/// names an object outside that world stops the replay partway. Restore
+/// refuses the game with the backstop's own reason instead.
+#[test]
+fn restore_refuses_time_stop_world_whose_spell_is_outside_it() {
+    let player = PlayerId::P0;
+    let mut state = ready(player);
+    cast(&mut state, player, "Thousand-Year Storm", &[], 6);
+    finish(&mut state);
+    cast(&mut state, player, "Think Twice", &[], 2);
+    finish(&mut state);
+    let original = cast(&mut state, player, "Time Stop", &[], 6);
+    until(&mut state, |s| {
+        s.stack.iter().any(|r| {
+            r.is_copy && r.source != original && definition(s.objects.get(r.source).card_def)
+        })
+    });
+    end_turn(&mut state);
+    let mut reloaded = restore(&state);
+    next(&mut reloaded);
+
+    let mut altered = state.clone();
+    let history = &mut altered.engine.event_history;
+    let at = (0..history.len())
+        .find(|&at| {
+            matches!(
+                &history[at],
+                CommittedEvent::TimeStopJournalV1 { journal }
+                    if matches!(journal.operation, OperationV1::Dispose { .. })
+            )
+        })
+        .expect("the end-turn disposal is recorded");
+    let CommittedEvent::TimeStopJournalV1 { journal } = &mut history[at] else {
+        unreachable!();
+    };
+    let mut world: GameState = serde_json::from_slice(&journal.original.bytes).unwrap();
+    let absent = ObjectId(u32::try_from(world.objects.len()).unwrap());
+    let OperationV1::Dispose { item } = &mut journal.operation else {
+        unreachable!();
+    };
+    let top = world
+        .stack
+        .last_mut()
+        .expect("the disposed spell is on top");
+    assert_eq!(*top, **item);
+    top.source = absent;
+    item.source = absent;
+    journal.original.bytes = serde_json::to_vec(&world).unwrap();
+
+    let error = step(&mut restore(&altered), Action::Pass).unwrap_err();
+    assert!(
+        error.contains("restore validation stopped on an inconsistent saved game"),
+        "{error}"
+    );
+    assert!(matches!(
+        advance_until_decision(&mut restore(&altered)),
+        Decision::Halted { .. }
+    ));
 }

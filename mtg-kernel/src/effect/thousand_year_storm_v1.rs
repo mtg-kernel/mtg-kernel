@@ -571,6 +571,7 @@ fn find_cast(
     else {
         return Err("Storm receipt is not a cast".into());
     };
+    let mut seen_observers = std::collections::HashSet::new();
     if event.checked_add(1) != Some(index)
         || spell.is_copy
         || !instant_or_sorcery(spell)?
@@ -580,7 +581,9 @@ fn find_cast(
                 controller: spell.controller,
             })
         || cast_event_count(state, event) != 1
-        || !observers.windows(2).all(|p| p[0].source < p[1].source)
+        || observers
+            .iter()
+            .any(|source| !seen_observers.insert(source.source))
     {
         return Err("Storm cast/observer occurrence changed".into());
     }

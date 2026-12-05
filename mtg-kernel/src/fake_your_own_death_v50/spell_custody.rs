@@ -447,7 +447,13 @@ pub(crate) fn record_copy_target_input(
         || row_events(state).any(|e|matches!(journal(e),Some(JournalV50::CopyTargetInput {creation:c,..}) if *c == creation))
     { return Err("Fake copy targeting did not borrow its unresolved original creation".into()); }
     // The engine has independently checked a replacement's actual legality.
-    let target = target.map(|t| (t, StackTargetContractV4::capture(state, t)));
+    let target = target
+        .map(|t| {
+            StackTargetContractV4::try_capture(state, t)
+                .map(|contract| (t, contract))
+                .ok_or("the copy target records no source")
+        })
+        .transpose()?;
     emit(state, JournalV50::CopyTargetInput { creation, target });
     Ok(())
 }

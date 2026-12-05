@@ -735,8 +735,27 @@ fn validate_terminal_record(
         .get(start..at)
         .ok_or("Genesis Wave native departure segment absent")?;
     if item.is_copy {
+        // A virtual copy ceases without moving. Its departure records only
+        // that it ceased, from its own stack incarnation; a build before
+        // that record leaves the segment empty and records no departure for
+        // the copy anywhere else.
+        let ceased_only = match segment {
+            [] => !state
+                .engine
+                .event_history
+                .of_kinds_v2(&[crate::event_history_v1::EventKindV1::SpellCopyCeasedV1])
+                .any(|(_, recorded)| {
+                    matches!(recorded, event::CommittedEvent::SpellCopyCeasedV1 { copy, .. }
+                        if *copy == item.source)
+                }),
+            [event::CommittedEvent::SpellCopyCeasedV1 {
+                copy,
+                stack_item_id,
+            }] => *copy == item.source && *stack_item_id == item.v4.stack_item_id,
+            _ => false,
+        };
         if departure.is_some()
-            || !segment.is_empty()
+            || !ceased_only
             || item
                 .v4
                 .source_contract

@@ -19229,7 +19229,8 @@ impl ExecCtx {
             ) => {
                 id == stack_item_id
                     && state.stack.iter().any(|item| item.v4.stack_item_id == *id)
-                    && StackTargetContractV4::capture(state, Target::StackItem(*id)) == *contract
+                    && StackTargetContractV4::try_capture(state, Target::StackItem(*id))
+                        == Some(*contract)
             }
             (Some(Target::Player(player)), Some(StackTargetContractV4::Player(bound))) => {
                 player == bound

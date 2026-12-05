@@ -693,7 +693,10 @@ fn walk_state_snapshot(state: &GameState) -> String {
             .iter()
             .map(|si| format!(
                 "{}({}) ctrl={:?} inline={} madness={}",
-                state.objects.get(si.source).name,
+                state
+                    .objects
+                    .try_get(si.source)
+                    .map_or("<object outside the game>", |object| object.name.as_str()),
                 si.source.0,
                 si.controller,
                 si.inline_effect.is_some(),
@@ -1164,12 +1167,25 @@ impl HarnessSurfaceV2 {
         state: &mut GameState,
         max_stack_objects: Option<u32>,
     ) -> SurfaceDecision {
+        if let Some(decision) = engine::restore_preflight_halt_v1(state) {
+            return SurfaceDecision::Decision(decision);
+        }
         if self.has_cached_subdecision() {
             if let Some(decision) = engine::halt_on_invalid_storm_cast_receipt_v1(state) {
                 return SurfaceDecision::Decision(decision);
             }
         }
         self.engine_window = None;
+        // Cached subdecisions can bypass engine advance entirely. Ordinary
+        // engine decisions still run their established validation order.
+        if self.blockers.is_some() || self.discard.is_some() || self.optional_cost.is_some() {
+            if let Err((source, _)) = engine::validate_cached_cast_receipts_v1(state) {
+                return SurfaceDecision::Decision(Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    source,
+                });
+            }
+        }
         'decisions: loop {
             if let Some(sd) = self.next_blockers_subdecision(state) {
                 return sd;
@@ -1621,8 +1637,12 @@ impl HarnessSurfaceV2 {
         // before the reshape's blocks are cloned or validated, and before the
         // Storm receipt check scans the stack.
         crate::step_bound_v1::refuse_crossed_entry_v1(state)?;
+        engine::restore_preflight_v1(state).map_err(|(_, error)| error)?;
+        engine::validate_storm_cast_receipts_v1(state)?;
         if self.has_cached_subdecision() {
-            engine::validate_storm_cast_receipts_v1(state)?;
+            engine::validate_cached_cast_receipts_v1(state).map_err(|(_, error)| error)?;
+        } else {
+            engine::validate_restored_cast_receipts_v1(state).map_err(|(_, error)| error)?;
         }
         let forced_pass =
             self.awaiting_loop_pass && matches!(action, SurfaceAction::Action(Action::Pass));
@@ -2027,6 +2047,29 @@ mod tests {
 
     fn empty_game() -> GameState {
         GameState::new_from_libraries(&[], &[], |c| format!("card-{c}"), 1)
+    }
+
+    /// The surface walk diagnostic names each stack row's source. A saved
+    /// row naming an object outside the game is reported, not a panic.
+    #[test]
+    fn surface_walk_snapshot_reports_a_stack_source_outside_the_game() {
+        let mut state = empty_game();
+        let absent = ObjectId(u32::try_from(state.objects.len()).unwrap());
+        state.stack.push(crate::state::StackItem {
+            kind: crate::state::StackItemKind::Spell,
+            source: absent,
+            controller: PlayerId::P0,
+            targets: Vec::new(),
+            is_copy: false,
+            inline_effect: None,
+            discarded: Vec::new(),
+            is_flashback: false,
+            mode_chosen: 0,
+            madness_offer: false,
+            kicked: false,
+            v4: crate::state::StackStateV4::spell(crate::state::CastMethodV4::Normal),
+        });
+        assert!(walk_state_snapshot(&state).contains("<object outside the game>"));
     }
 
     /// Sources of this game's committed combat damage to a player, in
@@ -2561,6 +2604,11 @@ mod tests {
                 ..crate::state::StackStateV4::spell(crate::state::CastMethodV4::Normal)
             },
         });
+        crate::cast_identity_v1::publish_fixture_cast(
+            &mut state,
+            source_contract,
+            crate::ids::StackItemId(1),
+        );
 
         let second = surface.next_decision(&mut state);
         assert!(

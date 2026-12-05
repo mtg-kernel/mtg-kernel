@@ -2816,6 +2816,17 @@ fn note_prepare_cast(state: &mut GameState, spell: ObjectId) {
     }
 }
 
+/// Printings created by the Prepare ability in the supported catalog.
+pub(crate) fn is_prepare_spell_definition(card_def: u16) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && CARD_DEFS.get(usize::from(card_def)).is_some_and(|def| {
+            matches!(
+                def.name,
+                ENROOT | IMPROVISED_ACT | REJOINDER | REGROWTH | ANCESTRAL_RECALL
+            )
+        })
+}
+
 /// Prepared spells are cast like other spells, but their copies are never cards.
 pub(crate) fn is_prepare_copy(state: &GameState, object: ObjectId) -> bool {
     cfg!(feature = "eternal-fixtures")

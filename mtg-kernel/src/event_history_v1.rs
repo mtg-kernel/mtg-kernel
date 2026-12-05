@@ -385,11 +385,15 @@ pub enum EventKindV1 {
     CopyEntryProvenanceV1,
     CopyProducerAbilityPublishedV1,
     PaidCostCardCastAbortedV1,
+    PrepareCopyCeasedV1,
+    SpellResolutionOptionalCostOfferedV1,
+    SpellCopyCreatedV1,
+    SpellCopyCeasedV1,
 }
 
 /// Number of `CommittedEvent` variants (and of `EventKindV1` values).
-pub const EVENT_KIND_COUNT_V1: usize = 342;
-const _: () = assert!(EventKindV1::PaidCostCardCastAbortedV1 as usize + 1 == EVENT_KIND_COUNT_V1);
+pub const EVENT_KIND_COUNT_V1: usize = 346;
+const _: () = assert!(EventKindV1::SpellCopyCeasedV1 as usize + 1 == EVENT_KIND_COUNT_V1);
 
 impl CommittedEvent {
     /// This event's kind (its variant).
@@ -843,6 +847,12 @@ impl CommittedEvent {
                 EventKindV1::CopyProducerAbilityPublishedV1
             }
             Self::PaidCostCardCastAbortedV1 { .. } => EventKindV1::PaidCostCardCastAbortedV1,
+            Self::PrepareCopyCeasedV1 { .. } => EventKindV1::PrepareCopyCeasedV1,
+            Self::SpellResolutionOptionalCostOfferedV1 { .. } => {
+                EventKindV1::SpellResolutionOptionalCostOfferedV1
+            }
+            Self::SpellCopyCreatedV1 { .. } => EventKindV1::SpellCopyCreatedV1,
+            Self::SpellCopyCeasedV1 { .. } => EventKindV1::SpellCopyCeasedV1,
         }
     }
 }

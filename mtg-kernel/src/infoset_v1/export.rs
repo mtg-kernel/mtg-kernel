@@ -17,6 +17,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// The seed every exported state's future random stream starts from.
 pub const INFOSET_RNG_SEED_V1: u64 = 0x5731_5f69_6e66_6f73;
 
+const OPTIONAL_COST_OFFER_V1: &str = "SpellResolutionOptionalCostOfferedV1";
+
 /// The isolated mutants of AC1 (design v7, section 13). Each changes
 /// exactly one rule; the harness runs them on both worlds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
@@ -1226,6 +1228,14 @@ fn export_versioned(
 
     // Live references (collect pass): R(o), R1, R1b, R2 inputs.
     let mut tagged = tagged_value(state);
+    let live_offer = crate::engine::live_optional_cost_offer_index_v1(state)
+        .map_err(stack_continuation_refusal_v1)?;
+    if let Some(at) = live_offer {
+        // The offer kept an exact copy of the resolving spell's row. Map it
+        // only once, using the live row's links even when a discarded card
+        // or another cast reference has since changed zones.
+        tagged["engine"]["event_history"][at][OPTIONAL_COST_OFFER_V1]["item"] = Value::Null;
+    }
     let detached_receipts = if reveal_evidence_v4.is_some() {
         mark_detached_receipts_v4(state, &mut tagged, v)?
     } else {
@@ -1888,9 +1898,19 @@ fn export_versioned(
                 | crate::event::CommittedEvent::ZoneChange { .. }
                 | crate::event::CommittedEvent::SpellCast { .. }
                 | crate::event::CommittedEvent::CreateToken { .. }
+                // A spell copy's creation and departure records. V tracks no
+                // copy a producer makes (only a cast copy, at its SpellCast),
+                // so their references become tombstones, and an export with
+                // a live copy refuses, as before the records: R2 where the
+                // export pins the copy (its controller's view), R1 otherwise.
+                | crate::event::CommittedEvent::SpellCopyCreatedV1 { .. }
+                | crate::event::CommittedEvent::SpellCopyCeasedV1 { .. }
                 // The public cast announcement right before SpellCast; an
                 // unlinked reference in it becomes an unnamed tombstone.
                 | crate::event::CommittedEvent::PublishedCastIdentityV1 { .. }
+                // A finished spell's offer can name a card that went back
+                // into a library. Keep the history without linking that card.
+                | crate::event::CommittedEvent::SpellResolutionOptionalCostOfferedV1 { .. }
         )
             // This marker precedes a face-down battlefield departure. It
             // carries only an object/epoch, so v2 can preserve it with an
@@ -1904,6 +1924,20 @@ fn export_versioned(
     };
     let mut timestamps: BTreeSet<u64> = BTreeSet::new();
     let pinned_set: BTreeSet<ObjectId> = pinned_untracked.iter().copied().collect();
+    // The origin and permission epochs a spell's live row and source object
+    // disclose. History records that refer to those same epochs use the
+    // live mapping for them.
+    // Each matching live reference already counts toward the base.
+    let live_cast_origins: BTreeSet<(ObjectId, Vec<u32>)> = refs
+        .iter()
+        .filter(|(r, region)| *region == "live" && r.cast_receipt)
+        .map(|(r, _)| (r.object, r.generations.clone()))
+        .collect();
+    let live_cast_origin = |r: &RefV1| {
+        r.cast_receipt
+            && r.class != ClassV1::Live
+            && live_cast_origins.contains(&(r.object, r.generations.clone()))
+    };
     // Amendment 43.5's tombstones are `H:<e>:<k>`: e numbers past every
     // event and history-like record, k counts them in walk order.
     let paid_e = (state.engine.event_history.len() + record_count_v1(&tagged)) as u32;
@@ -1935,7 +1969,11 @@ fn export_versioned(
             let raw_history = is(MutantV1::L4) && r.class != ClassV1::Live;
             if let Some(&id) = new_id.get(&o) {
                 let pin = pinned_set.contains(&o);
-                if r.class == ClassV1::Live || linkable(&r) || (raw_history && !pin) {
+                if r.class == ClassV1::Live
+                    || linkable(&r)
+                    || live_cast_origin(&r)
+                    || (raw_history && !pin)
+                {
                     let g = r
                         .generations
                         .iter()
@@ -2031,6 +2069,10 @@ fn export_versioned(
         };
         rewrite_state(&mut tagged, &mut resolve, &mut ts)?;
     }
+    if let Some(at) = live_offer {
+        tagged["engine"]["event_history"][at][OPTIONAL_COST_OFFER_V1]["item"] =
+            tagged["stack"][state.stack.len() - 1].clone();
+    }
 
     // Arena: C objects rewritten, U occupants fresh, H tombstones.
     let mut items: Vec<Value> = Vec::with_capacity(handles.len());
@@ -2087,6 +2129,7 @@ fn export_versioned(
                 membership: false,
                 turn_scoped: false,
                 announcing: false,
+                in_cast_origin_route: false,
                 container_seq: None,
                 seq_next: 0,
             };
@@ -2275,6 +2318,10 @@ fn export_versioned(
     if !hand.reveal.is_empty() || reveal_used.get() {
         return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_HAND_REVEAL_DETAIL));
     }
+    // Only bytes this export delivers need the import's continuation check.
+    // A reveal refusal's state carries placeholder references, which that
+    // check would misread as a broken continuation.
+    stack_continuation_assertions(&out)?;
     let schema = if has_reveal_knowledge {
         super::INFOSET_SCHEMA_REVEAL_V4
     } else if recovery_v3 {
@@ -2296,6 +2343,44 @@ fn export_versioned(
         tracked_natives: tracked,
     })
 }
+
+/// The import authenticates every stack spell and resolution continuation
+/// before its first decision. Refuse any canonical state it would refuse, so
+/// every published payload loads (a detached input spell, or an optional cost
+/// whose resolving row is gone). Play then authenticates a resolved permanent
+/// spell copy (Sage of the Skies' token) whenever it is a target or an
+/// ability source: refuse a state whose copy would fail there too, so every
+/// published payload resumes.
+fn stack_continuation_assertions(out: &GameState) -> Result<(), ExportErrorV1> {
+    let mut restored = out.clone();
+    restored.restored_cast_receipts_v1.0 = true;
+    crate::engine::restore_preflight_v1(&restored)
+        .map_err(|(_, error)| error)
+        .and_then(|()| crate::engine::validate_storm_cast_receipts_v1(&restored))
+        .and_then(|()| {
+            crate::engine::validate_restored_cast_receipts_v1(&mut restored)
+                .map_err(|(_, error)| error)
+        })
+        .map_err(stack_continuation_refusal_v1)?;
+    crate::engine::validate_resolved_permanent_copies_v1(&restored).map_err(|error| {
+        refuse(
+            RefusalCodeV1::R2,
+            format!("{R2_RESOLVED_COPY_DETAIL_V1}: {error}"),
+        )
+    })
+}
+
+fn stack_continuation_refusal_v1(error: String) -> ExportErrorV1 {
+    refuse(
+        RefusalCodeV1::R2,
+        format!("the export's stack continuation does not authenticate: {error}"),
+    )
+}
+
+/// The R2 detail of an export whose resolved permanent spell copy would not
+/// authenticate as a target or an ability source after the import.
+pub(crate) const R2_RESOLVED_COPY_DETAIL_V1: &str =
+    "a resolved spell copy would not authenticate after the import";
 
 /// Lead ruling 7 (a), R1 `same_name_batch`: the first (epoch, ending span
 /// item, origin zone, twin) at which a live reference's object left a zone
@@ -2632,6 +2717,7 @@ fn collect_refs(
             membership: false,
             turn_scoped: false,
             announcing: false,
+            in_cast_origin_route: false,
             container_seq: None,
             // Apart from the state walk's items.
             seq_next: 1 << 30,
@@ -2690,6 +2776,7 @@ fn rewrite_state(
         membership: false,
         turn_scoped: false,
         announcing: false,
+        in_cast_origin_route: false,
         container_seq: None,
         seq_next: 0,
     };
@@ -2790,6 +2877,7 @@ fn rewrite_timestamps(value: &mut Value, rank: &BTreeMap<u64, u64>) -> Result<()
         membership: false,
         turn_scoped: false,
         announcing: false,
+        in_cast_origin_route: false,
         container_seq: None,
         seq_next: 0,
     };

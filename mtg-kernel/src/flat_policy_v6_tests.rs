@@ -770,4 +770,4 @@ mod live_guards;
 
 #[cfg(feature = "eternal-fixtures")]
 #[path = "flat_v9_action_coverage_tests.rs"]
-mod action_coverage;
+pub(crate) mod action_coverage;

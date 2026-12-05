@@ -3939,11 +3939,10 @@ fn raid_crystal_control(state: &mut GameState, object: ObjectId, controller: Pla
     let source = put(state, controller, "Lightning Bolt", Zone::Hand);
     let mut ctx = mtg_kernel::effect::ExecCtx::no_targets(source, controller);
     ctx.targets.push(Target::Object(object));
-    ctx.target_contracts
-        .push(mtg_kernel::state::StackTargetContractV4::capture(
-            state,
-            Target::Object(object),
-        ));
+    ctx.target_contracts.push(
+        mtg_kernel::state::StackTargetContractV4::try_capture(state, Target::Object(object))
+            .unwrap(),
+    );
     mtg_kernel::effect::execute(
         &mtg_kernel::effect::EffectOp::GainControlOfTargetCreatureUntilEndOfTurn {
             target_index: 0,

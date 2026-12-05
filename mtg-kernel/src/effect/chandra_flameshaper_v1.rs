@@ -152,7 +152,8 @@ pub(crate) fn answer_allocation(
     };
     match action {
         crate::engine::Action::ChooseEffectTarget(t) if legal_targets.contains(t) => {
-            let contract = StackTargetContractV4::capture(state, *t);
+            let contract = StackTargetContractV4::try_capture(state, *t)
+                .ok_or("the chosen target records no source")?;
             let p = state.engine.pending_activation.as_mut().unwrap();
             let d = p.chandra_damage_v74.as_mut().unwrap();
             if let Some(i) = p.targets_chosen.iter().position(|old| old == t) {

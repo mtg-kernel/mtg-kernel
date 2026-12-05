@@ -332,7 +332,7 @@ fn restored_illegal_original_source_prefix_is_rejected_before_stack_placement() 
     let source = enter(&mut state, PlayerId::P0);
     targets(&mut state);
     let target = Target::Object(source);
-    let contract = StackTargetContractV4::capture(&state, target);
+    let contract = StackTargetContractV4::try_capture(&state, target).unwrap();
     state.engine.pending_triggers[0].targets = vec![target];
     state.engine.pending_triggers[0].target_contracts = vec![contract];
     let mut replay = restored(&state);

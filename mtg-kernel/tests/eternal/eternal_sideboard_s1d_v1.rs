@@ -3664,7 +3664,7 @@ fn flagbearers_constrain_welders_first_slot_only_when_the_pair_can_complete() {
         assert!(engine::step(&mut state, Action::ChooseTarget(coating_target)).is_err());
         assert_eq!(state.state_hash(), hash);
         let mut forged = state.clone();
-        let contract = StackTargetContractV4::capture(&forged, coating_target);
+        let contract = StackTargetContractV4::try_capture(&forged, coating_target).unwrap();
         let pending = forged.engine.pending_activation.as_mut().unwrap();
         pending.targets_chosen.push(coating_target);
         pending.target_contracts.push(contract);
@@ -3780,7 +3780,7 @@ fn flagbearers_require_a_complete_ram_through_assignment_both_seats() {
         assert_eq!(state.state_hash(), hash);
 
         let mut forged = state.clone();
-        let contract = StackTargetContractV4::capture(&forged, other_target);
+        let contract = StackTargetContractV4::try_capture(&forged, other_target).unwrap();
         let pending = forged.engine.pending_cast.as_mut().unwrap();
         pending.targets_chosen.push(other_target);
         pending.target_contracts.push(contract);
@@ -3873,7 +3873,7 @@ fn flagbearers_bind_okos_first_exchange_slot_both_seats() {
         assert_eq!(state.state_hash(), hash);
 
         let mut forged = state.clone();
-        let contract = StackTargetContractV4::capture(&forged, food_target);
+        let contract = StackTargetContractV4::try_capture(&forged, food_target).unwrap();
         let pending = forged.engine.pending_activation.as_mut().unwrap();
         pending.targets_chosen.push(food_target);
         pending.target_contracts.push(contract);

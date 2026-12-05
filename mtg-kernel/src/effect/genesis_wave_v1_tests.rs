@@ -938,3 +938,117 @@ fn genuine_paid_wave_terminal_requires_remainder_and_disposed_row_readonly_both_
         }
     }
 }
+
+/// Round-9 pre-review: a native copy's departure record is checked like any
+/// other ceased copy's. The genuine terminal holds the copy's own
+/// `SpellCopyCeasedV1` as its whole departure segment. Moved after the
+/// terminal, which leaves the segment empty as a build before the record
+/// does, or changed to name another stack incarnation, it is refused.
+/// Removed, as a build before the record leaves it, the terminal is accepted.
+#[test]
+fn genuine_paid_wave_native_copy_departure_record_stays_in_its_terminal_both_seats() {
+    fn empty_segment(s: &mut GameState, at: usize) {
+        let mut terminal = s.engine.event_history.remove(at);
+        let crate::event::CommittedEvent::GenesisWaveFinishedV1 {
+            departure_start,
+            departure_end,
+            ..
+        } = &mut terminal
+        else {
+            panic!("expected the copy's terminal at {at}");
+        };
+        *departure_start = at as u64;
+        *departure_end = at as u64;
+        s.engine.event_history.insert(at, terminal);
+    }
+    for p in players() {
+        let mut s = ready(
+            p,
+            &[
+                "Forest",
+                "Giant Growth",
+                "Llanowar Elves",
+                "Witness Protection",
+            ],
+            12,
+            "Island",
+        );
+        let original = paid(&mut s, p, "Genesis Wave", Some(4), 7);
+        let (copy, _) = crate::engine::copy_spell_for(&mut s, original, p).unwrap();
+        let row_id = |s: &GameState, source: ObjectId| {
+            s.stack
+                .iter()
+                .find(|r| r.source == source)
+                .unwrap()
+                .v4
+                .stack_item_id
+        };
+        let copy_id = row_id(&s, copy);
+        let original_id = row_id(&s, original);
+        subset(&mut s, p);
+        choose(&mut s, &[]);
+        for _ in 0..24 {
+            let d = next(&mut s);
+            if !s.stack.iter().any(|r| r.v4.stack_item_id == copy_id)
+                && s.engine
+                    .pending_effect
+                    .as_ref()
+                    .is_none_or(|r| r.resolving_item.v4.stack_item_id != copy_id)
+            {
+                break;
+            }
+            match d {
+                Decision::ChooseEffectTargets { legal_targets, .. } => {
+                    if let Some(target) = legal_targets.first() {
+                        engine::step(&mut s, Action::ChooseEffectTarget(*target)).unwrap();
+                    } else {
+                        engine::step(&mut s, Action::FinishEffectSelection).unwrap();
+                    }
+                }
+                d => pass(&mut s, d),
+            }
+        }
+        assert_eq!(validate_state(&s), Ok(()));
+        let history = &s.engine.event_history;
+        let finished = (0..history.len())
+            .find(|&at| {
+                matches!(history.get(at),
+                    Some(crate::event::CommittedEvent::GenesisWaveFinishedV1 { stack_item_id, .. })
+                        if *stack_item_id == copy_id)
+            })
+            .unwrap();
+        let ceased = finished - 1;
+        assert_eq!(
+            history.get(ceased),
+            Some(&crate::event::CommittedEvent::SpellCopyCeasedV1 {
+                copy,
+                stack_item_id: copy_id,
+            })
+        );
+
+        // Moved after the terminal: the segment is empty, the record later.
+        let mut moved = s.clone();
+        let record = moved.engine.event_history.remove(ceased);
+        empty_segment(&mut moved, ceased);
+        moved.engine.event_history.insert(ceased + 1, record);
+        assert!(validate_state(&moved).is_err());
+
+        // Changed to name the original's stack incarnation, in place.
+        let mut changed = s.clone();
+        changed.engine.event_history.remove(ceased);
+        changed.engine.event_history.insert(
+            ceased,
+            crate::event::CommittedEvent::SpellCopyCeasedV1 {
+                copy,
+                stack_item_id: original_id,
+            },
+        );
+        assert!(validate_state(&changed).is_err());
+
+        // Removed, as a build before the record: the empty segment stands.
+        let mut removed = s.clone();
+        removed.engine.event_history.remove(ceased);
+        empty_segment(&mut removed, ceased);
+        assert_eq!(validate_state(&removed), Ok(()));
+    }
+}
