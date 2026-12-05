@@ -6225,9 +6225,13 @@ pub(crate) fn validate_storm_cast_receipts_v1(state: &GameState) -> Result<(), S
 }
 
 pub(crate) fn halt_on_invalid_storm_cast_receipt_v1(state: &mut GameState) -> Option<Decision> {
-    let (source, _) = invalid_storm_cast_receipt_v1(state)?;
-    if let Some(terminal) = check_game_over(state) {
-        return Some(terminal);
+    let (source, reason) = invalid_storm_cast_receipt_v1(state)?;
+    // A Storm check that stopped partway read a game it could not trust:
+    // it halts, as an action is refused, and never reports a result.
+    if reason != RESTORE_CHECK_STOPPED_V1 {
+        if let Some(terminal) = check_game_over(state) {
+            return Some(terminal);
+        }
     }
     let (mechanic, source) = *state
         .engine
@@ -34219,6 +34223,11 @@ fn exact_targeting_producer(state: &GameState) -> Result<TargetingProducer, Stri
     }
 }
 
+/// A saved game can offer a stack row that records neither its ability
+/// source nor its spell source. Choosing it is refused: its target contract
+/// cannot be captured.
+const UNCAPTURABLE_STACK_TARGET_V1: &str = "the chosen stack target records no source";
+
 fn apply_choose_target(state: &mut GameState, target: Target) -> Result<(), String> {
     match exact_targeting_producer(state)? {
         TargetingProducer::Cast { pending, spec } => {
@@ -34226,7 +34235,8 @@ fn apply_choose_target(state: &mut GameState, target: Target) -> Result<(), Stri
             if !completable_next_cast_targets(def, &pending, spec, state).contains(&target) {
                 return Err(format!("{target:?} is not a legal cast target"));
             }
-            let contract = StackTargetContractV4::capture(state, target);
+            let contract = StackTargetContractV4::try_capture(state, target)
+                .ok_or(UNCAPTURABLE_STACK_TARGET_V1)?;
             let live = state
                 .engine
                 .pending_cast
@@ -34253,7 +34263,8 @@ fn apply_choose_target(state: &mut GameState, target: Target) -> Result<(), Stri
             {
                 return Err(format!("{target:?} is not a legal activation target"));
             }
-            let contract = StackTargetContractV4::capture(state, target);
+            let contract = StackTargetContractV4::try_capture(state, target)
+                .ok_or(UNCAPTURABLE_STACK_TARGET_V1)?;
             let live = state
                 .engine
                 .pending_activation
@@ -34286,7 +34297,8 @@ fn apply_choose_target(state: &mut GameState, target: Target) -> Result<(), Stri
                     "{target:?} is not a legal triggered-ability target"
                 ));
             }
-            let contract = StackTargetContractV4::capture(state, target);
+            let contract = StackTargetContractV4::try_capture(state, target)
+                .ok_or(UNCAPTURABLE_STACK_TARGET_V1)?;
             let live = state
                 .engine
                 .pending_triggers
@@ -34518,7 +34530,8 @@ fn apply_choose_optional_activation_target(
             "{target:?} is not a legal optional activation target"
         ));
     }
-    let contract = StackTargetContractV4::capture(state, target);
+    let contract =
+        StackTargetContractV4::try_capture(state, target).ok_or(UNCAPTURABLE_STACK_TARGET_V1)?;
     let live = state
         .engine
         .pending_activation

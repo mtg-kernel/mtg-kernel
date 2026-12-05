@@ -693,7 +693,10 @@ fn walk_state_snapshot(state: &GameState) -> String {
             .iter()
             .map(|si| format!(
                 "{}({}) ctrl={:?} inline={} madness={}",
-                state.objects.get(si.source).name,
+                state
+                    .objects
+                    .try_get(si.source)
+                    .map_or("<object outside the game>", |object| object.name.as_str()),
                 si.source.0,
                 si.controller,
                 si.inline_effect.is_some(),
