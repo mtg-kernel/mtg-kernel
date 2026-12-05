@@ -43747,12 +43747,16 @@ mod tests {
     #[cfg(feature = "eternal-fixtures")]
     #[test]
     fn replicated_consign_copy_refuses_a_sourceless_trigger_among_its_targets() {
-        let (state, kept, extra) =
+        let (mut state, kept, extra) =
             two_guttersnipe_triggers_the_second_without_source(&["Consign to Memory"]);
         let consign = extra[0];
+        // Exactly {U} and one replicate {1}, so the count is zero or one.
+        state.players[0].mana_pool = [0; 6];
+        state.players[0].mana_pool[ManaColor::U.pool_index()] = 2;
         let mut restored = serde_round_trip(&state);
         step(&mut restored, Action::CastSpell(consign)).unwrap();
         let mut chose_target = false;
+        let mut announced = false;
         let refusal = drive_until_refused(&mut restored, 12, |_, decision| match decision {
             Decision::ChooseTargets { legal_targets, .. }
                 if !chose_target && legal_targets.contains(&kept) =>
@@ -43760,9 +43764,12 @@ mod tests {
                 chose_target = true;
                 Action::ChooseTarget(kept)
             }
-            Decision::ChooseEffectOption {
-                option_count: 2, ..
-            } => Action::ChooseEffectOption(1),
+            // The replicate count is announced like X: option 1 pays it once.
+            Decision::ChooseEffectOption { option_count, .. } if !announced => {
+                assert_eq!(*option_count, 2, "replicate zero or one time");
+                announced = true;
+                Action::ChooseEffectOption(1)
+            }
             Decision::CastSpellOrPass { .. } => Action::Pass,
             other => panic!("unexpected decision before the copy's targets: {other:?}"),
         });
