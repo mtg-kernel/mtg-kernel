@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::policy_observation_v6::tests::put;
-use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+use crate::step_bound_v1::STEP_BOUND_V1;
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -35,22 +35,21 @@ fn answer_at(origin: &GameState, steps: u64, answer: &Action) -> (GameState, Dec
 
 /// The answer's work fits at 65,536 and reaches `expected`; with one step
 /// less to spare its last charge, the driver's pass before that decision,
-/// is step 65,537 and the halt names `owner`. Returns the crossed world.
+/// is step 65,537 and the halt names `owner`. Issuing a decision starts the
+/// next interval, so the answer's cost is found from the bound down: the
+/// first start that still reaches `expected` ends exactly at 65,536.
+/// Returns the crossed world.
 fn last_pass_names(
     origin: &GameState,
     answer: Action,
     expected: &Decision,
     owner: ObjectId,
 ) -> GameState {
-    let (pilot, decision) = answer_at(origin, 0, &answer);
-    assert_eq!(&decision, expected);
-    let cost = steps_since_decision_v1(&pilot);
-    assert!(cost >= 1, "the answer charges the driver's pass");
-    let (fit, fit_decision) = answer_at(origin, STEP_BOUND_V1 - cost, &answer);
-    assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
-    assert_eq!(&fit_decision, expected);
+    assert_eq!(&answer_at(origin, 0, &answer).1, expected);
+    let cost = (1..=256)
+        .find(|&cost| answer_at(origin, STEP_BOUND_V1 - cost, &answer).1 == *expected)
+        .expect("the answer's work fits within 256 steps");
     let (crossed, stop) = answer_at(origin, STEP_BOUND_V1 - cost + 1, &answer);
-    assert_eq!(steps_since_decision_v1(&crossed), STEP_BOUND_V1 + 1);
     assert_eq!(
         stop,
         Decision::Halted {
