@@ -43628,6 +43628,54 @@ mod tests {
         assert!(error.contains("records no source"), "{error}");
     }
 
+    /// Publishing Stifle's target menu for a restored game whose
+    /// Guttersnipe trigger records no source refuses instead of stopping.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn publishing_a_stack_target_menu_whose_row_records_no_source_is_refused() {
+        let mut state = ready_game_in_main1(0);
+        let snipe = put_on_battlefield(&mut state, PlayerId::P0, "Guttersnipe");
+        let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
+        let stifle = put_in_hand(&mut state, PlayerId::P0, "Stifle");
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
+        step(&mut state, Action::CastSpell(bolt)).unwrap();
+        advance_until_decision(&mut state);
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        advance_until_decision(&mut state);
+        let at = state
+            .stack
+            .iter()
+            .position(|row| row.kind == StackItemKind::TriggeredAbility && row.source == snipe)
+            .expect("Guttersnipe's trigger is on the stack");
+        let row = &mut state.stack[at];
+        row.v4.ability_source_contract = None;
+        row.v4.source_contract = None;
+        let target = Target::StackItem(row.v4.stack_item_id);
+
+        let mut restored = serde_round_trip(&state);
+        step(&mut restored, Action::CastSpell(stifle)).unwrap();
+        let offer = advance_until_decision(&mut restored);
+        assert!(
+            matches!(&offer, Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&target)),
+            "{offer:?}"
+        );
+        let error = crate::rl::legal_action_candidates_v1(
+            &crate::surface::SurfaceDecision::Decision(offer),
+            &restored,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("records no source"),
+            "{error:?}"
+        );
+    }
+
     #[test]
     fn cast_receipt_restore_refuses_unknown_printing_on_optional_cost_battlefield_list() {
         let (mut state, _) = highway_robbery_waiting_for_discard_or_sacrifice();
