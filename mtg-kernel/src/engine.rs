@@ -43476,9 +43476,10 @@ mod tests {
         assert!(error.contains(expected), "{error}");
     }
 
-    /// A Storm trigger counts the casts after its spell. A later cast whose
-    /// caster is outside the game is refused by the range check before
-    /// Storm counts it.
+    /// A placed Storm trigger counts the casts after its spell. Checking a
+    /// pending Storm trigger checks its spell, and so the placed trigger
+    /// beside it. A later cast whose caster is outside the game is refused
+    /// by the range check before Storm counts it.
     #[test]
     fn restore_entries_refuse_later_caster_outside_the_game_before_storm_counts_casts() {
         // FDN builds alone cannot place Weather the Storm's trigger.
@@ -43502,12 +43503,21 @@ mod tests {
                 ..
             }
         ));
-        assert!(state
+        let pending = state
             .engine
             .pending_triggers
             .iter()
-            .any(|row| row.source == weather
-                && matches!(row.effect, EffectOp::CreateStormCopies { .. })));
+            .find(|row| {
+                row.source == weather && matches!(row.effect, EffectOp::CreateStormCopies { .. })
+            })
+            .unwrap()
+            .clone();
+        step(&mut state, Action::OrderTriggers(vec![0, 1])).unwrap();
+        advance_until_decision(&mut state);
+        assert!(state.stack.iter().any(|row| row.source == weather
+            && matches!(row.inline_effect, Some(EffectOp::CreateStormCopies { .. }))));
+        // The same Storm trigger, also still pending.
+        state.engine.pending_triggers.push(pending);
         state.engine.event_history.push(CommittedEvent::SpellCast {
             spell: other,
             controller: PlayerId(2),
@@ -43602,19 +43612,90 @@ mod tests {
         );
     }
 
-    /// Advancing a restored game reads a retrace caster's emblems before
-    /// the cast checks run. The range check refuses the seat first.
+    /// Weather the Storm cast by retrace with its Storm trigger pending, its
+    /// caster then moved to a seat outside the game in every record that
+    /// names it, the trigger's included.
+    #[cfg(feature = "eternal-fixtures")]
+    fn retrace_weather_with_pending_storm_and_caster_outside_the_game() -> GameState {
+        let mut state = ready_game_in_main1(0);
+        crate::eternal_vintage_e7b_v1::e7b_state(&mut state).wrenn_emblems[0] = 1;
+        put_on_battlefield(&mut state, PlayerId::P0, "Guttersnipe");
+        let weather = put_in_graveyard(&mut state, PlayerId::P0, "Weather the Storm");
+        let land = put_in_hand(&mut state, PlayerId::P0, "Mountain");
+        // The engine automatically chooses a land if only one can pay for retrace.
+        put_in_hand(&mut state, PlayerId::P0, "Plains");
+        state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+        step(&mut state, Action::CastSpell(weather)).unwrap();
+        let choice = advance_until_decision(&mut state);
+        assert!(
+            matches!(&choice, Decision::ChooseCostTargets { candidates, .. }
+                if candidates.contains(&land)),
+            "{choice:?}"
+        );
+        step(&mut state, Action::ChooseCostTarget(land)).unwrap();
+        let order = advance_until_decision(&mut state);
+        assert!(matches!(order, Decision::OrderTriggers { .. }), "{order:?}");
+
+        let absent = PlayerId(2);
+        let source = state.objects.get_mut(weather);
+        assert_eq!(
+            source.v4.spell_cast_origin.unwrap().route,
+            SpellCastRouteV4::RetraceV1
+        );
+        source.owner = absent;
+        source.controller = absent;
+        let row = state
+            .stack
+            .iter_mut()
+            .find(|row| row.source == weather)
+            .unwrap();
+        row.controller = absent;
+        let contract = row.v4.source_contract.as_mut().unwrap();
+        contract.owner = absent;
+        contract.controller = absent;
+        let trigger = state
+            .engine
+            .pending_triggers
+            .iter_mut()
+            .find(|row| row.source == weather)
+            .unwrap();
+        trigger.controller = absent;
+        let EffectOp::CreateStormCopies { binding } = &mut trigger.effect else {
+            panic!("Weather the Storm's pending trigger is its Storm trigger");
+        };
+        binding.source_contract.owner = absent;
+        binding.source_contract.controller = absent;
+        let history = &mut state.engine.event_history;
+        for at in 0..history.len() {
+            match &mut history[at] {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == weather => {
+                    receipt.owner = absent;
+                    receipt.controller = absent;
+                }
+                CommittedEvent::SpellCast { spell, controller } if *spell == weather => {
+                    *controller = absent;
+                }
+                _ => {}
+            }
+        }
+        state
+    }
+
+    /// Checking a pending Storm trigger checks its spell's cast, which reads
+    /// a retrace caster's emblems. The range check refuses the seat first.
     #[cfg(feature = "eternal-fixtures")]
     #[test]
     fn restore_entries_refuse_retrace_caster_outside_the_game() {
         assert_restore_entries_refuse_outside_value(
-            &retrace_robbery_with_caster_outside_the_game(),
+            &retrace_weather_with_pending_storm_and_caster_outside_the_game(),
             "player outside the game",
         );
     }
 
-    /// Advancing a restored game reads the life payer's battlefield before
-    /// the cast checks run. The range check refuses the seat first.
+    /// A life payer outside the game is refused by the range check at each
+    /// restore entry. No Storm spell pays life for X, so no Storm check reads
+    /// the payment first: this checks the order only.
     #[cfg(feature = "eternal-fixtures")]
     #[test]
     fn restore_entries_refuse_life_payment_player_outside_the_game() {
@@ -43665,9 +43746,12 @@ mod tests {
         )
         .unwrap();
         advance_until_decision(&mut state);
-        let trigger = state.stack.last().unwrap().clone();
-        assert_eq!(trigger.kind, StackItemKind::TriggeredAbility);
-        assert_eq!(trigger.source, snipe);
+        let trigger = state
+            .stack
+            .iter()
+            .find(|row| row.kind == StackItemKind::TriggeredAbility && row.source == snipe)
+            .expect("Guttersnipe's trigger is on the stack")
+            .clone();
         step(&mut state, Action::CastSpell(stifle)).unwrap();
         advance_until_decision(&mut state);
         step(
@@ -43679,8 +43763,13 @@ mod tests {
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
         ));
-        let row = state.stack.last().unwrap().clone();
-        assert_eq!(row.source, stifle);
+        // Guttersnipe triggers on Stifle too; that trigger sits above it.
+        let at = state
+            .stack
+            .iter()
+            .position(|row| row.kind == StackItemKind::Spell && row.source == stifle)
+            .expect("Stifle is on the stack");
+        let row = state.stack[at].clone();
         validate_restored_cast_receipts_v1(&mut serde_round_trip(&state)).unwrap();
 
         // Another triggered ability, from Guttersnipe, whose row records no
@@ -43712,9 +43801,9 @@ mod tests {
             spell: Box::new(snapshot),
         });
         state.engine.next_stack_item_id = state.engine.next_stack_item_id.max(100);
+        // A cast trigger sits directly above its spell.
+        state.stack.insert(at + 1, sibling);
         state.stack.insert(0, orphan);
-        let below_stifle = state.stack.len() - 1;
-        state.stack.insert(below_stifle, sibling);
 
         let mut restored = serde_round_trip(&state);
         let error = step(&mut restored, Action::Pass).unwrap_err();
