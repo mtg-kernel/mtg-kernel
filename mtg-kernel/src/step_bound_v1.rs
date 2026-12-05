@@ -1564,6 +1564,9 @@ pub(crate) fn effect_frame(state: &mut GameState, source: ObjectId) -> ChargeV1 
     }
 }
 
+// Round 19 fail-before-fix: false restores the previous fallback order.
+const PENDING_DECISION_BEFORE_EFFECT_V1: bool = true;
+
 /// Use the work's explicit source or the context of the operation that ran.
 /// The meter may belong to a replay that has no staged world yet.
 fn halt_source(
@@ -1576,6 +1579,11 @@ fn halt_source(
             ProcessingSourceV1::Known(object) => object,
             ProcessingSourceV1::Unknown => ObjectId(0),
         }))
+        .or_else(|| {
+            PENDING_DECISION_BEFORE_EFFECT_V1
+                .then(|| world.and_then(crate::engine::pending_decision_owner_v1))
+                .flatten()
+        })
         .or(budget.staged_effect_source)
         .or_else(|| {
             world?
@@ -1593,9 +1601,11 @@ fn halt_source(
                 .as_ref()
                 .map(|pending| pending.spell)
         })
-        // So is a paused resolution, activation or land play whose decision
-        // the driver issues next: its record names the owning object.
-        .or_else(|| world.and_then(crate::engine::pending_decision_owner_v1))
+        .or_else(|| {
+            (!PENDING_DECISION_BEFORE_EFFECT_V1)
+                .then(|| world.and_then(crate::engine::pending_decision_owner_v1))
+                .flatten()
+        })
         .or(budget.resolving_source)
 }
 

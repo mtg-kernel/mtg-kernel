@@ -5494,6 +5494,8 @@ fn commit_with_entry_batch_and_source_color(
             return;
         }
     }
+    #[cfg(feature = "eternal-fixtures")]
+    let decision_log_index = state.engine.event_log.len();
     state.engine.event_log.push(committed.clone());
     let committed_death = matches!(
         committed,
@@ -5552,6 +5554,8 @@ fn commit_with_entry_batch_and_source_color(
         }
         return;
     }
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::note_committed_entry_choice_v1(state, decision_log_index);
     if let Some(departure) = linked_exile_departure {
         departure.record(state, entry_history_index);
     }

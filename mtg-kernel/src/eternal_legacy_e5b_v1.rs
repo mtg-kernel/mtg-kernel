@@ -1122,7 +1122,7 @@ fn note_spell_casts(state: &mut GameState, events: &[CommittedEvent]) {
 fn miracle_draws<'a>(
     state: &'a GameState,
     events: &'a [CommittedEvent],
-) -> impl Iterator<Item = ObjectId> + 'a {
+) -> impl Iterator<Item = (usize, PlayerId, ObjectId)> + 'a {
     events.iter().enumerate().filter_map(move |(index, event)| {
         let CommittedEvent::Draw {
             player,
@@ -1131,24 +1131,47 @@ fn miracle_draws<'a>(
         else {
             return None;
         };
-        (miracle_cost(state, card).is_some()
+        let seat = state.players.get(player.index())?;
+        (miracle_draw_link_v1(state, card).is_some()
             && draw_ordinal_at(events, index, player, state) == 1
-            && state.players[player.index()].hand.contains(&card))
-        .then_some(card)
+            && seat.hand.contains(&card))
+        .then_some((index, player, card))
     })
 }
 
 fn note_miracle_draws(state: &mut GameState, events: &[CommittedEvent]) {
     let offers: Vec<_> = miracle_draws(state, events)
-        .map(|card| live_link(state, card))
+        .map(|(_, _, card)| live_link(state, card))
         .collect();
     if !offers.is_empty() {
         e5b_state(state).miracle_offers.extend(offers);
+        #[cfg(feature = "eternal-fixtures")]
+        crate::engine::stage_eternal_entry_owner_v1(state);
     }
 }
 
 pub(crate) fn uncollected_miracle_draw(state: &GameState) -> Option<ObjectId> {
-    miracle_draws(state, &state.engine.event_log).next()
+    miracle_draws(state, &state.engine.event_log)
+        .next()
+        .map(|(_, _, card)| card)
+}
+
+pub(crate) fn miracle_draw_link_v1(state: &GameState, card: ObjectId) -> Option<ObjectLinkV4> {
+    let object = state.objects.try_get(card)?;
+    CARD_DEFS.get(usize::from(object.card_def))?;
+    (object.zone == Zone::Hand && miracle_cost(state, card).is_some())
+        .then(|| live_link(state, card))
+}
+
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn uncollected_miracle_links_v1(
+    state: &GameState,
+) -> [Option<(usize, ObjectLinkV4)>; 2] {
+    let mut first = [None; 2];
+    for (index, player, card) in miracle_draws(state, &state.engine.event_log) {
+        first[player.index()].get_or_insert_with(|| (index, live_link(state, card)));
+    }
+    first
 }
 
 pub(crate) fn next_draw_may_offer_miracle(state: &GameState, player: PlayerId) -> bool {
@@ -1461,7 +1484,7 @@ pub(crate) fn miracle_cost(
 }
 
 /// The first live miracle offer, dropping offers whose card left its hand.
-fn live_miracle_offer(state: &GameState) -> Option<ObjectLinkV4> {
+pub(crate) fn live_miracle_offer(state: &GameState) -> Option<ObjectLinkV4> {
     read_state(state)?
         .miracle_offers
         .iter()
@@ -1486,6 +1509,8 @@ pub(crate) fn answer_pending_decision(state: &mut GameState, option: u16) -> Res
         if let Some(eternal) = state.eternal_v1.as_mut() {
             eternal.e5b.miracle_offers.clear();
         }
+        #[cfg(feature = "eternal-fixtures")]
+        crate::engine::refresh_staged_eternal_entry_v1(state);
         return Ok(false);
     };
     if option > 1 {
@@ -1505,6 +1530,8 @@ pub(crate) fn answer_pending_decision(state: &mut GameState, option: u16) -> Res
         })
         .unwrap_or_default();
     e5b_state(state).miracle_offers = remaining;
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::stage_eternal_entry_owner_v1(state);
     if option == 1 {
         // spellbench-public-reveal: hand card revealed by the card rules.
         state.reveal_distinct_hand_card(player.opponent(), player, offer.object)?;

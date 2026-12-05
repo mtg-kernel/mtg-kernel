@@ -425,6 +425,8 @@ pub(crate) fn begin_combo_mana(
         min_second,
         max_second,
     });
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::stage_eternal_entry_owner_v1(state);
 }
 
 /// The pending U/R mana combination of Vivi Ornitier, if any (FlatV9's
@@ -434,17 +436,25 @@ pub(crate) fn pending_combo_mana_v1(state: &GameState) -> Option<PendingComboMan
     read_state(state)?.pending_combo_mana
 }
 
+impl PendingComboManaV1 {
+    fn option_count(self) -> Option<u16> {
+        self.max_second.checked_sub(self.min_second)?.checked_add(1)
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn pending_combo_mana_source_v1(state: &GameState) -> Option<ObjectId> {
+    let pending = read_state(state)?.pending_combo_mana?;
+    pending.option_count().map(|_| pending.source)
+}
+
 /// Surfaces the pending U/R mana combination choice for Vivi Ornitier.
 pub(crate) fn entry_choice_decision(state: &GameState) -> Option<Decision> {
     let pending = read_state(state)?.pending_combo_mana?;
-    let option_count = pending
-        .max_second
-        .checked_sub(pending.min_second)?
-        .checked_add(1)?;
     Some(Decision::ChooseEffectOption {
         player: pending.player,
         source: pending.source,
-        option_count,
+        option_count: pending.option_count()?,
     })
 }
 

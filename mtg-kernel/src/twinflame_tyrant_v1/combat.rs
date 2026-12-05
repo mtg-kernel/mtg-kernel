@@ -237,6 +237,14 @@ fn decision_for(p: &PendingV38) -> Result<Option<Decision>, String> {
     }
     Ok(None)
 }
+
+pub(crate) fn pending_decision_source_v1(state: &GameState) -> Option<ObjectId> {
+    let pending = state.engine.twinflame_combat_v38.0.as_ref()?;
+    // Choosing which simultaneous packet to allocate has no single owner.
+    // Once selected, the packet itself owns any remaining replacement choice.
+    Some(pending.packets.get(pending.selected?)?.source)
+}
+
 fn transition(
     original: &PublicationV38,
     before: &PendingV38,

@@ -124,7 +124,7 @@ pub fn plague_type_options() -> &'static [Subtype] {
 }
 
 /// The Engineered Plague that just entered and has not chosen a type.
-fn plague_needing_type(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn plague_needing_type(state: &GameState) -> Option<ObjectId> {
     battlefield(state).find(|&object| {
         let live = state.objects.get(object);
         live.v4.face_index == 0

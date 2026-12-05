@@ -1528,7 +1528,7 @@ pub fn needle_name_options(state: &GameState, player: PlayerId) -> Vec<u16> {
 }
 
 /// The Pithing Needle that just entered and has not chosen a name.
-fn needle_needing_name(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn needle_needing_name(state: &GameState) -> Option<ObjectId> {
     let id = crate::card_def::card_id_by_name(PITHING_NEEDLE)?;
     [PlayerId::P0, PlayerId::P1]
         .into_iter()

@@ -852,6 +852,8 @@ pub(crate) fn record_control_gained(
     }
     // A new controller makes a Shapeshifter read that player's graveyard.
     let _ = donor_refusal_at(state, DonorCheckSiteV1::ControlChange);
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::refresh_staged_eternal_entry_v1(state);
     Ok(())
 }
 

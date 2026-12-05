@@ -2793,6 +2793,7 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
                 count: *count,
                 resume: crate::engine::DiscardResume::None,
             });
+            crate::engine::record_unbound_discard_owner_v1(state, Some(ctx.source));
             if let Some(stack_item_id) = ctx.stack_item_id {
                 let opponent = ctx.controller.opponent();
                 let opponent_blocked = cfg!(feature = "eternal-fixtures")
@@ -5031,6 +5032,7 @@ const UNEATEN_FEAST_TRIGGERS: [TriggeredAbilityDef; 2] = [
 pub(crate) fn stage_queued_discard(
     state: &mut GameState,
     stack_item_id: crate::ids::StackItemId,
+    source: ObjectId,
 ) -> bool {
     let Some(standard) = state.standard_v1.as_mut() else {
         return false;
@@ -5048,6 +5050,7 @@ pub(crate) fn stage_queued_discard(
         count,
         resume: crate::engine::DiscardResume::FinishAbilityResolution { stack_item_id },
     });
+    crate::engine::record_discard_owner_v1(state, stack_item_id, source);
     true
 }
 

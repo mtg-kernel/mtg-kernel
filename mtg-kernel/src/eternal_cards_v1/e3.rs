@@ -2096,6 +2096,8 @@ pub(crate) fn play_land_back_face(
     if live.zone == Zone::Battlefield && live.v4.face_index == 1 {
         let entering = link(state, card);
         e3_mut(state).springs_entering.push(entering);
+        #[cfg(feature = "eternal-fixtures")]
+        crate::engine::stage_eternal_entry_owner_v1(state);
     }
     Ok(())
 }
@@ -2183,6 +2185,45 @@ pub(crate) fn cavern_permits(state: &GameState, cavern: ObjectId, spell_subtypes
 /// decision for the next one.
 pub(crate) fn entry_choice_decision(state: &GameState) -> Option<crate::engine::Decision> {
     entry_choice_issuer_v1(state).map(|(_, decision)| decision)
+}
+
+/// The legacy entry chain selects its live records while staging. Settlement
+/// uses the staged source, so its cost does not depend on either the number
+/// of possible entries or the size of a choice's menu.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn entry_choice_source_at_staging_v1(state: &GameState) -> Option<ObjectId> {
+    use crate::eternal_legacy_e9a_v1::statics as e9a;
+
+    let mox = || {
+        let mox = crate::eternal_legacy_e7a_v1::live_mox_entry(state)?;
+        let player = state.objects.try_get(mox.object)?.controller;
+        let hand_len = state.players.get(player.index())?.hand.len();
+        (hand_len < usize::from(u16::MAX)
+            || crate::eternal_legacy_e7a_v1::hand_land_cards(state, player).len()
+                < usize::from(u16::MAX))
+        .then_some(mox.object)
+    };
+    mox()
+        .or_else(|| live_springs_entry(state).map(|entry| entry.object))
+        .or_else(|| crate::eternal_lurrus_v1::needle_needing_name(state))
+        .or_else(|| crate::eternal_e5a_v1::statics::emissary_needing_type(state))
+        .or_else(|| crate::eternal_vintage_e7b_v1::dredge::choice_source_at_staging_v1(state))
+        .or_else(|| crate::eternal_vintage_e7b_v1::statics::revoker_needing_name(state))
+        .or_else(|| crate::eternal_legacy_e8a_v1::statics::lair_needing_color(state))
+        .or_else(|| e9a::deeps_needing_choice(state))
+        .or_else(|| e9a::painter_needing_color(state))
+        .or_else(|| crate::eternal_premodern_p2a_v1::statics::pending_entry_source_v1(state))
+        .or_else(|| crate::eternal_premodern_p2d_v1::statics::triumph_needing_type(state))
+        .or_else(|| crate::eternal_premodern_p3b_v1::statics::plague_needing_type(state))
+        .or_else(|| crate::eternal_premodern_p3e_v1::pending_entry_source_v1(state))
+        .or_else(|| crate::eternal_premodern_p3f_v1::processor_needing_payment(state))
+        .or_else(|| crate::eternal_sideboard_s1g_v1::moon_needing_name(state))
+        .or_else(|| {
+            crate::eternal_cube_c2a_v1::live_passage_pending(state).map(|entry| entry.object)
+        })
+        .or_else(|| crate::eternal_cube_c7b_v1::pending_combo_mana_source_v1(state))
+        .or_else(|| crate::eternal_cube_c8b_v1::entry_choice_source_at_staging_v1(state))
+        .or_else(|| cavern_needing_type(state))
 }
 
 /// Which issuer of this chain owns a pending as-enters or Miracle choice
@@ -2363,6 +2404,8 @@ pub(crate) fn note_life_entry(state: &mut GameState, object: ObjectId) {
         let list = &mut e3_mut(state).springs_entering;
         if !list.contains(&entering) {
             list.push(entering);
+            #[cfg(feature = "eternal-fixtures")]
+            crate::engine::stage_eternal_entry_owner_v1(state);
         }
     } else {
         state.objects.get_mut(object).tapped = true;
@@ -2376,6 +2419,15 @@ pub(crate) fn entry_choice_pending(state: &GameState) -> bool {
 
 /// Answers the pending as-enters choice.
 pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<(), String> {
+    let result = answer_entry_choice_inner(state, option);
+    #[cfg(feature = "eternal-fixtures")]
+    if result.is_ok() && !crate::step_bound_v1::work_exceeded_v1(state) {
+        crate::engine::stage_eternal_entry_owner_v1(state);
+    }
+    result
+}
+
+fn answer_entry_choice_inner(state: &mut GameState, option: u16) -> Result<(), String> {
     if crate::eternal_legacy_e7a_v1::answer_entry_choice(state, option)? {
         return Ok(());
     }

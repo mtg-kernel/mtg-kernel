@@ -1396,6 +1396,7 @@ fn restore_world_full(
     // The prefix keeps the actual history's chained prefixes, so the replay's
     // origin digest resumes at `start` instead of rehashing every event.
     input.engine.event_history = history.prefix_v1(start);
+    crate::engine::rebuild_pending_decision_owners_v1(&mut input);
     Ok(input)
 }
 
@@ -1446,6 +1447,7 @@ fn restore_world(
         // The prefix keeps the actual history's chained prefixes, so the replay's
         // origin digest resumes at `start` instead of rehashing every event.
         direct.engine.event_history = history.prefix_v1(start);
+        crate::engine::rebuild_pending_decision_owners_v1(&mut direct);
         direct
     };
     #[cfg(test)]

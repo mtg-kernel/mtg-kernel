@@ -550,7 +550,7 @@ pub fn alpine_option_name(option: u16) -> Option<&'static str> {
 }
 
 /// The Alpine Moon that entered without a chosen name.
-fn moon_needing_name(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn moon_needing_name(state: &GameState) -> Option<ObjectId> {
     let id = static_ids().alpine_moon?;
     battlefield(state).find(|&object| {
         let live = state.objects.get(object);

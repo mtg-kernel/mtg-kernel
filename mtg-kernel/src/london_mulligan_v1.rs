@@ -5,6 +5,8 @@
 
 use crate::engine::{Action, Decision};
 use crate::event::{self, ProposedEvent};
+#[cfg(feature = "eternal-fixtures")]
+use crate::ids::ObjectId;
 use crate::ids::PlayerId;
 use crate::state::{GameState, ObjectLinkV4, Step, Zone};
 use crate::step_bound_v1::{crossed_v1, StopV1};
@@ -102,7 +104,32 @@ pub fn enable_london_mulligans_v1(state: &mut GameState) -> Result<(), String> {
         hands,
         stage: StageV1::Announce { next: 0 },
     });
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::stage_london_decision_owner_v1(state);
     Ok(())
+}
+
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn powder_source_at_staging_v1(state: &GameState) -> Option<ObjectId> {
+    let pregame = state.london_mulligans_v1.as_ref()?;
+    let StageV1::Announce { next } = pregame.stage else {
+        return None;
+    };
+    if !matches!(pregame.starting_player, PlayerId::P0 | PlayerId::P1) {
+        return None;
+    }
+    let player = (next..2).map(|next| pregame.player(next)).find(|player| {
+        let index = player.index();
+        !pregame.kept[index] && pregame.counts[index] < HAND_SIZE
+    })?;
+    let hand = &state.players[player.index()].hand;
+    if hand
+        .iter()
+        .any(|&card| state.objects.try_get(card).is_none())
+    {
+        return None;
+    }
+    crate::eternal_vintage_e7b_v1::statics::serum_powder_offer(state, player)
 }
 
 pub(crate) fn has_pending(state: &GameState) -> bool {
@@ -168,9 +195,7 @@ fn try_drain_or_decide(state: &mut GameState) -> Result<Option<Decision>, StopV1
                 }
                 let mulligan_count = pregame.counts[player.index()];
                 #[cfg(feature = "eternal-fixtures")]
-                if let Some(powder) =
-                    crate::eternal_vintage_e7b_v1::statics::serum_powder_offer(state, player)
-                {
+                if let Some(powder) = powder_source_at_staging_v1(state) {
                     // 0 keeps this hand for the mulligan choice, 1 exiles it
                     // and draws that many cards.
                     return Ok(Some(Decision::ChooseEffectOption {
@@ -224,6 +249,8 @@ fn try_drain_or_decide(state: &mut GameState) -> Result<Option<Decision>, StopV1
                     next: 0,
                     remaining: 0,
                 };
+                #[cfg(feature = "eternal-fixtures")]
+                crate::engine::stage_london_decision_owner_v1(state);
             }
             StageV1::Bottom { next, remaining } if next < 2 => {
                 let player = pregame.player(next);
@@ -251,6 +278,8 @@ fn try_drain_or_decide(state: &mut GameState) -> Result<Option<Decision>, StopV1
                 let pregame = state.london_mulligans_v1.as_mut().unwrap();
                 pregame.mulligan_this_round = [false; 2];
                 pregame.stage = StageV1::Announce { next: 0 };
+                #[cfg(feature = "eternal-fixtures")]
+                crate::engine::stage_london_decision_owner_v1(state);
             }
             _ => return Err("invalid London mulligan stage".into()),
         }
@@ -296,7 +325,13 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
             Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into())
         }
         Err(StopV1::Refused(reason)) => Err(reason),
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            #[cfg(feature = "eternal-fixtures")]
+            if !crate::step_bound_v1::work_exceeded_v1(state) {
+                crate::engine::stage_london_decision_owner_v1(state);
+            }
+            Ok(())
+        }
     }
 }
 

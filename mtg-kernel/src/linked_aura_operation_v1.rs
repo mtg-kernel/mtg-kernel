@@ -2774,6 +2774,78 @@ fn validate_entry_checkpoint(
         Ok(())
     })
 }
+fn hallow_decision_source(choice: &HallowChoiceV1) -> ObjectId {
+    choice
+        .redirect_sources
+        .as_ref()
+        .map_or(choice.damage.source, |redirect| redirect.receiver.object)
+}
+
+fn general_choice_source(choice: &GeneralChoiceV36) -> Option<ObjectId> {
+    let entering = |proposal: &ProposedEvent| match proposal {
+        ProposedEvent::ZoneChange(change) => Some(change.object),
+        // A token's as-enters choice can precede its object allocation.
+        _ => None,
+    };
+    match choice {
+        GeneralChoiceV36::Host { choice, .. } => Some(choice.aura.object),
+        GeneralChoiceV36::Color { choice, .. } => entering(&choice.proposal),
+        GeneralChoiceV36::TokenEquipmentV48 { choice, .. } => Some(choice.source.source),
+        GeneralChoiceV36::FakeAuraV50 { choice, .. } => Some(choice.aura.object),
+        GeneralChoiceV36::KinshipV1 { choice, .. } => entering(&choice.proposal),
+        GeneralChoiceV36::MeddlingMageV1 { choice, .. } => entering(&choice.proposal),
+        GeneralChoiceV36::ReanimateMetamorphV1 { choice, .. }
+        | GeneralChoiceV36::VialMetamorphV1 { choice, .. } => Some(choice.decision_source()),
+        GeneralChoiceV36::ShowAndTellV1 { choice, .. } => {
+            Some(choice.physical.unwrap_or(choice.producer).source)
+        }
+        GeneralChoiceV36::HallowV1 { choice } => Some(hallow_decision_source(choice)),
+        GeneralChoiceV36::CopyEntryOptionV1 { choice, .. } => Some(choice.physical.source),
+    }
+}
+
+pub(crate) fn pending_decision_source_v1(state: &GameState) -> Option<ObjectId> {
+    let linked = &state.engine.linked_aura_operation_v1;
+    if let Some(pending) = &linked.pending_hallow_v1 {
+        return Some(hallow_decision_source(&pending.choice));
+    }
+    let choice = linked
+        .pending_meddling_mage_v1
+        .as_ref()
+        .map(|pending| &pending.choice)
+        .or_else(|| {
+            linked
+                .pending_kinship_v1
+                .as_ref()
+                .map(|pending| &pending.choice)
+        })
+        .or_else(|| {
+            linked
+                .pending_fake_aura_v50
+                .as_ref()
+                .map(|pending| &pending.choice)
+        })
+        .or_else(|| {
+            linked
+                .pending_token_attachment_v48
+                .as_ref()
+                .map(|pending| &pending.choice)
+        })
+        .or_else(|| {
+            linked
+                .pending_general_v36
+                .as_ref()
+                .map(|pending| &pending.choice)
+        });
+    match choice {
+        Some(choice) => general_choice_source(choice),
+        None => linked
+            .pending
+            .as_ref()
+            .map(|pending| pending.choice.aura.object),
+    }
+}
+
 fn decision(state: &GameState) -> Result<Decision, String> {
     if let Some(pending) = &state.engine.linked_aura_operation_v1.pending_hallow_v1 {
         return Ok(hallow_decision(&pending.choice));

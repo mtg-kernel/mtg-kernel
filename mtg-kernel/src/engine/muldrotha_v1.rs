@@ -474,13 +474,33 @@ pub(super) fn begin(
         .engine
         .event_history
         .push(CommittedEvent::MuldrothaOptionsV1 { options })
-        .defer_crossing_v1();
+        .map_err(|crossed| crossed.into_native_v1())?;
     state.engine.muldrotha_v1.0 = Some(PendingV1 {
         options_history_index: index,
         selected: None,
     });
+    state.engine.decision_owners_v1.muldrotha = Some((index, card));
     Ok(())
 }
+pub(super) fn pending_decision_source_v1(state: &GameState) -> Option<ObjectId> {
+    let pending = state.engine.muldrotha_v1.0?;
+    let (index, card) = state.engine.decision_owners_v1.muldrotha?;
+    (pending.selected.is_none() && pending.options_history_index == index).then_some(card)
+}
+
+pub(super) fn restore_decision_source_v1(state: &GameState) -> Option<(u64, ObjectId)> {
+    let pending = state.engine.muldrotha_v1.0?;
+    if pending.selected.is_some() {
+        return None;
+    }
+    let index = usize::try_from(pending.options_history_index).ok()?;
+    let CommittedEvent::MuldrothaOptionsV1 { options } = state.engine.event_history.get(index)?
+    else {
+        return None;
+    };
+    Some((pending.options_history_index, options.card.object))
+}
+
 pub(super) fn decision(state: &GameState) -> Result<Option<Decision>, String> {
     let Some(p) = state.engine.muldrotha_v1.0 else {
         return Ok(None);

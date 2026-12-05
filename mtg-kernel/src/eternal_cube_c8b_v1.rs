@@ -757,6 +757,11 @@ pub(crate) fn entry_copy_choice_v1(state: &GameState) -> Option<(bool, Vec<Objec
     Some((matches!(kind, EntryCopyKind::PhantasmalImage), candidates))
 }
 
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn entry_choice_source_at_staging_v1(state: &GameState) -> Option<ObjectId> {
+    copy_entry_needing_choice(state).map(|(source, _, _)| source)
+}
+
 /// Pending as-enters copy decision (option 0 declines; option `1..=N` chooses
 /// candidate `option - 1`).
 pub(crate) fn entry_choice_decision(state: &GameState) -> Option<Decision> {

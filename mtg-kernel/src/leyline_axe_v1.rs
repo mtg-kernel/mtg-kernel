@@ -431,6 +431,12 @@ pub(crate) fn validate(state: &GameState) -> Result<(), String> {
     }
     Ok(())
 }
+pub(crate) fn source_at_staging_v1(state: &GameState) -> Option<ObjectId> {
+    let pending = state.leyline_opening_v1?;
+    let original = input(state, pending.input_history_index).ok()?;
+    Some(original.candidates.get(pending.next as usize)?.object)
+}
+
 pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>, String> {
     validate(state)?;
     if state.leyline_opening_v1.is_none() && !already_started(state) {
@@ -456,8 +462,10 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
                     .push(CommittedEvent::LeylineOpeningV1 {
                         record: RecordV1::Input(Box::new(input)),
                     })
-                    .defer_crossing_v1();
+                    .map_err(|crossed| crossed.into_native_v1())?;
                 state.leyline_opening_v1 = Some(opening);
+                let source = source_at_staging_v1(state);
+                crate::engine::record_leyline_owner_v1(state, source);
             }
         }
     }
@@ -556,6 +564,8 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
             .ok_or("opening ordinal overflow")?,
         ..pending
     });
+    let source = source_at_staging_v1(&scene);
+    crate::engine::record_leyline_owner_v1(&mut scene, source);
     validate(&scene)?;
     *state = scene;
     Ok(())

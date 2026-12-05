@@ -18966,6 +18966,11 @@ fn drive_resumable_in_departure_scope_v1(
                                 original_hand,
                             },
                         });
+                        crate::engine::record_discard_owner_v1(
+                            state,
+                            continuation.resolving_item.v4.stack_item_id,
+                            continuation.resolving_item.source,
+                        );
                         state.engine.pending_effect = Some(continuation);
                         return Ok(ResumableProgress::Suspended);
                     }
@@ -25514,6 +25519,7 @@ fn execute_in_departure_scope_v1(
                 count: *count,
                 resume: crate::engine::DiscardResume::None,
             });
+            crate::engine::record_unbound_discard_owner_v1(state, Some(ctx.source));
         }
         EffectOp::CreateToken {
             token_def,

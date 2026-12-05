@@ -889,6 +889,8 @@ fn drive_draw_step_draws(state: &mut GameState, player: PlayerId, mut remaining:
             e7b.dredge_draw = Some(player);
             e7b.draw_step_remaining =
                 super::OptionalRemainingV1((remaining > 1).then_some(remaining));
+            #[cfg(feature = "eternal-fixtures")]
+            crate::engine::stage_eternal_entry_owner_v1(state);
             return;
         }
         event::propose_draw_attempt(state, player);
@@ -1257,6 +1259,19 @@ pub(crate) fn draw_step_pending(state: &GameState) -> bool {
 
 /// The pending draw-step replacement choice (dredge or Jace vs Hullbreacher),
 /// if any.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn choice_source_at_staging_v1(state: &GameState) -> Option<ObjectId> {
+    let player = read_state(state)?.dredge_draw?;
+    state.players.get(player.index())?;
+    match draw_step_choice(state, player)? {
+        DrawStepChoiceV1::Dredge(cards) => {
+            u16::try_from(cards.len() + 1).ok()?;
+            cards.first().copied()
+        }
+        DrawStepChoiceV1::JaceOrHullbreacher(jace) => Some(jace),
+    }
+}
+
 pub(crate) fn pending_decision(state: &GameState) -> Option<crate::engine::Decision> {
     let player = read_state(state)?.dredge_draw?;
     match draw_step_choice(state, player)? {

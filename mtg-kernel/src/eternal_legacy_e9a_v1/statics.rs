@@ -94,7 +94,7 @@ pub(crate) fn painter_needs_color_v1(state: &GameState) -> bool {
 }
 
 /// The Painter's Servant that entered without a chosen color.
-fn painter_needing_color(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn painter_needing_color(state: &GameState) -> Option<ObjectId> {
     let id = painter_id()?;
     battlefield(state).find(|&object| {
         let live = state.objects.get(object);
@@ -599,7 +599,7 @@ fn deeps_options(state: &GameState) -> Vec<u16> {
 /// The Echoing Deeps that just entered and still owes its entry choice: it
 /// entered since the last trigger collection, and a graveyard holds a land
 /// card it may copy.
-fn deeps_needing_choice(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn deeps_needing_choice(state: &GameState) -> Option<ObjectId> {
     static DEEPS_ID: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
     let id = (*DEEPS_ID.get_or_init(|| crate::card_def::card_id_by_name(ECHOING_DEEPS)))?;
     let answered = read_state(state).map(|e9a| e9a.deeps_answered.as_slice());

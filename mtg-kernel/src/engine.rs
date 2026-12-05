@@ -99,8 +99,19 @@ pub(crate) use standard_spell_copy::{
 
 pub(crate) mod niv_mizzet_resolution_v1;
 pub mod ordinary_cleanup_v1;
+mod pending_decision_v1;
 pub mod time_stop_v1;
 mod waiting_placement_v1;
+pub(crate) use pending_decision_v1::{
+    owner as pending_decision_owner_v1, rebuild as rebuild_pending_decision_owners_v1,
+    record_discard_owner as record_discard_owner_v1, record_leyline_owner as record_leyline_owner_v1,
+    record_unbound_discard_owner as record_unbound_discard_owner_v1,
+};
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) use pending_decision_v1::{
+    note_committed_entry_choice_v1, refresh_staged_eternal_entry_v1, stage_eternal_entry_owner_v1,
+    stage_london_decision_owner_v1,
+};
 #[cfg(all(test, feature = "eternal-fixtures"))]
 pub(crate) use waiting_placement_v1::queued_for_test as waiting_placement_triggers_for_test;
 
@@ -188,6 +199,10 @@ pub struct EngineState {
     /// slots. The certified legacy discard/optional-cost/Chain continuations
     /// remain separate until they are migrated deliberately.
     pub pending_effect: Option<effect::EffectContinuation>,
+    /// Derived sources for decisions whose saved record uses a stack
+    /// incarnation or a legacy implicit choice. Rebuilt on restore.
+    #[serde(skip)]
+    decision_owners_v1: pending_decision_v1::OwnersV1,
     /// Transient buffer for the *current* resolution: `event::commit`
     /// appends here, `trigger::collect_and_process` drains it after every
     /// resolution to match triggers. Empty between resolutions.
@@ -18438,6 +18453,9 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
                 };
             }
             if let Some(decision) = crate::eternal_cards_v1::e3::entry_choice_decision(state) {
+                if let Decision::ChooseEffectOption { source, .. } = &decision {
+                    pending_decision_v1::record_entry_prompt(state, *source);
+                }
                 return decision;
             }
         }
@@ -19546,6 +19564,7 @@ fn apply_validated_discard(
         None
     };
     state.engine.pending_discard = None;
+    record_unbound_discard_owner_v1(state, None);
     let record_effect_discard = !matches!(
         pending_discard.resume,
         DiscardResume::FinishActivation { .. }
@@ -19601,10 +19620,6 @@ fn apply_validated_discard(
             stop_crossed_at_v1(state, source);
         }
         DiscardResume::FinishAbilityResolution { stack_item_id } => {
-            #[cfg(feature = "standard-magezero-fixtures")]
-            if crate::standard_cards_v1::stage_queued_discard(state, stack_item_id) {
-                return;
-            }
             // The ability's resolution is over only now (608.2).
             let source = state
                 .stack
@@ -19612,6 +19627,10 @@ fn apply_validated_discard(
                 .find(|item| item.v4.stack_item_id == stack_item_id)
                 .expect("validated discard retains the resolving ability")
                 .source;
+            #[cfg(feature = "standard-magezero-fixtures")]
+            if crate::standard_cards_v1::stage_queued_discard(state, stack_item_id, source) {
+                return;
+            }
             state
                 .stack
                 .retain(|item| item.v4.stack_item_id != stack_item_id);
@@ -27352,61 +27371,6 @@ fn execute_resolving_program_in_scope(
     }
 }
 
-/// T17: the object whose operation owns a decision the driver is still
-/// finishing, named through that decision's own record: a paused
-/// resolution's discard, Chain Lightning copy payment or optional cost, a
-/// pending activation, or a pending land play. A record that names its
-/// resolving row by stack incarnation is looked up by that id, never by the
-/// row's place on the stack. `None` when no such record is waiting.
-pub(crate) fn pending_decision_owner_v1(state: &GameState) -> Option<ObjectId> {
-    let engine = &state.engine;
-    let discard_owner = engine
-        .pending_discard
-        .as_ref()
-        .and_then(|pending| match &pending.resume {
-            DiscardResume::FinishActivation { source, .. }
-            | DiscardResume::FinishSpellResolution { source, .. }
-            | DiscardResume::FinishOptionalCost { source, .. }
-            | DiscardResume::FinishResumedSpellDiscard { source } => Some(*source),
-            DiscardResume::FinishAbilityResolution { stack_item_id }
-            | DiscardResume::FinishEffectContinuation { stack_item_id, .. } => state
-                .stack
-                .iter()
-                .find(|item| item.v4.stack_item_id == *stack_item_id)
-                .map(|item| item.source),
-            // A cast's discard names its spell through the pending cast.
-            DiscardResume::FinishCast { .. }
-            | DiscardResume::TimeStopCleanupV1
-            | DiscardResume::None => None,
-        });
-    discard_owner
-        .or_else(|| {
-            engine
-                .pending_spell_copy
-                .as_ref()
-                .map(|copy| copy.resolving_source)
-        })
-        .or_else(|| {
-            engine
-                .pending_optional_cost
-                .as_ref()
-                .map(|cost| cost.source)
-        })
-        .or_else(|| {
-            engine
-                .pending_optional_cost_sacrifice
-                .as_ref()
-                .map(|cost| cost.source)
-        })
-        .or_else(|| {
-            engine
-                .pending_activation
-                .as_ref()
-                .map(|activation| activation.source)
-        })
-        .or_else(|| engine.pending_land_play.as_ref().map(|play| play.source))
-}
-
 /// 608.2: a triggered or activated ability whose program ended by staging
 /// a discard (`EffectOp::DiscardCards` returns before the discard is
 /// chosen) is still resolving. Keep it on the stack, bound to the pending
@@ -27424,6 +27388,7 @@ fn keep_ability_on_stack_until_discarded(state: &mut GameState, item: &StackItem
     pending.resume = DiscardResume::FinishAbilityResolution {
         stack_item_id: item.v4.stack_item_id,
     };
+    record_discard_owner_v1(state, item.v4.stack_item_id, item.source);
     state.stack.push(item.clone());
     true
 }
@@ -28888,6 +28853,8 @@ fn advance_step_native_v1(state: &mut GameState) {
         ordinary_cleanup_v1::begin(state)
     } else {
         advance_step(state);
+        #[cfg(feature = "eternal-fixtures")]
+        refresh_staged_eternal_entry_v1(state);
         return;
     };
     if result.is_err() {
@@ -29536,6 +29503,7 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                     count: (hand_size - 7) as u32,
                     resume: DiscardResume::None,
                 });
+                record_unbound_discard_owner_v1(state, None);
             }
         }
         _ => {}

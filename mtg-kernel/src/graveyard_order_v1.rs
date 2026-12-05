@@ -208,6 +208,10 @@ pub(crate) fn paused(state: &GameState) -> bool {
         .is_some_and(|runner| runner.checkpoint.is_some())
 }
 
+pub(crate) fn has_saved_choice_v1(state: &GameState) -> bool {
+    state.engine.graveyard_order_v1.pending.is_some()
+}
+
 pub(crate) fn paused_decision(state: &GameState) -> Option<Decision> {
     state
         .engine

@@ -2835,6 +2835,8 @@ pub(crate) fn apply_entry_counters(state: &mut GameState, object: ObjectId) {
             let entering = &mut e7a_state(state).mox_entering;
             if !entering.contains(&link) {
                 entering.push(link);
+                #[cfg(feature = "eternal-fixtures")]
+                crate::engine::stage_eternal_entry_owner_v1(state);
             }
         }
         _ => crate::eternal_pauper_e8b_v1::apply_entry_counters(state, object),
@@ -3454,9 +3456,11 @@ pub(crate) fn entry_choice_decision(state: &GameState) -> Option<crate::engine::
 pub(crate) fn clear_paid_mox_entry(state: &mut GameState, object: ObjectId) {
     let host = live_link(state, object);
     e7a_state(state).mox_entering.retain(|&entry| entry != host);
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::stage_eternal_entry_owner_v1(state);
 }
 
-fn live_mox_entry(state: &GameState) -> Option<ObjectLinkV4> {
+pub(crate) fn live_mox_entry(state: &GameState) -> Option<ObjectLinkV4> {
     read_state(state)?
         .mox_entering
         .iter()

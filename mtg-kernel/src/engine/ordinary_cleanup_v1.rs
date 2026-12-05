@@ -456,6 +456,7 @@ fn start_discard(state: &mut GameState) -> Result<(), String> {
             count,
             resume: DiscardResume::None,
         });
+        crate::engine::record_unbound_discard_owner_v1(state, None);
         set_phase(state, PhaseV1::Discard)
     } else {
         set_phase(state, PhaseV1::Expiration)

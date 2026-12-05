@@ -5556,6 +5556,8 @@ pub(crate) fn capture_triggers_without_sba(state: &mut GameState) -> Vec<Pending
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Vec::new();
     }
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::refresh_staged_eternal_entry_v1(state);
     #[cfg(test)]
     crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "partial collector tail");
     waiting.extend(collected);
@@ -5709,6 +5711,8 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return (Vec::new(), sba_changed, false);
     }
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::refresh_staged_eternal_entry_v1(state);
     #[cfg(feature = "eternal-fixtures")]
     if eternal_checkpoint_hold {
         new_triggers = crate::eternal_vintage_e7b_v1::dredge::take_captures(state);

@@ -201,7 +201,7 @@ pub(crate) fn revoker_name_options(state: &GameState, player: PlayerId) -> Vec<u
 }
 
 /// The Phyrexian Revoker that just entered and has not chosen a name.
-fn revoker_needing_name(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn revoker_needing_name(state: &GameState) -> Option<ObjectId> {
     let id = crate::card_def::card_id_by_name(PHYREXIAN_REVOKER)?;
     [PlayerId::P0, PlayerId::P1]
         .into_iter()

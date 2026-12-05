@@ -2592,7 +2592,7 @@ impl Eq for ObservationJournalV1 {}
 /// `legacy_randomization_bytes_are_sealed` below (a sealed golden byte/hash
 /// artifact predating this field) catches immediately.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "GameState")]
 pub struct GameState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_turn_v1: Option<crate::extra_turn_v1::ExtraTurnStateV1>,
@@ -2799,6 +2799,22 @@ pub struct GameState {
     /// `Decision::GameOver { winner: None }` for this state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mandatory_loop_draw_v1: Option<crate::mandatory_loop_v1::MandatoryLoopDrawV1>,
+}
+
+// Keep one generated wire layout. The Deserialize trait implementation also
+// hydrates the engine's transient decision sources from the decoded records.
+impl Serialize for GameState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        GameState::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for GameState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut state = GameState::deserialize(deserializer)?;
+        crate::engine::rebuild_pending_decision_owners_v1(&mut state);
+        Ok(state)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
