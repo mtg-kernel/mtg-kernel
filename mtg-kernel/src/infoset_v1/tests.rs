@@ -1281,6 +1281,151 @@ fn reanimated_glint_hawk_offer_exports_after_control_changes() {
     }
 }
 
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn resolved_retrace_offer_exports_after_reclamation_shuffles_the_discarded_land() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, step, Action, Decision, OptionalCostChoice};
+    use crate::event::{propose_and_commit, CommittedEvent, ProposedEvent};
+    use crate::mana::ManaColor;
+    use crate::state::{SpellCastRouteV4, Target, Zone};
+
+    let p0 = PlayerId::P0;
+    let p1 = PlayerId::P1;
+    let id = |name| card_id_by_name(name).unwrap();
+    let lists = [
+        [
+            "Wrenn and Six",
+            "Mountain",
+            "Plains",
+            "Highway Robbery",
+            "Forest",
+            "Swamp",
+        ]
+        .map(id)
+        .to_vec(),
+        ["Krosan Reclamation", "Island", "Forest"].map(id).to_vec(),
+    ];
+    let mut state = copy_game(&lists, &[p0, p1, p0, p0]);
+    let wrenn = hand_card(&state, p0, id("Wrenn and Six"));
+    let land = hand_card(&state, p0, id("Mountain"));
+    let reclamation = hand_card(&state, p1, id("Krosan Reclamation"));
+    let robbery = state.players[0].library[0];
+    assert_eq!(state.objects.get(robbery).card_def, id("Highway Robbery"));
+    propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(robbery, Zone::Graveyard),
+    );
+
+    state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(wrenn)).unwrap();
+    pass_until_stack_empty(&mut state);
+    crate::planeswalker_v1::change_loyalty(&mut state, wrenn, 4);
+    step(&mut state, Action::ActivateAbility(wrenn, 2)).unwrap();
+    pass_until_stack_empty(&mut state);
+
+    state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(robbery)).unwrap();
+    let choice = advance_until_decision(&mut state);
+    assert!(
+        matches!(choice, Decision::ChooseCostTargets { ref candidates, .. } if candidates.contains(&land)),
+        "{choice:?}"
+    );
+    step(&mut state, Action::ChooseCostTarget(land)).unwrap();
+    assert!(
+        matches!(advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == p0)
+    );
+    let item = state.stack.last().unwrap();
+    assert_eq!(item.source, robbery);
+    assert_eq!(
+        item.v4
+            .source_contract
+            .unwrap()
+            .spell_cast_origin
+            .unwrap()
+            .route,
+        SpellCastRouteV4::RetraceV1
+    );
+    assert_eq!(item.v4.paid_cost_refs[0].object, land);
+    assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
+
+    step(&mut state, Action::Pass).unwrap();
+    assert!(
+        matches!(advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == p1)
+    );
+    state.players[1].mana_pool[ManaColor::G.pool_index()] = 1;
+    state.players[1].mana_pool[ManaColor::C.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(reclamation)).unwrap();
+    for target in [Target::Player(p0), Target::Object(land)] {
+        let choice = advance_until_decision(&mut state);
+        assert!(
+            matches!(choice, Decision::ChooseTargets { ref legal_targets, .. } if legal_targets.contains(&target)),
+            "{choice:?}"
+        );
+        step(&mut state, Action::ChooseTarget(target)).unwrap();
+    }
+    let offer = loop {
+        match advance_until_decision(&mut state) {
+            Decision::ChooseTargets {
+                can_finish: true, ..
+            } => {
+                step(&mut state, Action::FinishEffectSelection).unwrap();
+            }
+            Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
+                step(&mut state, Action::Pass).unwrap();
+            }
+            decision => break decision,
+        }
+    };
+    assert!(
+        matches!(offer, Decision::ChooseOptionalCost { player, discard_payable: true, .. } if player == p0),
+        "{offer:?}"
+    );
+    assert_eq!(state.objects.get(land).zone, Zone::Library);
+    step(
+        &mut state,
+        Action::ChooseOptionalCost(OptionalCostChoice::Decline),
+    )
+    .unwrap();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    assert!(state.stack.is_empty() && state.engine.pending_optional_cost.is_none());
+    assert_eq!(state.objects.get(robbery).zone, Zone::Graveyard);
+    let offer_index = state
+        .engine
+        .event_history
+        .iter()
+        .position(|event| {
+            matches!(event, CommittedEvent::SpellResolutionOptionalCostOfferedV1 { item, .. }
+            if item.source == robbery && item.v4.paid_cost_refs[0].object == land)
+        })
+        .expect("the finished spell kept its offer in history");
+
+    let template = import_template();
+    for viewer in [p0, p1] {
+        for (mode, export) in EXPORT_MODES {
+            let at = format!("{viewer:?} {mode}");
+            let exported = export(&token_input(&state, viewer, &lists))
+                .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+            let CommittedEvent::SpellResolutionOptionalCostOfferedV1 { item, .. } =
+                &exported.state.engine.event_history[offer_index]
+            else {
+                panic!("{at}: missing historical offer");
+            };
+            let paid = item.v4.paid_cost_refs[0];
+            assert!(
+                matches!(exported.handles[paid.object.0 as usize], HandleV1::H { e, named: false, .. } if e as usize == offer_index),
+                "{at}"
+            );
+            import_and_resume(&template, &state, &exported, viewer, &at);
+        }
+    }
+}
+
 #[cfg(feature = "standard-magezero-fixtures")]
 #[test]
 fn reckless_impulse_optional_cost_offer_exports_and_resumes() {
