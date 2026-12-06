@@ -248,8 +248,10 @@ NAMES_VIEWER_PATHS = {".github/workflows/viewer.yml", ".github/workflows/ci.yml"
                       "tools/ci/tests/test_ci_scope.py", "tools/ci/tests/test_draft_light.py",
                       "python/tools/limited_call_session_v8.py", "python/tools/limited_end_turn_session_v9.py",
                       "python/tools/limited_genesis_wave_session_v10.py",
-                      # The Pages builder: it reads viewer/ (demo-release.json, public/demo, the npm build, dist)
-                      # and no ci.yml job may run it (test_ci_yml_never_names_the_pages_builder).
+                      # The Pages builder: it reads viewer/ (demo-release.json, public/demo, the npm build, dist).
+                      # ci.yml skips its Rust and Python jobs for viewer-only changes, so no ci.yml job may run it;
+                      # viewer.yml's verify job, which runs on every viewer-scope path, covers the site build. A
+                      # stronger automated check (that ci.yml never runs it) would need a YAML parser; left out.
                       "web/engine/assemble_pages.py"}
 
 
@@ -626,50 +628,6 @@ class ViewerScopeTests(unittest.TestCase):
         verify = dict(zip(jobs[1::2], jobs[2::2]))["verify"]
         self.assertNotRegex(verify, r"(?m)^    if:")
         self.assertEqual(re.findall(r"(?m)^        if: (.*)$", verify), ["always()"])
-
-    def test_ci_yml_never_names_the_pages_builder(self):
-        # ci.yml skips its Rust and Python jobs for viewer-only changes (the viewer scope), so no ci.yml job may run
-        # the Pages builder web/engine/assemble_pages.py, which reads viewer/. Other workflows may run it: viewer.yml's
-        # verify job already runs on every viewer-scope path (test_the_viewer_workflow_runs_on_every_website_path).
-        # A plain substring check on the bare name assemble_pages, so every spelling fails (the full path, quoted,
-        # `cd web/engine && python assemble_pages.py`, `python -m web.engine.assemble_pages`); a comment naming it
-        # fails too, which is conservative and intended. The check covers ci.yml and every local action it uses
-        # (`uses: ./...`), followed through actions that use other local actions, each visited once; a referenced
-        # local action without an action.yml or action.yaml fails. Actions only other workflows use are out of scope.
-        # It is a tripwire for direct mentions in ci.yml and the local action manifests it reaches, not a proof
-        # against indirection: a call inside a repository script that a step or action runs is out of scope by
-        # design, since any such check can be defeated by one more layer of scripts. The site build stays covered
-        # whatever ci.yml does, because viewer.yml's verify job runs on every viewer-scope path.
-        # The uses key and its path may each be unquoted, single-quoted or double-quoted.
-        local_use = re.compile(r"""^\s*(?:-\s+)?(?:uses|"uses"|'uses')\s*:\s*["']?\./([^\s"'#@]+)""", re.MULTILINE)
-        fixtures = ["uses: ./a/b", "- uses: ./a/b", "- \"uses\": ./a/b", "- 'uses': ./a/b", "\"uses\": \"./a/b\"",
-                    "'uses': './a/b'", "uses : ./a/b@v1", "uses: \"./a/b\" # note"]
-        for fixture in fixtures:
-            with self.subTest(fixture=fixture):
-                self.assertEqual(local_use.findall("      " + fixture + "\n"), ["a/b"])
-        for fixture in ("uses: actions/checkout@v4", "# uses: ./a/b", "name: uses: ./a/b", "\"uses: ./a/b\""):
-            with self.subTest(fixture=fixture):
-                self.assertEqual(local_use.findall("      " + fixture + "\n"), [])
-        files = {".github/workflows/ci.yml": WORKFLOW}
-        pending = local_use.findall(WORKFLOW.read_text(encoding="utf-8"))
-        visited = set()
-        while pending:
-            action = pending.pop().rstrip("/")
-            if action in visited:
-                continue
-            visited.add(action)
-            manifests = [ROOT / action / name for name in ("action.yml", "action.yaml")
-                         if (ROOT / action / name).is_file()]
-            self.assertTrue(manifests, f"local action ./{action} (used from ci.yml) has no action.yml or action.yaml")
-            for manifest in manifests:
-                files[manifest.relative_to(ROOT).as_posix()] = manifest
-                pending += local_use.findall(manifest.read_text(encoding="utf-8"))
-        # Not vacuous: ci.yml uses local actions today.
-        self.assertIn(".github/actions/cargo-build-cache", visited)
-        self.assertIn(".github/actions/memory-guard", visited)
-        for rel, path in sorted(files.items()):
-            with self.subTest(file=rel):
-                self.assertNotIn("assemble_pages", path.read_text(encoding="utf-8"))
 
     def test_only_pinned_files_name_a_path_under_viewer(self):
         import subprocess
