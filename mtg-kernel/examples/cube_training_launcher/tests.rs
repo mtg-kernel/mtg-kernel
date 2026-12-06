@@ -1059,19 +1059,17 @@ fn m5_manifest(spec: &Value, census: Value, initial_state: &str) -> String {
         spec,
         census,
         initial_state,
-        &m5::machine_host().unwrap(),
         serde_json::from_str(M5_Q8_S_0_09).unwrap(),
         json!({}),
     )
 }
 
-/// The M5 manifest through Gate 4 with the build entry's `host`, the Q8 `q8`
-/// record and extra `sizing` fields.
+/// The M5 manifest through Gate 4 with the Q8 `q8` record and extra `sizing`
+/// fields. No entry names a host (ruling 3).
 fn m5_manifest_with(
     spec: &Value,
     census: Value,
     initial_state: &str,
-    host: &str,
     q8: Value,
     sizing: Value,
 ) -> String {
@@ -1087,7 +1085,7 @@ fn m5_manifest_with(
         &mut manifest,
         2,
         "m5_build",
-        json!({"build_record_sha256":record,"host":host,
+        json!({"build_record_sha256":record,
             "platform":format!("{}-{}", env::consts::ARCH, env::consts::OS),
             "files":{"build-record.json":record}}),
     );
@@ -1398,23 +1396,21 @@ fn m5_prepare_refuses_a_wrong_prefix_host_or_override() {
         .unwrap_err()
         .to_string()
         .contains("exact manifest prefix"));
-    // Ruling 3: the runtime host is this machine, which must be the pinned host;
-    // INPUTS.json cannot name one.
-    let mut other_host = spec.clone();
+    // Ruling 3: only a resume entry may name a host, and INPUTS.json names none.
     let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
-    let manifest = m5_manifest_with(
+    let pinned_host = m5_manifest_with(
         &spec,
         json!({}),
         &state,
-        "another-host",
         serde_json::from_str(M5_Q8_S_0_09).unwrap(),
-        json!({}),
+        json!({"host":"another-host"}),
     );
-    m5_use_manifest(&root.0, &mut other_host, &manifest);
-    assert!(m5_launch(&args, &other_host)
+    let mut hosted = spec.clone();
+    m5_use_manifest(&root.0, &mut hosted, &pinned_host);
+    assert!(m5_launch(&args, &hosted)
         .unwrap_err()
         .to_string()
-        .contains("authorized host"));
+        .contains("only a resume entry may name a host"));
     let mut named_host = spec.clone();
     named_host["host"] = json!(m5::machine_host().unwrap());
     assert!(m5_launch(&args, &named_host).is_err());
@@ -1770,8 +1766,7 @@ fn m5_q8_flags_must_be_typed_and_match_the_evidence_and_marks() {
     let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
     let q8: Value = serde_json::from_str(M5_Q8_S_0_09).unwrap();
     let error_for = |q8: Value, sizing: Value| {
-        let host = m5::machine_host().unwrap();
-        let manifest = m5_manifest_with(&spec, json!({}), &state, &host, q8, sizing);
+        let manifest = m5_manifest_with(&spec, json!({}), &state, q8, sizing);
         let mut flagged = spec.clone();
         m5_use_manifest(&root.0, &mut flagged, &manifest);
         m5_b1_config_error(&root.0, &flagged)
@@ -1901,7 +1896,6 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
             &spec,
             json!({}),
             &state,
-            "original-host",
             serde_json::from_str(M5_Q8_S_0_09).unwrap(),
             json!({}),
         );
@@ -1927,42 +1921,44 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
         .to_string();
         assert!(error.contains("not a sha256"), "{pin}: {error}");
     }
-    // Ruling 3: a restart entry never names or selects a host.
+    // Ruling 3: a restart entry never names a host, for any lineage, lineage 1
+    // included, so no host enters a pinned pre-run entry.
     let machine = m5::machine_host().unwrap();
-    let (inputs, admitted) = admitted_for(json!({"host":machine}));
-    let error = m5::config(
-        &m5_args(&root.0, "m5-prepare", "b2"),
-        &inputs,
-        &admitted,
-        "b2",
-        OpenIntent::PrepareFresh,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("never names a host"), "{error}");
-    assert_eq!(m5::authorized_host(&admitted).unwrap(), "original-host");
+    let mut entry = json!({"signature_line":"Research lead, fixture restart",
+        "note_path":"RESTART-NOTE-3.md","note_sha256":note["sha256"],
+        "initial_state_sha256":state,"host":machine});
+    for lineage in [1, 2] {
+        entry["lineage"] = json!(lineage);
+        let mut manifest = m5_manifest(&spec, json!({}), &state);
+        append_entry(&mut manifest, 6, "restart", entry.clone());
+        let mut restart = spec.clone();
+        m5_use_manifest(&root.0, &mut restart, &manifest);
+        let inputs: m5::M5Inputs = serde_json::from_value(restart).unwrap();
+        let error = m5::admit(&inputs).err().expect("a restart host is refused");
+        assert!(
+            error
+                .to_string()
+                .contains("only a resume entry may name a host"),
+            "lineage {lineage}: {error}"
+        );
+    }
 
-    // The authorized host is the build entry's, or the one the latest lead-signed
-    // resume entry names. Fresh preparation compares it with this machine.
+    // The authorized host is the latest lead-signed resume entry's host, else the
+    // host the lineage's first preparation recorded. Every path checks it.
     let resume_note = write_pin(
         &root.0,
         "RESUME-NOTE.md",
         b"Research lead, resume on the replacement host\n",
     );
-    let with_resume = |extra: Value| {
+    let signed = json!({"signature_line":"Research lead, resume on the replacement host",
+        "note_path":"RESUME-NOTE.md","note_sha256":resume_note["sha256"]});
+    let with_resume = |host: &str, extra: Value| {
         let mut entry = json!({"run_id":"m5-train/b1","host_loss_evidence":"fixture host claim",
-            "last_published_update":0,"resume_batch":0,"host":machine});
+            "last_published_update":0,"resume_batch":0,"host":host});
         for (key, value) in extra.as_object().unwrap() {
             entry[key] = value.clone();
         }
-        let mut manifest = m5_manifest_with(
-            &spec,
-            json!({}),
-            &state,
-            "original-host",
-            serde_json::from_str(M5_Q8_S_0_09).unwrap(),
-            json!({}),
-        );
+        let mut manifest = m5_manifest(&spec, json!({}), &state);
         append_entry(&mut manifest, 6, "resume", entry);
         let mut resume = spec.clone();
         m5_use_manifest(&root.0, &mut resume, &manifest);
@@ -1970,9 +1966,29 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
         let admitted = m5::admit(&inputs).unwrap();
         (inputs, admitted)
     };
-    // Unsigned: the original host stays authorized, so this machine is refused.
-    let (inputs, admitted) = with_resume(json!({}));
-    assert_eq!(m5::authorized_host(&admitted).unwrap(), "original-host");
+    let resume_args = |root: &Path| {
+        Args::parse(&[
+            "m5-run".into(),
+            root.display().to_string(),
+            "b1".into(),
+            root.join("m5-inputs").display().to_string(),
+            "--threads".into(),
+            "1".into(),
+            "--resume-entry".into(),
+            "6".into(),
+            "--records-repository".into(),
+            root.display().to_string(),
+        ])
+        .unwrap()
+    };
+    // A signed entry naming another host makes it authorized: this machine is refused.
+    let (inputs, admitted) = with_resume("replacement-host", signed.clone());
+    assert_eq!(
+        m5::authorized_host(&admitted, &root.0, 1)
+            .unwrap()
+            .as_deref(),
+        Some("replacement-host")
+    );
     let error = m5::execute(
         &m5_args(&root.0, "m5-prepare", "b1"),
         &inputs,
@@ -1984,11 +2000,8 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
     .to_string();
     assert!(error.contains("authorized host"), "{error}");
     assert!(!root.0.join("b1").exists());
-    // Lead-signed: the replacement host prepares, and run.json records no host.
-    let signed = json!({"signature_line":"Research lead, resume on the replacement host",
-        "note_path":"RESUME-NOTE.md","note_sha256":resume_note["sha256"]});
-    let (inputs, admitted) = with_resume(signed);
-    assert_eq!(m5::authorized_host(&admitted).unwrap(), machine);
+    // A signed entry naming this machine authorizes it; run.json names no host.
+    let (inputs, admitted) = with_resume(&machine, signed.clone());
     assert!(m5::execute(
         &m5_args(&root.0, "m5-prepare", "b1"),
         &inputs,
@@ -2003,6 +2016,23 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
     assert!(!fs::read_to_string(root.0.join("b1/run.json"))
         .unwrap()
         .contains(&machine));
+    // An unsigned resume proof naming a replacement host is refused before the driver.
+    let (inputs, admitted) = with_resume("replacement-host", json!({}));
+    let error = m5::execute(&resume_args(&root.0), &inputs, admitted, &Fixture, |_| {
+        Ok(())
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("unsigned resume entry"), "{error}");
+    // An unsigned proof on the recorded host passes the host check (and stops later,
+    // at the missing training_run entry).
+    let (inputs, admitted) = with_resume(&machine, json!({}));
+    let error = m5::execute(&resume_args(&root.0), &inputs, admitted, &Fixture, |_| {
+        Ok(())
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(!error.contains("host"), "{error}");
 }
 
 /// `deck_signal_summary.q8_sizing(0.2, observed=1024, halted=0).to_record()`.
@@ -2017,28 +2047,14 @@ fn m5_q8_factor_must_follow_the_exact_spread() {
     let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
     let mut q8: Value = serde_json::from_str(M5_Q8_S_0_09).unwrap();
     q8["f_raw"] = json!("4");
-    let manifest = m5_manifest_with(
-        &spec,
-        json!({}),
-        &state,
-        &m5::machine_host().unwrap(),
-        q8,
-        json!({}),
-    );
+    let manifest = m5_manifest_with(&spec, json!({}), &state, q8, json!({}));
     let mut altered = spec.clone();
     m5_use_manifest(&root.0, &mut altered, &manifest);
     let error = m5_b1_config_error(&root.0, &altered).unwrap();
     assert!(error.contains("exact spread"), "{error}");
     // The floor: Python's record at s = 0.2 has f_raw just below 1/4 and f = 1/2.
     let floor: Value = serde_json::from_str(M5_Q8_S_0_20).unwrap();
-    let manifest = m5_manifest_with(
-        &spec,
-        json!({}),
-        &state,
-        &m5::machine_host().unwrap(),
-        floor,
-        json!({}),
-    );
+    let manifest = m5_manifest_with(&spec, json!({}), &state, floor, json!({}));
     let mut floored = spec.clone();
     m5_use_manifest(&root.0, &mut floored, &manifest);
     assert_eq!(m5_b1_config_error(&root.0, &floored), None);
@@ -2126,4 +2142,57 @@ fn m5_pending_is_refused_only_as_a_whole_word() {
     assert!(error_for("Research lead, PENDING review")
         .unwrap()
         .contains("signature line"));
+}
+
+#[test]
+fn m5_hostname_is_in_no_pinned_or_hashed_bytes() {
+    // Ruling 3: a fresh preparation records the runtime host only in the timing
+    // area; the manifest, inputs, run.json and every other run file omit it.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_launch(&args, &spec).unwrap();
+    let machine = m5::machine_host().unwrap();
+    let contains = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .to_ascii_lowercase()
+            .contains(&machine.to_ascii_lowercase())
+    };
+    for key in [
+        "manifest",
+        "build_record",
+        "pilot_config",
+        "fence",
+        "read_plan",
+    ] {
+        let path = PathBuf::from(spec[key]["path"].as_str().unwrap());
+        assert!(!contains(&fs::read(&path).unwrap()), "{key}");
+    }
+    for key in ["summary", "manifest", "authorization"] {
+        let path = PathBuf::from(spec["baseline"][key].as_str().unwrap());
+        assert!(!contains(&fs::read(&path).unwrap()), "baseline {key}");
+    }
+    fn visit(directory: &Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|name| name != "timing") {
+                    visit(&path, found);
+                }
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    visit(&root.0.join("b1"), &mut files);
+    assert!(files.iter().any(|path| path.ends_with("run.json")));
+    for path in files {
+        let bytes = fs::read(&path).unwrap_or_default();
+        assert!(!contains(&bytes), "{}", path.display());
+    }
+    let record: Value =
+        serde_json::from_slice(&fs::read(root.0.join("b1/timing/prepare-host.json")).unwrap())
+            .unwrap();
+    assert_eq!(record["host"], json!(machine));
+    assert_eq!(record["run_id"], "m5-train/b1");
 }

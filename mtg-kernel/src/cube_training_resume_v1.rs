@@ -2,7 +2,8 @@ use super::{
     check_sampled_commit, check_stop_ledger, index_from_update_path, invalid, json_bytes,
     publish_bytes, publish_fresh_bytes, published_update_indices, read_commit, read_json,
     record_process_death, replace_bytes, run_samples_pilot_path, sha256_hex, stop_paths,
-    sync_directory, update_directories, HostLossPolicy, RunConfig, StopRecord, TrainingDriverError,
+    sync_directory, update_directories, update_name, HostLossPolicy, RunConfig, StopRecord,
+    TrainingDriverError,
 };
 #[path = "cube_training_manifest_v1.rs"]
 mod manifest;
@@ -163,6 +164,23 @@ pub(super) fn check_resume(
         }
         return Ok(None);
     }
+    // L3 accepts only canonical batch names (update-NNNN), so the pending and
+    // published copies of one batch always share a name and are compared below
+    // before any receipt is written.
+    if saved_policy_replays(root)? {
+        for path in pending
+            .iter()
+            .chain(&update_directories(&root.join("updates"))?)
+        {
+            let batch = index_from_update_path(path)?;
+            if path.file_name().and_then(|name| name.to_str()) != Some(update_name(batch).as_str())
+            {
+                return Err(invalid(
+                    "a batch directory name is not the canonical update-NNNN",
+                ));
+            }
+        }
+    }
     let mut completed = BTreeSet::new();
     for path in update_directories(&root.join("updates"))? {
         let batch = index_from_update_path(&path)?;
@@ -203,10 +221,7 @@ pub(super) fn check_resume(
         }
         // A pending copy of a published batch must hold the published commit, or
         // the proof would be spent before recovery refuses the conflict.
-        let published = root.join("updates").join(
-            path.file_name()
-                .ok_or_else(|| invalid("invalid pending update name"))?,
-        );
+        let published = root.join("updates").join(update_name(batch));
         if published.join("commit.json").try_exists()?
             && fs::read(published.join("commit.json"))? != fs::read(path.join("commit.json"))?
         {

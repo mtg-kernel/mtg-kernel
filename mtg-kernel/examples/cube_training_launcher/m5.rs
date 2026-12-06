@@ -13,8 +13,8 @@
 //!
 //! `M5-MANIFEST.md` uses D0's entry syntax. Entry 1 is `d11_signed` with
 //! `lead_branch`. The launcher reads these kinds:
-//! - `m5_build` (Gate 1): `build_record_sha256`, `host`, `platform`, and the
-//!   record in `files`.
+//! - `m5_build` (Gate 1): `build_record_sha256`, `platform`, and the record in
+//!   `files`.
 //! - `m5_census` (Gate 2): `census` (the `CensusBaselinePin`), `scope: "drafted"`,
 //!   `drafted_blocks: 15`, `drafted_games: 200004`, `accepted: true`.
 //! - `m5_pilot` (Gate 3): `role: "p1"`, `pin` (the seven-field `PilotPin`) and
@@ -35,10 +35,13 @@
 //! complete line of the note at `note_path` (relative to the manifest's
 //! directory), whose sha256 is `note_sha256`.
 //!
-//! Ruling 3: the authorized host is the build entry's host, or the host named by
-//! the latest lead-signed resume entry. A run without a resume proof must run on
-//! it, compared with this machine's own name; with a proof, the driver checks
-//! the entry's host. The host never enters `run.json` or a hashed file.
+//! Ruling 3: the authorized host is the host named by the latest lead-signed
+//! resume entry, if any; otherwise the runtime host the lineage's first
+//! preparation recorded in `b<n>/timing/prepare-host.json`. Neither is hashed.
+//! Every preparation, run and resume compares this machine's own name with it; a
+//! resume entry naming any other host is refused, signed or not. Only resume
+//! entries may name a host: no host enters a pinned manifest entry, the pre-run
+//! prefix, `run.json` or any hashed file.
 
 use super::{
     advance, predecessor_plan, set_table_metadata, valid_lead_branch, verify_run, Args, Baseline,
@@ -104,7 +107,6 @@ pub(super) struct Admitted {
     entries: Vec<Value>,
     launcher_sha256: String,
     profile: String,
-    pinned_host: String,
     /// Ruling 3: this machine's own name, read from the operating system.
     machine_host: String,
     /// Signed notes are named relative to the manifest's directory.
@@ -237,17 +239,19 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
     if build_entry["platform"] != platform().as_str() || !files_pin_record {
         return Err("the build entry's platform or files differ".into());
     }
-    let pinned_host = build_entry["host"]
-        .as_str()
-        .filter(|host| !host.trim().is_empty())
-        .ok_or("the build entry lacks its host")?
-        .to_owned();
+    // Ruling 3: only a resume entry may name a host, so no host enters a pinned
+    // pre-run entry.
+    if entries
+        .iter()
+        .any(|e| e["kind"] != "resume" && e.get("host").is_some())
+    {
+        return Err("only a resume entry may name a host in M5-MANIFEST.md".into());
+    }
     Ok(Admitted {
         tables,
         entries,
         launcher_sha256,
         profile: build.profile,
-        pinned_host,
         machine_host: machine_host()?,
         manifest_dir: inputs
             .manifest
@@ -355,24 +359,78 @@ fn lineage_plan(
     Ok((plan, state.to_owned(), checkpoint))
 }
 
-/// Ruling 3: the authorized host is the build entry's host, or the host named by
-/// the latest lead-signed resume entry (one carrying a signature line, which must
-/// then verify). Restart entries never select a host.
-pub(super) fn authorized_host(admitted: &Admitted) -> ResultBox<String> {
+const PREPARE_HOST_SCHEMA: &str = "mtg-kernel-m5-prepare-host/v1";
+const PREPARE_HOST_FILE: &str = "timing/prepare-host.json";
+
+/// The host named by the latest lead-signed resume entry (one carrying a
+/// signature line, which must then verify against its note).
+fn latest_signed_host(admitted: &Admitted) -> ResultBox<Option<String>> {
     let latest = admitted
         .entries
         .iter()
         .rev()
         .find(|e| e["kind"] == "resume" && e.get("signature_line").is_some());
     let Some(entry) = latest else {
-        return Ok(admitted.pinned_host.clone());
+        return Ok(None);
     };
     check_lead_signature(entry, "signature_line", &admitted.manifest_dir)?;
-    Ok(entry["host"]
-        .as_str()
-        .filter(|host| !host.trim().is_empty())
-        .ok_or("the signed resume entry names no host")?
-        .to_owned())
+    Ok(Some(
+        entry["host"]
+            .as_str()
+            .filter(|host| !host.trim().is_empty())
+            .ok_or("the signed resume entry names no host")?
+            .to_owned(),
+    ))
+}
+
+/// The runtime host the lineage's first preparation recorded, outside every hash.
+fn recorded_prepare_host(root: &Path, lineage: u64) -> ResultBox<Option<String>> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Record {
+        schema: String,
+        run_id: String,
+        host: String,
+    }
+    let builder = m5_run_id(M5Phase::B1, lineage);
+    let path = root.join(&builder).join(PREPARE_HOST_FILE);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let record: Record = serde_json::from_slice(&fs::read(&path)?)?;
+    if record.schema != PREPARE_HOST_SCHEMA
+        || record.run_id != format!("{M5_NAMESPACE}/{builder}")
+        || record.host.trim().is_empty()
+    {
+        return Err("invalid recorded preparation host".into());
+    }
+    Ok(Some(record.host))
+}
+
+fn record_prepare_host(root: &Path, run: &str, host: &str) -> ResultBox<()> {
+    let path = root.join(PREPARE_HOST_FILE);
+    let directory = path.parent().ok_or("invalid preparation host path")?;
+    fs::create_dir_all(directory)?;
+    let record =
+        json!({"schema":PREPARE_HOST_SCHEMA,"run_id":format!("{M5_NAMESPACE}/{run}"),"host":host});
+    let stage = directory.join(".prepare-host.json.tmp");
+    fs::write(&stage, serde_json::to_vec(&record)?)?;
+    fs::rename(&stage, &path)?;
+    Ok(())
+}
+
+/// Ruling 3: the latest lead-signed resume entry's host, else the runtime host
+/// recorded by lineage `lineage`'s first preparation. None before that first
+/// preparation when no signed entry names a host.
+pub(super) fn authorized_host(
+    admitted: &Admitted,
+    root: &Path,
+    lineage: u64,
+) -> ResultBox<Option<String>> {
+    if let Some(host) = latest_signed_host(admitted)? {
+        return Ok(Some(host));
+    }
+    recorded_prepare_host(root, lineage)
 }
 
 pub(super) fn config(
@@ -486,13 +544,35 @@ pub(super) fn execute(
             "K2 waits for the certified gate pin (Gate 5); this launcher admits B1 and K1".into(),
         );
     }
-    // Ruling 3: without a resume entry (whose host the driver checks), the run is on
-    // its lineage's authorized host, compared with this machine's own name.
-    if args.resume.is_none() && admitted.machine_host != authorized_host(&admitted)? {
-        return Err(
-            "this machine is not the authorized host; a replacement host needs a lead-signed resume entry"
-                .into(),
-        );
+    // Ruling 3, on every path, proof-backed resumes included.
+    let authorized = authorized_host(&admitted, &args.root, lineage)?;
+    if let Some((seq, _)) = &args.resume {
+        let entry = usize::try_from(*seq)
+            .ok()
+            .and_then(|seq| seq.checked_sub(1))
+            .and_then(|index| admitted.entries.get(index))
+            .filter(|entry| entry["kind"] == "resume")
+            .ok_or("the resume entry is absent from the pinned manifest")?;
+        if entry["host"].as_str() != authorized.as_deref() {
+            return Err(if entry.get("signature_line").is_none() {
+                "an unsigned resume entry cannot name a replacement host"
+            } else {
+                "the resume entry's host is not the latest lead-signed host"
+            }
+            .into());
+        }
+    }
+    match &authorized {
+        Some(host) if *host != admitted.machine_host => {
+            return Err(
+                "this machine is not the authorized host; a replacement host needs a lead-signed resume entry"
+                    .into(),
+            );
+        }
+        None if !(args.prepare && phase == M5Phase::B1) => {
+            return Err("the lineage has no recorded preparation host".into());
+        }
+        _ => {}
     }
     let intent = if args.prepare {
         OpenIntent::PrepareFresh
@@ -602,6 +682,10 @@ pub(super) fn execute(
         if driver.next_update() != 0 {
             return Err("prepare requires checkpoint 0".into());
         }
+        // The lineage's first preparation records its runtime host, unhashed.
+        if is_builder {
+            record_prepare_host(&root, run, &admitted.machine_host)?;
+        }
         output(
             json!({"event":"exit","status":"prepared","run_id":run_id,"update":0,"checkpoint_state_sha256":driver.checkpoint_state_sha256(),"stop_kind":null,"run_json_sha256":sha256_hex(&fs::read(&run_path)?),"tripwire":tripwire,"prefix_sha256":inputs.manifest_prefix_sha256}),
         )?;
@@ -633,7 +717,7 @@ fn smoke(
     {
         return Err("the smoke takes no pilot, census, checkpoint or resume".into());
     }
-    if admitted.machine_host != authorized_host(&admitted)? {
+    if latest_signed_host(&admitted)?.is_some_and(|host| host != admitted.machine_host) {
         return Err("the smoke runs on the authorized host".into());
     }
     let mut cfg = RunConfig::m4_smoke(args.root.join(&args.run), args.run.as_str());

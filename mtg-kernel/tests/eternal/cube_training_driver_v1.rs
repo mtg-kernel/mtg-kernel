@@ -3118,6 +3118,7 @@ mod m5_driver_fixtures {
     const M5_MANIFEST_REPO_PATH: &str =
         "LANES/lead/reviews/cube-briefs-20261122/decl-20261124/d11/M5-MANIFEST.md";
     const M5_TEST_HOST: &str = "m5-test-host";
+    const RESUME_NOTE: &[u8] = b"Host loss.\nResearch lead, resume this run on its named host\n";
 
     /// A lead-branch `M5-MANIFEST.md` whose entry 2 resumes `run_id` at `next` on `host`.
     /// With `altered`, a later lead commit edits that entry's host.
@@ -3156,8 +3157,14 @@ mod m5_driver_fixtures {
                 "last_published_update": next.saturating_sub(1),
                 "resume_batch": next,
                 "host": if altered { "other-host" } else { host },
+                // Ruling 3: a resume entry naming a replacement host is lead-signed
+                // with D0's signature-and-note fields (checked by the launcher).
+                "signature_line": "Research lead, resume this run on its named host",
+                "note_path": "RESUME-NOTE.md",
+                "note_sha256": sha256_hex(RESUME_NOTE),
             }),
         );
+        fs::write(manifest.with_file_name("RESUME-NOTE.md"), RESUME_NOTE).unwrap();
         fs::write(&manifest, &bytes).unwrap();
         manifest_git(&repo, &["add", "--", M5_MANIFEST_REPO_PATH]);
         manifest_git(&repo, &["commit", "-qm", "Record host loss"]);
@@ -3645,6 +3652,34 @@ mod m5_driver_fixtures {
 
         // Once the stray copy is removed, the same proof still authorizes the resume.
         fs::remove_dir_all(&pending).unwrap();
+        let mut retry = m5_store_config(&root, 2);
+        retry.resume = Some(proof);
+        let resumed = TrainingDriver::open(retry, model_rows(), 1234).expect("retry");
+        assert_eq!(resumed.next_update(), 2);
+    }
+
+    #[test]
+    fn m5_noncanonical_batch_names_never_spend_the_proof() {
+        let temp = TempTestDir::new("m5-batch-names");
+        let root = temp.join("b1");
+        m5_published_store(&root, 2);
+        // update-1 is batch 1 too, beside the published update-0001.
+        let stray = root.join("pending/update-1");
+        copy_tree(&root.join("updates/update-0001"), &stray);
+        fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+        let proof = m5_manifest_resume(&temp.join("names.md"), "m5-train/b1", 2, M5_TEST_HOST);
+
+        let before = directory_bytes(&root);
+        let mut resume = m5_store_config(&root, 2);
+        resume.resume = Some(proof.clone());
+        let error = TrainingDriver::open(resume, model_rows(), 1234)
+            .err()
+            .expect("a noncanonical batch name is refused");
+        assert!(error.to_string().contains("canonical"), "{error}");
+        assert_eq!(directory_bytes(&root), before);
+
+        // Without the stray copy, the same proof still authorizes the resume.
+        fs::remove_dir_all(&stray).unwrap();
         let mut retry = m5_store_config(&root, 2);
         retry.resume = Some(proof);
         let resumed = TrainingDriver::open(retry, model_rows(), 1234).expect("retry");
