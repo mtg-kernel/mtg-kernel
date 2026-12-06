@@ -3330,7 +3330,9 @@ fn m5_host_record_links_are_typed_refusals() {
     fs::create_dir_all(record.parent().unwrap()).unwrap();
     dangling_directory_link(&record);
     let error = m5_launch(&args, &spec).unwrap_err();
-    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::LeadClears);
+    // An unreadable committed record leaves the binding unknown (refinement 8,
+    // 17:26Z): nothing is cleared.
+    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::ResolveStore);
     assert!(
         error
             .to_string()
@@ -3468,12 +3470,19 @@ fn m5_a_failed_receipt_write_is_not_a_store_failure() {
 
 #[test]
 fn m5_recovery_table_keeps_committed_records_for_later_phases() {
-    // Refinement 8, 16:12Z, as a literal table (round 16 finding 3): for every
-    // (run, kind, committed) row, the exact action, its run target and what
-    // happens to the lineage's binding. No K1-or-later row clears a host
-    // record; every B1 row that clears clears B1's host records with b<n>.
+    // Refinement 8, 17:26Z, as a literal table: phase x kind x binding. Another
+    // host always refuses the host change naming it; an unknown binding always
+    // resolves the store and clears nothing; only an absent binding or this
+    // host gets clearing advice, B1's always with B1's host records, K1-and-
+    // later never clearing a host record.
+    use m5::Binding::{Absent, OtherHost, ThisHost, Unknown};
     use m5::Recovery::{AuthorizedElsewhere, LeadClears, ResolveStore, SignedResume};
-    let host_change = "the lineage's authorized host is host-a; PR2 refuses any host change";
+    let change = |host: &str| {
+        format!("the lineage's authorized host is {host}; PR2 refuses any host change")
+    };
+    let resolve = |run: &str| {
+        format!("have the lead resolve the store error, then rerun {run}; nothing is cleared")
+    };
     let b1_clears = |b: &str| {
         format!("have the lead clear {b} and B1's host records, then rerun the preparation")
     };
@@ -3490,75 +3499,74 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
         format!("the lineage has no committed B1 preparation: prepare {b} first (its own refusal names its recovery), then rerun {run}; no host record is cleared")
     };
     let mut expected = Vec::new();
-    for (b, committed) in [("b1", true), ("b1", false), ("b2", true), ("b2", false)] {
-        expected.push((b, LeadClears, committed, b1_clears(b)));
-        expected.push((b, SignedResume, committed, b1_resume(b)));
-        expected.push((b, AuthorizedElsewhere, committed, host_change.to_owned()));
-    }
-    for (run, b) in [("k1", "b1"), ("k1r2", "b2"), ("k2", "b1")] {
-        expected.push((run, LeadClears, true, later_clears(run)));
-        expected.push((run, SignedResume, true, later_resume(run)));
-        expected.push((run, LeadClears, false, later_unbound(run, b)));
-        expected.push((run, SignedResume, false, later_unbound(run, b)));
-        for committed in [true, false] {
-            expected.push((run, AuthorizedElsewhere, committed, host_change.to_owned()));
+    for (run, b) in [
+        ("b1", "b1"),
+        ("b2", "b2"),
+        ("k1", "b1"),
+        ("k1r2", "b2"),
+        ("k2", "b1"),
+    ] {
+        let later = !run.starts_with('b');
+        for kind in [LeadClears, SignedResume, AuthorizedElsewhere, ResolveStore] {
+            for binding in [Absent, ThisHost, OtherHost("host-x".to_owned()), Unknown] {
+                let advice = match (&binding, kind) {
+                    (OtherHost(host), _) => change(host),
+                    (Unknown, _) => resolve(run),
+                    (_, AuthorizedElsewhere) => change("host-a"),
+                    (_, ResolveStore) => resolve(run),
+                    (_, LeadClears) if !later => b1_clears(b),
+                    (_, SignedResume) if !later => b1_resume(b),
+                    (ThisHost, LeadClears) => later_clears(run),
+                    (ThisHost, SignedResume) => later_resume(run),
+                    (Absent, LeadClears | SignedResume) => later_unbound(run, b),
+                };
+                expected.push((run, kind, binding, advice));
+            }
         }
     }
-    // Round 17 advisory: a store error whose binding could not be read clears
-    // nothing, for every phase.
-    for run in ["b1", "b2", "k1", "k1r2", "k2"] {
-        for committed in [true, false] {
-            expected.push((
-                run,
-                ResolveStore,
-                committed,
-                format!(
-                    "have the lead resolve the store error, then rerun {run}; nothing is cleared"
-                ),
-            ));
-        }
-    }
-    assert_eq!(expected.len(), 40);
-    for (run, kind, committed, advice) in &expected {
+    assert_eq!(expected.len(), 80);
+    for (run, kind, binding, advice) in &expected {
+        let row = format!("{run} {kind:?} {binding:?}");
         assert_eq!(
-            &m5::recovery_advice(run, *kind, *committed, Some("host-a")),
+            &m5::recovery_advice(run, *kind, binding, Some("host-a")),
             advice,
-            "{run} {kind:?} committed={committed}"
+            "{row}"
         );
+        let clears = advice.contains("clear");
+        match binding {
+            OtherHost(_) => assert!(advice.contains("host-x") && !clears, "{row}"),
+            Unknown => assert!(advice.contains("nothing is cleared"), "{row}"),
+            Absent | ThisHost => {}
+        }
         if !run.starts_with('b') {
-            assert!(!advice.contains("host records"), "{run} {kind:?}");
+            assert!(!advice.contains("host records"), "{row}");
+        } else if clears && !advice.contains("nothing is cleared") {
+            assert!(advice.contains("and B1's host records"), "{row}");
         }
     }
 }
 
 #[test]
 fn m5_k1_settlement_read_error_keeps_the_committed_record() {
-    // Round 15 finding 1: a K1 launch whose lineage host record cannot be read
-    // (here a directory stands at its path) gets K1's advice, which keeps the
-    // committed record, not B1's.
+    // Rounds 15 and 18: a launch whose lineage host record cannot be read
+    // (here a directory stands at its path) has an unknown binding, so its
+    // advice clears nothing, for K1 and B1 alike (refinement 8, 17:26Z).
     let root = Scratch::new();
     let (args, spec) = m5_fixture(&root.0);
     let record = m5::prepare_host_path(&root.0, 1);
     fs::create_dir_all(&record).unwrap();
-    let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k1"), &spec).unwrap_err();
-    let message = error.to_string();
-    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::LeadClears);
-    assert!(
-        message.contains("host record that could not be read"),
-        "{message}"
-    );
-    assert!(
-        message
-            .contains("have the lead clear k1 only, keeping the lineage's committed host record"),
-        "{message}"
-    );
-    assert!(!message.contains("B1's host records"), "{message}");
-    // The same state for a B1 prepare clears b1 with B1's host records.
-    let error = m5_launch(&args, &spec).unwrap_err().to_string();
-    assert!(
-        error.contains("have the lead clear b1 and B1's host records"),
-        "{error}"
-    );
+    let k1 = m5_args(&root.0, "m5-prepare", "k1");
+    for args in [&k1, &args] {
+        let error = m5_launch(args, &spec).unwrap_err();
+        let message = error.to_string();
+        assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::ResolveStore);
+        assert!(
+            message.contains("host record that could not be read"),
+            "{message}"
+        );
+        assert!(message.contains("nothing is cleared"), "{message}");
+        assert!(!message.contains("have the lead clear"), "{message}");
+    }
 }
 
 #[test]
@@ -3566,7 +3574,7 @@ fn m5_k1_receipt_failure_keeps_the_committed_record() {
     // Round 15 finding 2: a finished K1 preparation whose receipt write fails
     // takes K1's advice. (A full K1 preparation needs a completed M5 B1, so the
     // refusal the apply step builds is checked directly.)
-    let error = m5::receipt_failure("k1", "host-a", true, &"broken pipe");
+    let error = m5::receipt_failure("k1", "host-a", &"broken pipe");
     let message = error.to_string();
     assert!(
         message.contains("only writing its receipt failed"),
@@ -3578,7 +3586,7 @@ fn m5_k1_receipt_failure_keeps_the_committed_record() {
         "{message}"
     );
     assert!(!message.contains("host records"), "{message}");
-    let error = m5::receipt_failure("b1", "host-a", false, &"broken pipe");
+    let error = m5::receipt_failure("b1", "host-a", &"broken pipe");
     assert!(error
         .to_string()
         .contains("have the lead clear b1 and B1's host records"));
@@ -3635,5 +3643,69 @@ fn m5_lineage_lock_errors_take_advice_from_the_unlocked_commit_status() {
     let error = m5_launch(&k1, &spec).unwrap_err();
     assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::ResolveStore);
     assert!(error.to_string().contains("nothing is cleared"), "{error}");
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_other_host_gets_no_clearing_advice_after_a_lock_failure() {
+    // Round 18 finding 1: when the lineage lock cannot be taken, the fallback
+    // reads the binding without the lock; host-b of a lineage committed to
+    // host-a is refused as a host change naming host-a, never told to clear.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    m5_launch(&args, &spec).unwrap();
+    fs::remove_file(m5::lineage_lock_path(&root.0, 1)).unwrap();
+    fs::create_dir(m5::lineage_lock_path(&root.0, 1)).unwrap();
+    m5_set_host(Some("host-b"));
+    for stage in ["m5-prepare", "m5-run"] {
+        let error = m5_launch(&m5_args(&root.0, stage, "b1"), &spec).unwrap_err();
+        assert_eq!(
+            m5_refusal(error.as_ref()),
+            (m5::Recovery::AuthorizedElsewhere, Some("host-a".to_owned())),
+            "{stage}: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("could not take the lineage lock"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("clear"), "{error}");
+    }
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_unreadable_committed_record_gets_no_clearing_advice() {
+    // Round 18 finding 2: with the lock held, a read failure on host-a's
+    // committed record leaves the binding unknown; host-b (and host-a) are told
+    // to resolve the store error, and nothing is cleared.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    m5_launch(&args, &spec).unwrap();
+    let record = m5::prepare_host_path(&root.0, 1);
+    let saved = fs::read(&record).unwrap();
+    fs::remove_file(&record).unwrap();
+    fs::create_dir(&record).unwrap();
+    for host in ["host-b", "host-a"] {
+        m5_set_host(Some(host));
+        for stage in ["m5-prepare", "m5-run"] {
+            let error = m5_launch(&m5_args(&root.0, stage, "b1"), &spec).unwrap_err();
+            assert_eq!(
+                m5_refusal(error.as_ref()).0,
+                m5::Recovery::ResolveStore,
+                "{host} {stage}: {error}"
+            );
+            assert!(error.to_string().contains("nothing is cleared"), "{error}");
+            assert!(
+                !error.to_string().contains("have the lead clear"),
+                "{error}"
+            );
+        }
+    }
+    fs::remove_dir(&record).unwrap();
+    fs::write(&record, saved).unwrap();
     m5_set_host(None);
 }

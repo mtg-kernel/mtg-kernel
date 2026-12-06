@@ -611,7 +611,7 @@ pub(super) fn provisional_host_path(root: &Path, lineage: u64) -> PathBuf {
 
 /// The kind of a refused lineage state (refinements 5, 7 and 8). Nothing in a
 /// run directory is ever deleted, moved or rewritten by the launcher; the
-/// advice for each kind comes from `recovery_advice`.
+/// advice comes from `recovery_advice`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Recovery {
     /// The lead clears state, then prepare is re-run on the authorized host (it
@@ -621,46 +621,82 @@ pub(super) enum Recovery {
     SignedResume,
     /// Another host is the lineage's authorized host; PR2 refuses any host change.
     AuthorizedElsewhere,
-    /// A store error whose binding could not be read: nothing is cleared until
-    /// the lead has resolved it.
+    /// The binding is unknown: nothing is cleared until the lead has resolved
+    /// the store error.
     ResolveStore,
 }
 
-/// Refinement 8, 16:12Z, the one recovery table: the advice for a refusal of a
-/// launch of `requested`, by its phase, the refusal kind and whether the
-/// lineage has a committed host record. B1's advice always clears b<n>
-/// together with B1's host records; every K1-or-later row keeps the lineage's
-/// committed host record, which the completed builder needs.
+/// Refinement 8, 17:26Z: the lineage's binding as actually observed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Binding {
+    /// The committed record was read and is confirmed absent.
+    Absent,
+    /// The committed record was read and names this machine.
+    ThisHost,
+    /// The committed record was read and names another machine.
+    OtherHost(String),
+    /// The committed record was unreadable, or not read.
+    Unknown,
+}
+
+/// The binding as observed now, outside any settlement (the lock-failure
+/// fallback and store errors after settlement).
+fn observe_binding(root: &Path, lineage: u64, machine: &str) -> Binding {
+    match recorded_prepare_host(root, lineage) {
+        Ok(None) => Binding::Absent,
+        Ok(Some(host)) if host == machine => Binding::ThisHost,
+        Ok(Some(host)) => Binding::OtherHost(host),
+        Err(_) => Binding::Unknown,
+    }
+}
+
+/// Clearing advice needs a known binding: another host always refuses the
+/// host change, an unknown binding always resolves the store first.
+pub(super) fn effective_kind(kind: Recovery, binding: &Binding) -> Recovery {
+    match binding {
+        Binding::OtherHost(_) => Recovery::AuthorizedElsewhere,
+        Binding::Unknown => Recovery::ResolveStore,
+        Binding::Absent | Binding::ThisHost => kind,
+    }
+}
+
+/// Refinement 8, the one recovery table, keyed by (requested phase, kind,
+/// binding). Only an absent binding or this host may get clearing advice: B1
+/// clears b<n> together with B1's host records; K1 and later keep the
+/// committed host record (this host) or prepare B1 first (absent).
 pub(super) fn recovery_advice(
     requested: &str,
     kind: Recovery,
-    committed: bool,
+    binding: &Binding,
     host: Option<&str>,
 ) -> String {
     let (phase, lineage) = m5_run_phase(requested).unwrap_or((M5Phase::B1, 1));
     let builder = m5_run_id(M5Phase::B1, lineage);
-    let host = host.unwrap_or("no recorded host");
     let b1 = phase == M5Phase::B1;
-    match kind {
-        Recovery::AuthorizedElsewhere => {
-            format!("the lineage's authorized host is {host}; PR2 refuses any host change")
-        }
-        Recovery::ResolveStore => format!(
+    let authorized = match binding {
+        Binding::OtherHost(other) => other.as_str(),
+        _ => host.unwrap_or("no recorded host"),
+    };
+    match (effective_kind(kind, binding), binding) {
+        (Recovery::AuthorizedElsewhere, _) => format!(
+            "the lineage's authorized host is {authorized}; PR2 refuses any host change"
+        ),
+        (Recovery::ResolveStore, _) => format!(
             "have the lead resolve the store error, then rerun {requested}; nothing is cleared"
         ),
-        Recovery::LeadClears if b1 => format!(
+        (Recovery::LeadClears, _) if b1 => format!(
             "have the lead clear {builder} and B1's host records, then rerun the preparation"
         ),
-        Recovery::SignedResume if b1 => format!(
+        (Recovery::SignedResume, _) if b1 => format!(
             "it continues only under a signed lead resume entry; otherwise the lead clears {builder} and B1's host records, then reruns the preparation"
         ),
-        Recovery::LeadClears if committed => format!(
+        (Recovery::LeadClears, Binding::ThisHost) => format!(
             "have the lead clear {requested} only, keeping the lineage's committed host record, then rerun the preparation"
         ),
-        Recovery::SignedResume if committed => format!(
+        (Recovery::SignedResume, Binding::ThisHost) => format!(
             "it continues only under a signed lead resume entry; otherwise the lead clears {requested} only, keeping the lineage's committed host record"
         ),
-        Recovery::LeadClears | Recovery::SignedResume => format!(
+        (Recovery::LeadClears | Recovery::SignedResume, _) => format!(
             "the lineage has no committed B1 preparation: prepare {builder} first (its own refusal names its recovery), then rerun {requested}; no host record is cleared"
         ),
     }
@@ -677,22 +713,25 @@ pub(super) struct InterruptedPreparation {
     pub(super) host: Option<String>,
     /// What the launcher found, for the message.
     pub(super) state: String,
+    /// The effective kind (`effective_kind` of the requested kind and binding).
     pub(super) recovery: Recovery,
-    /// Whether the lineage has (or may have) a committed host record.
-    pub(super) committed: bool,
+    /// The binding as observed.
+    pub(super) binding: Binding,
 }
 
 impl std::fmt::Display for InterruptedPreparation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (run, state) = (&self.run, &self.state);
         let recorded = match (self.recovery, self.host.as_deref()) {
-            (Recovery::AuthorizedElsewhere, _) | (_, None) => String::new(),
-            (_, Some(host)) => format!(" (recorded host: {host})"),
+            (Recovery::LeadClears | Recovery::SignedResume, Some(host)) => {
+                format!(" (recorded host: {host})")
+            }
+            _ => String::new(),
         };
         let advice = recovery_advice(
             &self.requested,
             self.recovery,
-            self.committed,
+            &self.binding,
             self.host.as_deref(),
         );
         write!(f, "{run} {state}{recorded}: {advice}")
@@ -701,31 +740,35 @@ impl std::fmt::Display for InterruptedPreparation {
 
 impl std::error::Error for InterruptedPreparation {}
 
-/// A typed refusal of a launch of `requested`, about the run directory `run`.
+/// A typed refusal of a launch of `requested`, about the run directory `run`,
+/// with the binding as observed; the kind is made effective here.
 fn refused(
     requested: &str,
     run: &str,
     host: Option<String>,
     state: &str,
-    recovery: Recovery,
-    committed: bool,
+    kind: Recovery,
+    binding: Binding,
 ) -> Box<dyn std::error::Error> {
+    let host = match &binding {
+        Binding::OtherHost(other) => Some(other.clone()),
+        _ => host,
+    };
     Box::new(InterruptedPreparation {
         run: run.to_owned(),
         requested: requested.to_owned(),
         host,
         state: state.to_owned(),
-        recovery,
-        committed,
+        recovery: effective_kind(kind, &binding),
+        binding,
     })
 }
 
 /// Round 13 finding 3: after a finished preparation only the receipt write
-/// failed; the refusal says so, with the requested phase's recovery.
+/// failed (its host record committed to this machine); the refusal says so.
 pub(super) fn receipt_failure(
     run: &str,
     machine: &str,
-    committed: bool,
     error: &dyn std::fmt::Display,
 ) -> Box<dyn std::error::Error> {
     refused(
@@ -734,7 +777,7 @@ pub(super) fn receipt_failure(
         Some(machine.to_owned()),
         &format!("was prepared, but only writing its receipt failed ({error}); a rerun reproduces the receipt"),
         Recovery::LeadClears,
-        committed,
+        Binding::ThisHost,
     )
 }
 
@@ -745,7 +788,7 @@ fn b1_presence(
     requested: &str,
     run: &str,
     host: Option<&str>,
-    committed: bool,
+    binding: &Binding,
 ) -> ResultBox<Option<&'static str>> {
     match fs::symlink_metadata(root.join(run)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -755,7 +798,7 @@ fn b1_presence(
             host.map(str::to_owned),
             &format!("could not be read ({error})"),
             Recovery::LeadClears,
-            committed,
+            binding.clone(),
         )),
         Ok(metadata) if metadata.file_type().is_symlink() => Ok(Some("is a link")),
         Ok(metadata) if metadata.is_dir() => Ok(Some("already exists")),
@@ -774,14 +817,15 @@ pub(super) enum Settled {
 
 /// Refinement 7: B1 preparation starts only from an empty lineage; every other
 /// launch needs the committed host. No automatic reopen or recovery. Each
-/// refusal takes the requested launch's advice (`recovery_advice`):
+/// refusal passes the binding it observed (refinement 8, 17:26Z):
 ///
-/// | committed | b<n> | B1 prepare | any other launch |
+/// | committed record | b<n> | B1 prepare | any other launch |
 /// |---|---|---|---|
-/// | no | absent | `Fresh` (a provisional record is discarded) | "no recorded preparation host" |
-/// | no | present in any form | typed: the lead clears | typed: the lead clears |
-/// | yes | any | typed: the lead clears | `Committed` |
-/// | unreadable | any | typed: the lead clears | typed: the lead clears |
+/// | unreadable | any | `ResolveStore` | `ResolveStore` |
+/// | another host | any | `AuthorizedElsewhere` | `AuthorizedElsewhere` |
+/// | absent | absent | `Fresh` (a provisional record is discarded) | "no recorded preparation host" |
+/// | absent | present in any form | B1's clearing advice | prepare B1 first |
+/// | this host | any | B1's clearing advice ("already prepared") | `Committed` |
 pub(super) fn settle_first_preparation(
     root: &Path,
     lineage: u64,
@@ -790,10 +834,7 @@ pub(super) fn settle_first_preparation(
     b1_prepare: bool,
 ) -> ResultBox<Settled> {
     let run = m5_run_id(M5Phase::B1, lineage);
-    // `committed`: what is known of the binding. An unreadable committed record
-    // may be a healthy one, so its advice keeps it; a provisional-record read
-    // failure takes the observed commit status (round 16 finding 2).
-    let unreadable = |committed: bool| {
+    let unreadable = |binding: Binding| {
         let run = &run;
         move |error: Box<dyn std::error::Error>| {
             refused(
@@ -802,38 +843,37 @@ pub(super) fn settle_first_preparation(
                 None,
                 &format!("has a host record that could not be read ({error})"),
                 Recovery::LeadClears,
-                committed,
+                binding.clone(),
             )
         }
     };
-    let committed = recorded_prepare_host(root, lineage).map_err(unreadable(true))?;
-    if let Some(host) = &committed {
-        check_host_name(host)?;
-        // Rounds 16 and 17: any launch (prepare, run or resume) on another
-        // machine than the committed host is a host change, refused as such
-        // as soon as the committed host is known, before any other advice;
-        // clearing advice there would let that machine rebind the lineage.
-        if host != machine {
-            return Err(refused(
-                requested,
-                &run,
-                Some(host.clone()),
-                "is bound to a host other than this machine",
-                Recovery::AuthorizedElsewhere,
-                true,
-            ));
+    // An unreadable committed record leaves the binding unknown (round 18
+    // finding 2): nothing is cleared.
+    let committed = recorded_prepare_host(root, lineage).map_err(unreadable(Binding::Unknown))?;
+    let binding = match &committed {
+        None => Binding::Absent,
+        Some(host) => {
+            check_host_name(host)?;
+            if host == machine {
+                Binding::ThisHost
+            } else {
+                // Rounds 16 to 18: any launch on another machine than the
+                // committed host is a host change, refused before anything else.
+                return Err(refused(
+                    requested,
+                    &run,
+                    None,
+                    "is bound to a host other than this machine",
+                    Recovery::AuthorizedElsewhere,
+                    Binding::OtherHost(host.clone()),
+                ));
+            }
         }
-    }
+    };
     let provisional = read_host_record(&provisional_host_path(root, lineage), lineage)
-        .map_err(unreadable(committed.is_some()))?;
+        .map_err(unreadable(binding.clone()))?;
     let recorded = committed.clone().or(provisional);
-    let present = b1_presence(
-        root,
-        requested,
-        &run,
-        recorded.as_deref(),
-        committed.is_some(),
-    )?;
+    let present = b1_presence(root, requested, &run, recorded.as_deref(), &binding)?;
     match (committed, present) {
         (Some(host), _) if b1_prepare => Err(refused(
             requested,
@@ -841,7 +881,7 @@ pub(super) fn settle_first_preparation(
             Some(host),
             "was already prepared (its host record is committed)",
             Recovery::LeadClears,
-            true,
+            binding,
         )),
         (Some(host), _) => Ok(Settled::Committed { host }),
         (None, Some(state)) => Err(refused(
@@ -850,7 +890,7 @@ pub(super) fn settle_first_preparation(
             recorded,
             state,
             Recovery::LeadClears,
-            false,
+            binding,
         )),
         (None, None) if b1_prepare => Ok(Settled::Fresh),
         (None, None) => Err("the lineage has no recorded preparation host".into()),
@@ -1240,8 +1280,7 @@ pub(super) fn execute(
             _ => None,
         };
         match message {
-            // Past settlement a K1-or-later lineage has its committed record;
-            // B1's advice does not depend on it.
+            // Refinement 8, 17:26Z: the binding as observed now.
             Some(message) => refused(
                 &args.run,
                 &args.run,
@@ -1255,7 +1294,11 @@ pub(super) fn execute(
                 } else {
                     Recovery::SignedResume
                 },
-                true,
+                observe_binding(
+                    &args.root,
+                    m5_run_phase(&args.run).map_or(1, |(_, lineage)| lineage),
+                    &admitted.machine_host,
+                ),
             ),
             None => error,
         }
@@ -1297,18 +1340,18 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
                 Some(TrainingDriverError::Io(_))
             ) =>
         {
-            let (kind, committed) = match recorded_prepare_host(&args.root, lineage) {
-                Ok(record) if args.prepare => (Recovery::LeadClears, record.is_some()),
-                Ok(record) => (Recovery::SignedResume, record.is_some()),
-                Err(_) => (Recovery::ResolveStore, false),
-            };
+            // Round 18 finding 1: the binding actually observed, host included.
             return Err(refused(
                 run,
                 run,
                 None,
                 &format!("could not take the lineage lock ({error})"),
-                kind,
-                committed,
+                if args.prepare {
+                    Recovery::LeadClears
+                } else {
+                    Recovery::SignedResume
+                },
+                observe_binding(&args.root, lineage, &admitted.machine_host),
             ));
         }
         Err(error) => return Err(error),
@@ -1339,7 +1382,11 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
                 authorized.clone(),
                 "has a resume sidecar naming another host",
                 Recovery::AuthorizedElsewhere,
-                authorized.is_some(),
+                if authorized.is_some() {
+                    Binding::ThisHost
+                } else {
+                    Binding::Absent
+                },
             ));
         }
     }
@@ -1351,7 +1398,7 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
                 Some(host.clone()),
                 "is bound to a host other than this machine",
                 Recovery::AuthorizedElsewhere,
-                true,
+                Binding::OtherHost(host.clone()),
             ));
         }
     }
@@ -1564,7 +1611,7 @@ fn apply(
                                     "failed to open ({error}), and discarding its provisional record failed ({removal})"
                                 ),
                                 Recovery::LeadClears,
-                                false,
+                                Binding::Absent,
                             )
                         })?;
                     }
@@ -1577,7 +1624,7 @@ fn apply(
                                 "failed to open ({error}), and its directory could not be looked up ({lookup})"
                             ),
                             Recovery::LeadClears,
-                            false,
+                            Binding::Absent,
                         ));
                     }
                     Ok(_) => {}
@@ -1608,10 +1655,10 @@ fn apply(
                 return Err(refused(
                     run,
                     &builder_run,
-                    authorized_host(&args.root, lineage)?,
+                    None,
                     "was committed by another host",
                     Recovery::AuthorizedElsewhere,
-                    true,
+                    observe_binding(&args.root, lineage, machine),
                 ));
             }
             discard_provisional_host(&args.root, lineage)?;
@@ -1621,7 +1668,7 @@ fn apply(
         output(
             json!({"event":"exit","status":"prepared","run_id":run_id,"update":0,"checkpoint_state_sha256":state,"stop_kind":null,"run_json_sha256":sha256_hex(&run_json),"tripwire":tripwire,"prefix_sha256":inputs.manifest_prefix_sha256}),
         )
-        .map_err(|error| receipt_failure(run, machine, !first_preparation, &error))?;
+        .map_err(|error| receipt_failure(run, machine, &error))?;
         Ok(true)
     } else {
         // Bind the entry to the record while this process holds runner.lock, on
