@@ -52,7 +52,8 @@
 
 use super::{
     advance, predecessor_plan, refuse_host_bytes, set_table_metadata, valid_lead_branch,
-    verify_run, Args, Baseline, Mode, Pinned, ResultBox, TablePins, Tables,
+    value_names_host, verify_run, verify_run_bytes, Args, Baseline, Mode, Pinned, ResultBox,
+    TablePins, Tables,
 };
 use mtg_kernel::cube_pod_runner_v1::{seed, PodPins, SeedPart};
 use mtg_kernel::cube_read_plan_v1::sha256_hex;
@@ -239,7 +240,10 @@ pub(super) fn refuse_host_text(admitted: &Admitted, hosts: &[&str]) -> ResultBox
     };
     for entry in &admitted.entries {
         let seq = &entry["seq"];
-        if names_host(&entry.to_string()) {
+        if needles
+            .iter()
+            .any(|needle| value_names_host(entry, needle.as_str()))
+        {
             return Err(format!(
                 "manifest entry {seq} names this run's host; host identity never enters hashed bytes"
             )
@@ -573,53 +577,135 @@ pub(super) fn provisional_host_path(root: &Path, lineage: u64) -> PathBuf {
     ))
 }
 
-/// The B1 run of an interrupted first preparation holds run.json and only a
-/// provisional host record. It names that host and the recovery.
+/// A first-preparation state that only the named host, or the lead, can resolve.
 #[derive(Debug)]
 pub(super) struct InterruptedPreparation {
     pub(super) run: String,
-    pub(super) host: String,
+    /// The provisional or committed host, when one is recorded.
+    pub(super) host: Option<String>,
+    /// Whether B1 holds run.json.
+    pub(super) published: bool,
 }
 
 impl std::fmt::Display for InterruptedPreparation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{run} was prepared on {host}, whose host record is uncommitted: rerun the preparation on {host}, or have the lead clear {run}",
-            run = self.run,
-            host = self.host
-        )
+        let run = &self.run;
+        match (&self.host, self.published) {
+            (Some(host), true) => write!(
+                f,
+                "{run} was prepared on {host}, whose host record is uncommitted: rerun the preparation on {host}, or have the lead clear {run}"
+            ),
+            (None, true) => write!(
+                f,
+                "{run} holds run.json but no host record: have the lead clear {run}"
+            ),
+            (_, false) => write!(
+                f,
+                "{run} is in an unrecognized preparation state: have the lead clear {run}"
+            ),
+        }
     }
 }
 
 impl std::error::Error for InterruptedPreparation {}
 
-/// Refinement 3 recovery: a crash or a commit error after the driver opened B1
-/// leaves run.json with only a provisional record. On the provisional host the
-/// commit completes, idempotently and under the lineage lock; on any other host
-/// the typed error names it. Returns whether this call committed the record.
-fn recover_first_preparation(root: &Path, lineage: u64, machine: &str) -> ResultBox<bool> {
-    if recorded_prepare_host(root, lineage)?.is_some() {
-        return Ok(false);
-    }
-    let Some(host) = read_host_record(&provisional_host_path(root, lineage), lineage)? else {
-        return Ok(false);
-    };
+/// How the lineage's first preparation stands after `settle_first_preparation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Settled {
+    /// No committed host: the next B1 preparation is the first.
+    Fresh,
+    /// A committed host record binds the lineage; `published` when B1 holds run.json.
+    Committed { published: bool },
+}
+
+/// The first-preparation state table (PR2-REPORT.md), run under the lineage lock
+/// before any other read of B1 or the host records. Steps: lock, provisional
+/// record, runner.lock, run.json, host link, host commit, receipt.
+///
+/// | committed | run.json | provisional | action |
+/// |---|---|---|---|
+/// | no  | no  | any | nothing was published: remove B1 and the provisional record; prepare afresh |
+/// | no  | yes | this host | complete the host commit; reopen B1 |
+/// | no  | yes | other host | typed refusal naming it |
+/// | no  | yes | none | typed refusal: the lead clears B1 |
+/// | yes | any | any | committed binds; a stale provisional record is removed |
+pub(super) fn settle_first_preparation(
+    root: &Path,
+    lineage: u64,
+    machine: &str,
+) -> ResultBox<Settled> {
     let run = m5_run_id(M5Phase::B1, lineage);
-    // A provisional record alone, before the driver populated B1, never binds.
-    if !root.join(&run).join("run.json").try_exists()? {
-        return Ok(false);
+    let b1 = root.join(&run);
+    let published = b1.join("run.json").try_exists()?;
+    let committed = recorded_prepare_host(root, lineage)?;
+    let provisional = read_host_record(&provisional_host_path(root, lineage), lineage)?;
+    if committed.is_some() {
+        if provisional.is_some() {
+            discard_provisional_host(root, lineage);
+        }
+        return Ok(Settled::Committed { published });
     }
-    if host != machine {
-        return Err(Box::new(InterruptedPreparation { run, host }));
+    if published {
+        return match provisional {
+            Some(host) if host == machine => {
+                if record_prepare_host(root, lineage, machine)? != machine {
+                    return Err("another host committed this lineage's preparation".into());
+                }
+                discard_provisional_host(root, lineage);
+                Ok(Settled::Committed { published: true })
+            }
+            host => Err(Box::new(InterruptedPreparation {
+                run,
+                host,
+                published: true,
+            })),
+        };
     }
-    let _lock = lock_preparation(root, lineage)?;
-    let committed = record_prepare_host(root, lineage, machine)?;
-    discard_provisional_host(root, lineage);
-    if committed != machine {
-        return Err("another host committed this lineage's preparation".into());
+    // Before run.json nothing was published, so a crash after runner.lock leaves
+    // only B1's start files: remove them, unless a live driver holds runner.lock.
+    if b1.try_exists()? {
+        ensure_runner_lock_free(&b1)?;
+        fs::remove_dir_all(&b1)?;
     }
-    Ok(true)
+    if provisional.is_some() {
+        discard_provisional_host(root, lineage);
+    }
+    Ok(Settled::Fresh)
+}
+
+/// Refuses when a live driver holds B1's runner.lock.
+fn ensure_runner_lock_free(b1: &Path) -> ResultBox<()> {
+    let path = b1.join("runner.lock");
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(fs::TryLockError::WouldBlock) => Err("a driver holds B1's runner.lock".into()),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// Before an idempotent reopen of a prepared B1: a crashed preparation leaves the
+/// driver's runner marker with no resume receipt (JSON null) and no batch. With
+/// no batch there is nothing to replay, so under the lineage lock, and with
+/// runner.lock free, the marker is removed. Any other marker is left for the
+/// driver, which then requires a lead resume entry.
+fn clear_prepare_marker(b1: &Path) -> ResultBox<()> {
+    let marker = b1.join("runner-active.json");
+    if !marker.try_exists()? {
+        return Ok(());
+    }
+    let null = serde_json::from_slice::<Value>(&fs::read(&marker)?).is_ok_and(|v| v.is_null());
+    let untouched = ["updates", "pending"]
+        .iter()
+        .all(|dir| fs::read_dir(b1.join(dir)).map_or(true, |mut entries| entries.next().is_none()));
+    if null && untouched {
+        ensure_runner_lock_free(b1)?;
+        fs::remove_file(&marker)?;
+    }
+    Ok(())
 }
 
 fn read_host_record(path: &Path, lineage: u64) -> ResultBox<Option<String>> {
@@ -751,9 +837,10 @@ pub(super) fn record_prepare_host(root: &Path, lineage: u64, host: &str) -> Resu
     }
 }
 
-/// The lineage's preparation lock: an OS lock on a file under ROOT/m5-timing,
-/// held from the provisional record until the committed record.
-fn lock_preparation(root: &Path, lineage: u64) -> ResultBox<fs::File> {
+/// The lineage lock: an OS lock on a file under ROOT/m5-timing, taken first by
+/// every M5 launch of the lineage and held until it returns, so all validation,
+/// every read of B1 and the host records, and every write happen under it.
+pub(super) fn lock_preparation(root: &Path, lineage: u64) -> ResultBox<fs::File> {
     let directory = root.join("m5-timing");
     fs::create_dir_all(&directory)?;
     let file = fs::OpenOptions::new()
@@ -765,7 +852,7 @@ fn lock_preparation(root: &Path, lineage: u64) -> ResultBox<fs::File> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(fs::TryLockError::WouldBlock) => {
-            Err("another preparation of this lineage is running".into())
+            Err("another launch of this lineage is running".into())
         }
         Err(fs::TryLockError::Error(error)) => Err(error.into()),
     }
@@ -777,12 +864,45 @@ pub(super) fn authorized_host(root: &Path, lineage: u64) -> ResultBox<Option<Str
     recorded_prepare_host(root, lineage)
 }
 
+/// P1's pin and config digest and the census pin, read once per launch.
+pub(super) struct SharedPins {
+    pin: PilotPin,
+    pilot_config_sha256: String,
+    baseline: CensusBaselinePin,
+}
+
+impl SharedPins {
+    pub(super) fn read(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Self> {
+        let (pin, pilot_config_sha256) = p1(inputs, admitted)?;
+        Ok(Self {
+            pin,
+            pilot_config_sha256,
+            baseline: census(inputs, admitted)?,
+        })
+    }
+}
+
+/// One phase configuration from fresh reads of the shared pins (tests; the
+/// launch path reads them once and calls `config_with`).
+#[cfg(test)]
 pub(super) fn config(
     args: &Args,
     inputs: &M5Inputs,
     admitted: &Admitted,
     run: &str,
     open_intent: OpenIntent,
+) -> ResultBox<RunConfig> {
+    let shared = SharedPins::read(inputs, admitted)?;
+    config_with(args, inputs, admitted, run, open_intent, &shared)
+}
+
+fn config_with(
+    args: &Args,
+    inputs: &M5Inputs,
+    admitted: &Admitted,
+    run: &str,
+    open_intent: OpenIntent,
+    shared: &SharedPins,
 ) -> ResultBox<RunConfig> {
     let (_, lineage) = m5_run_phase(run).ok_or("invalid M5 run id")?;
     // Refinement 4, before anything is written and before any receipt.
@@ -794,8 +914,6 @@ pub(super) fn config(
             authorized.as_deref().unwrap_or(""),
         ],
     )?;
-    let (pin, pilot_config_sha256) = p1(inputs, admitted)?;
-    let baseline = census(inputs, admitted)?;
     let (sizing, initial_state, initial_checkpoint) = lineage_plan(admitted, lineage)?;
     if initial_state != inputs.initial_state_sha256 {
         return Err("initial_state_sha256 differs from the lineage's manifest pin".into());
@@ -810,12 +928,18 @@ pub(super) fn config(
     }
     let binding = M5RunBinding {
         build_record_sha256: inputs.build_record.sha256.clone(),
-        pilot_config_sha256,
+        pilot_config_sha256: shared.pilot_config_sha256.clone(),
         gate_config_sha256: None,
         sizing,
         lineage,
     };
-    let mut cfg = RunConfig::m5_admitted(args.root.join(run), run, pin, binding, baseline)?;
+    let mut cfg = RunConfig::m5_admitted(
+        args.root.join(run),
+        run,
+        shared.pin.clone(),
+        binding,
+        shared.baseline.clone(),
+    )?;
     cfg.workers = args.threads;
     cfg.runtime_host = Some(admitted.machine_host.clone());
     cfg.build_profile = Some(admitted.profile.clone());
@@ -902,9 +1026,12 @@ pub(super) fn execute(
             "K2 waits for the certified gate pin (Gate 5); this launcher admits B1 and K1".into(),
         );
     }
-    // Refinement 3 recovery first, then on every path, proof-backed resumes
-    // included: the lineage runs only on the host its first preparation committed.
-    let recovered = recover_first_preparation(&args.root, lineage, &admitted.machine_host)?;
+    // Lock first: all validation, every read of B1 and the host records, and every
+    // write happen under the lineage lock. Then the first-preparation state table;
+    // then, on every path (proof-backed resumes included), the lineage runs only on
+    // the host its first preparation committed.
+    let _lineage_lock = lock_preparation(&args.root, lineage)?;
+    let settled = settle_first_preparation(&args.root, lineage, &admitted.machine_host)?;
     let authorized = authorized_host(&args.root, lineage)?;
     if let Some((seq, _)) = &args.resume {
         usize::try_from(*seq)
@@ -935,13 +1062,20 @@ pub(super) fn execute(
         }
         _ => {}
     }
-    // A recovered B1 preparation reopens its existing run, idempotently.
-    let intent = if args.prepare && !(recovered && phase == M5Phase::B1) {
+    // A B1 preparation whose run.json is published and committed reopens it,
+    // idempotently, and emits the receipt again.
+    let reopen =
+        args.prepare && phase == M5Phase::B1 && settled == (Settled::Committed { published: true });
+    if reopen {
+        clear_prepare_marker(&args.root.join(run))?;
+    }
+    let intent = if args.prepare && !reopen {
         OpenIntent::PrepareFresh
     } else {
         OpenIntent::Run
     };
-    let config = config(args, inputs, &admitted, run, intent)?;
+    let shared = SharedPins::read(inputs, &admitted)?;
+    let config = config_with(args, inputs, &admitted, run, intent, &shared)?;
     let root = config.root.clone();
     let entry = training_entry(&admitted.entries, run)?;
     if args.prepare {
@@ -965,12 +1099,13 @@ pub(super) fn execute(
             resume: None,
             ..args.clone()
         };
-        self::config(
+        config_with(
             &builder_args,
             inputs,
             &admitted,
             &builder_run,
             OpenIntent::ReadCompletedBuilder,
+            &shared,
         )?
     };
     // D11.5 items 1 and 4: checkpoint 0 is seed(["m5-train","pod","i<n>",0]), or
@@ -1006,18 +1141,14 @@ pub(super) fn execute(
             return Err("stored builder initial checkpoint state sha256 mismatch".into());
         }
     }
-    // Refinements 2 and 3: after the read-only checks above and under the
-    // lineage's preparation lock, B1's first preparation writes a provisional host
-    // record, which never binds. It commits only once the driver has opened and
-    // holds runner.lock, and a refused open discards it.
+    // Refinements 2 and 3: after the read-only checks above, still under the
+    // lineage lock, B1's first preparation writes a provisional host record, which
+    // never binds. It commits only once the driver has opened and holds
+    // runner.lock; a refused open before run.json discards it.
     let first_preparation = args.prepare && is_builder && authorized.is_none();
-    let _preparation_lock = if first_preparation {
-        let lock = lock_preparation(&args.root, lineage)?;
+    if first_preparation {
         write_provisional_host(&args.root, lineage, &admitted.machine_host)?;
-        Some(lock)
-    } else {
-        None
-    };
+    }
     let open_builder = |cfg: RunConfig| -> ResultBox<TrainingDriver> {
         Ok(match &archived {
             Some(source) => TrainingDriver::open_from_initial_checkpoint(
@@ -1084,11 +1215,14 @@ pub(super) fn execute(
         )?;
         Ok(true)
     } else {
-        // Bind the entry to the record while this process holds runner.lock.
-        let persisted: RunConfig = serde_json::from_slice(&fs::read(&run_path)?)?;
-        verify_run(
+        // Bind the entry to the record while this process holds runner.lock, on
+        // one read of run.json.
+        let bytes = fs::read(&run_path)?;
+        let persisted: RunConfig = serde_json::from_slice(&bytes)?;
+        verify_run_bytes(
             &RunConfig { root, ..persisted },
             entry.ok_or("missing training_run entry")?,
+            &bytes,
         )?;
         advance(&mut driver, &run_id, &admitted.tables.pool, pilots, output)
     }

@@ -88,6 +88,10 @@ m5_entry!(RestartEntry {
     initial_checkpoint_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     q8: Option<Q8Record>,
+    /// The research lead's sign-off line when the restart's own Q8 record is
+    /// flagged; it must be a complete line of the entry's signed note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lead_authorization: Option<String>,
 });
 m5_entry!(TrainingRunEntry {
     run_id: String,
@@ -105,12 +109,19 @@ fn canonical_m5_entry(kind: &str, entry: &Value) -> Result<String, TrainingDrive
     fn render<T: Serialize + serde::de::DeserializeOwned>(
         entry: &Value,
     ) -> Result<String, TrainingDriverError> {
+        render_checked::<T>(entry, |_| Ok(()))
+    }
+    fn render_checked<T: Serialize + serde::de::DeserializeOwned>(
+        entry: &Value,
+        check: impl Fn(&T) -> Result<(), TrainingDriverError>,
+    ) -> Result<String, TrainingDriverError> {
         let typed: T = serde_json::from_value(entry.clone()).map_err(|error| {
             invalid(format!(
                 "invalid M5 manifest entry {} ({}): {error}",
                 entry["seq"], entry["kind"]
             ))
         })?;
+        check(&typed)?;
         Ok(to_canonical_compact_json(&serde_json::to_value(&typed)?)?)
     }
     match kind {
@@ -118,7 +129,18 @@ fn canonical_m5_entry(kind: &str, entry: &Value) -> Result<String, TrainingDrive
         "m5_build" => render::<BuildEntry>(entry),
         "m5_census" => render::<CensusEntry>(entry),
         "m5_pilot" => render::<PilotEntry>(entry),
-        "m5_sizing" => render::<SizingEntry>(entry),
+        // A digest field requires its path field: note_path and note_sha256 come
+        // together or not at all, and a sign-off line needs that note.
+        "m5_sizing" => render_checked::<SizingEntry>(entry, |sizing| {
+            if sizing.note_path.is_some() != sizing.note_sha256.is_some()
+                || (sizing.lead_authorization.is_some() && sizing.note_path.is_none())
+            {
+                return Err(invalid(
+                    "an M5 sizing entry binds a note only by both note_path and note_sha256",
+                ));
+            }
+            Ok(())
+        }),
         "restart" => render::<RestartEntry>(entry),
         "training_run" => render::<TrainingRunEntry>(entry),
         "resume" => render::<ResumeEntry>(entry),

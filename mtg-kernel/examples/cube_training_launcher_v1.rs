@@ -162,19 +162,41 @@ struct TablePins<'a> {
 }
 
 /// Refinement 4: refuses `bytes` that contain `host`, compared case-insensitively.
+/// Checks are made on decoded values: JSON bytes are parsed and every key and
+/// string value is checked, so an escape such as `\u0068` cannot hide a name;
+/// any other bytes are checked as decoded text.
 fn refuse_host_bytes(what: &str, bytes: &[u8], host: &str) -> ResultBox<()> {
     let host = host.trim().to_ascii_lowercase();
-    if !host.is_empty()
-        && String::from_utf8_lossy(bytes)
+    if host.is_empty() {
+        return Ok(());
+    }
+    let named = match serde_json::from_slice::<Value>(bytes) {
+        Ok(value) => value_names_host(&value, &host),
+        Err(_) => String::from_utf8_lossy(bytes)
             .to_ascii_lowercase()
-            .contains(&host)
-    {
+            .contains(&host),
+    };
+    if named {
         return Err(format!(
             "{what} names this run's host; host identity never enters hashed bytes"
         )
         .into());
     }
     Ok(())
+}
+
+/// Whether any decoded key or string in `value` contains `host` (lower-case),
+/// compared case-insensitively.
+fn value_names_host(value: &Value, host: &str) -> bool {
+    let names = |text: &str| text.to_ascii_lowercase().contains(host);
+    match value {
+        Value::String(text) => names(text),
+        Value::Array(items) => items.iter().any(|item| value_names_host(item, host)),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, item)| names(key) || value_names_host(item, host)),
+        _ => false,
+    }
 }
 
 /// The cube table's single read with `CubeTableSourceV1::read_v1`'s file checks,
@@ -543,8 +565,12 @@ fn training_entry<'a>(entries: &'a [Value], run: &str) -> ResultBox<Option<&'a V
 }
 
 fn verify_run(config: &RunConfig, entry: &Value) -> ResultBox<RunConfig> {
-    let bytes = fs::read(config.root.join("run.json"))?;
-    let pin = sha256_hex(&bytes);
+    verify_run_bytes(config, entry, &fs::read(config.root.join("run.json"))?)
+}
+
+/// `verify_run` on run.json bytes the caller has already read once.
+fn verify_run_bytes(config: &RunConfig, entry: &Value, bytes: &[u8]) -> ResultBox<RunConfig> {
+    let pin = sha256_hex(bytes);
     let recorded = entry["files"].as_object().is_some_and(|files| {
         files.iter().any(|(path, value)| {
             Path::new(path).file_name().is_some_and(|f| f == "run.json") && value == &pin
@@ -556,7 +582,7 @@ fn verify_run(config: &RunConfig, entry: &Value) -> ResultBox<RunConfig> {
     {
         return Err("training_run differs from run.json, prefix or tripwire".into());
     }
-    let saved: RunConfig = serde_json::from_slice(&bytes)?;
+    let saved: RunConfig = serde_json::from_slice(bytes)?;
     if saved.pins != config.pins
         || saved.launch_pins != config.launch_pins
         || saved.manifest_prefix_sha256 != config.manifest_prefix_sha256

@@ -3949,8 +3949,11 @@ mod m5_driver_fixtures {
         let before = directory_bytes(&root);
         let proof = m5_manifest_resume(&temp.join("base.md"), "m5-train/b1", 1, M5_TEST_HOST);
         let canonical = fs::read_to_string(&proof.manifest).unwrap();
+        // Prose after the last entry leaves every entry's prefix hash intact, so
+        // only the canonical-bytes rule can refuse it (prose before an entry is
+        // refused earlier, by that entry's prefix hash).
         for (name, bytes) in [
-            ("prose", format!("# Moved to node-a\n\n{canonical}")),
+            ("prose", format!("{canonical}\n# Moved to node-a\n")),
             ("filename", {
                 let mut bytes = canonical.clone();
                 append_m5_entry(
@@ -3967,8 +3970,7 @@ mod m5_driver_fixtures {
             fs::write(&path, &bytes).unwrap();
             let error =
                 mtg_kernel::cube_training_driver_v1::verify_m5_manifest_bytes(bytes.as_bytes())
-                    .err()
-                    .expect("non-canonical M5 bytes are refused");
+                    .expect_err("non-canonical M5 bytes are refused");
             assert!(
                 error.to_string().contains("no prose") || error.to_string().contains("fixed roles"),
                 "{name}: {error}"
@@ -3977,12 +3979,15 @@ mod m5_driver_fixtures {
         // Through the resume path itself: prose in the pinned manifest is refused
         // before any receipt.
         let mut prose = proof.clone();
-        let text = format!("Notes on node-a.\n{canonical}");
+        let text = format!("{canonical}\nNotes on node-a.\n");
         fs::write(&prose.manifest, &text).unwrap();
         prose.manifest_sha256 = sha256_hex(text.as_bytes());
         let mut resume = m5_store_config(&root, 2);
         resume.resume = Some(prose);
-        assert!(TrainingDriver::open(resume, model_rows(), 1234).is_err());
+        let error = TrainingDriver::open(resume, model_rows(), 1234)
+            .err()
+            .expect("prose in the pinned manifest is refused");
+        assert!(error.to_string().contains("no prose"), "{error}");
         assert_eq!(directory_bytes(&root), before);
     }
 }
