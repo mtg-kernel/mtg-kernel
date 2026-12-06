@@ -125,7 +125,7 @@ fn seat(p: PlayerSeatV1) -> PlayerId {
 #[test]
 fn paid_ninjutsu_keeps_the_waiting_hand_source_pristine_for_opponent_infoset() {
     use crate::card_def::{card_id_by_name, CARD_DEFS};
-    use crate::engine::{advance_until_decision, step, Action, CostKind, Decision};
+    use crate::engine::{advance_until_decision, Action, CostKind, Decision};
     use crate::event::{propose_and_commit, ProposedEvent};
     use crate::mana::ManaColor;
     use crate::state::{GameState, Step, Zone};
@@ -322,7 +322,7 @@ fn create_token(state: &mut crate::state::GameState, owner: PlayerId) -> crate::
 fn bounced_token_state(
     actor: PlayerId,
 ) -> (crate::state::GameState, [Vec<u16>; 2], crate::ids::ObjectId) {
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, Action, Decision};
     use crate::event::{propose_and_commit, ProposedEvent};
     use crate::mana::ManaColor;
     use crate::state::{Target, Zone};
@@ -382,7 +382,7 @@ fn bounced_token_state(
 /// `export` for both seats as the Snap player and both viewers, then the
 /// next decision after the state-based sweep.
 fn check_bounced_token(mode: &str, export: ExportModeV1) {
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, Action, Decision};
 
     for actor in [PlayerId::P0, PlayerId::P1] {
         let owner = actor.opponent();
@@ -495,7 +495,7 @@ fn copy_game_starting(
     starting: PlayerId,
 ) -> crate::state::GameState {
     use crate::card_def::CARD_DEFS;
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
     use crate::event::{propose_and_commit, ProposedEvent};
     let mut state = crate::state::GameState::new_from_libraries_with_starting_player_v1(
         &lists[0],
@@ -553,7 +553,7 @@ fn hand_card(state: &crate::state::GameState, player: PlayerId, def: u16) -> cra
     not(feature = "standard-magezero-fixtures")
 )))]
 fn pass_until_stack_empty(state: &mut crate::state::GameState) -> crate::engine::Decision {
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
     loop {
         let decision = advance_until_decision(state);
         if state.stack.is_empty() {
@@ -679,7 +679,9 @@ fn check_glint_hawk_after_removal(
     destination: crate::state::Zone,
 ) {
     use crate::card_def::card_id_by_name;
-    use crate::engine::{advance_until_decision, step, Action, Decision, OptionalCostChoice};
+    use crate::engine::{
+        advance_until_decision, issue_and_step_for_test, Action, Decision, OptionalCostChoice,
+    };
     use crate::event::CommittedEvent;
     use crate::mana::ManaColor;
     use crate::state::{GameState, StackItemKind, Target, Zone};
@@ -886,7 +888,7 @@ fn bounced_glint_hawk_optional_cost_restores_and_exports_for_owner() {
 #[test]
 fn retraced_highway_robbery_exports_after_relic_exiles_the_discarded_land() {
     use crate::card_def::card_id_by_name;
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
     use crate::event::{propose_and_commit, CommittedEvent, ProposedEvent};
     use crate::mana::ManaColor;
     use crate::rl::ActionSemanticV1;
@@ -1114,7 +1116,7 @@ const REANIMATED_HAWK_OFFER: crate::engine::Decision =
 #[cfg(feature = "eternal-fixtures")]
 pub(crate) fn reanimated_glint_hawk_offer() -> (crate::state::GameState, [Vec<u16>; 2]) {
     use crate::card_def::card_id_by_name;
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
     use crate::event::CommittedEvent;
     use crate::mana::ManaColor;
     use crate::state::{GameState, StackItemKind, Target, Zone};
@@ -1203,7 +1205,9 @@ pub(crate) fn reanimated_glint_hawk_offer() -> (crate::state::GameState, [Vec<u1
 #[test]
 fn reanimated_glint_hawk_offer_restores_after_control_changes() {
     use crate::card_def::card_id_by_name;
-    use crate::engine::{advance_until_decision, step, Action, Decision, OptionalCostChoice};
+    use crate::engine::{
+        advance_until_decision, issue_and_step_for_test, Action, Decision, OptionalCostChoice,
+    };
     use crate::state::{GameState, Zone};
 
     let (native, _) = reanimated_glint_hawk_offer();
@@ -1295,7 +1299,9 @@ fn reanimated_glint_hawk_offer_exports_after_control_changes() {
 #[test]
 fn resolved_retrace_offer_exports_after_reclamation_shuffles_the_discarded_land() {
     use crate::card_def::card_id_by_name;
-    use crate::engine::{advance_until_decision, step, Action, Decision, OptionalCostChoice};
+    use crate::engine::{
+        advance_until_decision, issue_and_step_for_test, Action, Decision, OptionalCostChoice,
+    };
     use crate::event::{propose_and_commit, CommittedEvent, ProposedEvent};
     use crate::mana::ManaColor;
     use crate::state::{SpellCastRouteV4, Target, Zone};
@@ -1440,7 +1446,7 @@ fn resolved_retrace_offer_exports_after_reclamation_shuffles_the_discarded_land(
 #[test]
 fn reckless_impulse_optional_cost_offer_exports_and_resumes() {
     use crate::card_def::card_id_by_name;
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
     use crate::event::CommittedEvent;
     use crate::mana::ManaColor;
     use crate::rl::ActionSemanticV1;
@@ -1637,7 +1643,7 @@ fn reckless_impulse_optional_cost_offer_exports_and_resumes() {
 #[test]
 fn spell_copy_positions_export_and_restore() {
     use crate::card_def::card_id_by_name;
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
     use crate::mana::ManaColor;
     use crate::state::{Target, Zone};
 
@@ -1734,7 +1740,7 @@ fn spell_copy_positions_export_and_restore() {
 #[test]
 fn live_and_damage_dealing_spell_copies_refuse_export() {
     use crate::card_def::card_id_by_name;
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
     use crate::mana::ManaColor;
     use crate::state::Target;
 
@@ -1833,7 +1839,7 @@ fn live_and_damage_dealing_spell_copies_refuse_export() {
 #[test]
 fn chain_lightning_copy_positions_refuse_export() {
     use crate::card_def::card_id_by_name;
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
     use crate::event::{propose_and_commit, ProposedEvent};
     use crate::mana::ManaColor;
     use crate::state::{Target, Zone};
@@ -1945,7 +1951,7 @@ fn chain_lightning_copy_positions_refuse_export() {
 #[test]
 fn sage_token_positions_export_only_payloads_that_resume() {
     use crate::card_def::card_id_by_name;
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
     use crate::mana::ManaColor;
     use crate::state::Target;
 
@@ -2039,7 +2045,7 @@ fn sage_token_positions_export_only_payloads_that_resume() {
 #[test]
 fn resume_check_refuses_play_that_halts() {
     use crate::card_def::card_id_by_name;
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
     use crate::mana::ManaColor;
     use crate::rl::{ActionSemanticV1, TargetRefV1};
     use crate::state::Target;
@@ -2130,7 +2136,7 @@ fn resume_check_refuses_play_that_halts() {
 fn ceased_hand_token_then_an_empty_hand(
     actor: PlayerId,
 ) -> (crate::state::GameState, [Vec<u16>; 2]) {
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, Action, Decision};
     use crate::event::{propose_and_commit, ProposedEvent};
     use crate::state::Zone;
 
