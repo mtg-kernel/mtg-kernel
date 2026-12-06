@@ -1086,6 +1086,29 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
     }
 }
 
+/// Round 21 (A1): the end of a unit-returning effect's staged transaction.
+/// A crossing was carried to `state` with the staged work and stays latched
+/// for the enclosing boundary; a refusal fails closed at the effect's source.
+fn halt_unless_transferred_v1(
+    state: &mut GameState,
+    ctx: &crate::effect::ExecCtx,
+    result: Result<(), crate::step_bound_v1::StopV1>,
+) {
+    match result {
+        Ok(()) => {}
+        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
+            let charge: crate::step_bound_v1::ChargeV1 = Err(crossed);
+            crate::step_bound_v1::DeferCrossingV1::defer_crossing_v1(charge);
+        }
+        Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+            state.engine.halted = Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                ctx.source,
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod fdn_kellan_subtype_boundary_tests {
     use super::*;
@@ -1421,29 +1444,6 @@ mod doubling_season_transfer_tests_v48 {
             };
             assert!(apply_counter_transfer(&mut state, second, actor, overflow).is_none());
             assert_eq!(state, before);
-        }
-    }
-}
-
-/// Round 21 (A1): the end of a unit-returning effect's staged transaction.
-/// A crossing was carried to `state` with the staged work and stays latched
-/// for the enclosing boundary; a refusal fails closed at the effect's source.
-fn halt_unless_transferred_v1(
-    state: &mut GameState,
-    ctx: &crate::effect::ExecCtx,
-    result: Result<(), crate::step_bound_v1::StopV1>,
-) {
-    match result {
-        Ok(()) => {}
-        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
-            let charge: crate::step_bound_v1::ChargeV1 = Err(crossed);
-            crate::step_bound_v1::DeferCrossingV1::defer_crossing_v1(charge);
-        }
-        Err(crate::step_bound_v1::StopV1::Refused(_)) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ctx.source,
-            ));
         }
     }
 }
