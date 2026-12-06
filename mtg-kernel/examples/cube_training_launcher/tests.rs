@@ -3390,10 +3390,19 @@ fn m5_failed_store_reads_are_typed_refusals() {
         .unwrap_or_else(|| panic!("a typed refusal, not: {error}"));
     assert_eq!(typed.recovery, m5::Recovery::LeadClears);
     assert!(error.to_string().contains("store I/O error"), "{error}");
+    // Refinement 8, 16:08Z: K1's recovery clears only k1 and keeps the
+    // lineage's committed host record, which the completed builder needs.
     assert!(
-        error.to_string().contains("have the lead clear k1"),
+        error
+            .to_string()
+            .contains("have the lead clear k1 only, keeping the lineage's committed host record"),
         "{error}"
     );
+    assert!(
+        !error.to_string().contains("and its host records"),
+        "{error}"
+    );
+    assert!(m5::prepare_host_path(&root.0, 1).is_file());
     m5_set_host(None);
 }
 
@@ -3414,6 +3423,10 @@ fn m5_a_failed_receipt_write_is_not_a_store_failure() {
         "{message}"
     );
     assert!(!message.contains("store I/O error"), "{message}");
+    assert!(
+        message.contains("have the lead clear b1 and its host records"),
+        "{message}"
+    );
     assert!(root.0.join("b1/run.json").is_file());
     m5_set_host(None);
 }

@@ -643,9 +643,20 @@ impl std::fmt::Display for InterruptedPreparation {
             .map(|host| format!(" (recorded host: {host})"))
             .unwrap_or_default();
         match self.recovery {
+            // Refinement 8, 16:08Z: B1 clears b<n> and its host records; K1 and
+            // later phases clear only their own run directory and keep the
+            // lineage's committed host record, which the completed builder needs.
+            Recovery::LeadClears
+                if m5_run_phase(run).is_some_and(|(phase, _)| phase == M5Phase::B1) =>
+            {
+                write!(
+                    f,
+                    "{run} {state}{recorded}: have the lead clear {run} and its host records, then rerun the preparation"
+                )
+            }
             Recovery::LeadClears => write!(
                 f,
-                "{run} {state}{recorded}: have the lead clear {run} and its host records, then rerun the preparation"
+                "{run} {state}{recorded}: have the lead clear {run} only, keeping the lineage's committed host record, then rerun the preparation"
             ),
             Recovery::SignedResume => write!(
                 f,
@@ -758,13 +769,13 @@ fn read_host_record(path: &Path, lineage: u64) -> ResultBox<Option<String>> {
     // but a regular file is an error, never "absent".
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(store_io(path)(error).into()),
         Ok(metadata) if !metadata.file_type().is_file() => {
             return Err(format!("{} is a link or not a regular file", path.display()).into());
         }
         Ok(_) => {}
     }
-    let record: Record = strict_json(&fs::read(path)?)?;
+    let record: Record = strict_json(&fs::read(path).map_err(store_io(path))?)?;
     if record.schema != PREPARE_HOST_SCHEMA
         || record.run_id != format!("{M5_NAMESPACE}/{}", m5_run_id(M5Phase::B1, lineage))
         || record.host.trim().is_empty()
@@ -784,9 +795,13 @@ fn recorded_prepare_host(root: &Path, lineage: u64) -> ResultBox<Option<String>>
 fn sync_directory_and_parent(directory: &Path) -> ResultBox<()> {
     #[cfg(unix)]
     {
-        fs::File::open(directory)?.sync_all()?;
+        fs::File::open(directory)
+            .and_then(|handle| handle.sync_all())
+            .map_err(store_io(directory))?;
         if let Some(parent) = directory.parent() {
-            fs::File::open(parent)?.sync_all()?;
+            fs::File::open(parent)
+                .and_then(|handle| handle.sync_all())
+                .map_err(store_io(parent))?;
         }
     }
     #[cfg(not(unix))]
@@ -816,12 +831,13 @@ pub(super) fn stage_exclusive(
         let path = directory.join(name);
         match fs::File::create_new(&path) {
             Ok(mut file) => {
-                std::io::Write::write_all(&mut file, bytes)?;
-                file.sync_all()?;
+                std::io::Write::write_all(&mut file, bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(store_io(&path))?;
                 return Ok(path);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(store_io(&path)(error).into()),
         }
     }
     Err("no free staging name for the preparation host record".into())
@@ -839,23 +855,24 @@ fn prepare_host_bytes(lineage: u64, host: &str) -> ResultBox<Vec<u8>> {
 pub(super) fn write_provisional_host(root: &Path, lineage: u64, host: &str) -> ResultBox<()> {
     let path = provisional_host_path(root, lineage);
     let directory = path.parent().ok_or("invalid preparation host path")?;
-    fs::create_dir_all(directory)?;
+    fs::create_dir_all(directory).map_err(store_io(directory))?;
     let stage = stage_exclusive(
         directory,
         stage_names("prepare-host"),
         &prepare_host_bytes(lineage, host)?,
     )?;
-    fs::rename(&stage, &path)?;
+    fs::rename(&stage, &path).map_err(store_io(&path))?;
     sync_directory_and_parent(directory)
 }
 
 /// Removes the launcher's own provisional record, if present; any other
 /// failure is an error.
 pub(super) fn discard_provisional_host(root: &Path, lineage: u64) -> ResultBox<()> {
-    match fs::remove_file(provisional_host_path(root, lineage)) {
+    let path = provisional_host_path(root, lineage);
+    match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(store_io(&path)(error).into()),
     }
 }
 
@@ -866,14 +883,14 @@ pub(super) fn discard_provisional_host(root: &Path, lineage: u64) -> ResultBox<(
 pub(super) fn record_prepare_host(root: &Path, lineage: u64, host: &str) -> ResultBox<String> {
     let path = prepare_host_path(root, lineage);
     let directory = path.parent().ok_or("invalid preparation host path")?;
-    fs::create_dir_all(directory)?;
+    fs::create_dir_all(directory).map_err(store_io(directory))?;
     let stage = stage_exclusive(
         directory,
         stage_names("prepare-host"),
         &prepare_host_bytes(lineage, host)?,
     )?;
     let linked = fs::hard_link(&stage, &path);
-    fs::remove_file(&stage)?;
+    fs::remove_file(&stage).map_err(store_io(&stage))?;
     match linked {
         Ok(()) => {
             sync_directory_and_parent(directory)?;
@@ -883,7 +900,7 @@ pub(super) fn record_prepare_host(root: &Path, lineage: u64, host: &str) -> Resu
             Ok(recorded_prepare_host(root, lineage)?
                 .ok_or("the preparation host record vanished")?)
         }
-        Err(error) => Err(error.into()),
+        Err(error) => Err(store_io(&path)(error).into()),
     }
 }
 
@@ -903,13 +920,16 @@ pub(super) fn lock_preparation(root: &Path, lineage: u64) -> ResultBox<fs::File>
         .write(true)
         .create(true)
         .truncate(false)
-        .open(lineage_lock_path(root, lineage))?;
+        .open(lineage_lock_path(root, lineage))
+        .map_err(store_io(&lineage_lock_path(root, lineage)))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(fs::TryLockError::WouldBlock) => {
             Err("another launch of this lineage is running".into())
         }
-        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+        Err(fs::TryLockError::Error(error)) => {
+            Err(store_io(&lineage_lock_path(root, lineage))(error).into())
+        }
     }
 }
 
@@ -1141,7 +1161,14 @@ pub(super) fn execute(
 /// A store read on an M5 path: a failure is the driver's typed store I/O error,
 /// which `execute` turns into a refusal naming the lineage and the recovery.
 fn store_read(path: &Path) -> Result<Vec<u8>, TrainingDriverError> {
-    fs::read(path).map_err(|error| TrainingDriverError::Io(format!("{}: {error}", path.display())))
+    fs::read(path).map_err(store_io(path))
+}
+
+/// Round 14 finding 1: any lineage-store I/O failure (the lock, host records,
+/// staging, syncs, run files) becomes the driver's typed store error at its
+/// source, so `execute` names the lineage and the phase's recovery.
+fn store_io(path: &Path) -> impl Fn(std::io::Error) -> TrainingDriverError + '_ {
+    move |error| TrainingDriverError::Io(format!("{}: {error}", path.display()))
 }
 
 /// Refinement 6, plan: takes the lineage lock, then runs every check that can
