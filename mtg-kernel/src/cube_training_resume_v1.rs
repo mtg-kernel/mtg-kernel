@@ -1,9 +1,9 @@
 use super::{
-    check_sampled_commit, check_stop_ledger, index_from_update_path, invalid, json_bytes,
-    publish_bytes, publish_fresh_bytes, published_update_indices, read_commit, read_json,
-    record_process_death, replace_bytes, run_samples_pilot_path, sha256_hex, stop_paths,
-    sync_directory, update_directories, update_name, HostLossPolicy, RunConfig, StopRecord,
-    TrainingDriverError,
+    check_sampled_commit, check_stop_ledger, damaged, index_from_update_path, invalid, json_bytes,
+    proof_mismatch, proof_unneeded, publish_bytes, publish_fresh_bytes, published_update_indices,
+    read_commit, read_json, record_process_death, replace_bytes, run_samples_pilot_path,
+    sha256_hex, stop_paths, sync_directory, update_directories, update_name, HostLossPolicy,
+    RunConfig, StopRecord, TrainingDriverError,
 };
 #[path = "cube_training_manifest_v1.rs"]
 mod manifest;
@@ -93,14 +93,16 @@ impl ResumeAuthorization {
         let manifest = fs::read(&self.manifest)?;
         let digest = sha256_hex(&manifest);
         if digest != self.manifest_sha256 {
-            return Err(invalid("resume manifest sha256 differs from the D0.3b pin"));
+            return Err(proof_mismatch(
+                "resume manifest sha256 differs from the D0.3b pin",
+            ));
         }
         let entry = read_resume_entry(&manifest, self.entry_seq, records)?;
         if let Some(previous) = previous {
             if entry.start < previous.manifest_len
                 || sha256_hex(&manifest[..previous.manifest_len]) != previous.manifest_sha256
             {
-                return Err(invalid(
+                return Err(proof_mismatch(
                     "resume needs a new entry in the append-only manifest",
                 ));
             }
@@ -113,7 +115,7 @@ impl ResumeAuthorization {
             || entry.resume.last_published_update != next_batch.saturating_sub(1)
             || entry.resume.resume_batch != next_batch
         {
-            return Err(invalid(
+            return Err(proof_mismatch(
                 "resume entry differs from the run or next untouched batch",
             ));
         }
@@ -168,7 +170,9 @@ pub(super) fn check_resume(
     let pending = update_directories(&root.join("pending"))?;
     if !marker.try_exists()? && pending.is_empty() {
         if config.resume.is_some() {
-            return Err(invalid("resume entry supplied without an unrecorded exit"));
+            return Err(proof_unneeded(
+                "resume entry supplied without an unrecorded exit",
+            ));
         }
         return Ok(None);
     }
@@ -221,7 +225,7 @@ pub(super) fn check_resume(
             // L3 replays only uncommitted work: a commit.json that fails validation
             // is damage, never an interrupted batch (L3 publishes it atomically).
             if saved_policy_replays(root)? && path.join("commit.json").try_exists()? {
-                return Err(invalid(
+                return Err(damaged(
                     "an unfinished batch holds a damaged commit.json; replay refused",
                 ));
             }
@@ -255,7 +259,7 @@ pub(super) fn check_resume(
             if published.join("commit.json").try_exists()?
                 && fs::read(published.join("commit.json"))? != pending_commit
             {
-                return Err(invalid("pending and published commits differ"));
+                return Err(damaged("pending and published commits differ"));
             }
         }
         completed.insert(batch);
@@ -320,7 +324,7 @@ pub(super) fn check_resume(
         check_sampled_commit(sampled, commit)?;
     }
     if receipt_path(root, proof.entry_seq).try_exists()? {
-        return Err(invalid("resume entry was already used"));
+        return Err(proof_mismatch("resume entry was already used"));
     }
     let previous = if marker.try_exists()? {
         read_json::<Option<ResumeReceipt>>(&marker)?

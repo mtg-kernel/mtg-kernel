@@ -3478,7 +3478,26 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
     // later never clearing a host record.
     use m5::Binding::{Absent, OtherHost, ThisHost, Unknown};
     use m5::Recovery::{
-        AuthorizedElsewhere, DropProof, LeadClears, ResolveStore, RestoreInput, SignedResume,
+        AuthorizedElsewhere, DropProof, Inspect, LeadClears, ResolveStore, RestoreInput,
+        SignedResume, SupplyProof,
+    };
+    let supply = |run: &str| {
+        format!("have the lead supply the signed resume entry that matches {run}'s next untouched batch, then rerun; nothing is cleared")
+    };
+    let inspect = |run: &str, binding: &m5::Binding| {
+        let phase = if run.starts_with('b') {
+            "B1"
+        } else if run.starts_with("k2") {
+            "K2"
+        } else {
+            "K1"
+        };
+        let binding = match binding {
+            m5::Binding::Absent => "absent",
+            m5::Binding::ThisHost => "this host",
+            _ => unreachable!("only absent or this host reach the default row"),
+        };
+        format!("have the lead inspect and resolve it (phase {phase} {run}, binding {binding}), then rerun {run}; nothing is cleared")
     };
     let drop_proof =
         |run: &str| format!("rerun {run} without the resume entry; nothing is cleared");
@@ -3522,6 +3541,8 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
             ResolveStore,
             RestoreInput,
             DropProof,
+            SupplyProof,
+            Inspect,
         ] {
             for binding in [Absent, ThisHost, OtherHost("host-x".to_owned()), Unknown] {
                 let advice = match (&binding, kind) {
@@ -3531,6 +3552,8 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
                     (_, ResolveStore) => resolve(run),
                     (_, RestoreInput) => restore(run),
                     (_, DropProof) => drop_proof(run),
+                    (_, SupplyProof) => supply(run),
+                    (_, Inspect) => inspect(run, &binding),
                     (_, LeadClears) if !later => b1_clears(b),
                     (_, SignedResume) if !later => b1_resume(b),
                     (ThisHost, LeadClears) => later_clears(run),
@@ -3541,7 +3564,7 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
             }
         }
     }
-    assert_eq!(expected.len(), 120);
+    assert_eq!(expected.len(), 160);
     for (run, kind, binding, advice) in &expected {
         let row = format!("{run} {kind:?} {binding:?}");
         assert_eq!(
@@ -4150,5 +4173,105 @@ fn m5_damaged_stored_checkpoint_is_typed_damage() {
         message.contains("damaged or inconsistent store state"),
         "{message}"
     );
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_a_wrong_batch_resume_entry_asks_for_the_matching_entry() {
+    // Round 24 finding 2 (by type): a resume entry for another batch on an
+    // intact interrupted B1 is a proof mismatch: supply the matching signed
+    // entry; nothing is cleared, and no damage advice.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let repo = root.0.join("records");
+    fs::create_dir_all(&repo).unwrap();
+    fixture_git(&repo, &["init", "-q", "-b", "lead"]);
+    let relative = "LANES/lead/reviews/cube-briefs-20261122/decl-20261124/d11/M5-MANIFEST.md";
+    let path = repo.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut manifest = fs::read_to_string(spec["manifest"]["path"].as_str().unwrap()).unwrap();
+    append_entry(
+        &mut manifest,
+        6,
+        "training_run",
+        json!({"run_id":"m5-train/b1","tripwire":prepared["tripwire"],
+            "files":{"run.json":prepared["run_json_sha256"]}}),
+    );
+    append_entry(
+        &mut manifest,
+        7,
+        "resume",
+        json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":1}),
+    );
+    fs::write(&path, &manifest).unwrap();
+    fixture_git(&repo, &["add", "--", relative]);
+    fixture_git(
+        &repo,
+        &["commit", "-qm", "Pin b1 and a resume for another batch"],
+    );
+    write_host_sidecar(path.parent().unwrap(), 7, "host-a", true);
+    let mut spec = spec.clone();
+    spec["manifest"] = pinned(&path);
+    spec["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    fs::write(root.0.join("b1/runner-active.json"), b"null\n").unwrap();
+    let resume_args = Args::parse(&[
+        "m5-run".into(),
+        root.0.display().to_string(),
+        "b1".into(),
+        root.0.join("m5-inputs").display().to_string(),
+        "--threads".into(),
+        "1".into(),
+        "--resume-entry".into(),
+        "7".into(),
+        "--records-repository".into(),
+        repo.display().to_string(),
+    ])
+    .unwrap();
+    let error = m5_launch(&resume_args, &spec).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::SupplyProof,
+        "{message}"
+    );
+    assert!(
+        message.contains("matches b1's next untouched batch"),
+        "{message}"
+    );
+    assert!(!message.contains("have the lead clear"), "{message}");
+    assert!(root.0.join("b1/runner-active.json").is_file());
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_an_unclassified_driver_error_gets_the_default_row() {
+    // Refinement 8, safe default: a driver error of no damage or proof type
+    // (here P1's D9PilotConfig is not canonical compact JSON) names the error,
+    // the phase and the binding, and clears nothing.
+    let root = Scratch::new();
+    let (args, mut spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let path = PathBuf::from(spec["pilot_config"]["path"].as_str().unwrap());
+    let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    spec["pilot_config"] = write_pin(
+        &root.0,
+        "p1-config-pretty.json",
+        &serde_json::to_vec_pretty(&value).unwrap(),
+    );
+    let error = m5_launch(&args, &spec).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::Inspect,
+        "{message}"
+    );
+    assert!(message.contains("not canonical compact JSON"), "{message}");
+    assert!(message.contains("phase B1 b1, binding absent"), "{message}");
+    assert!(message.contains("nothing is cleared"), "{message}");
     m5_set_host(None);
 }

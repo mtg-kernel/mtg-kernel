@@ -70,6 +70,16 @@ pub enum TrainingDriverError {
     Io(String),
     Pod(PodRunnerError),
     Invalid(String),
+    /// Refinement 8 (classify by type): store damage, a truncated or
+    /// unparseable store file, or bytes that differ from their pin, digest,
+    /// commit or canonical form. It displays as `Invalid` does.
+    Damaged(String),
+    /// A resume proof that does not match the run (an entry for another batch,
+    /// a used or stale one). It displays as `Invalid` does.
+    ProofMismatch(String),
+    /// A resume proof given to a run that needs none. It displays as `Invalid`
+    /// does.
+    ProofUnneeded(String),
     Update(String),
     StoppedWithoutResolution,
     StoppedRequiresRestart,
@@ -83,7 +93,12 @@ impl fmt::Display for TrainingDriverError {
         match self {
             Self::Io(message) => write!(f, "training store I/O error: {message}"),
             Self::Pod(error) => write!(f, "{error}"),
-            Self::Invalid(message) => write!(f, "invalid training configuration: {message}"),
+            Self::Invalid(message)
+            | Self::Damaged(message)
+            | Self::ProofMismatch(message)
+            | Self::ProofUnneeded(message) => {
+                write!(f, "invalid training configuration: {message}")
+            }
             Self::Update(message) => write!(f, "update failed closed: {message}"),
             Self::StoppedWithoutResolution => {
                 write!(f, "the stop ledger has no resolution record")
@@ -132,6 +147,27 @@ fn io_error(error: impl fmt::Display) -> TrainingDriverError {
 
 fn invalid(error: impl Into<String>) -> TrainingDriverError {
     TrainingDriverError::Invalid(error.into())
+}
+
+fn damaged(error: impl Into<String>) -> TrainingDriverError {
+    TrainingDriverError::Damaged(error.into())
+}
+
+fn proof_mismatch(error: impl Into<String>) -> TrainingDriverError {
+    TrainingDriverError::ProofMismatch(error.into())
+}
+
+fn proof_unneeded(error: impl Into<String>) -> TrainingDriverError {
+    TrainingDriverError::ProofUnneeded(error.into())
+}
+
+/// A parse failure of a store file is damage (refinement 8, by type); any
+/// other error is unchanged.
+fn as_damage(error: TrainingDriverError) -> TrainingDriverError {
+    match error {
+        TrainingDriverError::Invalid(message) => TrainingDriverError::Damaged(message),
+        other => other,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -887,8 +923,8 @@ pub fn load_checkpoint_read_only_bytes_v1(
     bytes: &[u8],
     table: &CubeTableV1,
 ) -> Result<LoadedCheckpointV1, TrainingDriverError> {
-    let checkpoint: Checkpoint = m5::strict_from_slice(bytes)?;
-    checkpoint.validate()?;
+    let checkpoint: Checkpoint = m5::strict_from_slice(bytes).map_err(as_damage)?;
+    checkpoint.validate().map_err(as_damage)?;
     if checkpoint.card_index_sha256.as_deref() != Some(table.index_pin()) {
         return Err(invalid(
             "checkpoint card index pin differs from the supplied table",
@@ -1396,18 +1432,18 @@ fn verified_league(
     let mut verified = Vec::new();
     for entry in league {
         let bytes = fs::read(builder_root.join(&entry.path))?;
-        let snapshot: Checkpoint = m5::strict_from_slice(&bytes)?;
-        snapshot.validate()?;
+        let snapshot: Checkpoint = m5::strict_from_slice(&bytes).map_err(as_damage)?;
+        snapshot.validate().map_err(as_damage)?;
         // Round 23 (audit #11): exactly the canonical writer's bytes, so a valid
         // prefix (say, without its final LF) is refused rather than copied.
         if bytes != json_bytes(&snapshot)? {
-            return Err(invalid(format!(
+            return Err(damaged(format!(
                 "league snapshot {} differs from its canonical bytes",
                 entry.path
             )));
         }
         if snapshot.state_sha256 != entry.pin {
-            return Err(invalid(format!(
+            return Err(damaged(format!(
                 "league snapshot {} differs from its pin",
                 entry.path
             )));
@@ -1415,9 +1451,9 @@ fn verified_league(
         if let Some(batch) = entry.update.checked_sub(1) {
             let update = builder_root.join("updates").join(update_name(batch));
             let commit = read_commit(&update, batch, true, host)?
-                .ok_or_else(|| invalid("a league snapshot's update has no valid commit"))?;
+                .ok_or_else(|| damaged("a league snapshot's update has no valid commit"))?;
             if commit.files.get("league.json") != Some(&sha256_hex(&bytes)) {
-                return Err(invalid(format!(
+                return Err(damaged(format!(
                     "league snapshot {} differs from its committed bytes",
                     entry.path
                 )));
@@ -1482,7 +1518,7 @@ fn json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, TrainingDriverError> {
 
 /// Refinement 6: every driver JSON read refuses duplicate member names.
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, TrainingDriverError> {
-    m5::strict_from_slice(&fs::read(path)?)
+    m5::strict_from_slice(&fs::read(path)?).map_err(as_damage)
 }
 
 /// The first ledger record that does not parse (a torn write, repaired by
@@ -1647,7 +1683,7 @@ fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), Trai
         || record.batch_index != update
         || commit.files.get("stop.json") != Some(&digest)
     {
-        return Err(invalid("published stop differs from commit.json"));
+        return Err(damaged("published stop differs from commit.json"));
     }
     let paths = stop_paths(root)?;
     let target = match ledger_path_for_kind(root, &record)? {
@@ -1665,7 +1701,7 @@ fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), Trai
         path
     };
     if sha256_hex(&fs::read(target)?) != digest {
-        return Err(invalid("stop ledger copy differs from commit.json"));
+        return Err(damaged("stop ledger copy differs from commit.json"));
     }
     Ok(())
 }
@@ -1874,7 +1910,7 @@ fn restore_update_pilot_path(
     refuse_host_text("pilot_path.json", &bytes, host)?;
     let commit: CommitManifest = read_json(&update_dir.join("commit.json"))?;
     if commit.files.get("pilot_path.json") != Some(&sha256_hex(&bytes)) {
-        return Err(invalid(
+        return Err(damaged(
             "published pilot_path.json differs from commit.json",
         ));
     }
@@ -1992,10 +2028,10 @@ fn published_update_indices(
     let sampled = run_samples_pilot_path(root)?;
     for (position, (index, path)) in entries.iter().enumerate() {
         if *index != position as u64 {
-            return Err(invalid("published updates are not contiguous from zero"));
+            return Err(damaged("published updates are not contiguous from zero"));
         }
         let commit = read_commit(path, *index, position + 1 < entries.len(), host)?
-            .ok_or_else(|| invalid("published update has an invalid commit"))?;
+            .ok_or_else(|| damaged("published update has an invalid commit"))?;
         check_sampled_commit(sampled, &commit)?;
     }
     Ok(entries.into_iter().map(|(index, _)| index).collect())
@@ -2098,7 +2134,7 @@ fn restore_update_league_snapshot(root: &Path, update: &Path) -> Result<(), Trai
     let bytes = fs::read(snapshot)?;
     let commit: CommitManifest = read_json(&update.join("commit.json"))?;
     if commit.files.get("league.json") != Some(&sha256_hex(&bytes)) {
-        return Err(invalid("staged league snapshot differs from commit.json"));
+        return Err(damaged("staged league snapshot differs from commit.json"));
     }
     let checkpoint: Checkpoint = m5::strict_from_slice(&bytes)?;
     checkpoint.validate()?;
@@ -2689,7 +2725,7 @@ impl TrainingDriver {
                 let stored_initial: Checkpoint = read_json(&initial_path)?;
                 stored_initial.validate()?;
                 if stored_initial.state_sha256 != expected_initial.state_sha256 {
-                    return Err(invalid(
+                    return Err(damaged(
                         "stored initial checkpoint differs from expected canonical checkpoint 0",
                     ));
                 }
@@ -2951,7 +2987,7 @@ impl TrainingDriver {
                 || receipt.segment != checkpoint.segment
                 || receipt.head_updates != checkpoint.head_updates
             {
-                return Err(invalid(
+                return Err(damaged(
                     "checkpoint differs from its published update receipt",
                 ));
             }
@@ -3499,7 +3535,10 @@ impl TrainingDriver {
             TrainingDriverError::Update(_) => "update_failed",
             TrainingDriverError::Pod(PodRunnerError::Seat(_)) => "seat_error",
             TrainingDriverError::Io(_) => "io_error",
-            TrainingDriverError::Invalid(_) => "invalid",
+            TrainingDriverError::Invalid(_)
+            | TrainingDriverError::Damaged(_)
+            | TrainingDriverError::ProofMismatch(_)
+            | TrainingDriverError::ProofUnneeded(_) => "invalid",
             _ => "collection_failed",
         };
         let batch = pods.map_or_else(
@@ -4120,6 +4159,26 @@ mod refinement7_tests {
             "{error}"
         );
         assert_eq!(published_update_indices(&root, None).unwrap(), vec![0]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_torn_published_commit_is_damage_by_type() {
+        // Round 24 finding 1: "published update has an invalid commit" (a torn
+        // commit.json, as K1's predecessor check meets it) is the Damaged type,
+        // which the M5 launcher turns into the phase's damage advice.
+        let root = scratch("torn-commit");
+        let update = root.join("updates").join(update_name(0));
+        fs::create_dir_all(&update).unwrap();
+        write_commit_fixture(&update, br#"{"a":"x"}"#);
+        let bytes = fs::read(update.join("commit.json")).unwrap();
+        fs::write(update.join("commit.json"), &bytes[..bytes.len() / 2]).unwrap();
+        let error = unchanged(&root, || published_update_indices(&root, None)).unwrap_err();
+        assert!(
+            matches!(error, TrainingDriverError::Damaged(_)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("invalid commit"), "{error}");
         fs::remove_dir_all(&root).unwrap();
     }
 

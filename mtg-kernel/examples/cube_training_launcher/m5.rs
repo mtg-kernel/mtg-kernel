@@ -642,6 +642,12 @@ pub(super) enum Recovery {
     /// A resume entry was given to a run that needs none: rerun without it;
     /// nothing is cleared (round 24 finding 2).
     DropProof,
+    /// A resume entry that does not match the run (another batch, used or
+    /// stale): supply the matching signed entry; nothing is cleared.
+    SupplyProof,
+    /// The safe default for every other driver error: the lead inspects and
+    /// resolves it, then reruns; nothing is cleared.
+    Inspect,
 }
 
 /// Refinement 8, 17:26Z: the lineage's binding as actually observed.
@@ -708,6 +714,14 @@ pub(super) fn recovery_advice(
         (Recovery::DropProof, _) => format!(
             "rerun {requested} without the resume entry; nothing is cleared"
         ),
+        (Recovery::SupplyProof, _) => format!(
+            "have the lead supply the signed resume entry that matches {requested}'s next untouched batch, then rerun; nothing is cleared"
+        ),
+        (Recovery::Inspect, _) => format!(
+            "have the lead inspect and resolve it ({} {requested}, binding {}), then rerun {requested}; nothing is cleared",
+            phase_name(phase),
+            binding_name(binding)
+        ),
         (Recovery::LeadClears, _) if b1 => format!(
             "have the lead clear {builder} and B1's host records, then rerun the preparation"
         ),
@@ -723,6 +737,23 @@ pub(super) fn recovery_advice(
         (Recovery::LeadClears | Recovery::SignedResume, _) => format!(
             "the lineage has no committed B1 preparation: prepare {builder} first (its own refusal names its recovery), then rerun {requested}; no host record is cleared"
         ),
+    }
+}
+
+fn phase_name(phase: M5Phase) -> &'static str {
+    match phase {
+        M5Phase::B1 => "phase B1",
+        M5Phase::K1 => "phase K1",
+        M5Phase::K2 => "phase K2",
+    }
+}
+
+fn binding_name(binding: &Binding) -> String {
+    match binding {
+        Binding::Absent => "absent".to_owned(),
+        Binding::ThisHost => "this host".to_owned(),
+        Binding::OtherHost(host) => format!("other host {host}"),
+        Binding::Unknown => "unknown".to_owned(),
     }
 }
 
@@ -1404,67 +1435,6 @@ fn check_generated(path: &str, bytes: &[u8], machine: &str) -> ResultBox<()> {
     refuse_host_bytes(path, bytes, machine)
 }
 
-/// Round 22 finding 2: store damage the driver reports as `Invalid` (a
-/// truncated snapshot, a damaged pending commit) is a typed refusal with the
-/// phase's table advice and the binding as observed; the damage diagnostic is
-/// kept. Other errors pass through.
-fn damage_refusal(
-    args: &Args,
-    machine: &str,
-    error: Box<dyn std::error::Error>,
-) -> Box<dyn std::error::Error> {
-    let lineage = m5_run_phase(&args.run).map_or(1, |(_, lineage)| lineage);
-    match error.downcast_ref::<TrainingDriverError>() {
-        // Round 24 finding 2: a proof given to a run that needs none is a usage
-        // error: rerun without it; nothing is cleared.
-        Some(TrainingDriverError::Invalid(message))
-            if message.contains("resume entry supplied without an unrecorded exit") =>
-        {
-            refused(
-                &args.run,
-                &args.run,
-                None,
-                &format!("needs no resume entry ({message})"),
-                Recovery::DropProof,
-                observe_binding(&args.root, lineage, machine),
-            )
-        }
-        Some(TrainingDriverError::Invalid(message)) if is_store_damage(message) => refused(
-            &args.run,
-            &args.run,
-            None,
-            &format!("found damaged or inconsistent store state ({message})"),
-            if args.prepare {
-                Recovery::LeadClears
-            } else {
-                Recovery::SignedResume
-            },
-            observe_binding(&args.root, lineage, machine),
-        ),
-        _ => error,
-    }
-}
-
-/// Round 24 finding 2: only store damage gets damage advice: a truncated or
-/// unparseable file (the strict reader's and serde's parse errors) or a byte
-/// mismatch against a pin, digest, commit or canonical form. Any other
-/// `Invalid` (a usage or configuration error) passes through unchanged.
-fn is_store_damage(message: &str) -> bool {
-    [
-        "invalid JSON",
-        "while parsing",
-        "trailing characters",
-        "expected value",
-        "differs from",
-        "damaged",
-        "canonical bytes",
-        "digest",
-        "immutable file",
-    ]
-    .iter()
-    .any(|marker| message.contains(marker))
-}
-
 /// Run.json bytes pass the strict reader and the host scan.
 fn check_run_json(bytes: &[u8], machine: &str) -> ResultBox<()> {
     strict_json::<Value>(bytes)?;
@@ -1539,52 +1509,57 @@ fn execute_locked(
                 ),
             );
         }
-        // Round 21 finding 2: an interrupted run without proof takes the
-        // phase's signed-resume advice, with the binding as observed.
-        if matches!(
-            error.downcast_ref::<TrainingDriverError>(),
-            Some(TrainingDriverError::ResumeAuthorizationRequired)
-        ) {
-            return refused(
-                &args.run,
-                &args.run,
-                None,
-                "was interrupted (its runner marker remains)",
-                Recovery::SignedResume,
-                observe_binding(
-                    &args.root,
-                    m5_run_phase(&args.run).map_or(1, |(_, lineage)| lineage),
-                    &admitted.machine_host,
-                ),
-            );
-        }
-        let message = match error.downcast_ref::<TrainingDriverError>() {
-            Some(TrainingDriverError::Io(message)) => Some(message.clone()),
-            _ => None,
+        // Refinement 8, "classify by type, with a safe default": every driver
+        // error is classified by its variant, never its text. Damage gets the
+        // phase's damage advice; a proof mismatch asks for the matching entry or
+        // none; every other driver error gets the default row, which clears
+        // nothing. Errors that are not the driver's pass through.
+        let Some(driver_error) = error.downcast_ref::<TrainingDriverError>() else {
+            return error;
         };
-        match message {
-            // Refinement 8, 17:26Z: the binding as observed now.
-            Some(message) => refused(
-                &args.run,
-                &args.run,
-                None,
-                &format!(
+        let damage_kind = if args.prepare {
+            Recovery::LeadClears
+        } else {
+            Recovery::SignedResume
+        };
+        let (state, kind) = match driver_error {
+            TrainingDriverError::Io(message) => (
+                format!(
                     "hit a store I/O error on {} ({message})",
                     admitted.machine_host
                 ),
-                if args.prepare {
-                    Recovery::LeadClears
-                } else {
-                    Recovery::SignedResume
-                },
-                observe_binding(
-                    &args.root,
-                    m5_run_phase(&args.run).map_or(1, |(_, lineage)| lineage),
-                    &admitted.machine_host,
-                ),
+                damage_kind,
             ),
-            None => error,
-        }
+            TrainingDriverError::ResumeAuthorizationRequired => (
+                "was interrupted (its runner marker remains)".to_owned(),
+                Recovery::SignedResume,
+            ),
+            TrainingDriverError::Damaged(message) => (
+                format!("found damaged store state ({message})"),
+                damage_kind,
+            ),
+            TrainingDriverError::ProofMismatch(message) => (
+                format!("has a resume entry that does not match it ({message})"),
+                Recovery::SupplyProof,
+            ),
+            TrainingDriverError::ProofUnneeded(message) => (
+                format!("needs no resume entry ({message})"),
+                Recovery::DropProof,
+            ),
+            other => (format!("failed ({other})"), Recovery::Inspect),
+        };
+        refused(
+            &args.run,
+            &args.run,
+            None,
+            &state,
+            kind,
+            observe_binding(
+                &args.root,
+                m5_run_phase(&args.run).map_or(1, |(_, lineage)| lineage),
+                &admitted.machine_host,
+            ),
+        )
     })
 }
 
@@ -1757,8 +1732,7 @@ fn plan(
         let stored = store_read(&builder_config.root.join("initial/checkpoint.json"))?;
         // Round 24 finding 4: a truncated or damaged stored checkpoint is
         // typed store damage.
-        let (stored, _, _) = load_checkpoint_read_only_bytes_v1(&stored, &admitted.tables.table)
-            .map_err(|error| damage_refusal(args, machine, error.into()))?;
+        let (stored, _, _) = load_checkpoint_read_only_bytes_v1(&stored, &admitted.tables.table)?;
         if stored.state_sha256 != expected_initial {
             return Err("stored builder initial checkpoint state sha256 mismatch".into());
         }
@@ -1819,8 +1793,7 @@ fn plan(
         // Round 21 finding 1: every league snapshot K1 inherits is checked
         // against its pin and committed bytes before anything is written; store
         // damage there is a typed refusal (round 22 finding 2).
-        TrainingDriver::check_builder_league(&previous)
-            .map_err(|error| damage_refusal(args, machine, error.into()))?;
+        TrainingDriver::check_builder_league(&previous)?;
         // Refinement 8 and round 22 finding 1: K1's generated files (run.json,
         // checkpoint 0, boundary journal) are derived from the builder, opened
         // read-only (it writes nothing), and scanned before any write; apply
@@ -1833,10 +1806,8 @@ fn plan(
                 &inputs.initial_state_sha256,
             ),
             None => TrainingDriver::open(previous.clone(), rows.clone(), init),
-        }
-        .map_err(|error| damage_refusal(args, machine, error.into()))?;
-        let files = TrainingDriver::planned_pick_files(&builder, &config)
-            .map_err(|error| damage_refusal(args, machine, error.into()))?;
+        }?;
+        let files = TrainingDriver::planned_pick_files(&builder, &config)?;
         drop(builder);
         for (path, bytes) in files {
             check_generated(&path, &bytes, machine)?;
@@ -1962,7 +1933,7 @@ fn apply(
                     Ok(_) => {}
                 }
             }
-            return Err(damage_refusal(args, machine, error));
+            return Err(error);
         }
     };
     let run_id = format!("{M5_NAMESPACE}/{run}");
