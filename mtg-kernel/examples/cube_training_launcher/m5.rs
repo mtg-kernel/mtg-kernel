@@ -764,6 +764,23 @@ fn refused(
     })
 }
 
+/// Round 19: another host won the first-writer-wins commit; the refusal names
+/// the winner `record_prepare_host` returned, with no second read.
+pub(super) fn commit_race(
+    requested: &str,
+    builder_run: &str,
+    winner: String,
+) -> Box<dyn std::error::Error> {
+    refused(
+        requested,
+        builder_run,
+        None,
+        "was committed by another host",
+        Recovery::AuthorizedElsewhere,
+        Binding::OtherHost(winner),
+    )
+}
+
 /// Round 13 finding 3: after a finished preparation only the receipt write
 /// failed (its host record committed to this machine); the refusal says so.
 pub(super) fn receipt_failure(
@@ -1651,15 +1668,9 @@ fn apply(
             None => check_run_json(&run_json, machine)?,
         }
         if first_preparation {
-            if record_prepare_host(&args.root, lineage, machine)? != machine {
-                return Err(refused(
-                    run,
-                    &builder_run,
-                    None,
-                    "was committed by another host",
-                    Recovery::AuthorizedElsewhere,
-                    observe_binding(&args.root, lineage, machine),
-                ));
+            let winner = record_prepare_host(&args.root, lineage, machine)?;
+            if winner != machine {
+                return Err(commit_race(run, &builder_run, winner));
             }
             discard_provisional_host(&args.root, lineage)?;
         }

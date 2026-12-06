@@ -3709,3 +3709,21 @@ fn m5_unreadable_committed_record_gets_no_clearing_advice() {
     fs::write(&record, saved).unwrap();
     m5_set_host(None);
 }
+
+#[test]
+fn m5_commit_race_refusal_names_the_winner() {
+    // Round 19: when another host wins the first-writer-wins commit, the
+    // refusal names the winner record_prepare_host returned (no second read
+    // that a transient error could turn into ResolveStore).
+    let error = m5::commit_race("b1", "b1", "host-z".to_owned());
+    assert_eq!(
+        m5_refusal(error.as_ref()),
+        (m5::Recovery::AuthorizedElsewhere, Some("host-z".to_owned()))
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("the lineage's authorized host is host-z"),
+        "{message}"
+    );
+    assert!(!message.contains("clear"), "{message}");
+}
