@@ -2817,16 +2817,54 @@ fn m5_keep_pre_run_json_files(b1: &Path) {
     }
 }
 
+/// Every file under `dir` with its bytes, and every directory, by relative path.
+fn m5_tree(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+    let mut tree = std::collections::BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path
+                .strip_prefix(dir)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path.is_dir() {
+                tree.insert(name, None);
+                stack.push(path);
+            } else {
+                tree.insert(name, Some(fs::read(&path).unwrap()));
+            }
+        }
+    }
+    tree
+}
+
+fn m5_refusal(error: &(dyn std::error::Error + 'static)) -> (m5::Recovery, Option<String>) {
+    let typed = error
+        .downcast_ref::<m5::InterruptedPreparation>()
+        .unwrap_or_else(|| panic!("a typed refusal, not: {error}"));
+    (typed.recovery, typed.host.clone())
+}
+
 #[test]
-fn m5_first_preparation_recovers_from_a_crash_at_every_step() {
-    // Finding 4: every state a crash between the steps (lock, provisional record,
-    // runner.lock, run.json, host link, host commit, receipt) can leave has its
-    // action in settle_first_preparation; a retry succeeds, and so does a second.
+fn m5_first_preparation_states_follow_the_table() {
+    // Refinement 5 and the round-9 review: each write of a first preparation is a
+    // step (lock, provisional record, runner.lock, run.json, league snapshot,
+    // initial checkpoint, runner marker, driver closed, host link, host commit,
+    // receipt). A crash after any step leaves a state that either recovers
+    // automatically (twice, idempotently) or is refused, typed, naming the
+    // recovery, with B1 and the host records left exactly as they were.
+    use m5::Recovery::{AuthorizedElsewhere, LeadClears, RerunOnHost};
     for step in [
         "lock",
         "provisional",
         "runner.lock",
         "run.json",
+        "league snapshot",
+        "initial checkpoint",
+        "runner marker",
+        "driver closed",
         "host link",
         "host commit",
         "receipt",
@@ -2838,7 +2876,7 @@ fn m5_first_preparation_recovers_from_a_crash_at_every_step() {
         let b1 = root.0.join("b1");
         let committed = m5::prepare_host_path(&root.0, 1);
         let provisional = m5::provisional_host_path(&root.0, 1);
-        let marker = b1.join("runner-active.json");
+        let uncommit = || fs::rename(&committed, &provisional).unwrap();
         // Rewind the disk to a crash right after `step`.
         match step {
             "lock" => {
@@ -2847,46 +2885,85 @@ fn m5_first_preparation_recovers_from_a_crash_at_every_step() {
             }
             "provisional" => {
                 fs::remove_dir_all(&b1).unwrap();
-                fs::rename(&committed, &provisional).unwrap();
+                uncommit();
             }
             "runner.lock" => {
-                fs::rename(&committed, &provisional).unwrap();
+                uncommit();
                 m5_keep_pre_run_json_files(&b1);
             }
             "run.json" => {
-                fs::rename(&committed, &provisional).unwrap();
-                fs::write(&marker, b"null\n").unwrap();
+                uncommit();
+                fs::remove_dir_all(b1.join("initial")).unwrap();
+                fs::remove_dir_all(b1.join("league")).unwrap();
+            }
+            "league snapshot" => {
+                uncommit();
+                fs::remove_dir_all(b1.join("initial")).unwrap();
+            }
+            "initial checkpoint" | "driver closed" => uncommit(),
+            "runner marker" => {
+                uncommit();
+                fs::write(b1.join("runner-active.json"), b"null\n").unwrap();
             }
             "host link" => {
                 fs::copy(&committed, &provisional).unwrap();
-                fs::write(&marker, b"null\n").unwrap();
             }
-            "host commit" => fs::write(&marker, b"null\n").unwrap(),
             _ => {}
         }
-        // Before run.json nothing binds, so another host may prepare; afterwards
-        // only the recorded host may, and another host is refused.
-        let retry_host = if matches!(step, "lock" | "provisional" | "runner.lock") {
+        let expected: Option<(m5::Recovery, &str)> = match step {
+            "lock" | "provisional" => None,
+            "runner.lock" | "run.json" | "league snapshot" | "runner marker" => {
+                Some((LeadClears, "host-a"))
+            }
+            _ => None,
+        };
+        if let Some((recovery, recorded)) = expected {
+            // Refused on every host, every time, and nothing changes.
+            let before = (m5_tree(&b1), fs::read(&provisional).unwrap());
+            for host in ["host-a", "host-b", "host-a"] {
+                m5_set_host(Some(host));
+                let error = m5_launch(&args, &spec).unwrap_err();
+                assert_eq!(
+                    m5_refusal(error.as_ref()),
+                    (recovery, Some(recorded.to_owned())),
+                    "{step} on {host}"
+                );
+                assert!(
+                    error.to_string().contains("have the lead clear b1"),
+                    "{step}"
+                );
+                assert_eq!(
+                    (m5_tree(&b1), fs::read(&provisional).unwrap()),
+                    before,
+                    "{step} on {host}"
+                );
+                assert!(!committed.exists(), "{step}");
+            }
+            continue;
+        }
+        // Before B1 exists nothing binds, so any host prepares; afterwards only
+        // the recorded host, and another host gets a typed refusal.
+        let retry_host = if matches!(step, "lock" | "provisional") {
             "host-b"
         } else {
-            "host-a"
-        };
-        if retry_host == "host-a" {
             m5_set_host(Some("host-b"));
             let error = m5_launch(&args, &spec).unwrap_err();
-            if step == "run.json" {
-                let typed = error
-                    .downcast_ref::<m5::InterruptedPreparation>()
-                    .expect("a typed recovery message");
-                assert_eq!(typed.host.as_deref(), Some("host-a"));
-                assert!(provisional.is_file() && !committed.exists());
-            } else {
-                assert!(
-                    error.to_string().contains("authorized host"),
-                    "{step}: {error}"
-                );
-            }
-        }
+            let uncommitted = matches!(step, "initial checkpoint" | "driver closed");
+            assert_eq!(
+                m5_refusal(error.as_ref()),
+                (
+                    if uncommitted {
+                        RerunOnHost
+                    } else {
+                        AuthorizedElsewhere
+                    },
+                    Some("host-a".to_owned())
+                ),
+                "{step}"
+            );
+            assert_eq!(provisional.exists(), uncommitted || step == "host link");
+            "host-a"
+        };
         m5_set_host(Some(retry_host));
         for attempt in ["retry", "second retry"] {
             let again = m5_launch(&args, &spec)
@@ -2907,6 +2984,7 @@ fn m5_first_preparation_recovers_from_a_crash_at_every_step() {
                 "{step} {attempt}"
             );
             assert!(!provisional.exists(), "{step} {attempt}");
+            assert!(!b1.join("runner-active.json").exists(), "{step} {attempt}");
         }
     }
     m5_set_host(None);
@@ -2914,9 +2992,9 @@ fn m5_first_preparation_recovers_from_a_crash_at_every_step() {
 
 #[test]
 fn m5_lineage_lock_comes_first_and_a_racer_never_takes_the_record() {
-    // Finding 1: B cannot validate while A holds the lineage lock; after A
-    // publishes run.json and crashes, B finds A's provisional record under the
-    // lock and refuses with the typed message instead of replacing it.
+    // Round 9 finding 1: B cannot validate while A holds the lineage lock; after
+    // A publishes B1 and crashes before its commit, B finds A's provisional
+    // record under the lock and refuses, typed, instead of replacing it.
     let root = Scratch::new();
     let (args, spec) = m5_fixture(&root.0);
     m5_set_host(Some("host-a"));
@@ -2924,7 +3002,6 @@ fn m5_lineage_lock_comes_first_and_a_racer_never_takes_the_record() {
     let committed = m5::prepare_host_path(&root.0, 1);
     let provisional = m5::provisional_host_path(&root.0, 1);
     fs::rename(&committed, &provisional).unwrap();
-    fs::write(root.0.join("b1/runner-active.json"), b"null\n").unwrap();
     let recorded = fs::read(&provisional).unwrap();
 
     let held = m5::lock_preparation(&root.0, 1).unwrap();
@@ -2936,13 +3013,183 @@ fn m5_lineage_lock_comes_first_and_a_racer_never_takes_the_record() {
     drop(held);
 
     let error = m5_launch(&args, &spec).unwrap_err();
-    let typed = error
-        .downcast_ref::<m5::InterruptedPreparation>()
-        .expect("a typed recovery message");
-    assert_eq!(typed.host.as_deref(), Some("host-a"));
+    assert_eq!(
+        m5_refusal(error.as_ref()),
+        (m5::Recovery::RerunOnHost, Some("host-a".to_owned()))
+    );
     assert_eq!(fs::read(&provisional).unwrap(), recorded);
     assert!(!committed.exists());
     m5_set_host(None);
+}
+
+#[test]
+fn m5_recovery_never_deletes_what_b1_holds() {
+    // Round 10 finding 1: settlement never deletes B1. Unknown content, or start
+    // files with no run.json, are refused, typed, for a B1 preparation and for
+    // K1 alike, and left exactly as they were.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let b1 = root.0.join("b1");
+    fs::create_dir_all(&b1).unwrap();
+    fs::write(b1.join("notes.txt"), b"lead notes").unwrap();
+    let k1 = m5_args(&root.0, "m5-prepare", "k1");
+    for args in [&args, &k1, &args] {
+        let error = m5_launch(args, &spec).unwrap_err();
+        assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::LeadClears);
+        assert!(error.to_string().contains("notes.txt"), "{error}");
+        assert_eq!(fs::read(b1.join("notes.txt")).unwrap(), b"lead notes");
+    }
+    assert!(!m5::provisional_host_path(&root.0, 1).exists());
+    assert!(!m5::prepare_host_path(&root.0, 1).exists());
+    // Start files with no run.json (a crash after runner.lock) stay too.
+    fs::remove_file(b1.join("notes.txt")).unwrap();
+    for name in ["pending", "updates"] {
+        fs::create_dir(b1.join(name)).unwrap();
+    }
+    fs::write(b1.join("runner.lock"), b"").unwrap();
+    let before = m5_tree(&b1);
+    let error = m5_launch(&args, &spec).unwrap_err();
+    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::LeadClears);
+    assert!(error.to_string().contains("has no run.json"), "{error}");
+    assert_eq!(m5_tree(&b1), before);
+}
+
+#[test]
+fn m5_runner_markers_survive_and_refusals_come_before_writes() {
+    // Round 10 finding 2: a runner marker is never removed. A prepare carrying
+    // the training manifest is refused before anything is written; a marker on
+    // a committed B1 needs a signed resume; an unreadable directory is an error,
+    // never "empty".
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let prepared = m5_launch(&args, &spec).unwrap().pop().unwrap();
+    let b1 = root.0.join("b1");
+    let marker = b1.join("runner-active.json");
+    fs::write(&marker, b"null\n").unwrap();
+    let before = m5_tree(&b1);
+    // The training manifest (with b1's entry) is refused by prepare, typed by
+    // the marker check or by the prefix check, and the marker stays.
+    let mut training = spec.clone();
+    let mut manifest = fs::read_to_string(spec["manifest"]["path"].as_str().unwrap()).unwrap();
+    append_entry(
+        &mut manifest,
+        6,
+        "training_run",
+        json!({"run_id":"m5-train/b1","tripwire":prepared["tripwire"],
+            "files":{"run.json":prepared["run_json_sha256"]}}),
+    );
+    m5_use_manifest(&root.0, &mut training, &manifest);
+    training["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    for inputs in [&training, &spec] {
+        let error = m5_launch(&args, inputs).unwrap_err();
+        assert_eq!(
+            m5_refusal(error.as_ref()),
+            (m5::Recovery::SignedResume, Some("host-a".to_owned()))
+        );
+        assert_eq!(m5_tree(&b1), before);
+    }
+    // A refusal after settlement writes nothing either: an uncommitted B1 with a
+    // wrong prefix keeps its provisional record uncommitted.
+    fs::remove_file(&marker).unwrap();
+    let committed = m5::prepare_host_path(&root.0, 1);
+    let provisional = m5::provisional_host_path(&root.0, 1);
+    fs::rename(&committed, &provisional).unwrap();
+    let mut wrong_prefix = spec.clone();
+    wrong_prefix["manifest_prefix_sha256"] = json!("0".repeat(64));
+    assert!(m5_launch(&args, &wrong_prefix)
+        .unwrap_err()
+        .to_string()
+        .contains("exact manifest prefix"));
+    assert!(provisional.is_file() && !committed.exists());
+    // A directory that cannot be read is an error, never empty.
+    fs::rename(&provisional, &committed).unwrap();
+    fs::remove_dir(b1.join("updates")).unwrap();
+    dangling_directory_link(&b1.join("updates"));
+    assert!(m5_launch(&args, &spec).is_err());
+    assert!(fs::symlink_metadata(b1.join("updates")).is_ok());
+    remove_directory_link(&b1.join("updates"));
+    fs::create_dir(b1.join("updates")).unwrap();
+    assert_eq!(
+        m5_launch(&args, &spec).unwrap().pop().unwrap()["run_json_sha256"],
+        prepared["run_json_sha256"]
+    );
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_duplicate_json_members_are_refused_and_raw_text_is_scanned() {
+    // Round 10 finding 3: a later duplicate member cannot hide an earlier value.
+    m5_set_host(Some("host-q7"));
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let with_authorization = |bytes: &[u8]| {
+        let mut census = spec.clone();
+        let path = PathBuf::from(census["baseline"]["authorization"].as_str().unwrap());
+        fs::write(&path, bytes).unwrap();
+        census["baseline"]["pin"]["authorization_sha256"] = pinned(&path)["sha256"].clone();
+        let manifest = m5_manifest(&census, json!({}), &state);
+        m5_use_manifest(&root.0, &mut census, &manifest);
+        m5_launch(&args, &census).unwrap_err().to_string()
+    };
+    let error = with_authorization(br#"{"memo":"host-q7","memo":"ok"}"#);
+    assert!(
+        error.contains("names this run's host") || error.contains("duplicate"),
+        "{error}"
+    );
+    let error = with_authorization(br#"{"memo":"a","memo":"b"}"#);
+    assert!(error.contains("duplicate JSON member"), "{error}");
+    // The inputs file itself refuses duplicates.
+    let text = spec.to_string();
+    let doubled = text.replacen('{', r#"{"card_index_sha256":"x","#, 1);
+    fs::write(&args.inputs, doubled).unwrap();
+    let mut receipts = Vec::new();
+    let error = m5::launch(&args, &Fixture, |receipt| {
+        receipts.push(receipt);
+        Ok(())
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("duplicate JSON member"), "{error}");
+    assert!(!root.0.join("b1").exists());
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_each_file_has_one_digest_and_every_role_an_input() {
+    // Round 10 finding 4: P1's config is bound only by config_sha256, D11's
+    // documents have no input and so no role, and the build entry's files map
+    // repeats build_record_sha256 exactly.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let manifest = m5_manifest(&spec, json!({}), &state);
+    let verify = |text: &str| {
+        mtg_kernel::cube_training_driver_v1::verify_m5_manifest_bytes(text.as_bytes())
+            .err()
+            .map(|error| error.to_string())
+    };
+    assert_eq!(verify(&manifest), None);
+    let other = "ab".repeat(32);
+    let pilot = m5_rebuilt(&manifest, 4, |entry| {
+        entry["files"] = json!({"pilot_config": other});
+    });
+    assert!(verify(&pilot).unwrap().contains("fixed roles"));
+    for role in ["d11", "m4_interfaces"] {
+        let d11 = m5_rebuilt(&manifest, 1, |entry| {
+            entry["files"] = json!({role: other});
+        });
+        assert!(verify(&d11).unwrap().contains("fixed roles"), "{role}");
+    }
+    let build = m5_rebuilt(&manifest, 2, |entry| {
+        entry["files"] = json!({"build_record": other});
+    });
+    assert!(verify(&build).unwrap().contains("pins its record once"));
+    let missing = m5_rebuilt(&manifest, 2, |entry| {
+        entry["files"] = json!({});
+    });
+    assert!(verify(&missing).unwrap().contains("pins its record once"));
 }
 
 #[test]

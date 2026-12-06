@@ -161,21 +161,37 @@ struct TablePins<'a> {
     host: Option<&'a str>,
 }
 
-/// Refinement 4: refuses `bytes` that contain `host`, compared case-insensitively.
-/// Checks are made on decoded values: JSON bytes are parsed and every key and
-/// string value is checked, so an escape such as `\u0068` cannot hide a name;
-/// any other bytes are checked as decoded text.
+/// Refinement 5: parses JSON that refuses duplicate member names anywhere.
+fn strict_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> ResultBox<T> {
+    Ok(serde_json::from_value(
+        mtg_kernel::cube_training_driver_v1::m5_strict_json(bytes)?,
+    )?)
+}
+
+/// Refinements 4 and 5: refuses `bytes` that contain `host`, compared
+/// case-insensitively, in the raw text and, for JSON, in every decoded key and
+/// string, so neither an escape such as `\u0068` nor a duplicate member can hide
+/// a name. JSON with duplicate member names is refused outright.
 fn refuse_host_bytes(what: &str, bytes: &[u8], host: &str) -> ResultBox<()> {
+    let is_json = serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_ok();
+    let decoded = if is_json {
+        Some(
+            strict_json::<Value>(bytes)
+                .map_err(|error| format!("{what} is not strict JSON: {error}"))?,
+        )
+    } else {
+        None
+    };
     let host = host.trim().to_ascii_lowercase();
     if host.is_empty() {
         return Ok(());
     }
-    let named = match serde_json::from_slice::<Value>(bytes) {
-        Ok(value) => value_names_host(&value, &host),
-        Err(_) => String::from_utf8_lossy(bytes)
-            .to_ascii_lowercase()
-            .contains(&host),
-    };
+    let named = String::from_utf8_lossy(bytes)
+        .to_ascii_lowercase()
+        .contains(&host)
+        || decoded
+            .as_ref()
+            .is_some_and(|value| value_names_host(value, &host));
     if named {
         return Err(format!(
             "{what} names this run's host; host identity never enters hashed bytes"

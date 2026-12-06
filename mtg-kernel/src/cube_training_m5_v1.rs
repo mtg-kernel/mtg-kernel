@@ -20,15 +20,75 @@ pub const M5_PILOT_SAMPLE_DENOM: u64 = 16;
 /// D11.4 item 2: `U_K2 = 256` updates.
 pub const M5_K2_UPDATES: u64 = 256;
 /// The fixed `files` roles each M5 manifest entry kind may pin. No other key, and
-/// so no arbitrary file name, enters the pinned bytes.
+/// so no arbitrary file name, enters the pinned bytes. Refinement 5: every role
+/// names a file the launcher reads (the build record input, B1's run.json), and
+/// a file has one digest: `files.build_record` must equal `build_record_sha256`;
+/// P1's config is bound only by `config_sha256`.
 fn m5_file_roles(kind: &str) -> &'static [&'static str] {
     match kind {
-        "d11_signed" => &["d11", "m4_interfaces"],
         "m5_build" => &["build_record"],
-        "m5_pilot" => &["pilot_config"],
         "training_run" => &["run.json"],
         _ => &[],
     }
+}
+
+/// Refinement 5: JSON that refuses duplicate member names anywhere, so no
+/// value can hide behind a later one with the same name.
+pub fn m5_strict_json(bytes: &[u8]) -> Result<Value, TrainingDriverError> {
+    struct Unique(Value);
+    impl<'de> Deserialize<'de> for Unique {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+            struct Strict;
+            impl<'de> Visitor<'de> for Strict {
+                type Value = Value;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("JSON without duplicate member names")
+                }
+                fn visit_bool<E: Error>(self, value: bool) -> Result<Value, E> {
+                    Ok(value.into())
+                }
+                fn visit_i64<E: Error>(self, value: i64) -> Result<Value, E> {
+                    Ok(value.into())
+                }
+                fn visit_u64<E: Error>(self, value: u64) -> Result<Value, E> {
+                    Ok(value.into())
+                }
+                fn visit_f64<E: Error>(self, value: f64) -> Result<Value, E> {
+                    Ok(value.into())
+                }
+                fn visit_str<E: Error>(self, value: &str) -> Result<Value, E> {
+                    Ok(value.into())
+                }
+                fn visit_unit<E: Error>(self) -> Result<Value, E> {
+                    Ok(Value::Null)
+                }
+                fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Value, S::Error> {
+                    let mut values = Vec::new();
+                    while let Some(Unique(value)) = seq.next_element()? {
+                        values.push(value);
+                    }
+                    Ok(Value::Array(values))
+                }
+                fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+                    let mut values = serde_json::Map::new();
+                    while let Some((key, Unique(value))) = map.next_entry::<String, Unique>()? {
+                        if values.contains_key(&key) {
+                            return Err(M::Error::custom(format!(
+                                "duplicate JSON member name {key:?}"
+                            )));
+                        }
+                        values.insert(key, value);
+                    }
+                    Ok(Value::Object(values))
+                }
+            }
+            deserializer.deserialize_any(Strict).map(Unique)
+        }
+    }
+    serde_json::from_slice::<Unique>(bytes)
+        .map(|Unique(value)| value)
+        .map_err(|error| invalid(format!("invalid JSON: {error}")))
 }
 
 /// The common header every M5 manifest entry carries, repeated per kind because
@@ -126,7 +186,17 @@ fn canonical_m5_entry(kind: &str, entry: &Value) -> Result<String, TrainingDrive
     }
     match kind {
         "d11_signed" => render::<D11SignedEntry>(entry),
-        "m5_build" => render::<BuildEntry>(entry),
+        // One digest per file: the files map repeats build_record_sha256 exactly.
+        "m5_build" => render_checked::<BuildEntry>(entry, |build| {
+            if build.files.len() != 1
+                || build.files.get("build_record") != Some(&build.build_record_sha256)
+            {
+                return Err(invalid(
+                    "an M5 build entry pins its record once: files.build_record equals build_record_sha256",
+                ));
+            }
+            Ok(())
+        }),
         "m5_census" => render::<CensusEntry>(entry),
         "m5_pilot" => render::<PilotEntry>(entry),
         // A digest field requires its path field: note_path and note_sha256 come
@@ -210,6 +280,7 @@ pub const M4_SMOKE_UPDATES: u64 = 2;
 /// canonical compact JSON of the struct, so its sha256 is the config hash. M3 fixes
 /// the London keep offset at positive zero: bits `0x00000000`, never negative zero.
 pub fn m5_pilot_config_sha256(bytes: &[u8], pin: &PilotPin) -> Result<String, TrainingDriverError> {
+    m5_strict_json(bytes)?;
     let config: D9PilotConfig = serde_json::from_slice(bytes)
         .map_err(|error| invalid(format!("invalid D9PilotConfig: {error}")))?;
     config.validate()?;

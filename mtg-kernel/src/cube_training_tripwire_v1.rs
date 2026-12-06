@@ -188,6 +188,9 @@ impl CensusBaselinePin {
             "authorization",
         )?;
         inspect("census authorization", &authorization)?;
+        // Refinement 5: the JSON files refuse duplicate member names.
+        super::m5_strict_json(&bytes)?;
+        super::m5_strict_json(&manifest)?;
         let manifest: CensusManifest = serde_json::from_slice(&manifest)?;
         if manifest.run != self.run
             || manifest.summary_sha256 != self.summary_sha256
