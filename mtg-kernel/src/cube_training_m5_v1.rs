@@ -50,6 +50,45 @@ pub fn m5_pilot_config_sha256(bytes: &[u8], pin: &PilotPin) -> Result<String, Tr
 }
 
 impl RunConfig {
+    /// Ruling 2 (PR3): the runtime `D9PilotConfig` of checkpoint pilot `pin`,
+    /// which the driver passes to `PilotProvider::load_checkpoint`. In an M5 run
+    /// its canonical digest must be the one the binding records for that pilot:
+    /// `pilot_config_sha256` for the initial pilot, `gate_config_sha256` for the
+    /// switch's gate pilot.
+    pub fn checkpoint_pilot_config(
+        &self,
+        pin: &PilotPin,
+    ) -> Result<&D9PilotConfig, TrainingDriverError> {
+        let config = self
+            .pilot_configs
+            .iter()
+            .find(|config| &config.pin == pin)
+            .ok_or_else(|| invalid("a checkpoint pilot needs its D9PilotConfig (lead ruling 2)"))?;
+        if let Some(binding) = &self.m5 {
+            let initial = matches!(
+                &self.pilot.initial,
+                super::PilotSelection::Checkpoint { pin: initial } if initial == pin
+            );
+            let gate = self
+                .pilot
+                .switch
+                .as_ref()
+                .and_then(|switch| switch.gate.as_ref())
+                == Some(pin);
+            let digest = config.canonical_sha256()?;
+            let bound = (initial && digest == binding.pilot_config_sha256)
+                || (gate && binding.gate_config_sha256.as_deref() == Some(digest.as_str()));
+            if !bound {
+                return Err(invalid(
+                    "the D9PilotConfig differs from the digest run.json binds for its pilot",
+                ));
+            }
+        }
+        Ok(config)
+    }
+}
+
+impl RunConfig {
     /// D11.2 Gate 1 item 3: the labelled two-update uniform smoke on the frozen D15
     /// pins, in its own namespace. Every `m5-train` run refuses its weights, since
     /// their lineage holds a uniform-pilot segment.

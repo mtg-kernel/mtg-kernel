@@ -557,8 +557,9 @@ impl PilotProvider for DyingWorker {
     fn load_checkpoint(
         &self,
         pin: &PilotPin,
+        config: &D9PilotConfig,
     ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError> {
-        UniformOnlyPilotProvider.load_checkpoint(pin)
+        UniformOnlyPilotProvider.load_checkpoint(pin, config)
     }
 }
 
@@ -672,8 +673,9 @@ impl PilotProvider for Fixture {
     fn load_checkpoint(
         &self,
         pin: &PilotPin,
+        config: &D9PilotConfig,
     ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError> {
-        UniformOnlyPilotProvider.load_checkpoint(pin)
+        UniformOnlyPilotProvider.load_checkpoint(pin, config)
     }
 }
 
@@ -785,8 +787,9 @@ fn killed_launcher_refuses_reopen_without_resume() {
             fn load_checkpoint(
                 &self,
                 pin: &PilotPin,
+                config: &D9PilotConfig,
             ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError> {
-                UniformOnlyPilotProvider.load_checkpoint(pin)
+                UniformOnlyPilotProvider.load_checkpoint(pin, config)
             }
         }
         let root = PathBuf::from(root);
@@ -1018,6 +1021,16 @@ fn m5_p1() -> PilotPin {
     }
 }
 
+/// P1's pin as the spec's pinned `D9PilotConfig` names it (PR3: a certified
+/// export's real pin), else the fixture pin.
+fn m5_spec_p1(spec: &Value) -> PilotPin {
+    spec["pilot_config"]["path"]
+        .as_str()
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<D9PilotConfig>(&bytes).ok())
+        .map_or_else(m5_p1, |config| config.pin)
+}
+
 fn m5_pilot_config_bytes(pin: PilotPin, keep_offset: f32) -> Vec<u8> {
     use mtg_kernel::cube_pilot_adapter_v1::{D9DecodingMode, D9PilotConfig};
     let config =
@@ -1099,7 +1112,7 @@ fn m5_manifest_with(
         &mut manifest,
         4,
         "m5_pilot",
-        json!({"role":"p1","pin":m5_p1(),"config_sha256":spec["pilot_config"]["sha256"]}),
+        json!({"role":"p1","pin":m5_spec_p1(spec),"config_sha256":spec["pilot_config"]["sha256"]}),
     );
     let mut entry = json!({"q8":q8,"initial_state_sha256":initial_state});
     for (key, value) in sizing.as_object().unwrap() {
@@ -2196,3 +2209,7 @@ fn m5_hostname_is_in_no_pinned_or_hashed_bytes() {
     assert_eq!(record["host"], json!(machine));
     assert_eq!(record["run_id"], "m5-train/b1");
 }
+
+// PR3: the D9 learned pilot in supervised workers and its M5 wiring.
+#[path = "d9_tests.rs"]
+mod d9_tests;

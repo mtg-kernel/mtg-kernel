@@ -68,12 +68,10 @@ impl Reply {
     }
 }
 
-fn worker_loop(progress_path: &Path, interval: Duration, typed: bool) -> Fallible<()> {
-    let pilot: &dyn GamePilot = if typed {
-        &TypedUniformPilot
-    } else {
-        &UniformPilot
-    };
+/// The worker side's request lines. The supervisor owns the other end of
+/// stdin: its exit must also stop a child whose game driver is stuck in an
+/// engine call, so end of input exits this process.
+pub(super) fn stdin_lines() -> Receiver<io::Result<String>> {
     let (input, requests) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines() {
@@ -81,13 +79,22 @@ fn worker_loop(progress_path: &Path, interval: Duration, typed: bool) -> Fallibl
                 return;
             }
         }
-        // The supervisor owns the other end of stdin. Its exit must also
-        // stop a child whose game driver is stuck in an engine call.
         std::process::exit(0);
     });
+    requests
+}
+
+/// Plays each attempt request in `requests` with `pilot`, answering with one
+/// JSON reply line on `output`, and keeps the heartbeat file live.
+pub(super) fn serve(
+    progress_path: &Path,
+    interval: Duration,
+    pilot: &dyn GamePilot,
+    requests: Receiver<io::Result<String>>,
+    output: &mut dyn Write,
+) -> Fallible<()> {
     let progress = WorkerProgress::new(0);
     with_heartbeat(progress_path, &progress, interval, || {
-        let mut stdout = io::stdout().lock();
         for line in requests {
             let line = line.map_err(|error| error.to_string())?;
             let request: Request =
@@ -117,34 +124,63 @@ fn worker_loop(progress_path: &Path, interval: Duration, typed: bool) -> Fallibl
                 last_acting_seat: outcome.last_acting_seat,
                 pilot_sample: outcome.pilot_sample,
             };
-            serde_json::to_writer(&mut stdout, &reply).map_err(|error| error.to_string())?;
-            writeln!(stdout).map_err(|error| error.to_string())?;
-            stdout.flush().map_err(|error| error.to_string())?;
+            write_line(output, &reply)?;
         }
         Ok(())
     })
 }
 
-pub(super) fn run_worker(path: PathBuf, interval: Duration, typed: bool) -> Fallible<()> {
+/// Writes one JSON line and flushes it.
+pub(super) fn write_line(output: &mut dyn Write, value: &impl Serialize) -> Fallible<()> {
+    let mut line = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    line.push(b'\n');
+    output
+        .write_all(&line)
+        .and_then(|()| output.flush())
+        .map_err(|error| error.to_string())
+}
+
+/// Runs a worker body on a thread with the engine's stack.
+pub(super) fn on_worker_stack(
+    body: impl FnOnce() -> Fallible<()> + Send + 'static,
+) -> Fallible<()> {
     std::thread::Builder::new()
         .stack_size(STACK_BYTES)
-        .spawn(move || worker_loop(&path, interval, typed))
+        .spawn(body)
         .map_err(|error| error.to_string())?
         .join()
         .map_err(|_| "attempt worker panicked".to_owned())?
 }
 
-struct AttemptWorker {
-    child: Child,
-    input: ChildStdin,
-    replies: Receiver<Fallible<Reply>>,
+pub(super) fn run_worker(path: PathBuf, interval: Duration, typed: bool) -> Fallible<()> {
+    on_worker_stack(move || {
+        let pilot: &dyn GamePilot = if typed {
+            &TypedUniformPilot
+        } else {
+            &UniformPilot
+        };
+        serve(
+            &path,
+            interval,
+            pilot,
+            stdin_lines(),
+            &mut io::stdout().lock(),
+        )
+    })
+}
+
+/// A supervised attempt subprocess and its line protocol.
+pub(super) struct AttemptWorker {
+    pub(super) child: Child,
+    pub(super) input: ChildStdin,
+    /// Raw reply lines; the reader stops at the first read error.
+    pub(super) replies: Receiver<io::Result<String>>,
     directory: PathBuf,
     next_id: u64,
-    typed: bool,
 }
 
 impl AttemptWorker {
-    fn launch(limit: Duration, mut command: Command, typed: bool) -> io::Result<Self> {
+    pub(super) fn launch(limit: Duration, mut command: Command, flag: &str) -> io::Result<Self> {
         let directory = loop {
             let index = NEXT_WORKER.fetch_add(1, Ordering::Relaxed);
             let candidate =
@@ -157,7 +193,7 @@ impl AttemptWorker {
         };
         let interval = (limit / 4).clamp(Duration::from_millis(1), HEARTBEAT_INTERVAL);
         command
-            .arg(if typed { TYPED_FLAG } else { FLAG })
+            .arg(flag)
             .arg(directory.join("progress"))
             .arg(interval.as_millis().to_string())
             .stdin(Stdio::piped())
@@ -180,10 +216,8 @@ impl AttemptWorker {
         let (send, replies) = mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(output).lines() {
-                let reply = line.map_err(|error| error.to_string()).and_then(|line| {
-                    serde_json::from_str(&line).map_err(|error| error.to_string())
-                });
-                if send.send(reply).is_err() {
+                let failed = line.is_err();
+                if send.send(line).is_err() || failed {
                     break;
                 }
             }
@@ -194,8 +228,13 @@ impl AttemptWorker {
             replies,
             directory,
             next_id: 0,
-            typed,
         })
+    }
+
+    pub(super) fn send(&mut self, value: &impl Serialize) -> io::Result<()> {
+        serde_json::to_writer(&mut self.input, value)?;
+        writeln!(self.input)?;
+        self.input.flush()
     }
 
     fn play(
@@ -207,7 +246,7 @@ impl AttemptWorker {
     ) -> io::Result<AttemptOutcome> {
         let id = self.next_id;
         self.next_id += 1;
-        let request = Request {
+        self.send(&Request {
             id,
             cards: spec.decks.map(|deck| deck.card_ids()),
             seats: spec.seats,
@@ -216,18 +255,15 @@ impl AttemptWorker {
             action_seed: spec.action_seed,
             caps: *caps,
             sample_pilot_path,
-        };
-        serde_json::to_writer(&mut self.input, &request)?;
-        writeln!(self.input)?;
-        self.input.flush()?;
+        })?;
         let counter = game_decision_counter();
         let mut last_count = 0;
         let mut seen_at = Instant::now();
         let live = self.directory.join("progress.live");
         loop {
             match self.replies.recv_timeout(POLL.min(limit / 4)) {
-                Ok(reply) => {
-                    let reply = reply.map_err(io::Error::other)?;
+                Ok(line) => {
+                    let reply: Reply = serde_json::from_str(&line?).map_err(io::Error::other)?;
                     if reply.id != id {
                         return Err(io::Error::other(format!(
                             "unexpected attempt worker reply id {}",
@@ -281,8 +317,78 @@ impl Drop for AttemptWorker {
     }
 }
 
+/// Plays one attempt on the calling thread's worker in `slot`, launching one
+/// first. A watchdog end or any worker failure retires the worker. An output
+/// failure from a worker that has exited is a process death; from a live
+/// worker it is an I/O failure, as is a failed launch.
+pub(super) fn play_in_slot(
+    slot: &mut Option<AttemptWorker>,
+    launch: impl FnOnce() -> io::Result<AttemptWorker>,
+    spec: &AttemptSpec<'_>,
+    caps: &GameCaps,
+    limit: Duration,
+    sample_pilot_path: bool,
+) -> AttemptOutcome {
+    if slot.is_none() {
+        match launch() {
+            Ok(worker) => *slot = Some(worker),
+            Err(error) => {
+                return worker_failure(
+                    mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
+                    error.to_string(),
+                )
+            }
+        }
+    }
+    let result =
+        slot.as_mut()
+            .expect("started attempt worker")
+            .play(spec, caps, limit, sample_pilot_path);
+    match result {
+        Ok(outcome) => {
+            if mtg_kernel::cube_pod_runner_v1::is_watchdog_end(&outcome.end) {
+                *slot = None;
+            }
+            outcome
+        }
+        Err(error) => {
+            let mut worker = slot.take().expect("started attempt worker");
+            // EOF and broken pipes can arrive just before the child becomes
+            // waitable. Reap it and retain its OS exit code or signal.
+            let pid = worker.child.id();
+            // The attempt worker holds its pipes for its lifetime. A protocol
+            // error from a live worker is an I/O failure, not evidence of death.
+            let status = match worker.child.try_wait() {
+                Ok(None)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    worker.child.wait().map(Some)
+                }
+                status => status,
+            };
+            match status {
+                Ok(Some(status)) => worker_failure(
+                    mtg_kernel::cube_pod_runner_v1::ATTEMPT_PROCESS_DEATH,
+                    format!("pid {pid}, {status}, {error}"),
+                ),
+                Ok(None) => worker_failure(
+                    mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
+                    format!("pid {pid}: {error}"),
+                ),
+                Err(wait) => worker_failure(
+                    mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
+                    format!("pid {pid}: {error}, wait failed: {wait}"),
+                ),
+            }
+        }
+    }
+}
+
 thread_local! {
-    static WORKER: RefCell<Option<AttemptWorker>> = const { RefCell::new(None) };
+    static WORKER: RefCell<Option<(bool, AttemptWorker)>> = const { RefCell::new(None) };
 }
 
 pub(super) struct SupervisedUniformPilot {
@@ -303,90 +409,35 @@ impl SupervisedUniformPilot {
     }
 
     fn launch(&self) -> io::Result<AttemptWorker> {
+        let flag = if self.typed { TYPED_FLAG } else { FLAG };
         #[cfg(test)]
         if let Some(command) = self.worker_command {
-            return AttemptWorker::launch(self.limit, command(), self.typed);
+            return AttemptWorker::launch(self.limit, command(), flag);
         }
-        AttemptWorker::launch(
-            self.limit,
-            Command::new(std::env::current_exe()?),
-            self.typed,
-        )
+        AttemptWorker::launch(self.limit, Command::new(std::env::current_exe()?), flag)
     }
-}
 
-impl SupervisedUniformPilot {
     fn play_inner(
         &self,
         spec: &AttemptSpec<'_>,
         caps: &GameCaps,
         sample_pilot_path: bool,
     ) -> AttemptOutcome {
-        WORKER.with_borrow_mut(|slot| {
-            if slot
-                .as_ref()
-                .is_some_and(|worker| worker.typed != self.typed)
-            {
-                *slot = None;
-            }
-            if slot.is_none() {
-                match self.launch() {
-                    Ok(worker) => *slot = Some(worker),
-                    Err(error) => {
-                        return worker_failure(
-                            mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
-                            error.to_string(),
-                        )
-                    }
-                }
-            }
-            let result = slot.as_mut().expect("started attempt worker").play(
+        WORKER.with_borrow_mut(|held| {
+            let mut slot = held
+                .take()
+                .filter(|(typed, _)| *typed == self.typed)
+                .map(|(_, worker)| worker);
+            let outcome = play_in_slot(
+                &mut slot,
+                || self.launch(),
                 spec,
                 caps,
                 self.limit,
                 sample_pilot_path,
             );
-            match result {
-                Ok(outcome) => {
-                    if mtg_kernel::cube_pod_runner_v1::is_watchdog_end(&outcome.end) {
-                        *slot = None;
-                    }
-                    outcome
-                }
-                Err(error) => {
-                    let mut worker = slot.take().expect("started attempt worker");
-                    // EOF and broken pipes can arrive just before the child becomes
-                    // waitable. Reap it and retain its OS exit code or signal.
-                    let pid = worker.child.id();
-                    // The attempt worker holds its pipes for its lifetime. A protocol
-                    // error from a live worker is an I/O failure, not evidence of death.
-                    let status = match worker.child.try_wait() {
-                        Ok(None)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
-                            ) =>
-                        {
-                            worker.child.wait().map(Some)
-                        }
-                        status => status,
-                    };
-                    match status {
-                        Ok(Some(status)) => worker_failure(
-                            mtg_kernel::cube_pod_runner_v1::ATTEMPT_PROCESS_DEATH,
-                            format!("pid {pid}, {status}, {error}"),
-                        ),
-                        Ok(None) => worker_failure(
-                            mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
-                            format!("pid {pid}: {error}"),
-                        ),
-                        Err(wait) => worker_failure(
-                            mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
-                            format!("pid {pid}: {error}, wait failed: {wait}"),
-                        ),
-                    }
-                }
-            }
+            *held = slot.map(|worker| (self.typed, worker));
+            outcome
         })
     }
 }
@@ -401,7 +452,7 @@ impl GamePilot for SupervisedUniformPilot {
     }
 }
 
-fn worker_failure(code: &str, message: String) -> AttemptOutcome {
+pub(super) fn worker_failure(code: &str, message: String) -> AttemptOutcome {
     AttemptOutcome {
         decisions: 0,
         physical_decisions: None,

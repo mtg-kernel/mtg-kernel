@@ -10,17 +10,24 @@
 //! - `encoder_refusal:<kind>` refusal-to-halt mapping (`GameEnd::Terminal`
 //!   yielding pod-record `stop_kind = "terminal:encoder_refusal:<kind>"` and
 //!   tripwire/census `cube_b_census_v1::stop_kind = "encoder_refusal:<kind>"`);
-//! - [`D9PilotRegistry`] implementing [`PilotProvider`] for training and reads;
+//! - [`D9PilotRegistry`] implementing [`PilotProvider`] for training and reads,
+//!   with certified export bindings loaded through M2's native collector
+//!   ([`M2FastSessionCollectorV1`]) and the load-time `D9PilotConfig` check of
+//!   lead ruling 2 (every pin field, exact positive-zero London keep offset);
 //! - [`verify_d9_collector_parity`] parity harness scaffold for D15 / M5
 //!   qualification.
 
 use crate::card_def::KERNEL_CARDDB_HASH;
 use crate::cube_draft_v1::{game_decision_counter, Deck, GameCaps, GameEnd};
+use crate::cube_read_plan_v1::{sha256_hex, to_canonical_compact_json};
 use crate::cube_seat_v1::{
     AttemptOutcome, AttemptSpec, GamePilot, PilotSampleCounts, UniformPilot,
 };
 use crate::cube_training_driver_v1::{PilotPin, PilotProvider, TrainingDriverError};
 use crate::encoder_refusal_kind_v1::is_encoder_refusal_kind_v1;
+pub use crate::expanded_deck_training_v1::cube_d9_collector_v1::{
+    D9ExportV1, M2FastSessionCollectorV1, D9_EXPORT_SCHEMA_V1,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -30,6 +37,9 @@ use std::sync::Arc;
 
 /// M3 release decoding identifier (temperature-1 wide sampler).
 pub const M3_SAMPLE_TEMP1_WIDE_V1: &str = "m3-sample-temp1-wide-v1";
+/// M3.5 item 2 and lead ruling 2: the M3-signed London keep offset is positive
+/// zero. A D9 load refuses every other bit pattern, negative zero included.
+pub const M3_LONDON_KEEP_OFFSET_BITS: u32 = 0x0000_0000;
 /// `GameEnd::Terminal` classification recorded when the learned-pilot encoder
 /// refuses a state or legal action set.
 pub const ENCODER_REFUSAL_CLASSIFICATION: &str = "encoder_refusal";
@@ -72,6 +82,8 @@ pub enum D9AdapterError {
     },
     UnknownCheckpoint(String),
     ParityMismatch(String),
+    /// A certified export that M2's loader refused or could not read.
+    ExportLoad(String),
 }
 
 impl fmt::Display for D9AdapterError {
@@ -90,6 +102,7 @@ impl fmt::Display for D9AdapterError {
                 write!(f, "D9 pilot registry has no checkpoint for pin {pin:?}")
             }
             Self::ParityMismatch(msg) => write!(f, "D9 collector parity mismatch: {msg}"),
+            Self::ExportLoad(msg) => write!(f, "D9 certified export did not load: {msg}"),
         }
     }
 }
@@ -192,6 +205,57 @@ impl D9PilotConfig {
         }
         Ok(())
     }
+
+    /// The load check of D11.3 item 1 under lead ruling 2: a valid config whose
+    /// London keep offset is exactly M3's positive zero (bits `0x00000000`).
+    pub fn validate_m3_release(&self) -> Result<(), D9AdapterError> {
+        self.validate()?;
+        if self.london_keep_offset_bits != M3_LONDON_KEEP_OFFSET_BITS {
+            return Err(D9AdapterError::PinMismatch {
+                field: "london_keep_offset_bits",
+                expected: format!("{M3_LONDON_KEEP_OFFSET_BITS:#010x}"),
+                actual: format!("{:#010x}", self.london_keep_offset_bits),
+            });
+        }
+        Ok(())
+    }
+
+    /// Ruling 2's config hash: sha256 of the canonical compact JSON of this
+    /// `deny_unknown_fields` struct, the bytes `run.json` and the manifest bind.
+    pub fn canonical_sha256(&self) -> Result<String, D9AdapterError> {
+        let text = to_canonical_compact_json(self)
+            .map_err(|error| D9AdapterError::InvalidConfig(error.to_string()))?;
+        Ok(sha256_hex(text.as_bytes()))
+    }
+}
+
+/// Checks exact equality of the non-pin fields of two configs for one pin.
+fn verify_config_fields_match(
+    expected: &D9PilotConfig,
+    actual: &D9PilotConfig,
+) -> Result<(), D9AdapterError> {
+    if expected.decoding_mode != actual.decoding_mode {
+        return Err(D9AdapterError::PinMismatch {
+            field: "decoding_mode",
+            expected: expected.decoding_mode.as_str().to_owned(),
+            actual: actual.decoding_mode.as_str().to_owned(),
+        });
+    }
+    if expected.london_keep_offset_bits != actual.london_keep_offset_bits {
+        return Err(D9AdapterError::PinMismatch {
+            field: "london_keep_offset_bits",
+            expected: format!("{:#010x}", expected.london_keep_offset_bits),
+            actual: format!("{:#010x}", actual.london_keep_offset_bits),
+        });
+    }
+    if expected.expected_card_database_sha256 != actual.expected_card_database_sha256 {
+        return Err(D9AdapterError::PinMismatch {
+            field: "expected_card_database_sha256",
+            expected: expected.expected_card_database_sha256.clone(),
+            actual: actual.expected_card_database_sha256.clone(),
+        });
+    }
+    Ok(())
 }
 
 /// Checks exact equality on every field of two [`PilotPin`]s, naming the first
@@ -481,8 +545,21 @@ impl<C: FastSessionCollector> GamePilot for D9GamePilot<C> {
     }
 }
 
+/// A certified export binding (M3.6 item 5, D11.3 item 1): M2's native
+/// collector loaded from `export`, whose loaded pin must equal `config.pin` on
+/// every field, under a config with M3's exact positive-zero keep offset.
+pub fn load_certified_pilot(
+    config: D9PilotConfig,
+    export: &D9ExportV1,
+) -> Result<D9GamePilot<M2FastSessionCollectorV1>, D9AdapterError> {
+    config.validate_m3_release()?;
+    let collector =
+        M2FastSessionCollectorV1::load_v1(export).map_err(D9AdapterError::ExportLoad)?;
+    D9GamePilot::new(config, collector)
+}
+
 struct RegisteredPilot {
-    pin: PilotPin,
+    config: D9PilotConfig,
     pilot: Arc<dyn GamePilot + Sync>,
 }
 
@@ -505,25 +582,36 @@ impl D9PilotRegistry {
     }
 
     /// Registers one validated [`D9GamePilot`]. Duplicate registration for an
-    /// identical pin is idempotent and keeps the existing registered collector;
-    /// any pin field difference fails closed.
+    /// identical pin and config is idempotent and keeps the existing registered
+    /// collector; any pin or config field difference fails closed.
     pub fn register<C: FastSessionCollector + 'static>(
         &mut self,
         pilot: D9GamePilot<C>,
     ) -> Result<(), D9AdapterError> {
-        let pin = pilot.config().pin.clone();
-        if let Some(existing) = self.pilots.get(&pin.checkpoint_sha256) {
-            verify_pilot_pin_match(&existing.pin, &pin)?;
+        let config = pilot.config().clone();
+        if let Some(existing) = self.pilots.get(&config.pin.checkpoint_sha256) {
+            verify_pilot_pin_match(&existing.config.pin, &config.pin)?;
+            verify_config_fields_match(&existing.config, &config)?;
             return Ok(());
         }
         self.pilots.insert(
-            pin.checkpoint_sha256.clone(),
+            config.pin.checkpoint_sha256.clone(),
             RegisteredPilot {
-                pin,
+                config,
                 pilot: Arc::new(pilot),
             },
         );
         Ok(())
+    }
+
+    /// Registers a certified export binding (M3.6 item 5); see
+    /// [`load_certified_pilot`].
+    pub fn register_certified_export(
+        &mut self,
+        config: D9PilotConfig,
+        export: &D9ExportV1,
+    ) -> Result<(), D9AdapterError> {
+        self.register(load_certified_pilot(config, export)?)
     }
 
     /// Resolves a pinned pilot after checking every field of `pin`.
@@ -532,7 +620,26 @@ impl D9PilotRegistry {
             .pilots
             .get(&pin.checkpoint_sha256)
             .ok_or_else(|| D9AdapterError::UnknownCheckpoint(pin.checkpoint_sha256.clone()))?;
-        verify_pilot_pin_match(&entry.pin, pin)?;
+        verify_pilot_pin_match(&entry.config.pin, pin)?;
+        Ok(entry.pilot.clone())
+    }
+
+    /// D11.3 item 1 under lead ruling 2: the load fails closed unless `config`
+    /// is a valid M3 release config (exact positive-zero offset) for `pin` and
+    /// equals the registered pilot's config on every field.
+    pub fn resolve_config(
+        &self,
+        pin: &PilotPin,
+        config: &D9PilotConfig,
+    ) -> Result<Arc<dyn GamePilot + Sync>, D9AdapterError> {
+        config.validate_m3_release()?;
+        verify_pilot_pin_match(pin, &config.pin)?;
+        let entry = self
+            .pilots
+            .get(&pin.checkpoint_sha256)
+            .ok_or_else(|| D9AdapterError::UnknownCheckpoint(pin.checkpoint_sha256.clone()))?;
+        verify_pilot_pin_match(&entry.config.pin, pin)?;
+        verify_config_fields_match(&entry.config, config)?;
         Ok(entry.pilot.clone())
     }
 }
@@ -547,8 +654,10 @@ impl PilotProvider for D9PilotRegistry {
     fn load_checkpoint(
         &self,
         pin: &PilotPin,
+        config: &D9PilotConfig,
     ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError> {
-        self.resolve(pin).map_err(TrainingDriverError::from)
+        self.resolve_config(pin, config)
+            .map_err(TrainingDriverError::from)
     }
 }
 
@@ -803,10 +912,10 @@ mod tests {
     }
 
     #[test]
-    fn d9_registry_enforces_full_pin_match_on_load_checkpoint() {
+    fn d9_registry_enforces_full_pin_and_config_match_on_load_checkpoint() {
         let pin = sample_pin();
         let cfg =
-            D9PilotConfig::for_compiled_kernel(pin.clone(), D9DecodingMode::SampleTemp1Wide, -0.5);
+            D9PilotConfig::for_compiled_kernel(pin.clone(), D9DecodingMode::SampleTemp1Wide, 0.0);
         let pilot = D9GamePilot::new(
             cfg.clone(),
             MockCollector {
@@ -826,7 +935,7 @@ mod tests {
         let altered_cfg = D9PilotConfig::for_compiled_kernel(
             altered_pin.clone(),
             D9DecodingMode::SampleTemp1Wide,
-            -0.5,
+            0.0,
         );
         let altered_pilot = D9GamePilot::new(
             altered_cfg.clone(),
@@ -846,15 +955,61 @@ mod tests {
             })
         ));
 
-        assert!(registry.load_checkpoint(&pin).is_ok());
+        // The same pin under another keep offset is a different config.
+        let other_offset =
+            D9PilotConfig::for_compiled_kernel(pin.clone(), D9DecodingMode::SampleTemp1Wide, 0.25);
+        let other_offset_pilot = D9GamePilot::new(
+            other_offset.clone(),
+            MockCollector {
+                pin: pin.clone(),
+                refuse_action_seed_mod: None,
+                refuse_all: false,
+                expected_keep_offset_bits: other_offset.london_keep_offset_bits,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            registry.register(other_offset_pilot),
+            Err(D9AdapterError::PinMismatch {
+                field: "london_keep_offset_bits",
+                ..
+            })
+        ));
 
+        assert!(registry.load_checkpoint(&pin, &cfg).is_ok());
+
+        // Lead ruling 2: the load sees the config and refuses negative zero and
+        // every other keep offset, even for a registered pin.
+        for bits in [0x8000_0000_u32, 0.25_f32.to_bits(), 1] {
+            let mut offset = cfg.clone();
+            offset.london_keep_offset_bits = bits;
+            assert!(matches!(
+                registry.load_checkpoint(&pin, &offset),
+                Err(TrainingDriverError::Invalid(message)) if message.contains("london_keep_offset_bits")
+            ));
+        }
+
+        // A config bound to another pin than the one requested.
         let mut wrong_math = pin.clone();
         wrong_math.training_math = "different-math".to_owned();
-        assert!(registry.load_checkpoint(&wrong_math).is_err());
+        assert!(registry.load_checkpoint(&wrong_math, &cfg).is_err());
+        let mut wrong_math_cfg = cfg.clone();
+        wrong_math_cfg.pin = wrong_math.clone();
+        assert!(registry
+            .load_checkpoint(&wrong_math, &wrong_math_cfg)
+            .is_err());
 
         let mut unknown = pin;
         unknown.checkpoint_sha256 = "99".repeat(32);
-        assert!(registry.load_checkpoint(&unknown).is_err());
+        let mut unknown_cfg = cfg.clone();
+        unknown_cfg.pin = unknown.clone();
+        assert!(registry.load_checkpoint(&unknown, &unknown_cfg).is_err());
+
+        // The hashed bytes are the canonical compact JSON of the struct.
+        assert_eq!(
+            cfg.canonical_sha256().unwrap(),
+            sha256_hex(to_canonical_compact_json(&cfg).unwrap().as_bytes())
+        );
     }
 
     #[test]

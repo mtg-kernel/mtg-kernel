@@ -7,6 +7,7 @@ use mtg_kernel::cube_draft_build_v1::model::{
     ModelCardRowsV1, ModelV1,
 };
 use mtg_kernel::cube_draft_v1::{basic_land_ids, game_seed, CubePool, GameCaps, GameEnd};
+use mtg_kernel::cube_pilot_adapter_v1::{D9DecodingMode, D9PilotConfig};
 use mtg_kernel::cube_pod_runner_v1::{
     attempt_seeds, pod_play_seed, watchdog_game_end, ATTEMPT_PROCESS_DEATH,
 };
@@ -82,8 +83,11 @@ struct FixturePilot<P>(Arc<P>);
 impl<P: GamePilot + Sync + 'static> PilotProvider for FixturePilot<P> {
     fn load_checkpoint(
         &self,
-        _pin: &PilotPin,
+        pin: &PilotPin,
+        config: &D9PilotConfig,
     ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError> {
+        // The driver passes the config of the pin it loads (lead ruling 2).
+        assert_eq!(&config.pin, pin);
         Ok(self.0.clone())
     }
 }
@@ -126,6 +130,7 @@ impl<P: GamePilot + Sync + 'static> PilotProvider for UniformFixture<P> {
     fn load_checkpoint(
         &self,
         _pin: &PilotPin,
+        _config: &D9PilotConfig,
     ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError> {
         unreachable!("these runs use the uniform pilot")
     }
@@ -400,7 +405,13 @@ fn config(root: &Path, run: &str, segment: Segment, updates: u64) -> RunConfig {
     config.label = "test".to_owned();
     config.namespace = "test".to_owned();
     config.pilot.initial = PilotSelection::Checkpoint { pin: pilot_pin() };
+    config.pilot_configs = vec![pilot_config()];
     config
+}
+
+/// The M3 release `D9PilotConfig` of [`pilot_pin`] (lead ruling 2).
+fn pilot_config() -> D9PilotConfig {
+    D9PilotConfig::for_compiled_kernel(pilot_pin(), D9DecodingMode::SampleTemp1Wide, 0.0)
 }
 
 fn pilot_pin() -> PilotPin {

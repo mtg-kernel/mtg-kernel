@@ -11,6 +11,15 @@
 //! `initial_checkpoint`. Pinned files are `{"path":"...","sha256":"..."}`. No input
 //! may override the record version, sampling, L3 policy or tail filling.
 //!
+//! PR3: `pilot_export` is P1's certified export binding (`D9ExportV1`: the M2
+//! model source of the certified checkpoint, Arm E's table if any, and the
+//! producer binary from M3 custody). It is a host-local locator, never hashed
+//! into `run.json`: when given, M2's loader must load exactly the manifest's pin
+//! from it under the certified config before the run opens, and `m5-run` plays
+//! P1 only through it, in supervised D9 workers (`d9.rs`). Without it a
+//! checkpoint load fails closed. The runtime config reaches the driver's load
+//! (`RunConfig::pilot_configs`), whose canonical digest `run.json` binds.
+//!
 //! `M5-MANIFEST.md` uses D0's entry syntax. Entry 1 is `d11_signed` with
 //! `lead_branch`. The launcher reads these kinds:
 //! - `m5_build` (Gate 1): `build_record_sha256`, `platform`, and the record in
@@ -43,22 +52,27 @@
 //! entries may name a host: no host enters a pinned manifest entry, the pre-run
 //! prefix, `run.json` or any hashed file.
 
+use super::d9::{D9Binding, SupervisedD9Pilot};
 use super::{
     advance, predecessor_plan, set_table_metadata, valid_lead_branch, verify_run, Args, Baseline,
     Mode, Pinned, ResultBox, TablePins, Tables,
 };
-use mtg_kernel::cube_pod_runner_v1::{seed, PodPins, SeedPart};
+use mtg_kernel::cube_pilot_adapter_v1::{D9ExportV1, D9PilotConfig};
+use mtg_kernel::cube_pod_runner_v1::{seed, PodPins, SeedPart, DEFAULT_WATCHDOG_SECONDS};
 use mtg_kernel::cube_read_plan_v1::{sha256_hex, shakedown_entry_values};
+use mtg_kernel::cube_seat_v1::GamePilot;
 use mtg_kernel::cube_training_driver_v1::{
     load_checkpoint_read_only_bytes_v1, m5_pilot_config_sha256, m5_run_id, m5_run_phase,
     CensusBaselinePin, Checkpoint, M5Phase, M5RunBinding, M5Sizing, OpenIntent, PilotPin,
-    PilotProvider, ResumeAuthorization, RunConfig, TrainingDriver, M4_SMOKE_NAMESPACE,
-    M5_CENSUS_DRAFTED_BLOCKS, M5_CENSUS_DRAFTED_GAMES, M5_NAMESPACE,
+    PilotProvider, ResumeAuthorization, RunConfig, TrainingDriver, TrainingDriverError,
+    M4_SMOKE_NAMESPACE, M5_CENSUS_DRAFTED_BLOCKS, M5_CENSUS_DRAFTED_GAMES, M5_NAMESPACE,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 use std::{env, fs};
 
 /// Ruling 1: this executable's role in the build record.
@@ -82,6 +96,9 @@ pub(super) struct M5Inputs {
     build_record: Pinned,
     #[serde(default)]
     pilot_config: Option<Pinned>,
+    /// PR3: P1's certified export binding (`D9ExportV1`).
+    #[serde(default)]
+    pilot_export: Option<Pinned>,
     #[serde(default)]
     baseline: Option<Baseline>,
     #[serde(default)]
@@ -291,8 +308,9 @@ fn census(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<CensusBaselinePin
     Ok(baseline.pin.clone())
 }
 
-/// Gate 3 and ruling 2: P1's certified pin and its exact `D9PilotConfig` digest.
-fn p1(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<(PilotPin, String)> {
+/// Gate 3 and ruling 2: P1's certified pin, its exact `D9PilotConfig` digest and
+/// the config itself, which the driver passes to every checkpoint load.
+fn p1(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<(PilotPin, String, D9PilotConfig)> {
     let entry = unique(&admitted.entries, "m5_pilot", |e| e["role"] == "p1")?
         .ok_or("M5-MANIFEST.md has no certified P1 pin (Gate 3)")?;
     let pin: PilotPin = serde_json::from_value(entry["pin"].clone())?;
@@ -300,11 +318,51 @@ fn p1(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<(PilotPin, String)> {
         .pilot_config
         .as_ref()
         .ok_or("M5 needs P1's D9PilotConfig")?;
-    let digest = m5_pilot_config_sha256(&file.read()?, &pin)?;
+    let bytes = file.read()?;
+    let digest = m5_pilot_config_sha256(&bytes, &pin)?;
     if entry["config_sha256"] != digest.as_str() {
         return Err("P1's D9PilotConfig differs from its manifest entry".into());
     }
-    Ok((pin, digest))
+    Ok((pin, digest, serde_json::from_slice(&bytes)?))
+}
+
+/// PR3: P1's certified export binding, when given. M2's loader must load
+/// exactly the certified pin from it under the certified config (ruling 2).
+fn p1_export(inputs: &M5Inputs, config: D9PilotConfig) -> ResultBox<Option<D9Binding>> {
+    let Some(file) = &inputs.pilot_export else {
+        return Ok(None);
+    };
+    let export: D9ExportV1 = serde_json::from_slice(&file.read()?)?;
+    Ok(Some(D9Binding::certify(config, export)?))
+}
+
+/// M5's checkpoint pilot is P1's certified export, played in supervised D9
+/// workers. Uniform play, and any load without a certified export, go to the
+/// launcher's provider, which refuses checkpoint pilots.
+pub(super) struct M5Pilots<'a> {
+    pub(super) base: &'a dyn PilotProvider,
+    pub(super) p1: Option<D9Binding>,
+}
+
+impl PilotProvider for M5Pilots<'_> {
+    fn uniform_pilot(&self) -> Arc<dyn GamePilot + Sync> {
+        self.base.uniform_pilot()
+    }
+
+    fn load_checkpoint(
+        &self,
+        pin: &PilotPin,
+        config: &D9PilotConfig,
+    ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError> {
+        let Some(binding) = &self.p1 else {
+            return self.base.load_checkpoint(pin, config);
+        };
+        binding.check_load(pin, config)?;
+        Ok(Arc::new(SupervisedD9Pilot::new(
+            Duration::from_secs(DEFAULT_WATCHDOG_SECONDS),
+            binding.clone(),
+        )))
+    }
 }
 
 /// The lineage's Q8 sizes, checkpoint-0 state and any recorded checkpoint 0.
@@ -441,7 +499,7 @@ pub(super) fn config(
     open_intent: OpenIntent,
 ) -> ResultBox<RunConfig> {
     let (_, lineage) = m5_run_phase(run).ok_or("invalid M5 run id")?;
-    let (pin, pilot_config_sha256) = p1(inputs, admitted)?;
+    let (pin, pilot_config_sha256, pilot_config) = p1(inputs, admitted)?;
     let baseline = census(inputs, admitted)?;
     let (sizing, initial_state, initial_checkpoint) = lineage_plan(admitted, lineage)?;
     if initial_state != inputs.initial_state_sha256 {
@@ -463,6 +521,7 @@ pub(super) fn config(
         lineage,
     };
     let mut cfg = RunConfig::m5_admitted(args.root.join(run), run, pin, binding, baseline)?;
+    cfg.pilot_configs = vec![pilot_config];
     cfg.workers = args.threads;
     cfg.runtime_host = Some(admitted.machine_host.clone());
     cfg.build_profile = Some(admitted.profile.clone());
@@ -580,6 +639,15 @@ pub(super) fn execute(
         OpenIntent::Run
     };
     let config = config(args, inputs, &admitted, run, intent)?;
+    // PR3: P1's certified export is checked before the run opens.
+    let p1_binding = p1_export(
+        inputs,
+        config
+            .pilot_configs
+            .first()
+            .cloned()
+            .ok_or("M5 needs P1's D9PilotConfig")?,
+    )?;
     let root = config.root.clone();
     let entry = training_entry(&admitted.entries, run)?;
     if args.prepare {
@@ -697,7 +765,11 @@ pub(super) fn execute(
             &RunConfig { root, ..persisted },
             entry.ok_or("missing training_run entry")?,
         )?;
-        advance(&mut driver, &run_id, &admitted.tables.pool, pilots, output)
+        let pilots = M5Pilots {
+            base: pilots,
+            p1: p1_binding,
+        };
+        advance(&mut driver, &run_id, &admitted.tables.pool, &pilots, output)
     }
 }
 
@@ -711,6 +783,7 @@ fn smoke(
     output: impl FnMut(Value) -> ResultBox<()>,
 ) -> ResultBox<bool> {
     if inputs.pilot_config.is_some()
+        || inputs.pilot_export.is_some()
         || inputs.baseline.is_some()
         || inputs.initial_checkpoint.is_some()
         || args.resume.is_some()

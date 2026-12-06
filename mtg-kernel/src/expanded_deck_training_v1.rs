@@ -104,6 +104,8 @@ pub use encoder_refusal_voids_v1::{
     voided_retry_seed_overrides_v1, EncoderRefusalVoidContextV1, EncoderRefusalVoidsCommandV1,
     EncoderRefusalVoidsV1,
 };
+/// The D9 learned pilot on M2's native collector (M5 PR3).
+pub mod cube_d9_collector_v1;
 #[cfg(feature = "eternal-fixtures")]
 pub mod cube_t13_panel_v1;
 mod phase1_parallel_collection;
@@ -4116,6 +4118,9 @@ struct CollectionEpisodeOptionsV1<'a> {
     omit_opponent_tensors: bool,
     typed_refusals: bool,
     progress: Option<&'a std::sync::atomic::AtomicU64>,
+    /// D9 (`cube_d9_collector_v1`): the pod runner's play accounting and the
+    /// attempt's own sampler streams. None keeps every prior behavior.
+    play: Option<&'a mut cube_d9_collector_v1::PlayAccountV1>,
 }
 
 /// `typed_refusals` (T15 or T13) returns a V4
@@ -4133,6 +4138,7 @@ fn collect_episode_hooked_with_options_v1(
         omit_opponent_tensors,
         typed_refusals,
         progress,
+        mut play,
     } = options;
     let configs = episode.configurations()?;
     ensure(
@@ -4197,7 +4203,13 @@ fn collect_episode_hooked_with_options_v1(
     let config_hashes = configs.each_ref().map(|c| hex(&c.mainboard_sha256_v1()));
     let mut session = episode_session_v1(episode, &configs)?;
     restore_reset_cut_v1(&mut session, episode)?;
-    let seeds = paired_policy_seeds_v1(episode.seed);
+    let seeds = match play.as_deref_mut() {
+        Some(play) => {
+            play.started_v1(&session);
+            play.sampling_seeds_v1()
+        }
+        None => paired_policy_seeds_v1(episode.seed),
+    };
     policy.reset_sampling_v1(seeds);
     if let Some(other) = opponent.as_mut() {
         // Both policies use physical-seat streams, never learner/opponent
@@ -4247,6 +4259,9 @@ fn collect_episode_hooked_with_options_v1(
                 return Ok(result);
             }
             FastActorResponseV1::Decision(d) => {
+                if let Some(play) = play.as_deref_mut() {
+                    play.before_decision_v1()?;
+                }
                 ensure(
                     decisions.len() < episode.max_policy_steps as usize,
                     "policy step limit",
@@ -4365,6 +4380,9 @@ fn collect_episode_hooked_with_options_v1(
                         session.current_action_source_card_v1(selected),
                         seat(d.acting_player),
                     ));
+                }
+                if let Some(play) = play.as_deref_mut() {
+                    play.submitted_v1(&session, &d, selected);
                 }
                 session.step(d.episode_id, d.step, selected).map_err(err)?;
                 if let Some(progress) = progress {
@@ -17071,6 +17089,7 @@ pub(crate) mod tests {
         assert_eq!(capped_session.max_stack_objects(), Some(16));
     }
 
+    mod cube_d9_collector_tests;
     pub(crate) mod deck_format_tests;
     mod field_coverage_probe_v1;
     mod london_update_golden_tests;
