@@ -5748,15 +5748,31 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
         if crate::engine::stop_crossed_at_v1(state, pending.source) {
             break;
         }
-        let refused = crate::faebloom_trick_v43::drop_unavailable(state, &pending).is_err()
+        // Round 22: a crossing string arrives latched (the guard).
+        use crate::step_bound_v1::is_err_latched_v1 as latched;
+        let refused = latched(
+            crate::faebloom_trick_v43::drop_unavailable(state, &pending),
+            state,
+        ) || crate::step_bound_v1::work_exceeded_v1(state)
+            || latched(
+                crate::stromkirk_dispatch_v1::unavailable(state, &pending),
+                state,
+            )
             || crate::step_bound_v1::work_exceeded_v1(state)
-            || crate::stromkirk_dispatch_v1::unavailable(state, &pending).is_err()
+            || latched(
+                crate::ashroot_dispatch_v2::unavailable(state, &pending),
+                state,
+            )
             || crate::step_bound_v1::work_exceeded_v1(state)
-            || crate::ashroot_dispatch_v2::unavailable(state, &pending).is_err()
+            || latched(
+                crate::raid_entry_custody_v1::record_drop(state, &pending),
+                state,
+            )
             || crate::step_bound_v1::work_exceeded_v1(state)
-            || crate::raid_entry_custody_v1::record_drop(state, &pending).is_err()
-            || crate::step_bound_v1::work_exceeded_v1(state)
-            || crate::fiendish_panda_v1::custody::unavailable(state, &pending).is_err();
+            || latched(
+                crate::fiendish_panda_v1::custody::unavailable(state, &pending),
+                state,
+            );
         // A drop row may be the crossing: it settles with the dropped
         // trigger's source (held here, outside the queue), and no later
         // trigger is visited.

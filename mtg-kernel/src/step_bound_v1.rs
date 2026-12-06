@@ -1414,6 +1414,22 @@ pub(crate) fn debug_assert_crossing_latched_v1(state: &GameState, refusal: &str)
     );
 }
 
+/// `Result::is_err` at a consumer that then decides from the meter whether a
+/// native failure was the interval's crossing (round 22: the structural
+/// guard at every such consumer). A crossing string must arrive latched in
+/// `state`'s meter ([`debug_assert_crossing_latched_v1`]). The result comes
+/// first, so a call that borrows the world mutably can produce it in place.
+#[inline]
+pub(crate) fn is_err_latched_v1<T>(result: Result<T, String>, state: &GameState) -> bool {
+    match result {
+        Ok(_) => false,
+        Err(refusal) => {
+            debug_assert_crossing_latched_v1(state, &refusal);
+            true
+        }
+    }
+}
+
 /// [`crossed_v1`] for a native routine that only returns `String` errors:
 /// the crossing refuses with [`RECONSTRUCTION_CROSSED_V1`], latched in the
 /// meter for the enclosing boundary to settle.

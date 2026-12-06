@@ -166,10 +166,11 @@ fn assert_copy_records_carried(
         );
         assert_eq!(copy_records(&crossed, from), 0);
         assert_eq!(copies_on_stack(&crossed), copies_on_stack(origin));
-        // The crossing is the transaction's own record: the history ends
-        // exactly where the transaction began. A crossing only carried to
-        // a later live charge (a dropped staged charge) leaves that later
-        // charge's receipt in its place.
+        // The transaction rolled back: the history ends exactly where it
+        // began. This alone does not show the crossing is the copy's own: a
+        // dropped staged crossing followed by a live one at a charge that
+        // writes no record leaves the same history (round 20's Lutri step).
+        // The crossing count above does.
         assert_eq!(
             crossed.engine.event_history.len(),
             transaction_start,

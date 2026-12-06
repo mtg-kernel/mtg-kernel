@@ -1650,10 +1650,11 @@ pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) -> 
             }
             for card in state.players[player.index()].hand.clone() {
                 // spellbench-reviewed-look: the card rules let a player look at the other hand.
-                if state
-                    .reveal_distinct_hand_card(ctx.controller, player, card)
-                    .is_err()
-                {
+                // Round 22: a crossing string arrives latched (the guard).
+                if crate::step_bound_v1::is_err_latched_v1(
+                    state.reveal_distinct_hand_card(ctx.controller, player, card),
+                    state,
+                ) {
                     halt(state, ctx.source);
                     return crossed_v1(state);
                 }

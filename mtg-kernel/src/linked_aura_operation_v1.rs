@@ -4237,11 +4237,17 @@ pub(crate) fn prepare_copy_batch(state: &mut GameState, events: &mut [ProposedEv
             continue;
         }
         if let Some(mut copy) = metamorph_mage_copy(state, change.object) {
+            // Round 22: a crossing string arrives latched (the guard).
             if copy.discarded_at.is_none()
-                && (pay_copy_entry_cost(state, &mut copy).is_err()
-                    || crate::state::AbilitySourceContractV4::capture(state, copy.copied.source)
-                        != copy.copied
-                    || update_staged_metamorph_mage_copy(state, copy).is_err())
+                && (crate::step_bound_v1::is_err_latched_v1(
+                    pay_copy_entry_cost(state, &mut copy),
+                    state,
+                ) || crate::state::AbilitySourceContractV4::capture(state, copy.copied.source)
+                    != copy.copied
+                    || crate::step_bound_v1::is_err_latched_v1(
+                        update_staged_metamorph_mage_copy(state, copy),
+                        state,
+                    ))
             {
                 // A crossing in the copy's discard or its payment receipt
                 // (Mox Diamond) ends the batch at the latch, which the batch

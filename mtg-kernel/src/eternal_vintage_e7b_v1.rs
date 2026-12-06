@@ -1431,9 +1431,11 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
                 let Some(spell) = bound_target_in(ctx, state, index, Zone::Stack) else {
                     continue;
                 };
-                if crate::engine::apply_live_stack_spell_departure(state, spell, Zone::Exile)
-                    .is_err()
-                {
+                // Round 22: a crossing string arrives latched (the guard).
+                if step_bound_v1::is_err_latched_v1(
+                    crate::engine::apply_live_stack_spell_departure(state, spell, Zone::Exile),
+                    state,
+                ) {
                     step_bound_v1::crossed_v1(state)?;
                     halt(state, ctx.source);
                     return Ok(());
@@ -1549,13 +1551,15 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
             } else {
                 event::LibraryPlacement::Top
             };
-            if crate::engine::apply_live_stack_spell_departure_to_library_v1(
+            // Round 22: a crossing string arrives latched (the guard).
+            if crate::step_bound_v1::is_err_latched_v1(
+                crate::engine::apply_live_stack_spell_departure_to_library_v1(
+                    state,
+                    spell.object,
+                    placement,
+                ),
                 state,
-                spell.object,
-                placement,
-            )
-            .is_err()
-                && !crate::step_bound_v1::work_exceeded_v1(state)
+            ) && !crate::step_bound_v1::work_exceeded_v1(state)
             {
                 halt(state, ctx.source);
             }

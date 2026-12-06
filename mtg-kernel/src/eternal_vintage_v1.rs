@@ -2086,7 +2086,11 @@ fn first_spell_triggers(state: &mut GameState, events: &[CommittedEvent]) -> Vec
         if vintage_state(state).cast_a_spell[caster.index()] {
             continue;
         }
-        if crate::eternal_opening_v1::record_first_spell_processed(state, caster, *spell).is_err() {
+        // Round 22: a crossing string arrives latched (the guard).
+        if crate::step_bound_v1::is_err_latched_v1(
+            crate::eternal_opening_v1::record_first_spell_processed(state, caster, *spell),
+            state,
+        ) {
             if !crate::step_bound_v1::work_exceeded_v1(state) {
                 halt(state, *spell);
             }

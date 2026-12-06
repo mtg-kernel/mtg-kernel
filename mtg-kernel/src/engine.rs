@@ -20511,7 +20511,9 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         match opening {
             Ok(Some(decision)) => return decision,
             Ok(None) => {}
-            Err(_) => {
+            Err(error) => {
+                // Round 22: a crossing string arrives latched (the guard).
+                crate::step_bound_v1::debug_assert_crossing_latched_v1(state, &error);
                 if let Some(terminal) = crate::step_bound_v1::crossed_terminal_v1(state) {
                     return terminal;
                 }
@@ -24812,16 +24814,17 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
         }
     }
 
-    if let Err(_error) = finalize_cast(state, Vec::new()) {
+    if let Err(error) = finalize_cast(state, Vec::new()) {
         // A crossing in the finalization (its live validation's preview
         // settles at the spell) is the interval's terminal, not an invalid
-        // continuation.
+        // continuation. Round 22: its string arrives latched (the guard).
+        crate::step_bound_v1::debug_assert_crossing_latched_v1(state, &error);
         if crate::step_bound_v1::work_exceeded_v1(state) {
             return crate::step_bound_v1::crossed_terminal_v1(state);
         }
         #[cfg(test)]
         eprintln!(
-            "native finalized cast {:?} rejected: {_error}",
+            "native finalized cast {:?} rejected: {error}",
             pending.spell
         );
         state.engine.halted = Some((
@@ -25929,12 +25932,14 @@ fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
         }
 
         let pending = state.engine.pending_triggers.remove(0);
-        if let Err(_error) = push_trigger_onto_stack(state, pending.clone()) {
+        if let Err(error) = push_trigger_onto_stack(state, pending.clone()) {
+            // Round 22: a crossing string arrives latched (the guard).
+            crate::step_bound_v1::debug_assert_crossing_latched_v1(state, &error);
             if let Some(terminal) = crate::step_bound_v1::crossed_terminal_v1(state) {
                 return Some(terminal);
             }
             #[cfg(test)]
-            eprintln!("Trigger placement rejected: {_error}");
+            eprintln!("Trigger placement rejected: {error}");
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -35541,6 +35546,12 @@ pub(crate) fn step_admitted_v1(state: &mut GameState, action: Action) -> Result<
 /// The end of an admitted answer: its decision is consumed when the answer
 /// is applied, or when its work reached a terminal.
 fn settle_admitted_v1(state: &mut GameState, result: Result<(), String>) -> Result<(), String> {
+    // Round 22: a crossing string reaching this boundary is latched in this
+    // world's meter (the structural guard), so it can never come back as a
+    // plain refusal that reopens the issued answer.
+    if let Err(refusal) = &result {
+        crate::step_bound_v1::debug_assert_crossing_latched_v1(state, refusal);
+    }
     // A valid answer whose automatic work crosses the driver budget still
     // consumes its decision. Surface and session callers see the typed halt
     // on advance, rather than treating the result as a rejected action.
@@ -36605,7 +36616,10 @@ fn finish_optional_trigger_targets(state: &mut GameState) -> Result<(), String> 
     // trigger that cannot go on the stack halts rather than leaving `step`
     // to fail after the pending trigger was removed.
     let pending = state.engine.pending_triggers.remove(0);
-    if push_trigger_onto_stack(state, pending.clone()).is_err() {
+    if crate::step_bound_v1::is_err_latched_v1(
+        push_trigger_onto_stack(state, pending.clone()),
+        state,
+    ) {
         crate::step_bound_v1::crossed_native_v1(state)?;
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,

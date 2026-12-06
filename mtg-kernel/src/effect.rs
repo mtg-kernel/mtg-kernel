@@ -23524,7 +23524,9 @@ fn execute_in_departure_scope_v1(
                 match crate::engine::apply_live_stack_spell_departure(state, object, *to_zone) {
                     Ok(true) => return Ok(()),
                     Ok(false) => {}
-                    Err(_) => {
+                    Err(error) => {
+                        // Round 22: a crossing string arrives latched (the guard).
+                        crate::step_bound_v1::debug_assert_crossing_latched_v1(state, &error);
                         if crate::step_bound_v1::work_exceeded_v1(state) {
                             return Ok(());
                         }
