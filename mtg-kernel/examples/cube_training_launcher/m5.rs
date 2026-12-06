@@ -577,13 +577,12 @@ pub(super) fn provisional_host_path(root: &Path, lineage: u64) -> PathBuf {
     ))
 }
 
-/// The recovery a refused lineage state names (refinement 5). Recovery never
-/// deletes, moves or rewrites anything in B1 and never removes a runner marker.
+/// The recovery a refused lineage state names (refinements 5 and 7). Nothing in
+/// a run directory is ever deleted, moved or rewritten by the launcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Recovery {
-    /// Rerun the preparation on the named host, whose provisional record is uncommitted.
-    RerunOnHost,
-    /// The lead clears the run directory and its host records.
+    /// The lead clears the run directory and its host records, then prepare is
+    /// re-run on the authorized host (it reproduces the same receipt).
     LeadClears,
     /// The run continues only under a signed lead resume entry.
     SignedResume,
@@ -606,14 +605,15 @@ impl std::fmt::Display for InterruptedPreparation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (run, state) = (&self.run, &self.state);
         let host = self.host.as_deref().unwrap_or("no recorded host");
+        let recorded = self
+            .host
+            .as_deref()
+            .map(|host| format!(" (recorded host: {host})"))
+            .unwrap_or_default();
         match self.recovery {
-            Recovery::RerunOnHost => write!(
-                f,
-                "{run} {state}; it was prepared on {host}, whose host record is uncommitted: rerun the preparation on {host}, or have the lead clear {run}"
-            ),
             Recovery::LeadClears => write!(
                 f,
-                "{run} {state} (recorded host: {host}): have the lead clear {run}"
+                "{run} {state}{recorded}: have the lead clear {run} and its host records, then rerun the preparation"
             ),
             Recovery::SignedResume => write!(
                 f,
@@ -643,237 +643,45 @@ fn refused(
     })
 }
 
-/// What B1 holds, read without writing or following links (refinement 6).
-pub(super) enum B1State {
-    Absent,
-    /// Exactly the files its own run.json and initial checkpoint call for, each a
-    /// regular file, with empty pending/ and updates/ and no runner marker.
-    Prepared(Box<PreparedB1>),
-    /// A runner marker from an interrupted open.
-    Marker,
-    /// Anything else, described.
-    Other(String),
-}
-
-/// A prepared B1's run.json (bytes and strict decode) and checkpoint-0 state.
-pub(super) struct PreparedB1 {
-    run_json: Vec<u8>,
-    saved: RunConfig,
-    initial_state: String,
-}
-
-#[derive(Deserialize)]
-struct LeagueRef {
-    pin: String,
-    path: String,
-}
-
-/// The part of a checkpoint the inventory needs; the whole file is read strictly.
-#[derive(Deserialize)]
-struct CheckpointHeader {
-    state_sha256: String,
-    #[serde(default)]
-    league: Vec<LeagueRef>,
-}
-
-/// The one B1 classifier (refinement 6). Every lookup error becomes a typed
-/// refusal that names the run and the lead's recovery.
-pub(super) fn classify_b1(root: &Path, run: &str, host: Option<&str>) -> ResultBox<B1State> {
-    inventory_b1(&root.join(run)).map_err(|error| {
-        refused(
+/// What stands at b<n>, by its own metadata (a link is not followed): None when
+/// nothing is there; a lookup error is a typed refusal.
+fn b1_presence(root: &Path, run: &str, host: Option<&str>) -> ResultBox<Option<&'static str>> {
+    match fs::symlink_metadata(root.join(run)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(refused(
             run,
             host.map(str::to_owned),
             &format!("could not be read ({error})"),
             Recovery::LeadClears,
-        )
-    })
+        )),
+        Ok(metadata) if metadata.file_type().is_symlink() => Ok(Some("is a link")),
+        Ok(metadata) if metadata.is_dir() => Ok(Some("already exists")),
+        Ok(_) => Ok(Some("is not a directory")),
+    }
 }
 
-fn inventory_b1(b1: &Path) -> ResultBox<B1State> {
-    use B1State::Other;
-    let metadata = match fs::symlink_metadata(b1) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(B1State::Absent),
-        Err(error) => return Err(error.into()),
-    };
-    if metadata.file_type().is_symlink() {
-        return Ok(Other("is a link, not a directory".into()));
-    }
-    if !metadata.is_dir() {
-        return Ok(Other("is not a directory".into()));
-    }
-    // Every entry at every level, by its own metadata (links are not followed):
-    // relative path -> whether it is a regular file (else a directory).
-    let mut found = BTreeMap::<String, bool>::new();
-    let mut stack = vec![String::new()];
-    while let Some(relative) = stack.pop() {
-        for entry in fs::read_dir(b1.join(&relative))? {
-            let entry = entry?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| "B1 holds a name that is not UTF-8")?;
-            let path = if relative.is_empty() {
-                name
-            } else {
-                format!("{relative}/{name}")
-            };
-            let kind = entry.file_type()?;
-            if kind.is_symlink() {
-                return Ok(Other(format!("holds a link at {path}")));
-            } else if kind.is_dir() {
-                stack.push(path.clone());
-                found.insert(path, false);
-            } else if kind.is_file() {
-                found.insert(path, true);
-            } else {
-                return Ok(Other(format!("holds {path}, which is not a regular file")));
-            }
-        }
-    }
-    if found.contains_key("runner-active.json") {
-        return Ok(B1State::Marker);
-    }
-    // Names no preparation ever writes are refused first, by name.
-    let possible = |path: &str| {
-        matches!(
-            path,
-            "runner.lock"
-                | "run.json"
-                | "gate-pin.json"
-                | "pending"
-                | "updates"
-                | "initial"
-                | "initial/checkpoint.json"
-                | "league"
-        ) || path
-            .strip_prefix("league/")
-            .and_then(|name| name.strip_suffix(".json"))
-            .is_some_and(|pin| lower_hex(pin, 64))
-    };
-    if let Some(path) = found.keys().find(|path| !possible(path.as_str())) {
-        return Ok(Other(format!(
-            "holds {path}, which a preparation does not write"
-        )));
-    }
-    for required in ["run.json", "initial/checkpoint.json"] {
-        if found.get(required) != Some(&true) {
-            return Ok(Other(format!("has no {required}")));
-        }
-    }
-    let run_json = fs::read(b1.join("run.json"))?;
-    let saved: RunConfig = match strict_json(&run_json) {
-        Ok(saved) => saved,
-        Err(error) => {
-            return Ok(Other(format!(
-                "holds a run.json that is not strict JSON ({error})"
-            )))
-        }
-    };
-    let header: CheckpointHeader = match strict_json(&fs::read(b1.join("initial/checkpoint.json"))?)
-    {
-        Ok(header) => header,
-        Err(error) => {
-            return Ok(Other(format!(
-                "holds an initial checkpoint that is not strict JSON ({error})"
-            )))
-        }
-    };
-    // The exact inventory, from the run's own pins.
-    let mut expected = BTreeMap::<String, bool>::new();
-    for (path, file) in [
-        ("runner.lock", true),
-        ("run.json", true),
-        ("pending", false),
-        ("updates", false),
-        ("initial", false),
-        ("initial/checkpoint.json", true),
-    ] {
-        expected.insert(path.to_owned(), file);
-    }
-    if saved
-        .pilot
-        .switch
-        .as_ref()
-        .is_some_and(|switch| switch.gate.is_some())
-    {
-        expected.insert("gate-pin.json".to_owned(), true);
-    }
-    for entry in &header.league {
-        if entry.path != format!("league/{}.json", entry.pin) || !lower_hex(&entry.pin, 64) {
-            return Ok(Other(
-                "has an initial checkpoint naming a league snapshot outside league/<pin>.json"
-                    .into(),
-            ));
-        }
-        expected.insert("league".to_owned(), false);
-        expected.insert(entry.path.clone(), true);
-    }
-    if let Some((path, _)) = found
-        .iter()
-        .find(|(path, file)| expected.get(path.as_str()) != Some(*file))
-    {
-        return Ok(Other(format!(
-            "holds {path}, which its preparation does not write"
-        )));
-    }
-    if let Some(path) = expected
-        .keys()
-        .find(|path| !found.contains_key(path.as_str()))
-    {
-        return Ok(Other(format!("has no {path}")));
-    }
-    for entry in &header.league {
-        let snapshot: CheckpointHeader = match strict_json(&fs::read(b1.join(&entry.path))?) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                return Ok(Other(format!(
-                    "holds a league snapshot that is not strict JSON ({error})"
-                )))
-            }
-        };
-        if snapshot.state_sha256 != entry.pin {
-            return Ok(Other(format!(
-                "holds {}, which differs from its pin",
-                entry.path
-            )));
-        }
-    }
-    Ok(B1State::Prepared(Box::new(PreparedB1 {
-        run_json,
-        saved,
-        initial_state: header.state_sha256,
-    })))
-}
-
-/// How the lineage's first preparation stands, read under the lineage lock with
-/// no writes (refinements 5 and 6). The table in PR2-REPORT.md lists every state.
+/// How the lineage stands, read under the lineage lock with no writes.
 pub(super) enum Settled {
-    /// No committed host record and no B1: the next B1 preparation is the first.
-    /// A provisional record, if any, never bound.
+    /// An empty lineage: no B1 and no committed host record. A provisional
+    /// record, if any, never bound and is discarded by apply.
     Fresh,
-    /// B1 is prepared, with no runner marker, by this machine, whose provisional
-    /// record is uncommitted: commit it idempotently, then reopen.
-    Uncommitted(Box<PreparedB1>),
     /// The committed host binds the lineage.
     Committed { host: String },
 }
 
-/// The first-preparation state table, without writes:
+/// Refinement 7: B1 preparation starts only from an empty lineage; every other
+/// launch needs the committed host. No automatic reopen or recovery:
 ///
-/// | committed | provisional | B1 | outcome |
+/// | committed | b<n> | B1 prepare | any other launch |
 /// |---|---|---|---|
-/// | yes | any | any | `Committed` (B1 is classified by the caller where it matters) |
-/// | no | any | absent | `Fresh` |
-/// | no | this host | prepared, no marker | `Uncommitted` |
-/// | no | other host | prepared | typed: rerun on that host, or the lead clears |
-/// | no | none | prepared | typed: the lead clears |
-/// | no | any | marker | typed: the lead clears |
-/// | no | any | anything else, or unreadable | typed: the lead clears |
+/// | no | absent | `Fresh` (a provisional record is discarded) | "no recorded preparation host" |
+/// | no | present in any form | typed: the lead clears | typed: the lead clears |
+/// | yes | any | typed: the lead clears | `Committed` |
+/// | unreadable | any | typed: the lead clears | typed: the lead clears |
 pub(super) fn settle_first_preparation(
     root: &Path,
     lineage: u64,
-    machine: &str,
+    b1_prepare: bool,
 ) -> ResultBox<Settled> {
     let run = m5_run_id(M5Phase::B1, lineage);
     let unreadable = |error: Box<dyn std::error::Error>| {
@@ -884,64 +692,22 @@ pub(super) fn settle_first_preparation(
             Recovery::LeadClears,
         )
     };
-    if let Some(host) = recorded_prepare_host(root, lineage).map_err(unreadable)? {
-        return Ok(Settled::Committed { host });
-    }
+    let committed = recorded_prepare_host(root, lineage).map_err(unreadable)?;
     let provisional =
         read_host_record(&provisional_host_path(root, lineage), lineage).map_err(unreadable)?;
-    match (
-        classify_b1(root, &run, provisional.as_deref())?,
-        provisional,
-    ) {
-        (B1State::Absent, _) => Ok(Settled::Fresh),
-        (B1State::Prepared(prepared), Some(host)) if host == machine => {
-            Ok(Settled::Uncommitted(prepared))
-        }
-        (B1State::Prepared(_), Some(host)) => Err(refused(
+    let recorded = committed.clone().or(provisional);
+    let present = b1_presence(root, &run, recorded.as_deref())?;
+    match (committed, present) {
+        (Some(host), _) if b1_prepare => Err(refused(
             &run,
             Some(host),
-            "holds a prepared run.json",
-            Recovery::RerunOnHost,
-        )),
-        (B1State::Prepared(_), None) => Err(refused(
-            &run,
-            None,
-            "holds run.json but no host record",
+            "was already prepared (its host record is committed)",
             Recovery::LeadClears,
         )),
-        (B1State::Marker, host) => Err(refused(
-            &run,
-            host,
-            "holds a runner marker but no committed host record",
-            Recovery::LeadClears,
-        )),
-        (B1State::Other(state), host) => Err(refused(&run, host, &state, Recovery::LeadClears)),
-    }
-}
-
-/// A B1 preparation on the committed host reopens only a prepared B1 with no
-/// runner marker; anything else is refused, typed, and left as it is.
-fn check_reopen(root: &Path, run: &str, host: &str) -> ResultBox<Box<PreparedB1>> {
-    match classify_b1(root, run, Some(host))? {
-        B1State::Prepared(prepared) => Ok(prepared),
-        B1State::Marker => Err(refused(
-            run,
-            Some(host.to_owned()),
-            "holds a runner marker from an interrupted open",
-            Recovery::SignedResume,
-        )),
-        B1State::Absent => Err(refused(
-            run,
-            Some(host.to_owned()),
-            "is absent but its host record is committed",
-            Recovery::LeadClears,
-        )),
-        B1State::Other(state) => Err(refused(
-            run,
-            Some(host.to_owned()),
-            &state,
-            Recovery::LeadClears,
-        )),
+        (Some(host), _) => Ok(Settled::Committed { host }),
+        (None, Some(state)) => Err(refused(&run, recorded, state, Recovery::LeadClears)),
+        (None, None) if b1_prepare => Ok(Settled::Fresh),
+        (None, None) => Err("the lineage has no recorded preparation host".into()),
     }
 }
 
@@ -953,8 +719,15 @@ fn read_host_record(path: &Path, lineage: u64) -> ResultBox<Option<String>> {
         run_id: String,
         host: String,
     }
-    if !path.try_exists()? {
-        return Ok(None);
+    // Refinement 7: by its own metadata; a link (dangling or not) or anything
+    // but a regular file is an error, never "absent".
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(format!("{} is a link or not a regular file", path.display()).into());
+        }
+        Ok(_) => {}
     }
     let record: Record = strict_json(&fs::read(path)?)?;
     if record.schema != PREPARE_HOST_SCHEMA
@@ -1079,18 +852,23 @@ pub(super) fn record_prepare_host(root: &Path, lineage: u64, host: &str) -> Resu
     }
 }
 
-/// The lineage lock: an OS lock on a file under ROOT/m5-timing, taken first by
-/// every M5 launch of the lineage and held until it returns, so all validation,
+/// The lineage lock file, directly under ROOT (refinement 7: the plan creates
+/// nothing else, so the timing directory is created only by apply).
+pub(super) fn lineage_lock_path(root: &Path, lineage: u64) -> PathBuf {
+    root.join(format!("prepare-{}.lock", m5_run_id(M5Phase::B1, lineage)))
+}
+
+/// The lineage lock: an OS lock on `lineage_lock_path`, taken first by every
+/// M5 launch of the lineage and held until it returns, so all validation,
 /// every read of B1 and the host records, and every write happen under it.
+/// ROOT must exist; the lock creates no directory.
 pub(super) fn lock_preparation(root: &Path, lineage: u64) -> ResultBox<fs::File> {
-    let directory = root.join("m5-timing");
-    fs::create_dir_all(&directory)?;
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(directory.join(format!("prepare-{}.lock", m5_run_id(M5Phase::B1, lineage))))?;
+        .open(lineage_lock_path(root, lineage))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(fs::TryLockError::WouldBlock) => {
@@ -1254,34 +1032,33 @@ pub(super) fn launch(
     }
 }
 
-/// `verify_run` on one strict read of run.json (refinement 5).
-fn verify_m5_run(config: &RunConfig, entry: &Value) -> ResultBox<RunConfig> {
+/// `verify_run` on one strict read of run.json, which must not name this
+/// machine (refinements 5 to 7).
+fn verify_m5_run(config: &RunConfig, entry: &Value, machine: &str) -> ResultBox<RunConfig> {
     let bytes = fs::read(config.root.join("run.json"))?;
-    strict_json::<Value>(&bytes)?;
+    check_run_json(&bytes, machine)?;
     verify_run_bytes(config, entry, &bytes)
 }
 
-/// Run.json bytes that a receipt hashes pass the strict reader and the host
-/// scan for this machine and the lineage's host first (refinement 6).
-fn check_receipt_bytes(bytes: &[u8], hosts: &[&str]) -> ResultBox<()> {
+/// Run.json bytes pass the strict reader and the host scan.
+fn check_run_json(bytes: &[u8], machine: &str) -> ResultBox<()> {
     strict_json::<Value>(bytes)?;
-    for host in hosts {
-        refuse_host_bytes("run.json", bytes, host)?;
-    }
-    Ok(())
+    refuse_host_bytes("run.json", bytes, machine)
 }
 
-/// Everything a launch decides read-only (refinement 6). Only `apply` writes.
+/// Everything a launch decides read-only (refinements 6 and 7). Only `apply`
+/// writes; the plan creates nothing but the lineage lock.
 struct Plan {
     _lineage_lock: fs::File,
     lineage: u64,
     builder_run: String,
-    /// Commit this machine's host record after the driver closes.
-    commit_host: bool,
-    /// B1's first preparation: write a provisional record, open fresh, commit.
+    /// B1's first preparation: discard a stale provisional record, write this
+    /// machine's, open fresh, commit.
     first_preparation: bool,
     is_builder: bool,
     config: RunConfig,
+    /// B1 preparation: the exact run.json bytes the driver will publish.
+    planned_run_json: Option<Vec<u8>>,
     /// K1 preparation: the predecessor B1, opened with its verified plan.
     predecessor: Option<RunConfig>,
     entry: Option<Value>,
@@ -1297,12 +1074,29 @@ pub(super) fn execute(
     pilots: &dyn PilotProvider,
     output: impl FnMut(Value) -> ResultBox<()>,
 ) -> ResultBox<bool> {
-    let plan = plan(args, inputs, &admitted)?;
-    apply(plan, args, inputs, &admitted, pilots, output)
+    let result = plan(args, inputs, &admitted)
+        .and_then(|plan| apply(plan, args, inputs, &admitted, pilots, output));
+    // Refinement 7: a store I/O error names the lineage and the recovery.
+    result.map_err(|error| match error.downcast_ref::<TrainingDriverError>() {
+        Some(TrainingDriverError::Io(message)) => refused(
+            &args.run,
+            None,
+            &format!(
+                "hit a store I/O error on {} ({message})",
+                admitted.machine_host
+            ),
+            if args.prepare {
+                Recovery::LeadClears
+            } else {
+                Recovery::SignedResume
+            },
+        ),
+        _ => error,
+    })
 }
 
 /// Refinement 6, plan: takes the lineage lock, then runs every check that can
-/// refuse, the driver's comparisons included, and writes nothing.
+/// refuse, the driver's derivation of run.json included, and writes nothing.
 fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> {
     let run = args.run.as_str();
     let (phase, lineage) = m5_run_phase(run).ok_or("invalid M5 run id")?;
@@ -1315,20 +1109,9 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
     let machine = admitted.machine_host.as_str();
     let builder_run = m5_run_id(M5Phase::B1, lineage);
     let b1_prepare = args.prepare && phase == M5Phase::B1;
-    let settled = settle_first_preparation(&args.root, lineage, machine)?;
-    // The lineage runs only on the host its first preparation committed, or will
-    // commit: an uncommitted B1 prepared here commits after it reopens.
+    let settled = settle_first_preparation(&args.root, lineage, b1_prepare)?;
     let authorized = match &settled {
         Settled::Committed { host } => Some(host.clone()),
-        Settled::Uncommitted(_) if b1_prepare => Some(machine.to_owned()),
-        Settled::Uncommitted(_) => {
-            return Err(refused(
-                &builder_run,
-                Some(machine.to_owned()),
-                "holds a prepared run.json",
-                Recovery::RerunOnHost,
-            ))
-        }
         Settled::Fresh => None,
     };
     if let Some((seq, _)) = &args.resume {
@@ -1351,8 +1134,8 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
             ));
         }
     }
-    match &authorized {
-        Some(host) if host != machine => {
+    if let Some(host) = &authorized {
+        if host != machine {
             return Err(refused(
                 &builder_run,
                 Some(host.clone()),
@@ -1360,23 +1143,9 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
                 Recovery::AuthorizedElsewhere,
             ));
         }
-        None if !b1_prepare => return Err("the lineage has no recorded preparation host".into()),
-        _ => {}
     }
-    // A B1 preparation after the first reopens a prepared B1 idempotently and
-    // emits the receipt again; any other B1 state is refused and left as it is.
-    let first_preparation = b1_prepare && matches!(settled, Settled::Fresh);
-    // Apply commits the host record for a first preparation, or for a B1 that
-    // this machine prepared and never committed.
-    let commit_host = first_preparation || matches!(settled, Settled::Uncommitted(_));
-    let reopened = match settled {
-        Settled::Uncommitted(prepared) if b1_prepare => Some(prepared),
-        Settled::Committed { .. } if b1_prepare => {
-            Some(check_reopen(&args.root, &builder_run, machine)?)
-        }
-        _ => None,
-    };
-    let intent = if args.prepare && reopened.is_none() {
+    let first_preparation = matches!(settled, Settled::Fresh);
+    let intent = if args.prepare {
         OpenIntent::PrepareFresh
     } else {
         OpenIntent::Run
@@ -1391,7 +1160,11 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
             );
         }
     } else {
-        verify_m5_run(&config, entry.as_ref().ok_or("missing training_run entry")?)?;
+        verify_m5_run(
+            &config,
+            entry.as_ref().ok_or("missing training_run entry")?,
+            machine,
+        )?;
     }
     config.preflight_open()?;
     let tripwire = serde_json::to_value(&config.tripwire)?;
@@ -1446,15 +1219,23 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
             return Err("stored builder initial checkpoint state sha256 mismatch".into());
         }
     }
-    // A reopen makes the driver's own comparisons here, read-only: the saved
-    // plan (worker count included), checkpoint 0, and the receipt's run.json.
-    if let Some(prepared) = &reopened {
-        config.check_saved_plan(&prepared.saved)?;
-        if prepared.initial_state != expected_initial {
-            return Err("stored builder initial checkpoint state sha256 mismatch".into());
-        }
-        check_receipt_bytes(&prepared.run_json, &[machine])?;
-    }
+    // Refinement 7: B1's run.json is built in memory with the driver's own
+    // derivation, then strict-parsed and host-scanned, before any write.
+    let planned_run_json = if first_preparation {
+        let bytes = match &archived {
+            None => TrainingDriver::planned_run_json(&config, rows, init)?,
+            Some(source) => TrainingDriver::planned_run_json_from_checkpoint(
+                &config,
+                rows,
+                source,
+                &inputs.initial_state_sha256,
+            )?,
+        };
+        check_run_json(&bytes, machine)?;
+        Some(bytes)
+    } else {
+        None
+    };
     // K1 preparation: the predecessor's entry, verified run.json and completed
     // state, all before any write.
     let predecessor = if args.prepare && !is_builder {
@@ -1468,9 +1249,13 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
                 .to_owned(),
         );
         // A5: open the predecessor with the plan its verified run.json records.
-        let saved = verify_m5_run(&previous, builder_entry)?;
+        let saved = verify_m5_run(&previous, builder_entry, machine)?;
         let previous = predecessor_plan(previous, saved);
         previous.preflight_open()?;
+        // K1's own run.json adds only the driver's boundary and derived fields
+        // at open; the configured fields are scanned here, the whole file again
+        // before the receipt.
+        check_run_json(&serde_json::to_vec_pretty(&config)?, machine)?;
         Some(previous)
     } else {
         None
@@ -1480,9 +1265,9 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
         lineage,
         builder_run,
         first_preparation,
-        commit_host,
         is_builder,
         config,
+        planned_run_json,
         predecessor,
         entry,
         tripwire,
@@ -1491,8 +1276,7 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
     })
 }
 
-/// Refinement 6, apply: the only step that writes. Driver work first; then
-/// the host record commits and the launcher's own provisional record goes.
+/// Refinement 6, apply: the only step that writes.
 fn apply(
     plan: Plan,
     args: &Args,
@@ -1505,10 +1289,10 @@ fn apply(
         _lineage_lock,
         lineage,
         builder_run,
-        commit_host,
         first_preparation,
         is_builder,
         config,
+        planned_run_json,
         predecessor,
         entry,
         tripwire,
@@ -1519,10 +1303,11 @@ fn apply(
     let run = args.run.as_str();
     let root = config.root.clone();
     let rows = admitted.tables.rows.clone();
-    // Refinements 2 and 3: B1's first preparation writes a provisional record,
-    // which never binds, before the driver opens; it commits only after the
-    // driver has published B1 and released it.
+    // Refinements 2, 3 and 7: B1's first preparation discards a stale
+    // provisional record (there is no B1) and writes this machine's, which
+    // never binds, before the driver opens; it commits after the driver closes.
     if first_preparation {
+        discard_provisional_host(&args.root, lineage)?;
         write_provisional_host(&args.root, lineage, machine)?;
     }
     let open_builder = |cfg: RunConfig| -> ResultBox<TrainingDriver> {
@@ -1550,7 +1335,7 @@ fn apply(
         Ok(driver) => driver,
         Err(error) => {
             // A refused open removes the provisional record only when B1 was
-            // never created; otherwise the record names the host for recovery.
+            // never created; otherwise the record names the host for the lead.
             if first_preparation
                 && matches!(fs::symlink_metadata(&root), Err(lookup) if lookup.kind() == std::io::ErrorKind::NotFound)
             {
@@ -1566,29 +1351,36 @@ fn apply(
             return Err("prepare requires checkpoint 0".into());
         }
         let state = driver.checkpoint_state_sha256().to_owned();
-        // Closing the driver removes its runner marker, so a crash from here on
-        // leaves a prepared B1 that recovers without proof.
         drop(driver);
         let run_json = fs::read(&run_path)?;
-        check_receipt_bytes(&run_json, &[machine])?;
-        if commit_host && record_prepare_host(&args.root, lineage, machine)? != machine {
-            return Err(refused(
-                &builder_run,
-                authorized_host(&args.root, lineage)?,
-                "was committed by another host",
-                Recovery::AuthorizedElsewhere,
-            ));
+        match &planned_run_json {
+            // The receipt hashes exactly the bytes the plan scanned.
+            Some(planned) if *planned != run_json => {
+                return Err("run.json differs from the planned bytes".into());
+            }
+            Some(_) => {}
+            None => check_run_json(&run_json, machine)?,
         }
-        discard_provisional_host(&args.root, lineage)?;
+        if first_preparation {
+            if record_prepare_host(&args.root, lineage, machine)? != machine {
+                return Err(refused(
+                    &builder_run,
+                    authorized_host(&args.root, lineage)?,
+                    "was committed by another host",
+                    Recovery::AuthorizedElsewhere,
+                ));
+            }
+            discard_provisional_host(&args.root, lineage)?;
+        }
         output(
             json!({"event":"exit","status":"prepared","run_id":run_id,"update":0,"checkpoint_state_sha256":state,"stop_kind":null,"run_json_sha256":sha256_hex(&run_json),"tripwire":tripwire,"prefix_sha256":inputs.manifest_prefix_sha256}),
         )?;
         Ok(true)
     } else {
-        discard_provisional_host(&args.root, lineage)?;
         // Bind the entry to the record while this process holds runner.lock, on
         // one read of run.json.
         let bytes = fs::read(&run_path)?;
+        check_run_json(&bytes, machine)?;
         let persisted: RunConfig = strict_json(&bytes)?;
         verify_run_bytes(
             &RunConfig { root, ..persisted },

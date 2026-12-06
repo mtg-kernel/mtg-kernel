@@ -1014,21 +1014,18 @@ fn failure_receipt(args: &Args, error: &dyn std::error::Error) -> Value {
     receipt["update"] = json!(stop.batch_index);
     let published = |u| root.join(format!("updates/update-{u:04}/checkpoint.json"));
     let current = published(stop.batch_index);
-    let checkpoint = match current.try_exists() {
-        Ok(true) => current,
-        Ok(false) => stop
-            .batch_index
+    // The checkpoint digest is informational: a failed lookup leaves it null,
+    // as before; stop_lookup_error reports only the stop read (refinement 7).
+    let checkpoint = if matches!(current.try_exists(), Ok(true)) {
+        current
+    } else {
+        stop.batch_index
             .checked_sub(1)
             .map(published)
-            .unwrap_or(root.join("initial/checkpoint.json")),
-        Err(error) => {
-            lookup(&mut receipt, &error);
-            return receipt;
-        }
+            .unwrap_or(root.join("initial/checkpoint.json"))
     };
-    match stored_state_sha256(&checkpoint) {
-        Ok(pin) => receipt["checkpoint_state_sha256"] = json!(pin),
-        Err(error) => lookup(&mut receipt, &error),
+    if let Ok(pin) = stored_state_sha256(&checkpoint) {
+        receipt["checkpoint_state_sha256"] = json!(pin);
     }
     receipt
 }

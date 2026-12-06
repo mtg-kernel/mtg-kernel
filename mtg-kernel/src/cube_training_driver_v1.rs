@@ -494,11 +494,6 @@ impl RunConfig {
     pub fn preflight_open(&self) -> Result<(), TrainingDriverError> {
         self.check_open_intent(false)
     }
-    /// Refinement 6: the comparison an open of an existing run makes against
-    /// its saved run.json, read-only, so a launcher plan refuses before writing.
-    pub fn check_saved_plan(&self, saved: &RunConfig) -> Result<(), TrainingDriverError> {
-        check_run_plan(saved, self)
-    }
     /// A prepare never recovers, consumes a resume entry or records a death.
     fn check_open_intent(&self, locked: bool) -> Result<(), TrainingDriverError> {
         match self.open_intent {
@@ -1300,6 +1295,104 @@ fn check_run_plan(saved: &RunConfig, proposed: &RunConfig) -> Result<(), Trainin
     Ok(())
 }
 
+/// The run.json fields an open derives before publishing: the layout pin, the
+/// tripwire mode (M5 keeps Full only with a matching baseline and refuses
+/// otherwise; other runs keep Full only with matching pins, else Q9) and the
+/// window sizes. `open_from_state` and `TrainingDriver::planned_run_json`
+/// share it, so a plan scans the bytes an open will publish (refinement 7).
+fn derive_published_fields(
+    config: &mut RunConfig,
+    initial_model: &ModelV1,
+) -> Result<(), TrainingDriverError> {
+    let layout = model_layout_pin(initial_model);
+    if config.metadata.parameter_layout_sha256.is_empty() {
+        config.metadata.parameter_layout_sha256 = layout;
+    } else if config.metadata.parameter_layout_sha256 != layout {
+        return Err(invalid(
+            "configured parameter layout differs from the model",
+        ));
+    }
+    config.validate()?;
+    let m5_namespace = config.namespace == M5_NAMESPACE;
+    let keep_full = match &config.tripwire {
+        // D11.2 item 5 and D11.6 item 5: M5 runs in Full mode from game 0; a
+        // mismatched baseline is refused, never downgraded to Q9.
+        TripwireMode::Full { baseline } if m5_namespace => {
+            if !m5::m5_baseline_matches(config, baseline) {
+                return Err(invalid(
+                    "the M5 census baseline differs from the run's build record or fence",
+                ));
+            }
+            true
+        }
+        TripwireMode::Full { baseline } => baseline.matches(&config.pins),
+        _ => false,
+    };
+    if !keep_full {
+        config.tripwire = TripwireMode::Q9;
+    }
+    let scheduled_games = config.update_range[1]
+        .checked_mul(PODS_PER_UPDATE * crate::cube_pod_runner_v1::TRAINING_POD_GAMES as u64)
+        .ok_or_else(|| invalid("scheduled game count overflow"))?;
+    let window_sizes = tripwire_window_sizes(scheduled_games);
+    if !config.tripwire_window_games.is_empty() && config.tripwire_window_games != window_sizes {
+        return Err(invalid(
+            "tripwire window layout differs from the update range",
+        ));
+    }
+    config.tripwire_window_games = window_sizes;
+    Ok(())
+}
+
+/// Refinement 7: refuses bytes that name `host` (case-insensitive), in the raw
+/// text and in every decoded string and key of strict JSON.
+fn refuse_host_text(
+    what: &str,
+    bytes: &[u8],
+    host: Option<&str>,
+) -> Result<(), TrainingDriverError> {
+    fn names(value: &Value, host: &str) -> bool {
+        match value {
+            Value::String(text) => text.to_ascii_lowercase().contains(host),
+            Value::Array(items) => items.iter().any(|item| names(item, host)),
+            Value::Object(fields) => fields
+                .iter()
+                .any(|(key, item)| key.to_ascii_lowercase().contains(host) || names(item, host)),
+            _ => false,
+        }
+    }
+    let decoded: Value = m5::strict_from_slice(bytes)?;
+    let Some(host) = host.map(|host| host.trim().to_ascii_lowercase()) else {
+        return Ok(());
+    };
+    if !host.is_empty()
+        && (String::from_utf8_lossy(bytes)
+            .to_ascii_lowercase()
+            .contains(&host)
+            || names(&decoded, &host))
+    {
+        return Err(invalid(format!(
+            "{what} names this run's host; host identity never enters hashed bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether the store directory `path` exists, by its own metadata: NotFound is
+/// false; a link (dangling or not) or a non-directory is an I/O error, never
+/// "absent" (refinement 7).
+fn store_directory(path: &Path) -> Result<bool, TrainingDriverError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => Err(TrainingDriverError::Io(format!(
+            "{} is a link or not a directory",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, TrainingDriverError> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
@@ -1349,7 +1442,7 @@ fn stop_directory(root: &Path) -> PathBuf {
 
 fn stop_paths(root: &Path) -> Result<Vec<PathBuf>, TrainingDriverError> {
     let directory = stop_directory(root);
-    if !directory.try_exists()? {
+    if !store_directory(&directory)? {
         return Ok(Vec::new());
     }
     let mut paths = Vec::new();
@@ -1580,23 +1673,30 @@ fn read_commit(
 fn read_partial_pods(directory: &Path) -> Result<Vec<Value>, TrainingDriverError> {
     let mut batch = Vec::new();
     let partial = directory.join("partial");
-    if partial.try_exists()? {
+    if store_directory(&partial)? {
         let mut files: Vec<PathBuf> = fs::read_dir(&partial)?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<Result<_, _>>()?;
         files.sort();
-        for path in files {
-            // The runner can die while writing the last pod. Keep the complete rows.
-            if let Ok(pod) = m5::strict_from_slice(&fs::read(path)?) {
-                batch.push(pod);
+        let last = files.len().saturating_sub(1);
+        for (index, path) in files.into_iter().enumerate() {
+            let bytes = fs::read(path)?;
+            // The runner can die while writing the last pod, so only the last
+            // row may be torn (not JSON at all). Refinement 7: any other row
+            // that fails the strict reader, duplicate members included, is
+            // refused, never skipped.
+            let torn = serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err();
+            if torn && index == last {
+                continue;
             }
+            batch.push(m5::strict_from_slice(&bytes)?);
         }
     }
     Ok(batch)
 }
 
 fn update_directories(directory: &Path) -> Result<Vec<PathBuf>, TrainingDriverError> {
-    if !directory.try_exists()? {
+    if !store_directory(directory)? {
         return Ok(Vec::new());
     }
     let mut directories = Vec::new();
@@ -1672,12 +1772,14 @@ fn restore_update_pilot_path(
     root: &Path,
     update_dir: &Path,
     update: u64,
+    host: Option<&str>,
 ) -> Result<(), TrainingDriverError> {
     let source = update_dir.join("pilot_path.json");
     if !source.try_exists()? {
         return Ok(());
     }
     let bytes = fs::read(&source)?;
+    refuse_host_text("pilot_path.json", &bytes, host)?;
     let commit: CommitManifest = read_json(&update_dir.join("commit.json"))?;
     if commit.files.get("pilot_path.json") != Some(&sha256_hex(&bytes)) {
         return Err(invalid(
@@ -1709,7 +1811,11 @@ fn check_sampled_commit(sampled: bool, commit: &CommitManifest) -> Result<(), Tr
     Ok(())
 }
 
-fn recover(root: &Path, replay_uncommitted_batch: Option<u64>) -> Result<(), TrainingDriverError> {
+fn recover(
+    root: &Path,
+    replay_uncommitted_batch: Option<u64>,
+    host: Option<&str>,
+) -> Result<(), TrainingDriverError> {
     let pending = root.join("pending");
     let updates = root.join("updates");
     fs::create_dir_all(&pending)?;
@@ -1740,7 +1846,7 @@ fn recover(root: &Path, replay_uncommitted_batch: Option<u64>) -> Result<(), Tra
             sync_directory(&pending)?;
             sync_directory(&updates)?;
             restore_update_league_snapshot(root, &destination)?;
-            restore_update_pilot_path(root, &destination, update)?;
+            restore_update_pilot_path(root, &destination, update, host)?;
             published_stop(root, &destination, update)?;
             continue;
         }
@@ -1762,7 +1868,7 @@ fn recover(root: &Path, replay_uncommitted_batch: Option<u64>) -> Result<(), Tra
     for directory in update_directories(&updates)? {
         let update = index_from_update_path(&directory)?;
         restore_update_league_snapshot(root, &directory)?;
-        restore_update_pilot_path(root, &directory, update)?;
+        restore_update_pilot_path(root, &directory, update, host)?;
         if directory.join("stop.json").try_exists()? {
             published_stop(root, &directory, update)?;
         }
@@ -1780,7 +1886,7 @@ fn index_from_update_path(path: &Path) -> Result<u64, TrainingDriverError> {
 
 fn published_update_indices(root: &Path) -> Result<Vec<u64>, TrainingDriverError> {
     let updates = root.join("updates");
-    if !updates.try_exists()? {
+    if !store_directory(&updates)? {
         return Ok(Vec::new());
     }
     let mut entries = update_directories(&updates)?
@@ -2240,6 +2346,37 @@ impl TrainingDriver {
 
     /// Open a restarted builder-only run by loading an archived pinned initial
     /// checkpoint (D0.12 / D0.18) without drawing the initialiser seed again.
+    /// Refinement 7: the exact run.json bytes a fresh builder open publishes,
+    /// derived in memory without touching the store.
+    pub fn planned_run_json(
+        config: &RunConfig,
+        rows: &ModelCardRowsV1,
+        init_seed: u64,
+    ) -> Result<Vec<u8>, TrainingDriverError> {
+        let mut config = config.clone();
+        let model = Self::initial_model(rows, init_seed)?;
+        derive_published_fields(&mut config, &model)?;
+        json_bytes(&config)
+    }
+
+    /// `planned_run_json` for a builder that restarts from an archived checkpoint.
+    pub fn planned_run_json_from_checkpoint(
+        config: &RunConfig,
+        rows: &ModelCardRowsV1,
+        source_checkpoint: &Checkpoint,
+        expected_source_state_sha256: &str,
+    ) -> Result<Vec<u8>, TrainingDriverError> {
+        let mut config = config.clone();
+        let (model, _) = Self::restore_archived_initial_checkpoint(
+            &config,
+            rows,
+            source_checkpoint,
+            expected_source_state_sha256,
+        )?;
+        derive_published_fields(&mut config, &model)?;
+        json_bytes(&config)
+    }
+
     pub fn open_from_initial_checkpoint(
         config: RunConfig,
         rows: Arc<ModelCardRowsV1>,
@@ -2314,49 +2451,17 @@ impl TrainingDriver {
         builder_boundary: Option<(PickBoundary, &Path)>,
         verify_initial_checkpoint: bool,
     ) -> Result<Self, TrainingDriverError> {
-        let layout = model_layout_pin(&initial_model);
-        if config.metadata.parameter_layout_sha256.is_empty() {
-            config.metadata.parameter_layout_sha256 = layout.clone();
-        } else if config.metadata.parameter_layout_sha256 != layout {
-            return Err(invalid(
-                "configured parameter layout differs from the model",
-            ));
-        }
-        config.validate()?;
-        let m5_namespace = config.namespace == M5_NAMESPACE;
+        derive_published_fields(&mut config, &initial_model)?;
+        let layout = config.metadata.parameter_layout_sha256.clone();
         let census_rates = match &config.tripwire {
-            TripwireMode::Full { baseline }
-                if (m5_namespace && m5::m5_baseline_matches(&config, baseline))
-                    || (!m5_namespace && baseline.matches(&config.pins)) =>
-            {
+            TripwireMode::Full { baseline } => {
                 let files = config.tripwire_files.as_ref().ok_or_else(|| {
                     invalid("matching census-b baseline needs its pinned evidence")
                 })?;
                 Some(baseline.load(files)?)
             }
-            // D11.2 item 5 and D11.6 item 5: M5 runs in Full mode from game 0; a
-            // mismatched baseline is refused, never downgraded to Q9.
-            TripwireMode::Full { .. } if m5_namespace => {
-                return Err(invalid(
-                    "the M5 census baseline differs from the run's build record or fence",
-                ));
-            }
-            _ => {
-                config.tripwire = TripwireMode::Q9;
-                None
-            }
+            _ => None,
         };
-        let scheduled_games = config.update_range[1]
-            .checked_mul(PODS_PER_UPDATE * crate::cube_pod_runner_v1::TRAINING_POD_GAMES as u64)
-            .ok_or_else(|| invalid("scheduled game count overflow"))?;
-        let window_sizes = tripwire_window_sizes(scheduled_games);
-        if !config.tripwire_window_games.is_empty() && config.tripwire_window_games != window_sizes
-        {
-            return Err(invalid(
-                "tripwire window layout differs from the update range",
-            ));
-        }
-        config.tripwire_window_games = window_sizes;
         if config.label != "shakedown"
             && config.label != M4_SMOKE_LABEL
             && initial_lineage
@@ -2453,7 +2558,11 @@ impl TrainingDriver {
             check_run_plan(&saved, &config)?;
             runner = Some(RunnerMarker::open(&config.root, Some(receipt))?);
         }
-        recover(&config.root, replay_uncommitted_batch)?;
+        recover(
+            &config.root,
+            replay_uncommitted_batch,
+            config.runtime_host.as_deref(),
+        )?;
         check_stop_ledger(&config.root)?;
         let indices = published_update_indices(&config.root)?;
         if config.segment == Segment::PickPhase {
@@ -3490,7 +3599,12 @@ impl TrainingDriver {
         sync_directory(&self.config.root.join("pending"))?;
         sync_directory(&self.config.root.join("updates"))?;
         restore_update_league_snapshot(&self.config.root, &published)?;
-        restore_update_pilot_path(&self.config.root, &published, update)?;
+        restore_update_pilot_path(
+            &self.config.root,
+            &published,
+            update,
+            self.config.runtime_host.as_deref(),
+        )?;
         published_stop(&self.config.root, &published, update)?;
         self.next_update += 1;
         self.model = model;
@@ -3517,4 +3631,103 @@ pub mod fixtures;
 pub fn tripwire_games_for_test(root: &Path) -> Result<u64, TrainingDriverError> {
     let config: RunConfig = read_json(&root.join("run.json"))?;
     Ok(rebuild_tripwire(root, None, config.tripwire_window_games)?.games())
+}
+
+#[cfg(test)]
+mod refinement7_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn scratch(tag: &str) -> PathBuf {
+        static ID: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "refinement7-{tag}-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn link_directory(link: &Path, target: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let native = |path: &Path| path.to_string_lossy().replace('/', "\\");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(native(link))
+                .arg(native(target))
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "{status:?}");
+        }
+    }
+
+    fn unlink_directory(link: &Path) {
+        #[cfg(unix)]
+        fs::remove_file(link).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(link).unwrap();
+    }
+
+    #[test]
+    fn partial_rows_refuse_duplicates_and_inner_torn_rows() {
+        let dir = scratch("partial");
+        let partial = dir.join("partial");
+        fs::create_dir(&partial).unwrap();
+        fs::write(partial.join("pod-0001.json"), br#"{"pod":1}"#).unwrap();
+        // Only the last row may be torn: it is the one a dying runner writes.
+        fs::write(partial.join("pod-0002.json"), br#"{"pod":2"#).unwrap();
+        assert_eq!(read_partial_pods(&dir).unwrap().len(), 1);
+        fs::write(partial.join("pod-0003.json"), br#"{"pod":3}"#).unwrap();
+        assert!(read_partial_pods(&dir).is_err());
+        // A duplicate member is refused, inner or last, never skipped.
+        fs::write(partial.join("pod-0002.json"), br#"{"pod":2,"pod":4}"#).unwrap();
+        let error = read_partial_pods(&dir).unwrap_err();
+        assert!(error.to_string().contains("duplicate"), "{error}");
+        fs::remove_file(partial.join("pod-0003.json")).unwrap();
+        assert!(read_partial_pods(&dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pilot_path_bytes_are_strict_and_host_free_before_hashing() {
+        let root = scratch("pilot");
+        let update = root.join("updates").join(update_name(0));
+        fs::create_dir_all(&update).unwrap();
+        fs::write(update.join("pilot_path.json"), br#"{"a":"x","a":"y"}"#).unwrap();
+        let error = restore_update_pilot_path(&root, &update, 0, Some("node-q7")).unwrap_err();
+        assert!(error.to_string().contains("duplicate"), "{error}");
+        fs::write(update.join("pilot_path.json"), br#"{"a":"NODE-Q7"}"#).unwrap();
+        let error = restore_update_pilot_path(&root, &update, 0, Some("node-q7")).unwrap_err();
+        assert!(
+            error.to_string().contains("names this run's host"),
+            "{error}"
+        );
+        assert!(!root.join("pilot_path").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn store_directories_refuse_links_and_files() {
+        let root = scratch("stops");
+        assert!(stop_paths(&root).unwrap().is_empty());
+        fs::write(root.join("stops"), b"file").unwrap();
+        assert!(matches!(stop_paths(&root), Err(TrainingDriverError::Io(_))));
+        fs::remove_file(root.join("stops")).unwrap();
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        link_directory(&root.join("stops"), &target);
+        fs::remove_dir(&target).unwrap();
+        // A dangling link is an error, never an empty ledger.
+        assert!(matches!(stop_paths(&root), Err(TrainingDriverError::Io(_))));
+        assert!(matches!(
+            update_directories(&root.join("stops")),
+            Err(TrainingDriverError::Io(_))
+        ));
+        unlink_directory(&root.join("stops"));
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
