@@ -201,6 +201,17 @@ pub(super) fn check_resume(
             }
             return Ok(None);
         }
+        // A pending copy of a published batch must hold the published commit, or
+        // the proof would be spent before recovery refuses the conflict.
+        let published = root.join("updates").join(
+            path.file_name()
+                .ok_or_else(|| invalid("invalid pending update name"))?,
+        );
+        if published.join("commit.json").try_exists()?
+            && fs::read(published.join("commit.json"))? != fs::read(path.join("commit.json"))?
+        {
+            return Err(invalid("pending and published commits differ"));
+        }
         completed.insert(batch);
         pending_commits.push(commit);
     }

@@ -1003,7 +1003,7 @@ const M5_Q8_S_0_09: &str = r#"{"spread":"3242591731706757/36028797018963968","f_
 /// The M5 b1 genesis checkpoint-0 state, seed(["m5-train","pod","i1",0]), on the
 /// fixture tables.
 const M5_GENESIS_B1_STATE: &str =
-    "3d537519cb91262e91093bdd4c992965a335233399e2fb28f22e7169bd027a5a";
+    "d89bdd9763a8ce311fa33810bc50992c90ba7af5718ff090c15e616250245cba";
 
 fn m5_p1() -> PilotPin {
     use mtg_kernel::cube_pilot_adapter_v1::D9DecodingMode;
@@ -1529,7 +1529,10 @@ fn m5_smoke_weights_never_seed_an_m5_restart_lineage() {
         b"Restart lineage 2.\n\nResearch lead, fixture restart\n",
     );
     for (name, needle) in [
-        ("smoke/initial/checkpoint.json", "earlier M5 b<n> lineage"),
+        (
+            "smoke/initial/checkpoint.json",
+            "earlier m5-train b<n> lineage",
+        ),
         (
             "smoke/updates/update-0001/checkpoint.json",
             "untrained builder",
@@ -1924,15 +1927,52 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
         .to_string();
         assert!(error.contains("not a sha256"), "{pin}: {error}");
     }
-    // Ruling 3: a signed restart entry may move the lineage to a named host.
+    // Ruling 3: a restart entry never names or selects a host.
     let machine = m5::machine_host().unwrap();
-    let (_, admitted) = admitted_for(json!({}));
-    assert_eq!(m5::lineage_host(&admitted, 1).unwrap(), "original-host");
-    assert_eq!(m5::lineage_host(&admitted, 2).unwrap(), "original-host");
-    let (_, admitted) = admitted_for(json!({"host":machine}));
-    assert_eq!(m5::lineage_host(&admitted, 2).unwrap(), machine);
-    // This machine is not lineage 1's host, so b1 is refused here.
     let (inputs, admitted) = admitted_for(json!({"host":machine}));
+    let error = m5::config(
+        &m5_args(&root.0, "m5-prepare", "b2"),
+        &inputs,
+        &admitted,
+        "b2",
+        OpenIntent::PrepareFresh,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("never names a host"), "{error}");
+    assert_eq!(m5::authorized_host(&admitted).unwrap(), "original-host");
+
+    // The authorized host is the build entry's, or the one the latest lead-signed
+    // resume entry names. Fresh preparation compares it with this machine.
+    let resume_note = write_pin(
+        &root.0,
+        "RESUME-NOTE.md",
+        b"Research lead, resume on the replacement host\n",
+    );
+    let with_resume = |extra: Value| {
+        let mut entry = json!({"run_id":"m5-train/b1","host_loss_evidence":"fixture host claim",
+            "last_published_update":0,"resume_batch":0,"host":machine});
+        for (key, value) in extra.as_object().unwrap() {
+            entry[key] = value.clone();
+        }
+        let mut manifest = m5_manifest_with(
+            &spec,
+            json!({}),
+            &state,
+            "original-host",
+            serde_json::from_str(M5_Q8_S_0_09).unwrap(),
+            json!({}),
+        );
+        append_entry(&mut manifest, 6, "resume", entry);
+        let mut resume = spec.clone();
+        m5_use_manifest(&root.0, &mut resume, &manifest);
+        let inputs: m5::M5Inputs = serde_json::from_value(resume).unwrap();
+        let admitted = m5::admit(&inputs).unwrap();
+        (inputs, admitted)
+    };
+    // Unsigned: the original host stays authorized, so this machine is refused.
+    let (inputs, admitted) = with_resume(json!({}));
+    assert_eq!(m5::authorized_host(&admitted).unwrap(), "original-host");
     let error = m5::execute(
         &m5_args(&root.0, "m5-prepare", "b1"),
         &inputs,
@@ -1944,4 +1984,146 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
     .to_string();
     assert!(error.contains("authorized host"), "{error}");
     assert!(!root.0.join("b1").exists());
+    // Lead-signed: the replacement host prepares, and run.json records no host.
+    let signed = json!({"signature_line":"Research lead, resume on the replacement host",
+        "note_path":"RESUME-NOTE.md","note_sha256":resume_note["sha256"]});
+    let (inputs, admitted) = with_resume(signed);
+    assert_eq!(m5::authorized_host(&admitted).unwrap(), machine);
+    assert!(m5::execute(
+        &m5_args(&root.0, "m5-prepare", "b1"),
+        &inputs,
+        admitted,
+        &Fixture,
+        |_| Ok(()),
+    )
+    .unwrap());
+    let run: Value =
+        serde_json::from_slice(&fs::read(root.0.join("b1/run.json")).unwrap()).unwrap();
+    assert!(run.get("host").is_none());
+    assert!(!fs::read_to_string(root.0.join("b1/run.json"))
+        .unwrap()
+        .contains(&machine));
+}
+
+/// `deck_signal_summary.q8_sizing(0.2, observed=1024, halted=0).to_record()`.
+const M5_Q8_S_0_20: &str = r#"{"spread":"3602879701896397/18014398509481984","f_raw":"81129638414606681695789005144064/324518553658426762811953039540225","f":"1/2","b1_updates":64,"k1_updates":128,"switch_update":192,"k2_updates":256,"b1_dose_step":16,"k1_dose_step":32,"halt_share":"0","requires_spread_sign_off":false,"requires_halt_authorization":false,"marks":{"b1":{"dose_reads":[16,32,48,64],"owner_views":[64],"read_candidates":[]},"k1":{"dose_reads":[32,64,96,128],"owner_views":[64,128],"read_candidates":[128]},"k2":{"dose_reads":[64,128,192,256],"owner_views":[128,256],"read_candidates":[256]}}}"#;
+
+#[test]
+fn m5_q8_factor_must_follow_the_exact_spread() {
+    // Finding 2: only f_raw changes, to "4"; clamping 4 would need U_B1 = 512, so
+    // the 159-update B1 plan is refused.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let mut q8: Value = serde_json::from_str(M5_Q8_S_0_09).unwrap();
+    q8["f_raw"] = json!("4");
+    let manifest = m5_manifest_with(
+        &spec,
+        json!({}),
+        &state,
+        &m5::machine_host().unwrap(),
+        q8,
+        json!({}),
+    );
+    let mut altered = spec.clone();
+    m5_use_manifest(&root.0, &mut altered, &manifest);
+    let error = m5_b1_config_error(&root.0, &altered).unwrap();
+    assert!(error.contains("exact spread"), "{error}");
+    // The floor: Python's record at s = 0.2 has f_raw just below 1/4 and f = 1/2.
+    let floor: Value = serde_json::from_str(M5_Q8_S_0_20).unwrap();
+    let manifest = m5_manifest_with(
+        &spec,
+        json!({}),
+        &state,
+        &m5::machine_host().unwrap(),
+        floor,
+        json!({}),
+    );
+    let mut floored = spec.clone();
+    m5_use_manifest(&root.0, &mut floored, &manifest);
+    assert_eq!(m5_b1_config_error(&root.0, &floored), None);
+}
+
+#[test]
+fn m5_shakedown_checkpoint_zero_never_seeds_an_m5_lineage() {
+    // Finding 5: a D8 checkpoint 0 with matching metadata carries no m5-train
+    // namespace, so an M5 restart refuses it.
+    let d8_root = Scratch::new();
+    let (args, d8, _) = fixture(&d8_root.0);
+    fs::write(&args.inputs, d8.to_string()).unwrap();
+    assert!(launch(&args).unwrap());
+    let checkpoint = d8_root.0.join("b1/initial/checkpoint.json");
+    let stored: Value = serde_json::from_slice(&fs::read(&checkpoint).unwrap()).unwrap();
+    assert_eq!(stored["run"], "b1");
+    assert!(stored.get("namespace").is_none());
+
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    let checkpoint_pin = pinned(&checkpoint);
+    let state = stored["state_sha256"].as_str().unwrap().to_owned();
+    let note = write_pin(
+        &root.0,
+        "RESTART-NOTE-D8.md",
+        b"Research lead, fixture restart\n",
+    );
+    let mut manifest = m5_manifest(
+        &spec,
+        json!({}),
+        spec["initial_state_sha256"].as_str().unwrap(),
+    );
+    append_entry(
+        &mut manifest,
+        6,
+        "restart",
+        json!({"lineage":2,"signature_line":"Research lead, fixture restart",
+            "note_path":"RESTART-NOTE-D8.md","note_sha256":note["sha256"],
+            "initial_state_sha256":state,"initial_checkpoint_sha256":checkpoint_pin["sha256"]}),
+    );
+    let mut restart = spec.clone();
+    m5_use_manifest(&root.0, &mut restart, &manifest);
+    restart["initial_state_sha256"] = json!(state);
+    restart["initial_checkpoint"] = checkpoint_pin;
+    let error = m5_launch(&m5_args(&root.0, "m5-prepare", "b2"), &restart)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("earlier m5-train b<n> lineage"), "{error}");
+    assert!(!root.0.join("b2/run.json").exists());
+}
+
+#[test]
+fn m5_pending_is_refused_only_as_a_whole_word() {
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let error_for = |line: &str| {
+        let note = write_pin(&root.0, "WORD-NOTE.md", format!("{line}\n").as_bytes());
+        let mut manifest = m5_manifest(&spec, json!({}), &state);
+        append_entry(
+            &mut manifest,
+            6,
+            "restart",
+            json!({"lineage":2,"signature_line":line,"note_path":"WORD-NOTE.md",
+                "note_sha256":note["sha256"],"initial_state_sha256":state}),
+        );
+        let mut restart = spec.clone();
+        m5_use_manifest(&root.0, &mut restart, &manifest);
+        let inputs: m5::M5Inputs = serde_json::from_value(restart).unwrap();
+        let admitted = m5::admit(&inputs).unwrap();
+        m5::config(
+            &m5_args(&root.0, "m5-prepare", "b2"),
+            &inputs,
+            &admitted,
+            "b2",
+            OpenIntent::PrepareFresh,
+        )
+        .err()
+        .map(|error| error.to_string())
+    };
+    assert_eq!(
+        error_for("Research lead, approved after suspending the prior run"),
+        None
+    );
+    assert!(error_for("Research lead, PENDING review")
+        .unwrap()
+        .contains("signature line"));
 }

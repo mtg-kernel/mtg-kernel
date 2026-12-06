@@ -480,8 +480,10 @@ pub struct RunConfig {
     /// sidecar. An M5 resume entry must name it; it never enters `run.json`.
     #[serde(skip)]
     pub runtime_host: Option<String>,
-    /// Set only by [`RunConfig::m5_unbound_fixture`]: driver fixtures may open an
-    /// `m5-train` plan without its binding. Never set by a launcher.
+    /// Set only by [`RunConfig::m5_unbound_fixture`], which exists only with the
+    /// test-only `m5-driver-fixtures` feature: driver fixtures may open an
+    /// `m5-train` plan without its binding.
+    #[cfg(feature = "m5-driver-fixtures")]
     #[doc(hidden)]
     #[serde(skip)]
     pub unbound_m5_fixture: bool,
@@ -580,6 +582,7 @@ impl RunConfig {
             pod_record_version: PodRecordVersion::V2,
             m5: None,
             runtime_host: None,
+            #[cfg(feature = "m5-driver-fixtures")]
             unbound_m5_fixture: false,
         }
     }
@@ -606,8 +609,9 @@ impl RunConfig {
         cfg
     }
 
-    /// Driver fixtures only: [`RunConfig::m5`] with permission to open without an
-    /// M5 binding. Every launcher plan carries its binding.
+    /// Driver fixtures only (`m5-driver-fixtures`): [`RunConfig::m5`] with
+    /// permission to open without an M5 binding. Every launcher plan carries one.
+    #[cfg(feature = "m5-driver-fixtures")]
     #[doc(hidden)]
     pub fn m5_unbound_fixture(
         root: impl Into<PathBuf>,
@@ -796,6 +800,10 @@ pub struct Checkpoint {
     pub league: Vec<LeagueEntry>,
     pub segment: Segment,
     pub run: String,
+    /// The training namespace of an M5 checkpoint, which binds its provenance.
+    /// Omitted outside M5, so D8 checkpoint bytes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     pub update: u64,
     pub constants: BTreeMap<String, u64>,
     pub lineage: Vec<LineageSegment>,
@@ -831,6 +839,7 @@ impl Checkpoint {
             league,
             segment: config.segment,
             run: config.run.clone(),
+            namespace: (config.namespace == M5_NAMESPACE).then(|| config.namespace.clone()),
             update,
             constants: config.metadata.constants.clone(),
             lineage,
@@ -2102,16 +2111,17 @@ impl TrainingDriver {
             ));
         }
         // D11.5 item 4: an M5 restart starts from an earlier M5 lineage's B1
-        // checkpoint 0, never from a smoke or other namespace's checkpoint.
+        // checkpoint 0, bound to the m5-train namespace it records. A smoke, D8 or
+        // namespace-less checkpoint is refused.
         if config.namespace == M5_NAMESPACE {
-            let earlier = match (m5_run_phase(&source_checkpoint.run), &config.m5) {
-                (Some((M5Phase::B1, source)), Some(binding)) => source < binding.lineage,
-                (Some((M5Phase::B1, _)), None) => config.unbound_m5_fixture,
-                _ => false,
-            };
+            let earlier = source_checkpoint.namespace.as_deref() == Some(M5_NAMESPACE)
+                && match (m5_run_phase(&source_checkpoint.run), &config.m5) {
+                    (Some((M5Phase::B1, source)), Some(binding)) => source < binding.lineage,
+                    _ => false,
+                };
             if !earlier {
                 return Err(invalid(
-                    "an M5 restart's checkpoint 0 must come from an earlier M5 b<n> lineage",
+                    "an M5 restart's checkpoint 0 must come from an earlier m5-train b<n> lineage",
                 ));
             }
         }

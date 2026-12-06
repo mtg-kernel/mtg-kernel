@@ -44,6 +44,9 @@ standard-magezero-fixtures = ["limited-fdn-fixtures"]
 # The registry is the frozen Pauper prefix, the Standard registry unchanged, then
 # `data/eternal_v1/cards_v1.json`, so every Standard card keeps its id and program.
 eternal-fixtures = ["standard-magezero-fixtures"]
+# Test builds only: lets the eternal driver tests open an `m5-train` plan without
+# its M5 binding (RunConfig::m5_unbound_fixture). Never enable it in an M5 build.
+m5-driver-fixtures = ["eternal-fixtures"]
 # PERFORMANCE-ONLY instrumentation for examples/bench_kernel.rs (section 5,
 # allocator profile): installs a counting global allocator wrapping the
 # system allocator. Off by default; no effect on any normal build/test.

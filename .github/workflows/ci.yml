@@ -787,7 +787,7 @@ jobs:
           # runner. Checking the library first leaves the second command only
           # the test build and the small targets.
           cargo clippy --release --locked -p mtg-kernel --lib --features eternal-fixtures -- -D warnings
-          cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures -- -D warnings
+          cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures,m5-driver-fixtures -- -D warnings
           # The FlatV9 exports the parity step below reads, written by tests
           # these filters run (flat_policy_v6::).
           export MTG_KERNEL_FLAT_V9_PARITY_OUT="$PWD/flat-v9-parity.json"
@@ -1751,7 +1751,7 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then
             export CARGO_BUILD_JOBS=4
           fi
-          python python/tools/run_rust_integration_tests.py eternal_integration --features eternal-fixtures --list-only eternal-integration-tests.json
+          python python/tools/run_rust_integration_tests.py eternal_integration --features eternal-fixtures,m5-driver-fixtures --list-only eternal-integration-tests.json
 
       # Keep Cargo's fingerprints and dep-info with the outputs, so the parts
       # reuse them only through Cargo's own freshness checks. The commit this
@@ -1946,7 +1946,7 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then
             export CARGO_BUILD_JOBS=2
           fi
-          CARGO_TERM_COLOR=never python python/tools/run_rust_integration_tests.py eternal_integration --features eternal-fixtures --no-run 2>&1 | tee eternal-integration-build.log
+          CARGO_TERM_COLOR=never python python/tools/run_rust_integration_tests.py eternal_integration --features eternal-fixtures,m5-driver-fixtures --no-run 2>&1 | tee eternal-integration-build.log
           if grep -q 'Compiling mtg-kernel' eternal-integration-build.log; then
             echo "::warning::The shared Eternal integration build was not reused: this part compiled the suite again."
           fi
@@ -1959,7 +1959,7 @@ jobs:
             part='${{ matrix.group }}'
             part="${part##*-}"
           fi
-          python python/tools/run_rust_integration_tests.py eternal_integration --features eternal-fixtures --shard-index "$part" --shard-count 8 --executed-list eternal-integration-executed.json
+          python python/tools/run_rust_integration_tests.py eternal_integration --features eternal-fixtures,m5-driver-fixtures --shard-index "$part" --shard-count 8 --executed-list eternal-integration-executed.json
 
       # Pauper, Legacy and Vintage catalog: the Standard catalog plus
       # data/eternal_v1. The Standard suite also runs on it, since every

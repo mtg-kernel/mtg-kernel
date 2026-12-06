@@ -24,16 +24,21 @@
 //!   `lead_authorization` with `note_path` and `note_sha256`.
 //! - `restart` (D11.5 item 4): `lineage`, `signature_line`, `note_path`,
 //!   `note_sha256`, `initial_state_sha256`, and optionally
-//!   `initial_checkpoint_sha256`, the lineage's own `q8`, and `host`, a
-//!   same-platform replacement host for a planned move.
+//!   `initial_checkpoint_sha256` and the lineage's own `q8`. A restart entry
+//!   never names a host.
+//! - `training_run`: `run_id` `m5-train/<run>`, `tripwire` and `run.json` in `files`.
+//! - `resume`: as D0's, plus `host` (ruling 3). A resume entry that also carries
+//!   `signature_line`, `note_path` and `note_sha256` is lead-signed.
 //!
 //! As D0 requires of restart entries, a signature or sign-off line authorizes
-//! only if it begins "Research lead,", is not a pending placeholder, and equals a
+//! only if it begins "Research lead,", has no word "pending", and equals a
 //! complete line of the note at `note_path` (relative to the manifest's
-//! directory), whose sha256 is `note_sha256`. A planned host move uses a restart lineage; a resume entry
-//! naming a replacement host only recovers an unrecorded exit.
-//! - `training_run`: `run_id` `m5-train/<run>`, `tripwire` and `run.json` in `files`.
-//! - `resume`: as D0's, plus `host` (ruling 3).
+//! directory), whose sha256 is `note_sha256`.
+//!
+//! Ruling 3: the authorized host is the build entry's host, or the host named by
+//! the latest lead-signed resume entry. A run without a resume proof must run on
+//! it, compared with this machine's own name; with a proof, the driver checks
+//! the entry's host. The host never enters `run.json` or a hashed file.
 
 use super::{
     advance, predecessor_plan, set_table_metadata, valid_lead_branch, verify_run, Args, Baseline,
@@ -146,7 +151,9 @@ fn check_lead_signature(entry: &Value, line_field: &str, manifest_dir: &Path) ->
         .filter(|line| {
             line.starts_with(LEAD_SIGNATURE)
                 && !line[LEAD_SIGNATURE.len()..].trim().is_empty()
-                && !line.to_ascii_lowercase().contains("pending")
+                && !line
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|word| word.eq_ignore_ascii_case("pending"))
         })
         .ok_or_else(|| format!("{line_field} lacks the research lead's signature line"))?;
     let note = entry["note_path"]
@@ -321,6 +328,12 @@ fn lineage_plan(
     let restart = unique(&admitted.entries, "restart", |e| e["lineage"] == lineage)?
         .ok_or_else(|| format!("restart lineage {lineage} has no restart entry"))?;
     check_lead_signature(restart, "signature_line", &admitted.manifest_dir)?;
+    if restart.get("host").is_some() {
+        return Err(
+            "a restart entry never names a host; a replacement host needs a lead resume entry"
+                .into(),
+        );
+    }
     let plan = if restart.get("q8").is_some() {
         q8(restart)?
     } else {
@@ -342,23 +355,24 @@ fn lineage_plan(
     Ok((plan, state.to_owned(), checkpoint))
 }
 
-/// Ruling 3: the host a lineage runs on without a resume entry. Lineage 1 runs on
-/// the build entry's host; a signed restart entry may name a same-platform
-/// replacement host for a planned move.
-pub(super) fn lineage_host(admitted: &Admitted, lineage: u64) -> ResultBox<String> {
-    if lineage > 1 {
-        let restart = unique(&admitted.entries, "restart", |e| e["lineage"] == lineage)?
-            .ok_or_else(|| format!("restart lineage {lineage} has no restart entry"))?;
-        check_lead_signature(restart, "signature_line", &admitted.manifest_dir)?;
-        if let Some(host) = restart.get("host") {
-            return Ok(host
-                .as_str()
-                .filter(|host| !host.trim().is_empty())
-                .ok_or("the restart entry's host is not a host name")?
-                .to_owned());
-        }
-    }
-    Ok(admitted.pinned_host.clone())
+/// Ruling 3: the authorized host is the build entry's host, or the host named by
+/// the latest lead-signed resume entry (one carrying a signature line, which must
+/// then verify). Restart entries never select a host.
+pub(super) fn authorized_host(admitted: &Admitted) -> ResultBox<String> {
+    let latest = admitted
+        .entries
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "resume" && e.get("signature_line").is_some());
+    let Some(entry) = latest else {
+        return Ok(admitted.pinned_host.clone());
+    };
+    check_lead_signature(entry, "signature_line", &admitted.manifest_dir)?;
+    Ok(entry["host"]
+        .as_str()
+        .filter(|host| !host.trim().is_empty())
+        .ok_or("the signed resume entry names no host")?
+        .to_owned())
 }
 
 pub(super) fn config(
@@ -474,9 +488,9 @@ pub(super) fn execute(
     }
     // Ruling 3: without a resume entry (whose host the driver checks), the run is on
     // its lineage's authorized host, compared with this machine's own name.
-    if args.resume.is_none() && admitted.machine_host != lineage_host(&admitted, lineage)? {
+    if args.resume.is_none() && admitted.machine_host != authorized_host(&admitted)? {
         return Err(
-            "this machine is not the lineage's authorized host; a move needs a signed restart or resume entry"
+            "this machine is not the authorized host; a replacement host needs a lead-signed resume entry"
                 .into(),
         );
     }
@@ -619,8 +633,8 @@ fn smoke(
     {
         return Err("the smoke takes no pilot, census, checkpoint or resume".into());
     }
-    if admitted.machine_host != admitted.pinned_host {
-        return Err("the smoke runs on the build entry's host".into());
+    if admitted.machine_host != authorized_host(&admitted)? {
+        return Err("the smoke runs on the authorized host".into());
     }
     let mut cfg = RunConfig::m4_smoke(args.root.join(&args.run), args.run.as_str());
     cfg.workers = args.threads;

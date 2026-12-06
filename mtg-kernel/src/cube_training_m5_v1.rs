@@ -185,6 +185,107 @@ struct Q8Marks {
     k2: CheckpointMarks,
 }
 
+/// Unsigned integers as little-endian 32-bit limbs: enough for the exact Q8 check,
+/// whose binary64 spreads can have denominators far beyond `u128`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Big(Vec<u32>);
+
+impl Big {
+    fn small(value: u32) -> Self {
+        Big(vec![value]).trimmed()
+    }
+
+    fn trimmed(mut self) -> Self {
+        while self.0.last() == Some(&0) {
+            self.0.pop();
+        }
+        self
+    }
+
+    fn decimal(text: &str) -> Option<Self> {
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let mut limbs: Vec<u32> = Vec::new();
+        for digit in text.bytes() {
+            let mut carry = u64::from(digit - b'0');
+            for limb in &mut limbs {
+                let value = u64::from(*limb) * 10 + carry;
+                *limb = value as u32;
+                carry = value >> 32;
+            }
+            if carry > 0 {
+                limbs.push(carry as u32);
+            }
+        }
+        Some(Big(limbs).trimmed())
+    }
+
+    fn mul(&self, other: &Self) -> Self {
+        let mut out = vec![0u32; self.0.len() + other.0.len()];
+        for (i, &a) in self.0.iter().enumerate() {
+            let mut carry = 0u64;
+            for (j, &b) in other.0.iter().enumerate() {
+                let value = u64::from(out[i + j]) + u64::from(a) * u64::from(b) + carry;
+                out[i + j] = value as u32;
+                carry = value >> 32;
+            }
+            let mut k = i + other.0.len();
+            while carry > 0 {
+                let value = u64::from(out[k]) + carry;
+                out[k] = value as u32;
+                carry = value >> 32;
+                k += 1;
+            }
+        }
+        Big(out).trimmed()
+    }
+}
+
+impl Ord for Big {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .len()
+            .cmp(&other.0.len())
+            .then_with(|| self.0.iter().rev().cmp(other.0.iter().rev()))
+    }
+}
+
+impl PartialOrd for Big {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn big_ratio(text: &str) -> Option<(Big, Big)> {
+    if !is_positive_ratio_text(text) {
+        return None;
+    }
+    let (p, q) = text.split_once('/').unwrap_or((text, "1"));
+    Some((Big::decimal(p)?, Big::decimal(q)?))
+}
+
+/// D11.4 item 2, exactly: `f_raw = (1/10 / s)^2 = sq^2 / (100 sp^2)` for
+/// `s = sp/sq`, and `f = clamp(f_raw, 1/2, 4)`.
+fn exact_factor(spread: &str, f_raw: &str, f: &str) -> bool {
+    let (Some((sp, sq)), Some((ap, aq)), Some((fp, fq))) =
+        (big_ratio(spread), big_ratio(f_raw), big_ratio(f))
+    else {
+        return false;
+    };
+    let (one, two, four) = (Big::small(1), Big::small(2), Big::small(4));
+    if ap.mul(&Big::small(100)).mul(&sp).mul(&sp) != aq.mul(&sq).mul(&sq) {
+        return false;
+    }
+    if ap >= aq.mul(&four) {
+        fp == four && fq == one
+    } else if ap.mul(&two) <= aq {
+        fp == one && fq == two
+    } else {
+        fp.mul(&aq) == fq.mul(&ap)
+    }
+}
+
 /// An exact positive rational as Python's `str(Fraction)` writes it.
 fn is_positive_ratio_text(text: &str) -> bool {
     let digits = |part: &str| {
@@ -247,12 +348,16 @@ impl M5Sizing {
         sizing.verify()?;
         // D11.4 case C: an undefined spread records its reason, sizes at the cap and
         // needs sign-off. Case B: a defined spread records exact rationals.
-        let spread_consistent = if record.spread.starts_with("undefined: ") {
-            record.f_raw == record.spread && record.f == "4" && record.requires_spread_sign_off
+        let defined = !record.spread.starts_with("undefined: ");
+        if defined && !exact_factor(&record.spread, &record.f_raw, &record.f) {
+            return Err(invalid(
+                "the Q8 record's f_raw or f differs from its exact spread",
+            ));
+        }
+        let spread_consistent = if defined {
+            !record.requires_spread_sign_off
         } else {
-            is_positive_ratio_text(&record.spread)
-                && is_positive_ratio_text(&record.f_raw)
-                && !record.requires_spread_sign_off
+            record.f_raw == record.spread && record.f == "4" && record.requires_spread_sign_off
         };
         // D11.4 case B2: halts above 5% of the 1,024 planned games need a decision.
         let halts_over = match record.halt_share.as_str() {
@@ -392,7 +497,8 @@ pub(super) fn validate_m5(config: &RunConfig) -> Result<(), TrainingDriverError>
         return Err(invalid("an M5 run.json never records a host"));
     }
     let Some(binding) = &config.m5 else {
-        // Only driver fixtures open an M5 plan without its binding.
+        // Only test builds' driver fixtures open an M5 plan without its binding.
+        #[cfg(feature = "m5-driver-fixtures")]
         if config.unbound_m5_fixture {
             return Ok(());
         }
