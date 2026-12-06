@@ -584,6 +584,7 @@ pub mod policy_observation_v7;
 pub mod policy_observation_v8;
 pub mod policy_observation_v9;
 pub mod policy_observation_variable_cast_v1;
+pub mod pooled_store_exactness_v1;
 pub mod rl_variable_cast_v1;
 pub mod rules_meaning_authority_v1;
 pub mod rules_meaning_garruk_v1;
