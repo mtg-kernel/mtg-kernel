@@ -654,6 +654,51 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("name: eternal-integration-build-${{ matrix.os }}-${{ github.run_attempt }}", build)
         self.assertIn("pattern: eternal-integration-build-${{ matrix.os }}-*", parts)
 
+    def test_the_cube_training_launcher_example_tests_run(self):
+        # #1155: no job ran the launcher example's tests. The Eternal Standard part runs them on top of the
+        # shared eternal-fixtures build, once per system of the parts matrix, with the example's required
+        # features and no test filter.
+        import tomllib
+
+        root = WORKFLOW.parents[2]
+        manifest = tomllib.loads((root / "mtg-kernel" / "Cargo.toml").read_text(encoding="utf-8"))
+        (example,) = [entry for entry in manifest["example"] if entry["name"] == "cube_training_launcher_v1"]
+        source = (root / "mtg-kernel" / "examples" / "cube_training_launcher_v1.rs").read_text(encoding="utf-8")
+        self.assertIn('#[path = "cube_training_launcher/tests.rs"]\nmod tests;', source)
+        tests = (root / "mtg-kernel" / "examples" / "cube_training_launcher" / "tests.rs").read_text(encoding="utf-8")
+        self.assertIn("#[test]", tests)
+
+        parts = job_block("rust-eternal-integration-parts", "eternal-integration-inventory")
+        steps = {step.split("\n", 1)[0]: step for step in parts.split("\n      - name: ")[1:]}
+        step = steps["Run the Cube training launcher example tests"]
+        self.assertIn("        if: matrix.group == 'eternal-standard'\n", step)
+        (command,) = [line.strip() for line in step.splitlines() if "--example cube_training_launcher_v1" in line]
+        # The command runs on every system: it is a top-level line of the script, after the Linux job-count
+        # conditional has closed and inside no if block, so a misplaced `fi` cannot skip it on Windows.
+        script = step.split("        run: |\n", 1)[1].splitlines()
+        depth, command_depth = 0, None
+        for line in script:
+            words = line.split()
+            if words[:1] == ["if"]:
+                depth += 1
+            elif words[:1] == ["fi"]:
+                depth -= 1
+            elif "--example cube_training_launcher_v1" in line:
+                command_depth = depth
+                self.assertEqual(line, "          " + command)
+        self.assertEqual((depth, command_depth), (0, 0))
+        conditional = [line.strip() for line in script[:3]]
+        self.assertEqual(conditional, ['if [ "$RUNNER_OS" = Linux ]; then', "export CARGO_BUILD_JOBS=2", "fi"])
+        self.assertEqual(script[3].strip(), command)
+        self.assertEqual(command, "cargo test --release --locked -p mtg-kernel --features eternal-fixtures "
+                                  "--example cube_training_launcher_v1")
+        features = command.split("--features ", 1)[1].split()[0].split(",")
+        self.assertLessEqual(set(example["required-features"]), set(features))
+        # It follows the step that checks the shared build was reused, so it links that build's plain library.
+        names = list(steps)
+        self.assertLess(names.index("Check that Cargo reuses the shared build"),
+                        names.index("Run the Cube training launcher example tests"))
+
     def test_artifact_actions_are_pinned_by_commit(self):
         # Every workflow and composite action, either file suffix, quoted or not.
         files = [path for suffix in ("*.yml", "*.yaml") for path in WORKFLOW.parent.parent.rglob(suffix)]

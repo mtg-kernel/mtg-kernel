@@ -425,7 +425,9 @@ fn k1_refuses_builder_short_of_its_pinned_end() {
     builder.update_range = [0, 2];
     // Return from the launcher after the first update commits, without stopping B1.
     let error = execute(&args, &inputs, data, builder, &Fixture, |receipt| {
-        assert_eq!(receipt["status"], "published");
+        // An update receipt carries event "update"; only exit receipts carry status.
+        assert_eq!(receipt["event"], "update");
+        assert_eq!(receipt["stop_kind"], Value::Null);
         assert_eq!(receipt["checkpoint"], 1);
         Err("fixture finished collecting the first update".into())
     })

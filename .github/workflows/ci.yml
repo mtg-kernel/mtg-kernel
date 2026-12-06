@@ -1972,6 +1972,18 @@ jobs:
           fi
           python python/tools/run_rust_integration_tests.py standard_integration --features eternal-fixtures
 
+      # The Cube training launcher example needs eternal-fixtures (its
+      # required-features in mtg-kernel/Cargo.toml) and links the plain
+      # library of the shared build, so only the example itself compiles here.
+      # No other job runs an example's tests (#1155).
+      - name: Run the Cube training launcher example tests
+        if: matrix.group == 'eternal-standard'
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            export CARGO_BUILD_JOBS=2
+          fi
+          cargo test --release --locked -p mtg-kernel --features eternal-fixtures --example cube_training_launcher_v1
+
       - name: Upload the names of the tests this part executed
         if: matrix.group != 'eternal-standard'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
