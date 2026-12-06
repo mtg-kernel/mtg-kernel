@@ -60102,6 +60102,10 @@ mod t17_r18_tests;
 #[path = "engine/t17_r19_w_tests.rs"]
 mod t17_r19_w_tests;
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_r21_copy_tests.rs"]
+mod t17_r21_copy_tests;
+
 #[cfg(all(
     test,
     feature = "limited-fdn-fixtures",

@@ -524,6 +524,122 @@ fn paid_hatcher_and_garruk_publications_end_without_countered_relabelling_both_s
     }
 }
 
+/// Round 21 (Astra's round-20 advisory): a crossing forced inside the
+/// nested Drake Hatcher replay names the same source in the live disposal
+/// (its own owner validation) and in Time Stop's journal replay of that
+/// disposal, charge for charge. Before round 20's fix the journal replay ran
+/// the nested resolution inside a processing scope that named Time Stop.
+#[test]
+fn hatcher_nested_replay_crossings_name_one_source_live_and_replayed() {
+    use crate::drake_hatcher_v1::custody::metered_probes_v1;
+    use crate::step_bound_v1::with_bound_v1;
+
+    let player = PlayerId::P0;
+    let mut origin = ready(player);
+    let hatcher = cast(&mut origin, player, "Drake Hatcher", &[], 2);
+    finish(&mut origin);
+    commit_combat_damage_events(
+        &mut origin,
+        vec![ProposedEvent::damage(
+            hatcher,
+            Target::Player(player.opponent()),
+            1,
+        )],
+    );
+    until(&mut origin, |s| {
+        s.stack
+            .iter()
+            .any(|r| r.source == hatcher && r.kind == StackItemKind::TriggeredAbility)
+    });
+    let time_stop = cast(&mut origin, player, "Time Stop", &[], 6);
+
+    // Pilot: the end turn's intervals, each with the nested replays' charge
+    // windows (interval steps) and whether the journal replay ran them.
+    let answer = |decision: &Decision| match decision {
+        Decision::CastSpellOrPass { .. } => Action::Pass,
+        Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+        Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+        Decision::OrderTriggers { pending, .. } => {
+            Action::OrderTriggers((0..pending.len()).collect())
+        }
+        other => panic!("unexpected native decision {other:?}"),
+    };
+    let done = |s: &GameState| {
+        s.engine.time_stop_v1.is_empty()
+            && s.engine
+                .event_history
+                .has_any(&[crate::event_history_v1::EventKindV1::TimeStopJournalV1])
+    };
+    let mut pilot = origin.clone();
+    let mut decision = advance_until_decision(&mut pilot);
+    let mut answers = Vec::new();
+    let mut windows = Vec::new();
+    metered_probes_v1::take();
+    while !done(&pilot) {
+        assert!(answers.len() < 64, "the end turn finishes");
+        let action = answer(&decision);
+        step(&mut pilot, action.clone()).unwrap();
+        decision = advance_until_decision(&mut pilot);
+        answers.push(action);
+        windows.push(metered_probes_v1::take().replay_windows);
+    }
+    let pick = |journal: bool| {
+        windows
+            .iter()
+            .enumerate()
+            .find_map(|(interval, found)| {
+                found
+                    .iter()
+                    .find(|w| w.2 == journal && w.1 > w.0)
+                    .map(|w| (interval, w.0, w.1))
+            })
+            .unwrap_or_else(|| panic!("a nested replay (journal: {journal}) charged its interval"))
+    };
+    let live = pick(false);
+    let replayed = pick(true);
+    assert_eq!(live.2 - live.1, replayed.2 - replayed.1, "the same replay");
+
+    // The terminal of interval `interval` when its `charge`th step crosses.
+    let crossing = |interval: usize, charge: u64| {
+        let mut state = origin.clone();
+        advance_until_decision(&mut state);
+        for action in &answers[..interval] {
+            step(&mut state, action.clone()).unwrap();
+            advance_until_decision(&mut state);
+        }
+        with_bound_v1(charge - 1, || {
+            let _ = step(&mut state, answers[interval].clone());
+            advance_until_decision(&mut state)
+        })
+    };
+    let mut named = std::collections::BTreeSet::new();
+    for offset in 1..=live.2 - live.1 {
+        let live_stop = crossing(live.0, live.1 + offset);
+        let replayed_stop = crossing(replayed.0, replayed.1 + offset);
+        assert_eq!(
+            live_stop, replayed_stop,
+            "the nested replay's charge {offset} names one source"
+        );
+        let Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source,
+        } = live_stop
+        else {
+            panic!("the bound halt at the nested charge {offset}: {live_stop:?}");
+        };
+        named.insert(source);
+    }
+    // Some charges fall inside the nested resolution, which names the
+    // Hatcher; none names a processing scope over it.
+    assert!(named.contains(&hatcher), "{named:?}");
+    assert!(
+        named
+            .iter()
+            .all(|&source| source == hatcher || source == time_stop),
+        "{named:?}"
+    );
+}
+
 #[test]
 fn paid_storm_virtual_time_stop_exiles_original_and_copy_then_copy_ceases_both_seats() {
     for player in [PlayerId::P0, PlayerId::P1] {

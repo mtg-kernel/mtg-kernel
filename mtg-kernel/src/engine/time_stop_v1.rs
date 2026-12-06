@@ -239,6 +239,8 @@ pub(crate) fn validate(state: &GameState) -> Result<(), String> {
                     // mark and in no processing scope. The owners it
                     // validates replay their own resolutions inside it.
                     OperationV1::Dispose { item } => {
+                        #[cfg(test)]
+                        let _replaying = JournalReplayV1::enter();
                         crate::step_bound_v1::as_live_resolution_v1(
                             replay,
                             item.source,
@@ -428,6 +430,36 @@ pub(crate) fn validate_enclosing_input(
         return Err("end-turn enclosing original world/stack/history changed".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static JOURNAL_REPLAY_V1: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks a journal replay of a disposal for its duration (tests only).
+#[cfg(test)]
+struct JournalReplayV1(bool);
+
+#[cfg(test)]
+impl JournalReplayV1 {
+    fn enter() -> Self {
+        Self(JOURNAL_REPLAY_V1.with(|active| active.replace(true)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for JournalReplayV1 {
+    fn drop(&mut self) {
+        JOURNAL_REPLAY_V1.with(|active| active.set(self.0));
+    }
+}
+
+/// Whether Time Stop's journal validation is replaying a disposal (tests
+/// only): a nested replay's probe tells the live disposal from its replay.
+#[cfg(test)]
+pub(crate) fn journal_replay_active_v1() -> bool {
+    JOURNAL_REPLAY_V1.with(std::cell::Cell::get)
 }
 
 pub(crate) fn begin(state: &mut GameState, item: &StackItem) -> Result<(), String> {

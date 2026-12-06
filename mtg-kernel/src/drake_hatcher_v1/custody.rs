@@ -643,6 +643,9 @@ pub(crate) mod metered_probes_v1 {
         pub(crate) collection_starts: Vec<usize>,
         /// Restores and comparisons a replay ran after its interval crossed.
         pub(crate) late_replay_work: u64,
+        /// Each metered replay's interval steps before and after it, and
+        /// whether Time Stop's journal replay of a disposal ran it (round 21).
+        pub(crate) replay_windows: Vec<(u64, u64, bool)>,
     }
 
     thread_local! {
@@ -659,6 +662,16 @@ pub(crate) mod metered_probes_v1 {
 
     pub(super) fn note_replay_charge(index: u64, charge: u64) {
         PROBES.with(|probes| probes.borrow_mut().replay_charges.push((index, charge)));
+    }
+
+    pub(super) fn note_replay_window(start: u64, end: u64) {
+        let journal = crate::engine::time_stop_v1::journal_replay_active_v1();
+        PROBES.with(|probes| {
+            probes
+                .borrow_mut()
+                .replay_windows
+                .push((start, end, journal))
+        });
     }
 
     /// Notes a restore or comparison when `state`'s metered frame crossed.
@@ -3168,6 +3181,7 @@ fn check_row(
                                     row.index,
                                     meter.steps - charged_before,
                                 );
+                                metered_probes_v1::note_replay_window(charged_before, meter.steps);
                             }
                             let replay = match replayed {
                                 Ok((replay, _decision)) => {
