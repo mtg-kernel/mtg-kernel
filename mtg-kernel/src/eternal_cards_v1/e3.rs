@@ -3100,13 +3100,15 @@ pub(crate) fn storm_copies(
                 .cloned()
         })
         .ok_or("Storm copies lost the targets of their cast")?;
+    // A crossing is latched in `state` by the copies' transaction (round 21).
     let copies = crate::engine::create_targeted_storm_copies_v1(
         state,
         binding,
         &record.targets,
         &record.contracts,
         record.target_spec,
-    )?;
+    )
+    .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
     stage_copy_retargets(state, continuation, copies, path)
 }
 

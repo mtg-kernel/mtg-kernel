@@ -14366,7 +14366,11 @@ fn drive_resumable_inner_with_native_row_v1(
     // Settle before restoring the scope, while the resolving item is held.
     let result = match crossed_v1(state).map_err(StopV1::from).and(result) {
         Ok(progress) => Ok(progress),
-        Err(StopV1::Refused(reason)) => Err(reason),
+        Err(StopV1::Refused(reason)) => {
+            // Round 21: no crossing string passes here unlatched.
+            crate::step_bound_v1::debug_assert_crossing_latched_v1(state, &reason);
+            Err(reason)
+        }
         Err(StopV1::Crossed(crossed)) => {
             if let Some(source) = source {
                 crossed.settle_at(state, source);
@@ -18714,7 +18718,11 @@ fn drive_resumable_in_departure_scope_v1(
             EffectOp::StandardV1(crate::standard_cards_v1::StandardOpV1::EternalV1(op))
                 if op.drives_in_resumable() =>
             {
-                let suspended = crate::eternal_cards_v1::e3::drive(state, &mut continuation, &op, path)?;
+                let suspended = crate::eternal_cards_v1::e3::drive(state, &mut continuation, &op, path)
+                    .inspect_err(|refusal| {
+                        // Round 21: a native op's crossing is latched here.
+                        crate::step_bound_v1::debug_assert_crossing_latched_v1(state, refusal)
+                    })?;
                 crate::step_bound_v1::crossed_native_v1(state)?;
                 if suspended {
                     state.engine.pending_effect = Some(continuation);
@@ -23285,11 +23293,18 @@ fn execute_in_departure_scope_v1(
             ));
         }
         EffectOp::CreateStormCopies { binding } => {
-            if crate::engine::create_storm_spell_copies(state, ctx, *binding).is_err() {
-                state.engine.halted = Some((
-                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                    ctx.source,
-                ));
+            // A crossing, carried to this world's meter with every earlier
+            // copy's charge, returns typed (round 21, A1); only a refusal
+            // fails closed.
+            match crate::engine::create_storm_spell_copies(state, ctx, *binding) {
+                Ok(()) => {}
+                Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => return Err(crossed),
+                Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+                    state.engine.halted = Some((
+                        crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                        ctx.source,
+                    ));
+                }
             }
         }
         EffectOp::DoublePlusOneCountersOnBoundObject { object } => {

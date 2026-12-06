@@ -787,13 +787,21 @@ pub(crate) fn drive(
             if slot >= spell.targets.len() {
                 // Every slot is decided: the copy goes on the stack. A copy
                 // that cannot be made (a target gone for good) is not made.
-                let _ = crate::engine::materialize_copy_snapshot(
-                    state,
-                    spell,
-                    controller,
-                    targets.clone(),
-                    contracts.clone(),
-                );
+                // A crossing, carried to this world's meter by the copy's
+                // transaction, stops here (round 21, A1).
+                if let Err(crate::step_bound_v1::StopV1::Crossed(crossed)) =
+                    crate::engine::materialize_copy_snapshot(
+                        state,
+                        spell,
+                        controller,
+                        targets.clone(),
+                        contracts.clone(),
+                    )
+                {
+                    return Err(crossed.into_native_v1());
+                }
+                // A crossing the copy's final records latched after it was
+                // made stops here too.
                 crate::step_bound_v1::crossed_native_v1(state)?;
                 return Ok(false);
             }

@@ -2333,13 +2333,16 @@ pub(crate) fn finish_selection(
             let Some(target) = chosen else {
                 return Ok(false);
             };
+            // A crossing is latched in `state` by the copy's transaction
+            // (round 21).
             crate::engine::copy_resolving_spell_for_v1(
                 state,
                 continuation.ctx.source,
                 player,
                 Target::Object(target.object),
                 TargetSpec::NonlandPermanent,
-            )?;
+            )
+            .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
             Ok(false)
         }
         E7bChoiceV1::RetargetSlotV1 {

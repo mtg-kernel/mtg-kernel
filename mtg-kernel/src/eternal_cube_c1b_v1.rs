@@ -762,13 +762,16 @@ pub(crate) fn finish_selection(
             let Some(&Target::Player(target)) = selected.first() else {
                 return Ok(false);
             };
+            // A crossing is latched in `state` by the copy's transaction
+            // (round 21).
             crate::engine::copy_resolving_spell_for_v1(
                 state,
                 continuation.ctx.source,
                 choice.player,
                 Target::Player(target),
                 TargetSpec::AnyPlayer,
-            )?;
+            )
+            .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
             Ok(false)
         }
         C1bChoiceV1::BrutalityDiscardV1 => {

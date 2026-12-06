@@ -506,6 +506,37 @@ pub(crate) fn carry_staged_work_v1(state: &mut GameState, staged: &mut GameState
     false
 }
 
+/// Runs a native transaction on a staged copy of `state`: work whose
+/// refusal must leave the world unchanged. Success adopts the staged world
+/// as it stands, a crossing latched inside it included (the caller stops at
+/// that latch). An early exit, a refusal or a crossing, discards the staged
+/// changes but first carries the staged work back (round 21, A1):
+/// [`carry_staged_work_v1`] keeps every charge it made and settles a
+/// crossing on `state`. A refusal that follows a crossing returns the
+/// crossing, which is then latched in `state`'s meter.
+pub(crate) fn staged_transaction_v1<T>(
+    state: &mut GameState,
+    work: impl FnOnce(&mut GameState) -> Result<T, StopV1>,
+) -> Result<T, StopV1> {
+    let mut staged = state.clone();
+    match work(&mut staged) {
+        Ok(value) => {
+            *state = staged;
+            Ok(value)
+        }
+        Err(stop) => {
+            if carry_staged_work_v1(state, &mut staged) {
+                return Err(StopV1::Crossed(BoundCrossedV1(())));
+            }
+            debug_assert!(
+                !matches!(stop, StopV1::Crossed(_)),
+                "a staged crossing reached no meter: the transaction's world did not cross"
+            );
+            Err(stop)
+        }
+    }
+}
+
 /// Runs a proposed effect on its staged world. A nested preview may settle
 /// the first crossing there while the caller holds the resolving item.
 pub(crate) fn try_staged_effect_v1(
@@ -993,6 +1024,7 @@ impl From<&str> for StopV1 {
 /// errors: the crossing when this interval crossed (the refusal was the
 /// latched crossing, or work after it), else the refusal itself.
 pub(crate) fn classify_refusal_v1(state: &GameState, refusal: String) -> StopV1 {
+    debug_assert_crossing_latched_v1(state, &refusal);
     match crossed_v1(state) {
         Err(crossed) => StopV1::Crossed(crossed),
         Ok(()) => StopV1::Refused(refusal),
@@ -1366,6 +1398,20 @@ pub(crate) fn refuse_crossed_entry_v1(state: &mut GameState) -> Result<(), Strin
         return Err("the decision driver's interval already crossed its work bound".into());
     }
     Ok(())
+}
+
+/// A crossing passed on as a `String` ([`RECONSTRUCTION_CROSSED_V1`]) is
+/// latched in the meter of the world its boundary checks; that boundary
+/// reclassifies it from the meter (round 21: the lead's structural guard).
+/// A staged or cloned world that dropped its crossing, or a reconstruction
+/// that crossed without a frame, fails here in debug builds instead of
+/// passing on as a plain refusal.
+#[inline]
+pub(crate) fn debug_assert_crossing_latched_v1(state: &GameState, refusal: &str) {
+    debug_assert!(
+        refusal != RECONSTRUCTION_CROSSED_V1 || work_exceeded_v1(state),
+        "a crossing refusal reached a boundary whose world's meter holds no crossing"
+    );
 }
 
 /// [`crossed_v1`] for a native routine that only returns `String` errors:

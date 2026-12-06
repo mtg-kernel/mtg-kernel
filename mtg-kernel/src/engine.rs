@@ -37919,7 +37919,7 @@ pub(crate) fn copy_resolving_spell_for_v1(
     controller: PlayerId,
     target: Target,
     spec: TargetSpec,
-) -> Result<(), String> {
+) -> Result<(), crate::step_bound_v1::StopV1> {
     let live = state
         .objects
         .try_get(source)
@@ -37950,56 +37950,59 @@ pub(crate) fn copy_resolving_spell_for_v1(
         }
     };
     let owner = origin.parent_owner;
-    let mut staged = state.clone();
-    let copy_source = staged.objects.push(crate::state::GameObject {
-        card_def,
-        name,
-        owner,
-        controller,
-        zone: Zone::Stack,
-        tapped: false,
-        summoning_sick: false,
-        damage: 0,
-        counters: Default::default(),
-        attachments: Vec::new(),
-        v4: ObjectStateV4::from_card_def(card_def),
-        spell_copy_origin: Some(origin),
-        plotted_turn: None,
-        zone_change_count: 0,
-    });
-    let stack_item_id = next_stack_item_id(&mut staged);
-    let source_contract =
-        StackSourceContractV4::capture(&staged, copy_source, CastMethodV4::Normal);
-    let contract = StackTargetContractV4::try_capture(&staged, target)
-        .ok_or("the chosen stack target records no source")?;
-    let copy = StackItem {
-        kind: StackItemKind::Spell,
-        source: copy_source,
-        controller,
-        targets: vec![target],
-        is_copy: true,
-        inline_effect: None,
-        discarded: Vec::new(),
-        is_flashback: false,
-        mode_chosen: 0,
-        madness_offer: false,
-        kicked: false,
-        v4: StackStateV4 {
-            stack_item_id,
-            cast_method: Some(CastMethodV4::Normal),
-            source_contract: Some(source_contract),
-            target_spec: Some(spec),
-            target_contracts: vec![contract],
-            ..StackStateV4::default()
-        },
-    };
-    record_spell_copy_creation_v1(&mut staged, copy_source, stack_item_id)
-        .map_err(|crossed| crossed.into_native_v1())?;
-    staged.stack.push(copy.clone());
-    validate_spell_stack_source(&staged, &copy)?;
-    validated_stack_item_target_spec(&copy, &staged)?;
-    *state = staged;
-    log_final_targeting_events(state, stack_item_id)
+    // The copy and its creation record commit together; every exit carries
+    // the staged work back (round 21, A1).
+    let stack_item_id = crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+        let copy_source = staged.objects.push(crate::state::GameObject {
+            card_def,
+            name,
+            owner,
+            controller,
+            zone: Zone::Stack,
+            tapped: false,
+            summoning_sick: false,
+            damage: 0,
+            counters: Default::default(),
+            attachments: Vec::new(),
+            v4: ObjectStateV4::from_card_def(card_def),
+            spell_copy_origin: Some(origin),
+            plotted_turn: None,
+            zone_change_count: 0,
+        });
+        let stack_item_id = next_stack_item_id(staged);
+        let source_contract =
+            StackSourceContractV4::capture(staged, copy_source, CastMethodV4::Normal);
+        let contract = StackTargetContractV4::try_capture(staged, target)
+            .ok_or("the chosen stack target records no source")?;
+        let copy = StackItem {
+            kind: StackItemKind::Spell,
+            source: copy_source,
+            controller,
+            targets: vec![target],
+            is_copy: true,
+            inline_effect: None,
+            discarded: Vec::new(),
+            is_flashback: false,
+            mode_chosen: 0,
+            madness_offer: false,
+            kicked: false,
+            v4: StackStateV4 {
+                stack_item_id,
+                cast_method: Some(CastMethodV4::Normal),
+                source_contract: Some(source_contract),
+                target_spec: Some(spec),
+                target_contracts: vec![contract],
+                ..StackStateV4::default()
+            },
+        };
+        record_spell_copy_creation_v1(staged, copy_source, stack_item_id)?;
+        staged.stack.push(copy.clone());
+        validate_spell_stack_source(staged, &copy)?;
+        validated_stack_item_target_spec(&copy, staged)?;
+        Ok(stack_item_id)
+    })?;
+    log_final_targeting_events(state, stack_item_id)?;
+    Ok(())
 }
 
 /// Changes the one target of a spell on the stack to `target`, capturing
@@ -38114,7 +38117,7 @@ pub(crate) fn create_storm_spell_copies(
     state: &mut GameState,
     ctx: &ExecCtx,
     binding: StormCopyBindingV1,
-) -> Result<(), String> {
+) -> Result<(), crate::step_bound_v1::StopV1> {
     if ctx.source != binding.source_contract.source
         || ctx.controller != binding.source_contract.controller
         || ctx
@@ -38133,66 +38136,68 @@ pub(crate) fn create_storm_spell_copies(
     let copy_count = storm_copy_count_from_binding(state, binding)?;
     let parent = state.objects.get(binding.source_contract.source);
     let parent_name = parent.name.clone();
-    let mut staged = state.clone();
-    for _ in 0..copy_count {
-        let copy_source = staged.objects.push(crate::state::GameObject {
-            card_def: binding.source_contract.card_def,
-            name: parent_name.clone(),
-            owner: binding.source_contract.owner,
-            controller: binding.source_contract.controller,
-            zone: Zone::Stack,
-            tapped: false,
-            summoning_sick: false,
-            damage: 0,
-            counters: Default::default(),
-            attachments: Vec::new(),
-            v4: ObjectStateV4::from_card_def(binding.source_contract.card_def),
-            spell_copy_origin: Some(SpellCopyOriginV4 {
-                parent: binding.source_contract.source,
-                parent_card_def: binding.source_contract.card_def,
-                parent_owner: binding.source_contract.owner,
-                parent_controller: binding.source_contract.controller,
-                parent_stack_zone_change_count: binding.source_contract.zone_change_count,
-                parent_was_copy: false,
-                source_types_v1: crate::source_type_hexproof_v1::copy_projection(
-                    binding.source_contract.card_def,
-                    binding.source_contract.cast_method,
-                ),
-            }),
-            plotted_turn: None,
-            zone_change_count: 0,
-        });
-        let stack_item_id = next_stack_item_id(&mut staged);
-        let source_contract =
-            StackSourceContractV4::capture(&staged, copy_source, CastMethodV4::Normal);
-        let copy = StackItem {
-            kind: StackItemKind::Spell,
-            source: copy_source,
-            controller: binding.source_contract.controller,
-            targets: Vec::new(),
-            is_copy: true,
-            inline_effect: None,
-            discarded: Vec::new(),
-            is_flashback: false,
-            mode_chosen: 0,
-            madness_offer: false,
-            kicked: false,
-            v4: StackStateV4 {
-                stack_item_id,
-                cast_method: Some(CastMethodV4::Normal),
-                source_contract: Some(source_contract),
-                target_spec: Some(TargetSpec::None),
-                ..StackStateV4::default()
-            },
-        };
-        record_spell_copy_creation_v1(&mut staged, copy_source, stack_item_id)
-            .map_err(|crossed| crossed.into_native_v1())?;
-        staged.stack.push(copy.clone());
-        validate_spell_stack_source(&staged, &copy)?;
-        validated_stack_item_target_spec(&copy, &staged)?;
-    }
-    *state = staged;
-    Ok(())
+    // Every copy commits or none does; every exit carries the staged work
+    // back, so a crossing on a later copy keeps the earlier copies' charges
+    // (round 21, A1).
+    crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+        for _ in 0..copy_count {
+            let copy_source = staged.objects.push(crate::state::GameObject {
+                card_def: binding.source_contract.card_def,
+                name: parent_name.clone(),
+                owner: binding.source_contract.owner,
+                controller: binding.source_contract.controller,
+                zone: Zone::Stack,
+                tapped: false,
+                summoning_sick: false,
+                damage: 0,
+                counters: Default::default(),
+                attachments: Vec::new(),
+                v4: ObjectStateV4::from_card_def(binding.source_contract.card_def),
+                spell_copy_origin: Some(SpellCopyOriginV4 {
+                    parent: binding.source_contract.source,
+                    parent_card_def: binding.source_contract.card_def,
+                    parent_owner: binding.source_contract.owner,
+                    parent_controller: binding.source_contract.controller,
+                    parent_stack_zone_change_count: binding.source_contract.zone_change_count,
+                    parent_was_copy: false,
+                    source_types_v1: crate::source_type_hexproof_v1::copy_projection(
+                        binding.source_contract.card_def,
+                        binding.source_contract.cast_method,
+                    ),
+                }),
+                plotted_turn: None,
+                zone_change_count: 0,
+            });
+            let stack_item_id = next_stack_item_id(staged);
+            let source_contract =
+                StackSourceContractV4::capture(staged, copy_source, CastMethodV4::Normal);
+            let copy = StackItem {
+                kind: StackItemKind::Spell,
+                source: copy_source,
+                controller: binding.source_contract.controller,
+                targets: Vec::new(),
+                is_copy: true,
+                inline_effect: None,
+                discarded: Vec::new(),
+                is_flashback: false,
+                mode_chosen: 0,
+                madness_offer: false,
+                kicked: false,
+                v4: StackStateV4 {
+                    stack_item_id,
+                    cast_method: Some(CastMethodV4::Normal),
+                    source_contract: Some(source_contract),
+                    target_spec: Some(TargetSpec::None),
+                    ..StackStateV4::default()
+                },
+            };
+            record_spell_copy_creation_v1(staged, copy_source, stack_item_id)?;
+            staged.stack.push(copy.clone());
+            validate_spell_stack_source(staged, &copy)?;
+            validated_stack_item_target_spec(&copy, staged)?;
+        }
+        Ok(())
+    })
 }
 
 /// Storm copies of a targeted spell (Flusterstorm): each copy keeps the
@@ -38204,76 +38209,78 @@ pub(crate) fn create_targeted_storm_copies_v1(
     targets: &[Target],
     target_contracts: &[StackTargetContractV4],
     target_spec: TargetSpec,
-) -> Result<Vec<StackItemId>, String> {
+) -> Result<Vec<StackItemId>, crate::step_bound_v1::StopV1> {
     let copy_count = storm_copy_count_from_binding(state, binding)?;
     let parent_name = state
         .objects
         .get(binding.source_contract.source)
         .name
         .clone();
-    let mut staged = state.clone();
-    let mut created = Vec::new();
-    for _ in 0..copy_count {
-        let copy_source = staged.objects.push(crate::state::GameObject {
-            card_def: binding.source_contract.card_def,
-            name: parent_name.clone(),
-            owner: binding.source_contract.owner,
-            controller: binding.source_contract.controller,
-            zone: Zone::Stack,
-            tapped: false,
-            summoning_sick: false,
-            damage: 0,
-            counters: Default::default(),
-            attachments: Vec::new(),
-            v4: ObjectStateV4::from_card_def(binding.source_contract.card_def),
-            spell_copy_origin: Some(SpellCopyOriginV4 {
-                parent: binding.source_contract.source,
-                parent_card_def: binding.source_contract.card_def,
-                parent_owner: binding.source_contract.owner,
-                parent_controller: binding.source_contract.controller,
-                parent_stack_zone_change_count: binding.source_contract.zone_change_count,
-                parent_was_copy: false,
-                source_types_v1: crate::source_type_hexproof_v1::copy_projection(
-                    binding.source_contract.card_def,
-                    binding.source_contract.cast_method,
-                ),
-            }),
-            plotted_turn: None,
-            zone_change_count: 0,
-        });
-        let stack_item_id = next_stack_item_id(&mut staged);
-        let source_contract =
-            StackSourceContractV4::capture(&staged, copy_source, CastMethodV4::Normal);
-        let copy = StackItem {
-            kind: StackItemKind::Spell,
-            source: copy_source,
-            controller: binding.source_contract.controller,
-            targets: targets.to_vec(),
-            is_copy: true,
-            inline_effect: None,
-            discarded: Vec::new(),
-            is_flashback: false,
-            mode_chosen: 0,
-            madness_offer: false,
-            kicked: false,
-            v4: StackStateV4 {
-                stack_item_id,
-                cast_method: Some(CastMethodV4::Normal),
-                source_contract: Some(source_contract),
-                target_spec: Some(target_spec),
-                target_contracts: target_contracts.to_vec(),
-                ..StackStateV4::default()
-            },
-        };
-        record_spell_copy_creation_v1(&mut staged, copy_source, stack_item_id)
-            .map_err(|crossed| crossed.into_native_v1())?;
-        staged.stack.push(copy.clone());
-        validate_spell_stack_source(&staged, &copy)?;
-        validated_stack_item_target_spec(&copy, &staged)?;
-        created.push(stack_item_id);
-    }
-    *state = staged;
-    Ok(created)
+    // Every copy commits or none does; every exit carries the staged work
+    // back, so a crossing on a later copy keeps the earlier copies' charges
+    // (round 21, A1).
+    crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+        let mut created = Vec::new();
+        for _ in 0..copy_count {
+            let copy_source = staged.objects.push(crate::state::GameObject {
+                card_def: binding.source_contract.card_def,
+                name: parent_name.clone(),
+                owner: binding.source_contract.owner,
+                controller: binding.source_contract.controller,
+                zone: Zone::Stack,
+                tapped: false,
+                summoning_sick: false,
+                damage: 0,
+                counters: Default::default(),
+                attachments: Vec::new(),
+                v4: ObjectStateV4::from_card_def(binding.source_contract.card_def),
+                spell_copy_origin: Some(SpellCopyOriginV4 {
+                    parent: binding.source_contract.source,
+                    parent_card_def: binding.source_contract.card_def,
+                    parent_owner: binding.source_contract.owner,
+                    parent_controller: binding.source_contract.controller,
+                    parent_stack_zone_change_count: binding.source_contract.zone_change_count,
+                    parent_was_copy: false,
+                    source_types_v1: crate::source_type_hexproof_v1::copy_projection(
+                        binding.source_contract.card_def,
+                        binding.source_contract.cast_method,
+                    ),
+                }),
+                plotted_turn: None,
+                zone_change_count: 0,
+            });
+            let stack_item_id = next_stack_item_id(staged);
+            let source_contract =
+                StackSourceContractV4::capture(staged, copy_source, CastMethodV4::Normal);
+            let copy = StackItem {
+                kind: StackItemKind::Spell,
+                source: copy_source,
+                controller: binding.source_contract.controller,
+                targets: targets.to_vec(),
+                is_copy: true,
+                inline_effect: None,
+                discarded: Vec::new(),
+                is_flashback: false,
+                mode_chosen: 0,
+                madness_offer: false,
+                kicked: false,
+                v4: StackStateV4 {
+                    stack_item_id,
+                    cast_method: Some(CastMethodV4::Normal),
+                    source_contract: Some(source_contract),
+                    target_spec: Some(target_spec),
+                    target_contracts: target_contracts.to_vec(),
+                    ..StackStateV4::default()
+                },
+            };
+            record_spell_copy_creation_v1(staged, copy_source, stack_item_id)?;
+            staged.stack.push(copy.clone());
+            validate_spell_stack_source(staged, &copy)?;
+            validated_stack_item_target_spec(&copy, staged)?;
+            created.push(stack_item_id);
+        }
+        Ok(created)
+    })
 }
 
 fn pending_spell_copy_parent(
