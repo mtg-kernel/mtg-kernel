@@ -518,7 +518,7 @@ struct Args {
 impl Args {
     fn parse(args: &[String]) -> ResultBox<Self> {
         let [stage, root, run, inputs, threads_flag, threads, rest @ ..] = args else {
-            return Err("usage: prepare|run ROOT b<n>|k<n> INPUTS.json --threads N [--resume-entry SEQ --records-repository PATH] [--typed-uniform-pilot] [--fill-pod-tails]".into());
+            return Err("usage: prepare|run ROOT b<n>|k<n> INPUTS.json --threads N [--resume-entry SEQ --records-repository PATH] [--typed-uniform-pilot] [--fill-pod-tails] | m5-prepare|m5-run ROOT b<n>|k<n>|k<n>r<m> M5-INPUTS.json --threads N [--resume-entry SEQ --records-repository PATH] (k2 waits for Gate 5) | m4-smoke ROOT RUN M5-INPUTS.json --threads N".into());
         };
         let threads = threads.parse()?;
         let (mode, prepare) = match stage.as_str() {
@@ -640,6 +640,7 @@ fn predecessor_plan(previous: RunConfig, saved: RunConfig) -> RunConfig {
         open_intent: previous.open_intent,
         root: previous.root,
         tripwire_files: previous.tripwire_files,
+        census_evidence: previous.census_evidence,
         resume: None,
         fill_pod_tails: previous.fill_pod_tails,
         runtime_host: previous.runtime_host,

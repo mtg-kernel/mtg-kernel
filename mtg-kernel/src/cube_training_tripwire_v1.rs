@@ -57,6 +57,13 @@ pub struct CensusBaselinePin {
     pub authorization_sha256: String,
 }
 
+/// Round 23 (audit #8): census rates already read and verified by a plan, so
+/// the driver's open uses them instead of reopening the census files.
+#[derive(Debug, Clone)]
+pub struct CensusEvidence {
+    pub(super) rates: CensusRates,
+}
+
 /// Local files used to authenticate a full-mode census baseline.
 #[derive(Debug, Clone)]
 pub struct CensusBaselineFiles {
@@ -115,7 +122,7 @@ impl CensusBaselinePin {
         build_record_sha256: &str,
         fence_sha256: &str,
         inspect: &mut CensusInspect<'_>,
-    ) -> Result<(), TrainingDriverError> {
+    ) -> Result<CensusEvidence, TrainingDriverError> {
         let confirming = self
             .run
             .strip_prefix("census-b-r")
@@ -130,13 +137,13 @@ impl CensusBaselinePin {
                 "the census baseline is stale: its build record or fence differs",
             ));
         }
-        let (_, (games, eligible_v2)) = self.load_inspected(files, inspect)?;
+        let (rates, (games, eligible_v2)) = self.load_inspected(files, inspect)?;
         if games != M5_CENSUS_DRAFTED_GAMES || !eligible_v2 {
             return Err(invalid(
                 "the census summary is incomplete: it needs all 200,004 drafted games and eligible counts",
             ));
         }
-        Ok(())
+        Ok(CensusEvidence { rates })
     }
 
     pub(super) fn matches(&self, pins: &PodPins) -> bool {
@@ -245,7 +252,7 @@ struct CensusEligible {
     cards: Vec<CensusCard>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct CensusRates {
     stop_kinds: BTreeMap<String, Rate>,
     cards: BTreeMap<u16, Rate>,

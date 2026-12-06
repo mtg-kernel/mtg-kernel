@@ -10,8 +10,8 @@ use model::update_model;
 mod tripwire;
 use tripwire::{tripwire_window_sizes, CensusRates, TripwireTracker};
 pub use tripwire::{
-    CensusBaselineFiles, CensusBaselinePin, CensusInspect, CENSUS_ELIGIBLE_SCHEMA_V2,
-    M5_CENSUS_DRAFTED_BLOCKS, M5_CENSUS_DRAFTED_GAMES,
+    CensusBaselineFiles, CensusBaselinePin, CensusEvidence, CensusInspect,
+    CENSUS_ELIGIBLE_SCHEMA_V2, M5_CENSUS_DRAFTED_BLOCKS, M5_CENSUS_DRAFTED_GAMES,
 };
 #[path = "cube_training_m5_v1.rs"]
 mod m5;
@@ -435,6 +435,10 @@ pub struct RunConfig {
     /// Local evidence for the census pins recorded in run.json.
     #[serde(skip)]
     pub tripwire_files: Option<CensusBaselineFiles>,
+    /// Round 23 (audit #8): census rates a plan already verified; when set, the
+    /// open uses them and does not reopen the census files.
+    #[serde(skip)]
+    pub census_evidence: Option<CensusEvidence>,
     /// Launcher-provided D0.3b proof for this open, outside the immutable run plan.
     #[serde(skip)]
     pub resume: Option<ResumeAuthorization>,
@@ -551,6 +555,7 @@ impl RunConfig {
             pilot: PilotSchedule::uniform(),
             tripwire: TripwireMode::Q9,
             tripwire_files: None,
+            census_evidence: None,
             resume: None,
             tripwire_window_games: Vec::new(),
             pins: PodPins::default(),
@@ -1393,6 +1398,14 @@ fn verified_league(
         let bytes = fs::read(builder_root.join(&entry.path))?;
         let snapshot: Checkpoint = m5::strict_from_slice(&bytes)?;
         snapshot.validate()?;
+        // Round 23 (audit #11): exactly the canonical writer's bytes, so a valid
+        // prefix (say, without its final LF) is refused rather than copied.
+        if bytes != json_bytes(&snapshot)? {
+            return Err(invalid(format!(
+                "league snapshot {} differs from its canonical bytes",
+                entry.path
+            )));
+        }
         if snapshot.state_sha256 != entry.pin {
             return Err(invalid(format!(
                 "league snapshot {} differs from its pin",
@@ -1413,6 +1426,37 @@ fn verified_league(
         verified.push((entry.path.clone(), bytes));
     }
     Ok(verified)
+}
+
+/// The league snapshot and checkpoint 0 a fresh builder open writes, as
+/// `open_from_state` builds them (its league is empty, so the snapshot of the
+/// new checkpoint is written and pinned before checkpoint 0 is published).
+fn planned_initial_files_from(
+    mut config: RunConfig,
+    model: &ModelV1,
+    optimizer: &Optimizer,
+) -> Result<Vec<(String, Vec<u8>)>, TrainingDriverError> {
+    derive_published_fields(&mut config, &model_layout_pin(model))?;
+    let mut checkpoint = Checkpoint::new(
+        &config,
+        CubeModelState::from_model(model, optimizer),
+        Vec::new(),
+        0,
+        Vec::new(),
+        pin_reasons(&config, 0),
+        optimizer.head_updates,
+    )?;
+    let entry = league_entry(&config.root, &checkpoint)?;
+    let snapshot = json_bytes(&checkpoint)?;
+    checkpoint.league.push(entry.clone());
+    checkpoint.refresh_pin()?;
+    Ok(vec![
+        (entry.path, snapshot),
+        (
+            "initial/checkpoint.json".to_owned(),
+            json_bytes(&checkpoint)?,
+        ),
+    ])
 }
 
 /// Whether the store directory `path` exists, by its own metadata: NotFound is
@@ -2468,6 +2512,36 @@ impl TrainingDriver {
         verified_league(&builder.root, &checkpoint.league, host).map(|_| ())
     }
 
+    /// Round 22 finding 1: the generated files beyond run.json that a fresh
+    /// builder open publishes and hashes (its league snapshot and checkpoint
+    /// 0), derived in memory as `open_from_state` derives them. Nothing is
+    /// written.
+    pub fn planned_initial_files(
+        config: &RunConfig,
+        rows: &ModelCardRowsV1,
+        init_seed: u64,
+    ) -> Result<Vec<(String, Vec<u8>)>, TrainingDriverError> {
+        let model = Self::initial_model(rows, init_seed)?;
+        let optimizer = Optimizer::new(&model);
+        planned_initial_files_from(config.clone(), &model, &optimizer)
+    }
+
+    /// `planned_initial_files` for a builder that restarts from an archived checkpoint.
+    pub fn planned_initial_files_from_checkpoint(
+        config: &RunConfig,
+        rows: &ModelCardRowsV1,
+        source_checkpoint: &Checkpoint,
+        expected_source_state_sha256: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, TrainingDriverError> {
+        let (model, optimizer) = Self::restore_archived_initial_checkpoint(
+            config,
+            rows,
+            source_checkpoint,
+            expected_source_state_sha256,
+        )?;
+        planned_initial_files_from(config.clone(), &model, &optimizer)
+    }
+
     /// `planned_run_json` for a builder that restarts from an archived checkpoint.
     pub fn planned_run_json_from_checkpoint(
         config: &RunConfig,
@@ -2562,8 +2636,9 @@ impl TrainingDriver {
     ) -> Result<Self, TrainingDriverError> {
         derive_published_fields(&mut config, &model_layout_pin(&initial_model))?;
         let layout = config.metadata.parameter_layout_sha256.clone();
-        let census_rates = match &config.tripwire {
-            TripwireMode::Full { baseline } => {
+        let census_rates = match (&config.tripwire, &config.census_evidence) {
+            (TripwireMode::Full { .. }, Some(evidence)) => Some(evidence.rates.clone()),
+            (TripwireMode::Full { baseline }, None) => {
                 let files = config.tripwire_files.as_ref().ok_or_else(|| {
                     invalid("matching census-b baseline needs its pinned evidence")
                 })?;
@@ -2959,14 +3034,7 @@ impl TrainingDriver {
         {
             return Err(invalid("the segment boundary changed model or input pins"));
         }
-        let mut model = previous.model.model.as_ref().clone();
-        model.copy_build_trunk_to_pick_trunk();
-        let mut state = CubeModelState::from_model(&model, &previous.optimizer);
-        state.pick.reset_optimizer();
-        state.value.reset_optimizer();
-        let (model, optimizer) = state
-            .restore(model, previous.head_updates())
-            .map_err(TrainingDriverError::Update)?;
+        let (model, optimizer) = Self::pick_initial_state(previous)?;
         // Round 21 finding 1: every inherited league snapshot is read and
         // checked before the pick phase's directory or lock is created.
         let league = verified_league(
@@ -2991,6 +3059,74 @@ impl TrainingDriver {
             )),
             false,
         )
+    }
+
+    /// The pick phase's initial model and optimizer, from the completed builder.
+    fn pick_initial_state(previous: &Self) -> Result<(ModelV1, Optimizer), TrainingDriverError> {
+        let mut model = previous.model.model.as_ref().clone();
+        model.copy_build_trunk_to_pick_trunk();
+        let mut state = CubeModelState::from_model(&model, &previous.optimizer);
+        state.pick.reset_optimizer();
+        state.value.reset_optimizer();
+        state
+            .restore(model, previous.head_updates())
+            .map_err(TrainingDriverError::Update)
+    }
+
+    /// Round 22 finding 1: every generated file a fresh pick phase hashes or
+    /// publishes, derived in memory from the completed builder `previous`
+    /// (opened read-only) exactly as `start_pick_phase` and `open_from_state`
+    /// derive them: run.json, checkpoint 0 and the boundary journal. Nothing is
+    /// written.
+    pub fn planned_pick_files(
+        previous: &Self,
+        config: &RunConfig,
+    ) -> Result<Vec<(String, Vec<u8>)>, TrainingDriverError> {
+        let mut config = config.clone();
+        if config.metadata.parameter_layout_sha256.is_empty() {
+            config.metadata.parameter_layout_sha256 =
+                previous.config.metadata.parameter_layout_sha256.clone();
+        }
+        let (model, optimizer) = Self::pick_initial_state(previous)?;
+        derive_published_fields(&mut config, &model_layout_pin(&model))?;
+        config.boundary = Some(PickBoundary {
+            builder_run: previous.config.run.clone(),
+            builder_final_state_sha256: previous.current_pin.clone(),
+        });
+        let checkpoint = Checkpoint::new(
+            &config,
+            CubeModelState::from_model(&model, &optimizer),
+            previous.league.clone(),
+            0,
+            previous.lineage.clone(),
+            pin_reasons(&config, 0),
+            optimizer.head_updates,
+        )?;
+        let record = BoundaryRecord { config, checkpoint };
+        Ok(vec![
+            ("run.json".to_owned(), json_bytes(&record.config)?),
+            (
+                "initial/checkpoint.json".to_owned(),
+                json_bytes(&record.checkpoint)?,
+            ),
+            ("pick-boundary.json".to_owned(), json_bytes(&record)?),
+        ])
+    }
+
+    /// Round 23 (audit #4): closes the driver explicitly. Under the run lock the
+    /// runner marker is removed and its directory synced; a failure is returned
+    /// instead of being dropped.
+    pub fn close(mut self) -> Result<(), TrainingDriverError> {
+        self.runner.close()
+    }
+
+    /// Round 23 (audit #5): makes the namespace of the existing directory
+    /// `path` durable, with the crate's directory-flush support (fsync on Unix;
+    /// FlushFileBuffers on qualified NTFS or ReFS local fixed volumes on
+    /// Windows, anything else refused). A failure is a store I/O error.
+    pub fn sync_directory_durably(path: &Path) -> Result<(), TrainingDriverError> {
+        crate::durable_publication_v1::sync_directory_namespace_v1(path)
+            .map_err(|error| TrainingDriverError::Io(format!("{}: {error}", path.display())))
     }
 
     pub fn checkpoint(&self) -> Result<Checkpoint, TrainingDriverError> {
@@ -3409,14 +3545,22 @@ impl TrainingDriver {
         ledger_stop(&self.config.root, &stop)?;
         // A fully staged commit can still be published by recovery if the
         // rename failed. Preserve it alongside the error ledger.
-        if pending.try_exists()?
-            && matches!(
-                read_commit(pending, update, false, self.config.runtime_host.as_deref()),
-                Ok(None)
-            )
-        {
-            fs::remove_dir_all(pending)?;
-            sync_directory(&self.config.root.join("pending"))?;
+        if pending.try_exists()? {
+            // Round 23 (audit #12): every outcome explicitly. Only a batch with
+            // no valid commit is removed; a lookup failure keeps the directory
+            // and returns both diagnostics.
+            match read_commit(pending, update, false, self.config.runtime_host.as_deref()) {
+                Ok(None) => {
+                    fs::remove_dir_all(pending)?;
+                    sync_directory(&self.config.root.join("pending"))?;
+                }
+                Ok(Some(_)) => {}
+                Err(lookup) => {
+                    return Err(TrainingDriverError::Io(format!(
+                        "batch {update} failed ({error}), and its pending commit could not be classified ({lookup})"
+                    )));
+                }
+            }
         }
         Ok(())
     }

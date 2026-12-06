@@ -383,6 +383,22 @@ impl RunnerMarker {
         }
     }
 
+    /// Round 23 (audit #4): an explicit, fallible close under the run lock.
+    /// Outside a batch the marker is removed and its directory synced, and any
+    /// failure is returned; afterwards the drop removes nothing.
+    pub(super) fn close(&mut self) -> Result<(), TrainingDriverError> {
+        if self.in_batch {
+            return Ok(());
+        }
+        match fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.in_batch = true;
+        sync_directory(self.path.parent().expect("runner marker parent"))
+    }
+
     pub(super) fn start_batch(&mut self) {
         self.in_batch = true;
     }
