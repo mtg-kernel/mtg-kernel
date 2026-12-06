@@ -243,6 +243,28 @@ impl PilotSchedule {
         }
         true
     }
+
+    /// The role of the pilot this schedule selects at `update`.
+    pub fn role_at(&self, update: u64) -> PilotRole {
+        if self
+            .switch
+            .as_ref()
+            .is_some_and(|switch| update >= switch.update)
+        {
+            PilotRole::Gate
+        } else {
+            PilotRole::Initial
+        }
+    }
+}
+
+/// The scheduled role a checkpoint load serves. `run.json` binds each role's
+/// `D9PilotConfig` digest separately (lead ruling 2), so a load is checked
+/// against its own role's digest even when two roles share a pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PilotRole {
+    Initial,
+    Gate,
 }
 
 pub trait PilotProvider {
@@ -3176,7 +3198,8 @@ impl TrainingDriver {
         let pilot: Arc<dyn GamePilot + Sync> = match &selection {
             PilotSelection::Uniform => pilots.uniform_pilot(),
             PilotSelection::Checkpoint { pin } => {
-                pilots.load_checkpoint(pin, self.config.checkpoint_pilot_config(pin)?)?
+                let role = self.config.pilot.role_at(update);
+                pilots.load_checkpoint(pin, self.config.checkpoint_pilot_config(pin, role)?)?
             }
         };
         for entry in &self.league {

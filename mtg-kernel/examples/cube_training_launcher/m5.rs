@@ -16,9 +16,11 @@
 //! producer binary from M3 custody). It is a host-local locator, never hashed
 //! into `run.json`: when given, M2's loader must load exactly the manifest's pin
 //! from it under the certified config before the run opens, and `m5-run` plays
-//! P1 only through it, in supervised D9 workers (`d9.rs`). Without it a
-//! checkpoint load fails closed. The runtime config reaches the driver's load
-//! (`RunConfig::pilot_configs`), whose canonical digest `run.json` binds.
+//! P1 only through it, in supervised D9 workers (`d9.rs`). `m5-run` requires it
+//! (lead, 2026-12-06), so a run without one is refused before it opens;
+//! `m5-prepare` plays no game and takes it optionally. The runtime config
+//! reaches the driver's load (`RunConfig::pilot_configs`), whose canonical
+//! digest `run.json` binds.
 //!
 //! `M5-MANIFEST.md` uses D0's entry syntax. Entry 1 is `d11_signed` with
 //! `lead_branch`. The launcher reads these kinds:
@@ -337,8 +339,9 @@ fn p1_export(inputs: &M5Inputs, config: D9PilotConfig) -> ResultBox<Option<D9Bin
 }
 
 /// M5's checkpoint pilot is P1's certified export, played in supervised D9
-/// workers. Uniform play, and any load without a certified export, go to the
-/// launcher's provider, which refuses checkpoint pilots.
+/// workers. Uniform play goes to the launcher's provider, as does a checkpoint
+/// load without a certified export (which `m5-run` admission already refuses);
+/// that provider refuses checkpoint pilots.
 pub(super) struct M5Pilots<'a> {
     pub(super) base: &'a dyn PilotProvider,
     pub(super) p1: Option<D9Binding>,
@@ -658,6 +661,11 @@ pub(super) fn execute(
         }
     } else {
         verify_run(&config, entry.ok_or("missing training_run entry")?)?;
+        // Lead, 2026-12-06: m5-run plays P1 only through its certified export, so a
+        // run without one is refused here, before it opens.
+        if p1_binding.is_none() {
+            return Err("m5-run needs P1's certified export (inputs pilot_export)".into());
+        }
     }
     config.preflight_open()?;
     let tripwire = serde_json::to_value(&config.tripwire)?;

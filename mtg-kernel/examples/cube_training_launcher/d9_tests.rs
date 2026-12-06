@@ -4,8 +4,8 @@
 //! genesis (`write_fixture_export_v1`), not a trained or certified P1.
 
 use super::{
-    append_entry, fixture, m5_fixture, m5_launch, m5_write_manifest, pinned, write_pin, Fixture,
-    Scratch,
+    append_entry, append_training, fixture, m5_args, m5_fixture, m5_launch, m5_write_manifest,
+    pinned, write_pin, Fixture, Scratch,
 };
 use crate::d9::{self, D9Binding, SupervisedD9Pilot};
 use crate::{execute, m5, Args, Fallible, Inputs, ResultBox};
@@ -21,12 +21,14 @@ use mtg_kernel::cube_pod_runner_v1::{
 use mtg_kernel::cube_read_plan_v1::to_canonical_compact_json;
 use mtg_kernel::cube_seat_v1::{canonical_deck, AttemptSpec, GamePilot};
 use mtg_kernel::cube_training_driver_v1::{
-    OpenIntent, PilotPin, PilotProvider, PilotSelection, TrainingDriverError,
+    OpenIntent, PilotPin, PilotProvider, PilotRole, PilotSelection, PilotSwitch, RunConfig,
+    TrainingDriverError,
 };
 use mtg_kernel::expanded_deck_training_v1::cube_d9_collector_v1::write_fixture_export_v1;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -187,7 +189,12 @@ fn d9_worker_loads_its_certified_export_and_refuses_any_other_binding() {
 /// A scripted worker: it checks the binding it receives, then answers per
 /// `D9_MODE` and plays fixture games.
 const D9_SCRIPT: &str = r#"
-import json, os, sys
+import json, os, sys, time
+def die_mid_line(fragment, code):
+    os.write(1, fragment.encode())
+    os.close(1)
+    time.sleep(1)
+    os._exit(code)
 init = json.loads(sys.stdin.readline())
 pin = json.loads(os.environ["D9_PIN"])
 assert init["config"]["pin"] == pin, "the supervisor sent another binding"
@@ -197,15 +204,30 @@ if mode == "refuse":
     sys.exit(3)
 if mode == "silent-exit":
     sys.exit(42)
+if mode == "die-before-ready-mid-line":
+    die_mid_line('{"ready": {"pin"', 45)
 if mode == "other-pin":
     pin["checkpoint_sha256"] = "00" * 32
+if mode == "slow-start-refuse":
+    time.sleep(4)
 digest = "00" * 32 if mode == "other-digest" else os.environ["D9_SHA"]
 print(json.dumps({"ready": {"pin": pin, "config_sha256": digest}}), flush=True)
 for line in sys.stdin:
     request = json.loads(line)
+    seats = request["seats"]
     if mode == "die-in-game":
         sys.exit(41)
-    seats = request["seats"]
+    if mode == "die-mid-reply":
+        die_mid_line('{"id": %d, "decisions": 4, "phys' % request["id"], 44)
+    if mode == "slow-start-refuse":
+        time.sleep(1)
+        print(json.dumps({"id": request["id"], "decisions": 0, "physical_decisions": None,
+            "policy_steps": None, "end": {"kind": "terminal",
+            "code": "encoder_refusal:UnsupportedVisibleObservation",
+            "classification": "encoder_refusal", "reason": "fixture"},
+            "last_action_source": None, "first_player_seat": seats[0],
+            "last_acting_seat": None, "pilot_sample": None}), flush=True)
+        continue
     print(json.dumps({"id": request["id"], "decisions": 4, "physical_decisions": 4,
         "policy_steps": 4, "end": {"kind": "natural", "winner_seat": seats[1],
         "reason": "fixture"}, "last_action_source": None, "first_player_seat": seats[0],
@@ -231,8 +253,9 @@ fn scripted(
 }
 
 /// The supervisor accepts only a worker that loaded the certified pin and
-/// config digest. A refusing, mismatched or silent worker is an I/O failure
-/// (no game record); a worker that exits during a game is a process death.
+/// config digest. A refusing or mismatched worker is an I/O failure (no game
+/// record). A worker that dies is a process death: before it is ready, during
+/// a game, or partway through a reply (Astra on PR3, class A).
 #[test]
 fn supervised_d9_pilot_accepts_only_its_certified_worker_and_reports_child_death() {
     let root = Scratch::new();
@@ -247,11 +270,13 @@ fn supervised_d9_pilot_accepts_only_its_certified_worker_and_reports_child_death
             "refuse",
             Some((ATTEMPT_WORKER_IO, "refused its binding: fixture refusal")),
         ),
+        ("silent-exit", Some((ATTEMPT_PROCESS_DEATH, "42"))),
         (
-            "silent-exit",
-            Some((ATTEMPT_WORKER_IO, "exited before loading")),
+            "die-before-ready-mid-line",
+            Some((ATTEMPT_PROCESS_DEATH, "45")),
         ),
         ("die-in-game", Some((ATTEMPT_PROCESS_DEATH, "41"))),
+        ("die-mid-reply", Some((ATTEMPT_PROCESS_DEATH, "44"))),
     ] {
         let binding = binding.clone();
         let command = scripted(&config.pin, &digest, mode);
@@ -432,6 +457,42 @@ fn m5_prepare_certifies_p1s_export_and_keeps_it_out_of_run_json() {
     );
 }
 
+/// Every file under `root`, by path.
+fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn visit(directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(&path, files);
+            } else {
+                files.insert(path.clone(), fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut files = BTreeMap::new();
+    visit(root, &mut files);
+    files
+}
+
+/// Lead, 2026-12-06: `m5-run` requires P1's certified export at admission, so
+/// a run without one is refused before it opens, with every other input
+/// certified; `m5-prepare` plays no game and needs none.
+#[test]
+fn m5_run_without_p1s_export_is_refused_before_the_run_opens() {
+    let root = Scratch::new();
+    let (args, mut spec, _, _) = m5_export_fixture(&root.0);
+    let prepared = m5_launch(&args, &spec).unwrap().pop().unwrap();
+    assert_eq!(prepared["status"], "prepared");
+    append_training(&mut spec, 6, &prepared);
+    let before = tree_bytes(&root.0.join("b1"));
+    let error = m5_launch(&m5_args(&root.0, "m5-run", "b1"), &spec)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("pilot_export"), "{error}");
+    assert_eq!(tree_bytes(&root.0.join("b1")), before);
+    assert!(!root.0.join("b1/runner-active.json").exists());
+}
+
 /// Ruling 2 at the driver's load: the runtime config must carry the digest
 /// `run.json` binds, and M5 plays a checkpoint pilot only through its certified
 /// export, under exactly the certified pin and config.
@@ -446,17 +507,23 @@ fn m5_checkpoint_loads_bind_the_run_digest_and_the_certified_export() {
         plan.m5.as_ref().unwrap().pilot_config_sha256,
         config.canonical_sha256().unwrap()
     );
-    assert_eq!(plan.checkpoint_pilot_config(&config.pin).unwrap(), &config);
+    assert_eq!(
+        plan.checkpoint_pilot_config(&config.pin, PilotRole::Initial)
+            .unwrap(),
+        &config
+    );
     let mut drifted = plan.clone();
     drifted.pilot_configs[0].london_keep_offset_bits = 0x8000_0000;
     let error = drifted
-        .checkpoint_pilot_config(&config.pin)
+        .checkpoint_pilot_config(&config.pin, PilotRole::Initial)
         .unwrap_err()
         .to_string();
     assert!(error.contains("binds"), "{error}");
     let mut missing = plan.clone();
     missing.pilot_configs.clear();
-    assert!(missing.checkpoint_pilot_config(&config.pin).is_err());
+    assert!(missing
+        .checkpoint_pilot_config(&config.pin, PilotRole::Initial)
+        .is_err());
 
     let pilots = m5::M5Pilots {
         base: &Fixture,
@@ -540,19 +607,9 @@ fn d9_native_worker_matches_the_in_thread_worker() {
     }
 }
 
-/// Synthetic part of D11.9 item 2: a read pod of real D9 games on the
-/// certified export gives the same record with one worker and with three.
-/// (The receipt itself needs the frozen build, the certified P1 and full
-/// training updates.)
-#[test]
-fn d9_read_pod_records_match_across_worker_counts() {
-    let root = Scratch::new();
-    let (export, config) = d9_export(&root.0);
-    let mut registry = D9PilotRegistry::new();
-    registry
-        .register_certified_export(config.clone(), &export)
-        .unwrap();
-    let pilot = registry.load_checkpoint(&config.pin, &config).unwrap();
+/// A read pod of `games` games of the two Cube decks under the checkpoint
+/// pilot `pin`, with the given driver cap and game watchdog.
+fn read_plan(pin: &PilotPin, games: u32, max_decisions: u64, watchdog_seconds: u64) -> ReadPlan {
     let cards = cube_decks();
     let decks = (0..2)
         .map(|chair| ReadDeckSpec {
@@ -566,7 +623,7 @@ fn d9_read_pod_records_match_across_worker_counts() {
             dealt: None,
         })
         .collect();
-    let games = (0..4)
+    let games = (0..games)
         .map(|index| ReadGameSpec {
             group: index,
             role: GameRole::Cross,
@@ -578,7 +635,7 @@ fn d9_read_pod_records_match_across_worker_counts() {
             episode: u64::from(index),
         })
         .collect();
-    let plan = ReadPlan {
+    ReadPlan {
         pod_use: PodUse::Test,
         namespace: "test".to_owned(),
         run: "d9-workers".to_owned(),
@@ -587,18 +644,35 @@ fn d9_read_pod_records_match_across_worker_counts() {
         pins: Default::default(),
         pilot: PilotInfo {
             kind: PilotKind::Checkpoint,
-            pin: Some(config.pin.checkpoint_sha256.clone()),
+            pin: Some(pin.checkpoint_sha256.clone()),
             decoding: M3_SAMPLE_TEMP1_WIDE_V1.to_owned(),
         },
         caps: PodCaps {
-            max_decisions: 25,
+            max_decisions,
+            watchdog_seconds,
             ..PodCaps::read_a2()
         },
         chairs: Vec::new(),
         decks,
         games,
         paired_builds: Vec::new(),
-    };
+    }
+}
+
+/// Synthetic part of D11.9 item 2: a read pod of real D9 games on the
+/// certified export gives the same record with one worker and with three.
+/// (The receipt itself needs the frozen build, the certified P1 and full
+/// training updates.)
+#[test]
+fn d9_read_pod_records_match_across_worker_counts() {
+    let root = Scratch::new();
+    let (export, config) = d9_export(&root.0);
+    let mut registry = D9PilotRegistry::new();
+    registry
+        .register_certified_export(config.clone(), &export)
+        .unwrap();
+    let pilot = registry.load_checkpoint(&config.pin, &config).unwrap();
+    let plan = read_plan(&config.pin, 4, 25, PodCaps::read_a2().watchdog_seconds);
     let one = run_read_plan(&plan, pilot.as_ref(), 1).unwrap();
     let three = run_read_plan(&plan, pilot.as_ref(), 3).unwrap();
     assert_eq!(one.games.len(), 4);
@@ -607,4 +681,83 @@ fn d9_read_pod_records_match_across_worker_counts() {
         to_canonical_compact_json(&one).unwrap(),
         to_canonical_compact_json(&three).unwrap()
     );
+}
+
+/// Astra on PR3 (class A): worker startup never counts against the game
+/// watchdog. A cold worker that takes longer than the whole watchdog period to
+/// load still records a decision-zero encoder refusal, with its kind and
+/// attribution, in a pod run. When the pod's watchdog also timed the startup,
+/// it replaced that refusal with a watchdog stop.
+#[test]
+fn a_slow_d9_worker_start_keeps_a_decision_zero_refusal() {
+    let root = Scratch::new();
+    let (export, config) = d9_export(&root.0);
+    let binding = D9Binding::certify(config.clone(), export).unwrap();
+    // Startup takes 4 s, past the 3 s game watchdog; the refusal comes 1 s
+    // into the game.
+    let mut pilot = SupervisedD9Pilot::new(Duration::from_secs(3), binding);
+    pilot.startup_limit = Duration::from_secs(60);
+    pilot.worker_command = Some(scripted(
+        &config.pin,
+        &config.canonical_sha256().unwrap(),
+        "slow-start-refuse",
+    ));
+    let record = run_read_plan(&read_plan(&config.pin, 1, 30, 3), &pilot, 1).unwrap();
+    let attempt = &record.games[0].attempts[0];
+    assert_eq!(
+        attempt.stop_kind.as_deref(),
+        Some("terminal:encoder_refusal:UnsupportedVisibleObservation"),
+        "{attempt:?}"
+    );
+    assert_eq!(attempt.decisions, 0);
+    assert_eq!(attempt.first_player_seat, Some(0));
+    assert_eq!(attempt.last_acting_seat, None);
+}
+
+/// Astra on PR3 (class B): when the initial and gate roles share a pin, each
+/// role's config digest is checked on its own. A missing or corrupted gate
+/// digest is refused even though the initial digest matches.
+#[test]
+fn m5_shared_initial_and_gate_pin_checks_each_role_digest() {
+    let root = Scratch::new();
+    let (args, spec, _, config) = m5_export_fixture(&root.0);
+    let inputs: m5::M5Inputs = serde_json::from_value(spec).unwrap();
+    let admitted = m5::admit(&inputs).unwrap();
+    let mut plan = m5::config(&args, &inputs, &admitted, "b1", OpenIntent::PrepareFresh).unwrap();
+    plan.pilot.switch = Some(PilotSwitch {
+        update: 0,
+        gate: Some(config.pin.clone()),
+    });
+    assert_eq!(plan.pilot.role_at(0), PilotRole::Gate);
+    let digest = config.canonical_sha256().unwrap();
+    let gate = |plan: &RunConfig| {
+        plan.checkpoint_pilot_config(&config.pin, PilotRole::Gate)
+            .cloned()
+            .map_err(|error| error.to_string())
+    };
+    // No gate digest: the initial role loads, the gate role is refused.
+    assert_eq!(
+        plan.checkpoint_pilot_config(&config.pin, PilotRole::Initial)
+            .unwrap(),
+        &config
+    );
+    assert!(gate(&plan).unwrap_err().contains("binds no"));
+    // A corrupted gate digest is refused.
+    plan.m5.as_mut().unwrap().gate_config_sha256 = Some("ab".repeat(32));
+    assert!(gate(&plan).unwrap_err().contains("binds"));
+    // The gate role's own digest admits it.
+    plan.m5.as_mut().unwrap().gate_config_sha256 = Some(digest.clone());
+    assert_eq!(gate(&plan).unwrap(), config);
+    // A corrupted initial digest no longer rides on the gate's.
+    plan.m5.as_mut().unwrap().pilot_config_sha256 = "cd".repeat(32);
+    assert!(plan
+        .checkpoint_pilot_config(&config.pin, PilotRole::Initial)
+        .is_err());
+    assert_eq!(gate(&plan).unwrap(), config);
+    // A role the schedule does not give this pin is refused.
+    plan.pilot.switch = Some(PilotSwitch {
+        update: 0,
+        gate: None,
+    });
+    assert!(gate(&plan).is_err());
 }

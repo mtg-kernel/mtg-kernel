@@ -13,12 +13,16 @@
 //! 3. the supervisor accepts only the certified pin and config digest, then
 //!    sends ordinary attempt requests (`worker.rs`).
 //!
-//! A worker that refuses, loads another pilot or exits during startup is an I/O
-//! failure, which stops the batch without a game record. A worker that exits
-//! during a game is a process death (D11.9 item 1). Startup is outside the game
-//! watchdog; the supervisor waits at most one watchdog period for the answer.
+//! Startup has its own bound and never counts against the game watchdog: the
+//! pod runner readies the worker (`GamePilot::prepare_attempt`) before it starts
+//! watching the game, so a slow load cannot turn a decision-zero refusal into a
+//! watchdog stop. A worker that refuses, loads another pilot, answers
+//! unreadably or exhausts the startup bound is an I/O failure, which stops the
+//! batch without a game record. A worker that dies, before it is ready or
+//! during a game, is a process death (D11.9 item 1); a reply cut off mid-line
+//! is a death too (`worker.rs`).
 
-use super::worker::{self, play_in_slot, AttemptWorker};
+use super::worker::{self, play_on_worker, AttemptWorker};
 use super::Fallible;
 use mtg_kernel::cube_draft_v1::GameCaps;
 use mtg_kernel::cube_pilot_adapter_v1::{
@@ -157,16 +161,29 @@ thread_local! {
 
 /// The certified D9 pilot, played in supervised attempt workers.
 pub(super) struct SupervisedD9Pilot {
+    /// The game watchdog the worker's attempts run under.
     limit: Duration,
+    /// Startup's own bound: launch, load and certification until the worker is
+    /// ready. It never counts against the game watchdog.
+    pub(super) startup_limit: Duration,
     binding: D9Binding,
     #[cfg(test)]
     pub(super) worker_command: Option<Box<dyn Fn() -> Command + Send + Sync>>,
 }
 
+fn io_failure(message: impl Into<String>) -> Box<AttemptOutcome> {
+    Box::new(worker::worker_failure(
+        mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
+        message.into(),
+    ))
+}
+
 impl SupervisedD9Pilot {
+    /// Startup has a bound of one watchdog period, separate from the game's.
     pub(super) fn new(limit: Duration, binding: D9Binding) -> Self {
         Self {
             limit,
+            startup_limit: limit,
             binding,
             #[cfg(test)]
             worker_command: None,
@@ -181,39 +198,58 @@ impl SupervisedD9Pilot {
         Ok(Command::new(std::env::current_exe()?))
     }
 
-    fn launch(&self) -> io::Result<AttemptWorker> {
-        let mut worker = AttemptWorker::launch(self.limit, self.command()?, D9_FLAG)?;
-        worker.send(&D9Init {
+    /// Starts a worker and waits, within the startup bound, until it is ready
+    /// with the certified pilot. The failures are typed:
+    /// - a worker that ends its output before it is ready, mid-line included,
+    ///   is a process death once it has exited;
+    /// - a refusal, another pilot, an unreadable answer, a failed spawn or an
+    ///   exhausted startup bound is an I/O failure.
+    fn start(&self) -> Result<AttemptWorker, Box<AttemptOutcome>> {
+        let command = self
+            .command()
+            .map_err(|error| io_failure(error.to_string()))?;
+        let mut worker = AttemptWorker::launch(self.limit, command, D9_FLAG)
+            .map_err(|error| io_failure(error.to_string()))?;
+        let init = D9Init {
             config: self.binding.config.clone(),
             export: self.binding.export.clone(),
-        })?;
-        let line = match worker.replies.recv_timeout(self.limit) {
-            Ok(line) => line?,
+        };
+        if let Err(error) = worker.send(&init) {
+            return Err(Box::new(worker::worker_failed(worker, error)));
+        }
+        let line = match worker.replies.recv_timeout(self.startup_limit) {
+            Ok(Ok(line)) => line,
+            Ok(Err(error)) => return Err(Box::new(worker::worker_failed(worker, error))),
             Err(RecvTimeoutError::Timeout) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the D9 worker did not load its pilot within the watchdog period",
+                return Err(io_failure(
+                    "the D9 worker was not ready within its startup bound",
                 ))
             }
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "the D9 worker exited before loading its pilot",
-                ))
+                return Err(Box::new(worker::worker_failed(
+                    worker,
+                    io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the D9 worker closed its output before it was ready",
+                    ),
+                )))
             }
         };
-        match serde_json::from_str::<D9Hello>(&line).map_err(io::Error::other)? {
-            D9Hello::Ready { pin, config_sha256 }
+        match serde_json::from_str::<D9Hello>(&line) {
+            Ok(D9Hello::Ready { pin, config_sha256 })
                 if pin == self.binding.config.pin
                     && config_sha256 == self.binding.config_sha256 =>
             {
                 Ok(worker)
             }
-            D9Hello::Ready { .. } => Err(io::Error::other(
+            Ok(D9Hello::Ready { .. }) => Err(io_failure(
                 "the D9 worker loaded another pilot than its certified binding",
             )),
-            D9Hello::Refused(reason) => Err(io::Error::other(format!(
+            Ok(D9Hello::Refused(reason)) => Err(io_failure(format!(
                 "the D9 worker refused its binding: {reason}"
+            ))),
+            Err(error) => Err(io_failure(format!(
+                "the D9 worker's startup answer is unreadable: {error}"
             ))),
         }
     }
@@ -230,14 +266,14 @@ impl SupervisedD9Pilot {
                 .take()
                 .filter(|(held_key, _)| held_key == key)
                 .map(|(_, worker)| worker);
-            let outcome = play_in_slot(
-                &mut slot,
-                || self.launch(),
-                spec,
-                caps,
-                self.limit,
-                sample_pilot_path,
-            );
+            // Normally `prepare_attempt` has started it, outside the game watchdog.
+            if slot.is_none() {
+                match self.start() {
+                    Ok(worker) => slot = Some(worker),
+                    Err(failure) => return *failure,
+                }
+            }
+            let outcome = play_on_worker(&mut slot, spec, caps, self.limit, sample_pilot_path);
             *held = slot.map(|worker| (key.clone(), worker));
             outcome
         })
@@ -251,5 +287,24 @@ impl GamePilot for SupervisedD9Pilot {
 
     fn play_sampled(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         self.play_inner(spec, caps, true)
+    }
+
+    /// The pod runner calls this before it starts the game watchdog, so a cold
+    /// worker's startup counts only against its own bound.
+    fn prepare_attempt(&self) -> Option<AttemptOutcome> {
+        D9_WORKER.with_borrow_mut(|held| {
+            let key = &self.binding.config_sha256;
+            if held.as_ref().is_some_and(|(held_key, _)| held_key == key) {
+                return None;
+            }
+            *held = None;
+            match self.start() {
+                Ok(worker) => {
+                    *held = Some((key.clone(), worker));
+                    None
+                }
+                Err(failure) => Some(*failure),
+            }
+        })
     }
 }

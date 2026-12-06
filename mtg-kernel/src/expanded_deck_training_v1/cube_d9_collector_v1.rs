@@ -13,10 +13,14 @@
 //!   initialized game state, never assumed;
 //! - the attempt's `env_seed` is the game seed and its `action_seed` gives
 //!   both physical seats' sampler streams (`paired_policy_seeds_v1`), so the
-//!   pod runner's two seed streams stay independent;
+//!   pod runner's two seed streams stay independent. M2's own collector draws
+//!   both from the game seed instead, so a D9-versus-native parity run (D11.9
+//!   item 3) must give the native side the same split: the episode seed
+//!   `env_seed` and sampler streams `paired_policy_seeds_v1(action_seed)`
+//!   (lead ruling, 2026-12-06);
 //! - the driver decision cap, the authoritative starter, the last submitted
-//!   action and the sampled pilot path are kept by [`PlayAccountV1`] inside
-//!   the collector loop (M4 sections 2 and 4).
+//!   action and the sampled pilot path are kept by `PlayAccountV1` inside the
+//!   collector loop (M4 sections 2 and 4).
 //!
 //! The pin the collector reports is computed from what it loaded:
 //! - `checkpoint_sha256`: the checkpoint file the loader read and verified;
@@ -348,6 +352,8 @@ fn known_card_v1(source: Option<u16>) -> Option<u16> {
 impl PlayAccountV1 {
     fn new_v1(request: &FastSessionRequest) -> Self {
         Self {
+            // The seed split of this module's header: native parity runs must
+            // give M2's collector these streams, not ones from the game seed.
             sampling_seeds: crate::paired_bo1_harness_v1::paired_policy_seeds_v1(
                 request.action_seed,
             ),

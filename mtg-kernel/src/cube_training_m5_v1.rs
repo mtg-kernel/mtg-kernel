@@ -50,41 +50,63 @@ pub fn m5_pilot_config_sha256(bytes: &[u8], pin: &PilotPin) -> Result<String, Tr
 }
 
 impl RunConfig {
-    /// Ruling 2 (PR3): the runtime `D9PilotConfig` of checkpoint pilot `pin`,
-    /// which the driver passes to `PilotProvider::load_checkpoint`. In an M5 run
-    /// its canonical digest must be the one the binding records for that pilot:
-    /// `pilot_config_sha256` for the initial pilot, `gate_config_sha256` for the
-    /// switch's gate pilot.
+    /// Ruling 2 (PR3): the runtime `D9PilotConfig` that checkpoint pilot `pin`
+    /// loads under in `role`, which the driver passes to
+    /// `PilotProvider::load_checkpoint`. In an M5 run the schedule must give
+    /// `pin` that role, and the config's canonical digest must be the one the
+    /// binding records for that role alone: `pilot_config_sha256` for the
+    /// initial pilot, `gate_config_sha256` for the switch's gate pilot. Each
+    /// role is checked independently, so when both roles share a pin a missing
+    /// or different gate digest is refused even though the initial digest
+    /// matches (Astra on PR3).
     pub fn checkpoint_pilot_config(
         &self,
         pin: &PilotPin,
+        role: super::PilotRole,
     ) -> Result<&D9PilotConfig, TrainingDriverError> {
-        let config = self
+        let mut configs = self
             .pilot_configs
             .iter()
-            .find(|config| &config.pin == pin)
-            .ok_or_else(|| invalid("a checkpoint pilot needs its D9PilotConfig (lead ruling 2)"))?;
-        if let Some(binding) = &self.m5 {
-            let initial = matches!(
-                &self.pilot.initial,
-                super::PilotSelection::Checkpoint { pin: initial } if initial == pin
-            );
-            let gate = self
-                .pilot
-                .switch
-                .as_ref()
-                .and_then(|switch| switch.gate.as_ref())
-                == Some(pin);
-            let digest = config.canonical_sha256()?;
-            let bound = (initial && digest == binding.pilot_config_sha256)
-                || (gate && binding.gate_config_sha256.as_deref() == Some(digest.as_str()));
-            if !bound {
-                return Err(invalid(
-                    "the D9PilotConfig differs from the digest run.json binds for its pilot",
-                ));
+            .filter(|config| &config.pin == pin)
+            .peekable();
+        let Some(&first) = configs.peek() else {
+            return Err(invalid(
+                "a checkpoint pilot needs its D9PilotConfig (lead ruling 2)",
+            ));
+        };
+        let Some(binding) = &self.m5 else {
+            return Ok(first);
+        };
+        let (scheduled, bound) = match role {
+            super::PilotRole::Initial => (
+                matches!(
+                    &self.pilot.initial,
+                    super::PilotSelection::Checkpoint { pin: initial } if initial == pin
+                ),
+                Some(binding.pilot_config_sha256.as_str()),
+            ),
+            super::PilotRole::Gate => (
+                self.pilot
+                    .switch
+                    .as_ref()
+                    .and_then(|switch| switch.gate.as_ref())
+                    == Some(pin),
+                binding.gate_config_sha256.as_deref(),
+            ),
+        };
+        let Some(bound) = bound.filter(|_| scheduled) else {
+            return Err(invalid(
+                "run.json binds no D9PilotConfig digest for this pilot's role",
+            ));
+        };
+        for config in configs {
+            if config.canonical_sha256()? == bound {
+                return Ok(config);
             }
         }
-        Ok(config)
+        Err(invalid(
+            "the D9PilotConfig differs from the digest run.json binds for its pilot's role",
+        ))
     }
 }
 
