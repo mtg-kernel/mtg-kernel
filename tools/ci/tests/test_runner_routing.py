@@ -673,6 +673,23 @@ class MatrixTests(unittest.TestCase):
         step = steps["Run the Cube training launcher example tests"]
         self.assertIn("        if: matrix.group == 'eternal-standard'\n", step)
         (command,) = [line.strip() for line in step.splitlines() if "--example cube_training_launcher_v1" in line]
+        # The command runs on every system: it is a top-level line of the script, after the Linux job-count
+        # conditional has closed and inside no if block, so a misplaced `fi` cannot skip it on Windows.
+        script = step.split("        run: |\n", 1)[1].splitlines()
+        depth, command_depth = 0, None
+        for line in script:
+            words = line.split()
+            if words[:1] == ["if"]:
+                depth += 1
+            elif words[:1] == ["fi"]:
+                depth -= 1
+            elif "--example cube_training_launcher_v1" in line:
+                command_depth = depth
+                self.assertEqual(line, "          " + command)
+        self.assertEqual((depth, command_depth), (0, 0))
+        conditional = [line.strip() for line in script[:3]]
+        self.assertEqual(conditional, ['if [ "$RUNNER_OS" = Linux ]; then', "export CARGO_BUILD_JOBS=2", "fi"])
+        self.assertEqual(script[3].strip(), command)
         self.assertEqual(command, "cargo test --release --locked -p mtg-kernel --features eternal-fixtures "
                                   "--example cube_training_launcher_v1")
         features = command.split("--features ", 1)[1].split()[0].split(",")
