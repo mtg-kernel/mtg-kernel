@@ -470,6 +470,19 @@ fn fixture_git(repo: &Path, args: &[&str]) {
             "-c",
             "core.autocrlf=false",
         ])
+        // Nothing runs in the background: on Linux a commit starts git's
+        // auto-maintenance detached, and its objects/maintenance.lock comes
+        // and goes under the lineage root that the refusal snapshots compare.
+        .args([
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "maintenance.autoDetach=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "gc.autoDetach=false",
+        ])
         .args(args)
         .output()
         .unwrap();
