@@ -158,6 +158,12 @@ fn drive_to(state: &mut GameState, stop: impl Fn(&GameState, &Decision) -> bool)
                 Action::Discard(choices.iter().copied().take(*count as usize).collect())
             }
             Decision::ChooseSpellCopyRetarget { .. } => Action::ChooseSpellCopyRetarget(false),
+            Decision::ChooseEffectTargets { legal_targets, .. } if !legal_targets.is_empty() => {
+                Action::ChooseEffectTarget(legal_targets[0])
+            }
+            Decision::ChooseEffectTargets {
+                can_finish: true, ..
+            } => Action::FinishEffectSelection,
             other => panic!("unexpected decision on the way: {other:?}"),
         };
         step(state, action).unwrap();
@@ -166,11 +172,18 @@ fn drive_to(state: &mut GameState, stop: impl Fn(&GameState, &Decision) -> bool)
 }
 
 /// Two spells cast this turn, then the Storm spell `storm` with `target`:
-/// the world at P1's priority over the Storm trigger.
-fn storm_world(storm: &str, target: Option<Target>) -> (GameState, ObjectId) {
+/// the world at P1's priority over the Storm trigger. A sorcery-speed Storm
+/// spell (`resolve_first`) follows two Dark Rituals that resolve first; an
+/// instant follows Brainstorm and Consider still on the stack.
+fn storm_world(storm: &str, target: Option<Target>, resolve_first: bool) -> (GameState, ObjectId) {
     let mut state = world();
-    let first = put(&mut state, P0, "Brainstorm", Zone::Hand);
-    let second = put(&mut state, P0, "Consider", Zone::Hand);
+    let (a, b) = if resolve_first {
+        ("Dark Ritual", "Dark Ritual")
+    } else {
+        ("Brainstorm", "Consider")
+    };
+    let first = put(&mut state, P0, a, Zone::Hand);
+    let second = put(&mut state, P0, b, Zone::Hand);
     let spell = put(&mut state, P0, storm, Zone::Hand);
     for _ in 0..8 {
         put(&mut state, P0, "Island", Zone::Library);
@@ -182,6 +195,12 @@ fn storm_world(storm: &str, target: Option<Target>) -> (GameState, ObjectId) {
     pool[ManaColor::C.pool_index()] = 4;
     for card in [first, second, spell] {
         issue_and_step_for_test(&mut state, Action::CastSpell(card)).unwrap();
+        if resolve_first && card != spell {
+            drive_to(&mut state, |s, d| {
+                matches!(d, Decision::CastSpellOrPass { player, .. } if *player == P0)
+                    && s.stack.is_empty()
+            });
+        }
         if card == spell {
             if let Some(target) = target {
                 drive_to(&mut state, |_, d| {
@@ -209,7 +228,7 @@ fn storm_world(storm: &str, target: Option<Target>) -> (GameState, ObjectId) {
 
 #[test]
 fn untargeted_storm_copies_carry_the_crossing_of_either_copy() {
-    let (state, weather) = storm_world("Weather the Storm", None);
+    let (state, weather) = storm_world("Weather the Storm", None, false);
     let fitted = assert_copy_records_carried(&state, Action::Pass, 2, weather);
     assert_eq!(copies_on_stack(&fitted), 2);
 }
@@ -219,6 +238,7 @@ fn tendrils_storm_copies_carry_the_crossing_of_either_copy() {
     let (state, tendrils) = storm_world(
         crate::eternal_cards_v1::e3::TENDRILS_OF_AGONY,
         Some(Target::Player(P1)),
+        true,
     );
     let fitted = assert_copy_records_carried(&state, Action::Pass, 2, tendrils);
     assert_eq!(copy_records(&fitted, state.engine.event_history.len()), 2);
@@ -240,11 +260,12 @@ fn chain_of_smog_copy_carries_its_creation_crossing() {
         matches!(d, Decision::ChooseTargets { .. })
     });
     issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Player(P1))).unwrap();
-    // P1 discards two, then may copy the spell for a new target player.
-    let offer = drive_to(
-        &mut state,
-        |_, d| matches!(d, Decision::ChooseEffectTargets { player, .. } if *player == P1),
-    );
+    // P1 discards two (a card selection), then may copy the spell for a
+    // new target player (a player selection).
+    let offer = drive_to(&mut state, |_, d| {
+        matches!(d, Decision::ChooseEffectTargets { player, legal_targets, .. }
+            if *player == P1 && legal_targets.contains(&Target::Player(P0)))
+    });
     assert!(
         matches!(&offer, Decision::ChooseEffectTargets { legal_targets, .. }
         if legal_targets.contains(&Target::Player(P0)))
