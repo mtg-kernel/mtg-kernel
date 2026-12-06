@@ -170,24 +170,39 @@ pub(super) fn run_worker(path: PathBuf, interval: Duration, typed: bool) -> Fall
 }
 
 /// Forwards each newline-terminated line of a worker's output, without its
-/// terminator. Output that ends partway through a line means the worker died
-/// mid-reply: that fragment is never passed on as a line, even when it parses,
-/// but as end of output, which the supervisor classifies as a death once the
-/// child is waitable. The reader stops at its first error.
+/// terminator. Lines are read as bytes and checked for their terminator before
+/// they are decoded. Output that ends partway through a line, inside a UTF-8
+/// character included, means the worker died mid-reply: that fragment is never
+/// passed on, even when it parses, but as end of output. A failed read is end
+/// of output too. The supervisor classifies either, and an undecodable line,
+/// by whether the worker exits (`worker_failed_by`). The reader stops at its
+/// first error.
 fn forward_frames(output: impl io::Read, send: mpsc::Sender<io::Result<String>>) {
     let mut reader = BufReader::new(output);
     loop {
-        let mut line = String::new();
-        let frame = match reader.read_line(&mut line) {
+        let mut line = Vec::new();
+        let frame = match reader.read_until(b'\n', &mut line) {
             Ok(0) => return,
-            Ok(_) => match line.strip_suffix('\n') {
-                Some(body) => Ok(body.strip_suffix('\r').unwrap_or(body).to_owned()),
-                None => Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "the attempt worker's output ended partway through a reply",
-                )),
-            },
-            Err(error) => Err(error),
+            Ok(_) if line.last() != Some(&b'\n') => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the attempt worker's output ended partway through a reply",
+            )),
+            Ok(_) => {
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                String::from_utf8(line).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the attempt worker wrote a line that is not UTF-8",
+                    )
+                })
+            }
+            Err(error) => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("reading the attempt worker's output failed: {error}"),
+            )),
         };
         let failed = frame.is_err();
         if send.send(frame).is_err() || failed {
@@ -363,7 +378,9 @@ pub(super) fn play_in_slot(
 }
 
 /// Plays one attempt on the started worker in `slot`. A watchdog end or any
-/// worker failure retires the worker; a failure is typed by [`worker_failed`].
+/// worker failure retires the worker; a failure is typed by
+/// [`worker_failed_by`], which waits at most `EXIT_GRACE` (or the watchdog
+/// period, if shorter) for the worker to exit.
 pub(super) fn play_on_worker(
     slot: &mut Option<AttemptWorker>,
     spec: &AttemptSpec<'_>,
@@ -382,33 +399,56 @@ pub(super) fn play_on_worker(
             }
             outcome
         }
-        Err(error) => worker_failed(slot.take().expect("started attempt worker"), error),
+        Err(error) => worker_failed_by(
+            slot.take().expect("started attempt worker"),
+            error,
+            Instant::now() + limit.min(EXIT_GRACE),
+        ),
     }
 }
 
-/// The typed failure of a worker whose protocol failed with `error`. An output
-/// failure from a worker that has exited is a process death. End of output,
-/// including a reply cut off mid-line, or a broken pipe waits for the child,
-/// since either can arrive just before it becomes waitable; its OS exit code
-/// or signal is kept. Any other failure of a live worker is an I/O failure.
-pub(super) fn worker_failed(mut worker: AttemptWorker, error: io::Error) -> AttemptOutcome {
+/// How long a worker whose output has ended may take to exit.
+const EXIT_GRACE: Duration = Duration::from_secs(30);
+const EXIT_POLL: Duration = Duration::from_millis(20);
+
+/// The typed failure of a worker whose protocol failed with `error`, deciding
+/// by `deadline` and never waiting past it:
+/// - a worker that has exited is a process death, with its exit status;
+/// - after end of output (a reply cut off mid-line or mid-character, or a
+///   failed read), a broken pipe or an undecodable line, the worker is given
+///   until `deadline` to exit, since the end can arrive just before it becomes
+///   waitable. A worker still alive then is killed and reaped, and is an I/O
+///   failure, so it can never hold the pod;
+/// - any other failure of a live worker is an I/O failure.
+pub(super) fn worker_failed_by(
+    mut worker: AttemptWorker,
+    error: io::Error,
+    deadline: Instant,
+) -> AttemptOutcome {
     let pid = worker.child.id();
-    let status = match worker.child.try_wait() {
-        Ok(None)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
-            ) =>
-        {
-            worker.child.wait().map(Some)
+    let ended = matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::InvalidData
+    );
+    let status = loop {
+        match worker.child.try_wait() {
+            Ok(None) if ended && Instant::now() < deadline => std::thread::sleep(EXIT_POLL),
+            status => break status,
         }
-        status => status,
     };
     match status {
         Ok(Some(status)) => worker_failure(
             mtg_kernel::cube_pod_runner_v1::ATTEMPT_PROCESS_DEATH,
             format!("pid {pid}, {status}, {error}"),
         ),
+        Ok(None) if ended => {
+            let _ = worker.child.kill();
+            let _ = worker.child.wait();
+            worker_failure(
+                mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
+                format!("pid {pid}: {error}; it did not exit in time and was killed"),
+            )
+        }
         Ok(None) => worker_failure(
             mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
             format!("pid {pid}: {error}"),
@@ -418,6 +458,40 @@ pub(super) fn worker_failed(mut worker: AttemptWorker, error: io::Error) -> Atte
             format!("pid {pid}: {error}, wait failed: {wait}"),
         ),
     }
+}
+
+/// Tests: whether process `pid` still exists.
+#[cfg(test)]
+pub(super) fn process_alive(pid: u32) -> bool {
+    if cfg!(windows) {
+        let listing = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .expect("tasklist runs");
+        String::from_utf8_lossy(&listing.stdout)
+            .split_whitespace()
+            .any(|token| token == pid.to_string())
+    } else {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+}
+
+/// Tests: the worker pid a supervision failure message names (`pid <n>`).
+#[cfg(test)]
+pub(super) fn failure_pid(message: &str) -> u32 {
+    message
+        .split_once("pid ")
+        .and_then(|(_, rest)| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("no pid in {message:?}"))
 }
 
 thread_local! {
@@ -605,34 +679,48 @@ for line in sys.stdin:
         assert_eq!(record.halts[0].game, 2);
     }
 
+    fn python() -> Command {
+        Command::new(if cfg!(windows) { "python" } else { "python3" })
+    }
+
     /// A worker that writes `payload` with no line terminator, closes its
     /// output, and exits 43 a second later, so its exit status is not yet
     /// available when the supervisor reads the end of its output.
-    fn dies_mid_reply(payload: &str) -> Command {
-        let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
+    fn dies_mid_reply(payload: &[u8]) -> Command {
+        let hex: String = payload.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut command = python();
         command.args([
             "-u",
             "-c",
-            "import os, sys, time\nsys.stdin.readline()\nos.write(1, sys.argv[1].encode())\nos.close(1)\ntime.sleep(1)\nos._exit(43)\n",
-            payload,
+            "import os, sys, time\nsys.stdin.readline()\nos.write(1, bytes.fromhex(sys.argv[1]))\nos.close(1)\ntime.sleep(1)\nos._exit(43)\n",
+            &hex,
         ]);
         command
     }
 
+    const REPLY: &[u8] = br#"{"id": 0, "decisions": 4, "physical_decisions": null, "policy_steps": null, "end": {"kind": "natural", "winner_seat": 0, "reason": "fixture"}, "last_action_source": null}"#;
+
     fn cut_off_reply() -> Command {
-        dies_mid_reply(r#"{"id": 0, "decisions": 4, "phys"#)
+        dies_mid_reply(&REPLY[..30])
     }
 
     fn unterminated_reply() -> Command {
-        dies_mid_reply(
-            r#"{"id": 0, "decisions": 4, "physical_decisions": null, "policy_steps": null, "end": {"kind": "natural", "winner_seat": 0, "reason": "fixture"}, "last_action_source": null}"#,
-        )
+        dies_mid_reply(REPLY)
+    }
+
+    /// The output ends inside a two-byte UTF-8 character.
+    fn cut_mid_character() -> Command {
+        let mut payload = REPLY[..REPLY.len() - 25].to_vec();
+        payload.extend_from_slice("caf\u{e9}".as_bytes());
+        payload.pop();
+        dies_mid_reply(&payload)
     }
 
     /// Astra on PR3 (class A): a worker that dies during a reply is a process
     /// death, never an I/O failure or a reply, even while its exit status is
-    /// still pending. A cut-off reply and a complete reply that lacks its line
-    /// terminator are both unterminated frames.
+    /// still pending. A cut-off reply, a complete reply that lacks its line
+    /// terminator and a reply cut inside a UTF-8 character are all unterminated
+    /// frames.
     #[test]
     fn a_worker_that_dies_mid_reply_is_a_process_death() {
         let deck = canonical_deck(&[0; 40]);
@@ -643,7 +731,11 @@ for line in sys.stdin:
             env_seed: 1,
             action_seed: 2,
         };
-        for script in [cut_off_reply as fn() -> Command, unterminated_reply] {
+        for script in [
+            cut_off_reply as fn() -> Command,
+            unterminated_reply,
+            cut_mid_character,
+        ] {
             let pilot = SupervisedUniformPilot {
                 typed: false,
                 limit: Duration::from_secs(30),
@@ -661,5 +753,53 @@ for line in sys.stdin:
             assert!(message.contains("43"), "{message}");
             assert_eq!(outcome.decisions, 0);
         }
+    }
+
+    /// A worker that reads its request, closes its output and stays alive.
+    fn closes_output_and_lives() -> Command {
+        let mut command = python();
+        command.args([
+            "-u",
+            "-c",
+            "import os, sys, time\nsys.stdin.readline()\nos.close(1)\ntime.sleep(600)\n",
+        ]);
+        command
+    }
+
+    /// Astra on PR3 (class A): a worker that ends its output but never exits
+    /// cannot hold the pod. It is killed and reaped within its bound and is an
+    /// I/O failure; the supervisor used to wait for its exit without limit.
+    #[test]
+    fn a_worker_that_closes_its_output_and_lives_is_killed_in_time() {
+        let (done, outcome) = mpsc::channel();
+        std::thread::spawn(move || {
+            let pilot = SupervisedUniformPilot {
+                typed: false,
+                limit: Duration::from_secs(2),
+                worker_command: Some(closes_output_and_lives),
+            };
+            let deck = canonical_deck(&[0; 40]);
+            let spec = AttemptSpec {
+                decks: [&deck, &deck],
+                seats: [0, 1],
+                episode: 0,
+                env_seed: 1,
+                action_seed: 2,
+            };
+            let _ = done.send(pilot.play(&spec, &GameCaps::default()));
+        });
+        let outcome = outcome
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the supervisor waited on a live worker without bound");
+        let GameEnd::SessionError { code, message } = &outcome.end else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(
+            code,
+            mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
+            "{message}"
+        );
+        assert!(message.contains("killed"), "{message}");
+        assert!(!process_alive(failure_pid(message)), "{message}");
     }
 }

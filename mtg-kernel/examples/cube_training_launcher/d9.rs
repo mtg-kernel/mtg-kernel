@@ -16,11 +16,15 @@
 //! Startup has its own bound and never counts against the game watchdog: the
 //! pod runner readies the worker (`GamePilot::prepare_attempt`) before it starts
 //! watching the game, so a slow load cannot turn a decision-zero refusal into a
-//! watchdog stop. A worker that refuses, loads another pilot, answers
-//! unreadably or exhausts the startup bound is an I/O failure, which stops the
-//! batch without a game record. A worker that dies, before it is ready or
-//! during a game, is a process death (D11.9 item 1); a reply cut off mid-line
-//! is a death too (`worker.rs`).
+//! watchdog stop. One startup deadline covers the init write, the answer and
+//! any wait for the worker to exit; no startup step waits without bound.
+//! - A worker that refuses, loads another pilot or answers unreadably is an
+//!   I/O failure, which stops the batch without a game record.
+//! - A worker still alive at the deadline is killed and reaped, and is an I/O
+//!   failure too, so no process is left behind.
+//! - A worker that dies, before it is ready or during a game, is a process
+//!   death (D11.9 item 1). A reply cut off mid-line or mid-character counts
+//!   as a death (`worker.rs`).
 
 use super::worker::{self, play_on_worker, AttemptWorker};
 use super::Fallible;
@@ -36,7 +40,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) const D9_FLAG: &str = "--d9-attempt-worker";
 
@@ -68,6 +72,18 @@ pub(super) struct D9Binding {
 }
 
 impl D9Binding {
+    /// Tests: a binding that skips certification, for supervisor tests whose
+    /// scripted workers never load it.
+    #[cfg(test)]
+    pub(super) fn unchecked_for_test(config: D9PilotConfig, export: D9ExportV1) -> Self {
+        let config_sha256 = config.canonical_sha256().expect("config digest");
+        Self {
+            config,
+            export,
+            config_sha256,
+        }
+    }
+
     /// Ruling 2 and D11.3 item 1: M2's loader must load exactly `config.pin`
     /// from `export`, under M3's positive-zero keep offset. The loaded pilot is
     /// dropped; workers load their own.
@@ -178,6 +194,36 @@ fn io_failure(message: impl Into<String>) -> Box<AttemptOutcome> {
     ))
 }
 
+/// Writes one line to `worker` by `deadline`. A worker that never takes its
+/// input cannot hold startup: at the deadline it is killed, which ends the
+/// write, and the write fails as timed out.
+fn send_by(
+    worker: &mut AttemptWorker,
+    value: &impl Serialize,
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    let input = &mut worker.input;
+    let child = &mut worker.child;
+    std::thread::scope(|scope| {
+        let (done, wait) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = done.send(input.write_all(&line).and_then(|()| input.flush()));
+        });
+        match wait.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(written) => written,
+            Err(_) => {
+                let _ = child.kill();
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the D9 worker did not take its init line within its startup bound",
+                ))
+            }
+        }
+    })
+}
+
 impl SupervisedD9Pilot {
     /// Startup has a bound of one watchdog period, separate from the game's.
     pub(super) fn new(limit: Duration, binding: D9Binding) -> Self {
@@ -198,40 +244,63 @@ impl SupervisedD9Pilot {
         Ok(Command::new(std::env::current_exe()?))
     }
 
-    /// Starts a worker and waits, within the startup bound, until it is ready
-    /// with the certified pilot. The failures are typed:
-    /// - a worker that ends its output before it is ready, mid-line included,
-    ///   is a process death once it has exited;
-    /// - a refusal, another pilot, an unreadable answer, a failed spawn or an
-    ///   exhausted startup bound is an I/O failure.
+    /// Starts a worker and waits until it is ready with the certified pilot,
+    /// all within one startup deadline: the init write, the answer and any
+    /// wait for the worker to exit. The failures are typed:
+    /// - a worker that ends its output before it is ready (mid-line or
+    ///   mid-character included) and exits by the deadline is a process death,
+    ///   with its exit status;
+    /// - a worker still alive at the deadline is killed and reaped and is an
+    ///   I/O failure, whether it never took its init line, never answered, or
+    ///   ended its output and lingered;
+    /// - a refusal, another pilot, an unreadable answer or a failed spawn is an
+    ///   I/O failure.
     fn start(&self) -> Result<AttemptWorker, Box<AttemptOutcome>> {
+        let deadline = Instant::now() + self.startup_limit;
         let command = self
             .command()
             .map_err(|error| io_failure(error.to_string()))?;
         let mut worker = AttemptWorker::launch(self.limit, command, D9_FLAG)
             .map_err(|error| io_failure(error.to_string()))?;
+        let pid = worker.child.id();
         let init = D9Init {
             config: self.binding.config.clone(),
             export: self.binding.export.clone(),
         };
-        if let Err(error) = worker.send(&init) {
-            return Err(Box::new(worker::worker_failed(worker, error)));
+        match send_by(&mut worker, &init, deadline) {
+            Ok(()) => {}
+            // `send_by` has killed it; dropping the worker reaps it.
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                return Err(io_failure(format!("pid {pid}: {error}; it was killed")))
+            }
+            Err(error) => return Err(Box::new(worker::worker_failed_by(worker, error, deadline))),
         }
-        let line = match worker.replies.recv_timeout(self.startup_limit) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let line = match worker.replies.recv_timeout(remaining) {
             Ok(Ok(line)) => line,
-            Ok(Err(error)) => return Err(Box::new(worker::worker_failed(worker, error))),
+            Ok(Err(error)) => {
+                return Err(Box::new(worker::worker_failed_by(worker, error, deadline)))
+            }
+            // An exited worker keeps its exit status; a live one is killed and
+            // reaped when it is dropped.
             Err(RecvTimeoutError::Timeout) => {
-                return Err(io_failure(
-                    "the D9 worker was not ready within its startup bound",
-                ))
+                return Err(Box::new(worker::worker_failed_by(
+                    worker,
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the D9 worker was not ready within its startup bound and was killed",
+                    ),
+                    deadline,
+                )))
             }
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(Box::new(worker::worker_failed(
+                return Err(Box::new(worker::worker_failed_by(
                     worker,
                     io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "the D9 worker closed its output before it was ready",
                     ),
+                    deadline,
                 )))
             }
         };

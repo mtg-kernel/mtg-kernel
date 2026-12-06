@@ -8,6 +8,7 @@ use super::{
     pinned, write_pin, Fixture, Scratch,
 };
 use crate::d9::{self, D9Binding, SupervisedD9Pilot};
+use crate::worker::{failure_pid, process_alive};
 use crate::{execute, m5, Args, Fallible, Inputs, ResultBox};
 use mtg_kernel::cube_draft_v1::{basic_land_ids, CubePool, GameCaps, GameEnd};
 use mtg_kernel::cube_pilot_adapter_v1::{
@@ -25,6 +26,7 @@ use mtg_kernel::cube_training_driver_v1::{
     TrainingDriverError,
 };
 use mtg_kernel::expanded_deck_training_v1::cube_d9_collector_v1::write_fixture_export_v1;
+use mtg_kernel::expanded_deck_training_v1::CardSemanticsConfigV1;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -191,25 +193,32 @@ fn d9_worker_loads_its_certified_export_and_refuses_any_other_binding() {
 const D9_SCRIPT: &str = r#"
 import json, os, sys, time
 def die_mid_line(fragment, code):
-    os.write(1, fragment.encode())
+    os.write(1, fragment)
     os.close(1)
     time.sleep(1)
     os._exit(code)
+mode = os.environ["D9_MODE"]
+if mode == "never-read-init":
+    time.sleep(600)
 init = json.loads(sys.stdin.readline())
 pin = json.loads(os.environ["D9_PIN"])
 assert init["config"]["pin"] == pin, "the supervisor sent another binding"
-mode = os.environ["D9_MODE"]
 if mode == "refuse":
     print(json.dumps({"refused": "fixture refusal"}), flush=True)
     sys.exit(3)
 if mode == "silent-exit":
     sys.exit(42)
 if mode == "die-before-ready-mid-line":
-    die_mid_line('{"ready": {"pin"', 45)
+    die_mid_line(b'{"ready": {"pin"', 45)
+if mode == "die-before-ready-mid-char":
+    die_mid_line(b'{"refused": "caf\xc3', 46)
+if mode == "close-output-before-ready":
+    os.close(1)
+    time.sleep(600)
 if mode == "other-pin":
     pin["checkpoint_sha256"] = "00" * 32
 if mode == "slow-start-refuse":
-    time.sleep(4)
+    time.sleep(2)
 digest = "00" * 32 if mode == "other-digest" else os.environ["D9_SHA"]
 print(json.dumps({"ready": {"pin": pin, "config_sha256": digest}}), flush=True)
 for line in sys.stdin:
@@ -218,9 +227,9 @@ for line in sys.stdin:
     if mode == "die-in-game":
         sys.exit(41)
     if mode == "die-mid-reply":
-        die_mid_line('{"id": %d, "decisions": 4, "phys' % request["id"], 44)
+        die_mid_line(('{"id": %d, "decisions": 4, "phys' % request["id"]).encode(), 44)
     if mode == "slow-start-refuse":
-        time.sleep(1)
+        time.sleep(2)
         print(json.dumps({"id": request["id"], "decisions": 0, "physical_decisions": None,
             "policy_steps": None, "end": {"kind": "terminal",
             "code": "encoder_refusal:UnsupportedVisibleObservation",
@@ -274,6 +283,10 @@ fn supervised_d9_pilot_accepts_only_its_certified_worker_and_reports_child_death
         (
             "die-before-ready-mid-line",
             Some((ATTEMPT_PROCESS_DEATH, "45")),
+        ),
+        (
+            "die-before-ready-mid-char",
+            Some((ATTEMPT_PROCESS_DEATH, "46")),
         ),
         ("die-in-game", Some((ATTEMPT_PROCESS_DEATH, "41"))),
         ("die-mid-reply", Some((ATTEMPT_PROCESS_DEATH, "44"))),
@@ -684,17 +697,17 @@ fn d9_read_pod_records_match_across_worker_counts() {
 }
 
 /// Astra on PR3 (class A): worker startup never counts against the game
-/// watchdog. A cold worker that takes longer than the whole watchdog period to
-/// load still records a decision-zero encoder refusal, with its kind and
-/// attribution, in a pod run. When the pod's watchdog also timed the startup,
-/// it replaced that refusal with a watchdog stop.
+/// watchdog. A cold worker whose load and decision-zero refusal each fit in the
+/// watchdog period, but together exceed it, still records the refusal with its
+/// kind and attribution in a pod run. When the pod's watchdog also timed the
+/// startup, it replaced that refusal with a watchdog stop.
 #[test]
 fn a_slow_d9_worker_start_keeps_a_decision_zero_refusal() {
     let root = Scratch::new();
     let (export, config) = d9_export(&root.0);
     let binding = D9Binding::certify(config.clone(), export).unwrap();
-    // Startup takes 4 s, past the 3 s game watchdog; the refusal comes 1 s
-    // into the game.
+    // Startup takes 2 s and the refusal comes 2 s into the game, each under
+    // the 3 s game watchdog and together over it.
     let mut pilot = SupervisedD9Pilot::new(Duration::from_secs(3), binding);
     pilot.startup_limit = Duration::from_secs(60);
     pilot.worker_command = Some(scripted(
@@ -712,6 +725,54 @@ fn a_slow_d9_worker_start_keeps_a_decision_zero_refusal() {
     assert_eq!(attempt.decisions, 0);
     assert_eq!(attempt.first_player_seat, Some(0));
     assert_eq!(attempt.last_acting_seat, None);
+}
+
+/// Astra on PR3 (class A): startup has one deadline through the init write,
+/// the answer and any wait for exit. A worker that ends its output before it
+/// is ready but stays alive, or never takes its init line, is killed and
+/// reaped by the deadline and is an I/O failure, leaving no process behind.
+/// The supervisor used to wait for either without bound.
+#[test]
+fn d9_startup_is_bounded_and_retires_a_live_worker() {
+    let root = Scratch::new();
+    let (export, config) = d9_export(&root.0);
+    let digest = config.canonical_sha256().unwrap();
+    // An init line far larger than a pipe buffer: a worker that never reads it
+    // blocks the write itself.
+    let mut huge = export.clone();
+    huge.card_semantics = Some(CardSemanticsConfigV1 {
+        table_path: PathBuf::from("x".repeat(4 << 20)),
+        table_sha256: "00".repeat(32),
+    });
+    for (mode, binding) in [
+        (
+            "close-output-before-ready",
+            D9Binding::certify(config.clone(), export.clone()).unwrap(),
+        ),
+        (
+            "never-read-init",
+            D9Binding::unchecked_for_test(config.clone(), huge),
+        ),
+    ] {
+        let command = scripted(&config.pin, &digest, mode);
+        let (done, startup) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut pilot = SupervisedD9Pilot::new(Duration::from_secs(30), binding);
+            pilot.startup_limit = Duration::from_secs(2);
+            pilot.worker_command = Some(command);
+            let _ = done.send(pilot.prepare_attempt());
+        });
+        let failure = startup
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("{mode}: startup waited without bound"))
+            .unwrap_or_else(|| panic!("{mode}: startup succeeded"));
+        let GameEnd::SessionError { code, message } = &failure.end else {
+            panic!("{mode}: {failure:?}");
+        };
+        assert_eq!(code, ATTEMPT_WORKER_IO, "{mode}: {message}");
+        assert!(message.contains("killed"), "{mode}: {message}");
+        assert!(!process_alive(failure_pid(message)), "{mode}: {message}");
+    }
 }
 
 /// Astra on PR3 (class B): when the initial and gate roles share a pin, each
