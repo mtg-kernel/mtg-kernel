@@ -373,6 +373,16 @@ impl RunnerMarker {
         })
     }
 
+    /// A marker that is never written or removed, for a completed builder
+    /// opened read-only as a pick phase's predecessor (round 20 finding 1). It
+    /// counts as in a batch, so its drop removes nothing.
+    pub(super) fn read_only(root: &Path) -> Self {
+        Self {
+            path: root.join(RUNNER_MARKER),
+            in_batch: true,
+        }
+    }
+
     pub(super) fn start_batch(&mut self) {
         self.in_batch = true;
     }

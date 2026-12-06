@@ -17,9 +17,9 @@ use mtg_kernel::cube_training_driver_v1::fixtures::{
 };
 use mtg_kernel::cube_training_driver_v1::{
     check_stop_ledger, load_checkpoint_read_only_v1, prune_checkpoint, tripwire_games_for_test,
-    CensusBaselineFiles, CensusBaselinePin, LineageSegment, PilotPin, PilotProvider, PilotSchedule,
-    PilotSelection, PilotSwitch, ResumeAuthorization, RunConfig, RunOutcome, Segment,
-    TrainingDriver, TrainingDriverError, TripwireMode,
+    CensusBaselineFiles, CensusBaselinePin, LineageSegment, OpenIntent, PilotPin, PilotProvider,
+    PilotSchedule, PilotSelection, PilotSwitch, ResumeAuthorization, RunConfig, RunOutcome,
+    Segment, TrainingDriver, TrainingDriverError, TripwireMode,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -475,6 +475,43 @@ fn two_action_part3_uses_real_replay_cap_and_stop() {
         assert_eq!(stop["kind"], "retry_exhausted");
         assert_eq!(stop["attempts"].as_array().expect("attempts").len(), 4);
     }
+}
+
+#[test]
+fn a_pick_phase_preparation_writes_nothing_into_its_builder() {
+    // Round 20 finding 1: the completed builder is opened read-only as the
+    // pick phase's predecessor. No runner marker appears in it while it is
+    // open, so a crash there cannot leave one, and its store is byte-for-byte
+    // unchanged after the pick phase starts.
+    let temp = TempTestDir::new("read-only-builder");
+    let cube = pool();
+    let b1 = temp.join("b1");
+    let mut builder = TrainingDriver::open(
+        config(&b1, "b1", Segment::BuilderOnly, 1),
+        model_rows(),
+        1234,
+    )
+    .expect("open builder");
+    assert_eq!(
+        builder.run_next_update(&cube, &FixturePilot(Arc::new(NaturalPilot))),
+        Ok(RunOutcome::Published { update: 0 })
+    );
+    drop(builder);
+    let before = directory_bytes(&b1);
+    let mut read_only = config(&b1, "b1", Segment::BuilderOnly, 1);
+    read_only.open_intent = OpenIntent::ReadCompletedBuilder;
+    let builder =
+        TrainingDriver::open(read_only, model_rows(), 1234).expect("open builder read-only");
+    assert!(!b1.join("runner-active.json").exists());
+    let picks = TrainingDriver::start_pick_phase(
+        &builder,
+        config(&temp.join("k1"), "k1", Segment::PickPhase, 1),
+    )
+    .expect("start pick phase");
+    assert!(!b1.join("runner-active.json").exists());
+    drop(picks);
+    drop(builder);
+    assert_eq!(directory_bytes(&b1), before);
 }
 
 #[test]

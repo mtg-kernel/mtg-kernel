@@ -2609,11 +2609,17 @@ impl TrainingDriver {
             check_run_plan(&saved, &config)?;
             runner = Some(RunnerMarker::open(&config.root, Some(receipt))?);
         }
-        recover(
-            &config.root,
-            replay_uncommitted_batch,
-            config.runtime_host.as_deref(),
-        )?;
+        // Round 20 finding 1: a completed builder opened as a pick phase's
+        // predecessor is read-only. Its preflight requires no marker and no
+        // pending batch, so there is nothing to recover, and recovery's repair
+        // writes are skipped; nothing in the builder's directory is written.
+        if config.open_intent != OpenIntent::ReadCompletedBuilder {
+            recover(
+                &config.root,
+                replay_uncommitted_batch,
+                config.runtime_host.as_deref(),
+            )?;
+        }
         check_stop_ledger(&config.root)?;
         let indices = published_update_indices(&config.root, config.runtime_host.as_deref())?;
         if config.segment == Segment::PickPhase {
@@ -2836,6 +2842,11 @@ impl TrainingDriver {
             Some(mut runner) => {
                 runner.finish_batch();
                 runner
+            }
+            // A read-only predecessor open publishes no runner marker, so a
+            // crash during a pick phase's preparation leaves the builder as it was.
+            None if config.open_intent == OpenIntent::ReadCompletedBuilder => {
+                RunnerMarker::read_only(&config.root)
             }
             None => RunnerMarker::open(&config.root, None)?,
         };

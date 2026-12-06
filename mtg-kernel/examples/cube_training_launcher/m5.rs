@@ -1420,6 +1420,25 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
         }
     }
     let first_preparation = matches!(settled, Settled::Fresh);
+    // Round 20 finding 2: like B1, a K1-or-later preparation starts only from
+    // an absent run directory; a partial k<n> (any form) is a typed refusal
+    // with that phase's advice: clear only k<n>, keep the committed record.
+    if args.prepare && phase != M5Phase::B1 {
+        let binding = match &authorized {
+            Some(_) => Binding::ThisHost,
+            None => Binding::Absent,
+        };
+        if let Some(state) = b1_presence(&args.root, run, run, authorized.as_deref(), &binding)? {
+            return Err(refused(
+                run,
+                run,
+                authorized.clone(),
+                state,
+                Recovery::LeadClears,
+                binding,
+            ));
+        }
+    }
     let intent = if args.prepare {
         OpenIntent::PrepareFresh
     } else {

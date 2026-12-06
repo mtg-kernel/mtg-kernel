@@ -3727,3 +3727,32 @@ fn m5_commit_race_refusal_names_the_winner() {
     );
     assert!(!message.contains("clear"), "{message}");
 }
+
+#[test]
+fn m5_partial_k1_is_a_typed_refusal_that_keeps_the_committed_record() {
+    // Round 20 finding 2: a crash after k1/runner.lock leaves a partial K1. Its
+    // retry is refused, typed, with K1's advice (clear only k1, keep the
+    // lineage's committed host record), and nothing changes (m5_launch checks
+    // the whole root).
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    m5_launch(&args, &spec).unwrap();
+    let k1 = root.0.join("k1");
+    fs::create_dir(&k1).unwrap();
+    fs::write(k1.join("runner.lock"), b"").unwrap();
+    let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k1"), &spec).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()),
+        (m5::Recovery::LeadClears, Some("host-a".to_owned()))
+    );
+    assert!(message.contains("k1 already exists"), "{message}");
+    assert!(
+        message
+            .contains("have the lead clear k1 only, keeping the lineage's committed host record"),
+        "{message}"
+    );
+    assert!(m5::prepare_host_path(&root.0, 1).is_file());
+    m5_set_host(None);
+}
