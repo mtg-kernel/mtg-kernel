@@ -1111,22 +1111,31 @@ pub(super) fn execute(
 ) -> ResultBox<bool> {
     let result = plan(args, inputs, &admitted)
         .and_then(|plan| apply(plan, args, inputs, &admitted, pilots, output));
-    // Refinement 7: a store I/O error names the lineage and the recovery.
-    result.map_err(|error| match error.downcast_ref::<TrainingDriverError>() {
-        Some(TrainingDriverError::Io(message)) => refused(
-            &args.run,
-            None,
-            &format!(
-                "hit a store I/O error on {} ({message})",
-                admitted.machine_host
+    // Refinements 7 and 8: a store I/O error, the driver's or a direct read's,
+    // names the lineage and the recovery.
+    result.map_err(|error| {
+        let message = match error.downcast_ref::<TrainingDriverError>() {
+            Some(TrainingDriverError::Io(message)) => Some(message.clone()),
+            _ => error
+                .downcast_ref::<std::io::Error>()
+                .map(|io| io.to_string()),
+        };
+        match message {
+            Some(message) => refused(
+                &args.run,
+                None,
+                &format!(
+                    "hit a store I/O error on {} ({message})",
+                    admitted.machine_host
+                ),
+                if args.prepare {
+                    Recovery::LeadClears
+                } else {
+                    Recovery::SignedResume
+                },
             ),
-            if args.prepare {
-                Recovery::LeadClears
-            } else {
-                Recovery::SignedResume
-            },
-        ),
-        _ => error,
+            None => error,
+        }
     })
 }
 
@@ -1256,7 +1265,7 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
     }
     // Refinement 7: B1's run.json is built in memory with the driver's own
     // derivation, then strict-parsed and host-scanned, before any write.
-    let planned_run_json = if first_preparation {
+    let mut planned_run_json = if first_preparation {
         let bytes = match &archived {
             None => TrainingDriver::planned_run_json(&config, rows, init)?,
             Some(source) => TrainingDriver::planned_run_json_from_checkpoint(
@@ -1287,10 +1296,12 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
         let saved = verify_m5_run(&previous, builder_entry, machine)?;
         let previous = predecessor_plan(previous, saved);
         previous.preflight_open()?;
-        // K1's own run.json adds only the driver's boundary and derived fields
-        // at open; the configured fields are scanned here, the whole file again
-        // before the receipt.
-        check_run_json(&serde_json::to_vec_pretty(&config)?, machine)?;
+        // Refinement 8: K1's complete run.json, boundary keys included, with the
+        // same derivation the driver's open uses, scanned before any write;
+        // apply checks the published bytes equal it.
+        let bytes = TrainingDriver::planned_pick_run_json(&previous, &config)?;
+        check_run_json(&bytes, machine)?;
+        planned_run_json = Some(bytes);
         Some(previous)
     } else {
         None

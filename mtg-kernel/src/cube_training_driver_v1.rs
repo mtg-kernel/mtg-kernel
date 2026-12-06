@@ -1302,9 +1302,9 @@ fn check_run_plan(saved: &RunConfig, proposed: &RunConfig) -> Result<(), Trainin
 /// share it, so a plan scans the bytes an open will publish (refinement 7).
 fn derive_published_fields(
     config: &mut RunConfig,
-    initial_model: &ModelV1,
+    layout: &str,
 ) -> Result<(), TrainingDriverError> {
-    let layout = model_layout_pin(initial_model);
+    let layout = layout.to_owned();
     if config.metadata.parameter_layout_sha256.is_empty() {
         config.metadata.parameter_layout_sha256 = layout;
     } else if config.metadata.parameter_layout_sha256 != layout {
@@ -1663,6 +1663,10 @@ fn read_commit(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+        // Refinement 8: the sidecar passes the strict reader before it is hashed.
+        if name == "pilot_path.json" {
+            m5::strict_from_slice::<Value>(&bytes)?;
+        }
         if sha256_hex(&bytes) != *digest {
             return Ok(None);
         }
@@ -1832,6 +1836,14 @@ fn recover(
             .ok_or_else(|| invalid("invalid pending update name"))?;
         if let Some(commit) = read_commit(&directory, update, false)? {
             check_sampled_commit(sampled, &commit)?;
+            // Refinement 8: host-scanned before the batch is renamed into place.
+            if commit.files.contains_key("pilot_path.json") {
+                refuse_host_text(
+                    "pilot_path.json",
+                    &fs::read(directory.join("pilot_path.json"))?,
+                    host,
+                )?;
+            }
             let destination = updates.join(name);
             if destination.try_exists()? {
                 if fs::read(destination.join("commit.json"))?
@@ -2355,7 +2367,41 @@ impl TrainingDriver {
     ) -> Result<Vec<u8>, TrainingDriverError> {
         let mut config = config.clone();
         let model = Self::initial_model(rows, init_seed)?;
-        derive_published_fields(&mut config, &model)?;
+        derive_published_fields(&mut config, &model_layout_pin(&model))?;
+        json_bytes(&config)
+    }
+
+    /// Refinement 8: the exact run.json bytes `start_pick_phase` publishes for a
+    /// fresh pick phase after the completed builder `builder` (its verified
+    /// plan, with `root` set), derived read-only: the same layout copy, the
+    /// shared derivation, and the boundary from the builder's last published
+    /// update receipt.
+    pub fn planned_pick_run_json(
+        builder: &RunConfig,
+        config: &RunConfig,
+    ) -> Result<Vec<u8>, TrainingDriverError> {
+        let mut config = config.clone();
+        if config.metadata.parameter_layout_sha256.is_empty() {
+            config.metadata.parameter_layout_sha256 =
+                builder.metadata.parameter_layout_sha256.clone();
+        }
+        let layout = config.metadata.parameter_layout_sha256.clone();
+        derive_published_fields(&mut config, &layout)?;
+        let last = published_update_indices(&builder.root)?
+            .last()
+            .copied()
+            .ok_or_else(|| invalid("empty builder segment"))?;
+        let receipt: UpdateReceipt = read_json(
+            &builder
+                .root
+                .join("updates")
+                .join(update_name(last))
+                .join("update.json"),
+        )?;
+        config.boundary = Some(PickBoundary {
+            builder_run: builder.run.clone(),
+            builder_final_state_sha256: receipt.after_state_sha256,
+        });
         json_bytes(&config)
     }
 
@@ -2373,7 +2419,7 @@ impl TrainingDriver {
             source_checkpoint,
             expected_source_state_sha256,
         )?;
-        derive_published_fields(&mut config, &model)?;
+        derive_published_fields(&mut config, &model_layout_pin(&model))?;
         json_bytes(&config)
     }
 
@@ -2451,7 +2497,7 @@ impl TrainingDriver {
         builder_boundary: Option<(PickBoundary, &Path)>,
         verify_initial_checkpoint: bool,
     ) -> Result<Self, TrainingDriverError> {
-        derive_published_fields(&mut config, &initial_model)?;
+        derive_published_fields(&mut config, &model_layout_pin(&initial_model))?;
         let layout = config.metadata.parameter_layout_sha256.clone();
         let census_rates = match &config.tripwire {
             TripwireMode::Full { baseline } => {
@@ -3578,6 +3624,15 @@ impl TrainingDriver {
         let files = names
             .map(|name| {
                 let bytes = fs::read(pending.join(name))?;
+                // Refinement 8: the exact sidecar bytes pass the strict reader
+                // and the host scan before commit.json hashes them.
+                if name == "pilot_path.json" {
+                    refuse_host_text(
+                        "pilot_path.json",
+                        &bytes,
+                        self.config.runtime_host.as_deref(),
+                    )?;
+                }
                 Ok((name.to_owned(), sha256_hex(&bytes)))
             })
             .collect::<Result<BTreeMap<_, _>, TrainingDriverError>>()?;
@@ -3649,6 +3704,41 @@ mod refinement7_tests {
         path
     }
 
+    /// Every entry under `dir` (links by their own metadata), with file bytes.
+    fn tree(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+        let mut found = BTreeMap::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(next) = stack.pop() {
+            for entry in fs::read_dir(&next).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let name = path
+                    .strip_prefix(dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let kind = entry.file_type().unwrap();
+                if kind.is_symlink() {
+                    found.insert(name, Some(b"<link>".to_vec()));
+                } else if kind.is_dir() {
+                    found.insert(name, None);
+                    stack.push(path);
+                } else {
+                    found.insert(name, Some(fs::read(&path).unwrap()));
+                }
+            }
+        }
+        found
+    }
+
+    /// Runs a refusal and asserts the whole tree under `root` is unchanged.
+    fn unchanged<T>(root: &Path, refuse: impl FnOnce() -> T) -> T {
+        let before = tree(root);
+        let result = refuse();
+        assert_eq!(tree(root), before, "a refusal changed the tree");
+        result
+    }
+
     fn link_directory(link: &Path, target: &Path) {
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, link).unwrap();
@@ -3682,13 +3772,13 @@ mod refinement7_tests {
         fs::write(partial.join("pod-0002.json"), br#"{"pod":2"#).unwrap();
         assert_eq!(read_partial_pods(&dir).unwrap().len(), 1);
         fs::write(partial.join("pod-0003.json"), br#"{"pod":3}"#).unwrap();
-        assert!(read_partial_pods(&dir).is_err());
+        assert!(unchanged(&dir, || read_partial_pods(&dir)).is_err());
         // A duplicate member is refused, inner or last, never skipped.
         fs::write(partial.join("pod-0002.json"), br#"{"pod":2,"pod":4}"#).unwrap();
-        let error = read_partial_pods(&dir).unwrap_err();
+        let error = unchanged(&dir, || read_partial_pods(&dir)).unwrap_err();
         assert!(error.to_string().contains("duplicate"), "{error}");
         fs::remove_file(partial.join("pod-0003.json")).unwrap();
-        assert!(read_partial_pods(&dir).is_err());
+        assert!(unchanged(&dir, || read_partial_pods(&dir)).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3698,10 +3788,16 @@ mod refinement7_tests {
         let update = root.join("updates").join(update_name(0));
         fs::create_dir_all(&update).unwrap();
         fs::write(update.join("pilot_path.json"), br#"{"a":"x","a":"y"}"#).unwrap();
-        let error = restore_update_pilot_path(&root, &update, 0, Some("node-q7")).unwrap_err();
+        let error = unchanged(&root, || {
+            restore_update_pilot_path(&root, &update, 0, Some("node-q7"))
+        })
+        .unwrap_err();
         assert!(error.to_string().contains("duplicate"), "{error}");
         fs::write(update.join("pilot_path.json"), br#"{"a":"NODE-Q7"}"#).unwrap();
-        let error = restore_update_pilot_path(&root, &update, 0, Some("node-q7")).unwrap_err();
+        let error = unchanged(&root, || {
+            restore_update_pilot_path(&root, &update, 0, Some("node-q7"))
+        })
+        .unwrap_err();
         assert!(
             error.to_string().contains("names this run's host"),
             "{error}"
@@ -3711,18 +3807,56 @@ mod refinement7_tests {
     }
 
     #[test]
+    fn recovery_checks_pilot_path_before_renaming_a_batch() {
+        for (sidecar, expect) in [
+            (&br#"{"a":"x","a":"y"}"#[..], "duplicate"),
+            (&br#"{"a":"NODE-Q7"}"#[..], "names this run's host"),
+        ] {
+            let root = scratch("recover");
+            let pending = root.join("pending").join(update_name(0));
+            fs::create_dir_all(&pending).unwrap();
+            fs::create_dir_all(root.join("updates")).unwrap();
+            let mut files = BTreeMap::new();
+            for (name, bytes) in [
+                ("pods.json", &b"pods"[..]),
+                ("checkpoint.json", &b"checkpoint"[..]),
+                ("update.json", &b"update"[..]),
+                ("pilot_path.json", sidecar),
+            ] {
+                fs::write(pending.join(name), bytes).unwrap();
+                files.insert(name.to_owned(), sha256_hex(bytes));
+            }
+            let commit = CommitManifest {
+                batch_index: 0,
+                files,
+            };
+            fs::write(pending.join("commit.json"), json_bytes(&commit).unwrap()).unwrap();
+            let error = unchanged(&root, || recover(&root, None, Some("node-q7"))).unwrap_err();
+            assert!(error.to_string().contains(expect), "{expect}: {error}");
+            assert!(!root.join("updates").join(update_name(0)).exists());
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
     fn store_directories_refuse_links_and_files() {
         let root = scratch("stops");
         assert!(stop_paths(&root).unwrap().is_empty());
         fs::write(root.join("stops"), b"file").unwrap();
-        assert!(matches!(stop_paths(&root), Err(TrainingDriverError::Io(_))));
+        assert!(matches!(
+            unchanged(&root, || stop_paths(&root)),
+            Err(TrainingDriverError::Io(_))
+        ));
         fs::remove_file(root.join("stops")).unwrap();
         let target = root.join("target");
         fs::create_dir(&target).unwrap();
         link_directory(&root.join("stops"), &target);
         fs::remove_dir(&target).unwrap();
         // A dangling link is an error, never an empty ledger.
-        assert!(matches!(stop_paths(&root), Err(TrainingDriverError::Io(_))));
+        assert!(matches!(
+            unchanged(&root, || stop_paths(&root)),
+            Err(TrainingDriverError::Io(_))
+        ));
         assert!(matches!(
             update_directories(&root.join("stops")),
             Err(TrainingDriverError::Io(_))

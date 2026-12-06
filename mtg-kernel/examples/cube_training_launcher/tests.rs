@@ -1223,11 +1223,13 @@ fn m5_fixture(root: &Path) -> (Args, Value) {
 /// byte-identical afterwards (the lineage lock file aside).
 fn m5_launch(args: &Args, spec: &Value) -> ResultBox<Vec<Value>> {
     fs::write(&args.inputs, spec.to_string())?;
-    let before = m5_snapshot(&args.root);
+    let lineage = mtg_kernel::cube_training_driver_v1::m5_run_phase(&args.run)
+        .map_or(1, |(_, lineage)| lineage);
+    let before = m5_snapshot(&args.root, lineage);
     let result = m5_launch_unchecked(args);
     if let Err(error) = &result {
         assert_eq!(
-            m5_snapshot(&args.root),
+            m5_snapshot(&args.root, lineage),
             before,
             "a refused launch changed the lineage root: {error}"
         );
@@ -1235,23 +1237,23 @@ fn m5_launch(args: &Args, spec: &Value) -> ResultBox<Vec<Value>> {
     result
 }
 
-/// The lineage root, without the lineage lock files every launch opens at
-/// ROOT/prepare-b<n>.lock (refinement 7: nothing else is excluded).
-fn m5_snapshot(root: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+/// The lineage root, without the exact lock file of the active lineage
+/// (refinement 8: nothing else is excluded).
+fn m5_snapshot(root: &Path, lineage: u64) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+    let lock = m5::lineage_lock_path(root, lineage);
+    let lock = lock.file_name().unwrap().to_string_lossy().into_owned();
     let mut tree = m5_tree(root);
-    tree.retain(|path, _| {
-        !(path.starts_with("prepare-b") && path.ends_with(".lock") && !path.contains('/'))
-    });
+    tree.remove(&lock);
     tree
 }
 
-/// Runs a refusal that does not go through `m5_launch` and asserts the root
-/// is byte-identical afterwards (refinement 7: every refusal test).
+/// Runs a refusal of lineage 1 that does not go through `m5_launch` and
+/// asserts the root is byte-identical afterwards (every refusal test).
 fn m5_unchanged<T>(root: &Path, refuse: impl FnOnce() -> T) -> T {
-    let before = m5_snapshot(root);
+    let before = m5_snapshot(root, 1);
     let result = refuse();
     assert_eq!(
-        m5_snapshot(root),
+        m5_snapshot(root, 1),
         before,
         "a refusal changed the lineage root"
     );
@@ -3366,5 +3368,31 @@ fn m5_hex_only_or_short_host_names_are_refused_before_any_write() {
         assert_eq!(typed.host, "dead01");
     }
     assert!(!root.0.join("b1").exists() && !root.0.join("k1").exists());
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_failed_store_reads_are_typed_refusals() {
+    // Round 12 finding 4: a failed store read of the predecessor's checkpoint
+    // (here a directory where B1's initial checkpoint should be) is a typed
+    // refusal naming the lineage and the lead's recovery, not a bare I/O error;
+    // nothing is written (m5_launch compares the whole root).
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    m5_launch(&args, &spec).unwrap();
+    let checkpoint = root.0.join("b1/initial/checkpoint.json");
+    fs::remove_file(&checkpoint).unwrap();
+    fs::create_dir(&checkpoint).unwrap();
+    let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k1"), &spec).unwrap_err();
+    let typed = error
+        .downcast_ref::<m5::InterruptedPreparation>()
+        .unwrap_or_else(|| panic!("a typed refusal, not: {error}"));
+    assert_eq!(typed.recovery, m5::Recovery::LeadClears);
+    assert!(error.to_string().contains("store I/O error"), "{error}");
+    assert!(
+        error.to_string().contains("have the lead clear k1"),
+        "{error}"
+    );
     m5_set_host(None);
 }
