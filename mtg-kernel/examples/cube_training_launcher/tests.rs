@@ -3424,9 +3424,95 @@ fn m5_a_failed_receipt_write_is_not_a_store_failure() {
     );
     assert!(!message.contains("store I/O error"), "{message}");
     assert!(
-        message.contains("have the lead clear b1 and its host records"),
+        message.contains("have the lead clear b1 and B1's host records"),
         "{message}"
     );
     assert!(root.0.join("b1/run.json").is_file());
     m5_set_host(None);
+}
+
+#[test]
+fn m5_recovery_table_keeps_committed_records_for_later_phases() {
+    // Refinement 8, 16:12Z: every (phase, kind, committed) row of the one
+    // recovery table. No K1-or-later advice clears a host record; no B1 advice
+    // tells the lead to prepare afresh while leaving B1's committed record.
+    use m5::Recovery::{AuthorizedElsewhere, LeadClears, SignedResume};
+    for run in ["b1", "b2", "k1", "k1r2", "k2"] {
+        let b1 = mtg_kernel::cube_training_driver_v1::m5_run_phase(run)
+            .is_some_and(|(phase, _)| phase == mtg_kernel::cube_training_driver_v1::M5Phase::B1);
+        for kind in [LeadClears, SignedResume, AuthorizedElsewhere] {
+            for committed in [true, false] {
+                let advice = m5::recovery_advice(run, kind, committed, Some("host-a"));
+                let row = format!("{run} {kind:?} committed={committed}: {advice}");
+                if kind == AuthorizedElsewhere {
+                    assert!(advice.contains("refuses any host change"), "{row}");
+                    assert!(!advice.contains("clear"), "{row}");
+                } else if b1 {
+                    assert!(advice.contains("and B1's host records"), "{row}");
+                } else {
+                    assert!(!advice.contains("host records"), "{row}");
+                    assert!(!advice.contains("B1's host"), "{row}");
+                    if committed {
+                        assert!(
+                            advice.contains("keeping the lineage's committed host record"),
+                            "{row}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn m5_k1_settlement_read_error_keeps_the_committed_record() {
+    // Round 15 finding 1: a K1 launch whose lineage host record cannot be read
+    // (here a directory stands at its path) gets K1's advice, which keeps the
+    // committed record, not B1's.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let record = m5::prepare_host_path(&root.0, 1);
+    fs::create_dir_all(&record).unwrap();
+    let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k1"), &spec).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::LeadClears);
+    assert!(
+        message.contains("host record that could not be read"),
+        "{message}"
+    );
+    assert!(
+        message
+            .contains("have the lead clear k1 only, keeping the lineage's committed host record"),
+        "{message}"
+    );
+    assert!(!message.contains("B1's host records"), "{message}");
+    // The same state for a B1 prepare clears b1 with B1's host records.
+    let error = m5_launch(&args, &spec).unwrap_err().to_string();
+    assert!(
+        error.contains("have the lead clear b1 and B1's host records"),
+        "{error}"
+    );
+}
+
+#[test]
+fn m5_k1_receipt_failure_keeps_the_committed_record() {
+    // Round 15 finding 2: a finished K1 preparation whose receipt write fails
+    // takes K1's advice. (A full K1 preparation needs a completed M5 B1, so the
+    // refusal the apply step builds is checked directly.)
+    let error = m5::receipt_failure("k1", "host-a", true, &"broken pipe");
+    let message = error.to_string();
+    assert!(
+        message.contains("only writing its receipt failed"),
+        "{message}"
+    );
+    assert!(
+        message
+            .contains("have the lead clear k1 only, keeping the lineage's committed host record"),
+        "{message}"
+    );
+    assert!(!message.contains("host records"), "{message}");
+    let error = m5::receipt_failure("b1", "host-a", false, &"broken pipe");
+    assert!(error
+        .to_string()
+        .contains("have the lead clear b1 and B1's host records"));
 }

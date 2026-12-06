@@ -609,12 +609,13 @@ pub(super) fn provisional_host_path(root: &Path, lineage: u64) -> PathBuf {
     ))
 }
 
-/// The recovery a refused lineage state names (refinements 5 and 7). Nothing in
-/// a run directory is ever deleted, moved or rewritten by the launcher.
+/// The kind of a refused lineage state (refinements 5, 7 and 8). Nothing in a
+/// run directory is ever deleted, moved or rewritten by the launcher; the
+/// advice for each kind comes from `recovery_advice`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Recovery {
-    /// The lead clears the run directory and its host records, then prepare is
-    /// re-run on the authorized host (it reproduces the same receipt).
+    /// The lead clears state, then prepare is re-run on the authorized host (it
+    /// reproduces the same receipt). What is cleared depends on the phase.
     LeadClears,
     /// The run continues only under a signed lead resume entry.
     SignedResume,
@@ -622,80 +623,133 @@ pub(super) enum Recovery {
     AuthorizedElsewhere,
 }
 
+/// Refinement 8, 16:12Z, the one recovery table: the advice for a refusal of a
+/// launch of `requested`, by its phase, the refusal kind and whether the
+/// lineage has a committed host record. B1's advice always clears b<n>
+/// together with B1's host records; every K1-or-later row keeps the lineage's
+/// committed host record, which the completed builder needs.
+pub(super) fn recovery_advice(
+    requested: &str,
+    kind: Recovery,
+    committed: bool,
+    host: Option<&str>,
+) -> String {
+    let (phase, lineage) = m5_run_phase(requested).unwrap_or((M5Phase::B1, 1));
+    let builder = m5_run_id(M5Phase::B1, lineage);
+    let host = host.unwrap_or("no recorded host");
+    let b1 = phase == M5Phase::B1;
+    match kind {
+        Recovery::AuthorizedElsewhere => {
+            format!("the lineage's authorized host is {host}; PR2 refuses any host change")
+        }
+        Recovery::LeadClears if b1 => format!(
+            "have the lead clear {builder} and B1's host records, then rerun the preparation"
+        ),
+        Recovery::SignedResume if b1 => format!(
+            "it continues only under a signed lead resume entry; otherwise the lead clears {builder} and B1's host records, then reruns the preparation"
+        ),
+        Recovery::LeadClears if committed => format!(
+            "have the lead clear {requested} only, keeping the lineage's committed host record, then rerun the preparation"
+        ),
+        Recovery::LeadClears => format!(
+            "the lineage has no committed B1 preparation: prepare {builder} first (its own refusal names its recovery), then rerun {requested}; no host record is cleared"
+        ),
+        Recovery::SignedResume => format!(
+            "it continues only under a signed lead resume entry; otherwise the lead clears {requested} only, keeping the lineage's committed host record"
+        ),
+    }
+}
+
 /// A lineage state the launcher refuses, typed, naming its recovery.
 #[derive(Debug)]
 pub(super) struct InterruptedPreparation {
+    /// The run directory the state is about (b<n> for settlement refusals).
     pub(super) run: String,
+    /// The run this launch requested; its phase picks the advice.
+    pub(super) requested: String,
     /// The provisional or committed host, when one is recorded.
     pub(super) host: Option<String>,
     /// What the launcher found, for the message.
     pub(super) state: String,
     pub(super) recovery: Recovery,
+    /// Whether the lineage has (or may have) a committed host record.
+    pub(super) committed: bool,
 }
 
 impl std::fmt::Display for InterruptedPreparation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (run, state) = (&self.run, &self.state);
-        let host = self.host.as_deref().unwrap_or("no recorded host");
-        let recorded = self
-            .host
-            .as_deref()
-            .map(|host| format!(" (recorded host: {host})"))
-            .unwrap_or_default();
-        match self.recovery {
-            // Refinement 8, 16:08Z: B1 clears b<n> and its host records; K1 and
-            // later phases clear only their own run directory and keep the
-            // lineage's committed host record, which the completed builder needs.
-            Recovery::LeadClears
-                if m5_run_phase(run).is_some_and(|(phase, _)| phase == M5Phase::B1) =>
-            {
-                write!(
-                    f,
-                    "{run} {state}{recorded}: have the lead clear {run} and its host records, then rerun the preparation"
-                )
-            }
-            Recovery::LeadClears => write!(
-                f,
-                "{run} {state}{recorded}: have the lead clear {run} only, keeping the lineage's committed host record, then rerun the preparation"
-            ),
-            Recovery::SignedResume => write!(
-                f,
-                "{run} {state}: it continues only under a signed lead resume entry, or the lead clears {run}"
-            ),
-            Recovery::AuthorizedElsewhere => write!(
-                f,
-                "{run} {state}: the lineage's authorized host is {host}; PR2 refuses any host change"
-            ),
-        }
+        let recorded = match (self.recovery, self.host.as_deref()) {
+            (Recovery::AuthorizedElsewhere, _) | (_, None) => String::new(),
+            (_, Some(host)) => format!(" (recorded host: {host})"),
+        };
+        let advice = recovery_advice(
+            &self.requested,
+            self.recovery,
+            self.committed,
+            self.host.as_deref(),
+        );
+        write!(f, "{run} {state}{recorded}: {advice}")
     }
 }
 
 impl std::error::Error for InterruptedPreparation {}
 
+/// A typed refusal of a launch of `requested`, about the run directory `run`.
 fn refused(
+    requested: &str,
     run: &str,
     host: Option<String>,
     state: &str,
     recovery: Recovery,
+    committed: bool,
 ) -> Box<dyn std::error::Error> {
     Box::new(InterruptedPreparation {
         run: run.to_owned(),
+        requested: requested.to_owned(),
         host,
         state: state.to_owned(),
         recovery,
+        committed,
     })
+}
+
+/// Round 13 finding 3: after a finished preparation only the receipt write
+/// failed; the refusal says so, with the requested phase's recovery.
+pub(super) fn receipt_failure(
+    run: &str,
+    machine: &str,
+    committed: bool,
+    error: &dyn std::fmt::Display,
+) -> Box<dyn std::error::Error> {
+    refused(
+        run,
+        run,
+        Some(machine.to_owned()),
+        &format!("was prepared, but only writing its receipt failed ({error}); a rerun reproduces the receipt"),
+        Recovery::LeadClears,
+        committed,
+    )
 }
 
 /// What stands at b<n>, by its own metadata (a link is not followed): None when
 /// nothing is there; a lookup error is a typed refusal.
-fn b1_presence(root: &Path, run: &str, host: Option<&str>) -> ResultBox<Option<&'static str>> {
+fn b1_presence(
+    root: &Path,
+    requested: &str,
+    run: &str,
+    host: Option<&str>,
+    committed: bool,
+) -> ResultBox<Option<&'static str>> {
     match fs::symlink_metadata(root.join(run)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(refused(
+            requested,
             run,
             host.map(str::to_owned),
             &format!("could not be read ({error})"),
             Recovery::LeadClears,
+            committed,
         )),
         Ok(metadata) if metadata.file_type().is_symlink() => Ok(Some("is a link")),
         Ok(metadata) if metadata.is_dir() => Ok(Some("already exists")),
@@ -713,7 +767,8 @@ pub(super) enum Settled {
 }
 
 /// Refinement 7: B1 preparation starts only from an empty lineage; every other
-/// launch needs the committed host. No automatic reopen or recovery:
+/// launch needs the committed host. No automatic reopen or recovery. Each
+/// refusal takes the requested launch's advice (`recovery_advice`):
 ///
 /// | committed | b<n> | B1 prepare | any other launch |
 /// |---|---|---|---|
@@ -724,15 +779,19 @@ pub(super) enum Settled {
 pub(super) fn settle_first_preparation(
     root: &Path,
     lineage: u64,
+    requested: &str,
     b1_prepare: bool,
 ) -> ResultBox<Settled> {
     let run = m5_run_id(M5Phase::B1, lineage);
+    // An unreadable record may be a healthy committed one: the advice keeps it.
     let unreadable = |error: Box<dyn std::error::Error>| {
         refused(
+            requested,
             &run,
             None,
             &format!("has a host record that could not be read ({error})"),
             Recovery::LeadClears,
+            true,
         )
     };
     let committed = recorded_prepare_host(root, lineage).map_err(unreadable)?;
@@ -742,16 +801,31 @@ pub(super) fn settle_first_preparation(
     let provisional =
         read_host_record(&provisional_host_path(root, lineage), lineage).map_err(unreadable)?;
     let recorded = committed.clone().or(provisional);
-    let present = b1_presence(root, &run, recorded.as_deref())?;
+    let present = b1_presence(
+        root,
+        requested,
+        &run,
+        recorded.as_deref(),
+        committed.is_some(),
+    )?;
     match (committed, present) {
         (Some(host), _) if b1_prepare => Err(refused(
+            requested,
             &run,
             Some(host),
             "was already prepared (its host record is committed)",
             Recovery::LeadClears,
+            true,
         )),
         (Some(host), _) => Ok(Settled::Committed { host }),
-        (None, Some(state)) => Err(refused(&run, recorded, state, Recovery::LeadClears)),
+        (None, Some(state)) => Err(refused(
+            requested,
+            &run,
+            recorded,
+            state,
+            Recovery::LeadClears,
+            false,
+        )),
         (None, None) if b1_prepare => Ok(Settled::Fresh),
         (None, None) => Err("the lineage has no recorded preparation host".into()),
     }
@@ -1140,7 +1214,10 @@ pub(super) fn execute(
             _ => None,
         };
         match message {
+            // Past settlement a K1-or-later lineage has its committed record;
+            // B1's advice does not depend on it.
             Some(message) => refused(
+                &args.run,
                 &args.run,
                 None,
                 &format!(
@@ -1152,6 +1229,7 @@ pub(super) fn execute(
                 } else {
                     Recovery::SignedResume
                 },
+                true,
             ),
             None => error,
         }
@@ -1185,7 +1263,7 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
     let machine = admitted.machine_host.as_str();
     let builder_run = m5_run_id(M5Phase::B1, lineage);
     let b1_prepare = args.prepare && phase == M5Phase::B1;
-    let settled = settle_first_preparation(&args.root, lineage, b1_prepare)?;
+    let settled = settle_first_preparation(&args.root, lineage, run, b1_prepare)?;
     let authorized = match &settled {
         Settled::Committed { host } => Some(host.clone()),
         Settled::Fresh => None,
@@ -1203,20 +1281,24 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
             .ok_or("an M5 resume needs its signed host sidecar with the host-loss evidence")?;
         if authorized.as_deref() != Some(host.as_str()) {
             return Err(refused(
+                run,
                 &builder_run,
                 authorized.clone(),
                 "has a resume sidecar naming another host",
                 Recovery::AuthorizedElsewhere,
+                authorized.is_some(),
             ));
         }
     }
     if let Some(host) = &authorized {
         if host != machine {
             return Err(refused(
+                run,
                 &builder_run,
                 Some(host.clone()),
                 "is bound to a host other than this machine",
                 Recovery::AuthorizedElsewhere,
+                true,
             ));
         }
     }
@@ -1414,10 +1496,27 @@ fn apply(
         Err(error) => {
             // A refused open removes the provisional record only when B1 was
             // never created; otherwise the record names the host for the lead.
-            if first_preparation
-                && matches!(fs::symlink_metadata(&root), Err(lookup) if lookup.kind() == std::io::ErrorKind::NotFound)
-            {
-                discard_provisional_host(&args.root, lineage)?;
+            // Round 15 finding 3: a failed lookup is typed and keeps the
+            // open's diagnostic.
+            if first_preparation {
+                match fs::symlink_metadata(&root) {
+                    Err(lookup) if lookup.kind() == std::io::ErrorKind::NotFound => {
+                        discard_provisional_host(&args.root, lineage)?;
+                    }
+                    Err(lookup) => {
+                        return Err(refused(
+                            run,
+                            run,
+                            Some(machine.to_owned()),
+                            &format!(
+                                "failed to open ({error}), and its directory could not be looked up ({lookup})"
+                            ),
+                            Recovery::LeadClears,
+                            false,
+                        ));
+                    }
+                    Ok(_) => {}
+                }
             }
             return Err(error);
         }
@@ -1442,10 +1541,12 @@ fn apply(
         if first_preparation {
             if record_prepare_host(&args.root, lineage, machine)? != machine {
                 return Err(refused(
+                    run,
                     &builder_run,
                     authorized_host(&args.root, lineage)?,
                     "was committed by another host",
                     Recovery::AuthorizedElsewhere,
+                    true,
                 ));
             }
             discard_provisional_host(&args.root, lineage)?;
@@ -1455,14 +1556,7 @@ fn apply(
         output(
             json!({"event":"exit","status":"prepared","run_id":run_id,"update":0,"checkpoint_state_sha256":state,"stop_kind":null,"run_json_sha256":sha256_hex(&run_json),"tripwire":tripwire,"prefix_sha256":inputs.manifest_prefix_sha256}),
         )
-        .map_err(|error| {
-            refused(
-                run,
-                Some(machine.to_owned()),
-                &format!("was prepared, but only writing its receipt failed ({error}); a rerun reproduces the receipt"),
-                Recovery::LeadClears,
-            )
-        })?;
+        .map_err(|error| receipt_failure(run, machine, !first_preparation, &error))?;
         Ok(true)
     } else {
         // Bind the entry to the record while this process holds runner.lock, on
