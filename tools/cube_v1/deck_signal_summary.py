@@ -45,6 +45,7 @@ from __future__ import annotations
 import argparse
 import collections
 from dataclasses import dataclass
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -61,6 +62,7 @@ GAME_LINE_SCHEMA = "cube_deck_signal_game/v1"
 RESAMPLES = 10_000
 THRESHOLD = 0.55
 HALT_FAILURE_SHARE = 0.05
+HALT_FAILURE_SHARE_EXACT = Fraction(1, 20)  # HALT_FAILURE_SHARE as an exact rational
 TREATMENTS = (("draw", 0.5), ("c_loss", 0.0), ("c_win", 1.0))
 B_TREATMENTS = (("draw", 0.5), ("culprit_loss", 0.0), ("culprit_win", 1.0))
 EXPECTED_GAMES = {"A": 800, "B": 1024}
@@ -339,15 +341,26 @@ def _checkpoint_marks(updates: int, step: int) -> tuple[int, ...]:
     return (*range(step, updates, step), updates)
 
 
+def _exact(value: Fraction | str) -> str:
+    """A JSON-safe record of an exact rational ("p/q" or "p") or of the reason it is undefined."""
+    return str(value)
+
+
 @dataclass(frozen=True)
 class Q8Sizing:
-    spread: float | None
-    f_raw: float | None
-    f: float
+    """D11.4 Q8 values in exact rational arithmetic.
+
+    ``spread`` and ``f_raw`` hold the exact value, or a string giving the reason the
+    value is undefined (never None, inf or NaN), so the manifest record is strict JSON.
+    """
+
+    spread: Fraction | str
+    f_raw: Fraction | str
+    f: Fraction
     b1_updates: int
     k1_updates: int
     k2_updates: int
-    halt_share: float
+    halt_share: Fraction
     requires_spread_sign_off: bool
     requires_halt_authorization: bool
 
@@ -356,16 +369,68 @@ class Q8Sizing:
         return self.b1_updates + self.k1_updates
 
     @property
+    def b1_dose_step(self) -> int:
+        return math.ceil(32 * self.f)
+
+    @property
+    def k1_dose_step(self) -> int:
+        return math.ceil(64 * self.f)
+
+    @property
     def b1_marks(self) -> tuple[int, ...]:
-        return _checkpoint_marks(self.b1_updates, math.ceil(32 * self.f))
+        return _checkpoint_marks(self.b1_updates, self.b1_dose_step)
 
     @property
     def k1_marks(self) -> tuple[int, ...]:
-        return _checkpoint_marks(self.k1_updates, math.ceil(64 * self.f))
+        return _checkpoint_marks(self.k1_updates, self.k1_dose_step)
 
     @property
     def k2_marks(self) -> tuple[int, ...]:
         return _checkpoint_marks(self.k2_updates, 64)
+
+    def checkpoint_marks(self) -> dict[str, dict[str, list[int]]]:
+        """Checkpoints each M5 phase pins: dose reads (D11.8 item 1), owner views
+        (item 5: U_B1; floor(U_K1 / 2) and U_K1; K2 128 and 256) and candidates (item 2)."""
+        return {
+            "b1": {"dose_reads": list(self.b1_marks), "owner_views": [self.b1_updates],
+                   "read_candidates": []},
+            "k1": {"dose_reads": list(self.k1_marks),
+                   "owner_views": [self.k1_updates // 2, self.k1_updates],
+                   "read_candidates": [self.k1_updates]},
+            "k2": {"dose_reads": list(self.k2_marks),
+                   "owner_views": [self.k2_updates // 2, self.k2_updates],
+                   "read_candidates": [self.k2_updates]},
+        }
+
+    def to_record(self) -> dict[str, Any]:
+        """The Gate 4 record: exact rationals as strings, integer sizes and dose steps."""
+        return {
+            "spread": _exact(self.spread),
+            "f_raw": _exact(self.f_raw),
+            "f": _exact(self.f),
+            "b1_updates": self.b1_updates,
+            "k1_updates": self.k1_updates,
+            "switch_update": self.switch_update,
+            "k2_updates": self.k2_updates,
+            "b1_dose_step": self.b1_dose_step,
+            "k1_dose_step": self.k1_dose_step,
+            "halt_share": _exact(self.halt_share),
+            "requires_spread_sign_off": self.requires_spread_sign_off,
+            "requires_halt_authorization": self.requires_halt_authorization,
+            "marks": self.checkpoint_marks(),
+        }
+
+
+def _undefined_spread(draw_spread: float | None) -> str | None:
+    if draw_spread is None:
+        return "undefined: absent"
+    if not math.isfinite(draw_spread):
+        return "undefined: non-finite"
+    if draw_spread == 0.0:
+        return "undefined: zero"
+    if draw_spread < 0.0:
+        return "undefined: negative"
+    return None
 
 
 def q8_sizing(
@@ -375,6 +440,8 @@ def q8_sizing(
 
     Supply the run-level interruption if process death, a hang, a watchdog stop,
     or an A2.5 tripwire stopped the ring, even if every planned slot was observed.
+    The spread's binary64 value is taken exactly; every later step is exact rational
+    arithmetic, so no rounding can move a ceiling (D11.8 item 4 uses exact rationals too).
     """
     planned = EXPECTED_GAMES["B"]
     if not 0 <= halted <= observed <= planned:
@@ -382,29 +449,29 @@ def q8_sizing(
     if observed < planned or interruption is not None:
         return None
 
-    if draw_spread is not None and not math.isfinite(draw_spread):
-        draw_spread = None
+    reason = _undefined_spread(draw_spread)
     # D11.4: "f_raw = (0.10 / s)^2, f = clamp(f_raw, 0.5, 4.0),
     # U_B1 = ceil(128 * f) ... U_K1 = ceil(256 * f) ... U_K2 = 256 updates".
-    if draw_spread is not None and draw_spread > 0.0:
-        ratio = 0.10 / draw_spread
-        f_raw = ratio * ratio
-        f = min(4.0, max(0.5, f_raw))
+    if reason is None:
+        spread: Fraction | str = Fraction(draw_spread)
+        f_raw: Fraction | str = (Fraction(1, 10) / spread) ** 2
+        f = min(Fraction(4), max(Fraction(1, 2), f_raw))
     else:
-        f_raw = None
-        f = 4.0
+        spread = reason
+        f_raw = reason
+        f = Fraction(4)
 
-    halt_share = halted / planned
+    halt_share = Fraction(halted, planned)
     return Q8Sizing(
-        spread=draw_spread,
+        spread=spread,
         f_raw=f_raw,
         f=f,
         b1_updates=math.ceil(128 * f),
         k1_updates=math.ceil(256 * f),
         k2_updates=256,
         halt_share=halt_share,
-        requires_spread_sign_off=f_raw is None,
-        requires_halt_authorization=halt_share > HALT_FAILURE_SHARE,
+        requires_spread_sign_off=reason is not None,
+        requires_halt_authorization=halt_share > HALT_FAILURE_SHARE_EXACT,
     )
 
 

@@ -17,6 +17,11 @@
 //! and files containing the run.json path and sha256. For run, update only
 //! manifest.sha256 to cover the appended bytes. Keep the original prefix pin.
 //! After b1 completes, prepare k1 under the same ROOT with its new prefix.
+//!
+//! M5 (D11) uses its own stages and inputs:
+//! `cube_training_launcher_v1 m5-prepare|m5-run ROOT b<n>|k1|k1r<n> INPUTS.json --threads N`,
+//! and `m4-smoke ROOT smoke INPUTS.json --threads N` for D15's isolated uniform smoke.
+//! See `cube_training_launcher/m5.rs` for the M5 inputs and manifest entries.
 
 mtg_kernel::fast_global_allocator!();
 
@@ -44,6 +49,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "cube_training_launcher/m5.rs"]
+mod m5;
 #[path = "cube_pod_runner/worker.rs"]
 mod worker;
 type Fallible<T> = Result<T, String>;
@@ -139,24 +146,138 @@ struct Data {
     entries: Vec<Value>,
 }
 
-impl Inputs {
-    fn load(&self) -> ResultBox<Data> {
-        if env::consts::ARCH != "x86_64" {
-            return Err("D0.25 requires an x86-64 shakedown host".into());
+/// D0.4 / D15 table, index, pool, card-database and read-plan pins, shared by D8 and M5.
+struct TablePins<'a> {
+    cube_table: &'a Pinned,
+    cube_list: &'a Pinned,
+    ordered_pool: &'a Pinned,
+    card_database: &'a Pinned,
+    fence: &'a Pinned,
+    read_plan: &'a Pinned,
+    card_index_sha256: &'a str,
+    /// M5 only (refinement 4): this machine's name, refused in every pinned
+    /// file's bytes, scanned on the same single read that checks the pin. D8
+    /// passes None and is unchanged.
+    host: Option<&'a str>,
+}
+
+/// Refinement 5: parses JSON that refuses duplicate member names anywhere.
+fn strict_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> ResultBox<T> {
+    Ok(mtg_kernel::cube_training_driver_v1::strict_from_slice(
+        bytes,
+    )?)
+}
+
+/// Refinements 4 to 6: refuses `bytes` that contain `host`, compared
+/// case-insensitively. The raw text is scanned first, so a value a later
+/// duplicate member would hide is still seen; then JSON bytes must pass the
+/// strict reader, and every decoded key and string is scanned, so an escape
+/// such as `\u0068` cannot hide a name either. Bytes that are not JSON at all
+/// (a syntax error, not a duplicate) are scanned as text only.
+fn refuse_host_bytes(what: &str, bytes: &[u8], host: &str) -> ResultBox<()> {
+    let host = host.trim().to_ascii_lowercase();
+    let names = |named: bool| -> ResultBox<()> {
+        if named {
+            return Err(format!(
+                "{what} names this run's host; host identity never enters hashed bytes"
+            )
+            .into());
         }
-        if sha256_hex(&fs::read(env::current_exe()?)?) != self.binary_sha256 {
-            return Err("launcher binary sha256 mismatch".into());
+        Ok(())
+    };
+    if !host.is_empty() {
+        names(
+            String::from_utf8_lossy(bytes)
+                .to_ascii_lowercase()
+                .contains(&host),
+        )?;
+    }
+    // A syntax check that ignores duplicates decides whether the bytes are JSON.
+    if serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_err() {
+        return Ok(());
+    }
+    let decoded = strict_json::<Value>(bytes)
+        .map_err(|error| format!("{what} is not strict JSON: {error}"))?;
+    if host.is_empty() {
+        return Ok(());
+    }
+    names(value_names_host(&decoded, &host))
+}
+
+/// Whether any decoded key or string in `value` contains `host` (lower-case),
+/// compared case-insensitively.
+fn value_names_host(value: &Value, host: &str) -> bool {
+    let names = |text: &str| text.to_ascii_lowercase().contains(host);
+    match value {
+        Value::String(text) => names(text),
+        Value::Array(items) => items.iter().any(|item| value_names_host(item, host)),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, item)| names(key) || value_names_host(item, host)),
+        _ => false,
+    }
+}
+
+/// The cube table's single read with `CubeTableSourceV1::read_v1`'s file checks,
+/// so the same bytes are scanned and parsed.
+fn read_table_bytes(path: &Path) -> ResultBox<Vec<u8>> {
+    const CAP: u64 = 64 * 1024 * 1024;
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > CAP {
+        return Err("the table must be a regular file of at most 64 MiB".into());
+    }
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(file, CAP + 1), &mut bytes)?;
+    if bytes.len() as u64 > CAP {
+        return Err("the table exceeds 64 MiB".into());
+    }
+    Ok(bytes)
+}
+
+struct Tables {
+    pool: CubePool,
+    rows: Arc<ModelCardRowsV1>,
+    table: mtg_kernel::cube_training_driver_v1::CubeTableV1,
+}
+
+impl TablePins<'_> {
+    /// One read per pinned file; in M5 those same bytes are host-scanned.
+    fn read(&self, pinned: &Pinned, what: &str) -> ResultBox<Vec<u8>> {
+        let bytes = pinned.read()?;
+        if let Some(host) = self.host {
+            refuse_host_bytes(what, &bytes, host)?;
         }
-        let source = CubeTableSourceV1::read_v1(&self.cube_table.path, &self.cube_table.sha256)?;
-        let list = self.cube_list.read()?;
+        Ok(bytes)
+    }
+
+    /// M5 parses with the one strict reader (refinement 6); D8 is unchanged.
+    fn parse<T: serde::de::DeserializeOwned>(&self, bytes: &[u8]) -> ResultBox<T> {
+        if self.host.is_some() {
+            strict_json(bytes)
+        } else {
+            Ok(serde_json::from_slice(bytes)?)
+        }
+    }
+
+    fn load(&self) -> ResultBox<Tables> {
+        let source = match self.host {
+            None => CubeTableSourceV1::read_v1(&self.cube_table.path, &self.cube_table.sha256)?,
+            Some(host) => {
+                let bytes = read_table_bytes(&self.cube_table.path)?;
+                refuse_host_bytes("the cube table", &bytes, host)?;
+                CubeTableSourceV1::from_bytes_v1(&bytes, &self.cube_table.sha256)?
+            }
+        };
+        let list = self.read(self.cube_list, "the cube list")?;
         let list = std::str::from_utf8(&list)?;
         let (index, _) = CardIndexV1::provisional_v1(list, &source)?;
         if index.pin_sha256() != self.card_index_sha256 {
             return Err("derived card index sha256 mismatch".into());
         }
-        let ids: Vec<u16> = serde_json::from_slice(&self.ordered_pool.read()?)?;
+        let ids: Vec<u16> = self.parse(&self.read(self.ordered_pool, "the ordered pool")?)?;
         let (pool, canonical_pin) = cube_pool_from_ordered_ids(&ids)?;
-        let fence = self.fence.read()?;
+        let fence = self.read(self.fence, "the fence")?;
         let eligible = CubePool::from_json_texts(list, "{}", Some(std::str::from_utf8(&fence)?))?;
         let basics = basic_land_ids()?;
         let mut expected: Vec<_> = eligible
@@ -169,7 +290,7 @@ impl Inputs {
         if self.ordered_pool.sha256 != canonical_pin || ids != expected {
             return Err("ordered pool differs from the canonical D0.4 derivation".into());
         }
-        let db: Value = serde_json::from_slice(&self.card_database.read()?)?;
+        let db: Value = self.parse(&self.read(self.card_database, "the card database export")?)?;
         if db["schema"] != "cube_card_ids/v1"
             || db["kernel_carddb_hash"] != format!("{KERNEL_CARDDB_HASH:016x}")
         {
@@ -196,9 +317,56 @@ impl Inputs {
         if index.ids().iter().any(|id| !exported.contains(id)) {
             return Err("card database export omits indexed cards".into());
         }
-        if !std::str::from_utf8(&self.read_plan.read()?)?.contains("mtg-kernel-cube-read-plan/v3") {
+        if !std::str::from_utf8(&self.read(self.read_plan, "the read plan")?)?
+            .contains("mtg-kernel-cube-read-plan/v3")
+        {
             return Err("expected the v3 D8 read plan".into());
         }
+        let table = source.bind_v1(&index)?;
+        let rows = Arc::new(ModelCardRowsV1::with_registry_basics_v1(
+            index.ids().to_vec(),
+            table.vector_width(),
+            table.scaled_rows().to_vec(),
+            table.dense_columns().len(),
+            table.dense_rows().to_vec(),
+        )?);
+        Ok(Tables { pool, rows, table })
+    }
+}
+
+fn valid_lead_branch(branch: &str) -> bool {
+    !(branch.is_empty()
+        || branch == "@"
+        || branch.ends_with('.')
+        || branch.contains("..")
+        || branch.contains("@{")
+        || branch.contains(['~', '^', ':', '?', '*', '[', '\\'])
+        || branch
+            .split('/')
+            .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
+        || branch.starts_with('-')
+        || branch.chars().any(|c| c.is_whitespace() || c.is_control()))
+}
+
+impl Inputs {
+    fn load(&self) -> ResultBox<Data> {
+        if env::consts::ARCH != "x86_64" {
+            return Err("D0.25 requires an x86-64 shakedown host".into());
+        }
+        if sha256_hex(&fs::read(env::current_exe()?)?) != self.binary_sha256 {
+            return Err("launcher binary sha256 mismatch".into());
+        }
+        let Tables { pool, rows, table } = TablePins {
+            cube_table: &self.cube_table,
+            cube_list: &self.cube_list,
+            ordered_pool: &self.ordered_pool,
+            card_database: &self.card_database,
+            fence: &self.fence,
+            read_plan: &self.read_plan,
+            card_index_sha256: &self.card_index_sha256,
+            host: None,
+        }
+        .load()?;
         let manifest = self.manifest.read()?;
         if !manifest.ends_with(b"\n") {
             return Err("manifest must end with LF".into());
@@ -216,21 +384,9 @@ impl Inputs {
         let branch = entries[0]["lead_branch"]
             .as_str()
             .ok_or("manifest lacks lead_branch")?;
-        if branch.is_empty()
-            || branch == "@"
-            || branch.ends_with('.')
-            || branch.contains("..")
-            || branch.contains("@{")
-            || branch.contains(['~', '^', ':', '?', '*', '[', '\\'])
-            || branch
-                .split('/')
-                .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
-            || branch.starts_with('-')
-            || branch.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
+        if !valid_lead_branch(branch) {
             return Err("invalid manifest lead_branch".into());
         }
-        let table = source.bind_v1(&index)?;
         for baseline in self.baseline.iter().chain(&self.builder_baseline) {
             if baseline.pin.build_sha256 != self.binary_sha256
                 || baseline.pin.fence_sha256 != self.fence.sha256
@@ -239,13 +395,6 @@ impl Inputs {
             }
             baseline.pin.verify_files(&baseline.files())?;
         }
-        let rows = Arc::new(ModelCardRowsV1::with_registry_basics_v1(
-            index.ids().to_vec(),
-            table.vector_width(),
-            table.scaled_rows().to_vec(),
-            table.dense_columns().len(),
-            table.dense_rows().to_vec(),
-        )?);
         Ok(Data {
             pool,
             rows,
@@ -302,14 +451,7 @@ impl Inputs {
             cfg.launch_pins
                 .insert("initial_checkpoint".to_owned(), ic.sha256.clone());
         }
-        cfg.metadata.card_database_sha256 = format!("{KERNEL_CARDDB_HASH:016x}");
-        cfg.metadata.column_scales = data.table.divisors().iter().map(|&v| v as u32).collect();
-        cfg.metadata.dense_fields = data
-            .table
-            .dense_columns()
-            .iter()
-            .map(|f| f.token.clone())
-            .collect();
+        set_table_metadata(&mut cfg, &data.table);
         if let Some(b) = &self.baseline {
             cfg.tripwire = TripwireMode::Full {
                 baseline: b.pin.clone(),
@@ -324,6 +466,19 @@ impl Inputs {
         });
         Ok(cfg)
     }
+}
+
+fn set_table_metadata(
+    cfg: &mut RunConfig,
+    table: &mtg_kernel::cube_training_driver_v1::CubeTableV1,
+) {
+    cfg.metadata.card_database_sha256 = format!("{KERNEL_CARDDB_HASH:016x}");
+    cfg.metadata.column_scales = table.divisors().iter().map(|&v| v as u32).collect();
+    cfg.metadata.dense_fields = table
+        .dense_columns()
+        .iter()
+        .map(|f| f.token.clone())
+        .collect();
 }
 
 fn parse_training_run(run: &str) -> Option<(Segment, u64)> {
@@ -341,8 +496,16 @@ fn parse_training_run(run: &str) -> Option<(Segment, u64)> {
     (generation >= 1).then_some((segment, generation))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    D8,
+    M5,
+    Smoke,
+}
+
 #[derive(Clone)]
 struct Args {
+    mode: Mode,
     prepare: bool,
     root: PathBuf,
     run: String,
@@ -358,11 +521,20 @@ impl Args {
             return Err("usage: prepare|run ROOT b<n>|k<n> INPUTS.json --threads N [--resume-entry SEQ --records-repository PATH] [--typed-uniform-pilot] [--fill-pod-tails]".into());
         };
         let threads = threads.parse()?;
-        if !matches!(stage.as_str(), "prepare" | "run")
-            || parse_training_run(run).is_none()
-            || threads_flag != "--threads"
-            || threads == 0
-        {
+        let (mode, prepare) = match stage.as_str() {
+            "prepare" => (Mode::D8, true),
+            "run" => (Mode::D8, false),
+            "m5-prepare" => (Mode::M5, true),
+            "m5-run" => (Mode::M5, false),
+            "m4-smoke" => (Mode::Smoke, false),
+            _ => return Err("invalid stage, segment or thread count".into()),
+        };
+        let valid_run = match mode {
+            Mode::D8 => parse_training_run(run).is_some(),
+            Mode::M5 => mtg_kernel::cube_training_driver_v1::m5_run_phase(run).is_some(),
+            Mode::Smoke => run == "smoke",
+        };
+        if !valid_run || threads_flag != "--threads" || threads == 0 {
             return Err("invalid stage, segment or thread count".into());
         }
         let mut rest = rest;
@@ -381,14 +553,17 @@ impl Args {
         let resume = match rest {
             [] => None,
             [flag, seq, repo, path]
-                if stage == "run" && flag == "--resume-entry" && repo == "--records-repository" =>
+                if matches!(stage.as_str(), "run" | "m5-run")
+                    && flag == "--resume-entry"
+                    && repo == "--records-repository" =>
             {
                 Some((seq.parse()?, PathBuf::from(path)))
             }
             _ => return Err("invalid resume arguments".into()),
         };
         Ok(Self {
-            prepare: stage == "prepare",
+            mode,
+            prepare,
             root: root.into(),
             run: run.clone(),
             inputs: inputs.into(),
@@ -416,8 +591,12 @@ fn training_entry<'a>(entries: &'a [Value], run: &str) -> ResultBox<Option<&'a V
 }
 
 fn verify_run(config: &RunConfig, entry: &Value) -> ResultBox<RunConfig> {
-    let bytes = fs::read(config.root.join("run.json"))?;
-    let pin = sha256_hex(&bytes);
+    verify_run_bytes(config, entry, &fs::read(config.root.join("run.json"))?)
+}
+
+/// `verify_run` on run.json bytes the caller has already read once.
+fn verify_run_bytes(config: &RunConfig, entry: &Value, bytes: &[u8]) -> ResultBox<RunConfig> {
+    let pin = sha256_hex(bytes);
     let recorded = entry["files"].as_object().is_some_and(|files| {
         files.iter().any(|(path, value)| {
             Path::new(path).file_name().is_some_and(|f| f == "run.json") && value == &pin
@@ -429,7 +608,12 @@ fn verify_run(config: &RunConfig, entry: &Value) -> ResultBox<RunConfig> {
     {
         return Err("training_run differs from run.json, prefix or tripwire".into());
     }
-    let saved: RunConfig = serde_json::from_slice(&bytes)?;
+    // Refinement 6: M5's run.json goes through the one strict reader; D8 is unchanged.
+    let saved: RunConfig = if config.m5.is_some() {
+        strict_json(bytes)?
+    } else {
+        serde_json::from_slice(bytes)?
+    };
     if saved.pins != config.pins
         || saved.launch_pins != config.launch_pins
         || saved.manifest_prefix_sha256 != config.manifest_prefix_sha256
@@ -439,6 +623,7 @@ fn verify_run(config: &RunConfig, entry: &Value) -> ResultBox<RunConfig> {
         || saved.host_loss_policy != config.host_loss_policy
         || saved.pod_record_version != config.pod_record_version
         || saved.pilot_sample_denom != config.pilot_sample_denom
+        || saved.m5 != config.m5
         || (config.open_intent != OpenIntent::ReadCompletedBuilder
             && (saved.host != config.host || saved.workers != config.workers))
     {
@@ -447,14 +632,28 @@ fn verify_run(config: &RunConfig, entry: &Value) -> ResultBox<RunConfig> {
     Ok(saved)
 }
 
+/// A5 (M5 only): the predecessor opens with the plan its verified run.json
+/// records, keeping only this process's runtime fields (paths, intent, evidence
+/// files, host). D8 keeps its own predecessor rule unchanged.
+fn predecessor_plan(previous: RunConfig, saved: RunConfig) -> RunConfig {
+    RunConfig {
+        open_intent: previous.open_intent,
+        root: previous.root,
+        tripwire_files: previous.tripwire_files,
+        resume: None,
+        fill_pod_tails: previous.fill_pod_tails,
+        runtime_host: previous.runtime_host,
+        ..saved
+    }
+}
+
 #[derive(Deserialize)]
 struct CheckpointHeader {
     state_sha256: String,
 }
 
 fn stored_state_sha256(path: &Path) -> ResultBox<String> {
-    let file = io::BufReader::new(fs::File::open(path)?);
-    Ok(serde_json::from_reader::<_, CheckpointHeader>(file)?.state_sha256)
+    Ok(strict_json::<CheckpointHeader>(&fs::read(path)?)?.state_sha256)
 }
 
 fn emit(value: Value) -> ResultBox<()> {
@@ -464,7 +663,7 @@ fn emit(value: Value) -> ResultBox<()> {
 
 fn advance(
     driver: &mut TrainingDriver,
-    run: &str,
+    run_id: &str,
     pool: &CubePool,
     pilots: &dyn PilotProvider,
     mut output: impl FnMut(Value) -> ResultBox<()>,
@@ -477,7 +676,7 @@ fn advance(
             RunOutcome::Completed => ("complete", driver.next_update(), None),
             RunOutcome::Paused { update } => ("paused", *update, None),
         };
-        let mut receipt = json!({"event":"update","run_id":format!("shakedown-pods/{run}"),"update":update,"checkpoint":driver.next_update(),"checkpoint_state_sha256":driver.checkpoint_state_sha256(),"stop_kind":stop});
+        let mut receipt = json!({"event":"update","run_id":run_id,"update":update,"checkpoint":driver.next_update(),"checkpoint_state_sha256":driver.checkpoint_state_sha256(),"stop_kind":stop});
         if matches!(
             outcome,
             RunOutcome::Published { .. } | RunOutcome::Stopped { .. }
@@ -495,6 +694,15 @@ fn advance(
 }
 
 fn launch(args: &Args) -> ResultBox<bool> {
+    if args.mode != Mode::D8 {
+        return m5::launch(
+            args,
+            &Supervised {
+                typed_uniform_pilot: false,
+            },
+            emit,
+        );
+    }
     launch_with_pilots(
         args,
         &Supervised {
@@ -697,7 +905,13 @@ fn execute(
             },
             entry.ok_or("missing training_run entry")?,
         )?;
-        advance(&mut driver, &args.run, &data.pool, pilots, output)
+        advance(
+            &mut driver,
+            &format!("shakedown-pods/{}", args.run),
+            &data.pool,
+            pilots,
+            output,
+        )
     }
 }
 
@@ -740,14 +954,38 @@ fn main() -> ExitCode {
 
 fn failure_receipt(args: &Args, error: &dyn std::error::Error) -> Value {
     let root = args.root.join(&args.run);
-    let mut receipt = json!({"event":"exit","status":"error","error":error.to_string(),"run_id":format!("shakedown-pods/{}",args.run),"update":null,"checkpoint_state_sha256":null,"stop_kind":null});
-    // D6 may have recorded the cause during open, before returning a driver.
-    let Ok(files) = fs::read_dir(root.join("stops")) else {
-        return receipt;
+    let namespace = match args.mode {
+        Mode::D8 => "shakedown-pods",
+        Mode::M5 => mtg_kernel::cube_training_driver_v1::M5_NAMESPACE,
+        Mode::Smoke => mtg_kernel::cube_training_driver_v1::M4_SMOKE_NAMESPACE,
     };
-    let Some(path) = files
-        .flatten()
-        .map(|f| f.path())
+    let mut receipt = json!({"event":"exit","status":"error","error":error.to_string(),"run_id":format!("{namespace}/{}",args.run),"update":null,"checkpoint_state_sha256":null,"stop_kind":null});
+    // D6 may have recorded the cause during open, before returning a driver.
+    // Refinement 6: a failed lookup is reported in the receipt, never read as
+    // "no stop"; only a missing stops/ directory means there is none.
+    let lookup = |receipt: &mut Value, error: &dyn std::fmt::Display| {
+        receipt["stop_lookup_error"] = json!(error.to_string());
+    };
+    let files = match fs::read_dir(root.join("stops")) {
+        Ok(files) => files,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return receipt,
+        Err(error) => {
+            lookup(&mut receipt, &error);
+            return receipt;
+        }
+    };
+    let mut stops = Vec::new();
+    for entry in files {
+        match entry {
+            Ok(entry) => stops.push(entry.path()),
+            Err(error) => {
+                lookup(&mut receipt, &error);
+                return receipt;
+            }
+        }
+    }
+    let Some(path) = stops
+        .into_iter()
         .filter(|p| {
             p.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
                 s.starts_with("stop-") && s.ends_with(".json") && !s.ends_with(".resolution.json")
@@ -762,25 +1000,32 @@ fn failure_receipt(args: &Args, error: &dyn std::error::Error) -> Value {
         kind: String,
         batch_index: u64,
     }
-    let stop: Option<Stop> = fs::File::open(path)
-        .ok()
-        .and_then(|file| serde_json::from_reader(io::BufReader::new(file)).ok());
-    if let Some(stop) = stop {
-        receipt["stop_kind"] = json!(stop.kind);
-        receipt["update"] = json!(stop.batch_index);
-        let published = |u| root.join(format!("updates/update-{u:04}/checkpoint.json"));
-        let current = published(stop.batch_index);
-        let checkpoint = if current.exists() {
-            current
-        } else {
-            stop.batch_index
-                .checked_sub(1)
-                .map(published)
-                .unwrap_or(root.join("initial/checkpoint.json"))
-        };
-        if let Ok(pin) = stored_state_sha256(&checkpoint) {
-            receipt["checkpoint_state_sha256"] = json!(pin);
+    let stop: Stop = match fs::read(&path)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| strict_json(&bytes).map_err(|error| error.to_string()))
+    {
+        Ok(stop) => stop,
+        Err(error) => {
+            lookup(&mut receipt, &error);
+            return receipt;
         }
+    };
+    receipt["stop_kind"] = json!(stop.kind);
+    receipt["update"] = json!(stop.batch_index);
+    let published = |u| root.join(format!("updates/update-{u:04}/checkpoint.json"));
+    let current = published(stop.batch_index);
+    // The checkpoint digest is informational: a failed lookup leaves it null,
+    // as before; stop_lookup_error reports only the stop read (refinement 7).
+    let checkpoint = if matches!(current.try_exists(), Ok(true)) {
+        current
+    } else {
+        stop.batch_index
+            .checked_sub(1)
+            .map(published)
+            .unwrap_or(root.join("initial/checkpoint.json"))
+    };
+    if let Ok(pin) = stored_state_sha256(&checkpoint) {
+        receipt["checkpoint_state_sha256"] = json!(pin);
     }
     receipt
 }

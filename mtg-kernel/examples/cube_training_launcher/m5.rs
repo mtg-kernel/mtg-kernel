@@ -1,0 +1,1721 @@
+//! M5 admission for `m5-prepare`, `m5-run` and the D15 `m4-smoke` (D11.2, D11.4,
+//! D11.5, D11.6; lead rulings 1 to 3 of 2026-12-05).
+//!
+//! The runtime host is this machine's own name (`hostname`), never an input
+//! (ruling 3); it reaches only the timing sidecar. INPUTS.json holds the D15 pins `cube_table`, `cube_list`, `ordered_pool`,
+//! `card_database`, `fence` and `read_plan`, `card_index_sha256`,
+//! `initial_state_sha256`, `manifest` (`M5-MANIFEST.md`) with
+//! `manifest_prefix_sha256`, and `build_record`. M5 runs also give `pilot_config`
+//! (P1's canonical `D9PilotConfig`) and `baseline` (the Gate 2 census evidence);
+//! a restart lineage whose restart entry names a recorded checkpoint 0 gives
+//! `initial_checkpoint`. Pinned files are `{"path":"...","sha256":"..."}`. No input
+//! may override the record version, sampling, L3 policy or tail filling.
+//!
+//! `M5-MANIFEST.md` uses D0's entry syntax. Entry 1 is `d11_signed` with
+//! `lead_branch`. The launcher reads these kinds:
+//! - `m5_build` (Gate 1): `build_record_sha256`, `platform`, and the record in
+//!   `files`.
+//! - `m5_census` (Gate 2): `census` (the `CensusBaselinePin`), `scope: "drafted"`,
+//!   `drafted_blocks: 15`, `drafted_games: 200004`, `accepted: true`.
+//! - `m5_pilot` (Gate 3): `role: "p1"`, `pin` (the seven-field `PilotPin`) and
+//!   `config_sha256`.
+//! - `m5_sizing` (Gate 4): `q8` (`deck_signal_summary.Q8Sizing.to_record()`),
+//!   `initial_state_sha256` of lineage 1, and, when the record needs sign-off,
+//!   `lead_authorization` with `note_path` and `note_sha256`.
+//! - `restart` (D11.5 item 4): `lineage`, `signature_line`, `note_path`,
+//!   `note_sha256`, `initial_state_sha256`, and optionally
+//!   `initial_checkpoint_sha256` and the lineage's own `q8`. A restart entry
+//!   never names a host.
+//! - `training_run`: `run_id` `m5-train/<run>`, `tripwire` and `run.json` in `files`.
+//! - `resume`: only `run_id`, `last_published_update` and `resume_batch` beside
+//!   the common fields: no host and no host-naming text such as host-loss
+//!   evidence. Each M5 resume has an unhashed sidecar `resume-<seq>.host.json`
+//!   beside the manifest with `schema`, `entry_seq`, `host`, `host_loss_evidence`,
+//!   `signature_line`, `note_path` and `note_sha256`, signed per D0's note rule.
+//!
+//! The manifest's bytes are exactly the canonical rendering of its entries (no
+//! prose), and `files` keys are the kind's fixed roles (`verify_m5_manifest_bytes`).
+//!
+//! As D0 requires of restart entries, a signature or sign-off line authorizes
+//! only if it begins "Research lead,", has no word "pending", and equals a
+//! complete line of the note at `note_path` (relative to the manifest's
+//! directory), whose sha256 is `note_sha256`.
+//!
+//! Ruling 3 with refinements 1 to 3: PR2 refuses any host change. The authorized
+//! host is the one the lineage's first preparation committed in
+//! `m5-timing/prepare-host-b<n>.json` under ROOT, outside every hash. That
+//! preparation writes a provisional record (which never binds) after its
+//! read-only checks, and commits it, first writer wins, only once the driver has
+//! opened and holds runner.lock. Every preparation, run and resume compares this
+//! machine's own name with the authorized host, and a resume's sidecar must name
+//! it. No manifest entry names a host, so none enters a hashed byte.
+
+use super::{
+    advance, predecessor_plan, refuse_host_bytes, set_table_metadata, strict_json,
+    valid_lead_branch, value_names_host, verify_run_bytes, Args, Baseline, Mode, Pinned, ResultBox,
+    TablePins, Tables,
+};
+use mtg_kernel::cube_pod_runner_v1::{seed, PodPins, SeedPart};
+use mtg_kernel::cube_read_plan_v1::sha256_hex;
+use mtg_kernel::cube_training_driver_v1::{
+    load_checkpoint_read_only_bytes_v1, m5_pilot_config_sha256, m5_run_id, m5_run_phase,
+    verify_m5_manifest_bytes, CensusBaselinePin, Checkpoint, M5Phase, M5RunBinding, M5Sizing,
+    OpenIntent, PilotPin, PilotProvider, ResumeAuthorization, RunConfig, TrainingDriver,
+    TrainingDriverError, M4_SMOKE_NAMESPACE, M5_CENSUS_DRAFTED_BLOCKS, M5_CENSUS_DRAFTED_GAMES,
+    M5_NAMESPACE,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::{env, fs};
+
+/// Ruling 1: this executable's role in the build record.
+pub(super) const LAUNCHER_ROLE: &str = "training_launcher";
+pub(super) const BUILD_RECORD_SCHEMA: &str = "mtg-kernel-m5-build-record/v1";
+const LEAD_SIGNATURE: &str = "Research lead,";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct M5Inputs {
+    cube_table: Pinned,
+    cube_list: Pinned,
+    ordered_pool: Pinned,
+    card_database: Pinned,
+    fence: Pinned,
+    read_plan: Pinned,
+    manifest: Pinned,
+    manifest_prefix_sha256: String,
+    card_index_sha256: String,
+    initial_state_sha256: String,
+    build_record: Pinned,
+    #[serde(default)]
+    pilot_config: Option<Pinned>,
+    #[serde(default)]
+    baseline: Option<Baseline>,
+    #[serde(default)]
+    initial_checkpoint: Option<Pinned>,
+}
+
+/// Ruling 1: one record binds the source commit, crate tree, profile, fence and
+/// each executable's digest by role.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildRecord {
+    schema: String,
+    source_commit: String,
+    crate_tree: String,
+    profile: String,
+    fence_sha256: String,
+    executables: BTreeMap<String, String>,
+}
+
+/// Inputs and manifest facts established before any run is opened.
+pub(super) struct Admitted {
+    tables: Tables,
+    entries: Vec<Value>,
+    launcher_sha256: String,
+    profile: String,
+    /// Ruling 3: this machine's own name, read from the operating system.
+    machine_host: String,
+    /// Signed notes are named relative to the manifest's directory.
+    manifest_dir: PathBuf,
+    /// Each hashed entry's signed note, read once and digest-checked at admission.
+    notes: BTreeMap<u64, Vec<u8>>,
+}
+
+fn lower_hex(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn platform() -> String {
+    format!("{}-{}", env::consts::ARCH, env::consts::OS)
+}
+
+fn unique<'a>(
+    entries: &'a [Value],
+    kind: &str,
+    keep: impl Fn(&Value) -> bool,
+) -> ResultBox<Option<&'a Value>> {
+    let mut found = entries.iter().filter(|e| e["kind"] == kind && keep(e));
+    let first = found.next();
+    if found.next().is_some() {
+        return Err(format!("duplicate {kind} entry in M5-MANIFEST.md").into());
+    }
+    Ok(first)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test builds only: stands in for this machine's name on this test thread.
+    pub(super) static TEST_MACHINE_HOST: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Ruling 3: the executing machine's own name, never a value carried by inputs.
+pub(super) fn machine_host() -> ResultBox<String> {
+    #[cfg(test)]
+    if let Some(host) = TEST_MACHINE_HOST.with(|host| host.borrow().clone()) {
+        return Ok(host);
+    }
+    let output = std::process::Command::new("hostname").output()?;
+    let name = String::from_utf8(output.stdout)?.trim().to_owned();
+    if !output.status.success() || name.is_empty() {
+        return Err("cannot read this machine's host name".into());
+    }
+    Ok(name)
+}
+
+/// A host name the host scan cannot protect (refinement 7, 15:49Z): shorter
+/// than 3 characters, or made only of hex digits, so it could match inside a
+/// digest the driver writes. Refused, typed, before any write.
+#[derive(Debug)]
+pub(super) struct UnsafeHostName {
+    pub(super) host: String,
+}
+
+impl std::fmt::Display for UnsafeHostName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "host name {:?} is shorter than 3 characters or only hex digits, so the host scan cannot keep it out of hashed bytes; M5 refuses it (rename the host, or have the lead record another)",
+            self.host
+        )
+    }
+}
+
+impl std::error::Error for UnsafeHostName {}
+
+/// Refuses a current or authorized host name the host scan cannot protect.
+pub(super) fn check_host_name(host: &str) -> ResultBox<()> {
+    let host = host.trim();
+    if host.chars().count() < 3 || host.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(Box::new(UnsafeHostName {
+            host: host.to_owned(),
+        }));
+    }
+    Ok(())
+}
+
+/// Reads the note `entry` binds, once, and checks it against `note_sha256`. An
+/// absent or mismatched note is refused. Every later check (signature line,
+/// host text) uses these same bytes.
+fn read_signed_note(entry: &Value, manifest_dir: &Path) -> ResultBox<Vec<u8>> {
+    let note = entry["note_path"]
+        .as_str()
+        .filter(|note| !note.is_empty())
+        .ok_or("the entry names no signed note")?;
+    let pin = entry["note_sha256"]
+        .as_str()
+        .ok_or("the entry has no signed note sha256")?;
+    let bytes = fs::read(manifest_dir.join(note))
+        .map_err(|error| format!("the signed note {note} is absent: {error}"))?;
+    if sha256_hex(&bytes) != pin {
+        return Err("the signed note's sha256 differs from its entry".into());
+    }
+    Ok(bytes)
+}
+
+/// D0's restart rule on a note already read and digest-checked: `entry[line_field]`
+/// begins "Research lead,", has no word "pending", and equals a complete line of
+/// `note`.
+fn check_lead_signature(entry: &Value, line_field: &str, note: &[u8]) -> ResultBox<()> {
+    let line = entry[line_field]
+        .as_str()
+        .filter(|line| {
+            line.starts_with(LEAD_SIGNATURE)
+                && !line[LEAD_SIGNATURE.len()..].trim().is_empty()
+                && !line
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|word| word.eq_ignore_ascii_case("pending"))
+        })
+        .ok_or_else(|| format!("{line_field} lacks the research lead's signature line"))?;
+    if !std::str::from_utf8(note)?
+        .lines()
+        .any(|note_line| note_line.trim_end_matches('\r') == line)
+    {
+        return Err("the signature line is not a complete line of its signed note".into());
+    }
+    Ok(())
+}
+
+/// The note a hashed entry binds, as read and digest-checked at admission.
+fn bound_note<'a>(admitted: &'a Admitted, entry: &Value) -> ResultBox<&'a [u8]> {
+    let seq = entry["seq"].as_u64().ok_or("manifest entry has no seq")?;
+    Ok(admitted
+        .notes
+        .get(&seq)
+        .ok_or_else(|| format!("manifest entry {seq} has no signed note"))?)
+}
+
+/// Refinement 4: the fixed note name of hashed manifest entry `seq`, beside the
+/// manifest.
+pub(super) fn fixed_note_path(seq: u64) -> String {
+    format!("entry-{seq}.note.md")
+}
+
+/// Refinement 4: this run's own host identity never reaches hashed bytes. Hashed
+/// text, meaning every manifest entry field (signature lines included) and every
+/// note an entry binds by digest, must not contain the authorized host's name or
+/// this machine's, compared case-insensitively. Author text may name other hosts:
+/// it is constant content that does not vary with where a job runs.
+pub(super) fn refuse_host_text(admitted: &Admitted, hosts: &[&str]) -> ResultBox<()> {
+    let needles: Vec<String> = hosts
+        .iter()
+        .filter(|host| !host.trim().is_empty())
+        .map(|host| host.to_ascii_lowercase())
+        .collect();
+    let names_host = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        needles.iter().any(|needle| text.contains(needle.as_str()))
+    };
+    for entry in &admitted.entries {
+        let seq = &entry["seq"];
+        if needles
+            .iter()
+            .any(|needle| value_names_host(entry, needle.as_str()))
+        {
+            return Err(format!(
+                "manifest entry {seq} names this run's host; host identity never enters hashed bytes"
+            )
+            .into());
+        }
+    }
+    for (seq, note) in &admitted.notes {
+        if names_host(&String::from_utf8_lossy(note)) {
+            return Err(format!(
+                "the note entry {seq} binds names this run's host; host identity never enters hashed bytes"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn training_entry<'a>(entries: &'a [Value], run: &str) -> ResultBox<Option<&'a Value>> {
+    let run_id = format!("{M5_NAMESPACE}/{run}");
+    unique(entries, "training_run", |e| e["run_id"] == run_id.as_str())
+}
+
+pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
+    // D11.2 [LA5]: M5 runs on x86-64 until a pinned arm64 byte check admits a Mac.
+    if env::consts::ARCH != "x86_64" {
+        return Err("M5 runs on x86-64 hosts (D11.2, LA5)".into());
+    }
+    // Refinement 4: every input whose digest reaches hashed bytes is scanned for
+    // this machine's name on its one read, before anything is written.
+    let machine = machine_host()?;
+    check_host_name(&machine)?;
+    let build_bytes = inputs.build_record.read()?;
+    refuse_host_bytes("the build record", &build_bytes, &machine)?;
+    let build: BuildRecord = strict_json(&build_bytes)?;
+    // The profile reaches run.json, so it takes a closed format.
+    let closed_profile = !build.profile.is_empty()
+        && build.profile.len() <= 64
+        && build
+            .profile
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !closed_profile {
+        return Err("the build profile must be 1 to 64 of [A-Za-z0-9._-]".into());
+    }
+    if build.schema != BUILD_RECORD_SCHEMA
+        || !lower_hex(&build.source_commit, 40)
+        || !(lower_hex(&build.crate_tree, 40) || lower_hex(&build.crate_tree, 64))
+        || build.profile.trim().is_empty()
+        || build
+            .executables
+            .values()
+            .any(|digest| !lower_hex(digest, 64))
+    {
+        return Err("invalid M5 build record".into());
+    }
+    if build.fence_sha256 != inputs.fence.sha256 {
+        return Err("the build record binds another fence".into());
+    }
+    let launcher_sha256 = sha256_hex(&fs::read(env::current_exe()?)?);
+    if build.executables.get(LAUNCHER_ROLE) != Some(&launcher_sha256) {
+        return Err("launcher binary sha256 differs from the build record".into());
+    }
+    let tables = TablePins {
+        cube_table: &inputs.cube_table,
+        cube_list: &inputs.cube_list,
+        ordered_pool: &inputs.ordered_pool,
+        card_database: &inputs.card_database,
+        fence: &inputs.fence,
+        read_plan: &inputs.read_plan,
+        card_index_sha256: &inputs.card_index_sha256,
+        host: Some(&machine),
+    }
+    .load()?;
+    let manifest = inputs.manifest.read()?;
+    refuse_host_bytes("M5-MANIFEST.md", &manifest, &machine)?;
+    // Prefix digests are over the committed LF bytes.
+    if !manifest.ends_with(b"\n") || manifest.contains(&b'\r') {
+        return Err("M5-MANIFEST.md must use LF line endings and end with LF".into());
+    }
+    // Refinement 3: host-free by construction, canonical entries only.
+    let entries = verify_m5_manifest_bytes(&manifest)?;
+    if entries[0]["kind"] != "d11_signed"
+        || !entries[0]["lead_branch"]
+            .as_str()
+            .is_some_and(valid_lead_branch)
+    {
+        return Err("M5-MANIFEST.md must begin with d11_signed and a valid lead_branch".into());
+    }
+    let record = inputs.build_record.sha256.as_str();
+    let build_entry = unique(&entries, "m5_build", |e| e["build_record_sha256"] == record)?
+        .ok_or("M5-MANIFEST.md does not pin this build record")?;
+    let files_pin_record = build_entry["files"]
+        .as_object()
+        .is_some_and(|files| files.values().any(|digest| digest.as_str() == Some(record)));
+    if build_entry["platform"] != platform().as_str() || !files_pin_record {
+        return Err("the build entry's platform or files differ".into());
+    }
+    // Ruling 3: no manifest entry names a host, so no host enters hashed bytes.
+    if entries.iter().any(|e| e.get("host").is_some()) {
+        return Err("no M5-MANIFEST.md entry may name a host; a signed host sidecar does".into());
+    }
+    // Refinement 2: a resume entry carries no host-naming free text either.
+    let resume_fields = [
+        "seq",
+        "kind",
+        "time_et",
+        "prefix_sha256",
+        "files",
+        "run_id",
+        "last_published_update",
+        "resume_batch",
+    ];
+    if entries.iter().any(|e| {
+        e["kind"] == "resume"
+            && e.as_object().is_some_and(|fields| {
+                fields
+                    .keys()
+                    .any(|key| !resume_fields.contains(&key.as_str()))
+            })
+    }) {
+        return Err(
+            "an M5 resume entry carries no host or free text; its signed host sidecar does".into(),
+        );
+    }
+    // Refinement 4: a hashed entry names its signed note only by the fixed
+    // per-entry name. Each bound note is read once, digest-checked and scanned.
+    let manifest_dir = inputs
+        .manifest
+        .path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let mut notes = BTreeMap::new();
+    for entry in &entries {
+        if let Some(note) = entry.get("note_path") {
+            let seq = entry["seq"].as_u64().ok_or("manifest entry has no seq")?;
+            if note.as_str() != Some(fixed_note_path(seq).as_str()) {
+                return Err(format!(
+                    "manifest entry {seq} must name its note {}",
+                    fixed_note_path(seq)
+                )
+                .into());
+            }
+            let bytes = read_signed_note(entry, &manifest_dir)?;
+            refuse_host_bytes("a signed note", &bytes, &machine)?;
+            notes.insert(seq, bytes);
+        }
+    }
+    Ok(Admitted {
+        tables,
+        entries,
+        launcher_sha256,
+        profile: build.profile,
+        machine_host: machine,
+        manifest_dir,
+        notes,
+    })
+}
+
+/// D11.2 Gate 2: the census the manifest authorizes for this build record and fence.
+fn census(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<CensusBaselinePin> {
+    let baseline = inputs
+        .baseline
+        .as_ref()
+        .ok_or("M5 needs the Gate 2 census evidence (D11.6 item 5)")?;
+    let pin = serde_json::to_value(&baseline.pin)?;
+    let entry = unique(&admitted.entries, "m5_census", |e| e["census"] == pin)?
+        .ok_or("M5-MANIFEST.md does not authorize this census baseline")?;
+    if entry["scope"] != "drafted" {
+        return Err("a dealt census never serves as an M5 tripwire baseline".into());
+    }
+    if entry["drafted_blocks"] != M5_CENSUS_DRAFTED_BLOCKS
+        || entry["drafted_games"] != M5_CENSUS_DRAFTED_GAMES
+        || entry["accepted"] != true
+    {
+        return Err(
+            "the census is incomplete: Gate 2 needs 15 drafted blocks, 200,004 games and an accepted summary"
+                .into(),
+        );
+    }
+    baseline.pin.verify_m5(
+        &baseline.files(),
+        &inputs.build_record.sha256,
+        &inputs.fence.sha256,
+        &mut |what, bytes| {
+            refuse_host_bytes(what, bytes, &admitted.machine_host)
+                .map_err(|error| TrainingDriverError::Invalid(error.to_string()))
+        },
+    )?;
+    Ok(baseline.pin.clone())
+}
+
+/// Gate 3 and ruling 2: P1's certified pin and its exact `D9PilotConfig` digest.
+fn p1(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<(PilotPin, String)> {
+    let entry = unique(&admitted.entries, "m5_pilot", |e| e["role"] == "p1")?
+        .ok_or("M5-MANIFEST.md has no certified P1 pin (Gate 3)")?;
+    let pin: PilotPin = serde_json::from_value(entry["pin"].clone())?;
+    let file = inputs
+        .pilot_config
+        .as_ref()
+        .ok_or("M5 needs P1's D9PilotConfig")?;
+    let bytes = file.read()?;
+    refuse_host_bytes("P1's D9PilotConfig", &bytes, &admitted.machine_host)?;
+    let digest = m5_pilot_config_sha256(&bytes, &pin)?;
+    if entry["config_sha256"] != digest.as_str() {
+        return Err("P1's D9PilotConfig differs from its manifest entry".into());
+    }
+    Ok((pin, digest))
+}
+
+/// The lineage's Q8 sizes, checkpoint-0 state and any recorded checkpoint 0.
+fn lineage_plan(
+    admitted: &Admitted,
+    lineage: u64,
+) -> ResultBox<(M5Sizing, String, Option<String>)> {
+    let sizing = unique(&admitted.entries, "m5_sizing", |_| true)?
+        .ok_or("M5-MANIFEST.md has no Gate 4 Q8 record")?;
+    // D11.4 cases B2 and C: a flagged record needs the lead's launch authorization.
+    let q8 = |entry: &Value| -> ResultBox<M5Sizing> {
+        let (sizing, needs_sign_off) = M5Sizing::from_q8_record(&entry["q8"])?;
+        if needs_sign_off {
+            if entry.get("lead_authorization").is_none() {
+                return Err(
+                    "the Q8 record needs the research lead's lead_authorization line".into(),
+                );
+            }
+            check_lead_signature(entry, "lead_authorization", bound_note(admitted, entry)?)?;
+        }
+        Ok(sizing)
+    };
+    if lineage == 1 {
+        let state = sizing["initial_state_sha256"]
+            .as_str()
+            .ok_or("the Q8 entry lacks lineage 1's checkpoint-0 state")?;
+        return Ok((q8(sizing)?, state.to_owned(), None));
+    }
+    // D11.5 item 4: a restart lineage starts only under the lead's restart entry.
+    let restart = unique(&admitted.entries, "restart", |e| e["lineage"] == lineage)?
+        .ok_or_else(|| format!("restart lineage {lineage} has no restart entry"))?;
+    check_lead_signature(restart, "signature_line", bound_note(admitted, restart)?)?;
+    if restart.get("host").is_some() {
+        return Err(
+            "a restart entry never names a host; a replacement host needs a lead resume entry"
+                .into(),
+        );
+    }
+    let plan = if restart.get("q8").is_some() {
+        q8(restart)?
+    } else {
+        q8(sizing)?
+    };
+    let state = restart["initial_state_sha256"]
+        .as_str()
+        .ok_or("the restart entry lacks its checkpoint-0 state")?;
+    // A present pin must be a sha256; it never falls back to fresh genesis.
+    let checkpoint = match restart.get("initial_checkpoint_sha256") {
+        None => None,
+        Some(pin) => Some(
+            pin.as_str()
+                .filter(|pin| lower_hex(pin, 64))
+                .ok_or("the restart entry's initial_checkpoint_sha256 is not a sha256")?
+                .to_owned(),
+        ),
+    };
+    Ok((plan, state.to_owned(), checkpoint))
+}
+
+const PREPARE_HOST_SCHEMA: &str = "mtg-kernel-m5-prepare-host/v1";
+const HOST_SIDECAR_SCHEMA: &str = "mtg-kernel-m5-resume-host/v1";
+
+/// The unhashed host sidecar of resume entry `seq`, beside the manifest.
+pub(super) fn host_sidecar_path(manifest_dir: &Path, seq: u64) -> PathBuf {
+    manifest_dir.join(format!("resume-{seq}.host.json"))
+}
+
+/// Refinement 3: PR2 refuses any host change. A resume's signed, unhashed
+/// sidecar carries the boot or claim evidence; it passes D0's note rule (which
+/// reads the note once and checks the line in those bytes) and names its host,
+/// which the caller requires to be the lineage's recorded host.
+pub(super) fn read_host_sidecar(admitted: &Admitted, seq: u64) -> ResultBox<Option<String>> {
+    let path = host_sidecar_path(&admitted.manifest_dir, seq);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let sidecar: Value = strict_json(&fs::read(&path)?)?;
+    let known = [
+        "schema",
+        "entry_seq",
+        "host",
+        "host_loss_evidence",
+        "signature_line",
+        "note_path",
+        "note_sha256",
+    ];
+    if sidecar["schema"] != HOST_SIDECAR_SCHEMA
+        || sidecar["entry_seq"] != seq
+        || sidecar
+            .as_object()
+            .is_none_or(|fields| fields.keys().any(|key| !known.contains(&key.as_str())))
+        || sidecar["host_loss_evidence"]
+            .as_str()
+            .is_none_or(|evidence| evidence.trim().is_empty())
+    {
+        return Err(format!("invalid host sidecar for resume entry {seq}").into());
+    }
+    let host = sidecar["host"]
+        .as_str()
+        .filter(|host| !host.trim().is_empty())
+        .ok_or("the host sidecar names no host")?;
+    if sidecar.get("signature_line").is_none() {
+        return Err("the host sidecar lacks the research lead's signature line".into());
+    }
+    let note = read_signed_note(&sidecar, &admitted.manifest_dir)?;
+    check_lead_signature(&sidecar, "signature_line", &note)?;
+    Ok(Some(host.to_owned()))
+}
+
+/// The lineage's committed first-preparation host record, under ROOT and outside
+/// the run directory and every hash.
+pub(super) fn prepare_host_path(root: &Path, lineage: u64) -> PathBuf {
+    root.join("m5-timing").join(format!(
+        "prepare-host-{}.json",
+        m5_run_id(M5Phase::B1, lineage)
+    ))
+}
+
+/// The provisional record written before the driver opens. It never binds.
+pub(super) fn provisional_host_path(root: &Path, lineage: u64) -> PathBuf {
+    root.join("m5-timing").join(format!(
+        "prepare-host-{}.provisional.json",
+        m5_run_id(M5Phase::B1, lineage)
+    ))
+}
+
+/// The kind of a refused lineage state (refinements 5, 7 and 8). Nothing in a
+/// run directory is ever deleted, moved or rewritten by the launcher; the
+/// advice comes from `recovery_advice`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Recovery {
+    /// The lead clears state, then prepare is re-run on the authorized host (it
+    /// reproduces the same receipt). What is cleared depends on the phase.
+    LeadClears,
+    /// The run continues only under a signed lead resume entry.
+    SignedResume,
+    /// Another host is the lineage's authorized host; PR2 refuses any host change.
+    AuthorizedElsewhere,
+    /// The binding is unknown: nothing is cleared until the lead has resolved
+    /// the store error.
+    ResolveStore,
+}
+
+/// Refinement 8, 17:26Z: the lineage's binding as actually observed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Binding {
+    /// The committed record was read and is confirmed absent.
+    Absent,
+    /// The committed record was read and names this machine.
+    ThisHost,
+    /// The committed record was read and names another machine.
+    OtherHost(String),
+    /// The committed record was unreadable, or not read.
+    Unknown,
+}
+
+/// The binding as observed now, outside any settlement (the lock-failure
+/// fallback and store errors after settlement).
+fn observe_binding(root: &Path, lineage: u64, machine: &str) -> Binding {
+    match recorded_prepare_host(root, lineage) {
+        Ok(None) => Binding::Absent,
+        Ok(Some(host)) if host == machine => Binding::ThisHost,
+        Ok(Some(host)) => Binding::OtherHost(host),
+        Err(_) => Binding::Unknown,
+    }
+}
+
+/// Clearing advice needs a known binding: another host always refuses the
+/// host change, an unknown binding always resolves the store first.
+pub(super) fn effective_kind(kind: Recovery, binding: &Binding) -> Recovery {
+    match binding {
+        Binding::OtherHost(_) => Recovery::AuthorizedElsewhere,
+        Binding::Unknown => Recovery::ResolveStore,
+        Binding::Absent | Binding::ThisHost => kind,
+    }
+}
+
+/// Refinement 8, the one recovery table, keyed by (requested phase, kind,
+/// binding). Only an absent binding or this host may get clearing advice: B1
+/// clears b<n> together with B1's host records; K1 and later keep the
+/// committed host record (this host) or prepare B1 first (absent).
+pub(super) fn recovery_advice(
+    requested: &str,
+    kind: Recovery,
+    binding: &Binding,
+    host: Option<&str>,
+) -> String {
+    let (phase, lineage) = m5_run_phase(requested).unwrap_or((M5Phase::B1, 1));
+    let builder = m5_run_id(M5Phase::B1, lineage);
+    let b1 = phase == M5Phase::B1;
+    let authorized = match binding {
+        Binding::OtherHost(other) => other.as_str(),
+        _ => host.unwrap_or("no recorded host"),
+    };
+    match (effective_kind(kind, binding), binding) {
+        (Recovery::AuthorizedElsewhere, _) => format!(
+            "the lineage's authorized host is {authorized}; PR2 refuses any host change"
+        ),
+        (Recovery::ResolveStore, _) => format!(
+            "have the lead resolve the store error, then rerun {requested}; nothing is cleared"
+        ),
+        (Recovery::LeadClears, _) if b1 => format!(
+            "have the lead clear {builder} and B1's host records, then rerun the preparation"
+        ),
+        (Recovery::SignedResume, _) if b1 => format!(
+            "it continues only under a signed lead resume entry; otherwise the lead clears {builder} and B1's host records, then reruns the preparation"
+        ),
+        (Recovery::LeadClears, Binding::ThisHost) => format!(
+            "have the lead clear {requested} only, keeping the lineage's committed host record, then rerun the preparation"
+        ),
+        (Recovery::SignedResume, Binding::ThisHost) => format!(
+            "it continues only under a signed lead resume entry; otherwise the lead clears {requested} only, keeping the lineage's committed host record"
+        ),
+        (Recovery::LeadClears | Recovery::SignedResume, _) => format!(
+            "the lineage has no committed B1 preparation: prepare {builder} first (its own refusal names its recovery), then rerun {requested}; no host record is cleared"
+        ),
+    }
+}
+
+/// A lineage state the launcher refuses, typed, naming its recovery.
+#[derive(Debug)]
+pub(super) struct InterruptedPreparation {
+    /// The run directory the state is about (b<n> for settlement refusals).
+    pub(super) run: String,
+    /// The run this launch requested; its phase picks the advice.
+    pub(super) requested: String,
+    /// The provisional or committed host, when one is recorded.
+    pub(super) host: Option<String>,
+    /// What the launcher found, for the message.
+    pub(super) state: String,
+    /// The effective kind (`effective_kind` of the requested kind and binding).
+    pub(super) recovery: Recovery,
+    /// The binding as observed.
+    pub(super) binding: Binding,
+}
+
+impl std::fmt::Display for InterruptedPreparation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (run, state) = (&self.run, &self.state);
+        let recorded = match (self.recovery, self.host.as_deref()) {
+            (Recovery::LeadClears | Recovery::SignedResume, Some(host)) => {
+                format!(" (recorded host: {host})")
+            }
+            _ => String::new(),
+        };
+        let advice = recovery_advice(
+            &self.requested,
+            self.recovery,
+            &self.binding,
+            self.host.as_deref(),
+        );
+        write!(f, "{run} {state}{recorded}: {advice}")
+    }
+}
+
+impl std::error::Error for InterruptedPreparation {}
+
+/// A typed refusal of a launch of `requested`, about the run directory `run`,
+/// with the binding as observed; the kind is made effective here.
+fn refused(
+    requested: &str,
+    run: &str,
+    host: Option<String>,
+    state: &str,
+    kind: Recovery,
+    binding: Binding,
+) -> Box<dyn std::error::Error> {
+    let host = match &binding {
+        Binding::OtherHost(other) => Some(other.clone()),
+        _ => host,
+    };
+    Box::new(InterruptedPreparation {
+        run: run.to_owned(),
+        requested: requested.to_owned(),
+        host,
+        state: state.to_owned(),
+        recovery: effective_kind(kind, &binding),
+        binding,
+    })
+}
+
+/// Round 13 finding 3: after a finished preparation only the receipt write
+/// failed (its host record committed to this machine); the refusal says so.
+pub(super) fn receipt_failure(
+    run: &str,
+    machine: &str,
+    error: &dyn std::fmt::Display,
+) -> Box<dyn std::error::Error> {
+    refused(
+        run,
+        run,
+        Some(machine.to_owned()),
+        &format!("was prepared, but only writing its receipt failed ({error}); a rerun reproduces the receipt"),
+        Recovery::LeadClears,
+        Binding::ThisHost,
+    )
+}
+
+/// What stands at b<n>, by its own metadata (a link is not followed): None when
+/// nothing is there; a lookup error is a typed refusal.
+fn b1_presence(
+    root: &Path,
+    requested: &str,
+    run: &str,
+    host: Option<&str>,
+    binding: &Binding,
+) -> ResultBox<Option<&'static str>> {
+    match fs::symlink_metadata(root.join(run)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(refused(
+            requested,
+            run,
+            host.map(str::to_owned),
+            &format!("could not be read ({error})"),
+            Recovery::LeadClears,
+            binding.clone(),
+        )),
+        Ok(metadata) if metadata.file_type().is_symlink() => Ok(Some("is a link")),
+        Ok(metadata) if metadata.is_dir() => Ok(Some("already exists")),
+        Ok(_) => Ok(Some("is not a directory")),
+    }
+}
+
+/// How the lineage stands, read under the lineage lock with no writes.
+pub(super) enum Settled {
+    /// An empty lineage: no B1 and no committed host record. A provisional
+    /// record, if any, never bound and is discarded by apply.
+    Fresh,
+    /// The committed host binds the lineage.
+    Committed { host: String },
+}
+
+/// Refinement 7: B1 preparation starts only from an empty lineage; every other
+/// launch needs the committed host. No automatic reopen or recovery. Each
+/// refusal passes the binding it observed (refinement 8, 17:26Z):
+///
+/// | committed record | b<n> | B1 prepare | any other launch |
+/// |---|---|---|---|
+/// | unreadable | any | `ResolveStore` | `ResolveStore` |
+/// | another host | any | `AuthorizedElsewhere` | `AuthorizedElsewhere` |
+/// | absent | absent | `Fresh` (a provisional record is discarded) | "no recorded preparation host" |
+/// | absent | present in any form | B1's clearing advice | prepare B1 first |
+/// | this host | any | B1's clearing advice ("already prepared") | `Committed` |
+pub(super) fn settle_first_preparation(
+    root: &Path,
+    lineage: u64,
+    requested: &str,
+    machine: &str,
+    b1_prepare: bool,
+) -> ResultBox<Settled> {
+    let run = m5_run_id(M5Phase::B1, lineage);
+    let unreadable = |binding: Binding| {
+        let run = &run;
+        move |error: Box<dyn std::error::Error>| {
+            refused(
+                requested,
+                run,
+                None,
+                &format!("has a host record that could not be read ({error})"),
+                Recovery::LeadClears,
+                binding.clone(),
+            )
+        }
+    };
+    // An unreadable committed record leaves the binding unknown (round 18
+    // finding 2): nothing is cleared.
+    let committed = recorded_prepare_host(root, lineage).map_err(unreadable(Binding::Unknown))?;
+    let binding = match &committed {
+        None => Binding::Absent,
+        Some(host) => {
+            check_host_name(host)?;
+            if host == machine {
+                Binding::ThisHost
+            } else {
+                // Rounds 16 to 18: any launch on another machine than the
+                // committed host is a host change, refused before anything else.
+                return Err(refused(
+                    requested,
+                    &run,
+                    None,
+                    "is bound to a host other than this machine",
+                    Recovery::AuthorizedElsewhere,
+                    Binding::OtherHost(host.clone()),
+                ));
+            }
+        }
+    };
+    let provisional = read_host_record(&provisional_host_path(root, lineage), lineage)
+        .map_err(unreadable(binding.clone()))?;
+    let recorded = committed.clone().or(provisional);
+    let present = b1_presence(root, requested, &run, recorded.as_deref(), &binding)?;
+    match (committed, present) {
+        (Some(host), _) if b1_prepare => Err(refused(
+            requested,
+            &run,
+            Some(host),
+            "was already prepared (its host record is committed)",
+            Recovery::LeadClears,
+            binding,
+        )),
+        (Some(host), _) => Ok(Settled::Committed { host }),
+        (None, Some(state)) => Err(refused(
+            requested,
+            &run,
+            recorded,
+            state,
+            Recovery::LeadClears,
+            binding,
+        )),
+        (None, None) if b1_prepare => Ok(Settled::Fresh),
+        (None, None) => Err("the lineage has no recorded preparation host".into()),
+    }
+}
+
+fn read_host_record(path: &Path, lineage: u64) -> ResultBox<Option<String>> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Record {
+        schema: String,
+        run_id: String,
+        host: String,
+    }
+    // Refinement 7: by its own metadata; a link (dangling or not) or anything
+    // but a regular file is an error, never "absent".
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(store_io(path)(error).into()),
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(format!("{} is a link or not a regular file", path.display()).into());
+        }
+        Ok(_) => {}
+    }
+    let record: Record = strict_json(&fs::read(path).map_err(store_io(path))?)?;
+    if record.schema != PREPARE_HOST_SCHEMA
+        || record.run_id != format!("{M5_NAMESPACE}/{}", m5_run_id(M5Phase::B1, lineage))
+        || record.host.trim().is_empty()
+    {
+        return Err("invalid preparation host record".into());
+    }
+    Ok(Some(record.host))
+}
+
+/// The host the lineage's first preparation committed, outside every hash.
+fn recorded_prepare_host(root: &Path, lineage: u64) -> ResultBox<Option<String>> {
+    read_host_record(&prepare_host_path(root, lineage), lineage)
+}
+
+/// Syncs a directory and its parent where the platform has directory sync
+/// (Windows has none), whoever created the directory.
+fn sync_directory_and_parent(directory: &Path) -> ResultBox<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(directory)
+            .and_then(|handle| handle.sync_all())
+            .map_err(store_io(directory))?;
+        if let Some(parent) = directory.parent() {
+            fs::File::open(parent)
+                .and_then(|handle| handle.sync_all())
+                .map_err(store_io(parent))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = directory;
+    Ok(())
+}
+
+/// Staging names: process id and a process-wide counter.
+fn stage_names(prefix: &str) -> impl Iterator<Item = String> + '_ {
+    static STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    (0..64).map(move |_| {
+        let n = STAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!(".{prefix}-{pid}-{n}.tmp")
+    })
+}
+
+/// Writes and syncs `bytes` in a new file under the first free candidate name,
+/// created exclusively: a leftover name, which may be a hard link to a published
+/// record after a crash, is skipped and never truncated.
+pub(super) fn stage_exclusive(
+    directory: &Path,
+    candidates: impl IntoIterator<Item = String>,
+    bytes: &[u8],
+) -> ResultBox<PathBuf> {
+    for name in candidates {
+        let path = directory.join(name);
+        match fs::File::create_new(&path) {
+            Ok(mut file) => {
+                std::io::Write::write_all(&mut file, bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(store_io(&path))?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(store_io(&path)(error).into()),
+        }
+    }
+    Err("no free staging name for the preparation host record".into())
+}
+
+fn prepare_host_bytes(lineage: u64, host: &str) -> ResultBox<Vec<u8>> {
+    let run_id = format!("{M5_NAMESPACE}/{}", m5_run_id(M5Phase::B1, lineage));
+    Ok(serde_json::to_vec(
+        &json!({"schema":PREPARE_HOST_SCHEMA,"run_id":run_id,"host":host}),
+    )?)
+}
+
+/// Before the driver opens: the provisional record, which never binds and which
+/// any later attempt, on any host, may replace.
+pub(super) fn write_provisional_host(root: &Path, lineage: u64, host: &str) -> ResultBox<()> {
+    let path = provisional_host_path(root, lineage);
+    let directory = path.parent().ok_or("invalid preparation host path")?;
+    fs::create_dir_all(directory).map_err(store_io(directory))?;
+    let stage = stage_exclusive(
+        directory,
+        stage_names("prepare-host"),
+        &prepare_host_bytes(lineage, host)?,
+    )?;
+    fs::rename(&stage, &path).map_err(store_io(&path))?;
+    sync_directory_and_parent(directory)
+}
+
+/// Removes the launcher's own provisional record, if present; any other
+/// failure is an error.
+pub(super) fn discard_provisional_host(root: &Path, lineage: u64) -> ResultBox<()> {
+    let path = provisional_host_path(root, lineage);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(store_io(&path)(error).into()),
+    }
+}
+
+/// Commits the record with first-writer-wins semantics: an exclusively created,
+/// synced staging file is hard-linked to the record's name, which fails if a
+/// record exists, so no record is ever replaced. Then the directory and its
+/// parent are synced. Returns the committed host, another writer's if it won.
+pub(super) fn record_prepare_host(root: &Path, lineage: u64, host: &str) -> ResultBox<String> {
+    let path = prepare_host_path(root, lineage);
+    let directory = path.parent().ok_or("invalid preparation host path")?;
+    fs::create_dir_all(directory).map_err(store_io(directory))?;
+    let stage = stage_exclusive(
+        directory,
+        stage_names("prepare-host"),
+        &prepare_host_bytes(lineage, host)?,
+    )?;
+    let linked = fs::hard_link(&stage, &path);
+    fs::remove_file(&stage).map_err(store_io(&stage))?;
+    match linked {
+        Ok(()) => {
+            sync_directory_and_parent(directory)?;
+            Ok(host.to_owned())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(recorded_prepare_host(root, lineage)?
+                .ok_or("the preparation host record vanished")?)
+        }
+        Err(error) => Err(store_io(&path)(error).into()),
+    }
+}
+
+/// The lineage lock file, directly under ROOT (refinement 7: the plan creates
+/// nothing else, so the timing directory is created only by apply).
+pub(super) fn lineage_lock_path(root: &Path, lineage: u64) -> PathBuf {
+    root.join(format!("prepare-{}.lock", m5_run_id(M5Phase::B1, lineage)))
+}
+
+/// The lineage lock: an OS lock on `lineage_lock_path`, taken first by every
+/// M5 launch of the lineage and held until it returns, so all validation,
+/// every read of B1 and the host records, and every write happen under it.
+/// ROOT must exist; the lock creates no directory.
+pub(super) fn lock_preparation(root: &Path, lineage: u64) -> ResultBox<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lineage_lock_path(root, lineage))
+        .map_err(store_io(&lineage_lock_path(root, lineage)))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => {
+            Err("another launch of this lineage is running".into())
+        }
+        Err(fs::TryLockError::Error(error)) => {
+            Err(store_io(&lineage_lock_path(root, lineage))(error).into())
+        }
+    }
+}
+
+/// Ruling 3, refinement 3: the authorized host is the host the lineage's first
+/// preparation committed. PR2 refuses any host change. None before that commit.
+pub(super) fn authorized_host(root: &Path, lineage: u64) -> ResultBox<Option<String>> {
+    recorded_prepare_host(root, lineage)
+}
+
+/// P1's pin and config digest and the census pin, read once per launch.
+pub(super) struct SharedPins {
+    pin: PilotPin,
+    pilot_config_sha256: String,
+    baseline: CensusBaselinePin,
+}
+
+impl SharedPins {
+    pub(super) fn read(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Self> {
+        let (pin, pilot_config_sha256) = p1(inputs, admitted)?;
+        Ok(Self {
+            pin,
+            pilot_config_sha256,
+            baseline: census(inputs, admitted)?,
+        })
+    }
+}
+
+/// One phase configuration from fresh reads of the shared pins (tests; the
+/// launch path reads them once and calls `config_with`).
+#[cfg(test)]
+pub(super) fn config(
+    args: &Args,
+    inputs: &M5Inputs,
+    admitted: &Admitted,
+    run: &str,
+    open_intent: OpenIntent,
+) -> ResultBox<RunConfig> {
+    let shared = SharedPins::read(inputs, admitted)?;
+    config_with(args, inputs, admitted, run, open_intent, &shared)
+}
+
+fn config_with(
+    args: &Args,
+    inputs: &M5Inputs,
+    admitted: &Admitted,
+    run: &str,
+    open_intent: OpenIntent,
+    shared: &SharedPins,
+) -> ResultBox<RunConfig> {
+    let (_, lineage) = m5_run_phase(run).ok_or("invalid M5 run id")?;
+    // Refinement 4, before anything is written and before any receipt.
+    let authorized = authorized_host(&args.root, lineage)?;
+    refuse_host_text(
+        admitted,
+        &[
+            admitted.machine_host.as_str(),
+            authorized.as_deref().unwrap_or(""),
+        ],
+    )?;
+    let (sizing, initial_state, initial_checkpoint) = lineage_plan(admitted, lineage)?;
+    if initial_state != inputs.initial_state_sha256 {
+        return Err("initial_state_sha256 differs from the lineage's manifest pin".into());
+    }
+    if initial_checkpoint.as_deref()
+        != inputs
+            .initial_checkpoint
+            .as_ref()
+            .map(|p| p.sha256.as_str())
+    {
+        return Err("initial_checkpoint differs from the lineage's restart entry".into());
+    }
+    let binding = M5RunBinding {
+        build_record_sha256: inputs.build_record.sha256.clone(),
+        pilot_config_sha256: shared.pilot_config_sha256.clone(),
+        gate_config_sha256: None,
+        sizing,
+        lineage,
+    };
+    let mut cfg = RunConfig::m5_admitted(
+        args.root.join(run),
+        run,
+        shared.pin.clone(),
+        binding,
+        shared.baseline.clone(),
+    )?;
+    cfg.workers = args.threads;
+    cfg.runtime_host = Some(admitted.machine_host.clone());
+    cfg.build_profile = Some(admitted.profile.clone());
+    cfg.open_intent = open_intent;
+    set_pins(&mut cfg, inputs, admitted);
+    cfg.manifest_prefix_sha256 = Some(inputs.manifest_prefix_sha256.clone());
+    if let Some(ic) = &inputs.initial_checkpoint {
+        cfg.launch_pins
+            .insert("initial_checkpoint".to_owned(), ic.sha256.clone());
+    }
+    cfg.tripwire_files = inputs.baseline.as_ref().map(Baseline::files);
+    cfg.resume = args.resume.as_ref().map(|(seq, repo)| ResumeAuthorization {
+        entry_seq: *seq,
+        records_repository: repo.clone(),
+        manifest: inputs.manifest.path.clone(),
+        manifest_sha256: inputs.manifest.sha256.clone(),
+    });
+    Ok(cfg)
+}
+
+fn set_pins(cfg: &mut RunConfig, inputs: &M5Inputs, admitted: &Admitted) {
+    cfg.pins = PodPins {
+        binary: Some(admitted.launcher_sha256.clone()),
+        cube_table: Some(inputs.cube_table.sha256.clone()),
+        cube_list: Some(inputs.cube_list.sha256.clone()),
+        card_index: Some(inputs.card_index_sha256.clone()),
+        fence_record: Some(inputs.fence.sha256.clone()),
+    };
+    cfg.platform = Some(platform());
+    cfg.launch_pins = [
+        ("ordered_pool", &inputs.ordered_pool.sha256),
+        ("card_database_export", &inputs.card_database.sha256),
+        ("read_plan", &inputs.read_plan.sha256),
+        ("initial_state", &inputs.initial_state_sha256),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.clone()))
+    .collect();
+    set_table_metadata(cfg, &admitted.tables.table);
+}
+
+fn archived_checkpoint(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Option<Checkpoint>> {
+    let Some(file) = &inputs.initial_checkpoint else {
+        return Ok(None);
+    };
+    let bytes = file.read()?;
+    refuse_host_bytes(
+        "the archived initial checkpoint",
+        &bytes,
+        &admitted.machine_host,
+    )?;
+    let (checkpoint, _, _) = load_checkpoint_read_only_bytes_v1(&bytes, &admitted.tables.table)?;
+    if checkpoint.state_sha256 != inputs.initial_state_sha256 {
+        return Err("archived initial checkpoint state sha256 mismatch".into());
+    }
+    Ok(Some(checkpoint))
+}
+
+pub(super) fn launch(
+    args: &Args,
+    pilots: &dyn PilotProvider,
+    output: impl FnMut(Value) -> ResultBox<()>,
+) -> ResultBox<bool> {
+    let inputs: M5Inputs = strict_json(&fs::read(&args.inputs)?)?;
+    let admitted = admit(&inputs)?;
+    match args.mode {
+        Mode::Smoke => smoke(args, &inputs, admitted, pilots, output),
+        Mode::M5 => execute(args, &inputs, admitted, pilots, output),
+        Mode::D8 => Err("the D8 launcher takes D8 inputs".into()),
+    }
+}
+
+/// `verify_run` on one strict read of run.json, which must not name this
+/// machine (refinements 5 to 7).
+fn verify_m5_run(config: &RunConfig, entry: &Value, machine: &str) -> ResultBox<RunConfig> {
+    let bytes = store_read(&config.root.join("run.json"))?;
+    check_run_json(&bytes, machine)?;
+    verify_run_bytes(config, entry, &bytes)
+}
+
+/// Run.json bytes pass the strict reader and the host scan.
+fn check_run_json(bytes: &[u8], machine: &str) -> ResultBox<()> {
+    strict_json::<Value>(bytes)?;
+    refuse_host_bytes("run.json", bytes, machine)
+}
+
+/// Everything a launch decides read-only (refinements 6 and 7). Only `apply`
+/// writes; the plan creates nothing but the lineage lock.
+struct Plan {
+    _lineage_lock: fs::File,
+    lineage: u64,
+    builder_run: String,
+    /// B1's first preparation: discard a stale provisional record, write this
+    /// machine's, open fresh, commit.
+    first_preparation: bool,
+    is_builder: bool,
+    config: RunConfig,
+    /// B1 preparation: the exact run.json bytes the driver will publish.
+    planned_run_json: Option<Vec<u8>>,
+    /// K1 preparation: the predecessor B1, opened with its verified plan.
+    predecessor: Option<RunConfig>,
+    entry: Option<Value>,
+    tripwire: Value,
+    init: u64,
+    archived: Option<Checkpoint>,
+}
+
+pub(super) fn execute(
+    args: &Args,
+    inputs: &M5Inputs,
+    admitted: Admitted,
+    pilots: &dyn PilotProvider,
+    output: impl FnMut(Value) -> ResultBox<()>,
+) -> ResultBox<bool> {
+    let result = plan(args, inputs, &admitted)
+        .and_then(|plan| apply(plan, args, inputs, &admitted, pilots, output));
+    // Refinements 7 and 8: a store I/O error names the lineage and the
+    // recovery. Store reads are typed at their sites (`store_read`) as the
+    // driver's Io; other errors, such as a failed receipt write, pass through.
+    result.map_err(|error| {
+        let message = match error.downcast_ref::<TrainingDriverError>() {
+            Some(TrainingDriverError::Io(message)) => Some(message.clone()),
+            _ => None,
+        };
+        match message {
+            // Refinement 8, 17:26Z: the binding as observed now.
+            Some(message) => refused(
+                &args.run,
+                &args.run,
+                None,
+                &format!(
+                    "hit a store I/O error on {} ({message})",
+                    admitted.machine_host
+                ),
+                if args.prepare {
+                    Recovery::LeadClears
+                } else {
+                    Recovery::SignedResume
+                },
+                observe_binding(
+                    &args.root,
+                    m5_run_phase(&args.run).map_or(1, |(_, lineage)| lineage),
+                    &admitted.machine_host,
+                ),
+            ),
+            None => error,
+        }
+    })
+}
+
+/// A store read on an M5 path: a failure is the driver's typed store I/O error,
+/// which `execute` turns into a refusal naming the lineage and the recovery.
+fn store_read(path: &Path) -> Result<Vec<u8>, TrainingDriverError> {
+    fs::read(path).map_err(store_io(path))
+}
+
+/// Round 14 finding 1: any lineage-store I/O failure (the lock, host records,
+/// staging, syncs, run files) becomes the driver's typed store error at its
+/// source, so `execute` names the lineage and the phase's recovery.
+fn store_io(path: &Path) -> impl Fn(std::io::Error) -> TrainingDriverError + '_ {
+    move |error| TrainingDriverError::Io(format!("{}: {error}", path.display()))
+}
+
+/// Refinement 6, plan: takes the lineage lock, then runs every check that can
+/// refuse, the driver's derivation of run.json included, and writes nothing.
+fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> {
+    let run = args.run.as_str();
+    let (phase, lineage) = m5_run_phase(run).ok_or("invalid M5 run id")?;
+    if phase == M5Phase::K2 {
+        return Err(
+            "K2 waits for the certified gate pin (Gate 5); this launcher admits B1 and K1".into(),
+        );
+    }
+    let lineage_lock = match lock_preparation(&args.root, lineage) {
+        Ok(lock) => lock,
+        // Round 17 advisory: lock I/O comes before settlement, so its advice
+        // takes the commit status read without the lock; if that read fails
+        // too, the advice does not depend on it. "Another launch is running"
+        // is not an I/O error and passes through.
+        Err(error)
+            if matches!(
+                error.downcast_ref::<TrainingDriverError>(),
+                Some(TrainingDriverError::Io(_))
+            ) =>
+        {
+            // Round 18 finding 1: the binding actually observed, host included.
+            return Err(refused(
+                run,
+                run,
+                None,
+                &format!("could not take the lineage lock ({error})"),
+                if args.prepare {
+                    Recovery::LeadClears
+                } else {
+                    Recovery::SignedResume
+                },
+                observe_binding(&args.root, lineage, &admitted.machine_host),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    let machine = admitted.machine_host.as_str();
+    let builder_run = m5_run_id(M5Phase::B1, lineage);
+    let b1_prepare = args.prepare && phase == M5Phase::B1;
+    let settled = settle_first_preparation(&args.root, lineage, run, machine, b1_prepare)?;
+    let authorized = match &settled {
+        Settled::Committed { host } => Some(host.clone()),
+        Settled::Fresh => None,
+    };
+    if let Some((seq, _)) = &args.resume {
+        usize::try_from(*seq)
+            .ok()
+            .and_then(|seq| seq.checked_sub(1))
+            .and_then(|index| admitted.entries.get(index))
+            .filter(|entry| entry["kind"] == "resume")
+            .ok_or("the resume entry is absent from the pinned manifest")?;
+        // Refinement 2: an M5 resume's host-loss evidence lives in its signed sidecar,
+        // which names the recorded host; PR2 refuses any other host.
+        let host = read_host_sidecar(admitted, *seq)?
+            .ok_or("an M5 resume needs its signed host sidecar with the host-loss evidence")?;
+        if authorized.as_deref() != Some(host.as_str()) {
+            return Err(refused(
+                run,
+                &builder_run,
+                authorized.clone(),
+                "has a resume sidecar naming another host",
+                Recovery::AuthorizedElsewhere,
+                if authorized.is_some() {
+                    Binding::ThisHost
+                } else {
+                    Binding::Absent
+                },
+            ));
+        }
+    }
+    if let Some(host) = &authorized {
+        if host != machine {
+            return Err(refused(
+                run,
+                &builder_run,
+                Some(host.clone()),
+                "is bound to a host other than this machine",
+                Recovery::AuthorizedElsewhere,
+                Binding::OtherHost(host.clone()),
+            ));
+        }
+    }
+    let first_preparation = matches!(settled, Settled::Fresh);
+    let intent = if args.prepare {
+        OpenIntent::PrepareFresh
+    } else {
+        OpenIntent::Run
+    };
+    let shared = SharedPins::read(inputs, admitted)?;
+    let config = config_with(args, inputs, admitted, run, intent, &shared)?;
+    let entry = training_entry(&admitted.entries, run)?.cloned();
+    if args.prepare {
+        if entry.is_some() || inputs.manifest_prefix_sha256 != inputs.manifest.sha256 {
+            return Err(
+                "prepare requires the exact manifest prefix before this run's entry".into(),
+            );
+        }
+    } else {
+        verify_m5_run(
+            &config,
+            entry.as_ref().ok_or("missing training_run entry")?,
+            machine,
+        )?;
+    }
+    config.preflight_open()?;
+    let tripwire = serde_json::to_value(&config.tripwire)?;
+    let is_builder = phase == M5Phase::B1;
+    let builder_config = if is_builder {
+        config.clone()
+    } else {
+        let builder_args = Args {
+            run: builder_run.clone(),
+            resume: None,
+            ..args.clone()
+        };
+        config_with(
+            &builder_args,
+            inputs,
+            admitted,
+            &builder_run,
+            OpenIntent::ReadCompletedBuilder,
+            &shared,
+        )?
+    };
+    // D11.5 items 1 and 4: checkpoint 0 is seed(["m5-train","pod","i<n>",0]), or
+    // the recorded checkpoint 0 that the lineage's restart entry names.
+    let genesis = format!("i{lineage}");
+    let init = seed(&[
+        SeedPart::Str(M5_NAMESPACE),
+        SeedPart::Str("pod"),
+        SeedPart::Str(&genesis),
+        SeedPart::Int(0),
+    ])?;
+    let archived = archived_checkpoint(inputs, admitted)?;
+    let rows = &admitted.tables.rows;
+    let expected_initial = match &archived {
+        None => {
+            let state = TrainingDriver::initial_state_sha256(&builder_config, rows, init)?;
+            if state != inputs.initial_state_sha256 {
+                return Err("initial checkpoint state sha256 mismatch".into());
+            }
+            state
+        }
+        Some(source) => TrainingDriver::initial_state_sha256_from_checkpoint(
+            &builder_config,
+            rows,
+            source,
+            &inputs.initial_state_sha256,
+        )?,
+    };
+    if (!args.prepare && is_builder) || (args.prepare && !is_builder) {
+        let stored = store_read(&builder_config.root.join("initial/checkpoint.json"))?;
+        let (stored, _, _) = load_checkpoint_read_only_bytes_v1(&stored, &admitted.tables.table)?;
+        if stored.state_sha256 != expected_initial {
+            return Err("stored builder initial checkpoint state sha256 mismatch".into());
+        }
+    }
+    // Refinement 7: B1's run.json is built in memory with the driver's own
+    // derivation, then strict-parsed and host-scanned, before any write.
+    let mut planned_run_json = if first_preparation {
+        let bytes = match &archived {
+            None => TrainingDriver::planned_run_json(&config, rows, init)?,
+            Some(source) => TrainingDriver::planned_run_json_from_checkpoint(
+                &config,
+                rows,
+                source,
+                &inputs.initial_state_sha256,
+            )?,
+        };
+        check_run_json(&bytes, machine)?;
+        Some(bytes)
+    } else {
+        None
+    };
+    // K1 preparation: the predecessor's entry, verified run.json and completed
+    // state, all before any write.
+    let predecessor = if args.prepare && !is_builder {
+        let builder_entry = training_entry(&admitted.entries, &builder_run)?
+            .ok_or_else(|| format!("missing {builder_run} entry"))?;
+        let mut previous = builder_config;
+        previous.manifest_prefix_sha256 = Some(
+            builder_entry["prefix_sha256"]
+                .as_str()
+                .ok_or_else(|| format!("missing {builder_run} prefix"))?
+                .to_owned(),
+        );
+        // A5: open the predecessor with the plan its verified run.json records.
+        let saved = verify_m5_run(&previous, builder_entry, machine)?;
+        let previous = predecessor_plan(previous, saved);
+        previous.preflight_open()?;
+        // Refinement 8: K1's complete run.json, boundary keys included, with the
+        // same derivation the driver's open uses, scanned before any write;
+        // apply checks the published bytes equal it.
+        let bytes = TrainingDriver::planned_pick_run_json(&previous, &config)?;
+        check_run_json(&bytes, machine)?;
+        planned_run_json = Some(bytes);
+        Some(previous)
+    } else {
+        None
+    };
+    Ok(Plan {
+        _lineage_lock: lineage_lock,
+        lineage,
+        builder_run,
+        first_preparation,
+        is_builder,
+        config,
+        planned_run_json,
+        predecessor,
+        entry,
+        tripwire,
+        init,
+        archived,
+    })
+}
+
+/// Refinement 6, apply: the only step that writes.
+fn apply(
+    plan: Plan,
+    args: &Args,
+    inputs: &M5Inputs,
+    admitted: &Admitted,
+    pilots: &dyn PilotProvider,
+    mut output: impl FnMut(Value) -> ResultBox<()>,
+) -> ResultBox<bool> {
+    let Plan {
+        _lineage_lock,
+        lineage,
+        builder_run,
+        first_preparation,
+        is_builder,
+        config,
+        planned_run_json,
+        predecessor,
+        entry,
+        tripwire,
+        init,
+        archived,
+    } = plan;
+    let machine = admitted.machine_host.as_str();
+    let run = args.run.as_str();
+    let root = config.root.clone();
+    let rows = admitted.tables.rows.clone();
+    // Refinements 2, 3 and 7: B1's first preparation discards a stale
+    // provisional record (there is no B1) and writes this machine's, which
+    // never binds, before the driver opens; it commits after the driver closes.
+    if first_preparation {
+        discard_provisional_host(&args.root, lineage)?;
+        write_provisional_host(&args.root, lineage, machine)?;
+    }
+    let open_builder = |cfg: RunConfig| -> ResultBox<TrainingDriver> {
+        Ok(match &archived {
+            Some(source) => TrainingDriver::open_from_initial_checkpoint(
+                cfg,
+                rows.clone(),
+                source,
+                &inputs.initial_state_sha256,
+            )?,
+            None => TrainingDriver::open(cfg, rows.clone(), init)?,
+        })
+    };
+    let opened = (|| -> ResultBox<TrainingDriver> {
+        Ok(if is_builder {
+            open_builder(config)?
+        } else if let Some(previous) = predecessor {
+            let builder = open_builder(previous)?;
+            TrainingDriver::start_pick_phase(&builder, config)?
+        } else {
+            TrainingDriver::open_existing_pick_phase(config, rows.clone())?
+        })
+    })();
+    let mut driver = match opened {
+        Ok(driver) => driver,
+        Err(error) => {
+            // A refused open removes the provisional record only when B1 was
+            // never created; otherwise the record names the host for the lead.
+            // Round 15 finding 3: a failed lookup is typed and keeps the
+            // open's diagnostic.
+            if first_preparation {
+                match fs::symlink_metadata(&root) {
+                    Err(lookup) if lookup.kind() == std::io::ErrorKind::NotFound => {
+                        // Keep the open's diagnostic beside a failed removal.
+                        discard_provisional_host(&args.root, lineage).map_err(|removal| {
+                            refused(
+                                run,
+                                run,
+                                Some(machine.to_owned()),
+                                &format!(
+                                    "failed to open ({error}), and discarding its provisional record failed ({removal})"
+                                ),
+                                Recovery::LeadClears,
+                                Binding::Absent,
+                            )
+                        })?;
+                    }
+                    Err(lookup) => {
+                        return Err(refused(
+                            run,
+                            run,
+                            Some(machine.to_owned()),
+                            &format!(
+                                "failed to open ({error}), and its directory could not be looked up ({lookup})"
+                            ),
+                            Recovery::LeadClears,
+                            Binding::Absent,
+                        ));
+                    }
+                    Ok(_) => {}
+                }
+            }
+            return Err(error);
+        }
+    };
+    let run_id = format!("{M5_NAMESPACE}/{run}");
+    let run_path = root.join("run.json");
+    if args.prepare {
+        if driver.next_update() != 0 {
+            return Err("prepare requires checkpoint 0".into());
+        }
+        let state = driver.checkpoint_state_sha256().to_owned();
+        drop(driver);
+        let run_json = store_read(&run_path)?;
+        match &planned_run_json {
+            // The receipt hashes exactly the bytes the plan scanned.
+            Some(planned) if *planned != run_json => {
+                return Err("run.json differs from the planned bytes".into());
+            }
+            Some(_) => {}
+            None => check_run_json(&run_json, machine)?,
+        }
+        if first_preparation {
+            if record_prepare_host(&args.root, lineage, machine)? != machine {
+                return Err(refused(
+                    run,
+                    &builder_run,
+                    None,
+                    "was committed by another host",
+                    Recovery::AuthorizedElsewhere,
+                    observe_binding(&args.root, lineage, machine),
+                ));
+            }
+            discard_provisional_host(&args.root, lineage)?;
+        }
+        // Round 13 finding 3: preparation has finished; only the receipt write
+        // can fail here, and the message says so (not a store failure).
+        output(
+            json!({"event":"exit","status":"prepared","run_id":run_id,"update":0,"checkpoint_state_sha256":state,"stop_kind":null,"run_json_sha256":sha256_hex(&run_json),"tripwire":tripwire,"prefix_sha256":inputs.manifest_prefix_sha256}),
+        )
+        .map_err(|error| receipt_failure(run, machine, &error))?;
+        Ok(true)
+    } else {
+        // Bind the entry to the record while this process holds runner.lock, on
+        // one read of run.json.
+        let bytes = store_read(&run_path)?;
+        check_run_json(&bytes, machine)?;
+        let persisted: RunConfig = strict_json(&bytes)?;
+        verify_run_bytes(
+            &RunConfig { root, ..persisted },
+            entry.as_ref().ok_or("missing training_run entry")?,
+            &bytes,
+        )?;
+        advance(&mut driver, &run_id, &admitted.tables.pool, pilots, output)
+    }
+}
+
+/// D11.2 Gate 1 item 3: two uniform updates in `m4-smoke` on the frozen pins. Its
+/// weights are discarded; any `m5-train` run refuses its uniform-pilot lineage.
+fn smoke(
+    args: &Args,
+    inputs: &M5Inputs,
+    admitted: Admitted,
+    pilots: &dyn PilotProvider,
+    output: impl FnMut(Value) -> ResultBox<()>,
+) -> ResultBox<bool> {
+    if inputs.pilot_config.is_some()
+        || inputs.baseline.is_some()
+        || inputs.initial_checkpoint.is_some()
+        || args.resume.is_some()
+    {
+        return Err("the smoke takes no pilot, census, checkpoint or resume".into());
+    }
+    refuse_host_text(&admitted, &[admitted.machine_host.as_str()])?;
+    let mut cfg = RunConfig::m4_smoke(args.root.join(&args.run), args.run.as_str());
+    cfg.workers = args.threads;
+    cfg.runtime_host = Some(admitted.machine_host.clone());
+    cfg.build_profile = Some(admitted.profile.clone());
+    cfg.open_intent = OpenIntent::PrepareFresh;
+    set_pins(&mut cfg, inputs, &admitted);
+    cfg.launch_pins.remove("initial_state");
+    let init = seed(&[
+        SeedPart::Str(M4_SMOKE_NAMESPACE),
+        SeedPart::Str("pod"),
+        SeedPart::Str("i1"),
+        SeedPart::Int(0),
+    ])?;
+    let run_id = format!("{M4_SMOKE_NAMESPACE}/{}", args.run);
+    let mut driver = TrainingDriver::open(cfg, admitted.tables.rows.clone(), init)?;
+    advance(&mut driver, &run_id, &admitted.tables.pool, pilots, output)
+}
