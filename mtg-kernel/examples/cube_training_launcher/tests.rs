@@ -3756,3 +3756,78 @@ fn m5_partial_k1_is_a_typed_refusal_that_keeps_the_committed_record() {
     assert!(m5::prepare_host_path(&root.0, 1).is_file());
     m5_set_host(None);
 }
+
+#[test]
+fn k1_refuses_a_truncated_league_snapshot_before_writing() {
+    // Round 21 finding 1: every league snapshot a pick phase inherits is checked
+    // against its pin (and its update's committed bytes) before anything is
+    // written for K1, so a truncated snapshot never reaches a prepared K1. The
+    // driver check serves D8's pick preparation as well.
+    let root = Scratch::new();
+    let (mut args, mut spec, _) = fixture(&root.0);
+    let prepared = one_update(&args, &spec).unwrap();
+    append_training(&mut spec, 5, &prepared[0]);
+    args.prepare = false;
+    one_update(&args, &spec).unwrap();
+    args.prepare = true;
+    args.run = "k1".into();
+    spec["manifest_prefix_sha256"] = spec["manifest"]["sha256"].clone();
+    let snapshot = fs::read_dir(root.0.join("b1/league"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bytes = fs::read(&snapshot).unwrap();
+    fs::write(&snapshot, &bytes[..bytes.len() / 2]).unwrap();
+    let error = one_update(&args, &spec).unwrap_err().to_string();
+    assert!(
+        error.contains("invalid JSON") || error.contains("league snapshot"),
+        "{error}"
+    );
+    assert!(!root.0.join("k1").exists());
+    // Restored, K1 prepares and copies exactly the checked bytes.
+    fs::write(&snapshot, &bytes).unwrap();
+    one_update(&args, &spec).unwrap();
+    let copy = root.0.join("k1/league").join(snapshot.file_name().unwrap());
+    assert_eq!(fs::read(copy).unwrap(), bytes);
+}
+
+#[test]
+fn m5_interrupted_run_without_proof_gets_signed_resume_advice() {
+    // Round 21 finding 2: a B1 run whose runner marker remains after a crash,
+    // relaunched without a resume entry, gets the phase's signed-resume advice
+    // from the recovery table (this host: B1's alternative clears b1 with B1's
+    // host records), not the driver's shakedown message.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut training = spec.clone();
+    let mut manifest = fs::read_to_string(spec["manifest"]["path"].as_str().unwrap()).unwrap();
+    append_entry(
+        &mut manifest,
+        6,
+        "training_run",
+        json!({"run_id":"m5-train/b1","tripwire":prepared["tripwire"],
+            "files":{"run.json":prepared["run_json_sha256"]}}),
+    );
+    m5_use_manifest(&root.0, &mut training, &manifest);
+    training["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    fs::write(root.0.join("b1/runner-active.json"), b"null\n").unwrap();
+    let error = m5_launch_writes(&m5_args(&root.0, "m5-run", "b1"), &training).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::SignedResume,
+        "{message}"
+    );
+    assert!(message.contains("signed lead resume entry"), "{message}");
+    assert!(message.contains("b1 and B1's host records"), "{message}");
+    assert!(!message.contains("shakedown"), "{message}");
+    assert!(root.0.join("b1/runner-active.json").is_file());
+    m5_set_host(None);
+}

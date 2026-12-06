@@ -1292,6 +1292,25 @@ pub(super) fn execute(
     // recovery. Store reads are typed at their sites (`store_read`) as the
     // driver's Io; other errors, such as a failed receipt write, pass through.
     result.map_err(|error| {
+        // Round 21 finding 2: an interrupted run without proof takes the
+        // phase's signed-resume advice, with the binding as observed.
+        if matches!(
+            error.downcast_ref::<TrainingDriverError>(),
+            Some(TrainingDriverError::ResumeAuthorizationRequired)
+        ) {
+            return refused(
+                &args.run,
+                &args.run,
+                None,
+                "was interrupted (its runner marker remains)",
+                Recovery::SignedResume,
+                observe_binding(
+                    &args.root,
+                    m5_run_phase(&args.run).map_or(1, |(_, lineage)| lineage),
+                    &admitted.machine_host,
+                ),
+            );
+        }
         let message = match error.downcast_ref::<TrainingDriverError>() {
             Some(TrainingDriverError::Io(message)) => Some(message.clone()),
             _ => None,
@@ -1546,6 +1565,9 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
         let saved = verify_m5_run(&previous, builder_entry, machine)?;
         let previous = predecessor_plan(previous, saved);
         previous.preflight_open()?;
+        // Round 21 finding 1: every league snapshot K1 inherits is checked
+        // against its pin and committed bytes before anything is written.
+        TrainingDriver::check_builder_league(&previous)?;
         // Refinement 8: K1's complete run.json, boundary keys included, with the
         // same derivation the driver's open uses, scanned before any write;
         // apply checks the published bytes equal it.

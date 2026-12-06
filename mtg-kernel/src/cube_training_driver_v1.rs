@@ -1378,6 +1378,43 @@ fn refuse_host_text(
     Ok(())
 }
 
+/// Round 21 finding 1: every league snapshot `league` names, read once from
+/// `builder_root` and checked before anything is written for a pick phase:
+/// strict JSON, a valid checkpoint whose state is the entry's pin, and, for a
+/// snapshot an update published, the very bytes that update's commit pins.
+/// Returns those bytes, which are the ones copied.
+fn verified_league(
+    builder_root: &Path,
+    league: &[LeagueEntry],
+    host: Option<&str>,
+) -> Result<Vec<(String, Vec<u8>)>, TrainingDriverError> {
+    let mut verified = Vec::new();
+    for entry in league {
+        let bytes = fs::read(builder_root.join(&entry.path))?;
+        let snapshot: Checkpoint = m5::strict_from_slice(&bytes)?;
+        snapshot.validate()?;
+        if snapshot.state_sha256 != entry.pin {
+            return Err(invalid(format!(
+                "league snapshot {} differs from its pin",
+                entry.path
+            )));
+        }
+        if let Some(batch) = entry.update.checked_sub(1) {
+            let update = builder_root.join("updates").join(update_name(batch));
+            let commit = read_commit(&update, batch, true, host)?
+                .ok_or_else(|| invalid("a league snapshot's update has no valid commit"))?;
+            if commit.files.get("league.json") != Some(&sha256_hex(&bytes)) {
+                return Err(invalid(format!(
+                    "league snapshot {} differs from its committed bytes",
+                    entry.path
+                )));
+            }
+        }
+        verified.push((entry.path.clone(), bytes));
+    }
+    Ok(verified)
+}
+
 /// Whether the store directory `path` exists, by its own metadata: NotFound is
 /// false; a link (dangling or not) or a non-directory is an I/O error, never
 /// "absent" (refinement 7).
@@ -2410,6 +2447,27 @@ impl TrainingDriver {
         json_bytes(&config)
     }
 
+    /// Round 21 finding 1, read-only: the league snapshots a pick phase would
+    /// inherit from the completed builder `builder` (its verified plan, with
+    /// `root`), checked as `start_pick_phase` checks them, so a plan refuses
+    /// before anything is written.
+    pub fn check_builder_league(builder: &RunConfig) -> Result<(), TrainingDriverError> {
+        let host = builder.runtime_host.as_deref();
+        let last = published_update_indices(&builder.root, host)?
+            .last()
+            .copied()
+            .ok_or_else(|| invalid("empty builder segment"))?;
+        let checkpoint: Checkpoint = read_json(
+            &builder
+                .root
+                .join("updates")
+                .join(update_name(last))
+                .join("checkpoint.json"),
+        )?;
+        checkpoint.validate()?;
+        verified_league(&builder.root, &checkpoint.league, host).map(|_| ())
+    }
+
     /// `planned_run_json` for a builder that restarts from an archived checkpoint.
     pub fn planned_run_json_from_checkpoint(
         config: &RunConfig,
@@ -2499,7 +2557,7 @@ impl TrainingDriver {
         initial_optimizer: Optimizer,
         initial_lineage: Vec<LineageSegment>,
         initial_league: Vec<LeagueEntry>,
-        builder_boundary: Option<(PickBoundary, &Path)>,
+        builder_boundary: Option<(PickBoundary, &Path, Vec<(String, Vec<u8>)>)>,
         verify_initial_checkpoint: bool,
     ) -> Result<Self, TrainingDriverError> {
         derive_published_fields(&mut config, &model_layout_pin(&initial_model))?;
@@ -2623,12 +2681,13 @@ impl TrainingDriver {
         check_stop_ledger(&config.root)?;
         let indices = published_update_indices(&config.root, config.runtime_host.as_deref())?;
         if config.segment == Segment::PickPhase {
-            let boundary_source = if let Some((boundary, builder_root)) = builder_boundary {
-                for entry in &initial_league {
-                    let source = builder_root.join(&entry.path);
-                    let destination = config.root.join(&entry.path);
-                    if source != destination {
-                        publish_bytes(&destination, &fs::read(source)?)?;
+            let boundary_source = if let Some((boundary, builder_root, league)) = builder_boundary {
+                // Round 21 finding 1: exactly the bytes `verified_league`
+                // checked before anything was written for the pick phase.
+                for (path, bytes) in &league {
+                    let destination = config.root.join(path);
+                    if builder_root.join(path) != destination {
+                        publish_bytes(&destination, bytes)?;
                     }
                 }
                 Some(boundary)
@@ -2908,6 +2967,13 @@ impl TrainingDriver {
         let (model, optimizer) = state
             .restore(model, previous.head_updates())
             .map_err(TrainingDriverError::Update)?;
+        // Round 21 finding 1: every inherited league snapshot is read and
+        // checked before the pick phase's directory or lock is created.
+        let league = verified_league(
+            &previous.config.root,
+            &previous.league,
+            previous.config.runtime_host.as_deref(),
+        )?;
         Self::open_from_state(
             config,
             previous.rows.clone(),
@@ -2921,6 +2987,7 @@ impl TrainingDriver {
                     builder_final_state_sha256: previous.current_pin.clone(),
                 },
                 &previous.config.root,
+                league,
             )),
             false,
         )
