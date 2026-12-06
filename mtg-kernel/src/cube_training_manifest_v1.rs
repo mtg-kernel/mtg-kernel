@@ -1,4 +1,4 @@
-use super::{invalid, sha256_hex, TrainingDriverError};
+use super::{external_io, invalid, sha256_hex, TrainingDriverError};
 use crate::cube_pod_runner_v1::is_sha256_hex;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -88,6 +88,9 @@ pub(super) fn read_resume_entry(
     seq: u64,
     records: RecordsManifest,
 ) -> Result<EntryProof, TrainingDriverError> {
+    if records == RecordsManifest::M5 {
+        crate::cube_training_driver_v1::verify_m5_manifest_bytes(manifest)?;
+    }
     let entries = parse_entries(manifest)?;
     let first = &entries[0];
     let selected = seq
@@ -122,7 +125,43 @@ pub(super) fn read_resume_entry(
         seq,
         lead_branch,
         records,
-        resume: decode_entry(selected.body)?,
+        resume: match records {
+            RecordsManifest::Shakedown => decode_entry(selected.body)?,
+            RecordsManifest::M5 => decode_m5_resume(selected.body)?,
+        },
+    })
+}
+
+/// Ruling 3, refinement 2: a hashed M5 resume entry carries no host and no
+/// host-naming free text. Host-loss evidence and the host live only in the
+/// signed, unhashed host sidecar beside the manifest.
+fn decode_m5_resume(body: &[u8]) -> Result<ResumeFields, TrainingDriverError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct M5Resume {
+        seq: u64,
+        kind: String,
+        time_et: String,
+        prefix_sha256: String,
+        files: BTreeMap<String, String>,
+        run_id: String,
+        last_published_update: u64,
+        resume_batch: u64,
+    }
+    let value: serde_json::Value = decode_entry(body)?;
+    if value.get("host").is_some() || value.get("host_loss_evidence").is_some() {
+        return Err(invalid(
+            "an M5 resume entry carries no host or host-naming text; its signed host sidecar does",
+        ));
+    }
+    let entry: M5Resume = decode_entry(body)?;
+    Ok(ResumeFields {
+        run_id: entry.run_id,
+        host_loss_evidence: String::new(),
+        last_published_update: entry.last_published_update,
+        resume_batch: entry.resume_batch,
+        host: None,
     })
 }
 
@@ -133,7 +172,8 @@ struct ParsedEntry<'a> {
 }
 
 fn decode_entry<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, TrainingDriverError> {
-    serde_json::from_slice(body)
+    // Refinement 6: the one strict reader.
+    crate::cube_training_driver_v1::strict_from_slice(body)
         .map_err(|error| invalid(format!("invalid manifest entry JSON: {error}")))
 }
 
@@ -431,7 +471,13 @@ fn git_path(path: &Path) -> Result<String, TrainingDriverError> {
 }
 
 fn git(repository: &Path, args: &[&str]) -> Result<Vec<u8>, TrainingDriverError> {
-    git_output(git_command(repository, args).output()?, args[0])
+    // Refinement 8 (origin): git is an external tool.
+    git_output(
+        git_command(repository, args)
+            .output()
+            .map_err(external_io)?,
+        args[0],
+    )
 }
 
 fn git_with_input(
@@ -443,14 +489,16 @@ fn git_with_input(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(external_io)?;
     let mut stdin = process.stdin.take().expect("git stdin pipe");
     let output = std::thread::scope(|scope| {
         let write = scope.spawn(move || stdin.write_all(input.as_bytes()));
         let output = process.wait_with_output();
         write.join().expect("git input writer")?;
         output
-    })?;
+    })
+    .map_err(external_io)?;
     git_output(output, args[0])
 }
 

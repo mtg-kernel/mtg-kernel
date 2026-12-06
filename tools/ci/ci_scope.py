@@ -51,7 +51,8 @@ PATH_RULES: list[tuple[tuple[str, ...], str]] = [
     (("tools/w5/*", ".github/workflows/w5-tools.yml"), "w5-tools"),
     ((".github/workflows/*",), "workflow"),
     # The website (viewer.yml builds, tests and publishes it). No crate source, Rust test, Python test or other
-    # workflow reads a file under viewer/ (tools/ci/tests/test_ci_scope.py pins the files that name it);
+    # workflow reads a file under viewer/ (tools/ci/tests/test_ci_scope.py pins the files that name it; the Pages
+    # builder web/engine/assemble_pages.py reads it, and only viewer.yml runs that builder);
     # python/tools/viewer_* and python/tests/test_viewer_* are Python files and keep the Python set. Neutral
     # like docs: with other files, those files decide alone.
     (("viewer/*",), "viewer"),

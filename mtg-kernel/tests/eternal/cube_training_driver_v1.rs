@@ -18,9 +18,9 @@ use mtg_kernel::cube_training_driver_v1::fixtures::{
 };
 use mtg_kernel::cube_training_driver_v1::{
     check_stop_ledger, load_checkpoint_read_only_v1, prune_checkpoint, tripwire_games_for_test,
-    CensusBaselineFiles, CensusBaselinePin, LineageSegment, PilotPin, PilotProvider, PilotSchedule,
-    PilotSelection, PilotSwitch, ResumeAuthorization, RunConfig, RunOutcome, Segment,
-    TrainingDriver, TrainingDriverError, TripwireMode,
+    CensusBaselineFiles, CensusBaselinePin, LineageSegment, OpenIntent, PilotPin, PilotProvider,
+    PilotSchedule, PilotSelection, PilotSwitch, ResumeAuthorization, RunConfig, RunOutcome,
+    Segment, TrainingDriver, TrainingDriverError, TripwireMode,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -486,6 +486,43 @@ fn two_action_part3_uses_real_replay_cap_and_stop() {
         assert_eq!(stop["kind"], "retry_exhausted");
         assert_eq!(stop["attempts"].as_array().expect("attempts").len(), 4);
     }
+}
+
+#[test]
+fn a_pick_phase_preparation_writes_nothing_into_its_builder() {
+    // Round 20 finding 1: the completed builder is opened read-only as the
+    // pick phase's predecessor. No runner marker appears in it while it is
+    // open, so a crash there cannot leave one, and its store is byte-for-byte
+    // unchanged after the pick phase starts.
+    let temp = TempTestDir::new("read-only-builder");
+    let cube = pool();
+    let b1 = temp.join("b1");
+    let mut builder = TrainingDriver::open(
+        config(&b1, "b1", Segment::BuilderOnly, 1),
+        model_rows(),
+        1234,
+    )
+    .expect("open builder");
+    assert_eq!(
+        builder.run_next_update(&cube, &FixturePilot(Arc::new(NaturalPilot))),
+        Ok(RunOutcome::Published { update: 0 })
+    );
+    drop(builder);
+    let before = directory_bytes(&b1);
+    let mut read_only = config(&b1, "b1", Segment::BuilderOnly, 1);
+    read_only.open_intent = OpenIntent::ReadCompletedBuilder;
+    let builder =
+        TrainingDriver::open(read_only, model_rows(), 1234).expect("open builder read-only");
+    assert!(!b1.join("runner-active.json").exists());
+    let picks = TrainingDriver::start_pick_phase(
+        &builder,
+        config(&temp.join("k1"), "k1", Segment::PickPhase, 1),
+    )
+    .expect("start pick phase");
+    assert!(!b1.join("runner-active.json").exists());
+    drop(picks);
+    drop(builder);
+    assert_eq!(directory_bytes(&b1), before);
 }
 
 #[test]
@@ -2533,6 +2570,180 @@ fn signed_shakedown_checkpoint_marks_match_a6_and_d0() {
     assert_eq!(k1.marks.owner_views, [64, 128]);
 }
 
+#[test]
+fn d8_pending_and_published_copies_reconcile_by_batch_number() {
+    // Finding 3: D0/D8 stores keep their directory spellings. Conflicting pending
+    // and published copies named update-1 are refused before any receipt.
+    let temp = TempTestDir::new("d8-batch-number");
+    let root = temp.join("b1");
+    let pilot = FixturePilot(Arc::new(NaturalPilot));
+    let mut driver = TrainingDriver::open(
+        config(&root, "b1", Segment::BuilderOnly, 2),
+        model_rows(),
+        1234,
+    )
+    .unwrap();
+    for update in 0..2 {
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update })
+        );
+    }
+    drop(driver);
+    fs::rename(
+        root.join("updates/update-0001"),
+        root.join("updates/update-1"),
+    )
+    .unwrap();
+    let pending = root.join("pending/update-1");
+    fs::create_dir_all(&pending).unwrap();
+    for entry in fs::read_dir(root.join("updates/update-1")).unwrap() {
+        let path = entry.unwrap().path();
+        fs::copy(&path, pending.join(path.file_name().unwrap())).unwrap();
+    }
+    fs::write(pending.join("update.json"), b"{}\n").unwrap();
+    let mut commit = read_value(&pending.join("commit.json"));
+    commit["files"]["update.json"] = sha256_hex(b"{}\n").into();
+    fs::write(
+        pending.join("commit.json"),
+        serde_json::to_vec_pretty(&commit).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+    let proof = manifest_resume(&temp.join("manifest.md"), "b1", 2);
+
+    let before = directory_bytes(&root);
+    let mut resume = config(&root, "b1", Segment::BuilderOnly, 2);
+    resume.resume = Some(proof.clone());
+    let error = TrainingDriver::open(resume, model_rows(), 1234)
+        .err()
+        .expect("conflicting copies of a batch are refused");
+    assert!(error.to_string().contains("commits differ"), "{error}");
+    assert_eq!(directory_bytes(&root), before);
+
+    // Without the conflicting copy, the same proof still authorizes the resume.
+    fs::remove_dir_all(&pending).unwrap();
+    fs::rename(
+        root.join("updates/update-1"),
+        root.join("updates/update-0001"),
+    )
+    .unwrap();
+    let mut retry = config(&root, "b1", Segment::BuilderOnly, 2);
+    retry.resume = Some(proof);
+    let resumed = TrainingDriver::open(retry, model_rows(), 1234).expect("retry");
+    assert_eq!(resumed.next_update(), 2);
+}
+
+#[test]
+fn d8_alias_and_same_name_copies_are_settled_before_any_receipt() {
+    // Finding 3: equal commits under different spellings are aliases and are
+    // refused before a receipt; the same name with an equal commit is reused.
+    let temp = TempTestDir::new("d8-batch-alias");
+    let root = temp.join("b1");
+    let pilot = FixturePilot(Arc::new(NaturalPilot));
+    let mut driver = TrainingDriver::open(
+        config(&root, "b1", Segment::BuilderOnly, 2),
+        model_rows(),
+        1234,
+    )
+    .unwrap();
+    for update in 0..2 {
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update })
+        );
+    }
+    drop(driver);
+    let copy_batch = |name: &str| {
+        let pending = root.join("pending").join(name);
+        fs::create_dir_all(&pending).unwrap();
+        for entry in fs::read_dir(root.join("updates/update-0001")).unwrap() {
+            let path = entry.unwrap().path();
+            fs::copy(&path, pending.join(path.file_name().unwrap())).unwrap();
+        }
+        pending
+    };
+    fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+    let proof = manifest_resume(&temp.join("manifest.md"), "b1", 2);
+
+    let alias = copy_batch("update-1");
+    let before = directory_bytes(&root);
+    let mut resume = config(&root, "b1", Segment::BuilderOnly, 2);
+    resume.resume = Some(proof.clone());
+    let error = TrainingDriver::open(resume, model_rows(), 1234)
+        .err()
+        .expect("an aliased copy of a batch is refused");
+    assert!(error.to_string().contains("different names"), "{error}");
+    assert_eq!(directory_bytes(&root), before);
+
+    // The same name with an equal commit: recovery reuses the published copy, and
+    // the same proof, still unspent, resumes.
+    fs::remove_dir_all(&alias).unwrap();
+    let same = copy_batch("update-0001");
+    let published = fs::read(root.join("updates/update-0001/commit.json")).unwrap();
+    let mut retry = config(&root, "b1", Segment::BuilderOnly, 2);
+    retry.resume = Some(proof);
+    let resumed = TrainingDriver::open(retry, model_rows(), 1234).expect("retry");
+    assert_eq!(resumed.next_update(), 2);
+    drop(resumed);
+    assert!(!same.exists());
+    assert_eq!(
+        fs::read(root.join("updates/update-0001/commit.json")).unwrap(),
+        published
+    );
+}
+
+#[test]
+fn d8_two_pending_copies_of_one_batch_are_refused_before_any_receipt() {
+    // Finding 2: two pending spellings of the next batch, with no published copy,
+    // are refused before a receipt; the same proof resumes once one is removed.
+    let temp = TempTestDir::new("d8-pending-aliases");
+    let root = temp.join("b1");
+    let pilot = FixturePilot(Arc::new(NaturalPilot));
+    let mut driver = TrainingDriver::open(
+        config(&root, "b1", Segment::BuilderOnly, 3),
+        model_rows(),
+        1234,
+    )
+    .unwrap();
+    for update in 0..3 {
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update })
+        );
+    }
+    drop(driver);
+    fs::create_dir_all(root.join("pending")).unwrap();
+    fs::rename(
+        root.join("updates/update-0002"),
+        root.join("pending/update-0002"),
+    )
+    .unwrap();
+    let alias = root.join("pending/update-2");
+    fs::create_dir_all(&alias).unwrap();
+    for entry in fs::read_dir(root.join("pending/update-0002")).unwrap() {
+        let path = entry.unwrap().path();
+        fs::copy(&path, alias.join(path.file_name().unwrap())).unwrap();
+    }
+    fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+    let proof = manifest_resume(&temp.join("manifest.md"), "b1", 3);
+
+    let before = directory_bytes(&root);
+    let mut resume = config(&root, "b1", Segment::BuilderOnly, 3);
+    resume.resume = Some(proof.clone());
+    let error = TrainingDriver::open(resume, model_rows(), 1234)
+        .err()
+        .expect("two pending copies of a batch are refused");
+    assert!(error.to_string().contains("two pending copies"), "{error}");
+    assert_eq!(directory_bytes(&root), before);
+
+    fs::remove_dir_all(&alias).unwrap();
+    let mut retry = config(&root, "b1", Segment::BuilderOnly, 3);
+    retry.resume = Some(proof);
+    let resumed = TrainingDriver::open(retry, model_rows(), 1234).expect("retry");
+    assert_eq!(resumed.next_update(), 3);
+}
+
 /// M5 driver tests that open `m5-train` plans without a launcher binding. They
 /// need the test-only `m5-driver-fixtures` feature (finding 7 of the PR2 review).
 #[cfg(feature = "m5-driver-fixtures")]
@@ -3129,15 +3340,18 @@ mod m5_driver_fixtures {
     const M5_MANIFEST_REPO_PATH: &str =
         "LANES/lead/reviews/cube-briefs-20261122/decl-20261124/d11/M5-MANIFEST.md";
     const M5_TEST_HOST: &str = "m5-test-host";
-    const RESUME_NOTE: &[u8] = b"Host loss.\nResearch lead, resume this run on its named host\n";
 
     /// A lead-branch `M5-MANIFEST.md` whose entry 2 resumes `run_id` at `next` on `host`.
     /// With `altered`, a later lead commit edits that entry's host.
+    /// A lead-branch `M5-MANIFEST.md` whose entry 2 resumes `run_id` at `next`.
+    /// The entry names no host and carries no free text (ruling 3, refinement 2)
+    /// unless `extra` adds a field to test the refusal. With `altered`, a later
+    /// lead commit edits the entry.
     fn m5_manifest_resume_with(
         manifest: &Path,
         run_id: &str,
         next: u64,
-        host: &str,
+        extra: Option<(&str, &str)>,
         altered: bool,
     ) -> ResumeAuthorization {
         let repo = manifest.with_extension(format!(
@@ -3148,8 +3362,9 @@ mod m5_driver_fixtures {
         manifest_git(&repo, &["init", "-q", "-b", "lead"]);
         let manifest = repo.join(M5_MANIFEST_REPO_PATH);
         fs::create_dir_all(manifest.parent().unwrap()).unwrap();
-        let mut bytes = "# M5 manifest\n\n".to_owned();
-        append_manifest_entry(
+        // Refinement 3: canonical entries only, no prose (unless `prose` is set).
+        let mut bytes = String::new();
+        append_m5_entry(
             &mut bytes,
             1,
             "d11_signed",
@@ -3158,32 +3373,25 @@ mod m5_driver_fixtures {
         fs::write(&manifest, &bytes).unwrap();
         manifest_git(&repo, &["add", "--", M5_MANIFEST_REPO_PATH]);
         manifest_git(&repo, &["commit", "-qm", "Pin D11"]);
-        append_manifest_entry(
-            &mut bytes,
-            2,
-            "resume",
-            serde_json::json!({
-                "run_id": run_id,
-                "host_loss_evidence": "fixture host boot record",
+        append_m5_entry(&mut bytes, 2, "resume", {
+            let mut entry = serde_json::json!({
+                "run_id": if altered { "m5-train/b9-draft" } else { run_id },
                 "last_published_update": next.saturating_sub(1),
                 "resume_batch": next,
-                "host": if altered { "other-host" } else { host },
-                // Ruling 3: a resume entry naming a replacement host is lead-signed
-                // with D0's signature-and-note fields (checked by the launcher).
-                "signature_line": "Research lead, resume this run on its named host",
-                "note_path": "RESUME-NOTE.md",
-                "note_sha256": sha256_hex(RESUME_NOTE),
-            }),
-        );
-        fs::write(manifest.with_file_name("RESUME-NOTE.md"), RESUME_NOTE).unwrap();
+            });
+            if let Some((key, value)) = extra {
+                entry[key] = value.into();
+            }
+            entry
+        });
         fs::write(&manifest, &bytes).unwrap();
         manifest_git(&repo, &["add", "--", M5_MANIFEST_REPO_PATH]);
         manifest_git(&repo, &["commit", "-qm", "Record host loss"]);
         if altered {
-            bytes = bytes.replace("\"other-host\"", &format!("\"{host}\""));
+            bytes = bytes.replace("m5-train/b9-draft", run_id);
             fs::write(&manifest, &bytes).unwrap();
             manifest_git(&repo, &["add", "--", M5_MANIFEST_REPO_PATH]);
-            manifest_git(&repo, &["commit", "-qm", "Edit the recorded host"]);
+            manifest_git(&repo, &["commit", "-qm", "Edit the recorded evidence"]);
         }
         ResumeAuthorization {
             manifest,
@@ -3193,13 +3401,30 @@ mod m5_driver_fixtures {
         }
     }
 
+    /// `_runtime_host` is the host the resuming process runs on; the launcher checks
+    /// it against the signed host sidecar, and it never enters the entry.
+    /// One canonical M5 manifest entry: heading, blank line, and a fenced compact
+    /// JSON block, as `verify_m5_manifest_bytes` requires.
+    fn append_m5_entry(manifest: &mut String, seq: u64, kind: &str, mut fields: serde_json::Value) {
+        fields["seq"] = seq.into();
+        fields["kind"] = kind.into();
+        fields["time_et"] = "2026-11-25 12:00 ET".into();
+        fields["prefix_sha256"] = sha256_hex(manifest.as_bytes()).into();
+        if fields.get("files").is_none() {
+            fields["files"] = serde_json::json!({});
+        }
+        manifest.push_str(&format!(
+            "## Entry {seq}: {kind}\n\n```json\n{fields}\n```\n"
+        ));
+    }
+
     fn m5_manifest_resume(
         manifest: &Path,
         run_id: &str,
         next: u64,
-        host: &str,
+        _runtime_host: &str,
     ) -> ResumeAuthorization {
-        m5_manifest_resume_with(manifest, run_id, next, host, false)
+        m5_manifest_resume_with(manifest, run_id, next, None, false)
     }
 
     /// A learned-pilot fixture that reports sampled pilot-path counts.
@@ -3446,20 +3671,33 @@ mod m5_driver_fixtures {
         fs::write(root.join("runner-active.json"), b"null\n").unwrap();
         let before = directory_bytes(&root);
 
-        // An entry naming another host does not authorize this process.
-        let mut unnamed = m5_store_config(&root, 2);
-        unnamed.runtime_host = Some("replacement-host".to_owned());
-        unnamed.resume = Some(m5_manifest_resume(
-            &temp.join("unnamed.md"),
-            "m5-train/b1",
-            1,
-            M5_TEST_HOST,
-        ));
-        let error = TrainingDriver::open(unnamed, model_rows(), 1234)
-            .err()
-            .expect("the entry must name the replacement host");
-        assert!(error.to_string().contains("does not name"), "{error}");
-        assert_eq!(directory_bytes(&root), before);
+        // Ruling 3, refinements 1 and 2: an M5 resume entry names no host and
+        // carries no host-naming text, so none reaches the manifest or receipt.
+        for (name, extra) in [
+            ("hosted.md", ("host", "replacement-host")),
+            (
+                "evidence.md",
+                ("host_loss_evidence", "replacement-host rebooted"),
+            ),
+        ] {
+            let mut hosted = m5_store_config(&root, 2);
+            hosted.runtime_host = Some("replacement-host".to_owned());
+            hosted.resume = Some(m5_manifest_resume_with(
+                &temp.join(name),
+                "m5-train/b1",
+                1,
+                Some(extra),
+                false,
+            ));
+            let error = TrainingDriver::open(hosted, model_rows(), 1234)
+                .err()
+                .expect("an M5 resume entry carries no host text");
+            assert!(
+                error.to_string().contains("no host or host-naming text"),
+                "{error}"
+            );
+            assert_eq!(directory_bytes(&root), before);
+        }
 
         // An entry edited after its lead commit never authorizes.
         let mut altered = m5_store_config(&root, 2);
@@ -3468,22 +3706,20 @@ mod m5_driver_fixtures {
             &temp.join("altered.md"),
             "m5-train/b1",
             1,
-            "replacement-host",
+            None,
             true,
         ));
         assert!(TrainingDriver::open(altered, model_rows(), 1234).is_err());
         assert_eq!(directory_bytes(&root), before);
 
-        // The lead's entry names the replacement host: the run resumes there, and only
-        // the timing sidecar records it.
+        // A host-free entry resumes on the replacement host, which the launcher
+        // authorizes through its signed sidecar; only the timing sidecar records it.
         let mut named = m5_store_config(&root, 2);
         named.runtime_host = Some("replacement-host".to_owned());
-        named.resume = Some(m5_manifest_resume(
-            &temp.join("named.md"),
-            "m5-train/b1",
-            1,
-            "replacement-host",
-        ));
+        let proof =
+            m5_manifest_resume(&temp.join("named.md"), "m5-train/b1", 1, "replacement-host");
+        let manifest_bytes = fs::read(&proof.manifest).unwrap();
+        named.resume = Some(proof);
         let mut resumed = TrainingDriver::open(named, model_rows(), 1234).unwrap();
         assert_eq!(
             resumed.run_next_update(&pool(), &pilot),
@@ -3496,6 +3732,11 @@ mod m5_driver_fixtures {
         assert!(timing
             .lines()
             .all(|line| line.contains("\"host\":\"replacement-host\"")));
+        assert!(!String::from_utf8_lossy(&manifest_bytes).contains("replacement-host"));
+        for entry in fs::read_dir(root.join("resumes")).unwrap() {
+            let receipt = fs::read(entry.unwrap().path()).unwrap();
+            assert!(!String::from_utf8_lossy(&receipt).contains("replacement-host"));
+        }
     }
 
     #[test]
@@ -3695,5 +3936,106 @@ mod m5_driver_fixtures {
         retry.resume = Some(proof);
         let resumed = TrainingDriver::open(retry, model_rows(), 1234).expect("retry");
         assert_eq!(resumed.next_update(), 2);
+    }
+
+    #[test]
+    fn m5_resume_receipts_on_two_hosts_are_byte_identical() {
+        // Ruling 3: only the unhashed sidecar and the timing sidecar may differ
+        // between hosts; the real resume receipts and the committed store match.
+        let temp = TempTestDir::new("m5-two-host-receipts");
+        let source = temp.join("source");
+        let pilot = FixturePilot(Arc::new(SampledPilot));
+        let mut driver =
+            TrainingDriver::open(m5_store_config(&source, 2), model_rows(), 1234).unwrap();
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update: 0 })
+        );
+        drop(driver);
+        fs::create_dir_all(source.join("pending/update-0001/partial")).unwrap();
+        fs::write(source.join("runner-active.json"), b"null\n").unwrap();
+        let proof = m5_manifest_resume(&temp.join("shared.md"), "m5-train/b1", 1, "either");
+        let mut receipts = Vec::new();
+        for host in ["host-a", "host-b"] {
+            let root = temp.join(host);
+            copy_tree(&source, &root);
+            let mut config = m5_store_config(&root, 2);
+            config.runtime_host = Some(host.to_owned());
+            config.resume = Some(proof.clone());
+            let mut resumed = TrainingDriver::open(config, model_rows(), 1234).unwrap();
+            assert_eq!(
+                resumed.run_next_update(&pool(), &pilot),
+                Ok(RunOutcome::Published { update: 1 })
+            );
+            drop(resumed);
+            let receipt = fs::read(root.join("resumes/entry-00000000000000000002.json")).unwrap();
+            assert!(!String::from_utf8_lossy(&receipt).contains(host));
+            receipts.push((
+                sha256_hex(&receipt),
+                store_bytes(&root),
+                fs::read(root.join("run.json")).unwrap(),
+            ));
+        }
+        assert_eq!(receipts[0], receipts[1]);
+    }
+
+    #[test]
+    fn m5_resume_refuses_prose_or_a_host_filename_in_the_manifest() {
+        // Refinement 3: the receipt digests host-free bytes by construction.
+        let temp = TempTestDir::new("m5-canonical-manifest");
+        let root = temp.join("b1");
+        let pilot = FixturePilot(Arc::new(SampledPilot));
+        let mut driver =
+            TrainingDriver::open(m5_store_config(&root, 2), model_rows(), 1234).unwrap();
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update: 0 })
+        );
+        drop(driver);
+        fs::create_dir_all(root.join("pending/update-0001/partial")).unwrap();
+        fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+        let before = directory_bytes(&root);
+        let proof = m5_manifest_resume(&temp.join("base.md"), "m5-train/b1", 1, M5_TEST_HOST);
+        let canonical = fs::read_to_string(&proof.manifest).unwrap();
+        // Prose after the last entry leaves every entry's prefix hash intact, so
+        // only the canonical-bytes rule can refuse it (prose before an entry is
+        // refused earlier, by that entry's prefix hash).
+        for (name, bytes) in [
+            ("prose", format!("{canonical}\n# Moved to node-a\n")),
+            ("filename", {
+                let mut bytes = canonical.clone();
+                append_m5_entry(
+                    &mut bytes,
+                    3,
+                    "resume",
+                    serde_json::json!({"run_id":"m5-train/b1","last_published_update":0,
+                        "resume_batch":1,"files":{"node-a-boot.txt":"aa".repeat(32)}}),
+                );
+                bytes
+            }),
+        ] {
+            let path = temp.join(&format!("{name}-manifest.md"));
+            fs::write(&path, &bytes).unwrap();
+            let error =
+                mtg_kernel::cube_training_driver_v1::verify_m5_manifest_bytes(bytes.as_bytes())
+                    .expect_err("non-canonical M5 bytes are refused");
+            assert!(
+                error.to_string().contains("no prose") || error.to_string().contains("fixed roles"),
+                "{name}: {error}"
+            );
+        }
+        // Through the resume path itself: prose in the pinned manifest is refused
+        // before any receipt.
+        let mut prose = proof.clone();
+        let text = format!("{canonical}\nNotes on node-a.\n");
+        fs::write(&prose.manifest, &text).unwrap();
+        prose.manifest_sha256 = sha256_hex(text.as_bytes());
+        let mut resume = m5_store_config(&root, 2);
+        resume.resume = Some(prose);
+        let error = TrainingDriver::open(resume, model_rows(), 1234)
+            .err()
+            .expect("prose in the pinned manifest is refused");
+        assert!(error.to_string().contains("no prose"), "{error}");
+        assert_eq!(directory_bytes(&root), before);
     }
 }

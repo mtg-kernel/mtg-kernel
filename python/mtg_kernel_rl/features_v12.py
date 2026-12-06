@@ -397,6 +397,18 @@ def sanitize_observation(observation: dict[str, Any],
     engine.pop("pending_legend_rule", None)
     if engine.get("pending_activation") is not None:
         engine["pending_activation"].pop("granted_ability", None)
+        # The activation's chosen object costs (rl.rs
+        # PendingActivationSemanticV2, e.g. the creatures tapped to Crew), an
+        # empty list omitted. No native FlatV9 tensor reads them
+        # (flat_policy_v2.rs build_globals), so they are checked and dropped
+        # (mtg-kernel/mtg-kernel#1122).
+        if "object_cost_chosen" in engine["pending_activation"]:
+            chosen = engine["pending_activation"].pop("object_cost_chosen")
+            if not isinstance(chosen, list):
+                raise FeatureSchemaError("pending_activation.object_cost_chosen is a list of card references")
+            for index, ref in enumerate(chosen):
+                _validate_card_ref(ref, ("observation", "projection", "engine_context", "pending_activation",
+                                         "object_cost_chosen", str(index)))
     for item in projection["stack"]:
         item.pop("granted_ability", None)
         # Encoded by V12's own StackTarget edges after validation (design v8
@@ -2954,7 +2966,8 @@ def _validate_engine_context_v12(
     engine: dict[str, Any], actor: str, stack: list[dict[str, Any]], extensions: dict[str, Any],
     admission: _AdmissionV12,
 ) -> None:
-    """V7's ``_validate_engine_context`` with the B26 exceptions (a) and (b)."""
+    """V7's ``_validate_engine_context`` with the B26 exceptions (a) and (b),
+    and (k), a pending effect beside waiting pending triggers."""
     pending_keys = (
         "pending_cast",
         "pending_activation",
@@ -2994,7 +3007,12 @@ def _validate_engine_context_v12(
             "pending_optional_cost": {()},
             "pending_optional_cost_sacrifice": {()},
             "pending_spell_copy": {()},
-            "pending_effect": {()},
+            # (k) Rust's engine resolves an effect while triggers wait
+            # (Brainstorm's put-back beside a drawn card's miracle trigger,
+            # Flash's choice beside the entering creature's triggers) and the
+            # native encoder encodes it; V7 permits the effect alone
+            # (mtg-kernel/mtg-kernel#1111).
+            "pending_effect": {(), ("pending_triggers",)},
             "pending_triggers": {()},
         }
         if tuple(extras) not in allowed_extras[stage]:

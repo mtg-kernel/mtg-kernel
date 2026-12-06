@@ -247,7 +247,12 @@ FULL_PR = {(job, "pr") for job in RUST_SET | PYTHON_SET}
 NAMES_VIEWER_PATHS = {".github/workflows/viewer.yml", ".github/workflows/ci.yml", "tools/ci/ci_scope.py",
                       "tools/ci/tests/test_ci_scope.py", "tools/ci/tests/test_draft_light.py",
                       "python/tools/limited_call_session_v8.py", "python/tools/limited_end_turn_session_v9.py",
-                      "python/tools/limited_genesis_wave_session_v10.py"}
+                      "python/tools/limited_genesis_wave_session_v10.py",
+                      # The Pages builder: it reads viewer/ (demo-release.json, public/demo, the npm build, dist).
+                      # ci.yml skips its Rust and Python jobs for viewer-only changes, so no ci.yml job may run it;
+                      # viewer.yml's verify job, which runs on every viewer-scope path, covers the site build. A
+                      # stronger automated check (that ci.yml never runs it) would need a YAML parser; left out.
+                      "web/engine/assemble_pages.py"}
 
 
 def relevant(path):

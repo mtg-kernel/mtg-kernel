@@ -1086,7 +1086,8 @@ fn m5_manifest_with(
     q8: Value,
     sizing: Value,
 ) -> String {
-    let mut manifest = "# M5 manifest\n\n".to_owned();
+    // Refinement 3: canonical entries only, no prose.
+    let mut manifest = String::new();
     append_entry(
         &mut manifest,
         1,
@@ -1100,7 +1101,7 @@ fn m5_manifest_with(
         "m5_build",
         json!({"build_record_sha256":record,
             "platform":format!("{}-{}", env::consts::ARCH, env::consts::OS),
-            "files":{"build-record.json":record}}),
+            "files":{"build_record":record}}),
     );
     let mut entry = json!({"census":spec["baseline"]["pin"],"scope":"drafted","drafted_blocks":15,
         "drafted_games":200004,"accepted":true});
@@ -1133,7 +1134,11 @@ fn m5_use_manifest(root: &Path, spec: &mut Value, manifest: &str) {
 /// The b1 plan error for `spec`, or None when admitted.
 fn m5_b1_config_error(root: &Path, spec: &Value) -> Option<String> {
     let inputs: m5::M5Inputs = serde_json::from_value(spec.clone()).unwrap();
-    let admitted = m5::admit(&inputs).unwrap();
+    // Strict entry schemas and bound notes are checked at admission.
+    let admitted = match m5::admit(&inputs) {
+        Ok(admitted) => admitted,
+        Err(error) => return Some(error.to_string()),
+    };
     m5::config(
         &m5_args(root, "m5-prepare", "b1"),
         &inputs,
@@ -1185,6 +1190,7 @@ fn m5_genesis(args: &Args, spec: &Value) -> String {
         fence: &inputs_pinned(spec, "fence"),
         read_plan: &inputs_pinned(spec, "read_plan"),
         card_index_sha256: spec["card_index_sha256"].as_str().unwrap(),
+        host: None,
     }
     .load()
     .unwrap()
@@ -1225,8 +1231,55 @@ fn m5_fixture(root: &Path) -> (Args, Value) {
     (args, spec)
 }
 
+/// Refinement 6: an M5 launch that is refused writes nothing. Every failing
+/// `m5_launch` asserts that the whole lineage root, host records included, is
+/// byte-identical afterwards (the lineage lock file aside).
 fn m5_launch(args: &Args, spec: &Value) -> ResultBox<Vec<Value>> {
     fs::write(&args.inputs, spec.to_string())?;
+    let lineage = mtg_kernel::cube_training_driver_v1::m5_run_phase(&args.run)
+        .map_or(1, |(_, lineage)| lineage);
+    let before = m5_snapshot(&args.root, lineage);
+    let result = m5_launch_unchecked(args);
+    if let Err(error) = &result {
+        assert_eq!(
+            m5_snapshot(&args.root, lineage),
+            before,
+            "a refused launch changed the lineage root: {error}"
+        );
+    }
+    result
+}
+
+/// The lineage root, without the exact lock file of the active lineage
+/// (refinement 8: nothing else is excluded).
+fn m5_snapshot(root: &Path, lineage: u64) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+    let lock = m5::lineage_lock_path(root, lineage);
+    let lock = lock.file_name().unwrap().to_string_lossy().into_owned();
+    let mut tree = m5_tree(root);
+    tree.remove(&lock);
+    tree
+}
+
+/// Runs a refusal of lineage 1 that does not go through `m5_launch` and
+/// asserts the root is byte-identical afterwards (every refusal test).
+fn m5_unchanged<T>(root: &Path, refuse: impl FnOnce() -> T) -> T {
+    let before = m5_snapshot(root, 1);
+    let result = refuse();
+    assert_eq!(
+        m5_snapshot(root, 1),
+        before,
+        "a refusal changed the lineage root"
+    );
+    result
+}
+
+/// A launch whose run may fail after writing (a run, not a refusal).
+fn m5_launch_writes(args: &Args, spec: &Value) -> ResultBox<Vec<Value>> {
+    fs::write(&args.inputs, spec.to_string())?;
+    m5_launch_unchecked(args)
+}
+
+fn m5_launch_unchecked(args: &Args) -> ResultBox<Vec<Value>> {
     let mut receipts = Vec::new();
     m5::launch(args, &Fixture, |receipt| {
         receipts.push(receipt);
@@ -1409,7 +1462,7 @@ fn m5_prepare_refuses_a_wrong_prefix_host_or_override() {
         .unwrap_err()
         .to_string()
         .contains("exact manifest prefix"));
-    // Ruling 3: only a resume entry may name a host, and INPUTS.json names none.
+    // Ruling 3: no manifest entry names a host, and INPUTS.json names none.
     let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
     let pinned_host = m5_manifest_with(
         &spec,
@@ -1423,7 +1476,7 @@ fn m5_prepare_refuses_a_wrong_prefix_host_or_override() {
     assert!(m5_launch(&args, &hosted)
         .unwrap_err()
         .to_string()
-        .contains("only a resume entry may name a host"));
+        .contains("no M5-MANIFEST.md entry may name a host"));
     let mut named_host = spec.clone();
     named_host["host"] = json!(m5::machine_host().unwrap());
     assert!(m5_launch(&args, &named_host).is_err());
@@ -1534,7 +1587,7 @@ fn m5_smoke_weights_never_seed_an_m5_restart_lineage() {
     // or its trained final checkpoint, cannot seed lineage 2.
     let note = write_pin(
         &root.0,
-        "RESTART-NOTE-2.md",
+        "entry-6.note.md",
         b"Restart lineage 2.\n\nResearch lead, fixture restart\n",
     );
     for (name, needle) in [
@@ -1562,7 +1615,7 @@ fn m5_smoke_weights_never_seed_an_m5_restart_lineage() {
             6,
             "restart",
             json!({"lineage":2,"signature_line":"Research lead, fixture restart",
-                "note_path":"RESTART-NOTE-2.md","note_sha256":note["sha256"],
+                "note_path":"entry-6.note.md","note_sha256":note["sha256"],
                 "initial_state_sha256":state,"initial_checkpoint_sha256":checkpoint_pin["sha256"]}),
         );
         m5_use_manifest(&root.0, &mut restart, &manifest);
@@ -1707,12 +1760,12 @@ fn m5_restart_and_sign_off_lines_must_match_their_signed_note() {
     let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
     let note = write_pin(
         &root.0,
-        "RESTART-NOTE.md",
+        "entry-6.note.md",
         b"Restart lineage 2.\n\nResearch lead, fixture restart\n",
     );
     let restart_with = |fields: Value| {
         let mut entry = json!({"lineage":2,"signature_line":"Research lead, fixture restart",
-            "note_path":"RESTART-NOTE.md","note_sha256":note["sha256"],"initial_state_sha256":state});
+            "note_path":"entry-6.note.md","note_sha256":note["sha256"],"initial_state_sha256":state});
         for (key, value) in fields.as_object().unwrap() {
             entry[key] = value.clone();
         }
@@ -1730,7 +1783,10 @@ fn m5_restart_and_sign_off_lines_must_match_their_signed_note() {
     };
     let config_error = |restart: &Value| {
         let inputs: m5::M5Inputs = serde_json::from_value(restart.clone()).unwrap();
-        let admitted = m5::admit(&inputs).unwrap();
+        let admitted = match m5::admit(&inputs) {
+            Ok(admitted) => admitted,
+            Err(error) => return Some(error.to_string()),
+        };
         let args = m5_args(&root.0, "m5-prepare", "b2");
         m5::config(&args, &inputs, &admitted, "b2", OpenIntent::PrepareFresh)
             .err()
@@ -1791,14 +1847,18 @@ fn m5_q8_flags_must_be_typed_and_match_the_evidence_and_marks() {
         .as_object_mut()
         .unwrap()
         .remove("requires_halt_authorization");
-    assert!(error_for(missing, json!({}))
-        .unwrap()
-        .contains("invalid Q8 record"));
+    let error = error_for(missing, json!({})).unwrap();
+    assert!(
+        error.contains("invalid Q8 record") || error.contains("invalid M5 manifest entry"),
+        "{error}"
+    );
     let mut mistyped = q8.clone();
     mistyped["requires_spread_sign_off"] = json!("false");
-    assert!(error_for(mistyped, json!({}))
-        .unwrap()
-        .contains("invalid Q8 record"));
+    let error = error_for(mistyped, json!({})).unwrap();
+    assert!(
+        error.contains("invalid Q8 record") || error.contains("invalid M5 manifest entry"),
+        "{error}"
+    );
     // 52 of 1,024 halts is above 5%: the flag must say so, and the lead must sign.
     let mut unflagged = q8.clone();
     unflagged["halt_share"] = json!("13/256");
@@ -1812,11 +1872,11 @@ fn m5_q8_flags_must_be_typed_and_match_the_evidence_and_marks() {
         .contains("lead_authorization"));
     let note = write_pin(
         &root.0,
-        "Q8-NOTE.md",
+        "entry-5.note.md",
         b"Q8 launch decision.\nResearch lead, proceed with the signed Q8 values\n",
     );
     let signed = json!({"lead_authorization":"Research lead, proceed with the signed Q8 values",
-        "note_path":"Q8-NOTE.md","note_sha256":note["sha256"]});
+        "note_path":"entry-5.note.md","note_sha256":note["sha256"]});
     assert_eq!(error_for(flagged, signed), None);
     // An undefined spread must carry the sign-off flag.
     let mut undefined = q8.clone();
@@ -1840,13 +1900,13 @@ fn m5_signature_fragments_and_pending_lines_never_authorize() {
     let (_, spec) = m5_fixture(&root.0);
     let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
     let error_for = |line: &str, note: &[u8]| {
-        let note = write_pin(&root.0, "SIGNER-NOTE.md", note);
+        let note = write_pin(&root.0, "entry-6.note.md", note);
         let mut manifest = m5_manifest(&spec, json!({}), &state);
         append_entry(
             &mut manifest,
             6,
             "restart",
-            json!({"lineage":2,"signature_line":line,"note_path":"SIGNER-NOTE.md",
+            json!({"lineage":2,"signature_line":line,"note_path":"entry-6.note.md",
                 "note_sha256":note["sha256"],"initial_state_sha256":state}),
         );
         let mut restart = spec.clone();
@@ -1895,51 +1955,47 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
     let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
     let note = write_pin(
         &root.0,
-        "RESTART-NOTE-3.md",
+        "entry-6.note.md",
         b"Research lead, fixture restart\n",
     );
-    let admitted_for = |extra: Value| {
+    // A present but malformed checkpoint pin is refused, never fresh genesis.
+    // A wrong JSON type is refused by the entry's strict schema at admission, a
+    // null by canonical rendering, and a malformed string by the lineage plan.
+    for pin in [json!(5), json!(null), json!("not-a-sha256")] {
         let mut entry = json!({"lineage":2,"signature_line":"Research lead, fixture restart",
-            "note_path":"RESTART-NOTE-3.md","note_sha256":note["sha256"],
-            "initial_state_sha256":state});
-        for (key, value) in extra.as_object().unwrap() {
-            entry[key] = value.clone();
-        }
-        let manifest = m5_manifest_with(
-            &spec,
-            json!({}),
-            &state,
-            serde_json::from_str(M5_Q8_S_0_09).unwrap(),
-            json!({}),
-        );
-        let mut manifest = manifest;
+            "note_path":"entry-6.note.md","note_sha256":note["sha256"],
+            "initial_state_sha256":state,"initial_checkpoint_sha256":pin});
+        entry["lineage"] = json!(2);
+        let mut manifest = m5_manifest(&spec, json!({}), &state);
         append_entry(&mut manifest, 6, "restart", entry);
         let mut restart = spec.clone();
         m5_use_manifest(&root.0, &mut restart, &manifest);
         let inputs: m5::M5Inputs = serde_json::from_value(restart).unwrap();
-        let admitted = m5::admit(&inputs).unwrap();
-        (inputs, admitted)
-    };
-    // A present but malformed checkpoint pin is refused, never fresh genesis.
-    for pin in [json!(5), json!(null), json!("not-a-sha256")] {
-        let (inputs, admitted) = admitted_for(json!({"initial_checkpoint_sha256":pin}));
-        let error = m5::config(
-            &m5_args(&root.0, "m5-prepare", "b2"),
-            &inputs,
-            &admitted,
-            "b2",
-            OpenIntent::PrepareFresh,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("not a sha256"), "{pin}: {error}");
+        let error = match m5::admit(&inputs) {
+            Err(error) => error.to_string(),
+            Ok(admitted) => m5::config(
+                &m5_args(&root.0, "m5-prepare", "b2"),
+                &inputs,
+                &admitted,
+                "b2",
+                OpenIntent::PrepareFresh,
+            )
+            .unwrap_err()
+            .to_string(),
+        };
+        assert!(
+            error.contains("not a sha256")
+                || error.contains("invalid M5 manifest entry")
+                || error.contains("canonical entries"),
+            "{pin}: {error}"
+        );
     }
     // Ruling 3: a restart entry never names a host, for any lineage, lineage 1
     // included, so no host enters a pinned pre-run entry.
     let machine = m5::machine_host().unwrap();
     let mut entry = json!({"signature_line":"Research lead, fixture restart",
-        "note_path":"RESTART-NOTE-3.md","note_sha256":note["sha256"],
-        "initial_state_sha256":state,"host":machine});
+        "note_path":"entry-6.note.md","note_sha256":note["sha256"],
+        "initial_state_sha256":state,"host":"another-host"});
     for lineage in [1, 2] {
         entry["lineage"] = json!(lineage);
         let mut manifest = m5_manifest(&spec, json!({}), &state);
@@ -1951,101 +2007,123 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
         assert!(
             error
                 .to_string()
-                .contains("only a resume entry may name a host"),
+                .contains("no M5-MANIFEST.md entry may name a host"),
             "lineage {lineage}: {error}"
         );
     }
 
-    // The authorized host is the latest lead-signed resume entry's host, else the
-    // host the lineage's first preparation recorded. Every path checks it.
-    let resume_note = write_pin(
-        &root.0,
-        "RESUME-NOTE.md",
-        b"Research lead, resume on the replacement host\n",
+    // Refinement 3: PR2 refuses any host change. A resume entry carries no host
+    // text; its signed sidecar carries the evidence and names the recorded host.
+    let mut manifest = m5_manifest(&spec, json!({}), &state);
+    append_entry(
+        &mut manifest,
+        6,
+        "resume",
+        json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0}),
     );
-    let signed = json!({"signature_line":"Research lead, resume on the replacement host",
-        "note_path":"RESUME-NOTE.md","note_sha256":resume_note["sha256"]});
-    let with_resume = |host: &str, extra: Value| {
-        let mut entry = json!({"run_id":"m5-train/b1","host_loss_evidence":"fixture host claim",
-            "last_published_update":0,"resume_batch":0,"host":host});
-        for (key, value) in extra.as_object().unwrap() {
-            entry[key] = value.clone();
-        }
-        let mut manifest = m5_manifest(&spec, json!({}), &state);
-        append_entry(&mut manifest, 6, "resume", entry);
-        let mut resume = spec.clone();
-        m5_use_manifest(&root.0, &mut resume, &manifest);
-        let inputs: m5::M5Inputs = serde_json::from_value(resume).unwrap();
+    let mut resume_spec = spec.clone();
+    m5_use_manifest(&root.0, &mut resume_spec, &manifest);
+    let admitted_now = || {
+        let inputs: m5::M5Inputs = serde_json::from_value(resume_spec.clone()).unwrap();
         let admitted = m5::admit(&inputs).unwrap();
         (inputs, admitted)
     };
-    let resume_args = |root: &Path| {
-        Args::parse(&[
-            "m5-run".into(),
-            root.display().to_string(),
-            "b1".into(),
-            root.join("m5-inputs").display().to_string(),
-            "--threads".into(),
-            "1".into(),
-            "--resume-entry".into(),
-            "6".into(),
-            "--records-repository".into(),
-            root.display().to_string(),
-        ])
-        .unwrap()
-    };
-    // A signed entry naming another host makes it authorized: this machine is refused.
-    let (inputs, admitted) = with_resume("replacement-host", signed.clone());
-    assert_eq!(
-        m5::authorized_host(&admitted, &root.0, 1)
-            .unwrap()
-            .as_deref(),
-        Some("replacement-host")
-    );
-    let error = m5::execute(
-        &m5_args(&root.0, "m5-prepare", "b1"),
-        &inputs,
-        admitted,
-        &Fixture,
-        |_| Ok(()),
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("authorized host"), "{error}");
-    assert!(!root.0.join("b1").exists());
-    // A signed entry naming this machine authorizes it; run.json names no host.
-    let (inputs, admitted) = with_resume(&machine, signed.clone());
+    // The first preparation commits this machine as the lineage's host.
+    let plain = root.0.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    let (inputs, admitted) = admitted_now();
     assert!(m5::execute(
-        &m5_args(&root.0, "m5-prepare", "b1"),
+        &m5_args(&plain, "m5-prepare", "b1"),
         &inputs,
         admitted,
         &Fixture,
         |_| Ok(()),
     )
     .unwrap());
-    let run: Value =
-        serde_json::from_slice(&fs::read(root.0.join("b1/run.json")).unwrap()).unwrap();
-    assert!(run.get("host").is_none());
-    assert!(!fs::read_to_string(root.0.join("b1/run.json"))
-        .unwrap()
-        .contains(&machine));
-    // An unsigned resume proof naming a replacement host is refused before the driver.
-    let (inputs, admitted) = with_resume("replacement-host", json!({}));
-    let error = m5::execute(&resume_args(&root.0), &inputs, admitted, &Fixture, |_| {
-        Ok(())
+    assert_eq!(
+        m5::authorized_host(&plain, 1).unwrap().as_deref(),
+        Some(machine.as_str())
+    );
+    assert!(!m5::provisional_host_path(&plain, 1).exists());
+    let resume_args = Args::parse(&[
+        "m5-run".into(),
+        plain.display().to_string(),
+        "b1".into(),
+        plain.join("m5-inputs").display().to_string(),
+        "--threads".into(),
+        "1".into(),
+        "--resume-entry".into(),
+        "6".into(),
+        "--records-repository".into(),
+        plain.display().to_string(),
+    ])
+    .unwrap();
+    let resume_error = || {
+        let (inputs, admitted) = admitted_now();
+        m5_unchanged(&plain, || {
+            m5::execute(&resume_args, &inputs, admitted, &Fixture, |_| Ok(()))
+        })
+        .unwrap_err()
+        .to_string()
+    };
+    // A signed sidecar naming the recorded host passes every host check (and
+    // stops later, at the missing training_run entry).
+    write_host_sidecar(&root.0, 6, &machine, true);
+    let error = resume_error();
+    assert!(error.contains("missing training_run entry"), "{error}");
+    // A signed sidecar naming any other host is refused: no host change in PR2.
+    write_host_sidecar(&root.0, 6, "replacement-host", true);
+    let error = resume_error();
+    assert!(error.contains("refuses any host change"), "{error}");
+    // Unsigned, or absent, the sidecar is refused before the driver.
+    write_host_sidecar(&root.0, 6, &machine, false);
+    assert!(resume_error().contains("signature line"));
+    fs::remove_file(m5::host_sidecar_path(&root.0, 6)).unwrap();
+    assert!(resume_error().contains("needs its signed host sidecar"));
+    // A resume entry that names a host, or carries host-loss text, is refused.
+    for extra in [
+        json!({"host":"another-host"}),
+        json!({"host_loss_evidence":"node-a rebooted"}),
+    ] {
+        let mut entry = json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0});
+        for (key, value) in extra.as_object().unwrap() {
+            entry[key] = value.clone();
+        }
+        let mut hosted = m5_manifest(&spec, json!({}), &state);
+        append_entry(&mut hosted, 6, "resume", entry);
+        let mut hosted_spec = spec.clone();
+        m5_use_manifest(&root.0, &mut hosted_spec, &hosted);
+        let inputs: m5::M5Inputs = serde_json::from_value(hosted_spec).unwrap();
+        let error = m5::admit(&inputs).err().unwrap().to_string();
+        assert!(
+            error.contains("may name a host") || error.contains("no host or free text"),
+            "{extra}: {error}"
+        );
+    }
+    // A lineage committed to another host refuses this machine and creates nothing.
+    let elsewhere = root.0.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    assert_eq!(
+        m5::record_prepare_host(&elsewhere, 1, "another-host").unwrap(),
+        "another-host"
+    );
+    let (inputs, admitted) = admitted_now();
+    let error = m5_unchanged(&elsewhere, || {
+        m5::execute(
+            &m5_args(&elsewhere, "m5-prepare", "b1"),
+            &inputs,
+            admitted,
+            &Fixture,
+            |_| Ok(()),
+        )
     })
     .unwrap_err()
     .to_string();
-    assert!(error.contains("unsigned resume entry"), "{error}");
-    // An unsigned proof on the recorded host passes the host check (and stops later,
-    // at the missing training_run entry).
-    let (inputs, admitted) = with_resume(&machine, json!({}));
-    let error = m5::execute(&resume_args(&root.0), &inputs, admitted, &Fixture, |_| {
-        Ok(())
-    })
-    .unwrap_err()
-    .to_string();
-    assert!(!error.contains("host"), "{error}");
+    // Round 16 finding 1: a lineage committed to another host is a host
+    // change, refused as such (never "clear and rerun" on this machine).
+    assert!(error.contains("refuses any host change"), "{error}");
+    assert!(!error.contains("clear"), "{error}");
+    assert!(!elsewhere.join("b1").exists());
 }
 
 /// `deck_signal_summary.q8_sizing(0.2, observed=1024, halted=0).to_record()`.
@@ -2092,7 +2170,7 @@ fn m5_shakedown_checkpoint_zero_never_seeds_an_m5_lineage() {
     let state = stored["state_sha256"].as_str().unwrap().to_owned();
     let note = write_pin(
         &root.0,
-        "RESTART-NOTE-D8.md",
+        "entry-6.note.md",
         b"Research lead, fixture restart\n",
     );
     let mut manifest = m5_manifest(
@@ -2105,7 +2183,7 @@ fn m5_shakedown_checkpoint_zero_never_seeds_an_m5_lineage() {
         6,
         "restart",
         json!({"lineage":2,"signature_line":"Research lead, fixture restart",
-            "note_path":"RESTART-NOTE-D8.md","note_sha256":note["sha256"],
+            "note_path":"entry-6.note.md","note_sha256":note["sha256"],
             "initial_state_sha256":state,"initial_checkpoint_sha256":checkpoint_pin["sha256"]}),
     );
     let mut restart = spec.clone();
@@ -2125,13 +2203,13 @@ fn m5_pending_is_refused_only_as_a_whole_word() {
     let (_, spec) = m5_fixture(&root.0);
     let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
     let error_for = |line: &str| {
-        let note = write_pin(&root.0, "WORD-NOTE.md", format!("{line}\n").as_bytes());
+        let note = write_pin(&root.0, "entry-6.note.md", format!("{line}\n").as_bytes());
         let mut manifest = m5_manifest(&spec, json!({}), &state);
         append_entry(
             &mut manifest,
             6,
             "restart",
-            json!({"lineage":2,"signature_line":line,"note_path":"WORD-NOTE.md",
+            json!({"lineage":2,"signature_line":line,"note_path":"entry-6.note.md",
                 "note_sha256":note["sha256"],"initial_state_sha256":state}),
         );
         let mut restart = spec.clone();
@@ -2200,14 +2278,2216 @@ fn m5_hostname_is_in_no_pinned_or_hashed_bytes() {
     visit(&root.0.join("b1"), &mut files);
     assert!(files.iter().any(|path| path.ends_with("run.json")));
     for path in files {
-        let bytes = fs::read(&path).unwrap_or_default();
+        // Round 23 (class B): an unreadable artifact fails the test, by path.
+        let bytes = fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         assert!(!contains(&bytes), "{}", path.display());
     }
     let record: Value =
-        serde_json::from_slice(&fs::read(root.0.join("b1/timing/prepare-host.json")).unwrap())
+        serde_json::from_slice(&fs::read(root.0.join("m5-timing/prepare-host-b1.json")).unwrap())
             .unwrap();
     assert_eq!(record["host"], json!(machine));
     assert_eq!(record["run_id"], "m5-train/b1");
+}
+
+#[test]
+fn m5_interrupted_first_preparation_retries_on_any_host() {
+    // Refinement 3: a crash before the commit leaves only a provisional record,
+    // which never binds: a rerun on any host prepares and commits its own host.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let machine = m5::machine_host().unwrap();
+    m5::write_provisional_host(&root.0, 1, "another-host").unwrap();
+    assert!(m5::provisional_host_path(&root.0, 1).is_file());
+    assert_eq!(m5::authorized_host(&root.0, 1).unwrap(), None);
+    let prepared = m5_launch(&args, &spec).unwrap().pop().unwrap();
+    assert_eq!(prepared["status"], "prepared");
+    assert_eq!(
+        m5::authorized_host(&root.0, 1).unwrap().as_deref(),
+        Some(machine.as_str())
+    );
+    assert!(!m5::provisional_host_path(&root.0, 1).exists());
+    // A committed record naming another host binds the lineage to that host.
+    let other = Scratch::new();
+    let (args, spec) = m5_fixture(&other.0);
+    assert_eq!(
+        m5::record_prepare_host(&other.0, 1, "another-host").unwrap(),
+        "another-host"
+    );
+    let error = m5_launch(&args, &spec).unwrap_err().to_string();
+    assert!(error.contains("refuses any host change"), "{error}");
+    assert!(!other.0.join("b1").exists());
+}
+
+#[test]
+fn m5_refused_first_preparation_records_no_host() {
+    // Finding 4: the host record is written only after the read-only checks.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let record = m5::prepare_host_path(&root.0, 1);
+    let mut wrong_prefix = spec.clone();
+    wrong_prefix["manifest_prefix_sha256"] = json!("0".repeat(64));
+    assert!(m5_launch(&args, &wrong_prefix).is_err());
+    assert!(!record.exists());
+    let mut wrong_state = spec.clone();
+    m5_write_manifest(&root.0, &mut wrong_state, json!({}), &"ab".repeat(32));
+    assert!(m5_launch(&args, &wrong_state)
+        .unwrap_err()
+        .to_string()
+        .contains("state sha256 mismatch"));
+    assert!(!record.exists());
+    assert!(!root.0.join("b1").exists());
+    // A link at B1 (here to a missing directory) is refused, typed, by the B1
+    // classifier before anything is written (refinement 6).
+    let b1 = root.0.join("b1");
+    dangling_directory_link(&b1);
+    m5::TEST_MACHINE_HOST.with(|host| *host.borrow_mut() = Some("host-a".to_owned()));
+    let error = m5_launch(&args, &spec).unwrap_err();
+    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::LeadClears);
+    assert!(!record.exists());
+    assert!(!m5::provisional_host_path(&root.0, 1).exists());
+    remove_directory_link(&b1);
+    // A later attempt on another host then prepares and commits that host.
+    m5::TEST_MACHINE_HOST.with(|host| *host.borrow_mut() = Some("host-b".to_owned()));
+    let prepared = m5_launch(&args, &spec).unwrap().pop().unwrap();
+    assert_eq!(prepared["status"], "prepared");
+    let stored: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!(stored["host"], "host-b");
+    m5::TEST_MACHINE_HOST.with(|host| *host.borrow_mut() = None);
+}
+
+#[test]
+fn m5_concurrent_first_preparations_have_one_winner() {
+    // Finding 4: first writer wins; a record is never replaced.
+    for _ in 0..8 {
+        let root = Scratch::new();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = ["host-a", "host-b"]
+            .into_iter()
+            .map(|host| {
+                let (root, barrier) = (root.0.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    (host, m5::record_prepare_host(&root, 1, host).unwrap())
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let winners: Vec<_> = results
+            .iter()
+            .filter(|(host, recorded)| host == recorded)
+            .collect();
+        assert_eq!(winners.len(), 1, "{results:?}");
+        assert!(results.iter().all(|(_, recorded)| recorded == winners[0].0));
+        let stored: Value =
+            serde_json::from_slice(&fs::read(m5::prepare_host_path(&root.0, 1)).unwrap()).unwrap();
+        assert_eq!(stored["host"], json!(winners[0].0));
+    }
+}
+
+/// A signed or unsigned host sidecar for resume entry `seq`, with its note.
+fn write_host_sidecar(manifest_dir: &Path, seq: u64, host: &str, signed: bool) {
+    let line = "Research lead, resume on the recorded host";
+    let note = write_pin(
+        manifest_dir,
+        &format!("resume-{seq}.note.md"),
+        format!("Host claim renewed.\n{line}\n").as_bytes(),
+    );
+    let mut sidecar = json!({"schema":"mtg-kernel-m5-resume-host/v1","entry_seq":seq,
+        "host":host,"host_loss_evidence":"the claim lapsed and was renewed"});
+    if signed {
+        sidecar["signature_line"] = json!(line);
+        sidecar["note_path"] = json!(format!("resume-{seq}.note.md"));
+        sidecar["note_sha256"] = note["sha256"].clone();
+    }
+    fs::write(
+        m5::host_sidecar_path(manifest_dir, seq),
+        sidecar.to_string(),
+    )
+    .unwrap();
+}
+
+/// Makes `link` a directory link to a missing directory, so creating anything
+/// inside it fails while `link` itself reads as absent.
+fn dangling_directory_link(link: &Path) {
+    let target = link.with_extension("missing-target");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, link).unwrap();
+    #[cfg(windows)]
+    {
+        fs::create_dir(&target).unwrap();
+        // cmd reads a forward slash as a switch, so pass backslash paths.
+        let native = |path: &Path| path.to_string_lossy().replace('/', "\\");
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(native(link))
+            .arg(native(&target))
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+        fs::remove_dir(&target).unwrap();
+    }
+    assert!(!link.try_exists().unwrap());
+}
+
+fn remove_directory_link(link: &Path) {
+    #[cfg(unix)]
+    fs::remove_file(link).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(link).unwrap();
+}
+
+#[test]
+fn m5_manifest_with_prose_or_host_filename_is_refused() {
+    // Refinement 3: the pinned bytes are the canonical entries only, and files
+    // are pinned by fixed roles, so no host text can enter them.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let manifest = m5_manifest(&spec, json!({}), &state);
+    let refused = |bytes: String| {
+        let mut altered = spec.clone();
+        m5_use_manifest(&root.0, &mut altered, &bytes);
+        let error = m5_launch(&args, &altered).unwrap_err().to_string();
+        assert!(!root.0.join("b1").exists());
+        error
+    };
+    // Rebuild the same entries with valid prefix digests around added prose.
+    let rebuild = |header: &str, between: &str| {
+        let mut out = header.to_owned();
+        for (index, entry) in shakedown_entry_values(manifest.as_bytes())
+            .unwrap()
+            .into_iter()
+            .enumerate()
+        {
+            if index == 2 {
+                out.push_str(between);
+            }
+            let kind = entry["kind"].as_str().unwrap().to_owned();
+            append_entry(&mut out, index + 1, &kind, entry);
+        }
+        out
+    };
+    assert_eq!(rebuild("", ""), manifest);
+    let error = refused(rebuild("# Moved to node-a\n\n", ""));
+    assert!(error.contains("no prose"), "{error}");
+    let error = refused(rebuild("", "node-a was rebooted\n"));
+    assert!(error.contains("no prose"), "{error}");
+    let mut evidence = manifest.clone();
+    append_entry(
+        &mut evidence,
+        6,
+        "resume",
+        json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0,
+            "files":{"node-a-boot-log.txt":"aa".repeat(32)}}),
+    );
+    let error = refused(evidence);
+    assert!(error.contains("fixed roles"), "{error}");
+    // Untouched, the canonical manifest is admitted.
+    assert!(m5_launch(&args, &spec).is_ok());
+}
+
+#[test]
+fn m5_stage_exclusive_never_truncates_a_leftover_name() {
+    // Finding 5: a staging name left by a crash may be a link to a published
+    // record; staging creates its files exclusively and skips such a name.
+    let root = Scratch::new();
+    let published = root.0.join("record.json");
+    fs::write(&published, b"published").unwrap();
+    let leftover = root.0.join(".stage-leftover.tmp");
+    fs::hard_link(&published, &leftover).unwrap();
+    let staged = m5::stage_exclusive(
+        &root.0,
+        [
+            ".stage-leftover.tmp".to_owned(),
+            ".stage-fresh.tmp".to_owned(),
+        ],
+        b"new",
+    )
+    .unwrap();
+    assert_eq!(staged, root.0.join(".stage-fresh.tmp"));
+    assert_eq!(fs::read(&published).unwrap(), b"published");
+    assert_eq!(fs::read(&staged).unwrap(), b"new");
+}
+
+#[test]
+fn m5_resume_receipts_through_admission_on_two_hosts_match() {
+    // Coverage: two lineages, each first prepared on its own host and resumed
+    // through the launcher's sidecar admission with its own proof. The real
+    // receipts, run.json and manifests are byte-identical; only sidecars differ.
+    let mut results = Vec::new();
+    for host in ["host-a", "host-b"] {
+        m5::TEST_MACHINE_HOST.with(|machine| *machine.borrow_mut() = Some(host.to_owned()));
+        let root = Scratch::new();
+        let (args, mut spec) = m5_fixture(&root.0);
+        let prepared = m5_launch(&args, &spec).unwrap().pop().unwrap();
+        // The records repository: the manifest at its fixed path on the lead branch.
+        let repo = root.0.join("records");
+        fs::create_dir_all(&repo).unwrap();
+        fixture_git(&repo, &["init", "-q", "-b", "lead"]);
+        let relative = "LANES/lead/reviews/cube-briefs-20261122/decl-20261124/d11/M5-MANIFEST.md";
+        let path = repo.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut manifest = fs::read_to_string(spec["manifest"]["path"].as_str().unwrap()).unwrap();
+        append_entry(
+            &mut manifest,
+            6,
+            "training_run",
+            json!({"run_id":"m5-train/b1","tripwire":prepared["tripwire"],
+                "files":{"run.json":prepared["run_json_sha256"]}}),
+        );
+        fs::write(&path, &manifest).unwrap();
+        fixture_git(&repo, &["add", "--", relative]);
+        fixture_git(&repo, &["commit", "-qm", "Pin b1"]);
+        append_entry(
+            &mut manifest,
+            7,
+            "resume",
+            json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0}),
+        );
+        fs::write(&path, &manifest).unwrap();
+        fixture_git(&repo, &["add", "--", relative]);
+        fixture_git(&repo, &["commit", "-qm", "Record the claim renewal"]);
+        write_host_sidecar(path.parent().unwrap(), 7, host, true);
+        spec["manifest"] = pinned(&path);
+        fs::write(root.0.join("b1/runner-active.json"), b"null\n").unwrap();
+        let resume_args = Args::parse(&[
+            "m5-run".into(),
+            root.0.display().to_string(),
+            "b1".into(),
+            root.0.join("m5-inputs").display().to_string(),
+            "--threads".into(),
+            "1".into(),
+            "--resume-entry".into(),
+            "7".into(),
+            "--records-repository".into(),
+            repo.display().to_string(),
+        ])
+        .unwrap();
+        // The receipt is published when the driver opens; the fixture provider then
+        // refuses the checkpoint pilot, which ends the run before any game.
+        let error = m5_launch_writes(&resume_args, &spec)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("D9 adapter"), "{error}");
+        let receipt = fs::read(root.0.join("b1/resumes/entry-00000000000000000007.json")).unwrap();
+        assert!(!String::from_utf8_lossy(&receipt).contains(host));
+        results.push((
+            sha256_hex(&receipt),
+            sha256_hex(&fs::read(root.0.join("b1/run.json")).unwrap()),
+            sha256_hex(manifest.as_bytes()),
+        ));
+    }
+    m5::TEST_MACHINE_HOST.with(|machine| *machine.borrow_mut() = None);
+    assert_eq!(results[0], results[1]);
+}
+
+#[test]
+fn m5_hashed_text_never_names_this_runs_host() {
+    // Refinement 4: entry fields, signature lines and digest-bound notes must not
+    // name this machine or the authorized host; other host names are author text.
+    m5::TEST_MACHINE_HOST.with(|host| *host.borrow_mut() = Some("host-q7".to_owned()));
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let config_error = |line: &str, note_text: &str, note_path: &str| -> Option<String> {
+        let note = write_pin(&root.0, "entry-6.note.md", note_text.as_bytes());
+        let mut manifest = m5_manifest(&spec, json!({}), &state);
+        append_entry(
+            &mut manifest,
+            6,
+            "restart",
+            json!({"lineage":2,"signature_line":line,"note_path":note_path,
+                "note_sha256":note["sha256"],"initial_state_sha256":state}),
+        );
+        let mut restart = spec.clone();
+        m5_use_manifest(&root.0, &mut restart, &manifest);
+        let inputs: m5::M5Inputs = serde_json::from_value(restart).unwrap();
+        let admitted = match m5::admit(&inputs) {
+            Ok(admitted) => admitted,
+            Err(error) => return Some(error.to_string()),
+        };
+        m5::config(
+            &m5_args(&root.0, "m5-prepare", "b2"),
+            &inputs,
+            &admitted,
+            "b2",
+            OpenIntent::PrepareFresh,
+        )
+        .err()
+        .map(|error| error.to_string())
+    };
+    // A signature line naming this machine, in any case, is refused.
+    let line = "Research lead, restart on HOST-Q7";
+    let error = config_error(line, &format!("{line}\n"), "entry-6.note.md").unwrap();
+    assert!(error.contains("names this run's host"), "{error}");
+    // So is a bound note naming it, even when the line does not.
+    let line = "Research lead, fixture restart";
+    let error = config_error(
+        line,
+        &format!("Moved from host-q7.\n{line}\n"),
+        "entry-6.note.md",
+    )
+    .unwrap();
+    assert!(error.contains("names this run's host"), "{error}");
+    // Other host names in author text are accepted.
+    let line = "Research lead, restart after node-z failed";
+    assert_eq!(
+        config_error(
+            line,
+            &format!("node-z lost power.\n{line}\n"),
+            "entry-6.note.md"
+        ),
+        None
+    );
+    // A note under a free file name is refused.
+    let error = config_error(line, &format!("{line}\n"), "restart-notes.md").unwrap();
+    assert!(error.contains("must name its note"), "{error}");
+    // The authorized host's name is refused as well.
+    assert_eq!(
+        m5::record_prepare_host(&root.0, 2, "host-r9").unwrap(),
+        "host-r9"
+    );
+    let line = "Research lead, restart on host-r9";
+    let error = config_error(line, &format!("{line}\n"), "entry-6.note.md").unwrap();
+    assert!(error.contains("names this run's host"), "{error}");
+    m5::TEST_MACHINE_HOST.with(|host| *host.borrow_mut() = None);
+}
+
+/// The fixture manifest rebuilt entry by entry with valid prefix digests, with
+/// `change` applied to entry `target` (1-based) first.
+fn m5_rebuilt(manifest: &str, target: usize, change: impl Fn(&mut Value)) -> String {
+    let mut out = String::new();
+    for (index, mut entry) in shakedown_entry_values(manifest.as_bytes())
+        .unwrap()
+        .into_iter()
+        .enumerate()
+    {
+        if index + 1 == target {
+            change(&mut entry);
+        }
+        let kind = entry["kind"].as_str().unwrap().to_owned();
+        append_entry(&mut out, index + 1, &kind, entry);
+    }
+    out
+}
+
+#[test]
+fn m5_unknown_entry_fields_are_refused_for_every_kind() {
+    // Class 4: every entry decodes with its kind's deny_unknown_fields schema,
+    // and only known fields are rendered, so an extra field anywhere is refused.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let mut manifest = m5_manifest(&spec, json!({}), &state);
+    let note = write_pin(
+        &root.0,
+        "entry-6.note.md",
+        b"Research lead, fixture restart\n",
+    );
+    append_entry(
+        &mut manifest,
+        6,
+        "restart",
+        json!({"lineage":2,"signature_line":"Research lead, fixture restart",
+            "note_path":"entry-6.note.md","note_sha256":note["sha256"],"initial_state_sha256":state}),
+    );
+    append_entry(
+        &mut manifest,
+        7,
+        "resume",
+        json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0}),
+    );
+    let mut clean = spec.clone();
+    m5_use_manifest(&root.0, &mut clean, &manifest);
+    assert!(m5::admit(&serde_json::from_value(clean).unwrap()).is_ok());
+    for (target, kind) in (1..=7).zip([
+        "d11_signed",
+        "m5_build",
+        "m5_census",
+        "m5_pilot",
+        "m5_sizing",
+        "restart",
+        "resume",
+    ]) {
+        let altered = m5_rebuilt(&manifest, target, |entry| {
+            entry["comment"] = json!("moved from node-a");
+        });
+        let error =
+            mtg_kernel::cube_training_driver_v1::verify_m5_manifest_bytes(altered.as_bytes())
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("unknown field"), "{kind}: {error}");
+        let mut spec_altered = spec.clone();
+        m5_use_manifest(&root.0, &mut spec_altered, &altered);
+        assert!(m5_launch(&args, &spec_altered).is_err(), "{kind}");
+    }
+    // A nested schema too: an extra field inside the sizing entry's Q8 record.
+    let altered = m5_rebuilt(&manifest, 5, |entry| {
+        entry["q8"]["note"] = json!("x");
+    });
+    assert!(
+        mtg_kernel::cube_training_driver_v1::verify_m5_manifest_bytes(altered.as_bytes()).is_err()
+    );
+    assert!(!root.0.join("b1").exists());
+}
+
+#[test]
+fn m5_bound_notes_are_read_once_and_must_match_their_digest() {
+    // Class 1: every note a hashed entry binds, selected lineage or not, is read
+    // once, digest-checked and host-scanned at admission; absent or mismatched
+    // notes are refused.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let with_restart = |lineage: u64, note_sha256: &Value| {
+        let mut manifest = m5_manifest(&spec, json!({}), &state);
+        append_entry(
+            &mut manifest,
+            6,
+            "restart",
+            json!({"lineage":lineage,"signature_line":"Research lead, fixture restart",
+                "note_path":"entry-6.note.md","note_sha256":note_sha256,
+                "initial_state_sha256":state}),
+        );
+        let mut restart = spec.clone();
+        m5_use_manifest(&root.0, &mut restart, &manifest);
+        restart
+    };
+    // Lineage 3 is not the one being prepared, yet its note is still checked.
+    let pinned_note = json!(sha256_hex(b"Research lead, fixture restart\n"));
+    let absent = m5_launch(&args, &with_restart(3, &pinned_note))
+        .unwrap_err()
+        .to_string();
+    assert!(absent.contains("is absent"), "{absent}");
+    // A clean substitute under the fixed name does not match the pinned digest.
+    write_pin(&root.0, "entry-6.note.md", b"Research lead, substitute\n");
+    let mismatched = m5_launch(&args, &with_restart(3, &pinned_note))
+        .unwrap_err()
+        .to_string();
+    assert!(mismatched.contains("sha256 differs"), "{mismatched}");
+    assert!(!root.0.join("b1").exists());
+    // The matching note is admitted, and b1 prepares.
+    write_pin(
+        &root.0,
+        "entry-6.note.md",
+        b"Research lead, fixture restart\n",
+    );
+    let prepared = m5_launch(&args, &with_restart(3, &pinned_note)).unwrap();
+    assert_eq!(prepared.last().unwrap()["status"], "prepared");
+}
+
+#[test]
+fn m5_author_strings_naming_this_host_are_refused_before_any_write() {
+    // Class 2: the build profile reaches run.json, so it takes a closed format,
+    // and every pinned input is scanned for this machine's name on its one read.
+    m5::TEST_MACHINE_HOST.with(|host| *host.borrow_mut() = Some("host-q7".to_owned()));
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let with_profile = |profile: &str| {
+        let mut build: Value = serde_json::from_slice(
+            &fs::read(spec["build_record"]["path"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        build["profile"] = json!(profile);
+        let mut altered = spec.clone();
+        altered["build_record"] = write_pin(
+            &root.0,
+            &format!("build-record-{}.json", sha256_hex(profile.as_bytes())),
+            build.to_string().as_bytes(),
+        );
+        let manifest = m5_manifest(&altered, json!({}), &state);
+        m5_use_manifest(&root.0, &mut altered, &manifest);
+        m5_launch(&args, &altered).unwrap_err().to_string()
+    };
+    let error = with_profile("release-HOST-Q7");
+    assert!(error.contains("names this run's host"), "{error}");
+    let error = with_profile("release profile/2");
+    assert!(error.contains("build profile"), "{error}");
+    // A census authorization naming this machine is refused too.
+    let mut census = spec.clone();
+    fs::write(
+        census["baseline"]["authorization"].as_str().unwrap(),
+        b"Research lead, authorized on host-q7",
+    )
+    .unwrap();
+    let authorization = pinned(&PathBuf::from(
+        census["baseline"]["authorization"].as_str().unwrap(),
+    ));
+    census["baseline"]["pin"]["authorization_sha256"] = authorization["sha256"].clone();
+    let manifest = m5_manifest(&census, json!({}), &state);
+    m5_use_manifest(&root.0, &mut census, &manifest);
+    let error = m5_launch(&args, &census).unwrap_err().to_string();
+    assert!(
+        error.contains("names this run's host") || error.contains("authorization"),
+        "{error}"
+    );
+    assert!(!root.0.join("b1").exists());
+    m5::TEST_MACHINE_HOST.with(|host| *host.borrow_mut() = None);
+}
+
+fn m5_set_host(host: Option<&str>) {
+    m5::TEST_MACHINE_HOST.with(|machine| *machine.borrow_mut() = host.map(str::to_owned));
+}
+
+/// Removes everything in `b1` except what the driver writes before run.json.
+fn m5_keep_pre_run_json_files(b1: &Path) {
+    for entry in fs::read_dir(b1).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !matches!(name.as_str(), "runner.lock" | "pending" | "updates") {
+            if path.is_dir() {
+                fs::remove_dir_all(&path).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+}
+
+/// Every file under `dir` with its bytes, every directory, and every link (by
+/// its target, not followed), by relative path.
+fn m5_tree(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+    let mut tree = std::collections::BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let name = path
+                .strip_prefix(dir)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let kind = entry.file_type().unwrap();
+            if kind.is_symlink() {
+                let target = fs::read_link(&path).unwrap_or_default();
+                tree.insert(
+                    name,
+                    Some(format!("link:{}", target.display()).into_bytes()),
+                );
+            } else if kind.is_dir() {
+                tree.insert(name, None);
+                stack.push(path);
+            } else {
+                tree.insert(name, Some(fs::read(&path).unwrap()));
+            }
+        }
+    }
+    tree
+}
+
+fn m5_refusal(error: &(dyn std::error::Error + 'static)) -> (m5::Recovery, Option<String>) {
+    let typed = error
+        .downcast_ref::<m5::InterruptedPreparation>()
+        .unwrap_or_else(|| panic!("a typed refusal, not: {error}"));
+    (typed.recovery, typed.host.clone())
+}
+
+#[test]
+fn m5_first_preparation_states_follow_the_table() {
+    // Refinement 7: B1 preparation starts only from an empty lineage. A crash
+    // after any write that left b1 (partial, published, with a runner marker,
+    // or committed) is refused, typed, on every host, and nothing changes; the
+    // lead's recovery (clear b1 and the host records, rerun) reproduces the
+    // same receipt. A lock or a provisional record alone never binds.
+    use m5::Recovery::{AuthorizedElsewhere, LeadClears};
+    for step in [
+        "lock",
+        "provisional",
+        "runner.lock",
+        "run.json",
+        "runner marker",
+        "driver closed",
+        "host commit",
+    ] {
+        let root = Scratch::new();
+        let (args, spec) = m5_fixture(&root.0);
+        m5_set_host(Some("host-a"));
+        let first = m5_launch(&args, &spec).unwrap().pop().unwrap();
+        let b1 = root.0.join("b1");
+        let committed = m5::prepare_host_path(&root.0, 1);
+        let provisional = m5::provisional_host_path(&root.0, 1);
+        let uncommit = || fs::rename(&committed, &provisional).unwrap();
+        // Rewind the disk to a crash right after `step`.
+        match step {
+            "lock" => {
+                fs::remove_dir_all(&b1).unwrap();
+                fs::remove_file(&committed).unwrap();
+            }
+            "provisional" => {
+                fs::remove_dir_all(&b1).unwrap();
+                uncommit();
+            }
+            "runner.lock" => {
+                uncommit();
+                m5_keep_pre_run_json_files(&b1);
+            }
+            "run.json" => {
+                uncommit();
+                fs::remove_dir_all(b1.join("initial")).unwrap();
+            }
+            "runner marker" => {
+                uncommit();
+                fs::write(b1.join("runner-active.json"), b"null\n").unwrap();
+            }
+            "driver closed" => uncommit(),
+            _ => {}
+        }
+        if matches!(step, "lock" | "provisional") {
+            // Nothing binds: another host prepares, discarding the provisional record.
+            m5_set_host(Some("host-b"));
+            let again = m5_launch(&args, &spec).unwrap().pop().unwrap();
+            assert_eq!(again["run_json_sha256"], first["run_json_sha256"], "{step}");
+            assert_eq!(
+                m5::authorized_host(&root.0, 1).unwrap().as_deref(),
+                Some("host-b")
+            );
+            assert!(!provisional.exists(), "{step}");
+            continue;
+        }
+        // Refused on every host, every time, with the root unchanged (m5_launch
+        // asserts it). Once host-a's record is committed, host-b is refused as
+        // a host change and never told to clear, which would rebind the lineage
+        // (round 16 finding 1).
+        let committed_step = step == "host commit";
+        for host in ["host-a", "host-b", "host-a"] {
+            m5_set_host(Some(host));
+            let error = m5_launch(&args, &spec).unwrap_err();
+            let expected = if committed_step && host == "host-b" {
+                AuthorizedElsewhere
+            } else {
+                LeadClears
+            };
+            assert_eq!(
+                m5_refusal(error.as_ref()),
+                (expected, Some("host-a".to_owned())),
+                "{step} on {host}"
+            );
+            let advice = error.to_string();
+            if expected == AuthorizedElsewhere {
+                assert!(
+                    advice.contains("refuses any host change"),
+                    "{step}: {advice}"
+                );
+                assert!(!advice.contains("clear"), "{step}: {advice}");
+            } else {
+                assert!(
+                    advice.contains("have the lead clear b1 and B1's host records"),
+                    "{step}: {advice}"
+                );
+            }
+        }
+        // Follow host-b's advice. On the committed lineage it names no clearing,
+        // so a rerun on host-b stays a refused host change, and only the lead on
+        // host-a recovers. Uncommitted, host-b's advice (clear b1 and B1's host
+        // records, rerun) prepares on host-b: that lineage never bound.
+        let rerun_host = if committed_step {
+            m5_set_host(Some("host-b"));
+            let error = m5_launch(&args, &spec).unwrap_err();
+            assert_eq!(m5_refusal(error.as_ref()).0, AuthorizedElsewhere, "{step}");
+            "host-a"
+        } else {
+            "host-b"
+        };
+        fs::remove_dir_all(&b1).unwrap();
+        for record in [&committed, &provisional] {
+            if record.exists() {
+                fs::remove_file(record).unwrap();
+            }
+        }
+        m5_set_host(Some(rerun_host));
+        let again = m5_launch(&args, &spec).unwrap().pop().unwrap();
+        assert_eq!(
+            m5::authorized_host(&root.0, 1).unwrap().as_deref(),
+            Some(rerun_host),
+            "{step}"
+        );
+        for key in [
+            "run_json_sha256",
+            "checkpoint_state_sha256",
+            "prefix_sha256",
+        ] {
+            assert_eq!(again[key], first[key], "{step} {key}");
+        }
+    }
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_lineage_lock_comes_first_and_a_racer_never_takes_the_record() {
+    // Round 9 finding 1: B cannot validate while A holds the lineage lock; after
+    // A publishes B1 and crashes before its commit, B refuses, typed, and never
+    // replaces A's record.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    m5_launch(&args, &spec).unwrap();
+    let committed = m5::prepare_host_path(&root.0, 1);
+    let provisional = m5::provisional_host_path(&root.0, 1);
+    fs::rename(&committed, &provisional).unwrap();
+    let recorded = fs::read(&provisional).unwrap();
+
+    let held = m5::lock_preparation(&root.0, 1).unwrap();
+    m5_set_host(Some("host-b"));
+    let error = m5_launch(&args, &spec).unwrap_err().to_string();
+    assert!(error.contains("another launch of this lineage"), "{error}");
+    drop(held);
+
+    let error = m5_launch(&args, &spec).unwrap_err();
+    assert_eq!(
+        m5_refusal(error.as_ref()),
+        (m5::Recovery::LeadClears, Some("host-a".to_owned()))
+    );
+    assert_eq!(fs::read(&provisional).unwrap(), recorded);
+    assert!(!committed.exists());
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_recovery_never_deletes_what_b1_holds() {
+    // Round 10 finding 1: settlement never deletes B1. Anything at b1 is
+    // refused, typed, for a B1 preparation and for K1 alike, and left exactly
+    // as it was.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let b1 = root.0.join("b1");
+    fs::create_dir_all(&b1).unwrap();
+    fs::write(b1.join("notes.txt"), b"lead notes").unwrap();
+    let k1 = m5_args(&root.0, "m5-prepare", "k1");
+    for args in [&args, &k1, &args] {
+        let error = m5_launch(args, &spec).unwrap_err();
+        assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::LeadClears);
+        assert!(error.to_string().contains("b1 already exists"), "{error}");
+        assert_eq!(fs::read(b1.join("notes.txt")).unwrap(), b"lead notes");
+    }
+    assert!(!m5::provisional_host_path(&root.0, 1).exists());
+    assert!(!m5::prepare_host_path(&root.0, 1).exists());
+}
+
+#[test]
+fn m5_runner_markers_survive_and_refusals_come_before_writes() {
+    // Round 10 finding 2 under refinement 7: a prepare on a prepared lineage,
+    // with or without a runner marker and with either manifest, is refused,
+    // typed, before any write; the marker and the records stay.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let prepared = m5_launch(&args, &spec).unwrap().pop().unwrap();
+    let marker = root.0.join("b1/runner-active.json");
+    fs::write(&marker, b"null\n").unwrap();
+    let mut training = spec.clone();
+    let mut manifest = fs::read_to_string(spec["manifest"]["path"].as_str().unwrap()).unwrap();
+    append_entry(
+        &mut manifest,
+        6,
+        "training_run",
+        json!({"run_id":"m5-train/b1","tripwire":prepared["tripwire"],
+            "files":{"run.json":prepared["run_json_sha256"]}}),
+    );
+    m5_use_manifest(&root.0, &mut training, &manifest);
+    training["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    for inputs in [&training, &spec] {
+        let error = m5_launch(&args, inputs).unwrap_err();
+        assert_eq!(
+            m5_refusal(error.as_ref()),
+            (m5::Recovery::LeadClears, Some("host-a".to_owned()))
+        );
+        assert!(error.to_string().contains("already prepared"), "{error}");
+        assert!(marker.is_file());
+    }
+}
+
+#[test]
+fn m5_duplicate_json_members_are_refused_and_raw_text_is_scanned() {
+    // Round 10 finding 3: a later duplicate member cannot hide an earlier value.
+    m5_set_host(Some("host-q7"));
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let with_authorization = |bytes: &[u8]| {
+        let mut census = spec.clone();
+        let path = PathBuf::from(census["baseline"]["authorization"].as_str().unwrap());
+        fs::write(&path, bytes).unwrap();
+        census["baseline"]["pin"]["authorization_sha256"] = pinned(&path)["sha256"].clone();
+        let manifest = m5_manifest(&census, json!({}), &state);
+        m5_use_manifest(&root.0, &mut census, &manifest);
+        m5_launch(&args, &census).unwrap_err().to_string()
+    };
+    // Only the raw-text scan sees "host-q7": a decode would keep "ok".
+    let error = with_authorization(br#"{"memo":"host-q7","memo":"ok"}"#);
+    assert!(error.contains("names this run's host"), "{error}");
+    let error = with_authorization(br#"{"memo":"a","memo":"b"}"#);
+    assert!(error.contains("duplicate JSON member"), "{error}");
+    // The inputs file itself refuses duplicates.
+    let text = spec.to_string();
+    let doubled = text.replacen('{', r#"{"card_index_sha256":"x","#, 1);
+    fs::write(&args.inputs, doubled).unwrap();
+    let mut receipts = Vec::new();
+    let error = m5_unchanged(&root.0, || {
+        m5::launch(&args, &Fixture, |receipt| {
+            receipts.push(receipt);
+            Ok(())
+        })
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("duplicate JSON member"), "{error}");
+    assert!(!root.0.join("b1").exists());
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_each_file_has_one_digest_and_every_role_an_input() {
+    // Round 10 finding 4: P1's config is bound only by config_sha256, D11's
+    // documents have no input and so no role, and the build entry's files map
+    // repeats build_record_sha256 exactly.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let manifest = m5_manifest(&spec, json!({}), &state);
+    let verify = |text: &str| {
+        mtg_kernel::cube_training_driver_v1::verify_m5_manifest_bytes(text.as_bytes())
+            .err()
+            .map(|error| error.to_string())
+    };
+    assert_eq!(verify(&manifest), None);
+    let other = "ab".repeat(32);
+    let pilot = m5_rebuilt(&manifest, 4, |entry| {
+        entry["files"] = json!({"pilot_config": other});
+    });
+    assert!(verify(&pilot).unwrap().contains("fixed roles"));
+    for role in ["d11", "m4_interfaces"] {
+        let d11 = m5_rebuilt(&manifest, 1, |entry| {
+            entry["files"] = json!({role: other});
+        });
+        assert!(verify(&d11).unwrap().contains("fixed roles"), "{role}");
+    }
+    let build = m5_rebuilt(&manifest, 2, |entry| {
+        entry["files"] = json!({"build_record": other});
+    });
+    assert!(verify(&build).unwrap().contains("pins its record once"));
+    let missing = m5_rebuilt(&manifest, 2, |entry| {
+        entry["files"] = json!({});
+    });
+    assert!(verify(&missing).unwrap().contains("pins its record once"));
+}
+
+#[test]
+fn m5_decoded_escapes_cannot_hide_this_host() {
+    // Finding 2: checks run on decoded values, so "release-\u0068ost-q7" in the
+    // build record's JSON is the host name host-q7.
+    m5_set_host(Some("host-q7"));
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let text = fs::read_to_string(spec["build_record"]["path"].as_str().unwrap()).unwrap();
+    let escaped = text.replace(r#""profile":"test""#, r#""profile":"release-\u0068ost-q7""#);
+    assert_ne!(escaped, text);
+    assert!(!escaped.contains("host-q7"));
+    let mut altered = spec.clone();
+    altered["build_record"] = write_pin(&root.0, "build-record-escaped.json", escaped.as_bytes());
+    let manifest = m5_manifest(&altered, json!({}), &state);
+    m5_use_manifest(&root.0, &mut altered, &manifest);
+    let error = m5_launch(&args, &altered).unwrap_err().to_string();
+    assert!(error.contains("names this run's host"), "{error}");
+    assert!(!root.0.join("b1").exists());
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_sizing_note_fields_come_in_pairs() {
+    // Finding 3: a digest field requires its path field, so every bound note is
+    // opened, digest-checked and scanned.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let q8: Value = serde_json::from_str(M5_Q8_S_0_09).unwrap();
+    for sizing in [
+        json!({"note_sha256":"ab".repeat(32)}),
+        json!({"note_path":"entry-5.note.md"}),
+        json!({"lead_authorization":"Research lead, proceed"}),
+    ] {
+        let manifest = m5_manifest_with(&spec, json!({}), &state, q8.clone(), sizing.clone());
+        let error =
+            mtg_kernel::cube_training_driver_v1::verify_m5_manifest_bytes(manifest.as_bytes())
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains("both note_path and note_sha256"),
+            "{sizing}: {error}"
+        );
+    }
+}
+
+#[test]
+fn m5_signed_restart_with_flagged_sizing_is_representable() {
+    // Finding 5: the strict restart schema carries lead_authorization, so a
+    // restart whose own Q8 record is flagged can be signed.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let mut q8: Value = serde_json::from_str(M5_Q8_S_0_09).unwrap();
+    q8["halt_share"] = json!("13/256");
+    q8["requires_halt_authorization"] = json!(true);
+    let note = write_pin(
+        &root.0,
+        "entry-6.note.md",
+        b"Research lead, fixture restart\nResearch lead, proceed with the signed Q8 values\n",
+    );
+    let error_for = |authorization: Option<&str>| {
+        let mut entry = json!({"lineage":2,"signature_line":"Research lead, fixture restart",
+            "note_path":"entry-6.note.md","note_sha256":note["sha256"],
+            "initial_state_sha256":state,"q8":q8});
+        if let Some(line) = authorization {
+            entry["lead_authorization"] = json!(line);
+        }
+        let mut manifest = m5_manifest(&spec, json!({}), &state);
+        append_entry(&mut manifest, 6, "restart", entry);
+        let mut restart = spec.clone();
+        m5_use_manifest(&root.0, &mut restart, &manifest);
+        let inputs: m5::M5Inputs = serde_json::from_value(restart).unwrap();
+        let admitted = match m5::admit(&inputs) {
+            Ok(admitted) => admitted,
+            Err(error) => return Some(error.to_string()),
+        };
+        m5::config(
+            &m5_args(&root.0, "m5-prepare", "b2"),
+            &inputs,
+            &admitted,
+            "b2",
+            OpenIntent::PrepareFresh,
+        )
+        .err()
+        .map(|error| error.to_string())
+    };
+    assert_eq!(
+        error_for(Some("Research lead, proceed with the signed Q8 values")),
+        None
+    );
+    assert!(error_for(None).unwrap().contains("lead_authorization"));
+}
+
+#[test]
+fn m5_manifest_prose_is_refused_by_the_rule_its_position_reaches() {
+    // CI at c1fe6e7d1: prose before an entry changes the bytes its prefix hash
+    // covers, so that hash refuses it first; prose after the last entry keeps
+    // every prefix hash, and only the canonical no-prose rule refuses it.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let canonical = m5_manifest(&spec, json!({}), &state);
+    let verify = |text: String| {
+        mtg_kernel::cube_training_driver_v1::verify_m5_manifest_bytes(text.as_bytes())
+            .unwrap_err()
+            .to_string()
+    };
+    let error = verify(format!("# Moved to node-a\n\n{canonical}"));
+    assert!(error.contains("prefix hash does not match"), "{error}");
+    let error = verify(format!("{canonical}\n# Moved to node-a\n"));
+    assert!(error.contains("no prose"), "{error}");
+}
+
+#[test]
+fn m5_refused_prepare_and_k1_preparation_write_nothing() {
+    // Round 11 finding 1 under refinement 7: a B1 prepare on a published,
+    // uncommitted B1 is refused (no reopen, no commit), and K1's predecessor
+    // check runs before the stale provisional record beside the committed one
+    // is discarded.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    m5_launch(&args, &spec).unwrap();
+    let committed = m5::prepare_host_path(&root.0, 1);
+    let provisional = m5::provisional_host_path(&root.0, 1);
+    fs::rename(&committed, &provisional).unwrap();
+    let error = m5_launch(&args, &spec).unwrap_err();
+    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::LeadClears);
+    assert!(provisional.is_file() && !committed.exists());
+    // K1 without b1's training entry: refused, and the stale provisional
+    // record beside the committed one is kept.
+    fs::copy(&provisional, &committed).unwrap();
+    let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k1"), &spec)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("missing b1 entry"), "{error}");
+    assert!(provisional.is_file());
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_plan_scans_the_planned_run_json_and_creates_only_the_lock() {
+    // Round 11 finding 2: the plan builds B1's run.json in memory with the
+    // driver's own derivation and scans it before any write. A host name that
+    // only a derived run.json field carries is refused with nothing written:
+    // no B1, no provisional record, no timing directory (m5_launch checks the
+    // whole root; only the lineage lock file may appear).
+    m5_set_host(Some("tripwire_window"));
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let error = m5_launch(&args, &spec).unwrap_err().to_string();
+    assert!(error.contains("run.json names this run's host"), "{error}");
+    assert!(!root.0.join("b1").exists());
+    assert!(!root.0.join("m5-timing").exists());
+    assert!(m5::lineage_lock_path(&root.0, 1).is_file());
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_host_record_links_are_typed_refusals() {
+    // Round 11 finding 4: a dangling link at the committed host record is a
+    // typed refusal naming the lineage and the lead's recovery, never "absent".
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let record = m5::prepare_host_path(&root.0, 1);
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    dangling_directory_link(&record);
+    let error = m5_launch(&args, &spec).unwrap_err();
+    // An unreadable committed record leaves the binding unknown (refinement 8,
+    // 17:26Z): nothing is cleared.
+    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::ResolveStore);
+    assert!(
+        error
+            .to_string()
+            .contains("host record that could not be read"),
+        "{error}"
+    );
+    assert!(!root.0.join("b1").exists());
+    remove_directory_link(&record);
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_b1_lookups_are_typed_refusals() {
+    // Round 11 finding 4: a regular file at b1 and a dangling link at b1 are
+    // typed refusals naming the run and the lead's recovery; a provisional
+    // record beside them is kept.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let b1 = root.0.join("b1");
+    fs::write(&b1, b"not a directory").unwrap();
+    let error = m5_launch(&args, &spec).unwrap_err();
+    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::LeadClears);
+    assert!(
+        error.to_string().contains("b1 is not a directory"),
+        "{error}"
+    );
+    fs::remove_file(&b1).unwrap();
+    m5::write_provisional_host(&root.0, 1, "host-b").unwrap();
+    dangling_directory_link(&b1);
+    let error = m5_launch(&args, &spec).unwrap_err();
+    assert_eq!(
+        m5_refusal(error.as_ref()),
+        (m5::Recovery::LeadClears, Some("host-b".to_owned()))
+    );
+    assert!(error.to_string().contains("is a link"), "{error}");
+    assert!(m5::provisional_host_path(&root.0, 1).is_file());
+    remove_directory_link(&b1);
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_hex_only_or_short_host_names_are_refused_before_any_write() {
+    // Refinement 7, 15:49Z: a current or authorized host name with no character
+    // outside [0-9a-fA-F], or shorter than 3 characters, is refused, typed, at
+    // admission or settlement, with the root unchanged (m5_launch checks it).
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    for host in ["cafe", "BEEF01", "q7", "a1"] {
+        m5_set_host(Some(host));
+        let error = m5_launch(&args, &spec).unwrap_err();
+        let typed = error
+            .downcast_ref::<m5::UnsafeHostName>()
+            .unwrap_or_else(|| panic!("{host}: {error}"));
+        assert_eq!(typed.host, host);
+    }
+    assert!(!root.0.join("b1").exists());
+    // The authorized host: a committed record naming a hex-only host refuses
+    // this (well-named) machine's K1 and B1 launches alike.
+    m5_set_host(Some("host-a"));
+    assert_eq!(
+        m5::record_prepare_host(&root.0, 1, "dead01").unwrap(),
+        "dead01"
+    );
+    for run in ["b1", "k1"] {
+        let error = m5_launch(&m5_args(&root.0, "m5-prepare", run), &spec).unwrap_err();
+        let typed = error
+            .downcast_ref::<m5::UnsafeHostName>()
+            .unwrap_or_else(|| panic!("{run}: {error}"));
+        assert_eq!(typed.host, "dead01");
+    }
+    assert!(!root.0.join("b1").exists() && !root.0.join("k1").exists());
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_failed_store_reads_are_typed_refusals() {
+    // Round 12 finding 4: a failed store read of the predecessor's checkpoint
+    // (here a directory where B1's initial checkpoint should be) is a typed
+    // refusal naming the lineage and the lead's recovery, not a bare I/O error;
+    // nothing is written (m5_launch compares the whole root).
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    m5_launch(&args, &spec).unwrap();
+    let checkpoint = root.0.join("b1/initial/checkpoint.json");
+    fs::remove_file(&checkpoint).unwrap();
+    fs::create_dir(&checkpoint).unwrap();
+    let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k1"), &spec).unwrap_err();
+    let typed = error
+        .downcast_ref::<m5::InterruptedPreparation>()
+        .unwrap_or_else(|| panic!("a typed refusal, not: {error}"));
+    assert_eq!(typed.recovery, m5::Recovery::LeadClears);
+    assert!(error.to_string().contains("store I/O error"), "{error}");
+    // Refinement 8, 16:08Z: K1's recovery clears only k1 and keeps the
+    // lineage's committed host record, which the completed builder needs.
+    assert!(
+        error
+            .to_string()
+            .contains("have the lead clear k1 only, keeping the lineage's committed host record"),
+        "{error}"
+    );
+    assert!(
+        !error.to_string().contains("and its host records"),
+        "{error}"
+    );
+    assert!(m5::prepare_host_path(&root.0, 1).is_file());
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_a_failed_receipt_write_is_not_a_store_failure() {
+    // Round 13 finding 3: when only writing the receipt fails (a broken stdout
+    // pipe, say), preparation has finished; the refusal says so and names the
+    // lead's recovery, whose rerun reproduces the receipt.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    fs::write(&args.inputs, spec.to_string()).unwrap();
+    let error = m5::launch(&args, &Fixture, |_| Err("broken pipe".into())).unwrap_err();
+    // Refinement 8 ("receipt output"): external; the files are healthy and
+    // nothing is cleared; the lead recovers the receipt from them.
+    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::RecoverReceipt);
+    let message = error.to_string();
+    assert!(
+        message.contains("only writing its receipt failed"),
+        "{message}"
+    );
+    assert!(!message.contains("store I/O error"), "{message}");
+    assert!(message.contains("its files are healthy"), "{message}");
+    assert!(message.contains("nothing is cleared"), "{message}");
+    assert!(!message.contains("have the lead clear"), "{message}");
+    assert!(root.0.join("b1/run.json").is_file());
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_recovery_table_keeps_committed_records_for_later_phases() {
+    // Refinement 8, 17:26Z, as a literal table: phase x kind x binding. Another
+    // host always refuses the host change naming it; an unknown binding always
+    // resolves the store and clears nothing; only an absent binding or this
+    // host gets clearing advice, B1's always with B1's host records, K1-and-
+    // later never clearing a host record.
+    use m5::Binding::{Absent, OtherHost, ThisHost, Unknown};
+    use m5::Recovery::{
+        AuthorizedElsewhere, DropProof, Inspect, LeadClears, RecoverReceipt, ResolveStore,
+        RestoreInput, SignedResume, SupplyProof,
+    };
+    let supply = |run: &str| {
+        format!("have the lead supply the signed resume entry that matches {run}'s next untouched batch, then rerun; nothing is cleared")
+    };
+    let inspect = |run: &str, binding: &m5::Binding| {
+        let phase = if run.starts_with('b') {
+            "B1"
+        } else if run.starts_with("k2") {
+            "K2"
+        } else {
+            "K1"
+        };
+        let binding = match binding {
+            m5::Binding::Absent => "absent",
+            m5::Binding::ThisHost => "this host",
+            _ => unreachable!("only absent or this host reach the default row"),
+        };
+        format!("have the lead inspect and resolve it (phase {phase} {run}, binding {binding}), then rerun {run}; nothing is cleared")
+    };
+    let drop_proof =
+        |run: &str| format!("rerun {run} without the resume entry; nothing is cleared");
+    let restore = |run: &str| {
+        format!("have the lead restore or fix the named input or tool, then rerun {run}; nothing is cleared")
+    };
+    let change = |host: &str| {
+        format!("the lineage's authorized host is {host}; PR2 refuses any host change")
+    };
+    let resolve = |run: &str| {
+        format!("have the lead resolve the store error, then rerun {run}; nothing is cleared")
+    };
+    let b1_clears = |b: &str| {
+        format!("have the lead clear {b} and B1's host records, then rerun the preparation")
+    };
+    let b1_resume = |b: &str| {
+        format!("it continues only under a signed lead resume entry; otherwise the lead clears {b} and B1's host records, then reruns the preparation")
+    };
+    let later_clears = |run: &str| {
+        format!("have the lead clear {run} only, keeping the lineage's committed host record, then rerun the preparation")
+    };
+    let later_resume = |run: &str| {
+        format!("it continues only under a signed lead resume entry; otherwise the lead clears {run} only, keeping the lineage's committed host record")
+    };
+    let later_unbound = |run: &str, b: &str| {
+        format!("the lineage has no committed B1 preparation: prepare {b} first (its own refusal names its recovery), then rerun {run}; no host record is cleared")
+    };
+    let mut expected = Vec::new();
+    for (run, b) in [
+        ("b1", "b1"),
+        ("b2", "b2"),
+        ("k1", "b1"),
+        ("k1r2", "b2"),
+        ("k2", "b1"),
+    ] {
+        let later = !run.starts_with('b');
+        for kind in [
+            LeadClears,
+            SignedResume,
+            AuthorizedElsewhere,
+            ResolveStore,
+            RestoreInput,
+            DropProof,
+            SupplyProof,
+            Inspect,
+            RecoverReceipt,
+        ] {
+            for binding in [Absent, ThisHost, OtherHost("host-x".to_owned()), Unknown] {
+                let advice = match (&binding, kind) {
+                    (OtherHost(host), _) => change(host),
+                    (Unknown, _) => resolve(run),
+                    (_, AuthorizedElsewhere) => change("host-a"),
+                    (_, ResolveStore) => resolve(run),
+                    (_, RestoreInput) => restore(run),
+                    (_, DropProof) => drop_proof(run),
+                    (_, SupplyProof) => supply(run),
+                    (_, Inspect) => inspect(run, &binding),
+                    (_, RecoverReceipt) => format!(
+                        "{run} is prepared and its files are healthy; only writing the receipt failed: have the lead recover the receipt from the prepared files (run.json and checkpoint 0); nothing is cleared"
+                    ),
+                    (_, LeadClears) if !later => b1_clears(b),
+                    (_, SignedResume) if !later => b1_resume(b),
+                    (ThisHost, LeadClears) => later_clears(run),
+                    (ThisHost, SignedResume) => later_resume(run),
+                    (Absent, LeadClears | SignedResume) => later_unbound(run, b),
+                };
+                expected.push((run, kind, binding, advice));
+            }
+        }
+    }
+    assert_eq!(expected.len(), 180);
+    for (run, kind, binding, advice) in &expected {
+        let row = format!("{run} {kind:?} {binding:?}");
+        assert_eq!(
+            &m5::recovery_advice(run, *kind, binding, Some("host-a")),
+            advice,
+            "{row}"
+        );
+        let clears = advice.contains("clear");
+        match binding {
+            OtherHost(_) => assert!(advice.contains("host-x") && !clears, "{row}"),
+            Unknown => assert!(advice.contains("nothing is cleared"), "{row}"),
+            Absent | ThisHost => {}
+        }
+        if !run.starts_with('b') {
+            assert!(!advice.contains("host records"), "{row}");
+        } else if clears && !advice.contains("nothing is cleared") {
+            assert!(advice.contains("and B1's host records"), "{row}");
+        }
+    }
+}
+
+#[test]
+fn m5_k1_settlement_read_error_keeps_the_committed_record() {
+    // Rounds 15 and 18: a launch whose lineage host record cannot be read
+    // (here a directory stands at its path) has an unknown binding, so its
+    // advice clears nothing, for K1 and B1 alike (refinement 8, 17:26Z).
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let record = m5::prepare_host_path(&root.0, 1);
+    fs::create_dir_all(&record).unwrap();
+    let k1 = m5_args(&root.0, "m5-prepare", "k1");
+    for args in [&k1, &args] {
+        let error = m5_launch(args, &spec).unwrap_err();
+        let message = error.to_string();
+        assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::ResolveStore);
+        assert!(
+            message.contains("host record that could not be read"),
+            "{message}"
+        );
+        assert!(message.contains("nothing is cleared"), "{message}");
+        assert!(!message.contains("have the lead clear"), "{message}");
+    }
+}
+
+#[test]
+fn m5_k1_receipt_failure_keeps_the_committed_record() {
+    // Round 15 finding 2: a finished K1 preparation whose receipt write fails
+    // takes K1's advice. (A full K1 preparation needs a completed M5 B1, so the
+    // refusal the apply step builds is checked directly.)
+    for run in ["k1", "b1"] {
+        let error = m5::receipt_failure(run, "host-a", &"broken pipe");
+        assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::RecoverReceipt);
+        let message = error.to_string();
+        assert!(
+            message.contains("only writing its receipt failed"),
+            "{message}"
+        );
+        assert!(
+            message.contains("recover the receipt from the prepared files"),
+            "{message}"
+        );
+        assert!(message.contains("nothing is cleared"), "{message}");
+        assert!(!message.contains("have the lead clear"), "{message}");
+    }
+}
+
+#[test]
+fn m5_any_launch_on_another_host_is_a_host_change_first() {
+    // Round 17 finding 1: a B1 run (or resume) on host-b of a lineage committed
+    // to host-a is refused as a host change before anything else, even when
+    // the provisional record cannot be read; no clearing advice that would let
+    // host-b prepare afresh.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    m5_launch(&args, &spec).unwrap();
+    fs::create_dir_all(m5::provisional_host_path(&root.0, 1)).unwrap();
+    m5_set_host(Some("host-b"));
+    for stage in ["m5-run", "m5-prepare"] {
+        let error = m5_launch(&m5_args(&root.0, stage, "b1"), &spec).unwrap_err();
+        assert_eq!(
+            m5_refusal(error.as_ref()),
+            (m5::Recovery::AuthorizedElsewhere, Some("host-a".to_owned())),
+            "{stage}: {error}"
+        );
+        assert!(!error.to_string().contains("clear"), "{stage}: {error}");
+    }
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_lineage_lock_errors_take_advice_from_the_unlocked_commit_status() {
+    // Round 17 advisory: a lineage lock I/O error comes before settlement. On
+    // an empty lineage K1 is told to prepare B1 first (no committed record to
+    // keep); when the record cannot be read either, nothing is cleared.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    fs::create_dir(m5::lineage_lock_path(&root.0, 1)).unwrap();
+    let k1 = m5_args(&root.0, "m5-prepare", "k1");
+    let error = m5_launch(&k1, &spec).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::LeadClears);
+    assert!(
+        message.contains("could not take the lineage lock"),
+        "{message}"
+    );
+    assert!(message.contains("prepare b1 first"), "{message}");
+    assert!(
+        !message.contains("keeping the lineage's committed host record"),
+        "{message}"
+    );
+    let record = m5::prepare_host_path(&root.0, 1);
+    fs::create_dir_all(&record).unwrap();
+    let error = m5_launch(&k1, &spec).unwrap_err();
+    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::ResolveStore);
+    assert!(error.to_string().contains("nothing is cleared"), "{error}");
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_other_host_gets_no_clearing_advice_after_a_lock_failure() {
+    // Round 18 finding 1: when the lineage lock cannot be taken, the fallback
+    // reads the binding without the lock; host-b of a lineage committed to
+    // host-a is refused as a host change naming host-a, never told to clear.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    m5_launch(&args, &spec).unwrap();
+    fs::remove_file(m5::lineage_lock_path(&root.0, 1)).unwrap();
+    fs::create_dir(m5::lineage_lock_path(&root.0, 1)).unwrap();
+    m5_set_host(Some("host-b"));
+    for stage in ["m5-prepare", "m5-run"] {
+        let error = m5_launch(&m5_args(&root.0, stage, "b1"), &spec).unwrap_err();
+        assert_eq!(
+            m5_refusal(error.as_ref()),
+            (m5::Recovery::AuthorizedElsewhere, Some("host-a".to_owned())),
+            "{stage}: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("could not take the lineage lock"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("clear"), "{error}");
+    }
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_unreadable_committed_record_gets_no_clearing_advice() {
+    // Round 18 finding 2: with the lock held, a read failure on host-a's
+    // committed record leaves the binding unknown; host-b (and host-a) are told
+    // to resolve the store error, and nothing is cleared.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    m5_launch(&args, &spec).unwrap();
+    let record = m5::prepare_host_path(&root.0, 1);
+    let saved = fs::read(&record).unwrap();
+    fs::remove_file(&record).unwrap();
+    fs::create_dir(&record).unwrap();
+    for host in ["host-b", "host-a"] {
+        m5_set_host(Some(host));
+        for stage in ["m5-prepare", "m5-run"] {
+            let error = m5_launch(&m5_args(&root.0, stage, "b1"), &spec).unwrap_err();
+            assert_eq!(
+                m5_refusal(error.as_ref()).0,
+                m5::Recovery::ResolveStore,
+                "{host} {stage}: {error}"
+            );
+            assert!(error.to_string().contains("nothing is cleared"), "{error}");
+            assert!(
+                !error.to_string().contains("have the lead clear"),
+                "{error}"
+            );
+        }
+    }
+    fs::remove_dir(&record).unwrap();
+    fs::write(&record, saved).unwrap();
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_commit_race_refusal_names_the_winner() {
+    // Round 19: when another host wins the first-writer-wins commit, the
+    // refusal names the winner record_prepare_host returned (no second read
+    // that a transient error could turn into ResolveStore).
+    let error = m5::commit_race("b1", "b1", "host-z".to_owned());
+    assert_eq!(
+        m5_refusal(error.as_ref()),
+        (m5::Recovery::AuthorizedElsewhere, Some("host-z".to_owned()))
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("the lineage's authorized host is host-z"),
+        "{message}"
+    );
+    assert!(!message.contains("clear"), "{message}");
+}
+
+#[test]
+fn m5_partial_k1_is_a_typed_refusal_that_keeps_the_committed_record() {
+    // Round 20 finding 2: a crash after k1/runner.lock leaves a partial K1. Its
+    // retry is refused, typed, with K1's advice (clear only k1, keep the
+    // lineage's committed host record), and nothing changes (m5_launch checks
+    // the whole root).
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    m5_launch(&args, &spec).unwrap();
+    let k1 = root.0.join("k1");
+    fs::create_dir(&k1).unwrap();
+    fs::write(k1.join("runner.lock"), b"").unwrap();
+    let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k1"), &spec).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()),
+        (m5::Recovery::LeadClears, Some("host-a".to_owned()))
+    );
+    assert!(message.contains("k1 already exists"), "{message}");
+    assert!(
+        message
+            .contains("have the lead clear k1 only, keeping the lineage's committed host record"),
+        "{message}"
+    );
+    assert!(m5::prepare_host_path(&root.0, 1).is_file());
+    m5_set_host(None);
+}
+
+#[test]
+fn k1_refuses_a_truncated_league_snapshot_before_writing() {
+    // Round 21 finding 1: every league snapshot a pick phase inherits is checked
+    // against its pin (and its update's committed bytes) before anything is
+    // written for K1, so a truncated snapshot never reaches a prepared K1. The
+    // driver check serves D8's pick preparation as well.
+    let root = Scratch::new();
+    let (mut args, mut spec, _) = fixture(&root.0);
+    let prepared = one_update(&args, &spec).unwrap();
+    append_training(&mut spec, 5, &prepared[0]);
+    args.prepare = false;
+    one_update(&args, &spec).unwrap();
+    args.prepare = true;
+    args.run = "k1".into();
+    spec["manifest_prefix_sha256"] = spec["manifest"]["sha256"].clone();
+    let snapshot = fs::read_dir(root.0.join("b1/league"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bytes = fs::read(&snapshot).unwrap();
+    // Round 23 (audit #11): a valid prefix (the snapshot without its final LF)
+    // differs from the canonical writer's bytes and is refused as well.
+    assert_eq!(bytes.last(), Some(&b'\n'));
+    fs::write(&snapshot, &bytes[..bytes.len() - 1]).unwrap();
+    let error = one_update(&args, &spec).unwrap_err().to_string();
+    assert!(error.contains("canonical bytes"), "{error}");
+    assert!(!root.0.join("k1").exists());
+    fs::write(&snapshot, &bytes[..bytes.len() / 2]).unwrap();
+    let error = one_update(&args, &spec).unwrap_err().to_string();
+    assert!(
+        error.contains("invalid JSON") || error.contains("league snapshot"),
+        "{error}"
+    );
+    assert!(!root.0.join("k1").exists());
+    // Restored, K1 prepares and copies exactly the checked bytes.
+    fs::write(&snapshot, &bytes).unwrap();
+    one_update(&args, &spec).unwrap();
+    let copy = root.0.join("k1/league").join(snapshot.file_name().unwrap());
+    assert_eq!(fs::read(copy).unwrap(), bytes);
+}
+
+#[test]
+fn m5_interrupted_run_without_proof_gets_signed_resume_advice() {
+    // Round 21 finding 2: a B1 run whose runner marker remains after a crash,
+    // relaunched without a resume entry, gets the phase's signed-resume advice
+    // from the recovery table (this host: B1's alternative clears b1 with B1's
+    // host records), not the driver's shakedown message.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut training = spec.clone();
+    let mut manifest = fs::read_to_string(spec["manifest"]["path"].as_str().unwrap()).unwrap();
+    append_entry(
+        &mut manifest,
+        6,
+        "training_run",
+        json!({"run_id":"m5-train/b1","tripwire":prepared["tripwire"],
+            "files":{"run.json":prepared["run_json_sha256"]}}),
+    );
+    m5_use_manifest(&root.0, &mut training, &manifest);
+    training["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    fs::write(root.0.join("b1/runner-active.json"), b"null\n").unwrap();
+    // Round 22 finding 3: a refusal, so the snapshot helper checks it.
+    let error = m5_launch(&m5_args(&root.0, "m5-run", "b1"), &training).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::SignedResume,
+        "{message}"
+    );
+    assert!(message.contains("signed lead resume entry"), "{message}");
+    assert!(message.contains("b1 and B1's host records"), "{message}");
+    assert!(!message.contains("shakedown"), "{message}");
+    assert!(root.0.join("b1/runner-active.json").is_file());
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_plan_scans_every_generated_file_before_any_write() {
+    // Round 22 finding 1: beyond run.json, a fresh B1's generated league
+    // snapshot and checkpoint 0 are derived and host-scanned in the plan. A
+    // host name that only the generated league path carries ("<hex>.json") is
+    // refused with nothing written (m5_launch compares the whole root).
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    m5_launch(&args, &spec).unwrap();
+    let snapshot = fs::read_dir(root.0.join("b1/league"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+    let host = snapshot[snapshot.len() - 11..].to_owned();
+    assert!(host.ends_with(".json"), "{host}");
+    // The lead clears the lineage, then the host named like the path prepares.
+    fs::remove_dir_all(root.0.join("b1")).unwrap();
+    fs::remove_file(m5::prepare_host_path(&root.0, 1)).unwrap();
+    m5_set_host(Some(host.as_str()));
+    let error = m5_launch(&args, &spec).unwrap_err().to_string();
+    assert!(error.contains("names this run's host"), "{error}");
+    assert!(!root.0.join("b1").exists());
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_damaged_pending_commit_gets_the_phase_advice() {
+    // Round 22 finding 2: a surviving marker with a truncated pending commit is
+    // store damage. The relaunch is refused, typed, with the phase's table
+    // advice (a B1 run: signed resume), keeping the damage diagnostic.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut training = spec.clone();
+    let mut manifest = fs::read_to_string(spec["manifest"]["path"].as_str().unwrap()).unwrap();
+    append_entry(
+        &mut manifest,
+        6,
+        "training_run",
+        json!({"run_id":"m5-train/b1","tripwire":prepared["tripwire"],
+            "files":{"run.json":prepared["run_json_sha256"]}}),
+    );
+    m5_use_manifest(&root.0, &mut training, &manifest);
+    training["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    fs::write(root.0.join("b1/runner-active.json"), b"null\n").unwrap();
+    let pending = root.0.join("b1/pending/update-0000");
+    fs::create_dir_all(&pending).unwrap();
+    fs::write(pending.join("commit.json"), b"{\"batch_index\":0,\"fi").unwrap();
+    let error = m5_launch(&m5_args(&root.0, "m5-run", "b1"), &training).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::SignedResume,
+        "{message}"
+    );
+    assert!(message.contains("found damaged store state"), "{message}");
+    assert!(message.contains("signed lead resume entry"), "{message}");
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_another_host_is_refused_before_admission_scans() {
+    // Round 23 (audit #6): the requested lineage's binding is read under the
+    // lock before admission. host-b, whose name an input carries (the build
+    // profile), gets the host change naming host-a, not the admission scan.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let mut build: Value =
+        serde_json::from_slice(&fs::read(spec["build_record"]["path"].as_str().unwrap()).unwrap())
+            .unwrap();
+    build["profile"] = json!("host-b");
+    let mut altered = spec.clone();
+    altered["build_record"] = write_pin(
+        &root.0,
+        "build-record-host-b.json",
+        build.to_string().as_bytes(),
+    );
+    let manifest = m5_manifest(&altered, json!({}), &state);
+    m5_use_manifest(&root.0, &mut altered, &manifest);
+    assert_eq!(
+        m5::record_prepare_host(&root.0, 1, "host-a").unwrap(),
+        "host-a"
+    );
+    m5_set_host(Some("host-b"));
+    let error = m5_launch(&args, &altered).unwrap_err();
+    assert_eq!(
+        m5_refusal(error.as_ref()),
+        (m5::Recovery::AuthorizedElsewhere, Some("host-a".to_owned())),
+        "{error}"
+    );
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_k1_on_a_lock_only_lineage_is_told_to_prepare_b1_first() {
+    // Round 23 (audit #7): with no B1 and no committed record (a first
+    // preparation that died right after locking), K1 gets the absent-binding
+    // advice through the table.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    fs::write(m5::lineage_lock_path(&root.0, 1), b"").unwrap();
+    let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k1"), &spec).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()),
+        (m5::Recovery::LeadClears, None),
+        "{message}"
+    );
+    assert!(message.contains("prepare b1 first"), "{message}");
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_unreadable_census_evidence_names_the_input_and_clears_nothing() {
+    // Round 23 (audit #8): an unreadable census summary is evidence I/O, not
+    // lineage-store I/O: the refusal names the input and clears nothing.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let summary = PathBuf::from(spec["baseline"]["summary"].as_str().unwrap());
+    let saved = fs::read(&summary).unwrap();
+    fs::remove_file(&summary).unwrap();
+    fs::create_dir(&summary).unwrap();
+    let error = m5_launch(&args, &spec).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::RestoreInput,
+        "{message}"
+    );
+    assert!(message.contains("the census baseline"), "{message}");
+    assert!(message.contains("nothing is cleared"), "{message}");
+    assert!(!message.contains("have the lead clear"), "{message}");
+    fs::remove_dir(&summary).unwrap();
+    fs::write(&summary, saved).unwrap();
+    m5_set_host(None);
+}
+
+/// The fixture's B1 prepared on host-a, with b1's training_run entry appended
+/// (the prepare prefix kept), for run-path tests.
+fn m5_prepared_for_run(root: &Path) -> Value {
+    let (_, spec) = m5_fixture(root);
+    m5_set_host(Some("host-a"));
+    let prepared = m5_launch(&m5_args(root, "m5-prepare", "b1"), &spec)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut training = spec.clone();
+    let mut manifest = fs::read_to_string(spec["manifest"]["path"].as_str().unwrap()).unwrap();
+    append_entry(
+        &mut manifest,
+        6,
+        "training_run",
+        json!({"run_id":"m5-train/b1","tripwire":prepared["tripwire"],
+            "files":{"run.json":prepared["run_json_sha256"]}}),
+    );
+    m5_use_manifest(root, &mut training, &manifest);
+    training["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    training
+}
+
+#[test]
+fn m5_an_unneeded_resume_entry_is_a_usage_refusal() {
+    // Round 24 finding 2: a resume entry given to a clean B1 (no marker, no
+    // pending batch) is a usage error: rerun without it, nothing cleared, and
+    // no damage advice.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let repo = root.0.join("records");
+    fs::create_dir_all(&repo).unwrap();
+    fixture_git(&repo, &["init", "-q", "-b", "lead"]);
+    let relative = "LANES/lead/reviews/cube-briefs-20261122/decl-20261124/d11/M5-MANIFEST.md";
+    let path = repo.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut manifest = fs::read_to_string(spec["manifest"]["path"].as_str().unwrap()).unwrap();
+    append_entry(
+        &mut manifest,
+        6,
+        "training_run",
+        json!({"run_id":"m5-train/b1","tripwire":prepared["tripwire"],
+            "files":{"run.json":prepared["run_json_sha256"]}}),
+    );
+    append_entry(
+        &mut manifest,
+        7,
+        "resume",
+        json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0}),
+    );
+    fs::write(&path, &manifest).unwrap();
+    fixture_git(&repo, &["add", "--", relative]);
+    fixture_git(&repo, &["commit", "-qm", "Pin b1 and a resume"]);
+    write_host_sidecar(path.parent().unwrap(), 7, "host-a", true);
+    let mut spec = spec.clone();
+    spec["manifest"] = pinned(&path);
+    spec["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    let resume_args = Args::parse(&[
+        "m5-run".into(),
+        root.0.display().to_string(),
+        "b1".into(),
+        root.0.join("m5-inputs").display().to_string(),
+        "--threads".into(),
+        "1".into(),
+        "--resume-entry".into(),
+        "7".into(),
+        "--records-repository".into(),
+        repo.display().to_string(),
+    ])
+    .unwrap();
+    let error = m5_launch(&resume_args, &spec).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::DropProof,
+        "{message}"
+    );
+    assert!(message.contains("without the resume entry"), "{message}");
+    assert!(!message.contains("have the lead clear"), "{message}");
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_census_evidence_is_bound_to_its_census() {
+    // Round 24 finding 3: rates verified for one census never serve a run
+    // pinned to another: the open refuses, before anything is written.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let inputs: m5::M5Inputs = serde_json::from_value(spec.clone()).unwrap();
+    let admitted = m5::admit(&inputs).unwrap();
+    let mut config = m5::config(&args, &inputs, &admitted, "b1", OpenIntent::PrepareFresh).unwrap();
+    let TripwireMode::Full { baseline } = &mut config.tripwire else {
+        panic!("M5 runs in Full mode");
+    };
+    baseline.run = "census-b-r2".to_owned();
+    let rows = TablePins {
+        cube_table: &inputs_pinned(&spec, "cube_table"),
+        cube_list: &inputs_pinned(&spec, "cube_list"),
+        ordered_pool: &inputs_pinned(&spec, "ordered_pool"),
+        card_database: &inputs_pinned(&spec, "card_database"),
+        fence: &inputs_pinned(&spec, "fence"),
+        read_plan: &inputs_pinned(&spec, "read_plan"),
+        card_index_sha256: spec["card_index_sha256"].as_str().unwrap(),
+        host: None,
+    }
+    .load()
+    .unwrap()
+    .rows;
+    let error = TrainingDriver::open(config, rows, 1234)
+        .err()
+        .expect("evidence for another census is refused");
+    assert!(error.to_string().contains("another census"), "{error}");
+    assert!(!root.0.join("b1").exists());
+}
+
+#[test]
+fn m5_damaged_stored_checkpoint_is_typed_damage() {
+    // Round 24 finding 4: a B1 run whose stored initial checkpoint is truncated
+    // gets the typed damage refusal with the run's advice, not a bare parse
+    // error.
+    let root = Scratch::new();
+    let training = m5_prepared_for_run(&root.0);
+    let checkpoint = root.0.join("b1/initial/checkpoint.json");
+    let bytes = fs::read(&checkpoint).unwrap();
+    fs::write(&checkpoint, &bytes[..bytes.len() / 2]).unwrap();
+    let error = m5_launch(&m5_args(&root.0, "m5-run", "b1"), &training).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::SignedResume,
+        "{message}"
+    );
+    assert!(message.contains("found damaged store state"), "{message}");
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_a_wrong_batch_resume_entry_asks_for_the_matching_entry() {
+    // Round 24 finding 2 (by type): a resume entry for another batch on an
+    // intact interrupted B1 is a proof mismatch: supply the matching signed
+    // entry; nothing is cleared, and no damage advice.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let repo = root.0.join("records");
+    fs::create_dir_all(&repo).unwrap();
+    fixture_git(&repo, &["init", "-q", "-b", "lead"]);
+    let relative = "LANES/lead/reviews/cube-briefs-20261122/decl-20261124/d11/M5-MANIFEST.md";
+    let path = repo.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut manifest = fs::read_to_string(spec["manifest"]["path"].as_str().unwrap()).unwrap();
+    append_entry(
+        &mut manifest,
+        6,
+        "training_run",
+        json!({"run_id":"m5-train/b1","tripwire":prepared["tripwire"],
+            "files":{"run.json":prepared["run_json_sha256"]}}),
+    );
+    append_entry(
+        &mut manifest,
+        7,
+        "resume",
+        json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":1}),
+    );
+    fs::write(&path, &manifest).unwrap();
+    fixture_git(&repo, &["add", "--", relative]);
+    fixture_git(
+        &repo,
+        &["commit", "-qm", "Pin b1 and a resume for another batch"],
+    );
+    write_host_sidecar(path.parent().unwrap(), 7, "host-a", true);
+    let mut spec = spec.clone();
+    spec["manifest"] = pinned(&path);
+    spec["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    fs::write(root.0.join("b1/runner-active.json"), b"null\n").unwrap();
+    let resume_args = Args::parse(&[
+        "m5-run".into(),
+        root.0.display().to_string(),
+        "b1".into(),
+        root.0.join("m5-inputs").display().to_string(),
+        "--threads".into(),
+        "1".into(),
+        "--resume-entry".into(),
+        "7".into(),
+        "--records-repository".into(),
+        repo.display().to_string(),
+    ])
+    .unwrap();
+    let error = m5_launch(&resume_args, &spec).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::SupplyProof,
+        "{message}"
+    );
+    assert!(
+        message.contains("matches b1's next untouched batch"),
+        "{message}"
+    );
+    assert!(!message.contains("have the lead clear"), "{message}");
+    assert!(root.0.join("b1/runner-active.json").is_file());
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_an_unclassified_driver_error_gets_the_default_row() {
+    // Refinement 8, safe default: an error of no typed kind or origin (here the
+    // plan's wrong-prefix refusal) names the error, the phase and the binding,
+    // and clears nothing.
+    let root = Scratch::new();
+    let (args, mut spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    spec["manifest_prefix_sha256"] = json!("0".repeat(64));
+    let error = m5_launch(&args, &spec).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::Inspect,
+        "{message}"
+    );
+    assert!(message.contains("exact manifest prefix"), "{message}");
+    assert!(message.contains("phase B1 b1, binding absent"), "{message}");
+    assert!(message.contains("nothing is cleared"), "{message}");
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_only_lineage_store_origins_get_clearing_advice() {
+    // Refinement 8, origin: for every phase and launch kind, external failures
+    // (an admitted input, an external tool, an untyped error) get advice that
+    // clears nothing; only the lineage store's damage or I/O may clear.
+    let root = Scratch::new();
+    for (stage, run) in [
+        ("m5-prepare", "b1"),
+        ("m5-run", "b1"),
+        ("m5-prepare", "k1"),
+        ("m5-run", "k1"),
+    ] {
+        let args = m5_args(&root.0, stage, run);
+        let advice = |error: Box<dyn std::error::Error>| {
+            m5::classify(&args, Some("host-a"), error).to_string()
+        };
+        let external: Vec<Box<dyn std::error::Error>> = vec![
+            m5::external("an admitted input", "unreadable".into()),
+            Box::new(TrainingDriverError::External(
+                "git: program not found".into(),
+            )),
+            "an untyped refusal".into(),
+            Box::new(TrainingDriverError::Invalid(
+                "an untyped driver error".into(),
+            )),
+        ];
+        for error in external {
+            let text = advice(error);
+            assert!(text.contains("nothing is cleared"), "{stage} {run}: {text}");
+            assert!(
+                !text.contains("have the lead clear"),
+                "{stage} {run}: {text}"
+            );
+        }
+        for error in [
+            TrainingDriverError::Damaged("torn".into()),
+            TrainingDriverError::Io("unreadable".into()),
+        ] {
+            let text = advice(Box::new(error));
+            if stage == "m5-prepare" && run == "b1" {
+                assert!(text.contains("clear b1 and B1's host records"), "{text}");
+            }
+            assert!(
+                !text.contains("nothing is cleared"),
+                "{stage} {run}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn m5_a_malformed_archived_checkpoint_is_an_external_input() {
+    // Round 25 finding 1: a restart's archived checkpoint missing a required
+    // field is an admitted input, not lineage-store damage: preparing b2 gets
+    // restore-or-fix advice and clears nothing.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let note = write_pin(
+        &root.0,
+        "entry-6.note.md",
+        b"Research lead, fixture restart\n",
+    );
+    let archive = write_pin(&root.0, "archive.json", br#"{"schema":"incomplete"}"#);
+    let mut manifest = m5_manifest(&spec, json!({}), &state);
+    append_entry(
+        &mut manifest,
+        6,
+        "restart",
+        json!({"lineage":2,"signature_line":"Research lead, fixture restart",
+            "note_path":"entry-6.note.md","note_sha256":note["sha256"],
+            "initial_state_sha256":state,"initial_checkpoint_sha256":archive["sha256"]}),
+    );
+    let mut restart = spec.clone();
+    m5_use_manifest(&root.0, &mut restart, &manifest);
+    restart["initial_checkpoint"] = archive;
+    let error = m5_launch(&m5_args(&root.0, "m5-prepare", "b2"), &restart).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::RestoreInput,
+        "{message}"
+    );
+    assert!(
+        message.contains("the archived initial checkpoint"),
+        "{message}"
+    );
+    assert!(message.contains("nothing is cleared"), "{message}");
+    assert!(!message.contains("have the lead clear"), "{message}");
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_a_git_failure_is_external() {
+    // Round 25 finding 2: git failing to start during proof verification is
+    // the driver's External origin (it displays as I/O, so D8 is unchanged)
+    // and gets restore-or-fix advice, never the store's clearing advice.
+    let root = Scratch::new();
+    let args = m5_args(&root.0, "m5-run", "b1");
+    let error = m5::classify(
+        &args,
+        Some("host-a"),
+        Box::new(TrainingDriverError::External(
+            "git: program not found".into(),
+        )),
+    );
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::RestoreInput,
+        "{message}"
+    );
+    assert!(message.contains("nothing is cleared"), "{message}");
+    assert_eq!(
+        TrainingDriverError::External("x".into()).to_string(),
+        TrainingDriverError::Io("x".into()).to_string()
+    );
+}
+
+#[test]
+fn m5_an_unknown_file_role_is_an_external_admission_failure() {
+    // Round 25 finding 3: a manifest entry pinning an unknown file role fails
+    // admission; the refusal still goes through the classifier and gets
+    // restore-or-fix advice for the admitted inputs, clearing nothing.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let manifest = m5_rebuilt(&m5_manifest(&spec, json!({}), &state), 4, |entry| {
+        entry["files"] = json!({"pilot_config": "ab".repeat(32)});
+    });
+    let mut altered = spec.clone();
+    m5_use_manifest(&root.0, &mut altered, &manifest);
+    let error = m5_launch(&args, &altered).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::RestoreInput,
+        "{message}"
+    );
+    assert!(message.contains("fixed roles"), "{message}");
+    assert!(message.contains("nothing is cleared"), "{message}");
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_a_records_repository_failure_is_external_through_the_real_conversion() {
+    // Round 26 finding 1: proof verification against a records repository that
+    // does not exist fails in git itself (the real conversion, not a built
+    // value). The whole verification is external, so an interrupted B1 gets
+    // restore-or-fix advice and nothing is cleared.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let proof = root.0.join("proof");
+    fs::create_dir_all(&proof).unwrap();
+    let path = proof.join("M5-MANIFEST.md");
+    let mut manifest = fs::read_to_string(spec["manifest"]["path"].as_str().unwrap()).unwrap();
+    append_entry(
+        &mut manifest,
+        6,
+        "training_run",
+        json!({"run_id":"m5-train/b1","tripwire":prepared["tripwire"],
+            "files":{"run.json":prepared["run_json_sha256"]}}),
+    );
+    append_entry(
+        &mut manifest,
+        7,
+        "resume",
+        json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0}),
+    );
+    fs::write(&path, &manifest).unwrap();
+    write_host_sidecar(&proof, 7, "host-a", true);
+    let mut spec = spec.clone();
+    spec["manifest"] = pinned(&path);
+    spec["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    fs::write(root.0.join("b1/runner-active.json"), b"null\n").unwrap();
+    let resume_args = Args::parse(&[
+        "m5-run".into(),
+        root.0.display().to_string(),
+        "b1".into(),
+        root.0.join("m5-inputs").display().to_string(),
+        "--threads".into(),
+        "1".into(),
+        "--resume-entry".into(),
+        "7".into(),
+        "--records-repository".into(),
+        root.0.join("no-such-records").display().to_string(),
+    ])
+    .unwrap();
+    let error = m5_launch(&resume_args, &spec).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::RestoreInput,
+        "{message}"
+    );
+    assert!(message.contains("external failure"), "{message}");
+    assert!(message.contains("nothing is cleared"), "{message}");
+    assert!(!message.contains("have the lead clear"), "{message}");
+    assert!(root.0.join("b1/runner-active.json").is_file());
+    m5_set_host(None);
 }
 
 // PR3: the D9 learned pilot in supervised workers and its M5 wiring.

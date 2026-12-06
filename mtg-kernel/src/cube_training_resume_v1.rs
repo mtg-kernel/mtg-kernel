@@ -1,9 +1,9 @@
 use super::{
-    check_sampled_commit, check_stop_ledger, index_from_update_path, invalid, json_bytes,
-    publish_bytes, publish_fresh_bytes, published_update_indices, read_commit, read_json,
-    record_process_death, replace_bytes, run_samples_pilot_path, sha256_hex, stop_paths,
-    sync_directory, update_directories, update_name, HostLossPolicy, RunConfig, StopRecord,
-    TrainingDriverError,
+    as_external, check_sampled_commit, check_stop_ledger, damaged, external_io,
+    index_from_update_path, invalid, json_bytes, proof_mismatch, proof_unneeded, publish_bytes,
+    publish_fresh_bytes, published_update_indices, read_commit, read_json, record_process_death,
+    replace_bytes, run_samples_pilot_path, sha256_hex, stop_paths, sync_directory,
+    update_directories, update_name, HostLossPolicy, RunConfig, StopRecord, TrainingDriverError,
 };
 #[path = "cube_training_manifest_v1.rs"]
 mod manifest;
@@ -90,41 +90,48 @@ impl ResumeAuthorization {
         } else {
             RecordsManifest::Shakedown
         };
-        let manifest = fs::read(&self.manifest)?;
+        // Refinement 8 (origin): the resume manifest is an admitted input.
+        let manifest = fs::read(&self.manifest).map_err(external_io)?;
         let digest = sha256_hex(&manifest);
         if digest != self.manifest_sha256 {
-            return Err(invalid("resume manifest sha256 differs from the D0.3b pin"));
+            return Err(proof_mismatch(
+                "resume manifest sha256 differs from the D0.3b pin",
+            ));
         }
-        let entry = read_resume_entry(&manifest, self.entry_seq, records)?;
+        let entry = read_resume_entry(&manifest, self.entry_seq, records).map_err(as_external)?;
         if let Some(previous) = previous {
             if entry.start < previous.manifest_len
                 || sha256_hex(&manifest[..previous.manifest_len]) != previous.manifest_sha256
             {
-                return Err(invalid(
+                return Err(proof_mismatch(
                     "resume needs a new entry in the append-only manifest",
                 ));
             }
         }
         // A resume before any batch uses 0 for both fields.
+        // An M5 entry's host-loss evidence lives in its signed host sidecar.
         if entry.resume.run_id != run_id
-            || entry.resume.host_loss_evidence.trim().is_empty()
+            || (records == RecordsManifest::Shakedown
+                && entry.resume.host_loss_evidence.trim().is_empty())
             || entry.resume.last_published_update != next_batch.saturating_sub(1)
             || entry.resume.resume_batch != next_batch
         {
-            return Err(invalid(
+            return Err(proof_mismatch(
                 "resume entry differs from the run or next untouched batch",
             ));
         }
-        // Lead ruling 3: the entry names the resuming host, which must be the host
-        // this process records in its timing sidecar. A shakedown entry names none.
-        let named = entry.resume.host.as_deref();
-        if records == RecordsManifest::M5
-            && (named.is_none_or(|host| host.trim().is_empty())
-                || named != config.runtime_host.as_deref())
-        {
-            return Err(invalid("resume entry does not name this process's host"));
+        // Lead ruling 3 (2026-12-06 refinement): no host enters a hashed manifest
+        // byte. An M5 replacement host is named only by the launcher-checked,
+        // unhashed signed host sidecar beside the entry.
+        if records == RecordsManifest::M5 && entry.resume.host.is_some() {
+            return Err(invalid(
+                "an M5 resume entry never names a host; its signed host sidecar does",
+            ));
         }
-        verify_entry_commit(&self.records_repository, &self.manifest, &manifest, &entry)?;
+        // Round 26 finding 1: the whole verification is external (git, the
+        // records paths, the manifest's history), at this one call site.
+        verify_entry_commit(&self.records_repository, &self.manifest, &manifest, &entry)
+            .map_err(as_external)?;
         Ok(ResumeReceipt {
             entry_seq: self.entry_seq,
             batch_index: next_batch,
@@ -151,16 +158,25 @@ pub(super) fn check_resume(
     if refuse_proof_over_stop && !stops.is_empty() {
         return Err(stopped());
     }
-    if stops
-        .iter()
-        .any(|path| read_json::<StopRecord>(path).is_ok_and(|stop| stop.kind == "process_death"))
-    {
+    let mut process_death = false;
+    for path in &stops {
+        // A torn record (parse error) is not a process death; a failed read is
+        // an error (refinement 6).
+        match read_json::<StopRecord>(path) {
+            Ok(stop) => process_death |= stop.kind == "process_death",
+            Err(TrainingDriverError::Io(message)) => return Err(TrainingDriverError::Io(message)),
+            Err(_) => {}
+        }
+    }
+    if process_death {
         return check_stop_ledger(root).map(|()| None);
     }
     let pending = update_directories(&root.join("pending"))?;
-    if !marker.exists() && pending.is_empty() {
+    if !marker.try_exists()? && pending.is_empty() {
         if config.resume.is_some() {
-            return Err(invalid("resume entry supplied without an unrecorded exit"));
+            return Err(proof_unneeded(
+                "resume entry supplied without an unrecorded exit",
+            ));
         }
         return Ok(None);
     }
@@ -182,9 +198,15 @@ pub(super) fn check_resume(
         }
     }
     let mut completed = BTreeSet::new();
+    let mut published_copies: std::collections::BTreeMap<u64, Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
     for path in update_directories(&root.join("updates"))? {
         let batch = index_from_update_path(&path)?;
-        if path.join("stop.json").exists() {
+        published_copies
+            .entry(batch)
+            .or_default()
+            .push(path.clone());
+        if path.join("stop.json").try_exists()? {
             if refuse_proof_over_stop {
                 return Err(stopped());
             }
@@ -194,15 +216,20 @@ pub(super) fn check_resume(
         completed.insert(batch);
     }
     let mut pending_commits = Vec::new();
+    let mut pending_batches = BTreeSet::new();
     let mut abandoned: Option<(u64, PathBuf)> = None;
     let mut multiple_abandoned = false;
     for path in pending {
         let batch = index_from_update_path(&path)?;
-        let Some(commit) = read_commit(&path, batch, false)? else {
+        // Two pending spellings of one batch are refused before any receipt.
+        if !pending_batches.insert(batch) {
+            return Err(invalid("two pending copies of one batch"));
+        }
+        let Some(commit) = read_commit(&path, batch, false, config.runtime_host.as_deref())? else {
             // L3 replays only uncommitted work: a commit.json that fails validation
             // is damage, never an interrupted batch (L3 publishes it atomically).
             if saved_policy_replays(root)? && path.join("commit.json").try_exists()? {
-                return Err(invalid(
+                return Err(damaged(
                     "an unfinished batch holds a damaged commit.json; replay refused",
                 ));
             }
@@ -221,11 +248,23 @@ pub(super) fn check_resume(
         }
         // A pending copy of a published batch must hold the published commit, or
         // the proof would be spent before recovery refuses the conflict.
-        let published = root.join("updates").join(update_name(batch));
-        if published.join("commit.json").try_exists()?
-            && fs::read(published.join("commit.json"))? != fs::read(path.join("commit.json"))?
-        {
-            return Err(invalid("pending and published commits differ"));
+        // Reconcile by batch number, whatever the directory spelling (D0 and D8
+        // stores keep theirs; L3 has already required canonical names).
+        let pending_commit = fs::read(path.join("commit.json"))?;
+        // Before any receipt: a published copy of the same batch must share the
+        // pending copy's directory name (recovery then reuses the published copy
+        // when the commits are equal) and its commit.
+        for published in published_copies.get(&batch).into_iter().flatten() {
+            if published.file_name() != path.file_name() {
+                return Err(invalid(
+                    "pending and published copies of a batch use different names",
+                ));
+            }
+            if published.join("commit.json").try_exists()?
+                && fs::read(published.join("commit.json"))? != pending_commit
+            {
+                return Err(damaged("pending and published commits differ"));
+            }
         }
         completed.insert(batch);
         pending_commits.push(commit);
@@ -242,7 +281,7 @@ pub(super) fn check_resume(
         return Err(invalid("run id differs from the interrupted run"));
     }
     let Some(proof) = &config.resume else {
-        published_update_indices(root)?;
+        published_update_indices(root, config.runtime_host.as_deref())?;
         if saved.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch {
             // M4-INTERFACES-v3 section 6 item 5: an unproven relaunch under
             // L3 host-loss recovery fails closed without writing a terminal
@@ -283,15 +322,15 @@ pub(super) fn check_resume(
     // Validate the committed prefix before the receipt or marker is written, so a
     // refused resume never consumes its entry (D11.7 item 3: sampled commits pin
     // pilot_path.json).
-    published_update_indices(root)?;
+    published_update_indices(root, config.runtime_host.as_deref())?;
     let sampled = run_samples_pilot_path(root)?;
     for commit in &pending_commits {
         check_sampled_commit(sampled, commit)?;
     }
     if receipt_path(root, proof.entry_seq).try_exists()? {
-        return Err(invalid("resume entry was already used"));
+        return Err(proof_mismatch("resume entry was already used"));
     }
-    let previous = if marker.exists() {
+    let previous = if marker.try_exists()? {
         read_json::<Option<ResumeReceipt>>(&marker)?
     } else {
         None
@@ -327,10 +366,10 @@ impl RunnerMarker {
             )?;
         }
         let bytes = json_bytes(&receipt)?;
-        if resuming && path.exists() {
+        if resuming && path.try_exists()? {
             replace_bytes(&path, &bytes)?;
         } else {
-            if path.exists() {
+            if path.try_exists()? {
                 return Err(TrainingDriverError::ResumeAuthorizationRequired);
             }
             publish_bytes(&path, &bytes)?;
@@ -340,6 +379,36 @@ impl RunnerMarker {
             path,
             in_batch: resuming,
         })
+    }
+
+    /// A marker that is never written or removed, for a completed builder
+    /// opened read-only as a pick phase's predecessor (round 20 finding 1). It
+    /// counts as in a batch, so its drop removes nothing.
+    pub(super) fn read_only(root: &Path) -> Self {
+        Self {
+            path: root.join(RUNNER_MARKER),
+            in_batch: true,
+        }
+    }
+
+    /// Round 23 (audit #4): an explicit, fallible close under the run lock.
+    /// Outside a batch the marker is removed and its directory synced, and any
+    /// failure is returned; afterwards the drop removes nothing.
+    pub(super) fn close(&mut self) -> Result<(), TrainingDriverError> {
+        if self.in_batch {
+            return Ok(());
+        }
+        match fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.in_batch = true;
+        // Round 24 finding 1: the qualified directory flush, so the removal is
+        // durable on Windows too (the plain sync is Unix-only).
+        super::TrainingDriver::sync_directory_durably(
+            self.path.parent().expect("runner marker parent"),
+        )
     }
 
     pub(super) fn start_batch(&mut self) {

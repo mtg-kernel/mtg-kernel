@@ -8,7 +8,7 @@ use super::{
 };
 use crate::cube_pilot_adapter_v1::D9PilotConfig;
 use crate::cube_pod_runner_v1::{is_sha256_hex, PodRecordVersion};
-use crate::cube_read_plan_v1::{sha256_hex, to_canonical_compact_json};
+use crate::cube_read_plan_v1::{sha256_hex, shakedown_entry_values, to_canonical_compact_json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -19,6 +19,260 @@ pub const M5_LABEL: &str = "m5";
 pub const M5_PILOT_SAMPLE_DENOM: u64 = 16;
 /// D11.4 item 2: `U_K2 = 256` updates.
 pub const M5_K2_UPDATES: u64 = 256;
+/// The fixed `files` roles each M5 manifest entry kind may pin. No other key, and
+/// so no arbitrary file name, enters the pinned bytes. Refinement 5: every role
+/// names a file the launcher reads (the build record input, B1's run.json), and
+/// a file has one digest: `files.build_record` must equal `build_record_sha256`;
+/// P1's config is bound only by `config_sha256`.
+fn m5_file_roles(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "m5_build" => &["build_record"],
+        "training_run" => &["run.json"],
+        _ => &[],
+    }
+}
+
+/// Refinements 5 and 6: the one strict reader, decoded as a JSON value.
+pub fn m5_strict_json(bytes: &[u8]) -> Result<Value, TrainingDriverError> {
+    strict_from_slice(bytes)
+}
+
+/// Refinement 6: the one strict reader. `bytes` must have no duplicate member
+/// names anywhere; then they decode as `T`.
+pub fn strict_from_slice<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, TrainingDriverError> {
+    struct Unique;
+    impl<'de> Deserialize<'de> for Unique {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+            struct Strict;
+            impl<'de> Visitor<'de> for Strict {
+                type Value = Unique;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("JSON without duplicate member names")
+                }
+                fn visit_bool<E: Error>(self, _: bool) -> Result<Unique, E> {
+                    Ok(Unique)
+                }
+                fn visit_i64<E: Error>(self, _: i64) -> Result<Unique, E> {
+                    Ok(Unique)
+                }
+                fn visit_u64<E: Error>(self, _: u64) -> Result<Unique, E> {
+                    Ok(Unique)
+                }
+                fn visit_f64<E: Error>(self, _: f64) -> Result<Unique, E> {
+                    Ok(Unique)
+                }
+                fn visit_str<E: Error>(self, _: &str) -> Result<Unique, E> {
+                    Ok(Unique)
+                }
+                fn visit_unit<E: Error>(self) -> Result<Unique, E> {
+                    Ok(Unique)
+                }
+                fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Unique, S::Error> {
+                    while seq.next_element::<Unique>()?.is_some() {}
+                    Ok(Unique)
+                }
+                fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Unique, M::Error> {
+                    let mut seen = std::collections::BTreeSet::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !seen.insert(key.clone()) {
+                            return Err(M::Error::custom(format!(
+                                "duplicate JSON member name {key:?}"
+                            )));
+                        }
+                        map.next_value::<Unique>()?;
+                    }
+                    Ok(Unique)
+                }
+            }
+            deserializer.deserialize_any(Strict)
+        }
+    }
+    serde_json::from_slice::<Unique>(bytes)
+        .map_err(|error| invalid(format!("invalid JSON: {error}")))?;
+    serde_json::from_slice(bytes).map_err(TrainingDriverError::from)
+}
+
+/// The common header every M5 manifest entry carries, repeated per kind because
+/// serde refuses `deny_unknown_fields` with a flattened header.
+macro_rules! m5_entry {
+    ($name:ident { $($(#[$attr:meta])* $field:ident: $ty:ty,)* }) => {
+        #[derive(Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct $name {
+            seq: u64,
+            kind: String,
+            time_et: String,
+            prefix_sha256: String,
+            files: std::collections::BTreeMap<String, String>,
+            $($(#[$attr])* $field: $ty,)*
+        }
+    };
+}
+
+m5_entry!(D11SignedEntry {
+    lead_branch: String,
+});
+m5_entry!(BuildEntry {
+    build_record_sha256: String,
+    platform: String,
+});
+m5_entry!(CensusEntry {
+    census: CensusBaselinePin,
+    scope: String,
+    drafted_blocks: u64,
+    drafted_games: u64,
+    accepted: bool,
+});
+m5_entry!(PilotEntry {
+    role: String,
+    pin: PilotPin,
+    config_sha256: String,
+});
+m5_entry!(SizingEntry {
+    q8: Q8Record,
+    initial_state_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lead_authorization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note_sha256: Option<String>,
+});
+m5_entry!(RestartEntry {
+    lineage: u64,
+    signature_line: String,
+    note_path: String,
+    note_sha256: String,
+    initial_state_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_checkpoint_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    q8: Option<Q8Record>,
+    /// The research lead's sign-off line when the restart's own Q8 record is
+    /// flagged; it must be a complete line of the entry's signed note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lead_authorization: Option<String>,
+});
+m5_entry!(TrainingRunEntry {
+    run_id: String,
+    tripwire: TripwireMode,
+});
+m5_entry!(ResumeEntry {
+    run_id: String,
+    last_published_update: u64,
+    resume_batch: u64,
+});
+
+/// Decodes `entry` with its kind's `deny_unknown_fields` schema and renders only
+/// those known fields as canonical compact JSON (sorted keys).
+fn canonical_m5_entry(kind: &str, entry: &Value) -> Result<String, TrainingDriverError> {
+    fn render<T: Serialize + serde::de::DeserializeOwned>(
+        entry: &Value,
+    ) -> Result<String, TrainingDriverError> {
+        render_checked::<T>(entry, |_| Ok(()))
+    }
+    fn render_checked<T: Serialize + serde::de::DeserializeOwned>(
+        entry: &Value,
+        check: impl Fn(&T) -> Result<(), TrainingDriverError>,
+    ) -> Result<String, TrainingDriverError> {
+        let typed: T = serde_json::from_value(entry.clone()).map_err(|error| {
+            invalid(format!(
+                "invalid M5 manifest entry {} ({}): {error}",
+                entry["seq"], entry["kind"]
+            ))
+        })?;
+        check(&typed)?;
+        Ok(to_canonical_compact_json(&serde_json::to_value(&typed)?)?)
+    }
+    match kind {
+        "d11_signed" => render::<D11SignedEntry>(entry),
+        // One digest per file: the files map repeats build_record_sha256 exactly.
+        "m5_build" => render_checked::<BuildEntry>(entry, |build| {
+            if build.files.len() != 1
+                || build.files.get("build_record") != Some(&build.build_record_sha256)
+            {
+                return Err(invalid(
+                    "an M5 build entry pins its record once: files.build_record equals build_record_sha256",
+                ));
+            }
+            Ok(())
+        }),
+        "m5_census" => render::<CensusEntry>(entry),
+        "m5_pilot" => render::<PilotEntry>(entry),
+        // A digest field requires its path field: note_path and note_sha256 come
+        // together or not at all, and a sign-off line needs that note.
+        "m5_sizing" => render_checked::<SizingEntry>(entry, |sizing| {
+            if sizing.note_path.is_some() != sizing.note_sha256.is_some()
+                || (sizing.lead_authorization.is_some() && sizing.note_path.is_none())
+            {
+                return Err(invalid(
+                    "an M5 sizing entry binds a note only by both note_path and note_sha256",
+                ));
+            }
+            Ok(())
+        }),
+        "restart" => render::<RestartEntry>(entry),
+        "training_run" => render::<TrainingRunEntry>(entry),
+        "resume" => render::<ResumeEntry>(entry),
+        _ => Err(invalid(format!("unknown M5 manifest entry kind {kind}"))),
+    }
+}
+
+/// Ruling 3, refinement 3: an M5 manifest's pinned bytes are host-free by
+/// construction. They must be exactly the canonical rendering of its entries,
+/// `## Entry <seq>: <kind>`, a blank line and one fenced canonical compact JSON
+/// block each, with no prose anywhere, and each entry pins files only by its
+/// kind's fixed roles. Returns the entries.
+pub fn verify_m5_manifest_bytes(bytes: &[u8]) -> Result<Vec<Value>, TrainingDriverError> {
+    let entries = shakedown_entry_values(bytes)?;
+    let mut rendered = String::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let kind = entry["kind"]
+            .as_str()
+            .ok_or_else(|| invalid("M5 manifest entry has no kind"))?;
+        // Refinements 2 and 4: no entry names a host, and a resume entry carries
+        // no host-naming text (the signed host sidecar does).
+        if entry.get("host").is_some() {
+            return Err(invalid(
+                "no M5-MANIFEST.md entry may name a host (no host or host-naming text in hashed bytes)",
+            ));
+        }
+        if kind == "resume" && entry.get("host_loss_evidence").is_some() {
+            return Err(invalid(
+                "an M5 resume entry carries no host or free text (no host or host-naming text in hashed bytes)",
+            ));
+        }
+        let files = entry["files"]
+            .as_object()
+            .ok_or_else(|| invalid("M5 manifest entry has no files map"))?;
+        if files
+            .keys()
+            .any(|key| !m5_file_roles(kind).contains(&key.as_str()))
+        {
+            return Err(invalid(
+                "an M5 manifest entry pins a file outside its kind's fixed roles",
+            ));
+        }
+        // Only the kind's known fields are rendered, so an unknown field anywhere
+        // makes the bytes differ and is refused.
+        rendered.push_str(&format!(
+            "## Entry {}: {kind}\n\n```json\n{}\n```\n",
+            index + 1,
+            canonical_m5_entry(kind, entry)?
+        ));
+    }
+    if rendered.as_bytes() != bytes {
+        return Err(invalid(
+            "an M5 manifest holds only canonical entries, with no prose",
+        ));
+    }
+    Ok(entries)
+}
+
 /// D11.2 Gate 1 item 3: the isolated D15 uniform smoke, whose weights are discarded.
 pub const M4_SMOKE_NAMESPACE: &str = "m4-smoke";
 pub const M4_SMOKE_LABEL: &str = "smoke";
@@ -30,7 +284,7 @@ pub const M4_SMOKE_UPDATES: u64 = 2;
 /// canonical compact JSON of the struct, so its sha256 is the config hash. M3 fixes
 /// the London keep offset at positive zero: bits `0x00000000`, never negative zero.
 pub fn m5_pilot_config_sha256(bytes: &[u8], pin: &PilotPin) -> Result<String, TrainingDriverError> {
-    let config: D9PilotConfig = serde_json::from_slice(bytes)
+    let config: D9PilotConfig = strict_from_slice(bytes)
         .map_err(|error| invalid(format!("invalid D9PilotConfig: {error}")))?;
     config.validate()?;
     if config.london_keep_offset_bits != 0 {
@@ -220,7 +474,7 @@ pub struct M5Sizing {
 }
 
 /// `deck_signal_summary.Q8Sizing.to_record()`, every field required and typed.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Q8Record {
     spread: String,
@@ -238,7 +492,7 @@ struct Q8Record {
     marks: Q8Marks,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Q8Marks {
     b1: CheckpointMarks,

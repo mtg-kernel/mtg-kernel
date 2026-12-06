@@ -334,6 +334,74 @@ class FeaturesV12Tests(unittest.TestCase):
     def card_in(self, obs: dict) -> dict:
         return next(card for card in public_cards(obs) if card["stable"]["arena_id"] == self.arena)
 
+    def assert_same_tensors(self, left: v12.EncodedDecision, right: v12.EncodedDecision) -> None:
+        for name in (*TENSORS, "pairing_node_indices"):
+            self.assertTrue(torch.equal(getattr(left, name), getattr(right, name)), name)
+
+    def test_a_pending_effect_beside_waiting_triggers_encodes(self):
+        """mtg-kernel/mtg-kernel#1111: Rust's engine resolves an effect while
+        triggers wait (Brainstorm's put-back beside a drawn card's miracle
+        trigger) and the native encoder encodes it. V7's coexistence table
+        permits a pending effect only alone; V12's copy also permits it
+        beside waiting pending triggers, and nothing else beside it."""
+        obs = with_extension(self.obs)
+        actor = obs["acting_player"]
+        source = copy.deepcopy(obs["projection"]["battlefield"][0][0]["stable"])
+        engine = obs["projection"]["engine_context"]
+        engine["current_stage"] = "pending_effect"
+        engine["pending_effect"] = {"source": source, "controller": actor,
+                                    "choice": {"choice_kind": "options", "player": actor,
+                                               "structural_path": [0], "option_count": 2}}
+        obs["extensions"]["historical_public_sources"] = [
+            {"context": {"kind": "pending_effect"}, "source": source, "stack_item_kind": "triggered_ability"}]
+        actions = [{"schema_version": 5, "selected_index": index, "stable_id": f"legal-action-v5:option-{index}",
+                    "display_text": None,
+                    "semantic": {"action_kind": "choose_effect_option", "actor": actor,
+                                 "source": copy.deepcopy(source), "option_index": index, "option_count": 2}}
+                   for index in range(2)]
+        alone = v12.encode_decision(copy.deepcopy(obs), actions)
+        engine["pending_triggers"] = [{"source": source, "controller": actor, "kicked": False,
+                                       "trigger_kind": "triggered_ability"}]
+        waiting = v12.encode_decision(copy.deepcopy(obs), actions)
+        self.assertEqual(waiting.state.shape, alone.state.shape)
+        self.assertFalse(torch.equal(waiting.state, alone.state), "the waiting trigger is encoded")
+        # The exception is the effect's own stage: a discard beside it still
+        # refuses (it ranks first, and nothing may wait beside a discard but
+        # triggers).
+        engine["pending_discard"] = {"player": actor, "count": 1, "resume_stage": "finish_activation",
+                                     "resume_source": None}
+        engine["current_stage"] = "pending_discard"
+        with self.assertRaisesRegex(v12.FeatureSchemaError, "permitted Rust coexistence shape"):
+            v12.encode_decision(copy.deepcopy(obs), actions)
+
+    def test_a_pending_activation_s_chosen_object_costs_are_checked_and_dropped(self):
+        """mtg-kernel/mtg-kernel#1122: Rust's pending-activation view carries
+        the chosen object costs (``object_cost_chosen``, e.g. the creatures
+        tapped to Crew), which no native FlatV9 tensor reads. V12 checks and
+        drops them, so the decision encodes as it does without them."""
+        obs = with_extension(self.obs)
+        battlefield = obs["projection"]["battlefield"][0]
+        engine = obs["projection"]["engine_context"]
+        engine["current_stage"] = "pending_activation"
+        engine["pending_activation"] = {"source": copy.deepcopy(battlefield[0]["stable"]),
+                                        "controller": obs["acting_player"], "ability_index": 0,
+                                        "chosen_targets": [], "cost_discard_paid": None}
+        plain = encode(obs)
+        chosen = copy.deepcopy(obs)
+        chosen["projection"]["engine_context"]["pending_activation"]["object_cost_chosen"] = [
+            copy.deepcopy(battlefield[-1]["stable"])]
+        # The caller's own observation goes to the encoder (``encode`` would
+        # pass a copy), and it must come back unchanged.
+        before = copy.deepcopy(chosen)
+        self.assert_same_tensors(v12.encode_decision(chosen, legal_actions()), plain)
+        self.assertEqual(chosen, before, "the caller's observation is unchanged")
+        for invalid in ({"arena_id": 1}, None):
+            broken = copy.deepcopy(chosen)
+            broken["projection"]["engine_context"]["pending_activation"]["object_cost_chosen"] = (
+                None if invalid is None else [invalid])
+            with self.assertRaises(v12.FeatureSchemaError):
+                encode(broken)
+
     def test_descriptor_and_rust_identity_match_the_source(self):
         directory = ROOT / "data" / "flat_policy_v9"
         descriptor_bytes = (directory / "feature_contract_v9.json").read_bytes()
