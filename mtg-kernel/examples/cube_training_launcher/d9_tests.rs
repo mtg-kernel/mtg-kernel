@@ -561,7 +561,7 @@ fn d9_read_pod_records_match_across_worker_counts() {
             build: Some(0),
             builder: BuilderRef::uniform(),
             build_seed: Some(0),
-            cards: cards[chair].clone(),
+            cards: cards[usize::from(chair)].clone(),
             build_rows: None,
             dealt: None,
         })

@@ -36,9 +36,9 @@
 use super::{
     check_net8_learner_source_v1, collect_episode_hooked_with_options_v1, ensure,
     flat_v9_requested_v1, load_flat_v9_uncached_v1, read_pinned_shared_v1, seat,
-    CollectEpisodeErrorV1, CollectionEpisodeOptionsV1, ExpandedDeckListV1, ExpandedEpisodeV1,
-    ExpandedModelSourceV1, ExpandedSeatBehaviorV1, ExpandedTrajectoryV1, PauperMulliganModeV1,
-    PauperOpeningV1,
+    CollectEpisodeErrorV1, CollectionEpisodeOptionsV1, CollectionPlayHookV1, ExpandedDeckListV1,
+    ExpandedEpisodeV1, ExpandedModelSourceV1, ExpandedSeatBehaviorV1, ExpandedTrajectoryV1,
+    PauperMulliganModeV1, PauperOpeningV1,
 };
 use crate::card_def::{CARD_DEFS, KERNEL_CARDDB_HASH};
 use crate::cube_draft_v1::GameEnd;
@@ -66,6 +66,8 @@ pub const D9_COLLECTOR_ERROR_CODE: &str = "d9_collector_error";
 pub const D9_REQUEST_REFUSED_CODE: &str = "d9_request_refused";
 /// The collector loop's error text when the driver decision cap ends a game.
 const DECISION_CAP_TEXT: &str = "D9 driver decision cap";
+/// The pod runner's and attempt workers' engine stack.
+const LOAD_STACK_BYTES: usize = 64 << 20;
 
 /// A certified M3 export as the D9 collector loads it (M3.6 item 5): the M2
 /// model source whose checkpoint is the certified file, Arm E's table when
@@ -100,8 +102,21 @@ impl M2FastSessionCollectorV1 {
     /// pin of what was loaded. Fails closed on any departure from M3's
     /// release recipe: a non-FlatV9 or uncheckpointed source, a transfer,
     /// math other than `portable-math-v1`, or a missing, extra or mismatched
-    /// Arm E table.
+    /// Arm E table. The loader widens the native model on the stack, beyond a
+    /// default thread's (M2's FlatV9 conversion tool runs it on its own large
+    /// stack), so it runs on a thread with the engine's stack.
     pub fn load_v1(export: &D9ExportV1) -> Result<Self, String> {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(LOAD_STACK_BYTES)
+                .spawn_scoped(scope, || Self::load_on_this_stack_v1(export))
+                .map_err(|error| error.to_string())?
+                .join()
+                .map_err(|_| "the D9 export loader panicked".to_owned())?
+        })
+    }
+
+    fn load_on_this_stack_v1(export: &D9ExportV1) -> Result<Self, String> {
         ensure(
             export.schema == D9_EXPORT_SCHEMA_V1,
             "unsupported D9 export schema",
@@ -234,7 +249,7 @@ impl M2FastSessionCollectorV1 {
             CollectionEpisodeOptionsV1 {
                 typed_refusals: true,
                 progress: Some(&*request.decision_counter),
-                play: Some(&mut account),
+                play: Some(&mut account as &mut dyn CollectionPlayHookV1),
                 ..Default::default()
             },
         );
@@ -314,7 +329,7 @@ fn episode_v1(request: &FastSessionRequest, starting_player: u8) -> ExpandedEpis
 /// driver decision cap, the authoritative starter, the last submitted action
 /// and its actor, and the sampled pilot path (M4 sections 2 and 4). Every
 /// count is of submitted actions; a refused decision is never counted here.
-pub(super) struct PlayAccountV1 {
+struct PlayAccountV1 {
     sampling_seeds: [u64; 2],
     max_decisions: u64,
     decisions: u64,
@@ -345,20 +360,19 @@ impl PlayAccountV1 {
             capped: false,
         }
     }
+}
 
-    /// Both physical seats' sampler streams for this attempt.
-    pub(super) fn sampling_seeds_v1(&self) -> [u64; 2] {
-        self.sampling_seeds
-    }
-
-    /// Records the starter from the initialized game state after reset.
-    pub(super) fn started_v1(&mut self, session: &FastActorSessionV1) {
+impl CollectionPlayHookV1 for PlayAccountV1 {
+    /// Records the starter from the initialized game state after reset, and
+    /// gives both physical seats' sampler streams from the action seed.
+    fn started_v1(&mut self, session: &FastActorSessionV1) -> [u64; 2] {
         self.starting_player = Some(session.game_state().starting_player.0);
+        self.sampling_seeds
     }
 
     /// The driver decision cap, checked before a decision is selected, as
     /// the pod runner's driver checks it.
-    pub(super) fn before_decision_v1(&mut self) -> Result<(), String> {
+    fn before_decision_v1(&mut self) -> Result<(), String> {
         if self.decisions >= self.max_decisions {
             self.capped = true;
             return Err(DECISION_CAP_TEXT.to_owned());
@@ -367,7 +381,7 @@ impl PlayAccountV1 {
     }
 
     /// Accounts one action about to be submitted at decision `d`.
-    pub(super) fn submitted_v1(
+    fn submitted_v1(
         &mut self,
         session: &FastActorSessionV1,
         d: &FastActorDecisionV1,
@@ -515,7 +529,6 @@ fn outcome_v1(
 /// model is M2's deterministic synthetic fresh source widened by the M3.5
 /// portable genesis, so it loads through the production path; it is not a
 /// trained or certified pilot.
-#[cfg(any(test, feature = "eternal-fixtures"))]
 pub fn write_fixture_export_v1(
     directory: &std::path::Path,
     source_binary_sha256: &str,

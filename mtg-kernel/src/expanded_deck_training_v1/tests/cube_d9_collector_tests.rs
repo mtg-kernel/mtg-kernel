@@ -23,6 +23,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const SOURCE_BINARY: &str = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
 
+/// Runs a test body on the engine's stack, as the pod runner's threads and the
+/// attempt workers do.
+fn on_engine_stack(body: impl FnOnce() + Send) {
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn_scoped(scope, body)
+            .unwrap();
+        if let Err(payload) = handle.join() {
+            std::panic::resume_unwind(payload);
+        }
+    });
+}
+
 fn deck(id: &str) -> Vec<u16> {
     let registered = crate::sideboard::checked_in_pauper_registered_deck_by_id_v1(id).unwrap();
     let cards = registered.registered_configuration().mainboard();
@@ -89,37 +103,17 @@ fn request(seed: u64, seats: [usize; 2], caps: GameCaps, sampled: bool) -> FastS
     }
 }
 
-struct Attribution {
-    decisions: u64,
-    first_player_seat: Option<usize>,
-    last_acting_seat: Option<usize>,
-    last_action_source: Option<u16>,
-    pilot_sample: Option<PilotSampleCounts>,
-}
-
-fn attribution(outcome: &FastSessionOutcome) -> Attribution {
+/// The submitted decisions and sampled pilot path of an outcome.
+fn submitted_and_sample(outcome: &FastSessionOutcome) -> (u64, Option<PilotSampleCounts>) {
     match outcome {
         FastSessionOutcome::Finished {
             decisions,
-            first_player_seat,
-            last_acting_seat,
-            last_action_source,
             pilot_sample,
             ..
-        } => Attribution {
-            decisions: *decisions,
-            first_player_seat: *first_player_seat,
-            last_acting_seat: *last_acting_seat,
-            last_action_source: *last_action_source,
-            pilot_sample: pilot_sample.clone(),
-        },
-        FastSessionOutcome::EncoderRefusal(refusal) => Attribution {
-            decisions: refusal.decisions,
-            first_player_seat: refusal.first_player_seat,
-            last_acting_seat: refusal.last_acting_seat,
-            last_action_source: refusal.last_action_source,
-            pilot_sample: refusal.pilot_sample.clone(),
-        },
+        } => (*decisions, pilot_sample.clone()),
+        FastSessionOutcome::EncoderRefusal(refusal) => {
+            (refusal.decisions, refusal.pilot_sample.clone())
+        }
     }
 }
 
@@ -147,36 +141,38 @@ fn assert_conserved(sample: &PilotSampleCounts, submitted: u64) {
 /// the game as the pod runner's driver would (no terminal counts).
 #[test]
 fn d9_reports_the_authoritative_starter_in_pod_seats_for_both_starters() {
-    let collector = collector();
-    let seats = [3, 6];
-    for starting in [0u8, 1] {
-        let request = request(0x0d9_0001 + u64::from(starting), seats, caps(40), false);
-        let outcome = collector.play_v1(&request, starting);
-        let FastSessionOutcome::Finished {
-            decisions,
-            physical_decisions,
-            policy_steps,
-            end,
-            first_player_seat,
-            last_acting_seat,
-            pilot_sample,
-            ..
-        } = outcome
-        else {
-            panic!("starter {starting}: unexpected refusal {outcome:?}");
-        };
-        assert_eq!(end, GameEnd::DecisionCap, "starter {starting}");
-        assert_eq!(decisions, 40);
-        assert_eq!((physical_decisions, policy_steps), (None, None));
-        assert_eq!(
-            first_player_seat,
-            Some(seats[usize::from(starting)]),
-            "starter {starting}"
-        );
-        assert!(matches!(last_acting_seat, Some(3 | 6)));
-        assert_eq!(pilot_sample, None);
-        assert_eq!(request.decision_counter.load(Ordering::Relaxed), 40);
-    }
+    on_engine_stack(|| {
+        let collector = collector();
+        let seats = [3, 6];
+        for starting in [0u8, 1] {
+            let request = request(0x0d9_0001 + u64::from(starting), seats, caps(40), false);
+            let outcome = collector.play_v1(&request, starting);
+            let FastSessionOutcome::Finished {
+                decisions,
+                physical_decisions,
+                policy_steps,
+                end,
+                first_player_seat,
+                last_acting_seat,
+                pilot_sample,
+                ..
+            } = outcome
+            else {
+                panic!("starter {starting}: unexpected refusal {outcome:?}");
+            };
+            assert_eq!(end, GameEnd::DecisionCap, "starter {starting}");
+            assert_eq!(decisions, 40);
+            assert_eq!((physical_decisions, policy_steps), (None, None));
+            assert_eq!(
+                first_player_seat,
+                Some(seats[usize::from(starting)]),
+                "starter {starting}"
+            );
+            assert!(matches!(last_acting_seat, Some(3 | 6)));
+            assert_eq!(pilot_sample, None);
+            assert_eq!(request.decision_counter.load(Ordering::Relaxed), 40);
+        }
+    });
 }
 
 /// The D9 accounting never changes M2's play: under the session's own
@@ -184,107 +180,108 @@ fn d9_reports_the_authoritative_starter_in_pod_seats_for_both_starters() {
 /// the same terminal, and the account's submitted actions are its policy steps.
 #[test]
 fn d9_accounting_is_observational_on_m2_play() {
-    let seed = 0x0d9_0002;
-    let mut capped = caps(16_384);
-    capped.max_physical_decisions = 30;
-    let mut request = request(seed, [0, 1], capped, true);
-    // The native collector draws both seats' streams from the episode seed.
-    request.action_seed = request.env_seed;
-    let episode = cube_d9_collector_v1::episode_for_test_v1(&request, 0);
-    let learner = test_behavior(&FrozenPlayPolicyV1::training_fixture_v4(), false);
-    let mut native_policy = flat_v9_policy();
-    let native = collect_episode_hooked_with_options_v1(
-        &mut native_policy,
-        &learner,
-        None,
-        &episode,
-        None,
-        CollectionEpisodeOptionsV1 {
-            typed_refusals: true,
-            ..Default::default()
-        },
-    );
-    let Err(CollectEpisodeErrorV1::NonNatural(native_terminal)) = native else {
-        panic!("expected the session cap to end the native game");
-    };
-    let outcome = collector().play_v1(&request, 0);
-    let FastSessionOutcome::Finished {
-        decisions,
-        physical_decisions,
-        policy_steps,
-        end,
-        pilot_sample,
-        ..
-    } = outcome
-    else {
-        panic!("unexpected refusal {outcome:?}");
-    };
-    assert_eq!(
-        physical_decisions,
-        Some(native_terminal.physical_decision_count)
-    );
-    assert_eq!(policy_steps, Some(native_terminal.policy_step_count));
-    assert_eq!(decisions, native_terminal.policy_step_count);
-    let GameEnd::Terminal {
-        code,
-        classification,
-        reason,
-    } = end
-    else {
-        panic!("expected a terminal halt, got {end:?}");
-    };
-    assert_eq!(
-        serde_json::to_value(native_terminal.terminal_code).unwrap(),
-        code.as_str()
-    );
-    assert_eq!(
-        serde_json::to_value(native_terminal.terminal_classification).unwrap(),
-        classification.as_str()
-    );
-    assert_eq!(reason, native_terminal.terminal_reason);
-    assert_conserved(&pilot_sample.unwrap(), decisions);
+    on_engine_stack(|| {
+        let seed = 0x0d9_0002;
+        let mut capped = caps(16_384);
+        capped.max_physical_decisions = 30;
+        let mut request = request(seed, [0, 1], capped, true);
+        // The native collector draws both seats' streams from the episode seed.
+        request.action_seed = request.env_seed;
+        let episode = cube_d9_collector_v1::episode_for_test_v1(&request, 0);
+        let learner = test_behavior(&FrozenPlayPolicyV1::training_fixture_v4(), false);
+        let mut native_policy = flat_v9_policy();
+        let native = collect_episode_hooked_with_options_v1(
+            &mut native_policy,
+            &learner,
+            None,
+            &episode,
+            None,
+            CollectionEpisodeOptionsV1 {
+                typed_refusals: true,
+                ..Default::default()
+            },
+        );
+        let Err(CollectEpisodeErrorV1::NonNatural(native_terminal)) = native else {
+            panic!("expected the session cap to end the native game");
+        };
+        let outcome = collector().play_v1(&request, 0);
+        let FastSessionOutcome::Finished {
+            decisions,
+            physical_decisions,
+            policy_steps,
+            end,
+            pilot_sample,
+            ..
+        } = outcome
+        else {
+            panic!("unexpected refusal {outcome:?}");
+        };
+        assert_eq!(
+            physical_decisions,
+            Some(native_terminal.physical_decision_count)
+        );
+        assert_eq!(policy_steps, Some(native_terminal.policy_step_count));
+        assert_eq!(decisions, native_terminal.policy_step_count);
+        let GameEnd::Terminal {
+            code,
+            classification,
+            reason,
+        } = end
+        else {
+            panic!("expected a terminal halt, got {end:?}");
+        };
+        assert_eq!(
+            serde_json::to_value(native_terminal.terminal_code).unwrap(),
+            code.as_str()
+        );
+        assert_eq!(
+            serde_json::to_value(native_terminal.terminal_classification).unwrap(),
+            classification.as_str()
+        );
+        assert_eq!(reason, native_terminal.terminal_reason);
+        assert_conserved(&pilot_sample.unwrap(), decisions);
+    });
 }
 
 /// M4 section 4: sampling is observational, and the sample conserves chosen
 /// counts and bounds every offered count.
 #[test]
 fn d9_sampled_path_is_observational_and_conserves_counts() {
-    let collector = collector();
-    let plain = collector.play_v1(&request(0x0d9_0003, [1, 4], caps(60), false), 0);
-    let sampled = collector.play_v1(&request(0x0d9_0003, [1, 4], caps(60), true), 0);
-    let (plain_attribution, sampled_attribution) = (attribution(&plain), attribution(&sampled));
-    assert_eq!(plain_attribution.pilot_sample, None);
-    let sample = sampled_attribution.pilot_sample.clone().unwrap();
-    assert_conserved(&sample, sampled_attribution.decisions);
-    assert_eq!(sample.refused_decisions, 0);
-    let strip = |outcome: FastSessionOutcome| match outcome {
-        FastSessionOutcome::Finished {
-            decisions,
-            physical_decisions,
-            policy_steps,
-            end,
-            last_action_source,
-            first_player_seat,
-            last_acting_seat,
-            ..
-        } => (
-            decisions,
-            physical_decisions,
-            policy_steps,
-            end,
-            last_action_source,
-            first_player_seat,
-            last_acting_seat,
-        ),
-        other => panic!("unexpected refusal {other:?}"),
-    };
-    assert_eq!(strip(plain), strip(sampled));
-    // The same request replays exactly.
-    let again = collector.play_v1(&request(0x0d9_0003, [1, 4], caps(60), true), 0);
-    assert_eq!(
-        attribution(&again).pilot_sample,
-        sampled_attribution.pilot_sample
-    );
+    on_engine_stack(|| {
+        let collector = collector();
+        let plain = collector.play_v1(&request(0x0d9_0003, [1, 4], caps(60), false), 0);
+        let sampled = collector.play_v1(&request(0x0d9_0003, [1, 4], caps(60), true), 0);
+        assert_eq!(submitted_and_sample(&plain).1, None);
+        let (submitted, sample) = submitted_and_sample(&sampled);
+        let sample = sample.unwrap();
+        assert_conserved(&sample, submitted);
+        assert_eq!(sample.refused_decisions, 0);
+        let strip = |outcome: FastSessionOutcome| match outcome {
+            FastSessionOutcome::Finished {
+                decisions,
+                physical_decisions,
+                policy_steps,
+                end,
+                last_action_source,
+                first_player_seat,
+                last_acting_seat,
+                ..
+            } => (
+                decisions,
+                physical_decisions,
+                policy_steps,
+                end,
+                last_action_source,
+                first_player_seat,
+                last_acting_seat,
+            ),
+            other => panic!("unexpected refusal {other:?}"),
+        };
+        assert_eq!(strip(plain), strip(sampled));
+        // The same request replays exactly.
+        let again = collector.play_v1(&request(0x0d9_0003, [1, 4], caps(60), true), 0);
+        assert_eq!(submitted_and_sample(&again), (submitted, Some(sample)));
+    });
 }
 
 /// D11.3 item 3 and M4 section 5: a typed encoder refusal halts with its exact
@@ -292,61 +289,63 @@ fn d9_sampled_path_is_observational_and_conserves_counts() {
 /// refused decision; a decision-0 refusal has no actor and no charged card.
 #[test]
 fn d9_typed_refusals_keep_the_kind_prefix_and_attribution() {
-    let collector = collector();
-    for (seed, refused_step) in [(0x0d9_0004_u64, 0_u64), (0x0d9_0005, 7)] {
+    on_engine_stack(|| {
+        let collector = collector();
+        for (seed, refused_step) in [(0x0d9_0004_u64, 0_u64), (0x0d9_0005, 7)] {
+            encoder_refusal_voids_v1::inject_refusal_for_test_v1(
+                seed,
+                refused_step,
+                FlatDecisionErrorV2::UnsupportedVisibleObservation,
+            );
+            let request = request(seed, [2, 5], caps(16_384), true);
+            let outcome = collector.play_v1(&request, 0);
+            let FastSessionOutcome::EncoderRefusal(refusal) = &outcome else {
+                panic!("expected a typed refusal at step {refused_step}, got {outcome:?}");
+            };
+            assert_eq!(refusal.kind, "UnsupportedVisibleObservation");
+            assert_eq!(refusal.decisions, refused_step);
+            assert_eq!(refusal.first_player_seat, Some(2));
+            let sample = refusal.pilot_sample.clone().unwrap();
+            assert_eq!(sample.refused_decisions, 1);
+            assert_conserved(&sample, refused_step);
+            if refused_step == 0 {
+                assert_eq!(refusal.last_acting_seat, None);
+                assert_eq!(refusal.last_action_source, None);
+            } else {
+                assert!(matches!(refusal.last_acting_seat, Some(2 | 5)));
+            }
+        }
+        // Through the D9 adapter, the refusal is the pod runner's typed halt.
+        let seed = 0x0d9_0006_u64;
         encoder_refusal_voids_v1::inject_refusal_for_test_v1(
             seed,
-            refused_step,
-            FlatDecisionErrorV2::UnsupportedVisibleObservation,
+            3,
+            FlatDecisionErrorV2::Action(
+                crate::rl_session::FlatActionDecisionSliceErrorV1::UnsupportedLegalAction,
+            ),
         );
-        let request = request(seed, [2, 5], caps(16_384), true);
-        let outcome = collector.play_v1(&request, 0);
-        let FastSessionOutcome::EncoderRefusal(refusal) = &outcome else {
-            panic!("expected a typed refusal at step {refused_step}, got {outcome:?}");
+        let config =
+            D9PilotConfig::for_compiled_kernel(fixture_pin(), D9DecodingMode::SampleTemp1Wide, 0.0);
+        let pilot = D9GamePilot::new(config, collector).unwrap();
+        let decks = [
+            crate::cube_seat_v1::canonical_deck(&deck("Burn")),
+            crate::cube_seat_v1::canonical_deck(&deck("Elves")),
+        ];
+        let spec = AttemptSpec {
+            decks: [&decks[0], &decks[1]],
+            seats: [0, 1],
+            episode: seed,
+            env_seed: seed,
+            action_seed: 9,
         };
-        assert_eq!(refusal.kind, "UnsupportedVisibleObservation");
-        assert_eq!(refusal.decisions, refused_step);
-        assert_eq!(refusal.first_player_seat, Some(2));
-        let sample = refusal.pilot_sample.clone().unwrap();
-        assert_eq!(sample.refused_decisions, 1);
-        assert_conserved(&sample, refused_step);
-        if refused_step == 0 {
-            assert_eq!(refusal.last_acting_seat, None);
-            assert_eq!(refusal.last_action_source, None);
-        } else {
-            assert!(matches!(refusal.last_acting_seat, Some(2 | 5)));
-        }
-    }
-    // Through the D9 adapter, the refusal is the pod runner's typed halt.
-    let seed = 0x0d9_0006_u64;
-    encoder_refusal_voids_v1::inject_refusal_for_test_v1(
-        seed,
-        3,
-        FlatDecisionErrorV2::Action(
-            crate::rl_session::FlatActionDecisionSliceErrorV1::UnsupportedLegalAction,
-        ),
-    );
-    let config =
-        D9PilotConfig::for_compiled_kernel(fixture_pin(), D9DecodingMode::SampleTemp1Wide, 0.0);
-    let pilot = D9GamePilot::new(config, collector).unwrap();
-    let decks = [
-        crate::cube_seat_v1::canonical_deck(&deck("Burn")),
-        crate::cube_seat_v1::canonical_deck(&deck("Elves")),
-    ];
-    let spec = AttemptSpec {
-        decks: [&decks[0], &decks[1]],
-        seats: [0, 1],
-        episode: seed,
-        env_seed: seed,
-        action_seed: 9,
-    };
-    let outcome = pilot.play_sampled(&spec, &caps(16_384));
-    assert_eq!(outcome.decisions, 3);
-    assert_eq!(
-        crate::cube_pod_runner_v1::stop_kind(&outcome.end).as_deref(),
-        Some("terminal:encoder_refusal:Action(UnsupportedLegalAction)")
-    );
-    assert_eq!(outcome.pilot_sample.unwrap().refused_decisions, 1);
+        let outcome = pilot.play_sampled(&spec, &caps(16_384));
+        assert_eq!(outcome.decisions, 3);
+        assert_eq!(
+            crate::cube_pod_runner_v1::stop_kind(&outcome.end).as_deref(),
+            Some("terminal:encoder_refusal:Action(UnsupportedLegalAction)")
+        );
+        assert_eq!(outcome.pilot_sample.unwrap().refused_decisions, 1);
+    });
 }
 
 /// M3.5: D9 plays only the release decoding with M3's positive-zero offset
@@ -383,144 +382,147 @@ fn d9_requests_outside_the_m3_release_are_refused() {
 /// plays; a corrupted export or config fails closed.
 #[test]
 fn d9_certified_export_loads_its_pin_and_fails_closed_on_corruption() {
-    let dir = crate::test_temp_dir_v1::TempTestDir::new_v1("d9-certified-export");
-    let export = write_fixture_export_v1(dir.path(), SOURCE_BINARY).unwrap();
-    let collector = M2FastSessionCollectorV1::load_v1(&export).unwrap();
-    let pin = collector.pin().clone();
-    let checkpoint = export.source.checkpoint.as_ref().unwrap();
-    assert_eq!(pin.checkpoint_sha256, checkpoint.sha256);
-    assert_eq!(pin.after_state_sha256.len(), 64);
-    assert_eq!(
-        pin.card_database_sha256,
-        format!("{KERNEL_CARDDB_HASH:016x}")
-    );
-    assert_eq!(
-        pin.table_sha256,
-        crate::native_flat_tensorizer_v9::FEATURE_DESCRIPTOR_SHA256_V9
-    );
-    assert_eq!(pin.training_math, "portable-math-v1");
-    assert_eq!(pin.source_binary_sha256, SOURCE_BINARY);
-    assert_eq!(pin.decoding, M3_SAMPLE_TEMP1_WIDE_V1);
-
-    // Corrupted exports.
-    let refused = |mutate: &dyn Fn(&mut D9ExportV1)| {
-        let mut export = export.clone();
-        mutate(&mut export);
-        M2FastSessionCollectorV1::load_v1(&export).err()
-    };
-    assert!(refused(&|e| e.schema = "mtg-kernel-d9-export/v0".into()).is_some());
-    assert!(refused(&|e| e.source_binary_sha256 = "5E".repeat(32)).is_some());
-    assert!(refused(&|e| {
-        e.source.checkpoint.as_mut().unwrap().sha256 = "00".repeat(32);
-    })
-    .is_some());
-    assert!(refused(&|e| e.source.checkpoint = None).is_some());
-    assert!(refused(&|e| {
-        e.source.feature_transfer.expected_feature_contract_digest =
-            crate::native_flat_tensorizer_v4::FEATURE_CONTRACT_DIGEST_V4.into();
-        e.source.feature_transfer.expected_feature_encoding_digest =
-            crate::native_flat_tensorizer_v4::FEATURE_ENCODING_DIGEST_V4.into();
-    })
-    .is_some());
-    let table = dir.path().join("table.json");
-    fs::write(&table, b"{}").unwrap();
-    let arm_e = refused(&|e| {
-        e.card_semantics = Some(CardSemanticsConfigV1 {
-            table_path: table.clone(),
-            table_sha256: crate::cube_read_plan_v1::sha256_hex(b"{}"),
-        });
-    })
-    .unwrap();
-    assert!(arm_e.contains("ID-only"), "{arm_e}");
-    // A checkpoint whose bytes changed, re-pinned to the changed bytes.
-    let mut tampered = export.clone();
-    let original = fs::read(&checkpoint.path).unwrap();
-    let text = String::from_utf8(original).unwrap();
-    let state = pin.after_state_sha256.as_str();
-    assert!(text.contains(state));
-    let changed = text.replacen(state, &"0".repeat(64), 1);
-    let path = dir.path().join("tampered-checkpoint.json");
-    fs::write(&path, &changed).unwrap();
-    tampered.source.checkpoint = Some(PinnedFileV1 {
-        path,
-        sha256: crate::cube_read_plan_v1::sha256_hex(changed.as_bytes()),
-    });
-    assert!(M2FastSessionCollectorV1::load_v1(&tampered).is_err());
-
-    // Config binding: every pin field, and the exact keep offset.
-    let config =
-        D9PilotConfig::for_compiled_kernel(pin.clone(), D9DecodingMode::SampleTemp1Wide, 0.0);
-    assert!(load_certified_pilot(config.clone(), &export).is_ok());
-    let fields: [(&str, fn(&mut PilotPin)); 7] = [
-        ("checkpoint_sha256", |p| {
-            p.checkpoint_sha256 = "ab".repeat(32)
-        }),
-        ("after_state_sha256", |p| {
-            p.after_state_sha256 = "ab".repeat(32)
-        }),
-        ("card_database_sha256", |p| {
-            p.card_database_sha256 = "0".repeat(16)
-        }),
-        ("table_sha256", |p| p.table_sha256 = "ab".repeat(32)),
-        ("training_math", |p| {
-            p.training_math = "platform-libm".into()
-        }),
-        ("source_binary_sha256", |p| {
-            p.source_binary_sha256 = "ab".repeat(32)
-        }),
-        ("decoding", |p| {
-            p.decoding = "uniform-index-splitmix64-v1".into()
-        }),
-    ];
-    for (field, mutate) in fields {
-        let mut wrong = config.clone();
-        mutate(&mut wrong.pin);
-        if field == "card_database_sha256" {
-            wrong.expected_card_database_sha256 = wrong.pin.card_database_sha256.clone();
-        }
-        assert!(
-            load_certified_pilot(wrong, &export).is_err(),
-            "{field} must fail closed"
+    on_engine_stack(|| {
+        let dir = crate::test_temp_dir_v1::TempTestDir::new_v1("d9-certified-export");
+        let export = write_fixture_export_v1(dir.path(), SOURCE_BINARY).unwrap();
+        let collector = M2FastSessionCollectorV1::load_v1(&export).unwrap();
+        let pin = collector.pin().clone();
+        let checkpoint = export.source.checkpoint.as_ref().unwrap();
+        assert_eq!(pin.checkpoint_sha256, checkpoint.sha256);
+        assert_eq!(pin.after_state_sha256.len(), 64);
+        assert_eq!(
+            pin.card_database_sha256,
+            format!("{KERNEL_CARDDB_HASH:016x}")
         );
-    }
-    for bits in [0x8000_0000_u32, 1, 0.5_f32.to_bits()] {
-        let mut offset = config.clone();
-        offset.london_keep_offset_bits = bits;
-        assert!(matches!(
-            load_certified_pilot(offset, &export),
-            Err(D9AdapterError::PinMismatch {
-                field: "london_keep_offset_bits",
-                ..
-            })
-        ));
-    }
+        assert_eq!(
+            pin.table_sha256,
+            crate::native_flat_tensorizer_v9::FEATURE_DESCRIPTOR_SHA256_V9
+        );
+        assert_eq!(pin.training_math, "portable-math-v1");
+        assert_eq!(pin.source_binary_sha256, SOURCE_BINARY);
+        assert_eq!(pin.decoding, M3_SAMPLE_TEMP1_WIDE_V1);
 
-    // Registered, the load sees the config; the pilot plays bounded games.
-    let mut registry = D9PilotRegistry::new();
-    registry
-        .register_certified_export(config.clone(), &export)
-        .unwrap();
-    let pilot = registry.load_checkpoint(&pin, &config).unwrap();
-    let mut negative_zero = config.clone();
-    negative_zero.london_keep_offset_bits = 0x8000_0000;
-    assert!(registry.load_checkpoint(&pin, &negative_zero).is_err());
-    let decks = [
-        crate::cube_seat_v1::canonical_deck(&deck("Burn")),
-        crate::cube_seat_v1::canonical_deck(&deck("Elves")),
-    ];
-    for seats in [[0, 7], [7, 0]] {
-        let spec = AttemptSpec {
-            decks: [&decks[0], &decks[1]],
-            seats,
-            episode: 1,
-            env_seed: 0x0d9_0008,
-            action_seed: 0x0d9_0009,
+        // Corrupted exports.
+        let refused = |mutate: &dyn Fn(&mut D9ExportV1)| {
+            let mut export = export.clone();
+            mutate(&mut export);
+            M2FastSessionCollectorV1::load_v1(&export).err()
         };
-        let outcome = pilot.play_sampled(&spec, &caps(25));
-        assert_eq!(outcome.end, GameEnd::DecisionCap);
-        assert_eq!(outcome.first_player_seat, Some(seats[0]));
-        assert_conserved(&outcome.pilot_sample.unwrap(), 25);
-    }
+        assert!(refused(&|e| e.schema = "mtg-kernel-d9-export/v0".into()).is_some());
+        assert!(refused(&|e| e.source_binary_sha256 = "5E".repeat(32)).is_some());
+        assert!(refused(&|e| {
+            e.source.checkpoint.as_mut().unwrap().sha256 = "00".repeat(32);
+        })
+        .is_some());
+        assert!(refused(&|e| e.source.checkpoint = None).is_some());
+        assert!(refused(&|e| {
+            e.source.feature_transfer.expected_feature_contract_digest =
+                crate::native_flat_tensorizer_v4::FEATURE_CONTRACT_DIGEST_V4.into();
+            e.source.feature_transfer.expected_feature_encoding_digest =
+                crate::native_flat_tensorizer_v4::FEATURE_ENCODING_DIGEST_V4.into();
+        })
+        .is_some());
+        let table = dir.path().join("table.json");
+        fs::write(&table, b"{}").unwrap();
+        let arm_e = refused(&|e| {
+            e.card_semantics = Some(CardSemanticsConfigV1 {
+                table_path: table.clone(),
+                table_sha256: crate::cube_read_plan_v1::sha256_hex(b"{}"),
+            });
+        })
+        .unwrap();
+        assert!(arm_e.contains("ID-only"), "{arm_e}");
+        // A checkpoint whose bytes changed, re-pinned to the changed bytes.
+        let mut tampered = export.clone();
+        let original = fs::read(&checkpoint.path).unwrap();
+        let text = String::from_utf8(original).unwrap();
+        let state = pin.after_state_sha256.as_str();
+        assert!(text.contains(state));
+        let changed = text.replacen(state, &"0".repeat(64), 1);
+        let path = dir.path().join("tampered-checkpoint.json");
+        fs::write(&path, &changed).unwrap();
+        tampered.source.checkpoint = Some(PinnedFileV1 {
+            path,
+            sha256: crate::cube_read_plan_v1::sha256_hex(changed.as_bytes()),
+        });
+        assert!(M2FastSessionCollectorV1::load_v1(&tampered).is_err());
+
+        // Config binding: every pin field, and the exact keep offset.
+        let config =
+            D9PilotConfig::for_compiled_kernel(pin.clone(), D9DecodingMode::SampleTemp1Wide, 0.0);
+        assert!(load_certified_pilot(config.clone(), &export).is_ok());
+        type PinEdit = fn(&mut PilotPin);
+        let fields: [(&str, PinEdit); 7] = [
+            ("checkpoint_sha256", |p| {
+                p.checkpoint_sha256 = "ab".repeat(32)
+            }),
+            ("after_state_sha256", |p| {
+                p.after_state_sha256 = "ab".repeat(32)
+            }),
+            ("card_database_sha256", |p| {
+                p.card_database_sha256 = "0".repeat(16)
+            }),
+            ("table_sha256", |p| p.table_sha256 = "ab".repeat(32)),
+            ("training_math", |p| {
+                p.training_math = "platform-libm".into()
+            }),
+            ("source_binary_sha256", |p| {
+                p.source_binary_sha256 = "ab".repeat(32)
+            }),
+            ("decoding", |p| {
+                p.decoding = "uniform-index-splitmix64-v1".into()
+            }),
+        ];
+        for (field, mutate) in fields {
+            let mut wrong = config.clone();
+            mutate(&mut wrong.pin);
+            if field == "card_database_sha256" {
+                wrong.expected_card_database_sha256 = wrong.pin.card_database_sha256.clone();
+            }
+            assert!(
+                load_certified_pilot(wrong, &export).is_err(),
+                "{field} must fail closed"
+            );
+        }
+        for bits in [0x8000_0000_u32, 1, 0.5_f32.to_bits()] {
+            let mut offset = config.clone();
+            offset.london_keep_offset_bits = bits;
+            assert!(matches!(
+                load_certified_pilot(offset, &export),
+                Err(D9AdapterError::PinMismatch {
+                    field: "london_keep_offset_bits",
+                    ..
+                })
+            ));
+        }
+
+        // Registered, the load sees the config; the pilot plays bounded games.
+        let mut registry = D9PilotRegistry::new();
+        registry
+            .register_certified_export(config.clone(), &export)
+            .unwrap();
+        let pilot = registry.load_checkpoint(&pin, &config).unwrap();
+        let mut negative_zero = config.clone();
+        negative_zero.london_keep_offset_bits = 0x8000_0000;
+        assert!(registry.load_checkpoint(&pin, &negative_zero).is_err());
+        let decks = [
+            crate::cube_seat_v1::canonical_deck(&deck("Burn")),
+            crate::cube_seat_v1::canonical_deck(&deck("Elves")),
+        ];
+        for seats in [[0, 7], [7, 0]] {
+            let spec = AttemptSpec {
+                decks: [&decks[0], &decks[1]],
+                seats,
+                episode: 1,
+                env_seed: 0x0d9_0008,
+                action_seed: 0x0d9_0009,
+            };
+            let outcome = pilot.play_sampled(&spec, &caps(25));
+            assert_eq!(outcome.end, GameEnd::DecisionCap);
+            assert_eq!(outcome.first_player_seat, Some(seats[0]));
+            assert_conserved(&outcome.pilot_sample.unwrap(), 25);
+        }
+    });
 }
 
 /// The FlatV9 episode a D9 attempt plays is M3's Cube contract.

@@ -105,6 +105,7 @@ pub use encoder_refusal_voids_v1::{
     EncoderRefusalVoidsV1,
 };
 /// The D9 learned pilot on M2's native collector (M5 PR3).
+#[cfg(feature = "eternal-fixtures")]
 pub mod cube_d9_collector_v1;
 #[cfg(feature = "eternal-fixtures")]
 pub mod cube_t13_panel_v1;
@@ -4120,7 +4121,26 @@ struct CollectionEpisodeOptionsV1<'a> {
     progress: Option<&'a std::sync::atomic::AtomicU64>,
     /// D9 (`cube_d9_collector_v1`): the pod runner's play accounting and the
     /// attempt's own sampler streams. None keeps every prior behavior.
-    play: Option<&'a mut cube_d9_collector_v1::PlayAccountV1>,
+    play: Option<&'a mut dyn CollectionPlayHookV1>,
+}
+
+/// An observer of one collection episode's play inside the collector loop
+/// (the D9 pilot's play accounting, `cube_d9_collector_v1`). It supplies both
+/// physical seats' sampler streams after reset, may end the episode before a
+/// decision is selected, and sees each action about to be submitted. It never
+/// changes a selection.
+pub(crate) trait CollectionPlayHookV1 {
+    /// Called once after reset; returns both physical seats' sampler streams.
+    fn started_v1(&mut self, session: &FastActorSessionV1) -> [u64; 2];
+    /// Called before each decision is selected; an error ends the episode.
+    fn before_decision_v1(&mut self) -> Result<(), String>;
+    /// Called with each action about to be submitted at decision `d`.
+    fn submitted_v1(
+        &mut self,
+        session: &FastActorSessionV1,
+        d: &FastActorDecisionV1,
+        selected: u32,
+    );
 }
 
 /// `typed_refusals` (T15 or T13) returns a V4
@@ -4204,10 +4224,7 @@ fn collect_episode_hooked_with_options_v1(
     let mut session = episode_session_v1(episode, &configs)?;
     restore_reset_cut_v1(&mut session, episode)?;
     let seeds = match play.as_deref_mut() {
-        Some(play) => {
-            play.started_v1(&session);
-            play.sampling_seeds_v1()
-        }
+        Some(play) => play.started_v1(&session),
         None => paired_policy_seeds_v1(episode.seed),
     };
     policy.reset_sampling_v1(seeds);
@@ -17089,6 +17106,7 @@ pub(crate) mod tests {
         assert_eq!(capped_session.max_stack_objects(), Some(16));
     }
 
+    #[cfg(feature = "eternal-fixtures")]
     mod cube_d9_collector_tests;
     pub(crate) mod deck_format_tests;
     mod field_coverage_probe_v1;
