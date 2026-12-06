@@ -322,11 +322,29 @@ fn virtual_time_walk_cease_stops_before_clearing_relations() {
     let (mut state, walk) = paid_spell(PlayerId::P1, "Time Walk", 1, 1);
     let (copy, copy_id) = copy_spell_for(&mut state, walk, PlayerId::P1).unwrap();
     late_writes_v1::take();
-    let ((below, continued), (crossed, stopped)) =
-        around_receipt(&state, resolve_top_of_stack, |event| {
-            matches!(event, CommittedEvent::ExtraTurnVirtualCeasedV1 { stack_item_id, .. }
+    let (_, (crossed, stopped)) = around_receipt(&state, resolve_top_of_stack, |event| {
+        matches!(event, CommittedEvent::ExtraTurnVirtualCeasedV1 { stack_item_id, .. }
             if *stack_item_id == copy_id)
-        });
+    });
+    // Re-fit (round 20): main's copy record now charges after the cease
+    // receipt, so the fit run is sized to the whole resolution.
+    let mut pilot = state.clone();
+    crate::step_bound_v1::receipt_tests_v1::start_at(&mut pilot, 0);
+    assert_eq!(
+        resolve_top_of_stack(&mut pilot),
+        ResolutionProgress::Complete
+    );
+    let cost = crate::step_bound_v1::steps_since_decision_v1(&pilot);
+    let mut below = state.clone();
+    crate::step_bound_v1::receipt_tests_v1::start_at(
+        &mut below,
+        crate::step_bound_v1::STEP_BOUND_V1 - cost,
+    );
+    let continued = resolve_top_of_stack(&mut below);
+    assert_eq!(
+        crate::step_bound_v1::steps_since_decision_v1(&below),
+        crate::step_bound_v1::STEP_BOUND_V1
+    );
     assert_eq!(continued, ResolutionProgress::Complete);
     assert_eq!(stopped, ResolutionProgress::Suspended);
     assert!(below

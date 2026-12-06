@@ -46406,8 +46406,22 @@ mod tests {
                 ..
             }
         ));
+        // #1070 admits an answer only against the issued decision, and the
+        // driver's preflight halts this restored world first. The answer is
+        // refused with that halt, the world is unchanged, and no game result
+        // is recorded.
+        let before = restored.clone();
         let error = issue_and_step_for_test(&mut restored, Action::Pass).unwrap_err();
-        assert!(error.contains(expected), "{error}");
+        assert!(
+            error.contains("Halted { mechanic: InvalidEffectContinuation"),
+            "{error}"
+        );
+        assert_eq!(restored, before);
+        assert_eq!(check_game_over(&restored), None);
+        assert!(restored.players.iter().all(|player| !player.has_lost));
+        // Main's refusal text, from the world checks `step` runs first.
+        let refusal = validate_step_world_v1(&mut restored.clone()).unwrap_err();
+        assert!(refusal.contains(expected), "{refusal}");
     }
 
     /// FDN builds alone cannot place Weather the Storm's trigger.
