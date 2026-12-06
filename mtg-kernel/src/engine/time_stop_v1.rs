@@ -235,8 +235,11 @@ pub(crate) fn validate(state: &GameState) -> Result<(), String> {
             &expected_operation,
             |replay| {
                 match &saved.operation {
+                    // As `begin` ran it live: under the spell's resolution
+                    // mark and in no processing scope. The owners it
+                    // validates replay their own resolutions inside it.
                     OperationV1::Dispose { item } => {
-                        crate::step_bound_v1::with_processing_object_v1(
+                        crate::step_bound_v1::as_live_resolution_v1(
                             replay,
                             item.source,
                             |replay| apply(replay, &saved.operation),

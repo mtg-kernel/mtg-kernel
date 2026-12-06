@@ -693,6 +693,26 @@ pub(crate) fn with_resolving_source_v1<T>(
     result
 }
 
+/// Replays a saved resolution of `source` as it ran live: under its
+/// resolution mark, outside any processing scope. A replayed world takes
+/// its scopes from the validating frame's meter; a live resolution never
+/// runs in a processing scope (see [`with_resolving_source_v1`]), so the
+/// inherited scope is set aside for the replay and restored after it.
+pub(crate) fn as_live_resolution_v1<T>(
+    replay: &mut GameState,
+    source: ObjectId,
+    work: impl FnOnce(&mut GameState) -> T,
+) -> T {
+    let mut budget = replay.engine.event_history.step_budget_v1();
+    let inherited = budget.processing_source.take();
+    replay.engine.event_history.set_step_budget_v1(budget);
+    let result = with_resolving_source_v1(replay, source, work);
+    let mut budget = replay.engine.event_history.step_budget_v1();
+    budget.processing_source = inherited;
+    replay.engine.event_history.set_step_budget_v1(budget);
+    result
+}
+
 /// The meter of a discarded preview: scratch copies of the live world that
 /// the preview pays on. A carried meter starts at the live interval's steps
 /// and adds each scratch copy's work to it, so the owner keeps the
