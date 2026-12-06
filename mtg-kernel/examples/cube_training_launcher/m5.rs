@@ -621,6 +621,9 @@ pub(super) enum Recovery {
     SignedResume,
     /// Another host is the lineage's authorized host; PR2 refuses any host change.
     AuthorizedElsewhere,
+    /// A store error whose binding could not be read: nothing is cleared until
+    /// the lead has resolved it.
+    ResolveStore,
 }
 
 /// Refinement 8, 16:12Z, the one recovery table: the advice for a refusal of a
@@ -642,6 +645,9 @@ pub(super) fn recovery_advice(
         Recovery::AuthorizedElsewhere => {
             format!("the lineage's authorized host is {host}; PR2 refuses any host change")
         }
+        Recovery::ResolveStore => format!(
+            "have the lead resolve the store error, then rerun {requested}; nothing is cleared"
+        ),
         Recovery::LeadClears if b1 => format!(
             "have the lead clear {builder} and B1's host records, then rerun the preparation"
         ),
@@ -803,10 +809,11 @@ pub(super) fn settle_first_preparation(
     let committed = recorded_prepare_host(root, lineage).map_err(unreadable(true))?;
     if let Some(host) = &committed {
         check_host_name(host)?;
-        // Round 16 finding 1: a B1 prepare on another machine than the
-        // committed host is a host change, refused as such before anything
-        // else; clearing advice there would rebind the lineage.
-        if b1_prepare && host != machine {
+        // Rounds 16 and 17: any launch (prepare, run or resume) on another
+        // machine than the committed host is a host change, refused as such
+        // as soon as the committed host is known, before any other advice;
+        // clearing advice there would let that machine rebind the lineage.
+        if host != machine {
             return Err(refused(
                 requested,
                 &run,
@@ -1278,7 +1285,34 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
             "K2 waits for the certified gate pin (Gate 5); this launcher admits B1 and K1".into(),
         );
     }
-    let lineage_lock = lock_preparation(&args.root, lineage)?;
+    let lineage_lock = match lock_preparation(&args.root, lineage) {
+        Ok(lock) => lock,
+        // Round 17 advisory: lock I/O comes before settlement, so its advice
+        // takes the commit status read without the lock; if that read fails
+        // too, the advice does not depend on it. "Another launch is running"
+        // is not an I/O error and passes through.
+        Err(error)
+            if matches!(
+                error.downcast_ref::<TrainingDriverError>(),
+                Some(TrainingDriverError::Io(_))
+            ) =>
+        {
+            let (kind, committed) = match recorded_prepare_host(&args.root, lineage) {
+                Ok(record) if args.prepare => (Recovery::LeadClears, record.is_some()),
+                Ok(record) => (Recovery::SignedResume, record.is_some()),
+                Err(_) => (Recovery::ResolveStore, false),
+            };
+            return Err(refused(
+                run,
+                run,
+                None,
+                &format!("could not take the lineage lock ({error})"),
+                kind,
+                committed,
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     let machine = admitted.machine_host.as_str();
     let builder_run = m5_run_id(M5Phase::B1, lineage);
     let b1_prepare = args.prepare && phase == M5Phase::B1;

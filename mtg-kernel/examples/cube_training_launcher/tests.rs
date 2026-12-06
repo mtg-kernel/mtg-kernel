@@ -3472,7 +3472,7 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
     // (run, kind, committed) row, the exact action, its run target and what
     // happens to the lineage's binding. No K1-or-later row clears a host
     // record; every B1 row that clears clears B1's host records with b<n>.
-    use m5::Recovery::{AuthorizedElsewhere, LeadClears, SignedResume};
+    use m5::Recovery::{AuthorizedElsewhere, LeadClears, ResolveStore, SignedResume};
     let host_change = "the lineage's authorized host is host-a; PR2 refuses any host change";
     let b1_clears = |b: &str| {
         format!("have the lead clear {b} and B1's host records, then rerun the preparation")
@@ -3504,7 +3504,21 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
             expected.push((run, AuthorizedElsewhere, committed, host_change.to_owned()));
         }
     }
-    assert_eq!(expected.len(), 30);
+    // Round 17 advisory: a store error whose binding could not be read clears
+    // nothing, for every phase.
+    for run in ["b1", "b2", "k1", "k1r2", "k2"] {
+        for committed in [true, false] {
+            expected.push((
+                run,
+                ResolveStore,
+                committed,
+                format!(
+                    "have the lead resolve the store error, then rerun {run}; nothing is cleared"
+                ),
+            ));
+        }
+    }
+    assert_eq!(expected.len(), 40);
     for (run, kind, committed, advice) in &expected {
         assert_eq!(
             &m5::recovery_advice(run, *kind, *committed, Some("host-a")),
@@ -3568,4 +3582,58 @@ fn m5_k1_receipt_failure_keeps_the_committed_record() {
     assert!(error
         .to_string()
         .contains("have the lead clear b1 and B1's host records"));
+}
+
+#[test]
+fn m5_any_launch_on_another_host_is_a_host_change_first() {
+    // Round 17 finding 1: a B1 run (or resume) on host-b of a lineage committed
+    // to host-a is refused as a host change before anything else, even when
+    // the provisional record cannot be read; no clearing advice that would let
+    // host-b prepare afresh.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    m5_launch(&args, &spec).unwrap();
+    fs::create_dir_all(m5::provisional_host_path(&root.0, 1)).unwrap();
+    m5_set_host(Some("host-b"));
+    for stage in ["m5-run", "m5-prepare"] {
+        let error = m5_launch(&m5_args(&root.0, stage, "b1"), &spec).unwrap_err();
+        assert_eq!(
+            m5_refusal(error.as_ref()),
+            (m5::Recovery::AuthorizedElsewhere, Some("host-a".to_owned())),
+            "{stage}: {error}"
+        );
+        assert!(!error.to_string().contains("clear"), "{stage}: {error}");
+    }
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_lineage_lock_errors_take_advice_from_the_unlocked_commit_status() {
+    // Round 17 advisory: a lineage lock I/O error comes before settlement. On
+    // an empty lineage K1 is told to prepare B1 first (no committed record to
+    // keep); when the record cannot be read either, nothing is cleared.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    fs::create_dir(m5::lineage_lock_path(&root.0, 1)).unwrap();
+    let k1 = m5_args(&root.0, "m5-prepare", "k1");
+    let error = m5_launch(&k1, &spec).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::LeadClears);
+    assert!(
+        message.contains("could not take the lineage lock"),
+        "{message}"
+    );
+    assert!(message.contains("prepare b1 first"), "{message}");
+    assert!(
+        !message.contains("keeping the lineage's committed host record"),
+        "{message}"
+    );
+    let record = m5::prepare_host_path(&root.0, 1);
+    fs::create_dir_all(&record).unwrap();
+    let error = m5_launch(&k1, &spec).unwrap_err();
+    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::ResolveStore);
+    assert!(error.to_string().contains("nothing is cleared"), "{error}");
+    m5_set_host(None);
 }
