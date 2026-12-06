@@ -17,10 +17,12 @@
 //! pod runner readies the worker (`GamePilot::prepare_attempt`) before it starts
 //! watching the game, so a slow load cannot turn a decision-zero refusal into a
 //! watchdog stop. One startup deadline covers the init write, the answer and
-//! any wait for the worker to exit. A kill adds at most `worker::REAP_GRACE`, so
-//! startup returns within `startup_limit + REAP_GRACE` even when a descendant of
-//! the worker holds its pipes: the pipe threads are abandoned, never joined
-//! (lead ruling, 12-06 14:16Z).
+//! any wait for the worker to exit. Nothing received at or after it counts as
+//! success, and no cleanup runs inside it (lead ruling, 12-06 14:55Z). A kill
+//! adds at most `worker::REAP_GRACE`, so startup returns within
+//! `startup_limit + REAP_GRACE` even when a descendant of the worker holds its
+//! pipes: the pipe threads are abandoned, never joined (lead ruling, 12-06
+//! 14:16Z).
 //! - A worker that refuses, loads another pilot or answers unreadably is an
 //!   I/O failure, which stops the batch without a game record.
 //! - A worker still alive at the deadline is killed and reaped, and is an I/O
@@ -231,9 +233,11 @@ impl SupervisedD9Pilot {
 
     /// Starts a worker and waits until it is ready with the certified pilot.
     /// One startup deadline covers the init write, the answer and any wait for
-    /// the worker to exit, and a kill adds at most `worker::REAP_GRACE`. Pipe
-    /// threads are abandoned, never joined, so a descendant holding a pipe
-    /// cannot extend startup. The failures are typed (`worker_failed_by`):
+    /// the worker to exit, and a kill adds at most `worker::REAP_GRACE`. An
+    /// acknowledgement or answer received at or after the deadline is a
+    /// timeout, never success (`worker::receive_by`). Pipe threads are
+    /// abandoned, never joined, so a descendant holding a pipe cannot extend
+    /// startup. The failures are typed (`worker_failed_by`):
     /// - an exit observed before any kill is a process death, with its
     ///   status: a worker that ends its output before it is ready (mid-line or
     ///   mid-character included) and exits by the deadline, or one that has
@@ -265,8 +269,10 @@ impl SupervisedD9Pilot {
             };
             return Err(Box::new(worker::worker_failed_by(worker, error, deadline)));
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let line = match worker.replies.recv_timeout(remaining) {
+        // An answer received at or after the deadline, even one already
+        // queued, is the startup timeout, never Ready (lead ruling, 12-06
+        // 14:55Z).
+        let line = match worker::receive_by(&worker.replies, deadline) {
             Ok(Ok(line)) => line,
             Ok(Err(error)) => {
                 return Err(Box::new(worker::worker_failed_by(worker, error, deadline)))
