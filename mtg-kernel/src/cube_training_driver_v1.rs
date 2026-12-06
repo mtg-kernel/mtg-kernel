@@ -3403,7 +3403,17 @@ impl TrainingDriver {
                 &pending,
                 self.config.runtime_host.as_deref(),
             )? {
-                let first = first_watchdog(&self.config.root, update)?;
+                // The batch's own error is the one reported and recorded. A torn
+                // or conflicting watchdog record (a parse error) leaves the first
+                // watchdog unknown, as before round 11; a failed read is still an
+                // error (refinement 6).
+                let first = match first_watchdog(&self.config.root, update) {
+                    Ok(first) => first,
+                    Err(TrainingDriverError::Io(message)) => {
+                        return Err(TrainingDriverError::Io(message))
+                    }
+                    Err(_) => None,
+                };
                 self.abandon_error(update, &pending, first, error, None)?;
             }
         }

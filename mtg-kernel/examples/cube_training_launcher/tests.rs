@@ -2106,8 +2106,10 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
     })
     .unwrap_err()
     .to_string();
-    // Refinement 7: a committed lineage is never prepared again.
-    assert!(error.contains("already prepared"), "{error}");
+    // Round 16 finding 1: a lineage committed to another host is a host
+    // change, refused as such (never "clear and rerun" on this machine).
+    assert!(error.contains("refuses any host change"), "{error}");
+    assert!(!error.contains("clear"), "{error}");
     assert!(!elsewhere.join("b1").exists());
 }
 
@@ -2298,7 +2300,7 @@ fn m5_interrupted_first_preparation_retries_on_any_host() {
         "another-host"
     );
     let error = m5_launch(&args, &spec).unwrap_err().to_string();
-    assert!(error.contains("already prepared"), "{error}");
+    assert!(error.contains("refuses any host change"), "{error}");
     assert!(!other.0.join("b1").exists());
 }
 
@@ -2875,7 +2877,7 @@ fn m5_first_preparation_states_follow_the_table() {
     // or committed) is refused, typed, on every host, and nothing changes; the
     // lead's recovery (clear b1 and the host records, rerun) reproduces the
     // same receipt. A lock or a provisional record alone never binds.
-    use m5::Recovery::LeadClears;
+    use m5::Recovery::{AuthorizedElsewhere, LeadClears};
     for step in [
         "lock",
         "provisional",
@@ -2931,29 +2933,62 @@ fn m5_first_preparation_states_follow_the_table() {
             continue;
         }
         // Refused on every host, every time, with the root unchanged (m5_launch
-        // asserts it).
+        // asserts it). Once host-a's record is committed, host-b is refused as
+        // a host change and never told to clear, which would rebind the lineage
+        // (round 16 finding 1).
+        let committed_step = step == "host commit";
         for host in ["host-a", "host-b", "host-a"] {
             m5_set_host(Some(host));
             let error = m5_launch(&args, &spec).unwrap_err();
+            let expected = if committed_step && host == "host-b" {
+                AuthorizedElsewhere
+            } else {
+                LeadClears
+            };
             assert_eq!(
                 m5_refusal(error.as_ref()),
-                (LeadClears, Some("host-a".to_owned())),
+                (expected, Some("host-a".to_owned())),
                 "{step} on {host}"
             );
-            assert!(
-                error.to_string().contains("have the lead clear b1"),
-                "{step}: {error}"
-            );
+            let advice = error.to_string();
+            if expected == AuthorizedElsewhere {
+                assert!(
+                    advice.contains("refuses any host change"),
+                    "{step}: {advice}"
+                );
+                assert!(!advice.contains("clear"), "{step}: {advice}");
+            } else {
+                assert!(
+                    advice.contains("have the lead clear b1 and B1's host records"),
+                    "{step}: {advice}"
+                );
+            }
         }
-        // The lead's recovery reproduces the receipt.
+        // Follow host-b's advice. On the committed lineage it names no clearing,
+        // so a rerun on host-b stays a refused host change, and only the lead on
+        // host-a recovers. Uncommitted, host-b's advice (clear b1 and B1's host
+        // records, rerun) prepares on host-b: that lineage never bound.
+        let rerun_host = if committed_step {
+            m5_set_host(Some("host-b"));
+            let error = m5_launch(&args, &spec).unwrap_err();
+            assert_eq!(m5_refusal(error.as_ref()).0, AuthorizedElsewhere, "{step}");
+            "host-a"
+        } else {
+            "host-b"
+        };
         fs::remove_dir_all(&b1).unwrap();
         for record in [&committed, &provisional] {
             if record.exists() {
                 fs::remove_file(record).unwrap();
             }
         }
-        m5_set_host(Some("host-a"));
+        m5_set_host(Some(rerun_host));
         let again = m5_launch(&args, &spec).unwrap().pop().unwrap();
+        assert_eq!(
+            m5::authorized_host(&root.0, 1).unwrap().as_deref(),
+            Some(rerun_host),
+            "{step}"
+        );
         for key in [
             "run_json_sha256",
             "checkpoint_state_sha256",
@@ -3433,33 +3468,51 @@ fn m5_a_failed_receipt_write_is_not_a_store_failure() {
 
 #[test]
 fn m5_recovery_table_keeps_committed_records_for_later_phases() {
-    // Refinement 8, 16:12Z: every (phase, kind, committed) row of the one
-    // recovery table. No K1-or-later advice clears a host record; no B1 advice
-    // tells the lead to prepare afresh while leaving B1's committed record.
+    // Refinement 8, 16:12Z, as a literal table (round 16 finding 3): for every
+    // (run, kind, committed) row, the exact action, its run target and what
+    // happens to the lineage's binding. No K1-or-later row clears a host
+    // record; every B1 row that clears clears B1's host records with b<n>.
     use m5::Recovery::{AuthorizedElsewhere, LeadClears, SignedResume};
-    for run in ["b1", "b2", "k1", "k1r2", "k2"] {
-        let b1 = mtg_kernel::cube_training_driver_v1::m5_run_phase(run)
-            .is_some_and(|(phase, _)| phase == mtg_kernel::cube_training_driver_v1::M5Phase::B1);
-        for kind in [LeadClears, SignedResume, AuthorizedElsewhere] {
-            for committed in [true, false] {
-                let advice = m5::recovery_advice(run, kind, committed, Some("host-a"));
-                let row = format!("{run} {kind:?} committed={committed}: {advice}");
-                if kind == AuthorizedElsewhere {
-                    assert!(advice.contains("refuses any host change"), "{row}");
-                    assert!(!advice.contains("clear"), "{row}");
-                } else if b1 {
-                    assert!(advice.contains("and B1's host records"), "{row}");
-                } else {
-                    assert!(!advice.contains("host records"), "{row}");
-                    assert!(!advice.contains("B1's host"), "{row}");
-                    if committed {
-                        assert!(
-                            advice.contains("keeping the lineage's committed host record"),
-                            "{row}"
-                        );
-                    }
-                }
-            }
+    let host_change = "the lineage's authorized host is host-a; PR2 refuses any host change";
+    let b1_clears = |b: &str| {
+        format!("have the lead clear {b} and B1's host records, then rerun the preparation")
+    };
+    let b1_resume = |b: &str| {
+        format!("it continues only under a signed lead resume entry; otherwise the lead clears {b} and B1's host records, then reruns the preparation")
+    };
+    let later_clears = |run: &str| {
+        format!("have the lead clear {run} only, keeping the lineage's committed host record, then rerun the preparation")
+    };
+    let later_resume = |run: &str| {
+        format!("it continues only under a signed lead resume entry; otherwise the lead clears {run} only, keeping the lineage's committed host record")
+    };
+    let later_unbound = |run: &str, b: &str| {
+        format!("the lineage has no committed B1 preparation: prepare {b} first (its own refusal names its recovery), then rerun {run}; no host record is cleared")
+    };
+    let mut expected = Vec::new();
+    for (b, committed) in [("b1", true), ("b1", false), ("b2", true), ("b2", false)] {
+        expected.push((b, LeadClears, committed, b1_clears(b)));
+        expected.push((b, SignedResume, committed, b1_resume(b)));
+        expected.push((b, AuthorizedElsewhere, committed, host_change.to_owned()));
+    }
+    for (run, b) in [("k1", "b1"), ("k1r2", "b2"), ("k2", "b1")] {
+        expected.push((run, LeadClears, true, later_clears(run)));
+        expected.push((run, SignedResume, true, later_resume(run)));
+        expected.push((run, LeadClears, false, later_unbound(run, b)));
+        expected.push((run, SignedResume, false, later_unbound(run, b)));
+        for committed in [true, false] {
+            expected.push((run, AuthorizedElsewhere, committed, host_change.to_owned()));
+        }
+    }
+    assert_eq!(expected.len(), 30);
+    for (run, kind, committed, advice) in &expected {
+        assert_eq!(
+            &m5::recovery_advice(run, *kind, *committed, Some("host-a")),
+            advice,
+            "{run} {kind:?} committed={committed}"
+        );
+        if !run.starts_with('b') {
+            assert!(!advice.contains("host records"), "{run} {kind:?}");
         }
     }
 }

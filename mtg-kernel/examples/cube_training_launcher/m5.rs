@@ -651,11 +651,11 @@ pub(super) fn recovery_advice(
         Recovery::LeadClears if committed => format!(
             "have the lead clear {requested} only, keeping the lineage's committed host record, then rerun the preparation"
         ),
-        Recovery::LeadClears => format!(
-            "the lineage has no committed B1 preparation: prepare {builder} first (its own refusal names its recovery), then rerun {requested}; no host record is cleared"
-        ),
-        Recovery::SignedResume => format!(
+        Recovery::SignedResume if committed => format!(
             "it continues only under a signed lead resume entry; otherwise the lead clears {requested} only, keeping the lineage's committed host record"
+        ),
+        Recovery::LeadClears | Recovery::SignedResume => format!(
+            "the lineage has no committed B1 preparation: prepare {builder} first (its own refusal names its recovery), then rerun {requested}; no host record is cleared"
         ),
     }
 }
@@ -780,26 +780,45 @@ pub(super) fn settle_first_preparation(
     root: &Path,
     lineage: u64,
     requested: &str,
+    machine: &str,
     b1_prepare: bool,
 ) -> ResultBox<Settled> {
     let run = m5_run_id(M5Phase::B1, lineage);
-    // An unreadable record may be a healthy committed one: the advice keeps it.
-    let unreadable = |error: Box<dyn std::error::Error>| {
-        refused(
-            requested,
-            &run,
-            None,
-            &format!("has a host record that could not be read ({error})"),
-            Recovery::LeadClears,
-            true,
-        )
+    // `committed`: what is known of the binding. An unreadable committed record
+    // may be a healthy one, so its advice keeps it; a provisional-record read
+    // failure takes the observed commit status (round 16 finding 2).
+    let unreadable = |committed: bool| {
+        let run = &run;
+        move |error: Box<dyn std::error::Error>| {
+            refused(
+                requested,
+                run,
+                None,
+                &format!("has a host record that could not be read ({error})"),
+                Recovery::LeadClears,
+                committed,
+            )
+        }
     };
-    let committed = recorded_prepare_host(root, lineage).map_err(unreadable)?;
+    let committed = recorded_prepare_host(root, lineage).map_err(unreadable(true))?;
     if let Some(host) = &committed {
         check_host_name(host)?;
+        // Round 16 finding 1: a B1 prepare on another machine than the
+        // committed host is a host change, refused as such before anything
+        // else; clearing advice there would rebind the lineage.
+        if b1_prepare && host != machine {
+            return Err(refused(
+                requested,
+                &run,
+                Some(host.clone()),
+                "is bound to a host other than this machine",
+                Recovery::AuthorizedElsewhere,
+                true,
+            ));
+        }
     }
-    let provisional =
-        read_host_record(&provisional_host_path(root, lineage), lineage).map_err(unreadable)?;
+    let provisional = read_host_record(&provisional_host_path(root, lineage), lineage)
+        .map_err(unreadable(committed.is_some()))?;
     let recorded = committed.clone().or(provisional);
     let present = b1_presence(
         root,
@@ -1263,7 +1282,7 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
     let machine = admitted.machine_host.as_str();
     let builder_run = m5_run_id(M5Phase::B1, lineage);
     let b1_prepare = args.prepare && phase == M5Phase::B1;
-    let settled = settle_first_preparation(&args.root, lineage, run, b1_prepare)?;
+    let settled = settle_first_preparation(&args.root, lineage, run, machine, b1_prepare)?;
     let authorized = match &settled {
         Settled::Committed { host } => Some(host.clone()),
         Settled::Fresh => None,
@@ -1501,7 +1520,19 @@ fn apply(
             if first_preparation {
                 match fs::symlink_metadata(&root) {
                     Err(lookup) if lookup.kind() == std::io::ErrorKind::NotFound => {
-                        discard_provisional_host(&args.root, lineage)?;
+                        // Keep the open's diagnostic beside a failed removal.
+                        discard_provisional_host(&args.root, lineage).map_err(|removal| {
+                            refused(
+                                run,
+                                run,
+                                Some(machine.to_owned()),
+                                &format!(
+                                    "failed to open ({error}), and discarding its provisional record failed ({removal})"
+                                ),
+                                Recovery::LeadClears,
+                                false,
+                            )
+                        })?;
                     }
                     Err(lookup) => {
                         return Err(refused(
