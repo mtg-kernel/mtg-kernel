@@ -1495,7 +1495,12 @@ fn ledger_path_for_update(
     Ok(None)
 }
 
-fn batch_has_stop(root: &Path, update: u64, pending: &Path) -> Result<bool, TrainingDriverError> {
+fn batch_has_stop(
+    root: &Path,
+    update: u64,
+    pending: &Path,
+    host: Option<&str>,
+) -> Result<bool, TrainingDriverError> {
     if ledger_path_for_update(root, update)?.is_some() {
         return Ok(true);
     }
@@ -1504,7 +1509,7 @@ fn batch_has_stop(root: &Path, update: u64, pending: &Path) -> Result<bool, Trai
     let published = root.join("updates").join(update_name(update));
     for directory in [pending, published.as_path()] {
         if regular_file(&directory.join("stop.json"))?
-            && read_commit(directory, update, false)?
+            && read_commit(directory, update, false, host)?
                 .is_some_and(|commit| commit.files.contains_key("stop.json"))
         {
             return Ok(true);
@@ -1614,6 +1619,7 @@ fn read_commit(
     path: &Path,
     update: u64,
     allow_pruned: bool,
+    host: Option<&str>,
 ) -> Result<Option<CommitManifest>, TrainingDriverError> {
     let bytes = match fs::read(path.join("commit.json")) {
         Ok(bytes) => bytes,
@@ -1663,9 +1669,10 @@ fn read_commit(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        // Refinement 8: the sidecar passes the strict reader before it is hashed.
+        // Refinement 8: the sidecar passes the strict reader and the host scan,
+        // on this same buffer, before it is hashed.
         if name == "pilot_path.json" {
-            m5::strict_from_slice::<Value>(&bytes)?;
+            refuse_host_text("pilot_path.json", &bytes, host)?;
         }
         if sha256_hex(&bytes) != *digest {
             return Ok(None);
@@ -1834,16 +1841,8 @@ fn recover(
             .strip_prefix("update-")
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or_else(|| invalid("invalid pending update name"))?;
-        if let Some(commit) = read_commit(&directory, update, false)? {
+        if let Some(commit) = read_commit(&directory, update, false, host)? {
             check_sampled_commit(sampled, &commit)?;
-            // Refinement 8: host-scanned before the batch is renamed into place.
-            if commit.files.contains_key("pilot_path.json") {
-                refuse_host_text(
-                    "pilot_path.json",
-                    &fs::read(directory.join("pilot_path.json"))?,
-                    host,
-                )?;
-            }
             let destination = updates.join(name);
             if destination.try_exists()? {
                 if fs::read(destination.join("commit.json"))?
@@ -1896,7 +1895,10 @@ fn index_from_update_path(path: &Path) -> Result<u64, TrainingDriverError> {
         .ok_or_else(|| invalid("invalid update name"))
 }
 
-fn published_update_indices(root: &Path) -> Result<Vec<u64>, TrainingDriverError> {
+fn published_update_indices(
+    root: &Path,
+    host: Option<&str>,
+) -> Result<Vec<u64>, TrainingDriverError> {
     let updates = root.join("updates");
     if !store_directory(&updates)? {
         return Ok(Vec::new());
@@ -1911,7 +1913,7 @@ fn published_update_indices(root: &Path) -> Result<Vec<u64>, TrainingDriverError
         if *index != position as u64 {
             return Err(invalid("published updates are not contiguous from zero"));
         }
-        let commit = read_commit(path, *index, position + 1 < entries.len())?
+        let commit = read_commit(path, *index, position + 1 < entries.len(), host)?
             .ok_or_else(|| invalid("published update has an invalid commit"))?;
         check_sampled_commit(sampled, &commit)?;
     }
@@ -1930,9 +1932,10 @@ fn rebuild_tripwire(
     root: &Path,
     baseline: Option<&CensusRates>,
     window_sizes: Vec<u64>,
+    host: Option<&str>,
 ) -> Result<TripwireTracker, TrainingDriverError> {
     let mut tracker = TripwireTracker::new(window_sizes);
-    for update in published_update_indices(root)? {
+    for update in published_update_indices(root, host)? {
         let pods = read_pods(
             &root
                 .join("updates")
@@ -2051,7 +2054,9 @@ pub fn prune_checkpoint(path: &Path) -> Result<(), TrainingDriverError> {
     {
         return Err(invalid("can only prune an earlier published checkpoint"));
     }
-    let commit = read_commit(directory, update, false)?
+    // Pruning runs without a run configuration, on an update its open already
+    // validated with the host; it hashes the remaining files only to find them.
+    let commit = read_commit(directory, update, false, None)?
         .ok_or_else(|| invalid("checkpoint has no valid commit"))?;
     let digest = sha256_hex(&bytes);
     if commit.files.get("checkpoint.json") != Some(&digest) {
@@ -2387,7 +2392,7 @@ impl TrainingDriver {
         }
         let layout = config.metadata.parameter_layout_sha256.clone();
         derive_published_fields(&mut config, &layout)?;
-        let last = published_update_indices(&builder.root)?
+        let last = published_update_indices(&builder.root, builder.runtime_host.as_deref())?
             .last()
             .copied()
             .ok_or_else(|| invalid("empty builder segment"))?;
@@ -2610,7 +2615,7 @@ impl TrainingDriver {
             config.runtime_host.as_deref(),
         )?;
         check_stop_ledger(&config.root)?;
-        let indices = published_update_indices(&config.root)?;
+        let indices = published_update_indices(&config.root, config.runtime_host.as_deref())?;
         if config.segment == Segment::PickPhase {
             let boundary_source = if let Some((boundary, builder_root)) = builder_boundary {
                 for entry in &initial_league {
@@ -2808,6 +2813,7 @@ impl TrainingDriver {
             &config.root,
             census_rates.as_ref(),
             config.tripwire_window_games.clone(),
+            config.runtime_host.as_deref(),
         )?;
         if tripwire.firing.is_some() && !indices.is_empty() {
             let last = *indices.last().unwrap();
@@ -3325,7 +3331,12 @@ impl TrainingDriver {
         ledger_stop(&self.config.root, &stop)?;
         // A fully staged commit can still be published by recovery if the
         // rename failed. Preserve it alongside the error ledger.
-        if pending.try_exists()? && matches!(read_commit(pending, update, false), Ok(None)) {
+        if pending.try_exists()?
+            && matches!(
+                read_commit(pending, update, false, self.config.runtime_host.as_deref()),
+                Ok(None)
+            )
+        {
             fs::remove_dir_all(pending)?;
             sync_directory(&self.config.root.join("pending"))?;
         }
@@ -3386,7 +3397,12 @@ impl TrainingDriver {
         self.runner.start_batch();
         let result = self.run_started_batch(pool, update, &selection, pilot.as_ref(), &pending);
         if let Err(error) = &result {
-            if !batch_has_stop(&self.config.root, update, &pending)? {
+            if !batch_has_stop(
+                &self.config.root,
+                update,
+                &pending,
+                self.config.runtime_host.as_deref(),
+            )? {
                 let first = first_watchdog(&self.config.root, update)?;
                 self.abandon_error(update, &pending, first, error, None)?;
             }
@@ -3685,7 +3701,7 @@ pub mod fixtures;
 
 pub fn tripwire_games_for_test(root: &Path) -> Result<u64, TrainingDriverError> {
     let config: RunConfig = read_json(&root.join("run.json"))?;
-    Ok(rebuild_tripwire(root, None, config.tripwire_window_games)?.games())
+    Ok(rebuild_tripwire(root, None, config.tripwire_window_games, None)?.games())
 }
 
 #[cfg(test)]
@@ -3808,6 +3824,8 @@ mod refinement7_tests {
 
     #[test]
     fn recovery_checks_pilot_path_before_renaming_a_batch() {
+        // The commit's digests match these exact sidecar bytes, so only a scan
+        // of the hashed buffer itself refuses them (round 13 finding 1).
         for (sidecar, expect) in [
             (&br#"{"a":"x","a":"y"}"#[..], "duplicate"),
             (&br#"{"a":"NODE-Q7"}"#[..], "names this run's host"),
@@ -3816,26 +3834,52 @@ mod refinement7_tests {
             let pending = root.join("pending").join(update_name(0));
             fs::create_dir_all(&pending).unwrap();
             fs::create_dir_all(root.join("updates")).unwrap();
-            let mut files = BTreeMap::new();
-            for (name, bytes) in [
-                ("pods.json", &b"pods"[..]),
-                ("checkpoint.json", &b"checkpoint"[..]),
-                ("update.json", &b"update"[..]),
-                ("pilot_path.json", sidecar),
-            ] {
-                fs::write(pending.join(name), bytes).unwrap();
-                files.insert(name.to_owned(), sha256_hex(bytes));
-            }
-            let commit = CommitManifest {
-                batch_index: 0,
-                files,
-            };
-            fs::write(pending.join("commit.json"), json_bytes(&commit).unwrap()).unwrap();
+            write_commit_fixture(&pending, sidecar);
+            let error =
+                unchanged(&root, || read_commit(&pending, 0, false, Some("node-q7"))).unwrap_err();
+            assert!(error.to_string().contains(expect), "{expect}: {error}");
             let error = unchanged(&root, || recover(&root, None, Some("node-q7"))).unwrap_err();
             assert!(error.to_string().contains(expect), "{expect}: {error}");
             assert!(!root.join("updates").join(update_name(0)).exists());
             fs::remove_dir_all(&root).unwrap();
         }
+    }
+
+    /// A batch directory whose commit pins these files by their true digests.
+    fn write_commit_fixture(batch: &Path, sidecar: &[u8]) {
+        let mut files = BTreeMap::new();
+        for (name, bytes) in [
+            ("pods.json", &b"pods"[..]),
+            ("checkpoint.json", &b"checkpoint"[..]),
+            ("update.json", &b"update"[..]),
+            ("pilot_path.json", sidecar),
+        ] {
+            fs::write(batch.join(name), bytes).unwrap();
+            files.insert(name.to_owned(), sha256_hex(bytes));
+        }
+        let commit = CommitManifest {
+            batch_index: 0,
+            files,
+        };
+        fs::write(batch.join("commit.json"), json_bytes(&commit).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn published_update_validation_scans_pilot_path_before_hashing() {
+        // A published update whose sidecar names the host, with matching
+        // digests, is refused by published-update validation itself.
+        let root = scratch("published");
+        let update = root.join("updates").join(update_name(0));
+        fs::create_dir_all(&update).unwrap();
+        write_commit_fixture(&update, br#"{"a":"NODE-Q7"}"#);
+        let error =
+            unchanged(&root, || published_update_indices(&root, Some("node-q7"))).unwrap_err();
+        assert!(
+            error.to_string().contains("names this run's host"),
+            "{error}"
+        );
+        assert_eq!(published_update_indices(&root, None).unwrap(), vec![0]);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -3858,7 +3902,7 @@ mod refinement7_tests {
             Err(TrainingDriverError::Io(_))
         ));
         assert!(matches!(
-            update_directories(&root.join("stops")),
+            unchanged(&root, || update_directories(&root.join("stops"))),
             Err(TrainingDriverError::Io(_))
         ));
         unlink_directory(&root.join("stops"));

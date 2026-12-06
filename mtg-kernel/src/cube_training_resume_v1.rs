@@ -217,7 +217,7 @@ pub(super) fn check_resume(
         if !pending_batches.insert(batch) {
             return Err(invalid("two pending copies of one batch"));
         }
-        let Some(commit) = read_commit(&path, batch, false)? else {
+        let Some(commit) = read_commit(&path, batch, false, config.runtime_host.as_deref())? else {
             // L3 replays only uncommitted work: a commit.json that fails validation
             // is damage, never an interrupted batch (L3 publishes it atomically).
             if saved_policy_replays(root)? && path.join("commit.json").try_exists()? {
@@ -273,7 +273,7 @@ pub(super) fn check_resume(
         return Err(invalid("run id differs from the interrupted run"));
     }
     let Some(proof) = &config.resume else {
-        published_update_indices(root)?;
+        published_update_indices(root, config.runtime_host.as_deref())?;
         if saved.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch {
             // M4-INTERFACES-v3 section 6 item 5: an unproven relaunch under
             // L3 host-loss recovery fails closed without writing a terminal
@@ -314,7 +314,7 @@ pub(super) fn check_resume(
     // Validate the committed prefix before the receipt or marker is written, so a
     // refused resume never consumes its entry (D11.7 item 3: sampled commits pin
     // pilot_path.json).
-    published_update_indices(root)?;
+    published_update_indices(root, config.runtime_host.as_deref())?;
     let sampled = run_samples_pilot_path(root)?;
     for commit in &pending_commits {
         check_sampled_commit(sampled, commit)?;

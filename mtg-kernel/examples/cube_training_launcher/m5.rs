@@ -1070,7 +1070,7 @@ pub(super) fn launch(
 /// `verify_run` on one strict read of run.json, which must not name this
 /// machine (refinements 5 to 7).
 fn verify_m5_run(config: &RunConfig, entry: &Value, machine: &str) -> ResultBox<RunConfig> {
-    let bytes = fs::read(config.root.join("run.json"))?;
+    let bytes = store_read(&config.root.join("run.json"))?;
     check_run_json(&bytes, machine)?;
     verify_run_bytes(config, entry, &bytes)
 }
@@ -1111,14 +1111,13 @@ pub(super) fn execute(
 ) -> ResultBox<bool> {
     let result = plan(args, inputs, &admitted)
         .and_then(|plan| apply(plan, args, inputs, &admitted, pilots, output));
-    // Refinements 7 and 8: a store I/O error, the driver's or a direct read's,
-    // names the lineage and the recovery.
+    // Refinements 7 and 8: a store I/O error names the lineage and the
+    // recovery. Store reads are typed at their sites (`store_read`) as the
+    // driver's Io; other errors, such as a failed receipt write, pass through.
     result.map_err(|error| {
         let message = match error.downcast_ref::<TrainingDriverError>() {
             Some(TrainingDriverError::Io(message)) => Some(message.clone()),
-            _ => error
-                .downcast_ref::<std::io::Error>()
-                .map(|io| io.to_string()),
+            _ => None,
         };
         match message {
             Some(message) => refused(
@@ -1137,6 +1136,12 @@ pub(super) fn execute(
             None => error,
         }
     })
+}
+
+/// A store read on an M5 path: a failure is the driver's typed store I/O error,
+/// which `execute` turns into a refusal naming the lineage and the recovery.
+fn store_read(path: &Path) -> Result<Vec<u8>, TrainingDriverError> {
+    fs::read(path).map_err(|error| TrainingDriverError::Io(format!("{}: {error}", path.display())))
 }
 
 /// Refinement 6, plan: takes the lineage lock, then runs every check that can
@@ -1257,7 +1262,7 @@ fn plan(args: &Args, inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Plan> 
         )?,
     };
     if (!args.prepare && is_builder) || (args.prepare && !is_builder) {
-        let stored = fs::read(builder_config.root.join("initial/checkpoint.json"))?;
+        let stored = store_read(&builder_config.root.join("initial/checkpoint.json"))?;
         let (stored, _, _) = load_checkpoint_read_only_bytes_v1(&stored, &admitted.tables.table)?;
         if stored.state_sha256 != expected_initial {
             return Err("stored builder initial checkpoint state sha256 mismatch".into());
@@ -1398,7 +1403,7 @@ fn apply(
         }
         let state = driver.checkpoint_state_sha256().to_owned();
         drop(driver);
-        let run_json = fs::read(&run_path)?;
+        let run_json = store_read(&run_path)?;
         match &planned_run_json {
             // The receipt hashes exactly the bytes the plan scanned.
             Some(planned) if *planned != run_json => {
@@ -1418,14 +1423,24 @@ fn apply(
             }
             discard_provisional_host(&args.root, lineage)?;
         }
+        // Round 13 finding 3: preparation has finished; only the receipt write
+        // can fail here, and the message says so (not a store failure).
         output(
             json!({"event":"exit","status":"prepared","run_id":run_id,"update":0,"checkpoint_state_sha256":state,"stop_kind":null,"run_json_sha256":sha256_hex(&run_json),"tripwire":tripwire,"prefix_sha256":inputs.manifest_prefix_sha256}),
-        )?;
+        )
+        .map_err(|error| {
+            refused(
+                run,
+                Some(machine.to_owned()),
+                &format!("was prepared, but only writing its receipt failed ({error}); a rerun reproduces the receipt"),
+                Recovery::LeadClears,
+            )
+        })?;
         Ok(true)
     } else {
         // Bind the entry to the record while this process holds runner.lock, on
         // one read of run.json.
-        let bytes = fs::read(&run_path)?;
+        let bytes = store_read(&run_path)?;
         check_run_json(&bytes, machine)?;
         let persisted: RunConfig = strict_json(&bytes)?;
         verify_run_bytes(

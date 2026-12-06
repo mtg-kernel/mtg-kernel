@@ -3396,3 +3396,24 @@ fn m5_failed_store_reads_are_typed_refusals() {
     );
     m5_set_host(None);
 }
+
+#[test]
+fn m5_a_failed_receipt_write_is_not_a_store_failure() {
+    // Round 13 finding 3: when only writing the receipt fails (a broken stdout
+    // pipe, say), preparation has finished; the refusal says so and names the
+    // lead's recovery, whose rerun reproduces the receipt.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    fs::write(&args.inputs, spec.to_string()).unwrap();
+    let error = m5::launch(&args, &Fixture, |_| Err("broken pipe".into())).unwrap_err();
+    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::LeadClears);
+    let message = error.to_string();
+    assert!(
+        message.contains("only writing its receipt failed"),
+        "{message}"
+    );
+    assert!(!message.contains("store I/O error"), "{message}");
+    assert!(root.0.join("b1/run.json").is_file());
+    m5_set_host(None);
+}
