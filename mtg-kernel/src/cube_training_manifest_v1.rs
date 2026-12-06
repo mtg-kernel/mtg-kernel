@@ -122,7 +122,43 @@ pub(super) fn read_resume_entry(
         seq,
         lead_branch,
         records,
-        resume: decode_entry(selected.body)?,
+        resume: match records {
+            RecordsManifest::Shakedown => decode_entry(selected.body)?,
+            RecordsManifest::M5 => decode_m5_resume(selected.body)?,
+        },
+    })
+}
+
+/// Ruling 3, refinement 2: a hashed M5 resume entry carries no host and no
+/// host-naming free text. Host-loss evidence and the host live only in the
+/// signed, unhashed host sidecar beside the manifest.
+fn decode_m5_resume(body: &[u8]) -> Result<ResumeFields, TrainingDriverError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct M5Resume {
+        seq: u64,
+        kind: String,
+        time_et: String,
+        prefix_sha256: String,
+        files: BTreeMap<String, String>,
+        run_id: String,
+        last_published_update: u64,
+        resume_batch: u64,
+    }
+    let value: serde_json::Value = decode_entry(body)?;
+    if value.get("host").is_some() || value.get("host_loss_evidence").is_some() {
+        return Err(invalid(
+            "an M5 resume entry carries no host or host-naming text; its signed host sidecar does",
+        ));
+    }
+    let entry: M5Resume = decode_entry(body)?;
+    Ok(ResumeFields {
+        run_id: entry.run_id,
+        host_loss_evidence: String::new(),
+        last_published_update: entry.last_published_update,
+        resume_batch: entry.resume_batch,
+        host: None,
     })
 }
 

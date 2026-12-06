@@ -106,8 +106,10 @@ impl ResumeAuthorization {
             }
         }
         // A resume before any batch uses 0 for both fields.
+        // An M5 entry's host-loss evidence lives in its signed host sidecar.
         if entry.resume.run_id != run_id
-            || entry.resume.host_loss_evidence.trim().is_empty()
+            || (records == RecordsManifest::Shakedown
+                && entry.resume.host_loss_evidence.trim().is_empty())
             || entry.resume.last_published_update != next_batch.saturating_sub(1)
             || entry.resume.resume_batch != next_batch
         {
@@ -229,7 +231,15 @@ pub(super) fn check_resume(
         // Reconcile by batch number, whatever the directory spelling (D0 and D8
         // stores keep theirs; L3 has already required canonical names).
         let pending_commit = fs::read(path.join("commit.json"))?;
+        // Before any receipt: a published copy of the same batch must share the
+        // pending copy's directory name (recovery then reuses the published copy
+        // when the commits are equal) and its commit.
         for published in published_copies.get(&batch).into_iter().flatten() {
+            if published.file_name() != path.file_name() {
+                return Err(invalid(
+                    "pending and published copies of a batch use different names",
+                ));
+            }
             if published.join("commit.json").try_exists()?
                 && fs::read(published.join("commit.json"))? != pending_commit
             {

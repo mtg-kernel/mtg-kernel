@@ -2586,6 +2586,65 @@ fn d8_pending_and_published_copies_reconcile_by_batch_number() {
     assert_eq!(resumed.next_update(), 2);
 }
 
+#[test]
+fn d8_alias_and_same_name_copies_are_settled_before_any_receipt() {
+    // Finding 3: equal commits under different spellings are aliases and are
+    // refused before a receipt; the same name with an equal commit is reused.
+    let temp = TempTestDir::new("d8-batch-alias");
+    let root = temp.join("b1");
+    let pilot = FixturePilot(Arc::new(NaturalPilot));
+    let mut driver = TrainingDriver::open(
+        config(&root, "b1", Segment::BuilderOnly, 2),
+        model_rows(),
+        1234,
+    )
+    .unwrap();
+    for update in 0..2 {
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update })
+        );
+    }
+    drop(driver);
+    let copy_batch = |name: &str| {
+        let pending = root.join("pending").join(name);
+        fs::create_dir_all(&pending).unwrap();
+        for entry in fs::read_dir(root.join("updates/update-0001")).unwrap() {
+            let path = entry.unwrap().path();
+            fs::copy(&path, pending.join(path.file_name().unwrap())).unwrap();
+        }
+        pending
+    };
+    fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+    let proof = manifest_resume(&temp.join("manifest.md"), "b1", 2);
+
+    let alias = copy_batch("update-1");
+    let before = directory_bytes(&root);
+    let mut resume = config(&root, "b1", Segment::BuilderOnly, 2);
+    resume.resume = Some(proof.clone());
+    let error = TrainingDriver::open(resume, model_rows(), 1234)
+        .err()
+        .expect("an aliased copy of a batch is refused");
+    assert!(error.to_string().contains("different names"), "{error}");
+    assert_eq!(directory_bytes(&root), before);
+
+    // The same name with an equal commit: recovery reuses the published copy, and
+    // the same proof, still unspent, resumes.
+    fs::remove_dir_all(&alias).unwrap();
+    let same = copy_batch("update-0001");
+    let published = fs::read(root.join("updates/update-0001/commit.json")).unwrap();
+    let mut retry = config(&root, "b1", Segment::BuilderOnly, 2);
+    retry.resume = Some(proof);
+    let resumed = TrainingDriver::open(retry, model_rows(), 1234).expect("retry");
+    assert_eq!(resumed.next_update(), 2);
+    drop(resumed);
+    assert!(!same.exists());
+    assert_eq!(
+        fs::read(root.join("updates/update-0001/commit.json")).unwrap(),
+        published
+    );
+}
+
 /// M5 driver tests that open `m5-train` plans without a launcher binding. They
 /// need the test-only `m5-driver-fixtures` feature (finding 7 of the PR2 review).
 #[cfg(feature = "m5-driver-fixtures")]
@@ -3186,13 +3245,14 @@ mod m5_driver_fixtures {
     /// A lead-branch `M5-MANIFEST.md` whose entry 2 resumes `run_id` at `next` on `host`.
     /// With `altered`, a later lead commit edits that entry's host.
     /// A lead-branch `M5-MANIFEST.md` whose entry 2 resumes `run_id` at `next`.
-    /// The entry names no host (ruling 3) unless `entry_host` adds one to test the
-    /// refusal. With `altered`, a later lead commit edits the entry.
+    /// The entry names no host and carries no free text (ruling 3, refinement 2)
+    /// unless `extra` adds a field to test the refusal. With `altered`, a later
+    /// lead commit edits the entry.
     fn m5_manifest_resume_with(
         manifest: &Path,
         run_id: &str,
         next: u64,
-        entry_host: Option<&str>,
+        extra: Option<(&str, &str)>,
         altered: bool,
     ) -> ResumeAuthorization {
         let repo = manifest.with_extension(format!(
@@ -3215,14 +3275,12 @@ mod m5_driver_fixtures {
         manifest_git(&repo, &["commit", "-qm", "Pin D11"]);
         append_manifest_entry(&mut bytes, 2, "resume", {
             let mut entry = serde_json::json!({
-                "run_id": run_id,
-                "host_loss_evidence":
-                    if altered { "first host claim" } else { "fixture host boot record" },
+                "run_id": if altered { "m5-train/b9-draft" } else { run_id },
                 "last_published_update": next.saturating_sub(1),
                 "resume_batch": next,
             });
-            if let Some(host) = entry_host {
-                entry["host"] = host.into();
+            if let Some((key, value)) = extra {
+                entry[key] = value.into();
             }
             entry
         });
@@ -3230,7 +3288,7 @@ mod m5_driver_fixtures {
         manifest_git(&repo, &["add", "--", M5_MANIFEST_REPO_PATH]);
         manifest_git(&repo, &["commit", "-qm", "Record host loss"]);
         if altered {
-            bytes = bytes.replace("first host claim", "fixture host boot record");
+            bytes = bytes.replace("m5-train/b9-draft", run_id);
             fs::write(&manifest, &bytes).unwrap();
             manifest_git(&repo, &["add", "--", M5_MANIFEST_REPO_PATH]);
             manifest_git(&repo, &["commit", "-qm", "Edit the recorded evidence"]);
@@ -3498,22 +3556,33 @@ mod m5_driver_fixtures {
         fs::write(root.join("runner-active.json"), b"null\n").unwrap();
         let before = directory_bytes(&root);
 
-        // Ruling 3 refinement: an M5 resume entry never names a host, so no host
-        // reaches the hashed manifest or the receipt.
-        let mut hosted = m5_store_config(&root, 2);
-        hosted.runtime_host = Some("replacement-host".to_owned());
-        hosted.resume = Some(m5_manifest_resume_with(
-            &temp.join("hosted.md"),
-            "m5-train/b1",
-            1,
-            Some("replacement-host"),
-            false,
-        ));
-        let error = TrainingDriver::open(hosted, model_rows(), 1234)
-            .err()
-            .expect("an M5 resume entry never names a host");
-        assert!(error.to_string().contains("never names a host"), "{error}");
-        assert_eq!(directory_bytes(&root), before);
+        // Ruling 3, refinements 1 and 2: an M5 resume entry names no host and
+        // carries no host-naming text, so none reaches the manifest or receipt.
+        for (name, extra) in [
+            ("hosted.md", ("host", "replacement-host")),
+            (
+                "evidence.md",
+                ("host_loss_evidence", "replacement-host rebooted"),
+            ),
+        ] {
+            let mut hosted = m5_store_config(&root, 2);
+            hosted.runtime_host = Some("replacement-host".to_owned());
+            hosted.resume = Some(m5_manifest_resume_with(
+                &temp.join(name),
+                "m5-train/b1",
+                1,
+                Some(extra),
+                false,
+            ));
+            let error = TrainingDriver::open(hosted, model_rows(), 1234)
+                .err()
+                .expect("an M5 resume entry carries no host text");
+            assert!(
+                error.to_string().contains("no host or host-naming text"),
+                "{error}"
+            );
+            assert_eq!(directory_bytes(&root), before);
+        }
 
         // An entry edited after its lead commit never authorizes.
         let mut altered = m5_store_config(&root, 2);
@@ -3752,5 +3821,46 @@ mod m5_driver_fixtures {
         retry.resume = Some(proof);
         let resumed = TrainingDriver::open(retry, model_rows(), 1234).expect("retry");
         assert_eq!(resumed.next_update(), 2);
+    }
+
+    #[test]
+    fn m5_resume_receipts_on_two_hosts_are_byte_identical() {
+        // Ruling 3: only the unhashed sidecar and the timing sidecar may differ
+        // between hosts; the real resume receipts and the committed store match.
+        let temp = TempTestDir::new("m5-two-host-receipts");
+        let source = temp.join("source");
+        let pilot = FixturePilot(Arc::new(SampledPilot));
+        let mut driver =
+            TrainingDriver::open(m5_store_config(&source, 2), model_rows(), 1234).unwrap();
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update: 0 })
+        );
+        drop(driver);
+        fs::create_dir_all(source.join("pending/update-0001/partial")).unwrap();
+        fs::write(source.join("runner-active.json"), b"null\n").unwrap();
+        let proof = m5_manifest_resume(&temp.join("shared.md"), "m5-train/b1", 1, "either");
+        let mut receipts = Vec::new();
+        for host in ["host-a", "host-b"] {
+            let root = temp.join(host);
+            copy_tree(&source, &root);
+            let mut config = m5_store_config(&root, 2);
+            config.runtime_host = Some(host.to_owned());
+            config.resume = Some(proof.clone());
+            let mut resumed = TrainingDriver::open(config, model_rows(), 1234).unwrap();
+            assert_eq!(
+                resumed.run_next_update(&pool(), &pilot),
+                Ok(RunOutcome::Published { update: 1 })
+            );
+            drop(resumed);
+            let receipt = fs::read(root.join("resumes/entry-00000000000000000002.json")).unwrap();
+            assert!(!String::from_utf8_lossy(&receipt).contains(host));
+            receipts.push((
+                sha256_hex(&receipt),
+                store_bytes(&root),
+                fs::read(root.join("run.json")).unwrap(),
+            ));
+        }
+        assert_eq!(receipts[0], receipts[1]);
     }
 }
