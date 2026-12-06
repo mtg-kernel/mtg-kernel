@@ -648,6 +648,9 @@ pub(super) enum Recovery {
     /// The safe default for every other driver error: the lead inspects and
     /// resolves it, then reruns; nothing is cleared.
     Inspect,
+    /// A completed preparation whose receipt could not be written: the files
+    /// are healthy; the lead recovers the receipt; nothing is cleared.
+    RecoverReceipt,
 }
 
 /// Refinement 8, 17:26Z: the lineage's binding as actually observed.
@@ -713,6 +716,9 @@ pub(super) fn recovery_advice(
         ),
         (Recovery::DropProof, _) => format!(
             "rerun {requested} without the resume entry; nothing is cleared"
+        ),
+        (Recovery::RecoverReceipt, _) => format!(
+            "{requested} is prepared and its files are healthy; only writing the receipt failed: have the lead recover the receipt from the prepared files (run.json and checkpoint 0); nothing is cleared"
         ),
         (Recovery::SupplyProof, _) => format!(
             "have the lead supply the signed resume entry that matches {requested}'s next untouched batch, then rerun; nothing is cleared"
@@ -836,8 +842,10 @@ pub(super) fn commit_race(
     )
 }
 
-/// Round 13 finding 3: after a finished preparation only the receipt write
-/// failed (its host record committed to this machine); the refusal says so.
+/// Refinement 8 ("receipt output"): after a completed preparation only the
+/// receipt write failed. That failure is external: the run is prepared and its
+/// files are healthy, nothing is cleared, and the lead recovers the receipt
+/// from the prepared files.
 pub(super) fn receipt_failure(
     run: &str,
     machine: &str,
@@ -847,8 +855,8 @@ pub(super) fn receipt_failure(
         run,
         run,
         Some(machine.to_owned()),
-        &format!("was prepared, but only writing its receipt failed ({error}); a rerun reproduces the receipt"),
-        Recovery::LeadClears,
+        &format!("was prepared, but only writing its receipt failed ({error})"),
+        Recovery::RecoverReceipt,
         Binding::ThisHost,
     )
 }
@@ -1549,7 +1557,8 @@ pub(super) fn classify(
                 ),
                 damage_kind,
             ),
-            TrainingDriverError::External(message) => (
+            TrainingDriverError::External(message)
+            | TrainingDriverError::ExternalInvalid(message) => (
                 format!("hit an external failure ({message})"),
                 Recovery::RestoreInput,
             ),

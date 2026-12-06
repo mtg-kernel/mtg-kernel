@@ -1,9 +1,9 @@
 use super::{
-    check_sampled_commit, check_stop_ledger, damaged, external_io, index_from_update_path, invalid,
-    json_bytes, proof_mismatch, proof_unneeded, publish_bytes, publish_fresh_bytes,
-    published_update_indices, read_commit, read_json, record_process_death, replace_bytes,
-    run_samples_pilot_path, sha256_hex, stop_paths, sync_directory, update_directories,
-    update_name, HostLossPolicy, RunConfig, StopRecord, TrainingDriverError,
+    as_external, check_sampled_commit, check_stop_ledger, damaged, external_io,
+    index_from_update_path, invalid, json_bytes, proof_mismatch, proof_unneeded, publish_bytes,
+    publish_fresh_bytes, published_update_indices, read_commit, read_json, record_process_death,
+    replace_bytes, run_samples_pilot_path, sha256_hex, stop_paths, sync_directory,
+    update_directories, update_name, HostLossPolicy, RunConfig, StopRecord, TrainingDriverError,
 };
 #[path = "cube_training_manifest_v1.rs"]
 mod manifest;
@@ -98,7 +98,7 @@ impl ResumeAuthorization {
                 "resume manifest sha256 differs from the D0.3b pin",
             ));
         }
-        let entry = read_resume_entry(&manifest, self.entry_seq, records)?;
+        let entry = read_resume_entry(&manifest, self.entry_seq, records).map_err(as_external)?;
         if let Some(previous) = previous {
             if entry.start < previous.manifest_len
                 || sha256_hex(&manifest[..previous.manifest_len]) != previous.manifest_sha256
@@ -128,7 +128,10 @@ impl ResumeAuthorization {
                 "an M5 resume entry never names a host; its signed host sidecar does",
             ));
         }
-        verify_entry_commit(&self.records_repository, &self.manifest, &manifest, &entry)?;
+        // Round 26 finding 1: the whole verification is external (git, the
+        // records paths, the manifest's history), at this one call site.
+        verify_entry_commit(&self.records_repository, &self.manifest, &manifest, &entry)
+            .map_err(as_external)?;
         Ok(ResumeReceipt {
             entry_seq: self.entry_seq,
             batch_index: next_batch,

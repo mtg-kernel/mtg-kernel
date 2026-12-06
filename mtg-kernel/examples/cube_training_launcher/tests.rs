@@ -3454,17 +3454,18 @@ fn m5_a_failed_receipt_write_is_not_a_store_failure() {
     m5_set_host(Some("host-a"));
     fs::write(&args.inputs, spec.to_string()).unwrap();
     let error = m5::launch(&args, &Fixture, |_| Err("broken pipe".into())).unwrap_err();
-    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::LeadClears);
+    // Refinement 8 ("receipt output"): external; the files are healthy and
+    // nothing is cleared; the lead recovers the receipt from them.
+    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::RecoverReceipt);
     let message = error.to_string();
     assert!(
         message.contains("only writing its receipt failed"),
         "{message}"
     );
     assert!(!message.contains("store I/O error"), "{message}");
-    assert!(
-        message.contains("have the lead clear b1 and B1's host records"),
-        "{message}"
-    );
+    assert!(message.contains("its files are healthy"), "{message}");
+    assert!(message.contains("nothing is cleared"), "{message}");
+    assert!(!message.contains("have the lead clear"), "{message}");
     assert!(root.0.join("b1/run.json").is_file());
     m5_set_host(None);
 }
@@ -3478,8 +3479,8 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
     // later never clearing a host record.
     use m5::Binding::{Absent, OtherHost, ThisHost, Unknown};
     use m5::Recovery::{
-        AuthorizedElsewhere, DropProof, Inspect, LeadClears, ResolveStore, RestoreInput,
-        SignedResume, SupplyProof,
+        AuthorizedElsewhere, DropProof, Inspect, LeadClears, RecoverReceipt, ResolveStore,
+        RestoreInput, SignedResume, SupplyProof,
     };
     let supply = |run: &str| {
         format!("have the lead supply the signed resume entry that matches {run}'s next untouched batch, then rerun; nothing is cleared")
@@ -3543,6 +3544,7 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
             DropProof,
             SupplyProof,
             Inspect,
+            RecoverReceipt,
         ] {
             for binding in [Absent, ThisHost, OtherHost("host-x".to_owned()), Unknown] {
                 let advice = match (&binding, kind) {
@@ -3554,6 +3556,9 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
                     (_, DropProof) => drop_proof(run),
                     (_, SupplyProof) => supply(run),
                     (_, Inspect) => inspect(run, &binding),
+                    (_, RecoverReceipt) => format!(
+                        "{run} is prepared and its files are healthy; only writing the receipt failed: have the lead recover the receipt from the prepared files (run.json and checkpoint 0); nothing is cleared"
+                    ),
                     (_, LeadClears) if !later => b1_clears(b),
                     (_, SignedResume) if !later => b1_resume(b),
                     (ThisHost, LeadClears) => later_clears(run),
@@ -3564,7 +3569,7 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
             }
         }
     }
-    assert_eq!(expected.len(), 160);
+    assert_eq!(expected.len(), 180);
     for (run, kind, binding, advice) in &expected {
         let row = format!("{run} {kind:?} {binding:?}");
         assert_eq!(
@@ -3614,22 +3619,21 @@ fn m5_k1_receipt_failure_keeps_the_committed_record() {
     // Round 15 finding 2: a finished K1 preparation whose receipt write fails
     // takes K1's advice. (A full K1 preparation needs a completed M5 B1, so the
     // refusal the apply step builds is checked directly.)
-    let error = m5::receipt_failure("k1", "host-a", &"broken pipe");
-    let message = error.to_string();
-    assert!(
-        message.contains("only writing its receipt failed"),
-        "{message}"
-    );
-    assert!(
-        message
-            .contains("have the lead clear k1 only, keeping the lineage's committed host record"),
-        "{message}"
-    );
-    assert!(!message.contains("host records"), "{message}");
-    let error = m5::receipt_failure("b1", "host-a", &"broken pipe");
-    assert!(error
-        .to_string()
-        .contains("have the lead clear b1 and B1's host records"));
+    for run in ["k1", "b1"] {
+        let error = m5::receipt_failure(run, "host-a", &"broken pipe");
+        assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::RecoverReceipt);
+        let message = error.to_string();
+        assert!(
+            message.contains("only writing its receipt failed"),
+            "{message}"
+        );
+        assert!(
+            message.contains("recover the receipt from the prepared files"),
+            "{message}"
+        );
+        assert!(message.contains("nothing is cleared"), "{message}");
+        assert!(!message.contains("have the lead clear"), "{message}");
+    }
 }
 
 #[test]
@@ -4413,5 +4417,68 @@ fn m5_an_unknown_file_role_is_an_external_admission_failure() {
     );
     assert!(message.contains("fixed roles"), "{message}");
     assert!(message.contains("nothing is cleared"), "{message}");
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_a_records_repository_failure_is_external_through_the_real_conversion() {
+    // Round 26 finding 1: proof verification against a records repository that
+    // does not exist fails in git itself (the real conversion, not a built
+    // value). The whole verification is external, so an interrupted B1 gets
+    // restore-or-fix advice and nothing is cleared.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let proof = root.0.join("proof");
+    fs::create_dir_all(&proof).unwrap();
+    let path = proof.join("M5-MANIFEST.md");
+    let mut manifest = fs::read_to_string(spec["manifest"]["path"].as_str().unwrap()).unwrap();
+    append_entry(
+        &mut manifest,
+        6,
+        "training_run",
+        json!({"run_id":"m5-train/b1","tripwire":prepared["tripwire"],
+            "files":{"run.json":prepared["run_json_sha256"]}}),
+    );
+    append_entry(
+        &mut manifest,
+        7,
+        "resume",
+        json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0}),
+    );
+    fs::write(&path, &manifest).unwrap();
+    write_host_sidecar(&proof, 7, "host-a", true);
+    let mut spec = spec.clone();
+    spec["manifest"] = pinned(&path);
+    spec["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    fs::write(root.0.join("b1/runner-active.json"), b"null\n").unwrap();
+    let resume_args = Args::parse(&[
+        "m5-run".into(),
+        root.0.display().to_string(),
+        "b1".into(),
+        root.0.join("m5-inputs").display().to_string(),
+        "--threads".into(),
+        "1".into(),
+        "--resume-entry".into(),
+        "7".into(),
+        "--records-repository".into(),
+        root.0.join("no-such-records").display().to_string(),
+    ])
+    .unwrap();
+    let error = m5_launch(&resume_args, &spec).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::RestoreInput,
+        "{message}"
+    );
+    assert!(message.contains("external failure"), "{message}");
+    assert!(message.contains("nothing is cleared"), "{message}");
+    assert!(!message.contains("have the lead clear"), "{message}");
+    assert!(root.0.join("b1/runner-active.json").is_file());
     m5_set_host(None);
 }

@@ -84,6 +84,11 @@ pub enum TrainingDriverError {
     /// external tool such as git, or an admitted input such as the resume
     /// manifest). It displays and maps as `Io` does, so D8 is unchanged.
     External(String),
+    /// Refinement 8 (origin): any other failure outside the lineage store (a
+    /// failed git command, a records path that does not resolve, a malformed
+    /// resume manifest). It displays and maps as `Invalid` does, so D8 is
+    /// unchanged.
+    ExternalInvalid(String),
     Update(String),
     StoppedWithoutResolution,
     StoppedRequiresRestart,
@@ -100,6 +105,7 @@ impl fmt::Display for TrainingDriverError {
             }
             Self::Pod(error) => write!(f, "{error}"),
             Self::Invalid(message)
+            | Self::ExternalInvalid(message)
             | Self::Damaged(message)
             | Self::ProofMismatch(message)
             | Self::ProofUnneeded(message) => {
@@ -158,6 +164,18 @@ fn invalid(error: impl Into<String>) -> TrainingDriverError {
 /// An I/O failure outside the lineage store (refinement 8, origin).
 fn external_io(error: std::io::Error) -> TrainingDriverError {
     TrainingDriverError::External(error.to_string())
+}
+
+/// Round 26 finding 1: every failure of proof verification and of the resume
+/// manifest and records reads has the external origin, whatever step raised it
+/// (git, a records path, the manifest's parse): I/O becomes `External`, the
+/// rest `ExternalInvalid`; typed proof mismatches are unchanged.
+fn as_external(error: TrainingDriverError) -> TrainingDriverError {
+    match error {
+        TrainingDriverError::Io(message) => TrainingDriverError::External(message),
+        TrainingDriverError::Invalid(message) => TrainingDriverError::ExternalInvalid(message),
+        other => other,
+    }
 }
 
 fn damaged(error: impl Into<String>) -> TrainingDriverError {
@@ -3547,6 +3565,7 @@ impl TrainingDriver {
             TrainingDriverError::Pod(PodRunnerError::Seat(_)) => "seat_error",
             TrainingDriverError::Io(_) | TrainingDriverError::External(_) => "io_error",
             TrainingDriverError::Invalid(_)
+            | TrainingDriverError::ExternalInvalid(_)
             | TrainingDriverError::Damaged(_)
             | TrainingDriverError::ProofMismatch(_)
             | TrainingDriverError::ProofUnneeded(_) => "invalid",
