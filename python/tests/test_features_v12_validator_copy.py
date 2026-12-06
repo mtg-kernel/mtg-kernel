@@ -3,12 +3,13 @@
 V12 owns a copy of features_v7.py's ``_validate_extensions_v7``,
 ``_validate_engine_context``, ``_validate_engine_surface_tuple`` and
 ``_validate_observation_semantics`` that differs only by the enumerated
-exceptions (a)-(f), ruling B-F and the C/R addendum v3's (g)-(j) (B44), each
-active only on the decisions that name it. On every observation without one
-of them, both must accept, or both must refuse with the same error text: the
-existing parity cases (when their exports are set, the C/R addendum's
-fixtures among the coverage cases), the synthetic fixtures, and a mutation
-corpus of each.
+exceptions (a)-(f), ruling B-F, the C/R addendum v3's (g)-(j) (B44), each
+active only on the decisions that name it, and (k), a pending effect beside
+waiting pending triggers (mtg-kernel/mtg-kernel#1111). On every observation
+without one of them, both must accept, or both must refuse with the same
+error text: the existing parity cases (when their exports are set, the C/R
+addendum's fixtures among the coverage cases), the synthetic fixtures, and a
+mutation corpus of each.
 """
 from __future__ import annotations
 
@@ -58,7 +59,8 @@ def relaxed_base(observation: dict) -> dict | None:
 
 
 def exception_free(base: dict) -> bool:
-    """No enumerated exception can apply: no PendingTrigger record (f), no
+    """No enumerated exception can apply: no pending effect beside waiting
+    pending triggers (k), no PendingTrigger record (f), no
     Hand- or Library-zone triggered or nonspell record (d, e), no
     card-selection library (c), and no unmodified inherited copy target equal
     to a historical record's source (h). (a), (b), B-F, (g) and (j) need a
@@ -77,6 +79,8 @@ def exception_free(base: dict) -> bool:
         if record["source"]["zone"] in ("Hand", "Library") and record["stack_item_kind"] != "activated_ability":
             return False
     pending = base["projection"]["engine_context"]["pending_effect"]
+    if pending is not None and base["projection"]["engine_context"]["pending_triggers"]:
+        return False
     choice = None if pending is None else pending["choice"]
     return not (choice is not None and choice.get("purpose") == "card_selection")
 
@@ -159,24 +163,38 @@ class ValidatorCopyAgreementTests(unittest.TestCase):
         return out
 
     def test_the_copy_agrees_with_v7_on_every_case_and_mutation(self):
-        from test_features_v12_action_coverage import V7_COEXISTENCE_ERROR, V7_COEXISTENCE_REFUSALS
-
         for label, observation in self.cases():
             with self.subTest(case=label):
-                try:
-                    base = relaxed_base(observation)
-                except v12.FeatureSchemaError as error:
-                    # The action-coverage comparison pins this waiver at
-                    # each of its exact decision keys and error text.
-                    self.assertIn(label, V7_COEXISTENCE_REFUSALS, str(error))
-                    self.assertEqual(str(error), V7_COEXISTENCE_ERROR)
-                    continue
+                base = relaxed_base(observation)
                 if base is None:
                     continue
                 for name, mutated in mutations(base):
                     if exception_free(mutated):
                         with self.subTest(mutation=name):
                             self.assertEqual(copy_outcome(mutated), frozen_outcome(mutated))
+
+    def test_the_copy_admits_a_pending_effect_beside_waiting_triggers(self):
+        """Exception (k) (mtg-kernel/mtg-kernel#1111): where V7 refuses a
+        pending effect beside waiting pending triggers, the copy accepts it,
+        and with the triggers gone both accept."""
+        observation = with_extension(in_game())
+        actor = observation["acting_player"]
+        source = copy.deepcopy(observation["projection"]["battlefield"][0][0]["stable"])
+        engine = observation["projection"]["engine_context"]
+        engine["current_stage"] = "pending_effect"
+        engine["pending_effect"] = {"source": source, "controller": actor,
+                                    "choice": {"choice_kind": "options", "player": actor,
+                                               "structural_path": [0], "option_count": 2}}
+        observation["extensions"]["historical_public_sources"] = [
+            {"context": {"kind": "pending_effect"}, "source": source, "stack_item_kind": "triggered_ability"}]
+        base = relaxed_base(observation)
+        self.assertEqual((copy_outcome(base), frozen_outcome(base)), ("accepts", "accepts"))
+        base["projection"]["engine_context"]["pending_triggers"] = [
+            {"source": source, "controller": actor, "kicked": False, "trigger_kind": "triggered_ability"}]
+        self.assertFalse(exception_free(base))
+        self.assertEqual((copy_outcome(base), frozen_outcome(base)),
+                         ("accepts", "refuses: engine pending contexts do not match a permitted Rust "
+                                     "coexistence shape"))
 
 
 if __name__ == "__main__":

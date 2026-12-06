@@ -107,21 +107,6 @@ RUN_FAMILIES = {
     ),
     "C/R family P": ("cr-p-shelldock-taken", "cr-p-memory-jar", "cr-p-scarlett", "cr-damage-range-multi-blocker"),
 }
-# The base successes on which the reference keeps V7's refusal of a pending
-# effect beside waiting pending triggers (features_v7.py:2717). B26 requires
-# V12's validator copy to equal V7's apart from exceptions (a)-(f), so it
-# refuses them as V7 does, while Rust encodes them: Brainstorm's own
-# put-back while the drawn Fanatic's miracle trigger waits, and Flash's own
-# choice while the entering creature's triggers wait. A reviewed validator
-# extension is tracked in mtg-kernel/mtg-kernel#1111. Any other refusal fails.
-V7_COEXISTENCE_ERROR = "engine pending contexts do not match a permitted Rust coexistence shape"
-V7_COEXISTENCE_REFUSALS = frozenset(
-    f"{name}-{seat}/actor/step-{step}"
-    for seat in ("p0", "p1")
-    for name, steps in (("brainstorm-miracle-cast", (4, 5)), ("brainstorm-miracle-decline", (4, 5)),
-                        ("flash-image-both", (5,)), ("flash-spider-man-both", (5,)))
-    for step in steps
-)
 # Base successes of the C/R addendum's runs on which Rust's base tensors and
 # the frozen reference already differ. The addendum changes nothing at a
 # base success (the B3 matrix holds their bytes), so V12 keeps the frozen
@@ -142,19 +127,10 @@ V7_COEXISTENCE_REFUSALS = frozenset(
 #   _historical_target_ordinals, applied only to S decisions): Boseiju's
 #   target above the Isle's own ability, and Boseiju's target, Swift
 #   Reconfiguration, above the crew ability it granted.
-# - "object cost": V7's validator, which V12's copy equals here (B26), does
-#   not know a pending activation's chosen object cost (`object_cost_chosen`,
-#   a base field of rl.rs's pending-activation view), so the reference
-#   refuses where Rust encodes: the crew activation's cost selection on
-#   Swift Reconfiguration's lines (with and without Tishana's Tidebinder,
-#   held by either seat) once Abhorrent Oculus is chosen to tap.
-#   A reviewed validator extension is tracked in mtg-kernel/mtg-kernel#1122.
 # Tensor differences are pinned as (flat index, Rust value, Python value),
 # using the bit patterns as signed integers for float32. Each case must also
 # match after its stated correction. The entries apply to both seats.
 RELATION_ERROR = "object relation endpoints must resolve to observed object nodes"
-OBJECT_COST_ERROR = ("observation.projection.engine_context.pending_activation fields mismatch: "
-                     "missing=[] extra=['object_cost_chosen']")
 BASE_DIFFERENCES = {
     f"{name}-{seat}/{role}/step-{step}": (kind, expected)
     for seat in SEATS
@@ -177,12 +153,6 @@ BASE_DIFFERENCES = {
         # Boseiju's departed Isle target above the Isle's ability: 1024.0 vs 0.0.
         ("cr-r1-shelldock-departed-with-ability", "actor", 8, "target ordinal",
          "differs: object_features [(1407, 1149239296, 0)]"),
-        ("cr-r-swift-crew-lightning-bolt", "opponent", 10, "object cost", "refuses: " + OBJECT_COST_ERROR),
-        ("cr-r-swift-crew-removed-lightning-bolt", "opponent", 10, "object cost", "refuses: " + OBJECT_COST_ERROR),
-        ("cr-r-swift-crew-tidebinder-lightning-bolt", "opponent", 10, "object cost",
-         "refuses: " + OBJECT_COST_ERROR),
-        ("cr-r-swift-crew-looker-tidebinder-lightning-bolt", "opponent", 10, "object cost",
-         "refuses: " + OBJECT_COST_ERROR),
         # Boseiju's departed Aura target above its granted Crew ability: 1024.0 vs 0.0.
         ("cr-r-swift-crew-removed-lightning-bolt", "opponent", 16, "target ordinal",
          "differs: object_features [(2455, 1149239296, 0)]"),
@@ -237,7 +207,7 @@ def explained_base_difference(case: dict, result: str) -> bool:
     kind, expected = BASE_DIFFERENCES[case["label"]]
     if result != expected:
         return False
-    if kind in ("relation", "object cost"):
+    if kind == "relation":
         return True
     if kind == "known hand order":
         return outcome(with_canonical_known_hands(case)) == "matches"
@@ -345,7 +315,6 @@ class ActionCoverageParityTests(unittest.TestCase):
     def test_the_reference_matches_every_encoded_case(self):
         self.assertTrue(self.fixture["encoded"])
         failures = []
-        kept_refusals = []
         base_differences = []
         for case in self.fixture["encoded"]:
             label = case["label"]
@@ -358,19 +327,10 @@ class ActionCoverageParityTests(unittest.TestCase):
                 self.assertTrue(explained_base_difference(case, result), (label, result))
                 base_differences.append(label)
                 continue
-            if label in V7_COEXISTENCE_REFUSALS:
-                # B26 keeps V7's coexistence refusal for exactly these base
-                # successes (see V7_COEXISTENCE_REFUSALS); they must still
-                # refuse, never encode differently.
-                self.assertEqual(case.get("admitted"), False, label)
-                self.assertEqual(result, "refuses: " + V7_COEXISTENCE_ERROR, label)
-                kept_refusals.append(label)
-                continue
             if result != "matches":
                 failures.append((label, result))
         self.assertEqual(failures, [])
         if not self.recorded:
-            self.assertCountEqual(kept_refusals, V7_COEXISTENCE_REFUSALS)
             self.assertCountEqual(base_differences, BASE_DIFFERENCES.keys())
 
     def marked_cases(self) -> list[dict]:
