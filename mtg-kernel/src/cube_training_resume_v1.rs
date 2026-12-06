@@ -115,14 +115,13 @@ impl ResumeAuthorization {
                 "resume entry differs from the run or next untouched batch",
             ));
         }
-        // Lead ruling 3: the entry names the resuming host, which must be the host
-        // this process records in its timing sidecar. A shakedown entry names none.
-        let named = entry.resume.host.as_deref();
-        if records == RecordsManifest::M5
-            && (named.is_none_or(|host| host.trim().is_empty())
-                || named != config.runtime_host.as_deref())
-        {
-            return Err(invalid("resume entry does not name this process's host"));
+        // Lead ruling 3 (2026-12-06 refinement): no host enters a hashed manifest
+        // byte. An M5 replacement host is named only by the launcher-checked,
+        // unhashed signed host sidecar beside the entry.
+        if records == RecordsManifest::M5 && entry.resume.host.is_some() {
+            return Err(invalid(
+                "an M5 resume entry never names a host; its signed host sidecar does",
+            ));
         }
         verify_entry_commit(&self.records_repository, &self.manifest, &manifest, &entry)?;
         Ok(ResumeReceipt {
@@ -182,8 +181,14 @@ pub(super) fn check_resume(
         }
     }
     let mut completed = BTreeSet::new();
+    let mut published_copies: std::collections::BTreeMap<u64, Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
     for path in update_directories(&root.join("updates"))? {
         let batch = index_from_update_path(&path)?;
+        published_copies
+            .entry(batch)
+            .or_default()
+            .push(path.clone());
         if path.join("stop.json").exists() {
             if refuse_proof_over_stop {
                 return Err(stopped());
@@ -221,11 +226,15 @@ pub(super) fn check_resume(
         }
         // A pending copy of a published batch must hold the published commit, or
         // the proof would be spent before recovery refuses the conflict.
-        let published = root.join("updates").join(update_name(batch));
-        if published.join("commit.json").try_exists()?
-            && fs::read(published.join("commit.json"))? != fs::read(path.join("commit.json"))?
-        {
-            return Err(invalid("pending and published commits differ"));
+        // Reconcile by batch number, whatever the directory spelling (D0 and D8
+        // stores keep theirs; L3 has already required canonical names).
+        let pending_commit = fs::read(path.join("commit.json"))?;
+        for published in published_copies.get(&batch).into_iter().flatten() {
+            if published.join("commit.json").try_exists()?
+                && fs::read(published.join("commit.json"))? != pending_commit
+            {
+                return Err(invalid("pending and published commits differ"));
+            }
         }
         completed.insert(batch);
         pending_commits.push(commit);

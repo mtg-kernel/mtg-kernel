@@ -1396,7 +1396,7 @@ fn m5_prepare_refuses_a_wrong_prefix_host_or_override() {
         .unwrap_err()
         .to_string()
         .contains("exact manifest prefix"));
-    // Ruling 3: only a resume entry may name a host, and INPUTS.json names none.
+    // Ruling 3: no manifest entry names a host, and INPUTS.json names none.
     let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
     let pinned_host = m5_manifest_with(
         &spec,
@@ -1410,7 +1410,7 @@ fn m5_prepare_refuses_a_wrong_prefix_host_or_override() {
     assert!(m5_launch(&args, &hosted)
         .unwrap_err()
         .to_string()
-        .contains("only a resume entry may name a host"));
+        .contains("no M5-MANIFEST.md entry may name a host"));
     let mut named_host = spec.clone();
     named_host["host"] = json!(m5::machine_host().unwrap());
     assert!(m5_launch(&args, &named_host).is_err());
@@ -1938,101 +1938,152 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
         assert!(
             error
                 .to_string()
-                .contains("only a resume entry may name a host"),
+                .contains("no M5-MANIFEST.md entry may name a host"),
             "lineage {lineage}: {error}"
         );
     }
 
-    // The authorized host is the latest lead-signed resume entry's host, else the
-    // host the lineage's first preparation recorded. Every path checks it.
+    // Ruling 3 refinement: a resume entry names no host; an unhashed signed sidecar
+    // beside the manifest does. Its signature line must name its host.
     let resume_note = write_pin(
         &root.0,
         "RESUME-NOTE.md",
-        b"Research lead, resume on the replacement host\n",
+        format!(
+            "Host move.\nResearch lead, resume on replacement-host\nResearch lead, resume on {machine}\nResearch lead, resume on the replacement host\n"
+        )
+        .as_bytes(),
     );
-    let signed = json!({"signature_line":"Research lead, resume on the replacement host",
-        "note_path":"RESUME-NOTE.md","note_sha256":resume_note["sha256"]});
-    let with_resume = |host: &str, extra: Value| {
-        let mut entry = json!({"run_id":"m5-train/b1","host_loss_evidence":"fixture host claim",
-            "last_published_update":0,"resume_batch":0,"host":host});
-        for (key, value) in extra.as_object().unwrap() {
-            entry[key] = value.clone();
+    let sidecar_path = root.0.join("resume-6.host.json");
+    let write_sidecar = |host: &str, line: Option<&str>| {
+        let mut sidecar =
+            json!({"schema":"mtg-kernel-m5-resume-host/v1","entry_seq":6,"host":host});
+        if let Some(line) = line {
+            sidecar["signature_line"] = json!(line);
+            sidecar["note_path"] = json!("RESUME-NOTE.md");
+            sidecar["note_sha256"] = resume_note["sha256"].clone();
         }
-        let mut manifest = m5_manifest(&spec, json!({}), &state);
-        append_entry(&mut manifest, 6, "resume", entry);
-        let mut resume = spec.clone();
-        m5_use_manifest(&root.0, &mut resume, &manifest);
-        let inputs: m5::M5Inputs = serde_json::from_value(resume).unwrap();
+        fs::write(&sidecar_path, sidecar.to_string()).unwrap();
+    };
+    // The manifest's resume entry carries no host.
+    let mut manifest = m5_manifest(&spec, json!({}), &state);
+    append_entry(
+        &mut manifest,
+        6,
+        "resume",
+        json!({"run_id":"m5-train/b1","host_loss_evidence":"fixture host claim",
+            "last_published_update":0,"resume_batch":0}),
+    );
+    let mut resume_spec = spec.clone();
+    m5_use_manifest(&root.0, &mut resume_spec, &manifest);
+    let pinned_manifest = resume_spec["manifest"]["sha256"].clone();
+    let admitted_now = || {
+        let inputs: m5::M5Inputs = serde_json::from_value(resume_spec.clone()).unwrap();
         let admitted = m5::admit(&inputs).unwrap();
         (inputs, admitted)
     };
-    let resume_args = |root: &Path| {
-        Args::parse(&[
-            "m5-run".into(),
-            root.display().to_string(),
-            "b1".into(),
-            root.join("m5-inputs").display().to_string(),
-            "--threads".into(),
-            "1".into(),
-            "--resume-entry".into(),
-            "6".into(),
-            "--records-repository".into(),
-            root.display().to_string(),
-        ])
-        .unwrap()
+    let run_root = |name: &str| {
+        let run_root = root.0.join(name);
+        fs::create_dir_all(&run_root).unwrap();
+        run_root
     };
-    // A signed entry naming another host makes it authorized: this machine is refused.
-    let (inputs, admitted) = with_resume("replacement-host", signed.clone());
+    let prepare = |run_root: &Path| {
+        let (inputs, admitted) = admitted_now();
+        let mut receipts = Vec::new();
+        m5::execute(
+            &m5_args(run_root, "m5-prepare", "b1"),
+            &inputs,
+            admitted,
+            &Fixture,
+            |receipt| {
+                receipts.push(receipt);
+                Ok(())
+            },
+        )
+        .map(|_| receipts)
+    };
+    // Without a sidecar, the first preparation records this machine.
+    let plain = run_root("plain");
+    let plain_receipt = prepare(&plain).unwrap().pop().unwrap();
+    // A signed sidecar naming this machine authorizes it, with identical pins and
+    // receipt hashes: the sidecar and its hostname are in no hashed byte.
+    write_sidecar(
+        &machine,
+        Some(&format!("Research lead, resume on {machine}")),
+    );
+    let (_, admitted) = admitted_now();
     assert_eq!(
         m5::authorized_host(&admitted, &root.0, 1)
             .unwrap()
             .as_deref(),
-        Some("replacement-host")
+        Some(machine.as_str())
     );
-    let error = m5::execute(
-        &m5_args(&root.0, "m5-prepare", "b1"),
-        &inputs,
-        admitted,
-        &Fixture,
-        |_| Ok(()),
-    )
-    .unwrap_err()
-    .to_string();
+    let signed = run_root("signed");
+    let signed_receipt = prepare(&signed).unwrap().pop().unwrap();
+    for key in [
+        "prefix_sha256",
+        "run_json_sha256",
+        "checkpoint_state_sha256",
+        "tripwire",
+    ] {
+        assert_eq!(signed_receipt[key], plain_receipt[key], "{key}");
+    }
+    assert_eq!(
+        fs::read(signed.join("b1/run.json")).unwrap(),
+        fs::read(plain.join("b1/run.json")).unwrap()
+    );
+    // Changing only the sidecar's hostname changes no pin: the manifest is the same.
+    write_sidecar(
+        "replacement-host",
+        Some("Research lead, resume on replacement-host"),
+    );
+    assert_eq!(resume_spec["manifest"]["sha256"], pinned_manifest);
+    let error = prepare(&run_root("moved")).unwrap_err().to_string();
     assert!(error.contains("authorized host"), "{error}");
-    assert!(!root.0.join("b1").exists());
-    // A signed entry naming this machine authorizes it; run.json names no host.
-    let (inputs, admitted) = with_resume(&machine, signed.clone());
-    assert!(m5::execute(
-        &m5_args(&root.0, "m5-prepare", "b1"),
-        &inputs,
-        admitted,
-        &Fixture,
-        |_| Ok(()),
-    )
-    .unwrap());
-    let run: Value =
-        serde_json::from_slice(&fs::read(root.0.join("b1/run.json")).unwrap()).unwrap();
-    assert!(run.get("host").is_none());
-    assert!(!fs::read_to_string(root.0.join("b1/run.json"))
+    // Unsigned, or signed for another host, the sidecar is refused.
+    write_sidecar("replacement-host", None);
+    let error = prepare(&run_root("unsigned")).unwrap_err().to_string();
+    assert!(error.contains("signature line"), "{error}");
+    write_sidecar(&machine, Some("Research lead, resume on replacement-host"));
+    let error = prepare(&run_root("other-signer")).unwrap_err().to_string();
+    assert!(error.contains("not signed for its host"), "{error}");
+    // An unsigned sidecar also stops a proof-backed resume before the driver.
+    write_sidecar("replacement-host", None);
+    let resume_args = Args::parse(&[
+        "m5-run".into(),
+        plain.display().to_string(),
+        "b1".into(),
+        plain.join("m5-inputs").display().to_string(),
+        "--threads".into(),
+        "1".into(),
+        "--resume-entry".into(),
+        "6".into(),
+        "--records-repository".into(),
+        plain.display().to_string(),
+    ])
+    .unwrap();
+    let (inputs, admitted) = admitted_now();
+    let error = m5::execute(&resume_args, &inputs, admitted, &Fixture, |_| Ok(()))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("signature line"), "{error}");
+    fs::remove_file(&sidecar_path).unwrap();
+    // A resume entry that itself names a host is refused at admission.
+    let mut hosted = m5_manifest(&spec, json!({}), &state);
+    append_entry(
+        &mut hosted,
+        6,
+        "resume",
+        json!({"run_id":"m5-train/b1","host_loss_evidence":"fixture host claim",
+            "last_published_update":0,"resume_batch":0,"host":machine}),
+    );
+    let mut hosted_spec = spec.clone();
+    m5_use_manifest(&root.0, &mut hosted_spec, &hosted);
+    let inputs: m5::M5Inputs = serde_json::from_value(hosted_spec).unwrap();
+    assert!(m5::admit(&inputs)
+        .err()
         .unwrap()
-        .contains(&machine));
-    // An unsigned resume proof naming a replacement host is refused before the driver.
-    let (inputs, admitted) = with_resume("replacement-host", json!({}));
-    let error = m5::execute(&resume_args(&root.0), &inputs, admitted, &Fixture, |_| {
-        Ok(())
-    })
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("unsigned resume entry"), "{error}");
-    // An unsigned proof on the recorded host passes the host check (and stops later,
-    // at the missing training_run entry).
-    let (inputs, admitted) = with_resume(&machine, json!({}));
-    let error = m5::execute(&resume_args(&root.0), &inputs, admitted, &Fixture, |_| {
-        Ok(())
-    })
-    .unwrap_err()
-    .to_string();
-    assert!(!error.contains("host"), "{error}");
+        .to_string()
+        .contains("no M5-MANIFEST.md entry may name a host"));
 }
 
 /// `deck_signal_summary.q8_sizing(0.2, observed=1024, halted=0).to_record()`.
@@ -2191,8 +2242,29 @@ fn m5_hostname_is_in_no_pinned_or_hashed_bytes() {
         assert!(!contains(&bytes), "{}", path.display());
     }
     let record: Value =
-        serde_json::from_slice(&fs::read(root.0.join("b1/timing/prepare-host.json")).unwrap())
+        serde_json::from_slice(&fs::read(root.0.join("m5-timing/prepare-host-b1.json")).unwrap())
             .unwrap();
     assert_eq!(record["host"], json!(machine));
     assert_eq!(record["run_id"], "m5-train/b1");
+}
+
+#[test]
+fn m5_interrupted_first_preparation_retries_on_its_recorded_host() {
+    // Finding 2: the host record is published before the driver runs. An
+    // interruption between the two leaves only the record, and a rerun prepares.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let machine = m5::machine_host().unwrap();
+    m5::record_prepare_host(&root.0, 1, &machine).unwrap();
+    assert!(root.0.join("m5-timing/prepare-host-b1.json").is_file());
+    assert!(!root.0.join("b1").exists());
+    let prepared = m5_launch(&args, &spec).unwrap().pop().unwrap();
+    assert_eq!(prepared["status"], "prepared");
+    // A record naming another host binds the lineage to that host.
+    let other = Scratch::new();
+    let (args, spec) = m5_fixture(&other.0);
+    m5::record_prepare_host(&other.0, 1, "another-host").unwrap();
+    let error = m5_launch(&args, &spec).unwrap_err().to_string();
+    assert!(error.contains("authorized host"), "{error}");
+    assert!(!other.0.join("b1").exists());
 }
