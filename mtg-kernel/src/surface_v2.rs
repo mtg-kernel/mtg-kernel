@@ -672,6 +672,20 @@ impl Default for HarnessSurfaceV2 {
     }
 }
 
+// The surface walk's stack snapshots on this thread (tests only; round 23,
+// audit finding 5).
+#[cfg(test)]
+thread_local! {
+    static WALK_SNAPSHOTS_V1: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The surface walk's stack snapshots on this thread since the last take
+/// (tests only; round 23, audit finding 5).
+#[cfg(test)]
+pub(crate) fn take_walk_snapshots_v1() -> u64 {
+    WALK_SNAPSHOTS_V1.with(|snapshots| snapshots.replace(0))
+}
+
 /// `REPLAY_DEBUG_SURFACE_WALK=1` diagnostic (ReferenceRules v2 grind, Sol
 /// #107 continuation): every engine-state field relevant to the stuck-
 /// trigger investigation (`rally/coverage_ledger.md`'s "castability-gap"
@@ -679,6 +693,8 @@ impl Default for HarnessSurfaceV2 {
 /// eventual divergence can be read start to finish without cross-
 /// referencing multiple print sites by hand.
 fn walk_state_snapshot(state: &GameState) -> String {
+    #[cfg(test)]
+    WALK_SNAPSHOTS_V1.with(|snapshots| snapshots.set(snapshots.get() + 1));
     format!(
         "step={:?} turn={} active={:?} priority_player={:?} passes={:?} round={} stack_len={} stack={:?}",
         state.step,
@@ -1150,10 +1166,16 @@ impl HarnessSurfaceV2 {
         state: &mut GameState,
         max_stack_objects: Option<u32>,
     ) -> SurfaceDecision {
+        // Round 23 (audit finding 5): no stack snapshot of a crossed interval.
+        // The driver resets the meter when it returns, so whether the interval
+        // crossed (already at entry, or in this call's work) is kept here.
+        let mut crossed = crate::step_bound_v1::work_exceeded_v1(state);
         let sd = crate::step_bound_v1::drive(state, |state| {
-            self.next_decision_inner(state, max_stack_objects)
+            let sd = self.next_decision_inner(state, max_stack_objects);
+            crossed |= crate::step_bound_v1::work_exceeded_v1(state);
+            sd
         });
-        if self.debug_surface_walk {
+        if self.debug_surface_walk && !crossed {
             eprintln!(
                 "SURFACE_WALK SURFACED {sd:?} {}",
                 walk_state_snapshot(state)
@@ -1226,7 +1248,9 @@ impl HarnessSurfaceV2 {
                     }
                 }
             }
-            if self.debug_surface_walk {
+            // Round 23 (audit finding 5): no stack snapshot of a crossed
+            // interval (the inner driver returned its terminal).
+            if self.debug_surface_walk && !crate::step_bound_v1::work_exceeded_v1(state) {
                 eprintln!(
                     "SURFACE_WALK RAW_DECISION {} {}",
                     walk_decision_tag(&decision),
@@ -2047,6 +2071,50 @@ mod tests {
 
     fn empty_game() -> GameState {
         GameState::new_from_libraries(&[], &[], |c| format!("card-{c}"), 1)
+    }
+
+    /// Round 23 (audit finding 5): full surface tracing takes no stack
+    /// snapshot of a crossed interval, neither of the inner driver's raw
+    /// decision nor of the surfaced one after the driver resets the meter.
+    /// The same world uncrossed is traced (the counter counts).
+    #[test]
+    fn surface_walk_takes_no_snapshot_of_a_crossed_interval() {
+        let traced = || {
+            let mut surface =
+                HarnessSurfaceV2::new_with_suppression_audit_mode(SuppressionAuditMode::Full);
+            // Full tracing, as `REPLAY_DEBUG_SURFACE_WALK` turns it on, with
+            // no process environment changed under parallel tests.
+            surface.debug_surface_walk = true;
+            surface
+        };
+        let mut control = empty_game();
+        take_walk_snapshots_v1();
+        let _ = traced().next_decision_with_stack_cap(&mut control, None);
+        assert!(
+            take_walk_snapshots_v1() > 0,
+            "an uncrossed interval is traced"
+        );
+
+        let mut crossed = empty_game();
+        let mut budget = crossed.engine.event_history.step_budget_v1();
+        budget.steps = crate::step_bound_v1::STEP_BOUND_V1 + 1;
+        crossed.engine.event_history.set_step_budget_v1(budget);
+        let decision = traced().next_decision_with_stack_cap(&mut crossed, None);
+        assert!(
+            matches!(
+                decision,
+                SurfaceDecision::Decision(Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                    ..
+                })
+            ),
+            "{decision:?}"
+        );
+        assert_eq!(
+            take_walk_snapshots_v1(),
+            0,
+            "no snapshot of a crossed interval"
+        );
     }
 
     /// The surface walk diagnostic names each stack row's source. A saved

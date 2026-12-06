@@ -1343,6 +1343,16 @@ impl PolicySurfaceV5 {
         binding_mode: EnvironmentBindingModeV5,
         max_stack_objects: Option<u32>,
     ) -> Result<PolicyDecisionV5, String> {
+        // Round 23 (audit finding 2): an interval that already crossed goes
+        // straight to the metered driver, which returns its terminal at
+        // entry. No restore preflight, receipt or binding check, and no cached
+        // scan or Hunter order, runs on a spent interval.
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return Ok(PolicyDecisionV5::Surface(
+                self.inner
+                    .next_decision_with_stack_cap(state, max_stack_objects),
+            ));
+        }
         if let Some(decision) = engine::restore_preflight_halt_v1(state) {
             return Ok(PolicyDecisionV5::Surface(SurfaceDecision::Decision(
                 decision,
@@ -1672,8 +1682,10 @@ impl PolicySurfaceV5 {
     ) -> Result<(), FastActorInPlaceApplyErrorV1> {
         // Round 22 (A1): a crossed interval admits no answer here either,
         // before any validation or scan step. It settles as the clone path's
-        // `apply_owned` does, and the action changes nothing.
-        if crate::step_bound_v1::refuse_crossed_entry_v1(state).is_err() {
+        // `apply_owned` does, and the action changes nothing. Round 23: the
+        // crossing stays typed (no refusal string is made and discarded).
+        if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+            crossed.settle(state);
             return Err(FastActorInPlaceApplyErrorV1::RejectedBeforeMutation);
         }
         let (owner_surface, action, current_revision, next_revision) = proof.into_parts();
@@ -2949,43 +2961,104 @@ mod tests {
             } => source,
             other => panic!("expected the bound halt, got {other:?}"),
         };
-        // The repeat answer, before that advance.
+        // The repeat answer, before that advance. The clone check comes first:
+        // round 21's head cloned here before refusing (r22a).
         late_reads_v1::take();
         let scan = surface.scan.clone();
-        assert_eq!(surface.apply(&mut state, answer).unwrap_err(), REFUSAL);
+        let refused = surface.apply(&mut state, answer);
+        let late = late_reads_v1::take();
+        assert!(late.is_empty(), "work after the crossing: {late:?}");
+        assert_eq!(refused.unwrap_err(), REFUSAL);
         assert_eq!(
             state.engine.halted,
             Some((UnsupportedMechanic::StepBoundExceeded, source))
         );
         assert_eq!(surface.scan, scan);
-        let late = late_reads_v1::take();
-        assert!(late.is_empty(), "work after the crossing: {late:?}");
 
-        // A nonfinal inclusion on an interval that already crossed, through
-        // the owned entry and the plain one.
+        // A nonfinal inclusion on an interval that already crossed: without
+        // the entry check it only moves the scan's cursor and succeeds. Each
+        // entry answers its own fresh scan, the owned one a scan bound to its
+        // owned revision (round 22 review: a valid owned binding).
+        for owned in [None, Some(5u64)] {
+            let (mut state, candidates) = attacker_state(3);
+            let mut surface = PolicySurfaceV5::new();
+            let decision = match owned {
+                None => surface.next_decision(&mut state),
+                Some(revision) => surface.next_decision_owned(&mut state, revision),
+            };
+            let PolicyDecisionV5::AttackerInclusion {
+                player,
+                attacker,
+                candidate_index,
+                ..
+            } = decision.unwrap()
+            else {
+                panic!("expected attacker inclusion");
+            };
+            assert_eq!(candidate_index, 0, "a nonfinal inclusion");
+            let answer = PolicyActionV5::ChooseAttackerInclusion {
+                actor: player,
+                attacker,
+                include: true,
+            };
+            let mut budget = state.engine.event_history.step_budget_v1();
+            budget.steps = STEP_BOUND_V1 + 1;
+            budget.halt_source = Some(candidates[2]);
+            state.engine.event_history.set_step_budget_v1(budget);
+            let scan = surface.scan.clone();
+            assert!(scan.is_some(), "the inclusion scan is active");
+            late_reads_v1::take();
+            let refused = match owned {
+                None => surface.apply(&mut state, answer),
+                Some(revision) => surface.apply_owned(&mut state, answer, revision, revision + 1),
+            };
+            let late = late_reads_v1::take();
+            assert!(
+                late.is_empty(),
+                "work after the crossing ({owned:?}): {late:?}"
+            );
+            assert_eq!(refused.unwrap_err(), REFUSAL, "{owned:?}");
+            assert_eq!(
+                state.engine.halted,
+                Some((UnsupportedMechanic::StepBoundExceeded, candidates[2])),
+                "{owned:?}"
+            );
+            assert_eq!(surface.scan, scan, "{owned:?}");
+        }
+    }
+
+    /// Round 23 (audit finding 2): a retained policy surface with a combat
+    /// scan, asked for its decision on an interval another handle's answer
+    /// already crossed, returns the bound terminal from the metered driver.
+    /// No restore preflight, receipt or binding check and no cached scan
+    /// decision come first, and the terminal names the crossing's source.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn a_crossed_interval_skips_the_cached_combat_scan() {
+        use crate::engine::{Decision, UnsupportedMechanic};
+        use crate::step_bound_v1::{late_reads_v1, STEP_BOUND_V1};
         let (mut state, candidates) = attacker_state(3);
         let mut surface = PolicySurfaceV5::new();
-        let answer = inclusion(&mut surface, &mut state);
+        assert!(matches!(
+            surface.next_decision(&mut state).unwrap(),
+            PolicyDecisionV5::AttackerInclusion { .. }
+        ));
+        let scan = surface.scan.clone();
         let mut budget = state.engine.event_history.step_budget_v1();
         budget.steps = STEP_BOUND_V1 + 1;
         budget.halt_source = Some(candidates[2]);
         state.engine.event_history.set_step_budget_v1(budget);
-        let scan = surface.scan.clone();
-        assert!(scan.is_some(), "the inclusion scan is active");
         late_reads_v1::take();
-        assert_eq!(
-            surface
-                .apply_owned(&mut state, answer.clone(), 0, 1)
-                .unwrap_err(),
-            REFUSAL
-        );
-        assert_eq!(surface.apply(&mut state, answer).unwrap_err(), REFUSAL);
-        assert_eq!(
-            state.engine.halted,
-            Some((UnsupportedMechanic::StepBoundExceeded, candidates[2]))
-        );
-        assert_eq!(surface.scan, scan);
+        let decision = surface.next_decision(&mut state).unwrap();
         let late = late_reads_v1::take();
         assert!(late.is_empty(), "work after the crossing: {late:?}");
+        assert_eq!(
+            decision,
+            PolicyDecisionV5::Surface(SurfaceDecision::Decision(Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                source: candidates[2],
+            }))
+        );
+        assert_eq!(surface.scan, scan);
     }
 }

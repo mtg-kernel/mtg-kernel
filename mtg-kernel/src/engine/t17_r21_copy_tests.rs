@@ -338,6 +338,54 @@ fn chain_of_smog_copy_carries_its_creation_crossing() {
     assert_eq!(copies_on_stack(&fitted), copies_on_stack(&state) + 1);
 }
 
+/// Round 23 (audit finding 15): a resumed spell copy whose departure (it
+/// ceases to exist) is the crossing settles as the bound halt at the copy's
+/// source. Round 22 wrote an invalid-continuation halt after the crossing
+/// (the late write "spell departure invalid-continuation halt"). P0 holds
+/// three cards, so the copy targeting P0 suspends for P0's discard and
+/// resumes; the sweep crosses at every charge of the copy's resolution
+/// intervals, its departure included.
+#[test]
+fn a_resumed_chain_copy_departure_crossing_settles_as_the_bound_halt() {
+    let mut state = world();
+    let chain = put(&mut state, P0, "Chain of Smog", Zone::Hand);
+    for _ in 0..3 {
+        put(&mut state, P1, "Island", Zone::Hand);
+        put(&mut state, P0, "Island", Zone::Hand);
+        put(&mut state, P0, "Island", Zone::Library);
+    }
+    let pool = &mut state.players[0].mana_pool;
+    pool[ManaColor::B.pool_index()] = 1;
+    pool[ManaColor::C.pool_index()] = 1;
+    issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+    drive_to(&mut state, |_, d| {
+        matches!(d, Decision::ChooseTargets { .. })
+    });
+    issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Player(P1))).unwrap();
+    drive_to(&mut state, |_, d| {
+        matches!(d, Decision::ChooseEffectTargets { player, legal_targets, .. }
+            if *player == P1 && legal_targets.contains(&Target::Player(P0)))
+    });
+    // P1 copies the spell for P0. At the next decision the copy is on the
+    // stack.
+    step(&mut state, Action::ChooseEffectTarget(Target::Player(P0))).unwrap();
+    let _ = advance_until_decision(&mut state);
+    assert_eq!(copies_on_stack(&state), 1, "the copy is on the stack");
+    let (swept, late, crossings) =
+        crate::step_bound_v1::sweep_v1::sweep_scripted_crossings(state, &[], 6, 7);
+    assert!(swept > 0, "the copy's intervals were swept");
+    assert!(late.is_empty(), "work after a crossing: {late:?}");
+    let unbounded: Vec<_> = crossings
+        .iter()
+        .filter(|crossing| crossing.source.is_none())
+        .map(|crossing| (crossing.interval, crossing.charge, crossing.site.clone()))
+        .collect();
+    assert!(
+        unbounded.is_empty(),
+        "crossings without the bound halt: {unbounded:?}"
+    );
+}
+
 #[test]
 fn lutri_copy_carries_its_creation_crossing() {
     let mut state = world();

@@ -929,7 +929,7 @@ impl BoundCrossedV1 {
     /// counter is past the bound with no earlier halt snapshot, so that
     /// settlement records the bound halt over the refusal's halt reason.
     pub(crate) fn defer_to_replay(self) -> String {
-        "the decision driver's work bound was crossed inside a linked replay".into()
+        LINKED_REPLAY_CROSSED_V1.into()
     }
 
     /// Settle a crossing detected before a replay staged `world`: the budget
@@ -1395,23 +1395,75 @@ pub(crate) fn crossed_v1(state: &GameState) -> Result<(), BoundCrossedV1> {
 pub(crate) fn refuse_crossed_entry_v1(state: &mut GameState) -> Result<(), String> {
     if let Err(crossed) = crossed_v1(state) {
         crossed.settle(state);
-        return Err("the decision driver's interval already crossed its work bound".into());
+        return Err(INTERVAL_CROSSED_V1.into());
     }
     Ok(())
 }
 
-/// A crossing passed on as a `String` ([`RECONSTRUCTION_CROSSED_V1`]) is
-/// latched in the meter of the world its boundary checks; that boundary
-/// reclassifies it from the meter (round 21: the lead's structural guard).
-/// A staged or cloned world that dropped its crossing, or a reconstruction
-/// that crossed without a frame, fails here in debug builds instead of
-/// passing on as a plain refusal.
+/// The refusal a linked replay hook returns when the bound crossed inside it
+/// ([`BoundCrossedV1::defer_to_replay`]).
+pub(crate) const LINKED_REPLAY_CROSSED_V1: &str =
+    "the decision driver's work bound was crossed inside a linked replay";
+
+/// The refusal of an entry whose interval already crossed: after
+/// [`refuse_crossed_entry_v1`] settles the crossing, or from
+/// [`refuse_crossed_unsettled_v1`], which leaves it latched.
+pub(crate) const INTERVAL_CROSSED_V1: &str =
+    "the decision driver's interval already crossed its work bound";
+
+/// Round 23: an entry on an interval that already crossed refuses before any
+/// work (a replay, projection, clone, scan or continuation), without
+/// settling the crossing. The latch stays in the meter, and the caller (a
+/// resolution boundary that settles at its resolving item) or the next
+/// driver call settles it with the source it knows. Read-only entries (an
+/// observation, or a view that validates a pending checkpoint) use it too.
+pub(crate) fn refuse_crossed_unsettled_v1(state: &GameState) -> Result<(), String> {
+    crossed_v1(state).map_err(|_crossed| INTERVAL_CROSSED_V1.into())
+}
+
+/// Whether `refusal` is one of the reserved strings that stand for this
+/// interval's crossing: [`RECONSTRUCTION_CROSSED_V1`],
+/// [`LINKED_REPLAY_CROSSED_V1`] and [`INTERVAL_CROSSED_V1`]. A boundary that
+/// receives one finds the crossing latched in its world's meter. (A driver
+/// that already halted refuses with its own terminal string, which belongs
+/// to no interval.)
+pub(crate) fn is_crossing_refusal_v1(refusal: &str) -> bool {
+    refusal == RECONSTRUCTION_CROSSED_V1
+        || refusal == LINKED_REPLAY_CROSSED_V1
+        || refusal == INTERVAL_CROSSED_V1
+}
+
+/// A crossing passed on as a `String` (a reserved crossing string,
+/// [`is_crossing_refusal_v1`]) is latched in the meter of the world its
+/// boundary checks; that boundary reclassifies it from the meter (round 21:
+/// the lead's structural guard). A staged or cloned world that dropped its
+/// crossing, or a reconstruction that crossed without a frame, fails here in
+/// debug builds instead of passing on as a plain refusal.
 #[inline]
 pub(crate) fn debug_assert_crossing_latched_v1(state: &GameState, refusal: &str) {
+    // Round 23: every reserved crossing string, not only the reconstruction's
+    // (a linked replay's crossing reaches Metamorph's payment boundary).
     debug_assert!(
-        refusal != RECONSTRUCTION_CROSSED_V1 || work_exceeded_v1(state),
+        !is_crossing_refusal_v1(refusal) || work_exceeded_v1(state),
         "a crossing refusal reached a boundary whose world's meter holds no crossing"
     );
+}
+
+/// Round 23: the one classifier for a native failure, called first by every
+/// consumer of a `String` error that may be the interval's crossing, before
+/// any meter check, `is_err` branch, conversion to [`StopV1::Refused`],
+/// fallback, `expect` or halt write. A reserved crossing string
+/// ([`is_crossing_refusal_v1`]) must arrive latched in `world`'s meter (the
+/// structural guard) and comes back typed; any other refusal is not a
+/// crossing. A typed crossing is only ever returned with its latch.
+#[must_use]
+#[inline]
+pub(crate) fn crossing_from_error_v1(refusal: &str, world: &GameState) -> Option<BoundCrossedV1> {
+    if !is_crossing_refusal_v1(refusal) {
+        return None;
+    }
+    debug_assert_crossing_latched_v1(world, refusal);
+    crossed_v1(world).err()
 }
 
 /// `Result::is_err` at a consumer that then decides from the meter whether a
@@ -2975,5 +3027,42 @@ mod tests {
             engine::advance_until_decision(&mut bounded),
             Decision::Halted { mechanic, source }
         );
+    }
+
+    /// Round 23: the structural guard recognizes every reserved crossing
+    /// string, not only the reconstruction's (a linked replay's crossing
+    /// reaches Metamorph's payment boundary). On a world whose meter holds
+    /// no crossing each one trips the guard; on a latched world none does,
+    /// and an ordinary refusal never does. The guard is a debug assertion:
+    /// a release build compiles it out.
+    #[test]
+    fn the_crossing_guard_recognizes_every_reserved_crossing_string() {
+        let clear = GameState::new_from_libraries(&[], &[], crate::rl::card_name, 17);
+        let mut latched = clear.clone();
+        let mut budget = latched.engine.event_history.step_budget_v1();
+        budget.steps = STEP_BOUND_V1 + 1;
+        latched.engine.event_history.set_step_budget_v1(budget);
+        assert!(work_exceeded_v1(&latched) && !work_exceeded_v1(&clear));
+        assert_eq!(
+            BoundCrossedV1(()).defer_to_replay(),
+            LINKED_REPLAY_CROSSED_V1
+        );
+        for refusal in [
+            RECONSTRUCTION_CROSSED_V1,
+            LINKED_REPLAY_CROSSED_V1,
+            INTERVAL_CROSSED_V1,
+        ] {
+            assert!(is_crossing_refusal_v1(refusal), "{refusal}");
+            debug_assert_crossing_latched_v1(&latched, refusal);
+            let tripped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                debug_assert_crossing_latched_v1(&clear, refusal)
+            }))
+            .is_err();
+            assert_eq!(tripped, cfg!(debug_assertions), "{refusal}");
+        }
+        assert!(!is_crossing_refusal_v1(
+            "the decision driver already halted at its work bound"
+        ));
+        debug_assert_crossing_latched_v1(&clear, "an ordinary refusal");
     }
 }

@@ -415,6 +415,10 @@ pub(crate) fn public_boundary(
     state: &GameState,
     viewer: PlayerId,
 ) -> Result<Option<PublicBoundaryV1>, String> {
+    // Round 23 (audit finding 1): an interval that already crossed refuses
+    // before any replay or projection (the public observations and a repeat
+    // `choose_order` all start here).
+    crate::step_bound_v1::refuse_crossed_unsettled_v1(state)?;
     if !enabled(state) {
         return Err("Premodern ordered observation requires its native reset profile".into());
     }

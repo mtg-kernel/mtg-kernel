@@ -1329,6 +1329,11 @@ fn resolve_airbend(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
         Zone::Stack => {
             let departed =
                 crate::engine::apply_live_stack_spell_departure(state, target, Zone::Exile);
+            // Round 23 (audit finding 17): the departure's message is checked
+            // against the live world before the meter branch.
+            if let Err(refusal) = &departed {
+                let _ = crate::step_bound_v1::crossing_from_error_v1(refusal, state);
+            }
             crossed_v1(state)?;
             if departed.is_err() {
                 halt(state, ctx.source);

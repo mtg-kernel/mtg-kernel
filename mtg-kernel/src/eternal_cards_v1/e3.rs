@@ -770,6 +770,13 @@ pub(crate) fn settle_resolution_result<T>(
     source: ObjectId,
     result: Result<T, StopV1>,
 ) -> Result<T, String> {
+    // Round 23 (audit finding 11): a refusal is classified against this world
+    // before the meter decides, so a crossing string is never forwarded
+    // unchecked.
+    let result = match result {
+        Err(StopV1::Refused(refusal)) => Err(step_bound_v1::classify_refusal_v1(state, refusal)),
+        other => other,
+    };
     let crossed = match result {
         Err(StopV1::Crossed(crossed)) => crossed,
         other => match step_bound_v1::crossed_v1(state) {
@@ -1419,8 +1426,11 @@ fn try_drive(
                 if !path.is_empty() {
                     return Err("Show and Tell changed its native root".into());
                 }
+                // Round 23 (audit finding 11): a linked crossing string is
+                // classified against the resolving world, not wrapped as a
+                // refusal.
                 return crate::linked_aura_operation_v1::resolve_show_and_tell(state, continuation)
-                    .map_err(StopV1::from);
+                    .map_err(|refusal| step_bound_v1::classify_refusal_v1(state, refusal));
             }
             let first = state.active_player;
             stage_show_and_tell(

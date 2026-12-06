@@ -434,6 +434,21 @@ fn frozen_feb_human_names_and_resolves_paid_cabal_therapy_both_seats() {
             choose_label(&mut owner, seat, expected);
         }
 
+        // Round 23 (audit finding 1): with the interval crossed, the public
+        // boundary refuses before any replay or projection of the pending
+        // order (every public observation and a repeat answer start here).
+        {
+            let mut crossed = owner.inner.game.clone();
+            let mut budget = crossed.engine.event_history.step_budget_v1();
+            budget.steps = crate::step_bound_v1::STEP_BOUND_V1 + 1;
+            crossed.engine.event_history.set_step_budget_v1(budget);
+            assert_eq!(
+                crate::graveyard_order_v1::public_boundary(&crossed, opponent)
+                    .err()
+                    .as_deref(),
+                Some(crate::step_bound_v1::INTERVAL_CROSSED_V1)
+            );
+        }
         let order = crate::graveyard_order_v1::public_boundary(&owner.inner.game, opponent)
             .unwrap()
             .unwrap()

@@ -4518,6 +4518,10 @@ pub fn begin_resumable_resolution(
     resolving_item: StackItem,
     state: &mut GameState,
 ) -> Result<ResumableProgress, String> {
+    // Round 23 (audit finding 4): an interval that already crossed refuses
+    // before the resolving item is examined or a continuation installed. The
+    // crossing stays latched for the resolution boundary to settle at the item.
+    crate::step_bound_v1::refuse_crossed_unsettled_v1(state)?;
     if crate::full_text_v1::is_donated_trigger(&resolving_item) {
         return Err("full-text trigger requires its genuine native row".into());
     }
@@ -4798,6 +4802,9 @@ fn begin_resumable_resolution_with_native_row_v1(
 
 /// Resumes after `choose_resumable_option` installed the selected branch.
 pub fn resume_resumable_resolution(state: &mut GameState) -> Result<ResumableProgress, String> {
+    // Round 23 (audit finding 4): as at the begin, before ownership is
+    // examined or the stack walked.
+    crate::step_bound_v1::refuse_crossed_unsettled_v1(state)?;
     if state
         .engine
         .pending_effect
@@ -14295,6 +14302,11 @@ pub(crate) fn validate_resolution_play_authorization(
 
 fn drive_resumable(state: &mut GameState) -> Result<ResumableProgress, String> {
     let result = inspiration_resolution_v1::drive(state);
+    // Round 23 (audit finding 12): the native refusal is classified against
+    // this world before the meter check.
+    if let Err(refusal) = &result {
+        let _ = crate::step_bound_v1::crossing_from_error_v1(refusal, state);
+    }
     crate::step_bound_v1::crossed_native_v1(state)?;
     if result.is_err() || state.engine.halted.is_some() {
         state.coveted_jewel_draw_progress_v1 = None;
@@ -14364,6 +14376,14 @@ fn drive_resumable_inner_with_native_row_v1(
     };
     // A legacy leaf can still return a refusal with a latched crossing.
     // Settle before restoring the scope, while the resolving item is held.
+    // Round 23 (audit finding 12): the original refusal is classified first,
+    // before the meter decides.
+    let result = match result {
+        Err(StopV1::Refused(reason)) => {
+            Err(crate::step_bound_v1::classify_refusal_v1(state, reason))
+        }
+        other => other,
+    };
     let result = match crossed_v1(state).map_err(StopV1::from).and(result) {
         Ok(progress) => Ok(progress),
         Err(StopV1::Refused(reason)) => {
@@ -14631,12 +14651,17 @@ fn drive_resumable_in_departure_scope_v1(
                         )?;
                         return Ok(ResumableProgress::Suspended);
                     }
+                    // Round 23 (audit finding 12): the selection's refusal is
+                    // classified against this world, not converted to a
+                    // `StopV1::Refused` by `?`.
                     if crate::eternal_cards_v1::e3::finish_selection(
                         state,
                         &mut continuation,
                         &choice,
                         &selected,
-                    )? {
+                    )
+                    .map_err(|refusal| crate::step_bound_v1::classify_refusal_v1(state, refusal))?
+                    {
                         state.engine.pending_effect = Some(continuation);
                         return Ok(ResumableProgress::Suspended);
                     }
@@ -27557,6 +27582,48 @@ mod tests {
     use super::*;
     use crate::event::CommittedEvent;
     use crate::ids::PlayerId;
+
+    /// Round 23 (audit finding 4): the public begin and resume on an
+    /// interval that already crossed refuse before the resolving item is
+    /// examined, a continuation installed or the stack walked. The world is
+    /// unchanged: the crossing stays latched for the resolution boundary to
+    /// settle at its item.
+    #[test]
+    fn public_begin_and_resume_refuse_a_crossed_interval_first() {
+        use crate::step_bound_v1::{INTERVAL_CROSSED_V1, STEP_BOUND_V1};
+        let island = crate::card_def::card_id_by_name("Island").unwrap();
+        let mut state = GameState::new_from_libraries(&[island], &[], crate::rl::card_name, 1);
+        let item = crate::state::StackItem {
+            kind: crate::state::StackItemKind::Spell,
+            source: crate::ids::ObjectId(0),
+            controller: PlayerId::P0,
+            targets: Vec::new(),
+            is_copy: false,
+            inline_effect: None,
+            discarded: Vec::new(),
+            is_flashback: false,
+            mode_chosen: 0,
+            madness_offer: false,
+            kicked: false,
+            v4: crate::state::StackStateV4::spell(crate::state::CastMethodV4::Normal),
+        };
+        let ctx = crate::engine::resolution_exec_ctx_v1(&state, &item, None, Vec::new());
+        let mut budget = state.engine.event_history.step_budget_v1();
+        budget.steps = STEP_BOUND_V1 + 1;
+        state.engine.event_history.set_step_budget_v1(budget);
+        let before = state.clone();
+        assert_eq!(
+            begin_resumable_resolution(&EffectOp::Sequence(Vec::new()), &ctx, item, &mut state)
+                .err()
+                .as_deref(),
+            Some(INTERVAL_CROSSED_V1)
+        );
+        assert_eq!(
+            resume_resumable_resolution(&mut state).err().as_deref(),
+            Some(INTERVAL_CROSSED_V1)
+        );
+        assert_eq!(state, before, "nothing is examined, installed or settled");
+    }
 
     #[test]
     fn individual_ability_target_guards_skip_illegal_targets_and_keep_captured_source() {

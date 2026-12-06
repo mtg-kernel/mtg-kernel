@@ -1427,9 +1427,11 @@ pub(crate) const VALIDATION_EXHAUSTED_V1: &str =
 
 pub(crate) fn as_recorded<T>(mut check: impl FnMut() -> Result<T, String>) -> Result<T, String> {
     let current = check();
+    // Round 23: every reserved crossing string is final, not only the
+    // reconstruction's; the consumer classifies it against its meter.
     if current.is_ok()
         || ORIGIN_V1.with(std::cell::Cell::get)
-        || matches!(&current, Err(refusal) if refusal == VALIDATION_EXHAUSTED_V1)
+        || matches!(&current, Err(refusal) if crate::step_bound_v1::is_crossing_refusal_v1(refusal))
     {
         return current;
     }
@@ -1443,7 +1445,13 @@ pub(crate) fn as_recorded<T>(mut check: impl FnMut() -> Result<T, String>) -> Re
     let restore = Restore;
     let v1 = check();
     drop(restore);
-    v1.or(current)
+    // Round 23 (audit finding 7): a crossing in the v1 attempt is final too.
+    // It was replaced by the v2 attempt's digest refusal, which lost the
+    // crossing and its source.
+    match v1 {
+        Err(refusal) if crate::step_bound_v1::is_crossing_refusal_v1(&refusal) => Err(refusal),
+        v1 => v1.or(current),
+    }
 }
 
 #[cfg(feature = "limited-fdn-fixtures")]
@@ -1920,6 +1928,12 @@ fn replay_general_input_v1(
     }
     let dry_run_graveyard = crate::graveyard_order_v1::begin_dry_run_runner(&mut staged);
     let result = invoke(&mut staged, operation);
+    // Round 23 (audit finding 8): a crossing string from the invocation is
+    // classified against the staged world before its settlement or any
+    // checkpoint handling can stand in for it.
+    if let Err(refusal) = &result {
+        let _ = crate::step_bound_v1::crossing_from_error_v1(refusal, &staged);
+    }
     if let Some(halt) =
         settle_replayed_overrun(&mut staged, validation_budget.as_deref_mut(), held_source)
     {
@@ -2535,6 +2549,10 @@ pub fn validate(state: &GameState) -> Result<(), String> {
     if PREFLIGHT_CHECKPOINT.with(|current| current.get() == Some(std::ptr::from_ref(state))) {
         return Ok(());
     }
+    // Round 23 (audit finding 3): an interval that already crossed refuses
+    // before the checkpoint lookup or any detached replay (a fresh replay
+    // budget would otherwise scan the journals and rebuild the origin).
+    crate::step_bound_v1::refuse_crossed_unsettled_v1(state)?;
     let mut replay = ValidationReplayV1::default();
     if !has_pending(state) {
         return validate_in_order(state, &mut replay).map(|_| ());
@@ -2550,6 +2568,11 @@ fn validate_for_driver(state: &mut GameState) -> Result<Option<hallow_replay::Or
     let mut replay = ValidationReplayV1(Some(state.engine.event_history.step_budget_v1()));
     let result = validate_in_order(state, &mut replay);
     crate::step_bound_v1::carry_replay_budget_v1(state, replay.0.unwrap());
+    // Round 23 (audit finding 9): a rebuild's crossing string is classified
+    // against the carried meter here, before either driver caller branches.
+    if let Err(refusal) = &result {
+        let _ = crate::step_bound_v1::crossing_from_error_v1(refusal, state);
+    }
     result
 }
 
@@ -3402,6 +3425,19 @@ fn decision_for_driver(state: &mut GameState) -> Result<Decision, String> {
     decision(state)
 }
 
+/// Round 23 (audit finding 9): the driver's decision, with a crossing from
+/// its validation settled as the bound halt, so no fallback or `expect`
+/// stands in for it.
+fn settled_decision_for_driver(state: &mut GameState) -> Result<Decision, String> {
+    match decision_for_driver(state) {
+        Ok(decision) => Ok(decision),
+        Err(refusal) => match crate::step_bound_v1::crossing_from_error_v1(&refusal, state) {
+            Some(crossed) => Ok(crossed.settle_decision(state)),
+            None => Err(refusal),
+        },
+    }
+}
+
 pub(crate) fn advance(state: &mut GameState) -> Decision {
     if crate::event::validate_copied_token_abilities_v1(state).is_err()
         || mage_entry::validate_retained(state).is_err()
@@ -3412,7 +3448,7 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
         };
     }
     if has_pending(state) {
-        return decision_for_driver(state).unwrap_or(Decision::Halted {
+        return settled_decision_for_driver(state).unwrap_or(Decision::Halted {
             mechanic: crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             source: state
                 .engine
@@ -3438,16 +3474,22 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
     match replayed {
         Ok((next, result)) => {
             *state = next;
-            result
-                .unwrap_or_else(|| decision_for_driver(state).expect("new exact owner checkpoint"))
+            result.unwrap_or_else(|| {
+                settled_decision_for_driver(state).expect("new exact owner checkpoint")
+            })
         }
         Err(StopV1::Crossed(crossed)) => crossed.settle_decision(state),
-        Err(StopV1::Refused(_error)) => {
+        Err(StopV1::Refused(error)) => {
             #[cfg(test)]
             eprintln!("Linked operation advance rejected the checkpoint");
             // The discarded advance's work still counts against this call.
             if let Some(source) = crate::step_bound_v1::carry_replay_budget_v1(state, meter) {
                 return bound_halt(source);
+            }
+            // Round 23: a crossing string arrives latched with the carried
+            // meter (the classifier) and settles as the bound halt.
+            if let Some(crossed) = crate::step_bound_v1::crossing_from_error_v1(&error, state) {
+                return crossed.settle_decision(state);
             }
             Decision::Halted {
                 mechanic: crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
@@ -3515,8 +3557,11 @@ pub(crate) fn event(state: &mut GameState, operation: OperationV1) -> bool {
             crossed.settle(state);
         }
         // The discarded operation's work still counts against the interval.
-        Err(StopV1::Refused(_)) => {
+        // Round 23: a crossing string arrives latched with the carried meter
+        // (the classifier); it stays latched for the driver.
+        Err(StopV1::Refused(refusal)) => {
             crate::step_bound_v1::carry_replay_budget_v1(state, meter);
+            let _ = crate::step_bound_v1::crossing_from_error_v1(&refusal, state);
         }
     }
     true
@@ -4209,6 +4254,12 @@ pub(crate) fn prepare_copy_batch(state: &mut GameState, events: &mut [ProposedEv
                 item: &scope.item,
             },
         );
+        // Round 23 (audit finding 10): a crossing string from the copy menu
+        // (a linked replay's, through `defer_to_replay`) is classified
+        // against this world before the meter branch.
+        if let Err(refusal) = &prepared {
+            let _ = crate::step_bound_v1::crossing_from_error_v1(refusal, state);
+        }
         if crate::step_bound_v1::work_exceeded_v1(state) {
             return false;
         }
@@ -6112,5 +6163,63 @@ mod runner_serde_tests {
                 serde_json::from_slice(&serde_json::to_vec(&panda).unwrap()).unwrap();
             assert_eq!(restored, panda);
         }
+    }
+
+    /// Round 23 (audit finding 7): a crossing in either digest attempt is
+    /// final. The v1 attempt's crossing is not replaced by the v2 attempt's
+    /// digest refusal, and a crossing in the v2 attempt (any reserved
+    /// crossing string, not only the reconstruction's) is not retried.
+    #[test]
+    fn a_crossing_in_either_digest_attempt_is_final() {
+        use crate::step_bound_v1::{
+            INTERVAL_CROSSED_V1, LINKED_REPLAY_CROSSED_V1, RECONSTRUCTION_CROSSED_V1,
+        };
+        let mut attempts = 0;
+        let result: Result<(), String> = as_recorded(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err("Meddling Mage checkpoint, entrant or original choice changed".into())
+            } else {
+                Err(RECONSTRUCTION_CROSSED_V1.into())
+            }
+        });
+        assert_eq!(attempts, 2);
+        assert_eq!(result, Err(RECONSTRUCTION_CROSSED_V1.to_string()));
+        for crossing in [
+            RECONSTRUCTION_CROSSED_V1,
+            LINKED_REPLAY_CROSSED_V1,
+            INTERVAL_CROSSED_V1,
+        ] {
+            let mut attempts = 0;
+            let result: Result<(), String> = as_recorded(|| {
+                attempts += 1;
+                Err(crossing.into())
+            });
+            assert_eq!(
+                (attempts, result),
+                (1, Err(crossing.to_string())),
+                "{crossing}"
+            );
+        }
+    }
+
+    /// Round 23 (audit finding 3): public validation on an interval that
+    /// already crossed refuses before the checkpoint lookup or any detached
+    /// replay. The crossing stays latched for the driver to settle.
+    #[test]
+    fn public_validation_refuses_a_crossed_interval_first() {
+        let mut state = GameState::new_from_libraries(&[], &[], |_| String::new(), 1);
+        assert_eq!(validate(&state), Ok(()));
+        let mut budget = state.engine.event_history.step_budget_v1();
+        budget.steps = crate::step_bound_v1::STEP_BOUND_V1 + 1;
+        state.engine.event_history.set_step_budget_v1(budget);
+        assert_eq!(
+            validate(&state),
+            Err(crate::step_bound_v1::INTERVAL_CROSSED_V1.to_string())
+        );
+        assert!(
+            state.engine.halted.is_none(),
+            "the crossing stays latched, unsettled"
+        );
     }
 }

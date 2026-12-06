@@ -257,6 +257,8 @@ pub(crate) mod game_outcome_v41;
 pub(crate) mod garruk_v30;
 pub(crate) mod gourmand_v29;
 pub(crate) mod hunter_v45;
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod t17_r23_session_tests;
 mod trigger_order_next_v1;
 use trigger_order_next_v1::{trigger_order_next_candidates_v1, trigger_order_next_gate_v1};
 pub(crate) mod inspiration_v37;
@@ -7743,6 +7745,53 @@ impl RlEpisodeSessionV1 {
         &mut self,
         mut profile: Option<&mut RlPhaseProfileV1>,
     ) {
+        // Round 23 (A1): an answer whose work crossed returned `Ok` with the
+        // interval's crossing latched. The metered surface settles it (the
+        // driver's terminal) before any legacy visibility check or other
+        // scan walks the game.
+        if crate::step_bound_v1::work_exceeded_v1(&self.state) {
+            let surfaced = self.surface.next_decision_owned_with_stack_cap(
+                &mut self.state,
+                self.environment_revision,
+                self.max_stack_objects,
+            );
+            self.current = None;
+            self.terminal = Some(match surfaced {
+                Ok(PolicyDecisionV5::Surface(SurfaceDecision::Decision(Decision::GameOver {
+                    winner,
+                }))) => terminal_from_winner(
+                    &self.deck_ids,
+                    self.deck_hashes,
+                    self.episode_id,
+                    winner,
+                    "game_over".to_string(),
+                    self.policy_step_count,
+                    self.physical_decision_count,
+                ),
+                Ok(PolicyDecisionV5::Surface(SurfaceDecision::Decision(Decision::Halted {
+                    mechanic,
+                    source,
+                }))) => halted_terminal(
+                    &self.deck_ids,
+                    self.deck_hashes,
+                    self.episode_id,
+                    format!("engine_halted:{mechanic:?}:source:{}", source.0),
+                    self.policy_step_count,
+                    self.physical_decision_count,
+                ),
+                _ => halted_terminal(
+                    &self.deck_ids,
+                    self.deck_hashes,
+                    self.episode_id,
+                    "fail_closed:policy_surface_environment".to_string(),
+                    self.policy_step_count,
+                    self.physical_decision_count,
+                ),
+            });
+            return;
+        }
+        #[cfg(test)]
+        crate::step_bound_v1::late_reads_v1::note_if_crossed(&self.state, "session legacy checks");
         if let Err(error) =
             crate::graveyard_return_public_v61::require_legacy_visible(&self.state, None)
         {
@@ -10835,6 +10884,52 @@ impl FastActorSessionV1 {
         if self.flat_action_contract_mode == FlatActionContractModeV1::RulesOnlyV1 {
             return self.advance_rules_only_v1();
         }
+        // Round 23 (A1): as the episode session's advance, a crossed interval
+        // is settled through the metered surface before the London boundary,
+        // any legacy visibility check or other scan of the game.
+        if crate::step_bound_v1::work_exceeded_v1(&self.state) {
+            let surfaced = self.surface.next_decision_owned_with_stack_cap(
+                &mut self.state,
+                self.environment_revision,
+                self.max_stack_objects,
+            );
+            self.current = None;
+            self.terminal = Some(match surfaced {
+                Ok(PolicyDecisionV5::Surface(SurfaceDecision::Decision(Decision::GameOver {
+                    winner,
+                }))) => terminal_from_winner(
+                    &self.deck_ids,
+                    self.deck_hashes,
+                    self.episode_id,
+                    winner,
+                    "game_over".to_string(),
+                    self.policy_step_count,
+                    self.physical_decision_count,
+                ),
+                Ok(PolicyDecisionV5::Surface(SurfaceDecision::Decision(Decision::Halted {
+                    mechanic,
+                    source,
+                }))) => halted_terminal(
+                    &self.deck_ids,
+                    self.deck_hashes,
+                    self.episode_id,
+                    format!("engine_halted:{mechanic:?}:source:{}", source.0),
+                    self.policy_step_count,
+                    self.physical_decision_count,
+                ),
+                _ => halted_terminal(
+                    &self.deck_ids,
+                    self.deck_hashes,
+                    self.episode_id,
+                    "fail_closed:policy_surface_environment".to_string(),
+                    self.policy_step_count,
+                    self.physical_decision_count,
+                ),
+            });
+            return;
+        }
+        #[cfg(test)]
+        crate::step_bound_v1::late_reads_v1::note_if_crossed(&self.state, "session legacy checks");
         // The session-owned London boundary (`pauper_london_v1`), before any
         // engine advance. Absent for every other session.
         if self.pauper_london_v1.is_some() {

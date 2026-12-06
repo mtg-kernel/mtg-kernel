@@ -21451,7 +21451,9 @@ pub(crate) fn pending_discard_decision_v1(
 
 fn drain_pending_discard_or_decide(state: &mut GameState) -> Option<Decision> {
     let pd = state.engine.pending_discard.clone()?;
-    if let Err((source, _message)) = validate_pending_discard_binding_metered_v1(state, &pd) {
+    if let Err((source, message)) = validate_pending_discard_binding_metered_v1(state, &pd) {
+        // Round 23: a crossing string arrives latched (the guard).
+        step_bound_v1::debug_assert_crossing_latched_v1(state, &message);
         if stop_crossed_at_v1(state, source) {
             return step_bound_v1::crossed_terminal_v1(state);
         }
@@ -21607,9 +21609,11 @@ fn commit_discarded_cards_inner(
 }
 
 fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: PendingDiscard) {
-    if let Err((source, _message)) =
+    if let Err((source, message)) =
         validate_pending_discard_binding_metered_v1(state, &pending_discard)
     {
+        // Round 23: a crossing string arrives latched (the guard).
+        step_bound_v1::debug_assert_crossing_latched_v1(state, &message);
         if stop_crossed_at_v1(state, source) {
             return;
         }
@@ -22402,9 +22406,12 @@ fn resume_owned_pending_effect_in_scope(
     // A crossing in the resumed program ends the resolution there, whatever
     // the driver returned: no receipt, finish hook, departure, push-back or
     // priority follows it, and it settles with the resolving item's source.
+    // Round 23 (audit finding 13): the program's refusal is classified on the
+    // resolving world before the meter combines with it.
+    let progress = progress.map_err(|refusal| step_bound_v1::classify_refusal_v1(state, refusal));
     let progress = step_bound_v1::crossed_v1(state)
         .map_err(StopV1::from)
-        .and(progress.map_err(StopV1::Refused));
+        .and(progress);
     match progress {
         Err(StopV1::Crossed(crossed)) => {
             return Some(crossed.settle_decision_at(state, Some(item.source)));
@@ -22449,7 +22456,19 @@ fn resume_owned_pending_effect_in_scope(
             } else {
                 finish_resolved_stack_item(state, completed.as_ref())
             };
-            if finished.is_err() {
+            // Round 23 (audit finding 15): a crossing in the departure is
+            // classified and settles at the resolving item (its first source)
+            // instead of an invalid-continuation halt.
+            if let Err(error) = finished {
+                let _ = step_bound_v1::crossing_from_error_v1(&error, state);
+                if stop_crossed_at_v1(state, item.source) {
+                    return crate::step_bound_v1::crossed_terminal_v1(state);
+                }
+                #[cfg(test)]
+                step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "spell departure invalid-continuation halt",
+                );
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return None;
@@ -28874,7 +28893,13 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
     counter_zone: Zone,
 ) -> Result<Option<StackItem>, crate::step_bound_v1::StopV1> {
     crate::step_bound_v1::crossed_v1(state)?;
-    let countered = counter_stack_item_in_zone(state, stack_item_id, counter_zone);
+    // Round 23 (audit finding 16): a string-bearing refusal is classified
+    // before the outer meter check.
+    let countered =
+        counter_stack_item_in_zone(state, stack_item_id, counter_zone).map_err(|stop| match stop {
+            StopV1::Refused(refusal) => crate::step_bound_v1::classify_refusal_v1(state, refusal),
+            crossed => crossed,
+        });
     crate::step_bound_v1::crossed_v1(state)?;
     countered
 }
@@ -28990,7 +29015,10 @@ fn counter_stack_item_in_zone(
     crate::step_bound_v1::crossed_v1(state)?;
     if temporal_owner.is_some() && item.is_copy {
         if let Some(plan) = departure.take() {
-            let departed = apply_spell_departure(state, plan);
+            // Round 23 (audit finding 16): the departure is classified on
+            // this world before the meter check.
+            let departed = apply_spell_departure(state, plan)
+                .map_err(|refusal| crate::step_bound_v1::classify_refusal_v1(state, refusal));
             crate::step_bound_v1::crossed_v1(state)?;
             departed?;
         }
@@ -29194,7 +29222,9 @@ fn counter_stack_item_in_zone(
     crate::wildwood_capture_v1::close(state, &item, true);
     crate::step_bound_v1::crossed_v1(state)?;
     if let Some(departure) = departure {
-        apply_spell_departure(state, departure)?;
+        // Round 23 (audit finding 16): classified, not wrapped as a refusal.
+        apply_spell_departure(state, departure)
+            .map_err(|refusal| crate::step_bound_v1::classify_refusal_v1(state, refusal))?;
     }
     Ok(Some(item))
 }
@@ -29538,7 +29568,11 @@ fn execute_resolving_program_in_scope(
     // A crossing in the program ends the resolution there, whatever the
     // driver returned (a completion, a suspension or the refusal a crossing
     // frame returns): no stack row is restored or pushed back and no halt is
-    // written after it.
+    // written after it. Round 23 (audit finding 13): the program's refusal is
+    // classified on the resolving world first.
+    if let Err(refusal) = &progress {
+        let _ = step_bound_v1::crossing_from_error_v1(refusal, state);
+    }
     if stop_crossed_resolution_v1(state, item) {
         return ResolutionProgress::Suspended;
     }
@@ -30596,7 +30630,19 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
         }
-        if finish_failed_stack_item(state, &item).is_err() {
+        // Round 23 (audit finding 15): a crossing in the departure is
+        // classified and settles at the resolving item, not as an invalid
+        // continuation.
+        if let Err(error) = finish_failed_stack_item(state, &item) {
+            let _ = step_bound_v1::crossing_from_error_v1(&error, state);
+            if stop_crossed_resolution_v1(state, &item) {
+                return ResolutionProgress::Suspended;
+            }
+            #[cfg(test)]
+            step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "spell departure invalid-continuation halt",
+            );
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -30971,7 +31017,17 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     // (702.10e). Creatures/artifacts/enchantments handle entering the
     // battlefield themselves, via their own MoveObject effect.
     if item.v4.cast_method == Some(CastMethodV4::Omen) {
-        if finish_resolved_stack_item(state, &item).is_err() {
+        // Round 23 (audit finding 15): as above, a crossing settles first.
+        if let Err(error) = finish_resolved_stack_item(state, &item) {
+            let _ = step_bound_v1::crossing_from_error_v1(&error, state);
+            if stop_crossed_resolution_v1(state, &item) {
+                return ResolutionProgress::Suspended;
+            }
+            #[cfg(test)]
+            step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "spell departure invalid-continuation halt",
+            );
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -30983,10 +31039,17 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
                 if state.engine.pending_discard.is_none()
                     && state.engine.pending_optional_cost.is_none() =>
             {
-                if finish_resolved_stack_item(state, &item).is_err() {
+                // Round 23 (audit finding 15): classified before the meter check.
+                if let Err(error) = finish_resolved_stack_item(state, &item) {
+                    let _ = step_bound_v1::crossing_from_error_v1(&error, state);
                     if stop_crossed_resolution_v1(state, &item) {
                         return ResolutionProgress::Suspended;
                     }
+                    #[cfg(test)]
+                    step_bound_v1::late_writes_v1::note_if_crossed(
+                        state,
+                        "spell departure invalid-continuation halt",
+                    );
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                     return ResolutionProgress::Suspended;
@@ -35958,8 +36021,14 @@ pub(crate) fn step_without_linked_aura_v1(
         }
     }
     if let Some(pending_discard) = state.engine.pending_discard.clone() {
-        validate_pending_discard_binding_metered_v1(state, &pending_discard)
-            .map_err(|(_, message)| message)?;
+        // Round 23 (audit finding 14): the message is classified before the
+        // tuple conversion drops its source.
+        validate_pending_discard_binding_metered_v1(state, &pending_discard).map_err(
+            |(_, message)| {
+                let _ = step_bound_v1::crossing_from_error_v1(&message, state);
+                message
+            },
+        )?;
         if !matches!(&action, Action::Discard(_)) {
             return Err("only the exact Discard action may answer a pending discard".to_string());
         }
@@ -37366,7 +37435,12 @@ fn apply_discard_action(state: &mut GameState, chosen: Vec<ObjectId>) -> Result<
         .pending_discard
         .clone()
         .ok_or("no discard is pending")?;
-    validate_pending_discard_binding_metered_v1(state, &pd).map_err(|(_, message)| message)?;
+    // Round 23 (audit finding 14): the message is classified before the tuple
+    // conversion drops its source.
+    validate_pending_discard_binding_metered_v1(state, &pd).map_err(|(_, message)| {
+        let _ = step_bound_v1::crossing_from_error_v1(&message, state);
+        message
+    })?;
     let exclude = match &pd.resume {
         DiscardResume::FinishCast { .. } => state.engine.pending_cast.as_ref().map(|p| p.spell),
         DiscardResume::FinishActivation { source, .. } => Some(*source),
