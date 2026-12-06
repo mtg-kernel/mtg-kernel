@@ -8,7 +8,7 @@ use super::{
     pinned, write_pin, Fixture, Scratch,
 };
 use crate::d9::{self, D9Binding, SupervisedD9Pilot};
-use crate::worker::{failure_exit_code, failure_pid, process_alive, BOUND_SLACK, REAP_GRACE};
+use crate::worker::{failure_exit_code, failure_pid, gone_within, BOUND_SLACK};
 use crate::{execute, m5, Args, Fallible, Inputs, ResultBox};
 use mtg_kernel::cube_draft_v1::{basic_land_ids, CubePool, GameCaps, GameEnd};
 use mtg_kernel::cube_pilot_adapter_v1::{
@@ -788,10 +788,10 @@ fn timed_startup(
 
 /// Astra on PR3 (class A): startup has one deadline through the init write,
 /// the answer and any wait for exit. A worker that ends its output before it
-/// is ready but stays alive, or never takes its init line, is killed and
-/// reaped by the deadline (plus `REAP_GRACE` for the kill) and is an I/O
-/// failure, leaving no process behind. The supervisor used to wait for either
-/// without bound.
+/// is ready but stays alive, or never takes its init line, is killed at the
+/// deadline, without waiting for it to exit, and is an I/O failure. The
+/// sweeper reaps it, so no process is left behind. The supervisor used to
+/// wait for either without bound.
 #[test]
 fn d9_startup_is_bounded_and_retires_a_live_worker() {
     let root = Scratch::new();
@@ -813,10 +813,13 @@ fn d9_startup_is_bounded_and_retires_a_live_worker() {
         assert_eq!(code, ATTEMPT_WORKER_IO, "{mode}: {message}");
         assert!(message.contains("killed"), "{mode}: {message}");
         assert!(
-            elapsed <= limit + REAP_GRACE + BOUND_SLACK,
+            elapsed <= limit + BOUND_SLACK,
             "{mode}: {elapsed:?}: {message}"
         );
-        assert!(!process_alive(failure_pid(&message)), "{mode}: {message}");
+        assert!(
+            gone_within(failure_pid(&message), Duration::from_secs(10)),
+            "{mode}: {message}"
+        );
     }
 }
 
@@ -843,11 +846,11 @@ fn d9_startup_returns_by_its_bound_when_a_descendant_holds_the_pipes() {
     assert_eq!(code, ATTEMPT_WORKER_IO, "{message}");
     assert!(message.contains("init line"), "{message}");
     assert!(message.contains("killed"), "{message}");
+    assert!(elapsed <= limit + BOUND_SLACK, "{elapsed:?}: {message}");
     assert!(
-        elapsed <= limit + REAP_GRACE + BOUND_SLACK,
-        "{elapsed:?}: {message}"
+        gone_within(failure_pid(&message), Duration::from_secs(10)),
+        "{message}"
     );
-    assert!(!process_alive(failure_pid(&message)), "{message}");
 }
 
 /// Astra on 08b8d1567 (class A): a worker that has exited by the time its
@@ -871,10 +874,7 @@ fn d9_init_write_timeout_keeps_an_observed_exit() {
     assert_eq!(code, ATTEMPT_PROCESS_DEATH, "{message}");
     assert_eq!(failure_exit_code(&message), Some(47), "{message}");
     assert!(message.contains("init line"), "{message}");
-    assert!(
-        elapsed <= limit + REAP_GRACE + BOUND_SLACK,
-        "{elapsed:?}: {message}"
-    );
+    assert!(elapsed <= limit + BOUND_SLACK, "{elapsed:?}: {message}");
 }
 
 /// Astra on PR3 (class B): when the initial and gate roles share a pin, each

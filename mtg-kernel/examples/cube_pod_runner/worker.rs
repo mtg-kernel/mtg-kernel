@@ -236,7 +236,8 @@ fn forward_lines(mut input: impl Write, lines: Receiver<Vec<u8>>, written: Sende
 /// output each have a thread of their own, and the supervisor waits only on
 /// their channels, always with a deadline, so no blocked pipe can hold it.
 pub(super) struct AttemptWorker {
-    child: Child,
+    /// The worker's process; the destructor hands it to the sweeper.
+    child: Option<Child>,
     /// Lines for the writer thread (`forward_lines`), which owns the input.
     lines: Sender<Vec<u8>>,
     /// The writer thread's result for each line.
@@ -249,9 +250,10 @@ pub(super) struct AttemptWorker {
     /// Set once the process is retired, so the destructor does not kill it
     /// again.
     retired: bool,
-    /// Where the destructor sends the directory for removal: the detached
-    /// sweeper's queue (`run_sweeper`), or `None` if it could not start.
-    sweep: Option<Sender<PathBuf>>,
+    /// Where the destructor sends the process to reap and the directory to
+    /// remove: the detached sweeper's queue (`run_sweeper`), or `None` if it
+    /// could not start.
+    sweep: Option<Sender<Leftover>>,
 }
 
 impl AttemptWorker {
@@ -281,11 +283,18 @@ impl AttemptWorker {
             command.creation_flags(CREATE_NO_WINDOW);
         }
         // Launch runs inside a startup or game deadline, so a failed launch
-        // leaves its directory to the sweeper (lead ruling, 12-06 14:55Z).
+        // leaves its directory, and any process to reap, to the sweeper (lead
+        // rulings, 12-06 14:55Z and 15:06Z).
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                sweep_later(sweep.as_ref(), directory);
+                sweep_later(
+                    sweep.as_ref(),
+                    Leftover {
+                        child: None,
+                        directory,
+                    },
+                );
                 return Err(error);
             }
         };
@@ -304,8 +313,14 @@ impl AttemptWorker {
                     .spawn(move || forward_lines(input, queued, done))
             });
         if let Err(error) = started {
-            let retired = retire_process(&mut child, Instant::now() + REAP_GRACE);
-            sweep_later(sweep.as_ref(), directory);
+            let retired = retire_process(&mut child);
+            sweep_later(
+                sweep.as_ref(),
+                Leftover {
+                    child: Some(child),
+                    directory,
+                },
+            );
             return Err(io::Error::new(
                 error.kind(),
                 format!(
@@ -315,7 +330,7 @@ impl AttemptWorker {
             ));
         }
         Ok(Self {
-            child,
+            child: Some(child),
             lines,
             written,
             replies,
@@ -324,6 +339,17 @@ impl AttemptWorker {
             retired: false,
             sweep,
         })
+    }
+
+    /// The worker's process, which it keeps until it is dropped.
+    fn process(&mut self) -> &mut Child {
+        self.child
+            .as_mut()
+            .expect("a worker keeps its process until it is dropped")
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.child.as_ref().map_or(0, Child::id)
     }
 
     /// Sends one JSON line and waits, until `deadline` at most, for the writer
@@ -351,11 +377,12 @@ impl AttemptWorker {
     }
 
     /// Retires the process: an exit observed first is kept, and a live process
-    /// is killed and reaped within [`REAP_GRACE`]. It never waits longer, and
-    /// never after a failed kill.
+    /// is killed. It never waits: the destructor hands the killed process to
+    /// the sweeper to reap (lead ruling, 12-06 15:06Z). A failed kill is
+    /// typed.
     pub(super) fn retire(&mut self) -> Retired {
         self.retired = true;
-        retire_process(&mut self.child, Instant::now() + REAP_GRACE)
+        retire_process(self.process())
     }
 
     fn play(
@@ -447,15 +474,19 @@ impl AttemptWorker {
 }
 
 impl Drop for AttemptWorker {
-    /// No I/O (lead ruling, 12-06 14:37Z): a worker nobody retired, such as
-    /// an idle one at thread exit, gets a silent best-effort kill, reaped
-    /// within [`REAP_GRACE`], and its directory goes to the detached sweeper.
-    /// Failures are typed only on the explicit retire paths.
+    /// No I/O and no wait (lead rulings, 12-06 14:37Z and 15:06Z). A worker
+    /// nobody retired, such as an idle one at thread exit or a cached one of
+    /// another binding, gets a silent best-effort kill. Its process, to reap,
+    /// and its directory, to remove, go to the detached sweeper, so a drop
+    /// inside a startup or game deadline does no cleanup there. Failures are
+    /// typed only on the explicit retire paths.
     fn drop(&mut self) {
-        if !self.retired {
-            let _ = retire_process(&mut self.child, Instant::now() + REAP_GRACE);
+        let mut child = self.child.take();
+        if let Some(child) = child.as_mut().filter(|_| !self.retired) {
+            let _ = retire_process(child);
         }
-        sweep_later(self.sweep.as_ref(), std::mem::take(&mut self.directory));
+        let directory = std::mem::take(&mut self.directory);
+        sweep_later(self.sweep.as_ref(), Leftover { child, directory });
     }
 }
 
@@ -474,58 +505,81 @@ pub(super) fn receive_by<T>(
     }
 }
 
-/// The detached sweeper's queue (`run_sweeper`): it removes the directories of
-/// retired and dropped workers, and of failed launches, so no cleanup runs
-/// inside a startup or game deadline (lead ruling, 12-06 14:55Z). The first
-/// launch starts it; `None` if its thread could not start, and those
-/// directories then stay.
-static SWEEPER: OnceLock<Option<Sender<PathBuf>>> = OnceLock::new();
+/// What a dropped worker or a failed launch leaves for the sweeper: its
+/// process to reap, if one was started (already killed unless it had
+/// exited), and its directory to remove.
+struct Leftover {
+    child: Option<Child>,
+    directory: PathBuf,
+}
 
-/// How long the sweeper waits before retrying a directory it could not
-/// remove, and how many times it tries one.
-const SWEEP_RETRY: Duration = Duration::from_secs(30);
-const SWEEP_TRIES: u32 = 10;
+/// The detached sweeper's queue (`run_sweeper`). It reaps the processes and
+/// removes the directories of dropped workers and failed launches, so no
+/// cleanup, reaping included, runs inside a startup or game deadline (lead
+/// rulings, 12-06 14:55Z and 15:06Z). The first launch starts it; `None` if
+/// its thread could not start, and those leftovers then stay.
+static SWEEPER: OnceLock<Option<Sender<Leftover>>> = OnceLock::new();
 
-fn sweeper() -> Option<Sender<PathBuf>> {
+/// How often the sweeper retries a leftover it could not finish (a killed
+/// process still exiting, or a file it still holds), and for how many tries.
+const SWEEP_RETRY: Duration = Duration::from_secs(1);
+const SWEEP_TRIES: u32 = 300;
+
+fn sweeper() -> Option<Sender<Leftover>> {
     SWEEPER
         .get_or_init(|| {
-            let (queue, directories) = mpsc::channel();
+            let (queue, leftovers) = mpsc::channel();
             std::thread::Builder::new()
                 .name("attempt-worker-sweeper".to_owned())
-                .spawn(move || run_sweeper(directories))
+                .spawn(move || run_sweeper(leftovers))
                 .ok()
                 .map(|_| queue)
         })
         .clone()
 }
 
-/// Queues `directory` for the sweeper; no I/O.
-fn sweep_later(sweep: Option<&Sender<PathBuf>>, directory: PathBuf) {
+/// Queues `leftover` for the sweeper; no I/O and no wait.
+fn sweep_later(sweep: Option<&Sender<Leftover>>, leftover: Leftover) {
     if let Some(sweep) = sweep {
-        let _ = sweep.send(directory);
+        let _ = sweep.send(leftover);
     }
 }
 
-/// The sweeper thread: it removes each queued directory, retrying one it
-/// could not remove (a file a dying process still holds, say) every
-/// `SWEEP_RETRY`, `SWEEP_TRIES` times at most. Removal deletes entries
-/// without reading or writing any of them, so a FIFO among them cannot block
-/// it, and it never follows a symlink.
-fn run_sweeper(directories: Receiver<PathBuf>) {
-    let mut pending: Vec<(PathBuf, u32)> = Vec::new();
+/// The sweeper thread. It finishes each queued leftover, retrying an
+/// unfinished one every `SWEEP_RETRY`, `SWEEP_TRIES` times at most, and
+/// blocks only while nothing is pending.
+fn run_sweeper(leftovers: Receiver<Leftover>) {
+    let mut pending: Vec<(Leftover, u32)> = Vec::new();
     loop {
-        match directories.recv_timeout(SWEEP_RETRY) {
-            Ok(directory) => pending.push((directory, 0)),
+        let next = if pending.is_empty() {
+            leftovers.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            leftovers.recv_timeout(SWEEP_RETRY)
+        };
+        match next {
+            Ok(leftover) => pending.push((leftover, 0)),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        pending.retain_mut(|(directory, tries)| {
+        pending.retain_mut(|(leftover, tries)| {
             *tries += 1;
-            std::fs::remove_dir_all(&*directory).is_err()
-                && std::fs::symlink_metadata(&*directory).is_ok()
-                && *tries < SWEEP_TRIES
+            !sweep_one(leftover) && *tries < SWEEP_TRIES
         });
     }
+}
+
+/// Reaps the leftover's process, then removes its directory: true once both
+/// are done. Removal deletes entries without reading or writing any of them,
+/// so a FIFO among them cannot block it, and it never follows a symlink.
+fn sweep_one(leftover: &mut Leftover) -> bool {
+    if let Some(child) = leftover.child.as_mut() {
+        if let Ok(None) = child.try_wait() {
+            return false;
+        }
+        leftover.child = None;
+    }
+    std::fs::remove_dir_all(&leftover.directory).is_ok()
+        || std::fs::symlink_metadata(&leftover.directory).is_err()
 }
 
 /// The largest heartbeat file read, in bytes. The longest valid sample, two
@@ -619,9 +673,9 @@ pub(super) fn play_in_slot(
 /// Plays one attempt on the started worker in `slot`. A watchdog end or any
 /// worker failure retires the worker. A failure is typed by
 /// [`worker_failed_by`], which waits at most `EXIT_GRACE` (or the watchdog
-/// period, if shorter) for the worker to exit, plus [`REAP_GRACE`] for a kill.
-/// A watchdog end stands only when its worker is killed and reaped: an exit
-/// observed first is a process death, and a failed retirement is worker I/O.
+/// period, if shorter) for the worker to exit. A watchdog end stands only
+/// when its worker is killed: an exit observed first is a process death, and
+/// a failed kill is worker I/O. No path waits after a kill; the sweeper reaps.
 pub(super) fn play_on_worker(
     slot: &mut Option<AttemptWorker>,
     spec: &AttemptSpec<'_>,
@@ -636,7 +690,7 @@ pub(super) fn play_on_worker(
     match result {
         Ok(outcome) if mtg_kernel::cube_pod_runner_v1::is_watchdog_end(&outcome.end) => {
             let mut worker = slot.take().expect("started attempt worker");
-            let pid = worker.child.id();
+            let pid = worker.pid();
             match worker.retire() {
                 Retired::Killed => outcome,
                 Retired::Exited(status) => {
@@ -659,35 +713,37 @@ pub(super) fn play_on_worker(
 
 /// How long a worker whose output has ended may take to exit in a game.
 const EXIT_GRACE: Duration = Duration::from_secs(30);
-/// How long a killed worker may take to exit before it is abandoned.
-pub(super) const REAP_GRACE: Duration = Duration::from_secs(2);
 const EXIT_POLL: Duration = Duration::from_millis(20);
 
 /// The typed failure of a worker whose protocol failed with `error`. It takes
-/// at most `deadline` (a wait for an exit) plus [`REAP_GRACE`] (a kill):
+/// at most until `deadline`, and never waits after its kill:
 /// - an exit observed before any kill is a process death, with its status;
 /// - after end of output (a reply cut off mid-line or mid-character, or a
 ///   failed read), a broken pipe or an undecodable line, the worker has until
 ///   `deadline` to exit, since the end can arrive just before the exit can be
-///   observed;
-/// - any other worker, and one still alive at `deadline`, is killed and reaped
-///   within `REAP_GRACE`, an I/O failure that names a kill or reap that failed.
-///   A failed kill is never followed by a wait.
+///   observed. This wait is the exit classification itself, bounded by the
+///   same deadline;
+/// - any other worker, and one still alive at `deadline`, is killed, an I/O
+///   failure that names a kill that failed. The sweeper reaps it once the
+///   worker is dropped.
 pub(super) fn worker_failed_by(
     mut worker: AttemptWorker,
     error: io::Error,
     deadline: Instant,
 ) -> AttemptOutcome {
-    let pid = worker.child.id();
+    let pid = worker.pid();
     let ended = matches!(
         error.kind(),
         io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::InvalidData
     );
-    if ended {
-        if let Ok(Some(status)) = wait_until(&mut worker.child, deadline) {
-            worker.retired = true;
-            return process_death(pid, status, &error);
-        }
+    let exited = if ended {
+        wait_until(worker.process(), deadline).ok().flatten()
+    } else {
+        None
+    };
+    if let Some(status) = exited {
+        worker.retired = true;
+        return process_death(pid, status, &error);
     }
     match worker.retire() {
         Retired::Exited(status) => process_death(pid, status, &error),
@@ -734,15 +790,10 @@ impl WorkerProcess for Child {
 pub(super) enum Retired {
     /// It had already exited: its status was observed before any kill.
     Exited(ExitStatus),
-    /// It was killed, and it exited.
+    /// It was killed; the sweeper reaps it.
     Killed,
-    /// The kill failed; it was not waited for.
+    /// The kill failed.
     KillFailed(io::Error),
-    /// It was killed but had not exited by the reap deadline; it was not
-    /// waited for any longer.
-    Unreaped,
-    /// Reading its status after the kill failed.
-    WaitFailed(io::Error),
 }
 
 impl Retired {
@@ -751,30 +802,20 @@ impl Retired {
             Retired::Exited(status) => format!("it had exited ({status})"),
             Retired::Killed => "it was killed".to_owned(),
             Retired::KillFailed(error) => format!("killing it failed: {error}"),
-            Retired::Unreaped => format!(
-                "it was killed but had not exited {} ms later",
-                REAP_GRACE.as_millis()
-            ),
-            Retired::WaitFailed(error) => {
-                format!("it was killed, but reading its status failed: {error}")
-            }
         }
     }
 }
 
-/// One look for an exit, then a kill and a wait until `deadline` at most. A
-/// failed kill returns at once.
-fn retire_process(process: &mut impl WorkerProcess, deadline: Instant) -> Retired {
+/// One look for an exit, then a kill. It never waits: reaping a killed
+/// process is the sweeper's (lead ruling, 12-06 15:06Z), and a failed kill
+/// is returned at once.
+fn retire_process(process: &mut impl WorkerProcess) -> Retired {
     if let Ok(Some(status)) = process.try_wait() {
         return Retired::Exited(status);
     }
-    if let Err(error) = process.kill() {
-        return Retired::KillFailed(error);
-    }
-    match wait_until(process, deadline) {
-        Ok(Some(_)) => Retired::Killed,
-        Ok(None) => Retired::Unreaped,
-        Err(error) => Retired::WaitFailed(error),
+    match process.kill() {
+        Ok(()) => Retired::Killed,
+        Err(error) => Retired::KillFailed(error),
     }
 }
 
@@ -797,10 +838,25 @@ fn wait_until(
     }
 }
 
-/// Tests: the scheduling allowance on top of a supervision bound (a deadline
-/// plus [`REAP_GRACE`]) when a test asserts that bound, launch included.
+/// Tests: the scheduling allowance on top of a supervision deadline when a
+/// test asserts it, launch included. No path waits after its kill, so the
+/// deadline itself is the bound.
 #[cfg(test)]
 pub(super) const BOUND_SLACK: Duration = Duration::from_secs(2);
+
+/// Tests: whether process `pid` is gone within `limit`. A killed worker exits
+/// on its own time, since no path waits for it.
+#[cfg(test)]
+pub(super) fn gone_within(pid: u32, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    while process_alive(pid) {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
 
 /// Tests: whether process `pid` still exists.
 #[cfg(test)]
@@ -1123,11 +1179,10 @@ for line in sys.stdin:
     }
 
     /// Astra on PR3 (class A): a worker that ends its output but never exits
-    /// cannot hold the pod. It is killed and reaped within its bound (the 2 s
-    /// watchdog period, then `REAP_GRACE`) and is an I/O failure; the
-    /// supervisor used to wait for its exit without limit. The test asserts
-    /// the bound itself; its 60 s guard only keeps a regression from hanging
-    /// the suite.
+    /// cannot hold the pod. It is killed at its bound (the 2 s watchdog
+    /// period) and is an I/O failure; the sweeper reaps it. The supervisor
+    /// used to wait for its exit without limit. The test asserts the bound
+    /// itself; its 60 s guard only keeps a regression from hanging the suite.
     #[test]
     fn a_worker_that_closes_its_output_and_lives_is_killed_in_time() {
         let limit = Duration::from_secs(2);
@@ -1162,11 +1217,11 @@ for line in sys.stdin:
             "{message}"
         );
         assert!(message.contains("killed"), "{message}");
+        assert!(elapsed <= limit + BOUND_SLACK, "{elapsed:?}: {message}");
         assert!(
-            elapsed <= limit + REAP_GRACE + BOUND_SLACK,
-            "{elapsed:?}: {message}"
+            gone_within(failure_pid(message), Duration::from_secs(10)),
+            "{message}"
         );
-        assert!(!process_alive(failure_pid(message)), "{message}");
     }
 
     /// A stand-in process for retirement: its kill can fail, and it can
@@ -1208,19 +1263,19 @@ for line in sys.stdin:
         std::os::unix::process::ExitStatusExt::from_raw(i32::try_from(code).unwrap() << 8)
     }
 
-    /// The lead's ruling of 12-06 14:16Z (Astra on 08b8d1567, class A). A
-    /// failed kill is typed and never followed by a wait, where the supervisor
-    /// used to discard kill errors before an unbounded wait. A killed process
-    /// that does not exit is abandoned at its reap deadline. An exit observed
-    /// first is kept, and that process is not killed.
+    /// The lead's rulings of 12-06 14:16Z and 15:06Z (Astra on 08b8d1567,
+    /// class A). A failed kill is typed and never followed by a wait, where
+    /// the supervisor used to discard kill errors before an unbounded wait. A
+    /// killed process that does not exit is not waited for either: the
+    /// sweeper reaps it. An exit observed first is kept, and that process is
+    /// not killed.
     #[test]
     fn retirement_is_typed_and_bounded() {
-        let started = Instant::now();
         let mut unkillable = FakeProcess {
             kill_fails: true,
             ..FakeProcess::default()
         };
-        let retired = retire_process(&mut unkillable, Instant::now() + Duration::from_secs(600));
+        let retired = retire_process(&mut unkillable);
         assert!(matches!(retired, Retired::KillFailed(_)), "{retired:?}");
         assert!(retired.describe().contains("access is denied"));
         assert_eq!(
@@ -1228,20 +1283,21 @@ for line in sys.stdin:
             (1, 1),
             "no look after a failed kill"
         );
-        assert!(started.elapsed() < Duration::from_secs(5));
 
         let mut undying = FakeProcess::default();
-        let deadline = Instant::now() + Duration::from_millis(300);
-        let retired = retire_process(&mut undying, deadline);
-        assert!(matches!(retired, Retired::Unreaped), "{retired:?}");
-        assert_eq!(undying.kills, 1);
-        assert!(Instant::now() < deadline + Duration::from_secs(1));
+        let retired = retire_process(&mut undying);
+        assert!(matches!(retired, Retired::Killed), "{retired:?}");
+        assert_eq!(
+            (undying.looks, undying.kills),
+            (1, 1),
+            "no wait after the kill"
+        );
 
         let mut exited = FakeProcess {
             exited: Some(47),
             ..FakeProcess::default()
         };
-        let retired = retire_process(&mut exited, Instant::now() + Duration::from_secs(600));
+        let retired = retire_process(&mut exited);
         assert!(
             matches!(&retired, Retired::Exited(status) if status.code() == Some(47)),
             "{retired:?}"
@@ -1409,10 +1465,7 @@ for line in sys.stdin:
             .expect("oscillating progress held the watchdog off");
         assert!(is_watchdog_end(&outcome.end), "{outcome:?}");
         assert!(matches!(outcome.decisions, 4 | 5), "{outcome:?}");
-        assert!(
-            elapsed <= 2 * limit + REAP_GRACE + BOUND_SLACK,
-            "{elapsed:?}"
-        );
+        assert!(elapsed <= 2 * limit + BOUND_SLACK, "{elapsed:?}");
     }
 
     /// The lead's ruling of 12-06 14:55Z (Astra on eeb96ae0f, class B): a
@@ -1486,7 +1539,7 @@ for line in sys.stdin:
             .recv_timeout(Duration::from_secs(60))
             .expect("the supervisor blocked on the heartbeat file");
         assert!(is_watchdog_end(&outcome.end), "{outcome:?}");
-        assert!(elapsed <= limit + REAP_GRACE + BOUND_SLACK, "{elapsed:?}");
+        assert!(elapsed <= limit + BOUND_SLACK, "{elapsed:?}");
     }
 
     /// A worker that only sleeps.
@@ -1496,26 +1549,48 @@ for line in sys.stdin:
         command
     }
 
-    /// The lead's rulings of 12-06 14:37Z and 14:55Z (Astra on faad1a75d and
-    /// eeb96ae0f, class B): a destructor performs no I/O. A worker nobody
-    /// retired gets a silent kill, and its directory goes to the sweeper's
-    /// queue, never removed on the dropping thread. faad1a75d's destructor
-    /// wrote failed retirements to stderr and removed the directory itself.
-    /// The worker gets a queue of its own here, so no other test's sweeping
-    /// can race this one; the directory is the one its launch created.
+    /// The lead's rulings of 12-06 14:37Z, 14:55Z and 15:06Z (Astra on
+    /// faad1a75d and eeb96ae0f, class B): a destructor performs no I/O and no
+    /// wait. A worker nobody retired, such as a cached worker of another
+    /// binding dropped inside a game, gets a silent kill. Its process, still
+    /// unreaped, and its directory go to the sweeper's queue; nothing is
+    /// reaped or removed on the dropping thread. faad1a75d's destructor wrote
+    /// failed retirements to stderr and removed the directory itself, and
+    /// 3195fcbfa's reaped the process inline. The worker gets a queue of its
+    /// own here, so no other test's sweeping can race this one; the directory
+    /// is the one its launch created.
     #[test]
     fn dropping_an_unretired_worker_only_kills_it() {
         let mut worker = AttemptWorker::launch(Duration::from_secs(30), sleeper(), FLAG).unwrap();
         let (queue, swept) = mpsc::channel();
         worker.sweep = Some(queue);
-        let (pid, directory) = (worker.child.id(), worker.directory.clone());
+        let (pid, directory) = (worker.pid(), worker.directory.clone());
         drop(worker);
-        assert!(!process_alive(pid), "the destructor kills the worker");
+        let mut leftover = swept
+            .try_recv()
+            .expect("the destructor queues its leftover");
+        assert_eq!(leftover.directory, directory);
         assert!(
             directory.exists(),
             "the destructor removed the directory itself"
         );
-        assert_eq!(swept.try_recv().as_ref(), Ok(&directory));
-        std::fs::remove_dir_all(&directory).unwrap();
+        let child = leftover
+            .child
+            .as_ref()
+            .expect("the destructor hands its process to the sweeper, unreaped");
+        assert_eq!(child.id(), pid);
+        // The sweeper's part: reap the killed process, then remove the
+        // directory. A worker the destructor had not killed would never
+        // finish here (it sleeps for ten minutes).
+        let until = Instant::now() + Duration::from_secs(10);
+        while !sweep_one(&mut leftover) {
+            assert!(
+                Instant::now() < until,
+                "the destructor did not kill the worker"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!process_alive(pid));
+        assert!(!directory.exists());
     }
 }
