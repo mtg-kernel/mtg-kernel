@@ -959,7 +959,7 @@ fn genuine_paid_wave_native_copy_departure_record_stays_in_its_terminal_both_sea
         };
         *departure_start = at as u64;
         *departure_end = at as u64;
-        s.engine.event_history.insert(at, terminal);
+        s.engine.event_history.insert(at, terminal).unwrap();
     }
     for p in players() {
         let mut s = ready(
@@ -1030,19 +1030,27 @@ fn genuine_paid_wave_native_copy_departure_record_stays_in_its_terminal_both_sea
         let mut moved = s.clone();
         let record = moved.engine.event_history.remove(ceased);
         empty_segment(&mut moved, ceased);
-        moved.engine.event_history.insert(ceased + 1, record);
+        moved
+            .engine
+            .event_history
+            .insert(ceased + 1, record)
+            .unwrap();
         assert!(validate_state(&moved).is_err());
 
         // Changed to name the original's stack incarnation, in place.
         let mut changed = s.clone();
         changed.engine.event_history.remove(ceased);
-        changed.engine.event_history.insert(
-            ceased,
-            crate::event::CommittedEvent::SpellCopyCeasedV1 {
-                copy,
-                stack_item_id: original_id,
-            },
-        );
+        changed
+            .engine
+            .event_history
+            .insert(
+                ceased,
+                crate::event::CommittedEvent::SpellCopyCeasedV1 {
+                    copy,
+                    stack_item_id: original_id,
+                },
+            )
+            .unwrap();
         assert!(validate_state(&changed).is_err());
 
         // Removed, as a build before the record: the empty segment stands.

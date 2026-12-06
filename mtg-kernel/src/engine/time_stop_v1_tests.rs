@@ -572,7 +572,8 @@ fn paid_storm_virtual_time_stop_exiles_original_and_copy_then_copy_ceases_both_s
             .push(CommittedEvent::SpellCopyCeasedV1 {
                 copy: copy.source,
                 stack_item_id: copy.v4.stack_item_id,
-            });
+            })
+            .unwrap();
         let refusal = |altered: &GameState| {
             let mut altered = restore(altered);
             let (object, error) =
@@ -608,7 +609,7 @@ fn paid_storm_virtual_time_stop_exiles_original_and_copy_then_copy_ceases_both_s
             *from = Zone::Exile;
             *to = Zone::Graveyard;
         }
-        moved.engine.event_history.push(again);
+        moved.engine.event_history.push(again).unwrap();
         assert_eq!(refusal(&moved), disposal);
 
         let mut listed_in_exile = state.clone();

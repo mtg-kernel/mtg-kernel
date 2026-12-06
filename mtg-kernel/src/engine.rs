@@ -50938,7 +50938,8 @@ mod tests {
                         copy: copy_id,
                         stack_item_id: StackItemId(1),
                         origin,
-                    });
+                    })
+                    .unwrap();
             }
             let mut restored = serde_round_trip(&state);
             assert_eq!(
