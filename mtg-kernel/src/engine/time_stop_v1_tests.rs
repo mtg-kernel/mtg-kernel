@@ -583,21 +583,25 @@ fn hatcher_nested_replay_crossings_name_one_source_live_and_replayed() {
         answers.push(action);
         windows.push(metered_probes_v1::take().replay_windows);
     }
-    let pick = |journal: bool| {
+    // The journal's nested replay, and a live replay of the same row (the
+    // same charge count): other live validations replay other rows or hit
+    // the replay memo.
+    let pick = |journal: bool, span: Option<u64>| {
         windows
             .iter()
             .enumerate()
             .find_map(|(interval, found)| {
                 found
                     .iter()
-                    .find(|w| w.2 == journal && w.1 > w.0)
+                    .find(|w| w.2 == journal && w.1 > w.0 && span.is_none_or(|s| w.1 - w.0 == s))
                     .map(|w| (interval, w.0, w.1))
             })
-            .unwrap_or_else(|| panic!("a nested replay (journal: {journal}) charged its interval"))
+            .unwrap_or_else(|| {
+                panic!("a nested replay (journal: {journal}, span: {span:?}) charged its interval: {windows:?}")
+            })
     };
-    let live = pick(false);
-    let replayed = pick(true);
-    assert_eq!(live.2 - live.1, replayed.2 - replayed.1, "the same replay");
+    let replayed = pick(true, None);
+    let live = pick(false, Some(replayed.2 - replayed.1));
 
     // The terminal of interval `interval` when its `charge`th step crosses.
     let crossing = |interval: usize, charge: u64| {
