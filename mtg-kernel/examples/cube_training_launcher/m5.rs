@@ -1490,6 +1490,9 @@ struct Plan {
     archived: Option<Checkpoint>,
 }
 
+/// `execute_locked` taking the lineage lock itself (tests; `launch` takes it
+/// before admission and calls `execute_locked`).
+#[cfg(test)]
 pub(super) fn execute(
     args: &Args,
     inputs: &M5Inputs,

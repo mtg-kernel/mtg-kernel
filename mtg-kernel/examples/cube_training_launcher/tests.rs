@@ -3948,10 +3948,7 @@ fn m5_damaged_pending_commit_gets_the_phase_advice() {
         m5::Recovery::SignedResume,
         "{message}"
     );
-    assert!(
-        message.contains("damaged or inconsistent store state"),
-        "{message}"
-    );
+    assert!(message.contains("found damaged store state"), "{message}");
     assert!(message.contains("signed lead resume entry"), "{message}");
     m5_set_host(None);
 }
@@ -4173,10 +4170,7 @@ fn m5_damaged_stored_checkpoint_is_typed_damage() {
         m5::Recovery::SignedResume,
         "{message}"
     );
-    assert!(
-        message.contains("damaged or inconsistent store state"),
-        "{message}"
-    );
+    assert!(message.contains("found damaged store state"), "{message}");
     m5_set_host(None);
 }
 

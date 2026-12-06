@@ -1448,6 +1448,11 @@ fn refuse_host_text(
     Ok(())
 }
 
+/// What a pick phase inherits from its completed builder: the boundary, the
+/// builder's run directory, and the league snapshots `verified_league` checked
+/// (relative path and exact bytes), which are the ones copied.
+type PickInheritance<'a> = (PickBoundary, &'a Path, Vec<(String, Vec<u8>)>);
+
 /// Round 21 finding 1: every league snapshot `league` names, read once from
 /// `builder_root` and checked before anything is written for a pick phase:
 /// strict JSON, a valid checkpoint whose state is the entry's pin, and, for a
@@ -2696,7 +2701,7 @@ impl TrainingDriver {
         initial_optimizer: Optimizer,
         initial_lineage: Vec<LineageSegment>,
         initial_league: Vec<LeagueEntry>,
-        builder_boundary: Option<(PickBoundary, &Path, Vec<(String, Vec<u8>)>)>,
+        builder_boundary: Option<PickInheritance<'_>>,
         verify_initial_checkpoint: bool,
     ) -> Result<Self, TrainingDriverError> {
         derive_published_fields(&mut config, &model_layout_pin(&initial_model))?;
