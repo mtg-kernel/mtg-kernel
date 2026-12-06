@@ -46371,7 +46371,7 @@ mod tests {
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
         put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 2;
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         assert_highway_robbery_discard_offer(&mut state);
         (state, robbery)
     }
@@ -46406,7 +46406,7 @@ mod tests {
                 ..
             }
         ));
-        let error = step(&mut restored, Action::Pass).unwrap_err();
+        let error = issue_and_step_for_test(&mut restored, Action::Pass).unwrap_err();
         assert!(error.contains(expected), "{error}");
     }
 
@@ -46429,7 +46429,7 @@ mod tests {
         let other = put_in_hand(&mut state, PlayerId::P1, "Lightning Bolt");
         state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
         state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(weather)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(weather)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::OrderTriggers {
@@ -46446,7 +46446,7 @@ mod tests {
             })
             .unwrap()
             .clone();
-        step(&mut state, Action::OrderTriggers(vec![0, 1])).unwrap();
+        issue_and_step_for_test(&mut state, Action::OrderTriggers(vec![0, 1])).unwrap();
         advance_until_decision(&mut state);
         assert!(state.stack.iter().any(|row| row.source == weather
             && matches!(row.inline_effect, Some(EffectOp::CreateStormCopies { .. }))));
@@ -46487,7 +46487,7 @@ mod tests {
         }
         let mut state = weather_storm_with_later_caster_outside_the_game();
         state.players[1].has_lost = true;
-        let error = step(&mut state.clone(), Action::Pass).unwrap_err();
+        let error = issue_and_step_for_test(&mut state.clone(), Action::Pass).unwrap_err();
         assert!(
             error.contains("restore validation stopped on an inconsistent saved game"),
             "{error}"
@@ -46517,9 +46517,9 @@ mod tests {
         let stifle = put_in_hand(&mut state, PlayerId::P0, "Stifle");
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
         state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
         advance_until_decision(&mut state);
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -46536,14 +46536,15 @@ mod tests {
         let target = Target::StackItem(row.v4.stack_item_id);
 
         let mut restored = serde_round_trip(&state);
-        step(&mut restored, Action::CastSpell(stifle)).unwrap();
+        issue_and_step_for_test(&mut restored, Action::CastSpell(stifle)).unwrap();
         let offer = advance_until_decision(&mut restored);
         assert!(
             matches!(&offer, Decision::ChooseTargets { legal_targets, .. }
                 if legal_targets.contains(&target)),
             "{offer:?}"
         );
-        let error = step(&mut restored, Action::ChooseTarget(target)).unwrap_err();
+        let error =
+            issue_and_step_for_test(&mut restored, Action::ChooseTarget(target)).unwrap_err();
         assert!(error.contains("records no source"), "{error}");
     }
 
@@ -46558,9 +46559,9 @@ mod tests {
         let stifle = put_in_hand(&mut state, PlayerId::P0, "Stifle");
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
         state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
         advance_until_decision(&mut state);
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -46577,7 +46578,7 @@ mod tests {
         let target = Target::StackItem(row.v4.stack_item_id);
 
         let mut restored = serde_round_trip(&state);
-        step(&mut restored, Action::CastSpell(stifle)).unwrap();
+        issue_and_step_for_test(&mut restored, Action::CastSpell(stifle)).unwrap();
         let offer = advance_until_decision(&mut restored);
         assert!(
             matches!(&offer, Decision::ChooseTargets { legal_targets, .. }
@@ -46609,7 +46610,7 @@ mod tests {
                 return format!("{decision:?}");
             }
             let action = answer(state, &decision);
-            if let Err(error) = step(state, action) {
+            if let Err(error) = issue_and_step_for_test(state, action) {
                 return error;
             }
         }
@@ -46636,9 +46637,9 @@ mod tests {
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 4;
         state.players[0].mana_pool[ManaColor::U.pool_index()] = 4;
         for bolt in bolts {
-            step(&mut state, Action::CastSpell(bolt)).unwrap();
+            issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
             advance_until_decision(&mut state);
-            step(
+            issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(Target::Player(PlayerId::P1)),
             )
@@ -46673,7 +46674,7 @@ mod tests {
         state.players[0].mana_pool = [0; 6];
         state.players[0].mana_pool[ManaColor::U.pool_index()] = 2;
         let mut restored = serde_round_trip(&state);
-        step(&mut restored, Action::CastSpell(consign)).unwrap();
+        issue_and_step_for_test(&mut restored, Action::CastSpell(consign)).unwrap();
         let mut chose_target = false;
         let mut announced = false;
         let refusal = drive_until_refused(&mut restored, 12, |_, decision| match decision {
@@ -46713,12 +46714,12 @@ mod tests {
             "Lutri, the Spellchaser",
         ]);
         let (stifle, lutri) = (extra[0], extra[1]);
-        step(&mut state, Action::CastSpell(stifle)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(stifle)).unwrap();
         advance_until_decision(&mut state);
-        step(&mut state, Action::ChooseTarget(kept)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(kept)).unwrap();
         advance_until_decision(&mut state);
         let mut restored = serde_round_trip(&state);
-        step(&mut restored, Action::CastSpell(lutri)).unwrap();
+        issue_and_step_for_test(&mut restored, Action::CastSpell(lutri)).unwrap();
         let refusal = drive_until_refused(&mut restored, 16, |_, decision| match decision {
             Decision::ChooseTargets { legal_targets, .. }
                 if legal_targets.contains(&Target::Object(stifle)) =>
@@ -46763,14 +46764,14 @@ mod tests {
         let other_land = put_in_hand(&mut state, PlayerId::P0, "Plains");
         put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
         fence_pool(&mut state, PlayerId::P0, &[ManaColor::R], 1);
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         let choice = advance_until_decision(&mut state);
         assert!(
             matches!(&choice, Decision::ChooseCostTargets { candidates, .. }
                 if candidates.contains(&land) && candidates.contains(&other_land)),
             "{choice:?}"
         );
-        step(&mut state, Action::ChooseCostTarget(land)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseCostTarget(land)).unwrap();
         assert_highway_robbery_discard_offer(&mut state);
         assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
         validate_restored_cast_receipts_v1(&mut serde_resolving_spell(&state, robbery)).unwrap();
@@ -46835,14 +46836,14 @@ mod tests {
         put_in_hand(&mut state, PlayerId::P0, "Plains");
         state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
         state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(weather)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(weather)).unwrap();
         let choice = advance_until_decision(&mut state);
         assert!(
             matches!(&choice, Decision::ChooseCostTargets { candidates, .. }
                 if candidates.contains(&land)),
             "{choice:?}"
         );
-        step(&mut state, Action::ChooseCostTarget(land)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseCostTarget(land)).unwrap();
         let order = advance_until_decision(&mut state);
         assert!(matches!(order, Decision::OrderTriggers { .. }), "{order:?}");
 
@@ -46947,9 +46948,9 @@ mod tests {
         let stifle = put_in_hand(&mut state, PlayerId::P0, "Stifle");
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
         state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
         advance_until_decision(&mut state);
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -46961,9 +46962,9 @@ mod tests {
             .find(|row| row.kind == StackItemKind::TriggeredAbility && row.source == snipe)
             .expect("Guttersnipe's trigger is on the stack")
             .clone();
-        step(&mut state, Action::CastSpell(stifle)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(stifle)).unwrap();
         advance_until_decision(&mut state);
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::StackItem(trigger.v4.stack_item_id)),
         )
@@ -47018,7 +47019,7 @@ mod tests {
         // before the stack-target comparison runs, so it guards the refusal
         // rather than reaching `StackTargetContractV4::try_capture`.
         let mut restored = serde_round_trip(&state);
-        let error = step(&mut restored, Action::Pass).unwrap_err();
+        let error = issue_and_step_for_test(&mut restored, Action::Pass).unwrap_err();
         assert!(
             error.contains("structurally malformed")
                 || error.contains("copy snapshot differs from its original spell"),
@@ -47033,11 +47034,11 @@ mod tests {
         let wall = put_on_battlefield(&mut state, PlayerId::P1, "Wall of Roots");
         let covenant = put_in_hand(&mut state, PlayerId::P0, "Fire Covenant");
         fence_pool(&mut state, PlayerId::P0, &[ManaColor::B, ManaColor::R], 1);
-        step(&mut state, Action::CastSpell(covenant)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(covenant)).unwrap();
         advance_until_decision(&mut state);
-        step(&mut state, Action::ChooseTarget(Target::Object(wall))).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(wall))).unwrap();
         advance_until_decision(&mut state);
-        step(&mut state, Action::FinishEffectSelection).unwrap();
+        issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -47095,7 +47096,7 @@ mod tests {
         let mut state = ready_game_in_main1(2);
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
         put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::ChooseOptionalCost {
@@ -47151,7 +47152,7 @@ mod tests {
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
         let discard = put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
         put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -47179,7 +47180,7 @@ mod tests {
         let mut duplicate = state.clone();
         duplicate.engine.event_history.push(offer_record).unwrap();
         let mut duplicate = serde_resolving_spell(&duplicate, robbery);
-        assert!(step(
+        assert!(issue_and_step_for_test(
             &mut duplicate.clone(),
             Action::ChooseOptionalCost(OptionalCostChoice::Decline)
         )
@@ -47189,7 +47190,7 @@ mod tests {
 
         // Nor can the native offer once its spell has lost the row.
         let mut rowless = serde_rowless_spell(&state, robbery);
-        assert!(step(
+        assert!(issue_and_step_for_test(
             &mut rowless.clone(),
             Action::ChooseOptionalCost(OptionalCostChoice::Decline)
         )
@@ -47228,7 +47229,7 @@ mod tests {
             serde_json::json!(["Highway Robbery", true, 1, [true, "Graveyard"], 1, 1, false]),
         );
         assert_eq!(advance_until_decision(&mut legacy), offer);
-        step(
+        issue_and_step_for_test(
             &mut legacy,
             Action::ChooseOptionalCost(OptionalCostChoice::Decline),
         )
@@ -47238,7 +47239,7 @@ mod tests {
         let mut native = serde_resolving_spell(&state, robbery);
         assert_eq!(advance_until_decision(&mut native), offer);
         let mut sacrifice = native.clone();
-        step(
+        issue_and_step_for_test(
             &mut sacrifice,
             Action::ChooseOptionalCost(OptionalCostChoice::SacrificeLand),
         )
@@ -47250,11 +47251,11 @@ mod tests {
         let picked = candidates[0];
         let mut sacrifice = serde_resolving_spell(&sacrifice, robbery);
         assert_eq!(advance_until_decision(&mut sacrifice), choice);
-        step(&mut sacrifice, Action::ChooseCostTarget(picked)).unwrap();
+        issue_and_step_for_test(&mut sacrifice, Action::ChooseCostTarget(picked)).unwrap();
         advance_until_decision(&mut sacrifice);
         assert_eq!(sacrifice.players[0].graveyard, [picked, robbery]);
         assert!(!sacrifice.stack.iter().any(|row| row.source == robbery));
-        step(
+        issue_and_step_for_test(
             &mut native,
             Action::ChooseOptionalCost(OptionalCostChoice::Decline),
         )
@@ -47262,7 +47263,7 @@ mod tests {
         assert_eq!(native.objects.get(robbery).zone, Zone::Graveyard);
         assert!(!native.stack.iter().any(|row| row.source == robbery));
 
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseOptionalCost(OptionalCostChoice::Discard),
         )
@@ -47274,13 +47275,15 @@ mod tests {
             event::propose_and_commit(&mut unpaid, ProposedEvent::zone_change(card, Zone::Exile));
         }
         let mut unpaid = serde_resolving_spell(&unpaid, robbery);
-        assert!(step(&mut unpaid, Action::Discard(Vec::new()))
-            .unwrap_err()
-            .contains("changed its printed payment or effect"));
+        assert!(
+            issue_and_step_for_test(&mut unpaid, Action::Discard(Vec::new()))
+                .unwrap_err()
+                .contains("changed its printed payment or effect")
+        );
         assert_restore_halts(&mut unpaid, robbery);
         let mut native = serde_resolving_spell(&state, robbery);
         assert_eq!(advance_until_decision(&mut native), choice);
-        step(&mut native, Action::Discard(vec![discard])).unwrap();
+        issue_and_step_for_test(&mut native, Action::Discard(vec![discard])).unwrap();
         assert_eq!(native.players[0].graveyard, [discard, robbery]);
         assert!(!native.stack.iter().any(|row| row.source == robbery));
     }
@@ -47294,13 +47297,13 @@ mod tests {
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
         put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
         put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::ChooseOptionalCost { .. }
         ));
         let mut discard = state.clone();
-        step(
+        issue_and_step_for_test(
             &mut discard,
             Action::ChooseOptionalCost(OptionalCostChoice::Discard),
         )
@@ -47310,7 +47313,7 @@ mod tests {
             Decision::Discard { .. }
         ));
         let mut sacrifice = state.clone();
-        step(
+        issue_and_step_for_test(
             &mut sacrifice,
             Action::ChooseOptionalCost(OptionalCostChoice::SacrificeLand),
         )
@@ -47328,7 +47331,7 @@ mod tests {
             assert_eq!(removed.stack.last().unwrap().source, robbery);
             let mut restored = serde_round_trip(&removed);
             let hand = restored.players[0].hand.len();
-            assert!(step(&mut restored.clone(), Action::Pass)
+            assert!(issue_and_step_for_test(&mut restored.clone(), Action::Pass)
                 .unwrap_err()
                 .contains("has no pending continuation"));
             assert_restore_halts(&mut restored, robbery);
@@ -47345,7 +47348,7 @@ mod tests {
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
         let lava_dart = put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
         put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -47358,7 +47361,7 @@ mod tests {
         let pending = state.engine.pending_optional_cost.clone().unwrap();
         assert_eq!(pending.spell_resume, Some((robbery, Zone::Graveyard)));
         let mut resolved = state.clone();
-        step(
+        issue_and_step_for_test(
             &mut resolved,
             Action::ChooseOptionalCost(OptionalCostChoice::Decline),
         )
@@ -47436,7 +47439,7 @@ mod tests {
         let hawk = put_in_hand(&mut hawk_state, PlayerId::P0, "Glint Hawk");
         let wellspring = put_on_battlefield(&mut hawk_state, PlayerId::P0, "Ichor Wellspring");
         hawk_state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
-        step(&mut hawk_state, Action::CastSpell(hawk)).unwrap();
+        issue_and_step_for_test(&mut hawk_state, Action::CastSpell(hawk)).unwrap();
         let offer = pass_until_stack_resolves(&mut hawk_state);
         assert!(matches!(
             offer,
@@ -47451,13 +47454,13 @@ mod tests {
         let mut restored = serde_round_trip(&hawk_state);
         assert_eq!(advance_until_decision(&mut restored), offer);
         let mut declined = restored.clone();
-        step(
+        issue_and_step_for_test(
             &mut declined,
             Action::ChooseOptionalCost(OptionalCostChoice::Decline),
         )
         .unwrap();
         assert_eq!(declined.objects.get(hawk).zone, Zone::Graveyard);
-        step(
+        issue_and_step_for_test(
             &mut restored,
             Action::ChooseOptionalCost(OptionalCostChoice::ReturnPermanent),
         )
@@ -47479,7 +47482,7 @@ mod tests {
             let mut altered = hawk_state.clone();
             rewrite(altered.engine.pending_optional_cost.as_mut().unwrap());
             let mut altered = serde_round_trip(&altered);
-            let refused = step(
+            let refused = issue_and_step_for_test(
                 &mut altered.clone(),
                 Action::ChooseOptionalCost(OptionalCostChoice::Decline),
             )
@@ -47522,7 +47525,7 @@ mod tests {
                 ..
             }
         ));
-        step(
+        issue_and_step_for_test(
             &mut restored,
             Action::ChooseOptionalCost(OptionalCostChoice::ReturnPermanent),
         )
@@ -47538,7 +47541,7 @@ mod tests {
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
         let hawk = put_in_hand(&mut state, PlayerId::P0, "Glint Hawk");
         put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -47606,14 +47609,14 @@ mod tests {
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
         put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
         put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::ChooseOptionalCost { .. }
         ));
         let row = state.stack.last().unwrap().v4.stack_item_id;
         let mut sacrifice = state.clone();
-        step(
+        issue_and_step_for_test(
             &mut sacrifice,
             Action::ChooseOptionalCost(OptionalCostChoice::SacrificeLand),
         )
@@ -47648,7 +47651,8 @@ mod tests {
                 let mut altered = serde_round_trip(&altered);
                 let hand = altered.players[0].hand.clone();
                 let refused =
-                    step(&mut altered.clone(), Action::Discard(vec![hand[0]])).unwrap_err();
+                    issue_and_step_for_test(&mut altered.clone(), Action::Discard(vec![hand[0]]))
+                        .unwrap_err();
                 assert!(
                     refused.contains("coexists with another pending discard"),
                     "{refused}"
@@ -47672,8 +47676,8 @@ mod tests {
         let discard = put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
         put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
         let victim = put_on_battlefield(&mut state, PlayerId::P1, "Myr Enforcer");
-        step(&mut state, Action::CastSpell(blast)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(blast)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
         let offer = pass_until_stack_resolves(&mut state);
         assert!(matches!(offer, Decision::ChooseOptionalCost { .. }));
         let row = state.stack.last().unwrap();
@@ -47684,7 +47688,7 @@ mod tests {
         // payment still authenticate after a restore.
         let mut restored = serde_resolving_spell(&state, blast);
         assert_eq!(advance_until_decision(&mut restored), offer);
-        step(
+        issue_and_step_for_test(
             &mut restored,
             Action::ChooseOptionalCost(OptionalCostChoice::Discard),
         )
@@ -47693,7 +47697,7 @@ mod tests {
         assert!(matches!(choice, Decision::Discard { count: 1, .. }));
         let mut restored = serde_resolving_spell(&restored, blast);
         assert_eq!(advance_until_decision(&mut restored), choice);
-        step(&mut restored, Action::Discard(vec![discard])).unwrap();
+        issue_and_step_for_test(&mut restored, Action::Discard(vec![discard])).unwrap();
         assert_eq!(restored.objects.get(blast).zone, Zone::Graveyard);
         assert!(!restored.stack.iter().any(|row| row.source == blast));
         assert_eq!(restored.players[0].graveyard, [discard, blast]);
@@ -47706,7 +47710,7 @@ mod tests {
             .unwrap()
             .discard = 2;
         let mut forged = serde_resolving_spell(&forged, blast);
-        assert!(step(
+        assert!(issue_and_step_for_test(
             &mut forged.clone(),
             Action::ChooseOptionalCost(OptionalCostChoice::Discard)
         )
@@ -47724,7 +47728,7 @@ mod tests {
         row.targets = vec![target];
         row.v4.target_contracts = vec![contract];
         let mut retargeted = serde_resolving_spell(&retargeted, blast);
-        assert!(step(
+        assert!(issue_and_step_for_test(
             &mut retargeted.clone(),
             Action::ChooseOptionalCost(OptionalCostChoice::Decline)
         )
@@ -47739,7 +47743,7 @@ mod tests {
         let mut state = ready_game_in_main1(2);
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
         put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::ChooseOptionalCost { .. }
@@ -47752,7 +47756,7 @@ mod tests {
         assert_eq!(covered.stack.len(), 2);
         assert_eq!(covered.stack[0].source, robbery);
         let mut covered = serde_round_trip(&covered);
-        assert!(step(
+        assert!(issue_and_step_for_test(
             &mut covered.clone(),
             Action::ChooseOptionalCost(OptionalCostChoice::Decline)
         )
@@ -47768,7 +47772,7 @@ mod tests {
         let first = put_in_hand(&mut state, PlayerId::P0, "Mountain");
         let second = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
         put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
-        step(&mut state, Action::CastSpell(looting)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(looting)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -47783,9 +47787,11 @@ mod tests {
             },
         });
         let mut early = serde_rowless_spell(&early, looting);
-        assert!(step(&mut early, Action::Discard(vec![first, second]))
-            .unwrap_err()
-            .contains("physical stack source has no spell row"));
+        assert!(
+            issue_and_step_for_test(&mut early, Action::Discard(vec![first, second]))
+                .unwrap_err()
+                .contains("physical stack source has no spell row")
+        );
         assert!(matches!(
             advance_until_decision(&mut early),
             Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
@@ -47801,7 +47807,7 @@ mod tests {
 
         let mut restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         assert_eq!(advance_until_decision(&mut restored), choice);
-        step(&mut restored, Action::Discard(vec![first, second])).unwrap();
+        issue_and_step_for_test(&mut restored, Action::Discard(vec![first, second])).unwrap();
         assert_eq!(restored.players[0].graveyard, [first, second, looting]);
     }
 
@@ -48222,7 +48228,7 @@ mod tests {
         }
         // `finalize_cast` (and hence cost payment) only actually runs on
         // the *next* pass through `advance_until_decision`'s loop, not
-        // synchronously inside `step(ChooseTarget(..))` itself.
+        // synchronously inside `issue_and_step_for_test(ChooseTarget(..))` itself.
         pass_until_stack_resolves(&mut state);
         assert!(
             state.players[0]
@@ -48774,13 +48780,13 @@ mod tests {
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
         ));
-        step(&mut state, Action::CastSpell(weather)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(weather)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
         ));
         assert_eq!(state.stack.len(), 3, "Bolt, Weather and its Storm trigger");
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass {
@@ -48943,9 +48949,11 @@ mod tests {
         assert_eq!(storm.source, weather);
         storm.controller = PlayerId::P1;
         let before = restored.state_hash();
-        assert!(step(&mut restored, Action::OrderTriggers(vec![0, 1]))
-            .unwrap_err()
-            .contains(STORM_TRIGGER_BINDING_MISMATCH));
+        assert!(
+            issue_and_step_for_test(&mut restored, Action::OrderTriggers(vec![0, 1]))
+                .unwrap_err()
+                .contains(STORM_TRIGGER_BINDING_MISMATCH)
+        );
         assert_eq!(restored.state_hash(), before);
         assert_eq!(
             advance_until_decision(&mut restored),
@@ -49022,7 +49030,7 @@ mod tests {
         let mut v1 = HarnessSurfaceV1::new();
         let mut v2 = crate::surface_v2::HarnessSurfaceV2::new();
         let failures = [
-            step(&mut restored, action.clone()),
+            issue_and_step_for_test(&mut restored, action.clone()),
             v1.apply(&mut restored, SurfaceAction::Action(action.clone())),
             v2.apply(&mut restored, SurfaceAction::Action(action)),
         ];
@@ -49131,9 +49139,11 @@ mod tests {
         };
         receipt.stack_item_id = wrong_producer.stack[0].v4.stack_item_id;
         let before = wrong_producer.state_hash();
-        assert!(step(&mut wrong_producer, Action::CastSpell(counter))
-            .unwrap_err()
-            .contains(STORM_CAST_RECEIPT_MISMATCH));
+        assert!(
+            issue_and_step_for_test(&mut wrong_producer, Action::CastSpell(counter))
+                .unwrap_err()
+                .contains(STORM_CAST_RECEIPT_MISMATCH)
+        );
         assert_eq!(wrong_producer.state_hash(), before);
         assert_eq!(
             advance_until_decision(&mut wrong_producer),
@@ -50500,7 +50510,8 @@ mod tests {
                 "{label}"
             );
             assert!(
-                step(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err(),
+                issue_and_step_for_test(&mut forged, Action::ChooseSpellCopyPayment(false))
+                    .is_err(),
                 "{label}"
             );
             assert_eq!(forged, before, "{label}");
@@ -50519,7 +50530,10 @@ mod tests {
         assert!(
             validate_spell_stack_source(&retargeted, retargeted.stack.last().unwrap()).is_err()
         );
-        assert!(step(&mut retargeted, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut retargeted, Action::ChooseSpellCopyPayment(false))
+                .is_err()
+        );
         assert_eq!(retargeted, before);
 
         for move_receipt in [false, true] {
@@ -50530,7 +50544,10 @@ mod tests {
             }
             let before = edited.clone();
             assert!(validate_spell_stack_source(&edited, edited.stack.last().unwrap()).is_err());
-            assert!(step(&mut edited, Action::ChooseSpellCopyPayment(false)).is_err());
+            assert!(
+                issue_and_step_for_test(&mut edited, Action::ChooseSpellCopyPayment(false))
+                    .is_err()
+            );
             assert_eq!(edited, before);
         }
 
@@ -50557,7 +50574,9 @@ mod tests {
             .unwrap();
         let before = stale.clone();
         assert!(validate_spell_stack_source(&stale, stale.stack.last().unwrap()).is_err());
-        assert!(step(&mut stale, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut stale, Action::ChooseSpellCopyPayment(false)).is_err()
+        );
         assert_eq!(stale, before);
 
         let restored = crate::effect::EffectObjectBinding {
@@ -50597,10 +50616,10 @@ mod tests {
     fn cast_receipt_pending_spell_cannot_publish_twice() {
         let mut pending = ready_game_in_main1(1);
         let chain = put_in_hand(&mut pending, PlayerId::P0, "Chain Lightning");
-        step(&mut pending, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(&mut pending, Action::CastSpell(chain)).unwrap();
         let mut finalized = pending.clone();
         let target = Action::ChooseTarget(Target::Player(PlayerId::P1));
-        step(&mut finalized, target.clone()).unwrap();
+        issue_and_step_for_test(&mut finalized, target.clone()).unwrap();
         assert!(matches!(
             advance_until_decision(&mut finalized),
             Decision::CastSpellOrPass { .. }
@@ -50640,7 +50659,7 @@ mod tests {
             );
             let mut restored: GameState =
                 serde_json::from_slice(&serde_json::to_vec(&malformed).unwrap()).unwrap();
-            assert!(step(&mut restored, target.clone()).is_err());
+            assert!(issue_and_step_for_test(&mut restored, target.clone()).is_err());
             assert_eq!(restored, malformed);
         }
     }
@@ -50650,13 +50669,13 @@ mod tests {
         let mut state = ready_game_in_main1(1);
         let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
         let target = Action::ChooseTarget(Target::Player(PlayerId::P1));
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(&mut state, target.clone()).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(&mut state, target.clone()).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::ChooseSpellCopyPayment { spell, .. } if spell == chain
         ));
-        step(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
         assert_eq!(state.objects.get(chain).zone, Zone::Graveyard);
         event::propose_and_commit(&mut state, ProposedEvent::zone_change(chain, Zone::Hand));
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
@@ -50667,10 +50686,10 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
         let mut restored: GameState =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        step(&mut restored, target).unwrap();
+        issue_and_step_for_test(&mut restored, target).unwrap();
         assert!(matches!(
             advance_until_decision(&mut restored),
             Decision::CastSpellOrPass { .. }
@@ -50698,8 +50717,8 @@ mod tests {
     fn cast_receipt_restore_refuses_retyped_spell_before_priority() {
         let mut state = ready_game_in_main1(1);
         let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -50711,7 +50730,7 @@ mod tests {
         state.stack.last_mut().unwrap().kind = StackItemKind::TriggeredAbility;
         let mut restored: GameState =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        assert!(step(&mut restored, Action::Pass)
+        assert!(issue_and_step_for_test(&mut restored, Action::Pass)
             .unwrap_err()
             .contains("no spell row"));
         assert_eq!(restored, state);
@@ -50727,8 +50746,8 @@ mod tests {
     fn cast_receipt_restore_refuses_a_physical_spell_without_a_stack_row() {
         let mut state = ready_game_in_main1(1);
         let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -50762,7 +50781,7 @@ mod tests {
             }
             let mut restored =
                 serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-            assert!(step(&mut restored, Action::Pass)
+            assert!(issue_and_step_for_test(&mut restored, Action::Pass)
                 .unwrap_err()
                 .contains("no spell row"));
             assert_eq!(restored, state);
@@ -50804,7 +50823,7 @@ mod tests {
             });
             let mut restored: GameState =
                 serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-            assert!(step(&mut restored, Action::Pass)
+            assert!(issue_and_step_for_test(&mut restored, Action::Pass)
                 .unwrap_err()
                 .contains("spell copy ancestry contains a cycle"));
             assert!(matches!(
@@ -50824,8 +50843,8 @@ mod tests {
     ) -> (GameState, ObjectId, ObjectId) {
         let mut state = ready_game_in_main1(1);
         let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -50841,7 +50860,7 @@ mod tests {
                 advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
             ));
-            step(&mut state, Action::Pass).unwrap();
+            issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert_eq!(state.objects.get(copy).zone, Zone::Stack);
         assert_eq!(state.stack.last().unwrap().source, bolt);
@@ -50854,7 +50873,7 @@ mod tests {
                 advance_until_decision(state),
                 Decision::CastSpellOrPass { .. }
             ));
-            step(state, Action::Pass).unwrap();
+            issue_and_step_for_test(state, Action::Pass).unwrap();
         }
     }
 
@@ -50944,7 +50963,7 @@ mod tests {
                 .unwrap()
                 .parent_controller = PlayerId::P1;
             let mut forged = serde_round_trip(&forged);
-            assert!(step(&mut forged.clone(), Action::Pass)
+            assert!(issue_and_step_for_test(&mut forged.clone(), Action::Pass)
                 .unwrap_err()
                 .contains("exact parent ancestry"));
             assert_restore_halts(&mut forged, copy);
@@ -50987,8 +51006,8 @@ mod tests {
     fn cast_receipt_restore_binds_spell_copies_to_their_creation_and_departure() {
         let mut live = ready_game_in_main1(1);
         let bolt = put_in_hand(&mut live, PlayerId::P0, "Lightning Bolt");
-        step(&mut live, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut live, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut live,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -51002,7 +51021,7 @@ mod tests {
         let mut lost_row = live.clone();
         assert_eq!(lost_row.stack.pop().unwrap().source, live_copy);
         let mut lost_row = serde_round_trip(&lost_row);
-        assert!(step(&mut lost_row.clone(), Action::Pass)
+        assert!(issue_and_step_for_test(&mut lost_row.clone(), Action::Pass)
             .unwrap_err()
             .contains("lost its stack row"));
         assert_restore_halts(&mut lost_row, live_copy);
@@ -51015,9 +51034,11 @@ mod tests {
             1
         );
         let mut no_departure = serde_round_trip(&no_departure);
-        assert!(step(&mut no_departure.clone(), Action::Pass)
-            .unwrap_err()
-            .contains("lost its stack row"));
+        assert!(
+            issue_and_step_for_test(&mut no_departure.clone(), Action::Pass)
+                .unwrap_err()
+                .contains("lost its stack row")
+        );
         assert_restore_halts(&mut no_departure, copy);
 
         let mut moved_departure = ceased.clone();
@@ -51033,9 +51054,11 @@ mod tests {
             .insert(at, serde_json::from_value(departure).unwrap())
             .unwrap();
         let mut moved_departure = serde_round_trip(&moved_departure);
-        assert!(step(&mut moved_departure.clone(), Action::Pass)
-            .unwrap_err()
-            .contains("does not follow its creation"));
+        assert!(
+            issue_and_step_for_test(&mut moved_departure.clone(), Action::Pass)
+                .unwrap_err()
+                .contains("does not follow its creation")
+        );
         assert_restore_halts(&mut moved_departure, copy);
 
         for (base, records) in [(&live, 1), (&ceased, 2)] {
@@ -51095,7 +51118,7 @@ mod tests {
                 .unwrap()
                 .parent_controller = recorded.opponent();
             let mut swapped = serde_round_trip(&swapped);
-            assert!(step(&mut swapped.clone(), Action::Pass)
+            assert!(issue_and_step_for_test(&mut swapped.clone(), Action::Pass)
                 .unwrap_err()
                 .contains("exact parent ancestry"));
             assert_restore_halts(&mut swapped, copy);
@@ -51121,8 +51144,8 @@ mod tests {
         put_on_battlefield(&mut state, PlayerId::P1, "Mountain");
         let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
         let other = put_in_hand(&mut state, PlayerId::P1, "Lightning Bolt");
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -51133,11 +51156,11 @@ mod tests {
                 Decision::CastSpellOrPass { player: actor, .. } if actor == player
             ));
             if player == PlayerId::P0 {
-                step(&mut state, Action::Pass).unwrap();
+                issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
         }
-        step(&mut state, Action::CastSpell(other)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(other)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P0)),
         )
@@ -51205,7 +51228,7 @@ mod tests {
                 advance_until_decision(&mut ceased),
                 Decision::CastSpellOrPass { .. }
             ));
-            step(&mut ceased, Action::Pass).unwrap();
+            issue_and_step_for_test(&mut ceased, Action::Pass).unwrap();
         }
         assert_eq!(
             ceased
@@ -51239,7 +51262,7 @@ mod tests {
                 (redirected, true, "exact parent ancestry"),
             ] {
                 let mut changed = serde_round_trip(&with_copy_origin(base, copy, changed, record));
-                assert!(step(&mut changed.clone(), Action::Pass)
+                assert!(issue_and_step_for_test(&mut changed.clone(), Action::Pass)
                     .unwrap_err()
                     .contains(refusal));
                 assert_restore_halts(&mut changed, copy);
@@ -51276,8 +51299,8 @@ mod tests {
     fn cast_receipt_restore_binds_each_copy_record_to_the_object_it_names() {
         let mut live = ready_game_in_main1(1);
         let live_bolt = put_in_hand(&mut live, PlayerId::P0, "Lightning Bolt");
-        step(&mut live, Action::CastSpell(live_bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut live, Action::CastSpell(live_bolt)).unwrap();
+        issue_and_step_for_test(
             &mut live,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -51315,7 +51338,7 @@ mod tests {
                     move_copy_record(&mut moved, name, copy, named);
                 }
                 let mut moved = serde_round_trip(&moved);
-                assert!(step(&mut moved.clone(), Action::Pass)
+                assert!(issue_and_step_for_test(&mut moved.clone(), Action::Pass)
                     .unwrap_err()
                     .contains(expected));
                 assert_restore_halts(&mut moved, halted);
@@ -51328,8 +51351,8 @@ mod tests {
     fn bolt_with_two_ceased_sibling_copies() -> (GameState, [ObjectId; 2]) {
         let mut state = ready_game_in_main1(1);
         let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -51349,7 +51372,7 @@ mod tests {
                 advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
             ));
-            step(&mut state, Action::Pass).unwrap();
+            issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert_eq!(state.stack.last().unwrap().source, bolt);
         (state, [first, second])
@@ -51365,8 +51388,8 @@ mod tests {
         state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
         state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
         for bolt in bolts {
-            step(&mut state, Action::CastSpell(bolt)).unwrap();
-            step(
+            issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+            issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(Target::Player(PlayerId::P1)),
             )
@@ -51376,13 +51399,13 @@ mod tests {
                 Decision::CastSpellOrPass { .. }
             ));
         }
-        step(&mut state, Action::CastSpell(weather)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(weather)).unwrap();
         for _ in 0..2 {
             assert!(matches!(
                 advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
             ));
-            step(&mut state, Action::Pass).unwrap();
+            issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(matches!(
             advance_until_decision(&mut state),
@@ -51469,11 +51492,11 @@ mod tests {
         let wall = put_on_battlefield(&mut state, p.opponent(), "Wall of Roots");
         let covenant = put_in_hand(&mut state, p, "Fire Covenant");
         fence_pool(&mut state, p, &[ManaColor::B, ManaColor::R], 1);
-        step(&mut state, Action::CastSpell(covenant)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(covenant)).unwrap();
         advance_until_decision(&mut state);
-        step(&mut state, Action::ChooseTarget(Target::Object(wall))).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(wall))).unwrap();
         advance_until_decision(&mut state);
-        step(&mut state, Action::FinishEffectSelection).unwrap();
+        issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -51510,7 +51533,7 @@ mod tests {
                 AbilitySourceContractV4::capture(restored, token),
             )
             .unwrap();
-            step(restored, Action::Pass).unwrap();
+            issue_and_step_for_test(restored, Action::Pass).unwrap();
             assert!(matches!(
                 advance_until_decision(restored),
                 Decision::CastSpellOrPass { .. }
@@ -51601,7 +51624,7 @@ mod tests {
                 assert_restores(&swapped);
             } else {
                 let mut swapped = serde_round_trip(&swapped);
-                assert!(step(&mut swapped.clone(), Action::Pass)
+                assert!(issue_and_step_for_test(&mut swapped.clone(), Action::Pass)
                     .unwrap_err()
                     .contains("out of their stack order"));
                 assert_restore_halts(&mut swapped, first);
@@ -51613,7 +51636,7 @@ mod tests {
             let beyond = state.engine.next_stack_item_id + 1;
             assert_eq!(set_copy_record_stack_ids(&mut unissued, second, beyond), 2);
             let mut unissued = serde_round_trip(&unissued);
-            assert!(step(&mut unissued.clone(), Action::Pass)
+            assert!(issue_and_step_for_test(&mut unissued.clone(), Action::Pass)
                 .unwrap_err()
                 .contains("no copy was given"));
             assert_restore_halts(&mut unissued, second);
@@ -51809,9 +51832,9 @@ mod tests {
         let (mut state, _, [lower, upper]) = weather_with_two_live_storm_copies();
         let counter = put_in_hand(&mut state, PlayerId::P1, "Counterspell");
         fence_pool(&mut state, PlayerId::P1, &[ManaColor::U; 2], 0);
-        step(&mut state, Action::Pass).unwrap();
-        step(&mut state, Action::CastSpell(counter)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(lower))).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(counter)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(lower))).unwrap();
         advance_until_decision(&mut state);
         pass_until_one_stack_item_resolves(&mut state);
         assert_eq!(state.objects.get(counter).zone, Zone::Graveyard);
@@ -51862,8 +51885,8 @@ mod tests {
             expiry: PlayPermissionExpiry::EndOfTurn,
         });
         fence_pool(&mut state, p, &[ManaColor::U], 0);
-        step(&mut state, Action::CastSpell(recall)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Player(p))).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(recall)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Player(p))).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -51920,8 +51943,9 @@ mod tests {
         let [parent, other] =
             [(); 2].map(|()| put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt"));
         let cast_bolt = |state: &mut GameState, bolt| {
-            step(state, Action::CastSpell(bolt)).unwrap();
-            step(state, Action::ChooseTarget(Target::Player(PlayerId::P1))).unwrap();
+            issue_and_step_for_test(state, Action::CastSpell(bolt)).unwrap();
+            issue_and_step_for_test(state, Action::ChooseTarget(Target::Player(PlayerId::P1)))
+                .unwrap();
             assert!(matches!(
                 advance_until_decision(state),
                 Decision::CastSpellOrPass { .. }
@@ -52496,8 +52520,9 @@ mod tests {
             Decision::CastSpellOrPass { player, castable_spells, .. }
                 if player == caster && castable_spells.contains(&counterspell)
         ));
-        step(&mut original, Action::CastSpell(counterspell)).unwrap();
-        step(&mut original, Action::ChooseTarget(Target::Object(first))).unwrap();
+        issue_and_step_for_test(&mut original, Action::CastSpell(counterspell)).unwrap();
+        issue_and_step_for_test(&mut original, Action::ChooseTarget(Target::Object(first)))
+            .unwrap();
         assert!(matches!(
             advance_until_decision(&mut original),
             Decision::CastSpellOrPass { .. }
@@ -52566,8 +52591,8 @@ mod tests {
         pool[ManaColor::U.pool_index()] = 2;
         pool[ManaColor::C.pool_index()] = 3;
         for bolt in bolts {
-            step(&mut state, Action::CastSpell(bolt)).unwrap();
-            step(
+            issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+            issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(Target::Player(PlayerId::P1)),
             )
@@ -52577,7 +52602,7 @@ mod tests {
                 Decision::CastSpellOrPass { .. }
             ));
         }
-        step(&mut state, Action::CastSpell(weather)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(weather)).unwrap();
         let copies = |state: &GameState| -> Vec<ObjectId> {
             state
                 .objects
@@ -52609,11 +52634,13 @@ mod tests {
                     ),
                     "{decision:?}"
                 );
-                step(&mut state, Action::Pass).unwrap();
+                issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 break;
             }
             match decision {
-                Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("unexpected decision before the copies wait: {other:?}"),
             }
         }
@@ -52629,17 +52656,21 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::CastSpell(confluence)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(confluence)).unwrap();
         let mut targets = [first, second, weather].into_iter();
         loop {
             match advance_until_decision(&mut state) {
                 Decision::ChooseSpellMode { legal_modes, .. } => {
                     assert!(legal_modes.contains(&0), "{legal_modes:?}");
-                    step(&mut state, Action::ChooseSpellMode(0)).unwrap();
+                    issue_and_step_for_test(&mut state, Action::ChooseSpellMode(0)).unwrap();
                 }
                 Decision::ChooseTargets { .. } => {
                     let target = targets.next().expect("three spell targets");
-                    step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+                    issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseTarget(Target::Object(target)),
+                    )
+                    .unwrap();
                 }
                 Decision::CastSpellOrPass {
                     player: PlayerId::P1,
@@ -52661,7 +52692,7 @@ mod tests {
         // Both pass; Confluence asks P0 about the first copy, and P0 declines.
         let mut decision = advance_until_decision(&mut state);
         while matches!(decision, Decision::CastSpellOrPass { .. }) {
-            step(&mut state, Action::Pass).unwrap();
+            issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             decision = advance_until_decision(&mut state);
         }
         assert!(
@@ -52674,7 +52705,7 @@ mod tests {
             ),
             "{decision:?}"
         );
-        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
         // Now P0 decides about the second copy, with Confluence still on the stack.
         let decision = advance_until_decision(&mut state);
         assert!(
@@ -52698,7 +52729,7 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         validate_restored_cast_receipts_v1(&mut restored)
             .unwrap_or_else(|error| panic!("the paused save restores: {error:?}"));
-        step(&mut restored, Action::ChooseEffectOption(0)).unwrap();
+        issue_and_step_for_test(&mut restored, Action::ChooseEffectOption(0)).unwrap();
         let decision = advance_until_decision(&mut restored);
         assert!(restored.engine.halted.is_none(), "{decision:?}");
         assert!(restored.stack.iter().any(|row| row.source == second));
@@ -52717,8 +52748,8 @@ mod tests {
         let counter = put_in_hand(&mut state, PlayerId::P1, "Counterspell");
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
         state.players[1].mana_pool[ManaColor::U.pool_index()] = 2;
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -52739,7 +52770,7 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass {
@@ -52747,11 +52778,13 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::CastSpell(counter)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(bolt))).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(counter)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(bolt))).unwrap();
         while state.stack.iter().any(|item| item.source == counter) {
             match advance_until_decision(&mut state) {
-                Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("unexpected decision while Counterspell resolves: {other:?}"),
             }
         }
@@ -52798,7 +52831,11 @@ mod tests {
                 match pass_until_stack_resolves(state) {
                     Decision::CastSpellOrPass { .. } => return,
                     Decision::ChooseTargets { .. } => {
-                        step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+                        issue_and_step_for_test(
+                            state,
+                            Action::ChooseTarget(Target::Object(target)),
+                        )
+                        .unwrap();
                     }
                     other => panic!("unexpected decision: {other:?}"),
                 }
@@ -52811,11 +52848,11 @@ mod tests {
         let model = put_on_battlefield(&mut state, player.opponent(), model_name);
         let aegis = put_in_hand(&mut state, player, "Assimilation Aegis");
         fence_pool(&mut state, player, &[ManaColor::U, ManaColor::W], 1);
-        step(&mut state, Action::CastSpell(aegis)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(aegis)).unwrap();
         settle(&mut state, model);
         assert_eq!(state.objects.get(model).zone, Zone::Exile);
         fence_pool(&mut state, player, &[ManaColor::W; 2], 0);
-        step(&mut state, Action::ActivateAbility(aegis, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(aegis, 0)).unwrap();
         settle(&mut state, token);
         assert_eq!(
             state.objects.get(token).card_def,
@@ -52827,12 +52864,12 @@ mod tests {
     #[cfg(feature = "eternal-fixtures")]
     fn phase_out_with_talon_gates(state: &mut GameState, token: ObjectId) {
         let gates = put_in_hand(state, PlayerId::P0, "Talon Gates of Madara");
-        step(state, Action::PlayLand(gates)).unwrap();
+        issue_and_step_for_test(state, Action::PlayLand(gates)).unwrap();
         assert!(matches!(
             advance_until_decision(state),
             Decision::ChooseTargets { .. }
         ));
-        step(state, Action::ChooseTarget(Target::Object(token))).unwrap();
+        issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(token))).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(state),
             Decision::CastSpellOrPass { .. }
@@ -52866,22 +52903,22 @@ mod tests {
         let model = put_on_battlefield(&mut state, player, "Llanowar Elves");
         let saheeli = put_in_hand(&mut state, player, "Saheeli, Sublime Artificer");
         fence_pool(&mut state, player, &[ManaColor::U; 2], 1);
-        step(&mut state, Action::CastSpell(saheeli)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(saheeli)).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::CastSpellOrPass { .. }
         ));
 
-        step(&mut state, Action::ActivateAbility(coating, 0)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(token))).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(coating, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(token))).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::CastSpellOrPass { .. }
         ));
         assert!(object_has_type(&state, token, CardType::Artifact));
-        step(&mut state, Action::ActivateAbility(saheeli, 0)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(token))).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(model))).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(saheeli, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(token))).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(model))).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -52910,15 +52947,16 @@ mod tests {
                 Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
                 other => panic!("unexpected decision before phase-in: {other:?}"),
             };
-            step(&mut restored, action).unwrap();
+            issue_and_step_for_test(&mut restored, action).unwrap();
         }
         assert_eq!(restored.objects.get(token).zone, Zone::Battlefield);
         assert_eq!(restored.objects.get(token).card_def, printing);
         assert!(!object_has_type(&restored, token, CardType::Artifact));
 
         // The phased-in Sage is a legal target with its genuine ancestry.
-        step(&mut restored, Action::ActivateAbility(coating, 0)).unwrap();
-        step(&mut restored, Action::ChooseTarget(Target::Object(token))).unwrap();
+        issue_and_step_for_test(&mut restored, Action::ActivateAbility(coating, 0)).unwrap();
+        issue_and_step_for_test(&mut restored, Action::ChooseTarget(Target::Object(token)))
+            .unwrap();
         assert!(matches!(
             advance_until_decision(&mut restored),
             Decision::CastSpellOrPass { .. }
@@ -52959,9 +52997,9 @@ mod tests {
         let player = PlayerId::P0;
         let model = put_on_battlefield(&mut state, player, "Phyrexian Dreadnought");
         fence_pool(&mut state, player, &[ManaColor::U], 1);
-        step(&mut state, Action::ActivateAbility(token, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(token, 0)).unwrap();
         if let Decision::ChooseCostTargets { .. } = advance_until_decision(&mut state) {
-            step(&mut state, Action::ChooseCostTarget(model)).unwrap();
+            issue_and_step_for_test(&mut state, Action::ChooseCostTarget(model)).unwrap();
         }
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
@@ -53034,8 +53072,9 @@ mod tests {
         assert_eq!(restored.objects.get(token).card_def, live.card_def);
         let bolt = put_in_hand(&mut restored, PlayerId::P0, "Lightning Bolt");
         fence_pool(&mut restored, PlayerId::P0, &[ManaColor::R], 0);
-        step(&mut restored, Action::CastSpell(bolt)).unwrap();
-        step(&mut restored, Action::ChooseTarget(Target::Object(token))).unwrap();
+        issue_and_step_for_test(&mut restored, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut restored, Action::ChooseTarget(Target::Object(token)))
+            .unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut restored),
             Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
@@ -53050,7 +53089,7 @@ mod tests {
         let unplayed = put_in_hand(&mut state, PlayerId::P0, "Glint Hawk");
         put_on_battlefield(&mut state, PlayerId::P0, "Ichor Wellspring");
         state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(hawk)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(hawk)).unwrap();
         let offer = pass_until_stack_resolves(&mut state);
         assert!(matches!(
             offer,
@@ -53092,7 +53131,7 @@ mod tests {
         assert_eq!(pending.spell_resume, None);
         let mut restored = serde_round_trip(state);
         assert_eq!(advance_until_decision(&mut restored), offer);
-        step(
+        issue_and_step_for_test(
             &mut restored,
             Action::ChooseOptionalCost(OptionalCostChoice::ReturnPermanent),
         )
@@ -53118,10 +53157,10 @@ mod tests {
         let image = put_in_hand(&mut state, PlayerId::P0, "Phantasmal Image");
         let removal = put_in_hand(&mut state, PlayerId::P1, "Cast Down");
 
-        step(&mut state, Action::CastSpell(artifact)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(artifact)).unwrap();
         pass_until_stack_resolves(&mut state);
         fence_pool(&mut state, PlayerId::P0, &[ManaColor::W], 0);
-        step(&mut state, Action::CastSpell(hawk)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(hawk)).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::ChooseOptionalCost {
@@ -53129,22 +53168,22 @@ mod tests {
                 ..
             }
         ));
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseOptionalCost(OptionalCostChoice::ReturnPermanent),
         )
         .unwrap();
-        step(&mut state, Action::CastSpell(artifact)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(artifact)).unwrap();
         pass_until_stack_resolves(&mut state);
         assert_eq!(state.objects.get(hawk).zone, Zone::Battlefield);
 
         fence_pool(&mut state, PlayerId::P0, &[ManaColor::U], 1);
-        step(&mut state, Action::CastSpell(image)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(image)).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::ChooseEffectOption { source, option_count: 2, .. } if source == image
         ));
-        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass {
@@ -53160,7 +53199,7 @@ mod tests {
         assert_eq!(state.stack[0].kind, StackItemKind::TriggeredAbility);
         assert_eq!(state.stack[0].source, image);
 
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass {
@@ -53169,9 +53208,9 @@ mod tests {
             }
         ));
         fence_pool(&mut state, PlayerId::P1, &[ManaColor::B], 1);
-        step(&mut state, Action::CastSpell(removal)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(removal)).unwrap();
         // Targeting the Image makes it sacrifice itself above Hawk's trigger.
-        step(&mut state, Action::ChooseTarget(Target::Object(image))).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(image))).unwrap();
         let offer = pass_until_stack_resolves(&mut state);
         assert_eq!(state.objects.get(image).zone, Zone::Graveyard);
         assert_eq!(
@@ -53189,26 +53228,26 @@ mod tests {
         let aegis = put_in_hand(&mut state, PlayerId::P0, "Assimilation Aegis");
         let hawk = put_in_hand(&mut state, PlayerId::P0, "Glint Hawk");
         fence_pool(&mut state, PlayerId::P0, &[ManaColor::G], 0);
-        step(&mut state, Action::CastSpell(model)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(model)).unwrap();
         pass_until_stack_resolves(&mut state);
         fence_pool(&mut state, PlayerId::P0, &[ManaColor::W, ManaColor::U], 1);
-        step(&mut state, Action::CastSpell(aegis)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(aegis)).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        step(&mut state, Action::ChooseTarget(Target::Object(model))).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(model))).unwrap();
         pass_until_stack_resolves(&mut state);
         assert_eq!(state.objects.get(model).zone, Zone::Exile);
 
         fence_pool(&mut state, PlayerId::P0, &[ManaColor::W], 0);
-        step(&mut state, Action::CastSpell(hawk)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(hawk)).unwrap();
         for _ in 0..2 {
             assert!(matches!(
                 advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
             ));
-            step(&mut state, Action::Pass).unwrap();
+            issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(matches!(
             advance_until_decision(&mut state),
@@ -53248,8 +53287,8 @@ mod tests {
     fn spell_copy_follows_its_parent_in_every_record() {
         let mut state = ready_game_in_main1(1);
         let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -53277,7 +53316,7 @@ mod tests {
                 advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
             ));
-            step(&mut state, Action::Pass).unwrap();
+            issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         let (created_at, _, origin) = spell_copy_creation_v1(&state, second).unwrap().unwrap();
         assert!(copy_follows_its_parent_v1(&state, origin, created_at).unwrap());
@@ -53316,8 +53355,8 @@ mod tests {
     fn spell_copy_records_bind_identities_rows_targets_and_steps() {
         let mut live = ready_game_in_main1(1);
         let bolt = put_in_hand(&mut live, PlayerId::P0, "Lightning Bolt");
-        step(&mut live, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut live, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut live,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -53453,8 +53492,8 @@ mod tests {
     fn copy_departure_order_counts_every_spell_target_kind() {
         let mut state = ready_game_in_main1(1);
         let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -53516,8 +53555,8 @@ mod tests {
         let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
         // A prior cast and return to hand account for the first two moves.
         state.objects.get_mut(bolt).zone_change_count = 2;
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -53562,8 +53601,8 @@ mod tests {
 
         let mut state = ready_game_in_main1(1);
         let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -53619,8 +53658,8 @@ mod tests {
 
         let mut state = ready_game_in_main1(1);
         let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -53675,8 +53714,8 @@ mod tests {
         let picked = put_in_hand(&mut state, PlayerId::P0, "Mountain");
         put_in_hand(&mut state, PlayerId::P0, "Mountain");
         put_in_hand(&mut state, PlayerId::P0, "Mountain");
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -53734,8 +53773,8 @@ mod tests {
     fn cast_receipt_stripped_restore_refuses_priority_and_pass() {
         let mut state = ready_game_in_main1(1);
         let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -53750,7 +53789,7 @@ mod tests {
         state.engine.event_history.remove(at);
         let mut restored: GameState =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        assert!(step(&mut restored, Action::Pass).is_err());
+        assert!(issue_and_step_for_test(&mut restored, Action::Pass).is_err());
         assert_eq!(restored, state);
         assert!(matches!(
             advance_until_decision(&mut restored),
@@ -53775,8 +53814,8 @@ mod tests {
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
         event::commit(&mut state, ProposedEvent::draw(PlayerId::P0));
         let chain = state.players[0].hand[0];
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -53814,7 +53853,7 @@ mod tests {
             "export must exercise a tombstone"
         );
         let row = spell.clone();
-        step(&mut restored, Action::ChooseSpellCopyPayment(false)).unwrap();
+        issue_and_step_for_test(&mut restored, Action::ChooseSpellCopyPayment(false)).unwrap();
         assert!(restored.engine.pending_spell_copy.is_none());
         assert_eq!(restored.engine.halted, None);
         assert_eq!(restored.objects.get(row.source).zone, Zone::Graveyard);
@@ -53825,7 +53864,7 @@ mod tests {
                 advance_until_decision(&mut restored),
                 Decision::CastSpellOrPass { player: actor, .. } if actor == player
             ));
-            step(&mut restored, Action::Pass).unwrap();
+            issue_and_step_for_test(&mut restored, Action::Pass).unwrap();
         }
         assert!(!matches!(
             advance_until_decision(&mut restored),
@@ -53883,7 +53922,7 @@ mod tests {
             .copied()
             .find(|&card| state.objects.get(card).card_def == p0[0])
             .unwrap();
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::ChooseOptionalCost { .. }
@@ -56996,11 +57035,12 @@ mod tests {
             loop {
                 match advance_until_decision(state) {
                     Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
-                        step(state, Action::Pass).unwrap()
+                        issue_and_step_for_test(state, Action::Pass).unwrap()
                     }
                     Decision::CastSpellOrPass { .. } => return,
                     Decision::ChooseTargets { .. } => {
-                        step(state, Action::ChooseTarget(Target::Object(target))).unwrap()
+                        issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target)))
+                            .unwrap()
                     }
                     other => panic!("unexpected decision: {other:?}"),
                 }
@@ -57016,11 +57056,11 @@ mod tests {
 
         // Aegis exiles the Elves as it enters; equipped, the Sage copies them.
         fence_pool(&mut state, p, &[ManaColor::U, ManaColor::W], 1);
-        step(&mut state, Action::CastSpell(aegis)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(aegis)).unwrap();
         settle(&mut state, model);
         assert_eq!(state.objects.get(model).zone, Zone::Exile);
         fence_pool(&mut state, p, &[ManaColor::W; 2], 0);
-        step(&mut state, Action::ActivateAbility(aegis, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(aegis, 0)).unwrap();
         settle(&mut state, sage);
         let copied = state.objects.get(model).card_def;
         assert_eq!(state.objects.get(sage).card_def, copied);
@@ -57103,11 +57143,12 @@ mod tests {
             loop {
                 match advance_until_decision(state) {
                     Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
-                        step(state, Action::Pass).unwrap()
+                        issue_and_step_for_test(state, Action::Pass).unwrap()
                     }
                     Decision::CastSpellOrPass { .. } => return,
                     Decision::ChooseTargets { .. } => {
-                        step(state, Action::ChooseTarget(Target::Object(target))).unwrap()
+                        issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target)))
+                            .unwrap()
                     }
                     other => panic!("unexpected decision: {other:?}"),
                 }
@@ -57121,7 +57162,7 @@ mod tests {
         let aegis = put_in_hand(&mut state, p, "Assimilation Aegis");
         fence_cast_prior_bolt(&mut state);
         fence_pool(&mut state, p, &[ManaColor::W], 2);
-        step(&mut state, Action::CastSpell(sage)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(sage)).unwrap();
         fence_resolve_top(&mut state); // the Sage's copy trigger
         let row = state.stack.last().unwrap();
         assert!(row.is_copy);
@@ -57134,9 +57175,9 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::Pass).unwrap();
-        step(&mut state, Action::CastSpell(counter)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(copy))).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(counter)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(copy))).unwrap();
         fence_resolve_top(&mut state); // Counterspell: the copy ceases
         assert!(state.stack.iter().all(|row| row.source != copy));
         assert_eq!(state.objects.get(copy).zone, Zone::Stack);
@@ -57145,11 +57186,11 @@ mod tests {
 
         // Aegis exiles the Elves as it enters; equipped, the Sage copies them.
         fence_pool(&mut state, p, &[ManaColor::U, ManaColor::W], 1);
-        step(&mut state, Action::CastSpell(aegis)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(aegis)).unwrap();
         settle(&mut state, model);
         assert_eq!(state.objects.get(model).zone, Zone::Exile);
         fence_pool(&mut state, p, &[ManaColor::W; 2], 0);
-        step(&mut state, Action::ActivateAbility(aegis, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(aegis, 0)).unwrap();
         settle(&mut state, sage);
         let copied = state.objects.get(model).card_def;
         assert_eq!(state.objects.get(sage).card_def, copied);
@@ -57165,7 +57206,7 @@ mod tests {
             ..origin
         };
         let mut altered = serde_round_trip(&with_copy_origin(&altered, copy, changed, true));
-        assert!(step(&mut altered.clone(), Action::Pass)
+        assert!(issue_and_step_for_test(&mut altered.clone(), Action::Pass)
             .unwrap_err()
             .contains("exact parent ancestry"));
         assert_restore_halts(&mut altered, copy);
@@ -57204,7 +57245,7 @@ mod tests {
             ),
         ] {
             let mut altered = serde_round_trip(&with_copy_origin(&state, copy, changed, true));
-            let error = step(&mut altered.clone(), Action::Pass).unwrap_err();
+            let error = issue_and_step_for_test(&mut altered.clone(), Action::Pass).unwrap_err();
             assert!(error.contains(refusal), "{changed:?}: {error}");
             assert_restore_halts(&mut altered, copy);
         }

@@ -514,7 +514,7 @@ fn copy_game_starting(
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         decision = advance_until_decision(&mut state);
     }
     assert!(
@@ -560,7 +560,9 @@ fn pass_until_stack_empty(state: &mut crate::state::GameState) -> crate::engine:
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                issue_and_step_for_test(state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected decision while the stack resolves: {other:?}"),
         }
     }
@@ -707,30 +709,30 @@ fn check_glint_hawk_after_removal(
                 advance_until_decision(state),
                 Decision::CastSpellOrPass { player: actor, .. } if actor == player
             ));
-            step(state, Action::Pass).unwrap();
+            issue_and_step_for_test(state, Action::Pass).unwrap();
         }
     };
-    step(&mut state, Action::CastSpell(artifact)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(artifact)).unwrap();
     pass_until_stack_empty(&mut state);
     assert_eq!(state.objects.get(artifact).zone, Zone::Battlefield);
 
     // Bring Hawk in from the graveyard so its offer can name it in the
     // opponent's export. Casting it from hand would cause a hand refusal.
     state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(note)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(note)).unwrap();
     pass_both(&mut state);
     assert!(matches!(
         advance_until_decision(&mut state),
         Decision::ChooseEffectTargets { player: PlayerId::P0, legal_targets, .. }
             if legal_targets.contains(&Target::Object(hawk))
     ));
-    step(&mut state, Action::ChooseEffectTarget(Target::Object(hawk))).unwrap();
+    issue_and_step_for_test(&mut state, Action::ChooseEffectTarget(Target::Object(hawk))).unwrap();
     pass_until_stack_empty(&mut state);
     assert_eq!(state.objects.get(hawk).zone, Zone::Graveyard);
 
     state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(unearth)).unwrap();
-    step(&mut state, Action::ChooseTarget(Target::Object(hawk))).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(unearth)).unwrap();
+    issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(hawk))).unwrap();
     pass_both(&mut state);
     assert!(matches!(
         advance_until_decision(&mut state),
@@ -744,7 +746,7 @@ fn check_glint_hawk_after_removal(
     assert_eq!(state.stack[0].kind, StackItemKind::TriggeredAbility);
     assert_eq!(state.stack[0].source, hawk);
 
-    step(&mut state, Action::Pass).unwrap();
+    issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     assert!(matches!(
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -754,8 +756,8 @@ fn check_glint_hawk_after_removal(
     ));
     state.players[1].mana_pool[color.pool_index()] = 1;
     state.players[1].mana_pool[ManaColor::C.pool_index()] = generic;
-    step(&mut state, Action::CastSpell(spell)).unwrap();
-    step(&mut state, Action::ChooseTarget(Target::Object(hawk))).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+    issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(hawk))).unwrap();
     let offer = pass_until_stack_empty(&mut state);
     assert_eq!(state.objects.get(hawk).zone, destination);
     assert_eq!(
@@ -774,7 +776,7 @@ fn check_glint_hawk_after_removal(
     let mut restored: GameState =
         serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
     assert_eq!(advance_until_decision(&mut restored), offer);
-    step(
+    issue_and_step_for_test(
         &mut restored,
         Action::ChooseOptionalCost(OptionalCostChoice::ReturnPermanent),
     )
@@ -934,22 +936,22 @@ fn retraced_highway_robbery_exports_after_relic_exiles_the_discarded_land() {
 
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(wrenn)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(wrenn)).unwrap();
     pass_until_stack_empty(&mut state);
     crate::planeswalker_v1::change_loyalty(&mut state, wrenn, 4);
-    step(&mut state, Action::ActivateAbility(wrenn, 2)).unwrap();
+    issue_and_step_for_test(&mut state, Action::ActivateAbility(wrenn, 2)).unwrap();
     pass_until_stack_empty(&mut state);
 
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(robbery)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
     let decision = advance_until_decision(&mut state);
     assert!(
         matches!(decision, Decision::ChooseCostTargets { ref candidates, .. }
         if candidates.contains(&land)),
         "{decision:?}"
     );
-    step(&mut state, Action::ChooseCostTarget(land)).unwrap();
+    issue_and_step_for_test(&mut state, Action::ChooseCostTarget(land)).unwrap();
     assert!(matches!(
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -978,7 +980,7 @@ fn retraced_highway_robbery_exports_after_relic_exiles_the_discarded_land() {
         state.objects.get(land).zone_change_count
     );
 
-    step(&mut state, Action::Pass).unwrap();
+    issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     assert!(matches!(
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -987,7 +989,7 @@ fn retraced_highway_robbery_exports_after_relic_exiles_the_discarded_land() {
         }
     ));
     state.players[1].mana_pool[ManaColor::C.pool_index()] = 1;
-    step(&mut state, Action::ActivateAbility(relic, 1)).unwrap();
+    issue_and_step_for_test(&mut state, Action::ActivateAbility(relic, 1)).unwrap();
     assert!(matches!(
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -996,7 +998,7 @@ fn retraced_highway_robbery_exports_after_relic_exiles_the_discarded_land() {
     let offer = loop {
         match advance_until_decision(&mut state) {
             Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
-                step(&mut state, Action::Pass).unwrap();
+                issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             decision => break decision,
         }
@@ -1139,16 +1141,16 @@ pub(crate) fn reanimated_glint_hawk_offer() -> (crate::state::GameState, [Vec<u1
             matches!(decision, Decision::CastSpellOrPass { player, .. } if player == expected),
             "{decision:?}"
         );
-        step(state, Action::Pass).unwrap();
+        issue_and_step_for_test(state, Action::Pass).unwrap();
     };
-    step(&mut state, Action::CastSpell(petal)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(petal)).unwrap();
     pass_until_stack_empty(&mut state);
     assert_eq!(state.objects.get(petal).zone, Zone::Battlefield);
 
     // Mill Hawk into a public graveyard without moving it through hand.
     pass(&mut state, P1);
     state.players[P0.index()].mana_pool[ManaColor::U.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(note)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(note)).unwrap();
     pass(&mut state, P0);
     pass(&mut state, P1);
     let mill = advance_until_decision(&mut state);
@@ -1157,13 +1159,13 @@ pub(crate) fn reanimated_glint_hawk_offer() -> (crate::state::GameState, [Vec<u1
         Decision::ChooseEffectTargets { player: P0, legal_targets, .. }
             if legal_targets.contains(&Target::Object(hawk))
     ));
-    step(&mut state, Action::ChooseEffectTarget(Target::Object(hawk))).unwrap();
+    issue_and_step_for_test(&mut state, Action::ChooseEffectTarget(Target::Object(hawk))).unwrap();
     pass_until_stack_empty(&mut state);
     assert_eq!(state.objects.get(hawk).zone, Zone::Graveyard);
 
     state.players[P1.index()].mana_pool[ManaColor::B.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(reanimate)).unwrap();
-    step(&mut state, Action::ChooseTarget(Target::Object(hawk))).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(reanimate)).unwrap();
+    issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(hawk))).unwrap();
     pass(&mut state, P1);
     pass(&mut state, P0);
     pass(&mut state, P1);
@@ -1177,8 +1179,8 @@ pub(crate) fn reanimated_glint_hawk_offer() -> (crate::state::GameState, [Vec<u1
 
     state.players[P0.index()].mana_pool[ManaColor::U.pool_index()] = 2;
     state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
-    step(&mut state, Action::CastSpell(dominate)).unwrap();
-    step(&mut state, Action::ChooseTarget(Target::Object(hawk))).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(dominate)).unwrap();
+    issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(hawk))).unwrap();
     assert_eq!(pass_until_stack_empty(&mut state), REANIMATED_HAWK_OFFER);
     let permanent = state.objects.get(hawk);
     assert_eq!(
@@ -1209,7 +1211,7 @@ fn reanimated_glint_hawk_offer_restores_after_control_changes() {
     let mut restored: GameState =
         serde_json::from_slice(&serde_json::to_vec(&native).unwrap()).unwrap();
     assert_eq!(advance_until_decision(&mut restored), REANIMATED_HAWK_OFFER);
-    step(
+    issue_and_step_for_test(
         &mut restored,
         Action::ChooseOptionalCost(OptionalCostChoice::ReturnPermanent),
     )
@@ -1327,21 +1329,21 @@ fn resolved_retrace_offer_exports_after_reclamation_shuffles_the_discarded_land(
 
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(wrenn)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(wrenn)).unwrap();
     pass_until_stack_empty(&mut state);
     crate::planeswalker_v1::change_loyalty(&mut state, wrenn, 4);
-    step(&mut state, Action::ActivateAbility(wrenn, 2)).unwrap();
+    issue_and_step_for_test(&mut state, Action::ActivateAbility(wrenn, 2)).unwrap();
     pass_until_stack_empty(&mut state);
 
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(robbery)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
     let choice = advance_until_decision(&mut state);
     assert!(
         matches!(choice, Decision::ChooseCostTargets { ref candidates, .. } if candidates.contains(&land)),
         "{choice:?}"
     );
-    step(&mut state, Action::ChooseCostTarget(land)).unwrap();
+    issue_and_step_for_test(&mut state, Action::ChooseCostTarget(land)).unwrap();
     assert!(
         matches!(advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == p0)
     );
@@ -1359,30 +1361,30 @@ fn resolved_retrace_offer_exports_after_reclamation_shuffles_the_discarded_land(
     assert_eq!(item.v4.paid_cost_refs[0].object, land);
     assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
 
-    step(&mut state, Action::Pass).unwrap();
+    issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     assert!(
         matches!(advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == p1)
     );
     state.players[1].mana_pool[ManaColor::G.pool_index()] = 1;
     state.players[1].mana_pool[ManaColor::C.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(reclamation)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(reclamation)).unwrap();
     for target in [Target::Player(p0), Target::Object(land)] {
         let choice = advance_until_decision(&mut state);
         assert!(
             matches!(choice, Decision::ChooseTargets { ref legal_targets, .. } if legal_targets.contains(&target)),
             "{choice:?}"
         );
-        step(&mut state, Action::ChooseTarget(target)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(target)).unwrap();
     }
     let offer = loop {
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets {
                 can_finish: true, ..
             } => {
-                step(&mut state, Action::FinishEffectSelection).unwrap();
+                issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
             }
             Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
-                step(&mut state, Action::Pass).unwrap();
+                issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             decision => break decision,
         }
@@ -1392,7 +1394,7 @@ fn resolved_retrace_offer_exports_after_reclamation_shuffles_the_discarded_land(
         "{offer:?}"
     );
     assert_eq!(state.objects.get(land).zone, Zone::Library);
-    step(
+    issue_and_step_for_test(
         &mut state,
         Action::ChooseOptionalCost(OptionalCostChoice::Decline),
     )
@@ -1499,18 +1501,18 @@ fn reckless_impulse_optional_cost_offer_exports_and_resumes() {
     assert_eq!(state.objects.get(robbery).card_def, id("Highway Robbery"));
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(impulse)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(impulse)).unwrap();
     pass_until_stack_empty(&mut state);
     assert_eq!(state.objects.get(robbery).zone, Zone::Exile);
     let permission_zone_change_count = state.objects.get(robbery).zone_change_count;
 
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(robbery)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
     let offer = loop {
         match advance_until_decision(&mut state) {
             Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
-                step(&mut state, Action::Pass).unwrap();
+                issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             decision => break decision,
         }
@@ -1656,8 +1658,8 @@ fn spell_copy_positions_export_and_restore() {
     pool[ManaColor::R.pool_index()] = 1;
     pool[ManaColor::G.pool_index()] = 1;
     pool[ManaColor::C.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(bolt)).unwrap();
-    step(
+    issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+    issue_and_step_for_test(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -1666,7 +1668,7 @@ fn spell_copy_positions_export_and_restore() {
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ));
-    step(&mut state, Action::CastSpell(weather)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(weather)).unwrap();
     let copies = |state: &crate::state::GameState| -> Vec<crate::ids::ObjectId> {
         state
             .objects
@@ -1687,7 +1689,9 @@ fn spell_copy_positions_export_and_restore() {
             break;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected decision while the copies resolve: {other:?}"),
         }
     }
@@ -1742,8 +1746,8 @@ fn live_and_damage_dealing_spell_copies_refuse_export() {
     let mut state = copy_game(&lists, &ALTERNATE_THREE);
     let bolt = hand_card(&state, PlayerId::P0, id("Lightning Bolt"));
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(bolt)).unwrap();
-    step(
+    issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+    issue_and_step_for_test(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -1774,7 +1778,9 @@ fn live_and_damage_dealing_spell_copies_refuse_export() {
     }
     while state.stack.iter().any(|row| copies.contains(&row.source)) {
         match advance_until_decision(&mut state) {
-            Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected decision while the copies resolve: {other:?}"),
         }
     }
@@ -1793,7 +1799,9 @@ fn live_and_damage_dealing_spell_copies_refuse_export() {
     }
     while !state.stack.is_empty() {
         match advance_until_decision(&mut state) {
-            Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected decision while the Bolt resolves: {other:?}"),
         }
     }
@@ -1862,8 +1870,8 @@ fn chain_lightning_copy_positions_refuse_export() {
         }
     }
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(chain)).unwrap();
-    step(
+    issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+    issue_and_step_for_test(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P0)),
     )
@@ -1886,20 +1894,20 @@ fn chain_lightning_copy_positions_refuse_export() {
     for copy_number in ["the first copy", "the second copy"] {
         let mut decision = advance_until_decision(&mut state);
         while matches!(decision, Decision::CastSpellOrPass { .. }) {
-            step(&mut state, Action::Pass).unwrap();
+            issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             decision = advance_until_decision(&mut state);
         }
         assert!(
             matches!(decision, Decision::ChooseSpellCopyPayment { player: PlayerId::P0, spell } if spell == parent),
             "{copy_number}: {decision:?}"
         );
-        step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
         let decision = advance_until_decision(&mut state);
         assert!(
             matches!(decision, Decision::ChooseEffectOption { .. }),
             "{copy_number}: {decision:?}"
         );
-        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
         let decision = advance_until_decision(&mut state);
         let Decision::ChooseSpellCopyRetarget { copy, .. } = decision else {
             panic!("{copy_number}: {decision:?}");
@@ -1913,7 +1921,7 @@ fn chain_lightning_copy_positions_refuse_export() {
             Some(parent)
         );
         refuses(&state, &format!("{copy_number}'s retarget choice"));
-        step(&mut state, Action::ChooseSpellCopyRetarget(false)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyRetarget(false)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -1954,8 +1962,8 @@ fn sage_token_positions_export_only_payloads_that_resume() {
     let bolt = hand_card(&state, PlayerId::P0, id("Lightning Bolt"));
     let sage = hand_card(&state, PlayerId::P0, id("Sage of the Skies"));
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(bolt)).unwrap();
-    step(
+    issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+    issue_and_step_for_test(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -1973,7 +1981,7 @@ fn sage_token_positions_export_only_payloads_that_resume() {
     );
     state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
-    step(&mut state, Action::CastSpell(sage)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(sage)).unwrap();
     // Pass until the copy has resolved into a token; P0 then has priority.
     loop {
         let decision = advance_until_decision(&mut state);
@@ -1995,7 +2003,9 @@ fn sage_token_positions_export_only_payloads_that_resume() {
             break;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected decision while the copy resolves: {other:?}"),
         }
     }
@@ -2047,8 +2057,8 @@ fn resume_check_refuses_play_that_halts() {
     let bolt = hand_card(&state, PlayerId::P0, id("Lightning Bolt"));
     let sage = hand_card(&state, PlayerId::P0, id("Sage of the Skies"));
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(bolt)).unwrap();
-    step(
+    issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+    issue_and_step_for_test(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -2056,7 +2066,7 @@ fn resume_check_refuses_play_that_halts() {
     pass_until_stack_empty(&mut state);
     state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
-    step(&mut state, Action::CastSpell(sage)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(sage)).unwrap();
     let token = loop {
         let decision = advance_until_decision(&mut state);
         if let Some(token) = state.players[0]
@@ -2068,7 +2078,9 @@ fn resume_check_refuses_play_that_halts() {
             break token;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected decision while the copy resolves: {other:?}"),
         }
     };

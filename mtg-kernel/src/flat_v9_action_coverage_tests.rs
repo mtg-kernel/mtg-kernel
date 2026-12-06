@@ -3870,8 +3870,8 @@ fn flat_v9_rebuild_keeps_renumbered_spell_copy_records() {
     let mut state = ready_v1(actor);
     let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
     add_mana_v1(&mut state, actor, &[(ManaColor::R, 1)]);
-    engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
-    engine::step(
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+    engine::issue_and_step_for_test(
         &mut state,
         Action::ChooseTarget(Target::Player(actor.opponent())),
     )
@@ -3901,7 +3901,7 @@ fn flat_v9_rebuild_keeps_renumbered_spell_copy_records() {
                     engine::advance_until_decision(&mut state),
                     Decision::CastSpellOrPass { .. }
                 ));
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             engine::advance_until_decision(&mut state);
             assert!(!state.stack.iter().any(|item| item.source == second));
