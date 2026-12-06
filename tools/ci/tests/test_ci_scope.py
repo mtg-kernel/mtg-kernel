@@ -247,7 +247,10 @@ FULL_PR = {(job, "pr") for job in RUST_SET | PYTHON_SET}
 NAMES_VIEWER_PATHS = {".github/workflows/viewer.yml", ".github/workflows/ci.yml", "tools/ci/ci_scope.py",
                       "tools/ci/tests/test_ci_scope.py", "tools/ci/tests/test_draft_light.py",
                       "python/tools/limited_call_session_v8.py", "python/tools/limited_end_turn_session_v9.py",
-                      "python/tools/limited_genesis_wave_session_v10.py"}
+                      "python/tools/limited_genesis_wave_session_v10.py",
+                      # The Pages builder: it reads viewer/ (demo-release.json, public/demo, the npm build, dist)
+                      # and only viewer.yml's verify and publish jobs run it (test_the_pages_builder_runs_only_...).
+                      "web/engine/assemble_pages.py"}
 
 
 def relevant(path):
@@ -623,6 +626,22 @@ class ViewerScopeTests(unittest.TestCase):
         verify = dict(zip(jobs[1::2], jobs[2::2]))["verify"]
         self.assertNotRegex(verify, r"(?m)^    if:")
         self.assertEqual(re.findall(r"(?m)^        if: (.*)$", verify), ["always()"])
+
+    def test_the_pages_builder_runs_only_in_the_viewer_workflow(self):
+        # web/engine/assemble_pages.py reads files under viewer/, so it is pinned below. A change to any of them
+        # still runs it: viewer.yml's verify job runs it on every pull request (no job condition, see above) and
+        # triggers on every website path (test_the_viewer_workflow_runs_on_every_website_path). No ci.yml job
+        # runs it, so the viewer scope scheduling no ci.yml job loses nothing.
+        text = VIEWER_WORKFLOW.read_text(encoding="utf-8")
+        jobs = re.split(r"^  ([a-z][a-z-]*):\n", text[text.index("\njobs:\n"):], flags=re.MULTILINE)
+        jobs = dict(zip(jobs[1::2], jobs[2::2]))
+        command = "python3 web/engine/assemble_pages.py"
+        self.assertIn(command, jobs["verify"])
+        self.assertIn(command, jobs["publish"])
+        self.assertNotIn("assemble_pages", WORKFLOW.read_text(encoding="utf-8"))
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event):
+                self.assertTrue(any(f.fullmatch("web/engine/assemble_pages.py") for f in viewer_workflow_paths(event)))
 
     def test_only_pinned_files_name_a_path_under_viewer(self):
         import subprocess
