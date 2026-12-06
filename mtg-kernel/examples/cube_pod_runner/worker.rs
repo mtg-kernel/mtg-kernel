@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::Fallible;
@@ -251,14 +251,20 @@ pub(super) struct AttemptWorker {
     /// again.
     retired: bool,
     /// Where the destructor sends the process to reap and the directory to
-    /// remove: the detached sweeper's queue (`run_sweeper`), or `None` if it
-    /// could not start.
-    sweep: Option<Sender<Leftover>>,
+    /// remove: the detached sweeper's queue (`run_sweeper`).
+    sweep: Sender<Leftover>,
 }
 
 impl AttemptWorker {
     pub(super) fn launch(limit: Duration, mut command: Command, flag: &str) -> io::Result<Self> {
-        let sweep = sweeper();
+        // No worker starts without a running sweeper, and its root is created
+        // only after the sweeper has started (Astra on 3b759696a).
+        let sweep = sweeper().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("starting the attempt worker sweeper failed: {error}"),
+            )
+        })?;
         let directory = loop {
             let index = NEXT_WORKER.fetch_add(1, Ordering::Relaxed);
             let candidate =
@@ -289,7 +295,7 @@ impl AttemptWorker {
             Ok(child) => child,
             Err(error) => {
                 sweep_later(
-                    sweep.as_ref(),
+                    &sweep,
                     Leftover {
                         child: None,
                         directory,
@@ -315,7 +321,7 @@ impl AttemptWorker {
         if let Err(error) = started {
             let retired = retire_process(&mut child);
             sweep_later(
-                sweep.as_ref(),
+                &sweep,
                 Leftover {
                     child: Some(child),
                     directory,
@@ -456,14 +462,13 @@ impl AttemptWorker {
                     Err(RecvTimeoutError::Timeout) => {}
                 }
             }
-            // Only strictly increasing progress renews the watchdog: a count
-            // that falls back is no progress (lead ruling, 12-06 14:55Z).
-            let count = read_progress(&live, id)
-                .filter(|count| *count > last_count)
-                .unwrap_or(last_count);
-            let Some(next_seen_at) =
-                check_watchdog(&last_count, &count, seen_at, Instant::now(), limit)
-            else {
+            let Some((count, next_seen_at)) = renew(
+                last_count,
+                read_progress(&live, id),
+                seen_at,
+                Instant::now(),
+                limit,
+            ) else {
                 return Ok(stalled(last_count));
             };
             seen_at = next_seen_at;
@@ -486,8 +491,26 @@ impl Drop for AttemptWorker {
             let _ = retire_process(child);
         }
         let directory = std::mem::take(&mut self.directory);
-        sweep_later(self.sweep.as_ref(), Leftover { child, directory });
+        sweep_later(&self.sweep, Leftover { child, directory });
     }
+}
+
+/// The watchdog's check of a heartbeat `sample` at `now`. Only a count above
+/// `last_count` renews it, so a count that falls back or repeats is no
+/// progress (lead ruling, 12-06 14:55Z). Gives the count and the time of the
+/// last renewal, or `None` once one period has passed since `seen_at`
+/// without one.
+fn renew(
+    last_count: u64,
+    sample: Option<u64>,
+    seen_at: Instant,
+    now: Instant,
+    limit: Duration,
+) -> Option<(u64, Instant)> {
+    let count = sample
+        .filter(|count| *count > last_count)
+        .unwrap_or(last_count);
+    check_watchdog(&last_count, &count, seen_at, now, limit).map(|seen_at| (count, seen_at))
 }
 
 /// Receives from `receiver` until `deadline`. A message counts only if it was
@@ -516,70 +539,113 @@ struct Leftover {
 /// The detached sweeper's queue (`run_sweeper`). It reaps the processes and
 /// removes the directories of dropped workers and failed launches, so no
 /// cleanup, reaping included, runs inside a startup or game deadline (lead
-/// rulings, 12-06 14:55Z and 15:06Z). The first launch starts it; `None` if
-/// its thread could not start, and those leftovers then stay.
-static SWEEPER: OnceLock<Option<Sender<Leftover>>> = OnceLock::new();
+/// rulings, 12-06 14:55Z and 15:06Z). The first launch starts it. A start
+/// that fails is not cached: that launch fails, and the next one tries again
+/// (Astra on 3b759696a).
+static SWEEPER: Mutex<Option<Sender<Leftover>>> = Mutex::new(None);
 
-/// How often the sweeper retries a leftover it could not finish (a killed
-/// process still exiting, or a file it still holds), and for how many tries.
+/// How long after a try the sweeper retries a leftover it could not finish (a
+/// killed process still exiting, or a file it still holds), and how long it
+/// keeps trying to remove a directory. A process is kept until its exit is
+/// confirmed, however long that takes.
 const SWEEP_RETRY: Duration = Duration::from_secs(1);
-const SWEEP_TRIES: u32 = 300;
+const SWEEP_PATIENCE: Duration = Duration::from_secs(300);
 
-fn sweeper() -> Option<Sender<Leftover>> {
-    SWEEPER
-        .get_or_init(|| {
-            let (queue, leftovers) = mpsc::channel();
-            std::thread::Builder::new()
-                .name("attempt-worker-sweeper".to_owned())
-                .spawn(move || run_sweeper(leftovers))
-                .ok()
-                .map(|_| queue)
-        })
-        .clone()
+/// The sweeper's queue, starting the sweeper if it is not running.
+fn sweeper() -> io::Result<Sender<Leftover>> {
+    let mut running = SWEEPER.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(queue) = running.as_ref() {
+        return Ok(queue.clone());
+    }
+    let (queue, leftovers) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("attempt-worker-sweeper".to_owned())
+        .spawn(move || run_sweeper(leftovers))?;
+    *running = Some(queue.clone());
+    Ok(queue)
 }
 
 /// Queues `leftover` for the sweeper; no I/O and no wait.
-fn sweep_later(sweep: Option<&Sender<Leftover>>, leftover: Leftover) {
-    if let Some(sweep) = sweep {
-        let _ = sweep.send(leftover);
-    }
+fn sweep_later(sweep: &Sender<Leftover>, leftover: Leftover) {
+    let _ = sweep.send(leftover);
 }
 
-/// The sweeper thread. It finishes each queued leftover, retrying an
-/// unfinished one every `SWEEP_RETRY`, `SWEEP_TRIES` times at most, and
-/// blocks only while nothing is pending.
+/// A queued leftover and its schedule.
+struct Pending {
+    leftover: Leftover,
+    queued_at: Instant,
+    /// When it is next tried. Each leftover keeps its own schedule, so a
+    /// burst of new arrivals never counts as tries of the others.
+    due: Instant,
+}
+
+/// The sweeper thread. It tries each queued leftover when it arrives and
+/// then every `SWEEP_RETRY` until it is finished, and blocks only while
+/// nothing is pending.
 fn run_sweeper(leftovers: Receiver<Leftover>) {
-    let mut pending: Vec<(Leftover, u32)> = Vec::new();
+    let mut pending: Vec<Pending> = Vec::new();
     loop {
-        let next = if pending.is_empty() {
-            leftovers.recv().map_err(|_| RecvTimeoutError::Disconnected)
-        } else {
-            leftovers.recv_timeout(SWEEP_RETRY)
+        let next = match pending.iter().map(|item| item.due).min() {
+            None => leftovers.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(due) => leftovers.recv_timeout(due.saturating_duration_since(Instant::now())),
         };
+        let now = Instant::now();
         match next {
-            Ok(leftover) => pending.push((leftover, 0)),
+            Ok(leftover) => pending.push(Pending {
+                leftover,
+                queued_at: now,
+                due: now,
+            }),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        pending.retain_mut(|(leftover, tries)| {
-            *tries += 1;
-            !sweep_one(leftover) && *tries < SWEEP_TRIES
-        });
+        sweep_due(&mut pending, now);
     }
 }
 
+/// Tries each leftover that is due at `now` and reschedules any it could not
+/// finish, `SWEEP_RETRY` later. A leftover that is not yet due is left alone.
+/// A process is never given up before its exit is confirmed. A directory that
+/// still cannot be removed `SWEEP_PATIENCE` after it was queued is given up.
+fn sweep_due(pending: &mut Vec<Pending>, now: Instant) {
+    pending.retain_mut(|item| {
+        if item.due > now {
+            return true;
+        }
+        if sweep_one(&mut item.leftover) {
+            return false;
+        }
+        if item.leftover.child.is_none() && now >= item.queued_at + SWEEP_PATIENCE {
+            return false;
+        }
+        item.due = now + SWEEP_RETRY;
+        true
+    });
+}
+
 /// Reaps the leftover's process, then removes its directory: true once both
-/// are done. Removal deletes entries without reading or writing any of them,
-/// so a FIFO among them cannot block it, and it never follows a symlink.
+/// are done. The process handle is kept until its exit is confirmed: a
+/// process still running, or one whose status cannot be read, is tried
+/// again. The directory is done once it is removed or confirmed missing; a
+/// removal or an inspection that fails otherwise is tried again. Removal
+/// deletes entries without reading or writing any of them, so a FIFO among
+/// them cannot block it, and it never follows a symlink.
 fn sweep_one(leftover: &mut Leftover) -> bool {
     if let Some(child) = leftover.child.as_mut() {
-        if let Ok(None) = child.try_wait() {
+        if !matches!(child.try_wait(), Ok(Some(_))) {
             return false;
         }
         leftover.child = None;
     }
-    std::fs::remove_dir_all(&leftover.directory).is_ok()
-        || std::fs::symlink_metadata(&leftover.directory).is_err()
+    let missing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    match std::fs::remove_dir_all(&leftover.directory) {
+        Ok(()) => true,
+        Err(error) if missing(&error) => true,
+        Err(_) => matches!(
+            std::fs::symlink_metadata(&leftover.directory),
+            Err(error) if missing(&error)
+        ),
+    }
 }
 
 /// The largest heartbeat file read, in bytes. The longest valid sample, two
@@ -1427,45 +1493,43 @@ for line in sys.stdin:
         }
     }
 
-    /// A worker that takes its request and then, for two minutes, alternates
-    /// its heartbeat between counts 5 and 4 every 100 ms, never answering.
-    fn oscillating_heartbeat() -> Command {
-        let mut command = python();
-        command.args([
-            "-u",
-            "-c",
-            "import json, os, pathlib, sys, time\nheartbeat = pathlib.Path(sys.argv[2]).with_suffix('.live')\ntemporary = heartbeat.with_suffix('.tmp')\nrequest = json.loads(sys.stdin.readline())\nfor step in range(1200):\n    temporary.write_text(str(request['id']) + ' ' + str(5 - step % 2), encoding='ascii')\n    os.replace(temporary, heartbeat)\n    time.sleep(0.1)\n",
-        ]);
-        command
-    }
-
     /// The lead's ruling of 12-06 14:55Z (Astra's advisory on eeb96ae0f):
-    /// only strictly increasing progress renews the watchdog. A count that
-    /// alternates between 5 and 4 stops renewing it once 5 has been seen, so
-    /// the watchdog ends the game within two periods. On eeb96ae0f every
-    /// change renewed it, so the game ran until the worker stopped writing,
-    /// past the test's 60 s guard.
+    /// only strictly increasing progress renews the watchdog. The check is
+    /// driven directly with a 5, 4, 5 sequence and a 1 s period, so the test
+    /// does not depend on which counts a poll happens to see (Astra on
+    /// 3b759696a). The first 5 renews the watchdog, the 4 and the second 5 do
+    /// not, so it expires one period after the first 5. On eeb96ae0f every
+    /// change renewed it, so it was still live then.
     #[test]
     fn oscillating_progress_does_not_renew_the_watchdog() {
         let limit = Duration::from_secs(1);
-        let (done, outcome) = mpsc::channel();
-        std::thread::spawn(move || {
-            let pilot = SupervisedUniformPilot {
-                typed: false,
-                limit,
-                worker_command: Some(oscillating_heartbeat),
-            };
-            let deck = canonical_deck(&[0; 40]);
-            let started = Instant::now();
-            let outcome = pilot.play(&spec_for(&deck), &GameCaps::default());
-            let _ = done.send((outcome, started.elapsed()));
-        });
-        let (outcome, elapsed) = outcome
-            .recv_timeout(Duration::from_secs(60))
-            .expect("oscillating progress held the watchdog off");
-        assert!(is_watchdog_end(&outcome.end), "{outcome:?}");
-        assert!(matches!(outcome.decisions, 4 | 5), "{outcome:?}");
-        assert!(elapsed <= 2 * limit + BOUND_SLACK, "{elapsed:?}");
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        assert_eq!(
+            renew(0, Some(5), start, at(100), limit),
+            Some((5, at(100))),
+            "a rise renews it"
+        );
+        assert_eq!(
+            renew(5, Some(4), at(100), at(600), limit),
+            Some((5, at(100))),
+            "a fall does not"
+        );
+        assert_eq!(
+            renew(5, Some(5), at(100), at(1_050), limit),
+            Some((5, at(100))),
+            "a repeat does not"
+        );
+        assert_eq!(
+            renew(5, Some(5), at(100), at(1_200), limit),
+            None,
+            "so it expires a period after the last rise"
+        );
+        assert_eq!(
+            renew(5, Some(6), at(100), at(1_050), limit),
+            Some((6, at(1_050))),
+            "a new high renews it"
+        );
     }
 
     /// The lead's ruling of 12-06 14:55Z (Astra on eeb96ae0f, class B): a
@@ -1556,14 +1620,18 @@ for line in sys.stdin:
     /// unreaped, and its directory go to the sweeper's queue; nothing is
     /// reaped or removed on the dropping thread. faad1a75d's destructor wrote
     /// failed retirements to stderr and removed the directory itself, and
-    /// 3195fcbfa's reaped the process inline. The worker gets a queue of its
-    /// own here, so no other test's sweeping can race this one; the directory
-    /// is the one its launch created.
+    /// 3195fcbfa's reaped the process inline and passed on only the
+    /// directory. The check is on the handle the sweeper receives, not on a
+    /// pid, which outlives a reap (Astra on 3b759696a). That the destructor
+    /// makes one look and one kill and no wait is `retire_process`'s, shown
+    /// with a stand-in in `retirement_is_typed_and_bounded`. The worker gets a
+    /// queue of its own here, so no other test's sweeping can race this one;
+    /// the directory is the one its launch created.
     #[test]
     fn dropping_an_unretired_worker_only_kills_it() {
         let mut worker = AttemptWorker::launch(Duration::from_secs(30), sleeper(), FLAG).unwrap();
         let (queue, swept) = mpsc::channel();
-        worker.sweep = Some(queue);
+        worker.sweep = queue;
         let (pid, directory) = (worker.pid(), worker.directory.clone());
         drop(worker);
         let mut leftover = swept
@@ -1574,11 +1642,10 @@ for line in sys.stdin:
             directory.exists(),
             "the destructor removed the directory itself"
         );
-        let child = leftover
-            .child
-            .as_ref()
-            .expect("the destructor hands its process to the sweeper, unreaped");
-        assert_eq!(child.id(), pid);
+        assert!(
+            leftover.child.is_some(),
+            "the destructor reaped the process instead of handing it to the sweeper"
+        );
         // The sweeper's part: reap the killed process, then remove the
         // directory. A worker the destructor had not killed would never
         // finish here (it sleeps for ten minutes).
@@ -1592,5 +1659,108 @@ for line in sys.stdin:
         }
         assert!(!process_alive(pid));
         assert!(!directory.exists());
+    }
+
+    /// Astra on 3b759696a (class B): each leftover keeps its own schedule by
+    /// elapsed time. However often the sweeper runs, as it does on every new
+    /// arrival, a leftover that is not yet due is left alone. On 3b759696a
+    /// every arrival counted as a try of every pending leftover.
+    #[test]
+    fn the_sweeper_tries_each_leftover_on_its_own_schedule() {
+        let directory = fresh_directory("cube-sweep-schedule");
+        let start = Instant::now();
+        let mut pending = vec![Pending {
+            leftover: Leftover {
+                child: None,
+                directory: directory.clone(),
+            },
+            queued_at: start,
+            due: start + SWEEP_RETRY,
+        }];
+        for _ in 0..1_000 {
+            sweep_due(&mut pending, start);
+        }
+        assert_eq!(pending.len(), 1, "a leftover not yet due was dropped");
+        assert!(directory.exists(), "a leftover not yet due was tried");
+        sweep_due(&mut pending, start + SWEEP_RETRY);
+        assert!(pending.is_empty());
+        assert!(!directory.exists());
+    }
+
+    /// Astra on 3b759696a (class B): a process is kept until its exit is
+    /// confirmed, long past the time a directory alone would be given up,
+    /// and its directory waits for that exit. On 3b759696a a leftover was
+    /// dropped after a count of tries, child and all.
+    #[test]
+    fn the_sweeper_keeps_a_process_until_its_exit_is_confirmed() {
+        let directory = fresh_directory("cube-sweep-process");
+        let child = sleeper().spawn().unwrap();
+        let pid = child.id();
+        let start = Instant::now();
+        let mut pending = vec![Pending {
+            leftover: Leftover {
+                child: Some(child),
+                directory: directory.clone(),
+            },
+            queued_at: start,
+            due: start,
+        }];
+        let mut now = start + SWEEP_PATIENCE + SWEEP_RETRY;
+        sweep_due(&mut pending, now);
+        assert_eq!(pending.len(), 1, "a running process was given up");
+        assert!(pending[0].leftover.child.is_some());
+        assert!(directory.exists(), "the directory went before the exit");
+        pending[0].leftover.child.as_mut().unwrap().kill().unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !pending.is_empty() {
+            assert!(
+                Instant::now() < until,
+                "the killed process was never reaped"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+            now += SWEEP_RETRY;
+            sweep_due(&mut pending, now);
+        }
+        assert!(!process_alive(pid));
+        assert!(!directory.exists());
+    }
+
+    /// Astra on 3b759696a (class B): a leftover's directory is done only once
+    /// it is removed or confirmed missing; a directory that is still there is
+    /// tried again. Windows also checks a directory that cannot be removed
+    /// yet, because a file in it is held open. An inspection that fails for
+    /// another reason cannot be caused here; `sweep_one` retries it, where
+    /// 3b759696a counted any inspection error as removal.
+    #[test]
+    fn a_leftover_is_done_only_once_its_directory_is_gone() {
+        let directory = fresh_directory("cube-sweep-directory");
+        std::fs::write(directory.join("progress.live"), "0 1").unwrap();
+        let mut leftover = Leftover {
+            child: None,
+            directory: directory.clone(),
+        };
+        assert!(sweep_one(&mut leftover), "a directory it removes");
+        assert!(!directory.exists());
+        assert!(sweep_one(&mut leftover), "a directory already missing");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held_directory = fresh_directory("cube-sweep-held");
+            let held = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .open(held_directory.join("held"))
+                .unwrap();
+            let mut leftover = Leftover {
+                child: None,
+                directory: held_directory.clone(),
+            };
+            assert!(!sweep_one(&mut leftover), "a directory still there");
+            assert!(held_directory.exists());
+            drop(held);
+            assert!(sweep_one(&mut leftover));
+            assert!(!held_directory.exists());
+        }
     }
 }
