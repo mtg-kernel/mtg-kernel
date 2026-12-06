@@ -179,6 +179,7 @@ fn publish_fixture_cast(state: &mut mtg_kernel::state::GameState) {
     state
         .engine
         .event_history
-        .push(CommittedEvent::PublishedCastIdentityV1 { receipt });
-    state.engine.event_history.push(cast);
+        .push(CommittedEvent::PublishedCastIdentityV1 { receipt })
+        .unwrap();
+    state.engine.event_history.push(cast).unwrap();
 }
