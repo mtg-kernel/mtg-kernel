@@ -196,6 +196,48 @@ fn check_lead_signature(entry: &Value, line_field: &str, manifest_dir: &Path) ->
     Ok(())
 }
 
+/// Refinement 4: the fixed note name of hashed manifest entry `seq`, beside the
+/// manifest.
+pub(super) fn fixed_note_path(seq: u64) -> String {
+    format!("entry-{seq}.note.md")
+}
+
+/// Refinement 4: this run's own host identity never reaches hashed bytes. Hashed
+/// text, meaning every manifest entry field (signature lines included) and every
+/// note an entry binds by digest, must not contain the authorized host's name or
+/// this machine's, compared case-insensitively. Author text may name other hosts:
+/// it is constant content that does not vary with where a job runs.
+pub(super) fn refuse_host_text(admitted: &Admitted, hosts: &[&str]) -> ResultBox<()> {
+    let needles: Vec<String> = hosts
+        .iter()
+        .filter(|host| !host.trim().is_empty())
+        .map(|host| host.to_ascii_lowercase())
+        .collect();
+    let names_host = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        needles.iter().any(|needle| text.contains(needle.as_str()))
+    };
+    for entry in &admitted.entries {
+        let seq = &entry["seq"];
+        if names_host(&entry.to_string()) {
+            return Err(format!(
+                "manifest entry {seq} names this run's host; host identity never enters hashed bytes"
+            )
+            .into());
+        }
+        if let (Some(note), Some(_)) = (entry["note_path"].as_str(), entry.get("note_sha256")) {
+            let path = admitted.manifest_dir.join(note);
+            if path.try_exists()? && names_host(&String::from_utf8_lossy(&fs::read(&path)?)) {
+                return Err(format!(
+                    "the note entry {seq} binds names this run's host; host identity never enters hashed bytes"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn training_entry<'a>(entries: &'a [Value], run: &str) -> ResultBox<Option<&'a Value>> {
     let run_id = format!("{M5_NAMESPACE}/{run}");
     unique(entries, "training_run", |e| e["run_id"] == run_id.as_str())
@@ -284,6 +326,20 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
         return Err(
             "an M5 resume entry carries no host or free text; its signed host sidecar does".into(),
         );
+    }
+    // Refinement 4: a hashed entry names its signed note only by the fixed
+    // per-entry name, so no free file name enters the pinned bytes.
+    for entry in &entries {
+        if let Some(note) = entry.get("note_path") {
+            let seq = entry["seq"].as_u64().ok_or("manifest entry has no seq")?;
+            if note.as_str() != Some(fixed_note_path(seq).as_str()) {
+                return Err(format!(
+                    "manifest entry {seq} must name its note {}",
+                    fixed_note_path(seq)
+                )
+                .into());
+            }
+        }
     }
     Ok(Admitted {
         tables,
@@ -621,6 +677,15 @@ pub(super) fn config(
     open_intent: OpenIntent,
 ) -> ResultBox<RunConfig> {
     let (_, lineage) = m5_run_phase(run).ok_or("invalid M5 run id")?;
+    // Refinement 4, before anything is written and before any receipt.
+    let authorized = authorized_host(&args.root, lineage)?;
+    refuse_host_text(
+        admitted,
+        &[
+            admitted.machine_host.as_str(),
+            authorized.as_deref().unwrap_or(""),
+        ],
+    )?;
     let (pin, pilot_config_sha256) = p1(inputs, admitted)?;
     let baseline = census(inputs, admitted)?;
     let (sizing, initial_state, initial_checkpoint) = lineage_plan(admitted, lineage)?;
@@ -928,6 +993,7 @@ fn smoke(
     {
         return Err("the smoke takes no pilot, census, checkpoint or resume".into());
     }
+    refuse_host_text(&admitted, &[admitted.machine_host.as_str()])?;
     let mut cfg = RunConfig::m4_smoke(args.root.join(&args.run), args.run.as_str());
     cfg.workers = args.threads;
     cfg.runtime_host = Some(admitted.machine_host.clone());

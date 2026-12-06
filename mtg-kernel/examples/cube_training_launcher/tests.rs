@@ -1522,7 +1522,7 @@ fn m5_smoke_weights_never_seed_an_m5_restart_lineage() {
     // or its trained final checkpoint, cannot seed lineage 2.
     let note = write_pin(
         &root.0,
-        "RESTART-NOTE-2.md",
+        "entry-6.note.md",
         b"Restart lineage 2.\n\nResearch lead, fixture restart\n",
     );
     for (name, needle) in [
@@ -1550,7 +1550,7 @@ fn m5_smoke_weights_never_seed_an_m5_restart_lineage() {
             6,
             "restart",
             json!({"lineage":2,"signature_line":"Research lead, fixture restart",
-                "note_path":"RESTART-NOTE-2.md","note_sha256":note["sha256"],
+                "note_path":"entry-6.note.md","note_sha256":note["sha256"],
                 "initial_state_sha256":state,"initial_checkpoint_sha256":checkpoint_pin["sha256"]}),
         );
         m5_use_manifest(&root.0, &mut restart, &manifest);
@@ -1695,12 +1695,12 @@ fn m5_restart_and_sign_off_lines_must_match_their_signed_note() {
     let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
     let note = write_pin(
         &root.0,
-        "RESTART-NOTE.md",
+        "entry-6.note.md",
         b"Restart lineage 2.\n\nResearch lead, fixture restart\n",
     );
     let restart_with = |fields: Value| {
         let mut entry = json!({"lineage":2,"signature_line":"Research lead, fixture restart",
-            "note_path":"RESTART-NOTE.md","note_sha256":note["sha256"],"initial_state_sha256":state});
+            "note_path":"entry-6.note.md","note_sha256":note["sha256"],"initial_state_sha256":state});
         for (key, value) in fields.as_object().unwrap() {
             entry[key] = value.clone();
         }
@@ -1800,11 +1800,11 @@ fn m5_q8_flags_must_be_typed_and_match_the_evidence_and_marks() {
         .contains("lead_authorization"));
     let note = write_pin(
         &root.0,
-        "Q8-NOTE.md",
+        "entry-5.note.md",
         b"Q8 launch decision.\nResearch lead, proceed with the signed Q8 values\n",
     );
     let signed = json!({"lead_authorization":"Research lead, proceed with the signed Q8 values",
-        "note_path":"Q8-NOTE.md","note_sha256":note["sha256"]});
+        "note_path":"entry-5.note.md","note_sha256":note["sha256"]});
     assert_eq!(error_for(flagged, signed), None);
     // An undefined spread must carry the sign-off flag.
     let mut undefined = q8.clone();
@@ -1828,13 +1828,13 @@ fn m5_signature_fragments_and_pending_lines_never_authorize() {
     let (_, spec) = m5_fixture(&root.0);
     let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
     let error_for = |line: &str, note: &[u8]| {
-        let note = write_pin(&root.0, "SIGNER-NOTE.md", note);
+        let note = write_pin(&root.0, "entry-6.note.md", note);
         let mut manifest = m5_manifest(&spec, json!({}), &state);
         append_entry(
             &mut manifest,
             6,
             "restart",
-            json!({"lineage":2,"signature_line":line,"note_path":"SIGNER-NOTE.md",
+            json!({"lineage":2,"signature_line":line,"note_path":"entry-6.note.md",
                 "note_sha256":note["sha256"],"initial_state_sha256":state}),
         );
         let mut restart = spec.clone();
@@ -1883,12 +1883,12 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
     let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
     let note = write_pin(
         &root.0,
-        "RESTART-NOTE-3.md",
+        "entry-6.note.md",
         b"Research lead, fixture restart\n",
     );
     let admitted_for = |extra: Value| {
         let mut entry = json!({"lineage":2,"signature_line":"Research lead, fixture restart",
-            "note_path":"RESTART-NOTE-3.md","note_sha256":note["sha256"],
+            "note_path":"entry-6.note.md","note_sha256":note["sha256"],
             "initial_state_sha256":state});
         for (key, value) in extra.as_object().unwrap() {
             entry[key] = value.clone();
@@ -1926,7 +1926,7 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
     // included, so no host enters a pinned pre-run entry.
     let machine = m5::machine_host().unwrap();
     let mut entry = json!({"signature_line":"Research lead, fixture restart",
-        "note_path":"RESTART-NOTE-3.md","note_sha256":note["sha256"],
+        "note_path":"entry-6.note.md","note_sha256":note["sha256"],
         "initial_state_sha256":state,"host":machine});
     for lineage in [1, 2] {
         entry["lineage"] = json!(lineage);
@@ -2095,7 +2095,7 @@ fn m5_shakedown_checkpoint_zero_never_seeds_an_m5_lineage() {
     let state = stored["state_sha256"].as_str().unwrap().to_owned();
     let note = write_pin(
         &root.0,
-        "RESTART-NOTE-D8.md",
+        "entry-6.note.md",
         b"Research lead, fixture restart\n",
     );
     let mut manifest = m5_manifest(
@@ -2108,7 +2108,7 @@ fn m5_shakedown_checkpoint_zero_never_seeds_an_m5_lineage() {
         6,
         "restart",
         json!({"lineage":2,"signature_line":"Research lead, fixture restart",
-            "note_path":"RESTART-NOTE-D8.md","note_sha256":note["sha256"],
+            "note_path":"entry-6.note.md","note_sha256":note["sha256"],
             "initial_state_sha256":state,"initial_checkpoint_sha256":checkpoint_pin["sha256"]}),
     );
     let mut restart = spec.clone();
@@ -2128,13 +2128,13 @@ fn m5_pending_is_refused_only_as_a_whole_word() {
     let (_, spec) = m5_fixture(&root.0);
     let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
     let error_for = |line: &str| {
-        let note = write_pin(&root.0, "WORD-NOTE.md", format!("{line}\n").as_bytes());
+        let note = write_pin(&root.0, "entry-6.note.md", format!("{line}\n").as_bytes());
         let mut manifest = m5_manifest(&spec, json!({}), &state);
         append_entry(
             &mut manifest,
             6,
             "restart",
-            json!({"lineage":2,"signature_line":line,"note_path":"WORD-NOTE.md",
+            json!({"lineage":2,"signature_line":line,"note_path":"entry-6.note.md",
                 "note_sha256":note["sha256"],"initial_state_sha256":state}),
         );
         let mut restart = spec.clone();
@@ -2501,4 +2501,76 @@ fn m5_resume_receipts_through_admission_on_two_hosts_match() {
     }
     m5::TEST_MACHINE_HOST.with(|machine| *machine.borrow_mut() = None);
     assert_eq!(results[0], results[1]);
+}
+
+#[test]
+fn m5_hashed_text_never_names_this_runs_host() {
+    // Refinement 4: entry fields, signature lines and digest-bound notes must not
+    // name this machine or the authorized host; other host names are author text.
+    m5::TEST_MACHINE_HOST.with(|host| *host.borrow_mut() = Some("host-q7".to_owned()));
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let config_error = |line: &str, note_text: &str, note_path: &str| -> Option<String> {
+        let note = write_pin(&root.0, "entry-6.note.md", note_text.as_bytes());
+        let mut manifest = m5_manifest(&spec, json!({}), &state);
+        append_entry(
+            &mut manifest,
+            6,
+            "restart",
+            json!({"lineage":2,"signature_line":line,"note_path":note_path,
+                "note_sha256":note["sha256"],"initial_state_sha256":state}),
+        );
+        let mut restart = spec.clone();
+        m5_use_manifest(&root.0, &mut restart, &manifest);
+        let inputs: m5::M5Inputs = serde_json::from_value(restart).unwrap();
+        let admitted = match m5::admit(&inputs) {
+            Ok(admitted) => admitted,
+            Err(error) => return Some(error.to_string()),
+        };
+        m5::config(
+            &m5_args(&root.0, "m5-prepare", "b2"),
+            &inputs,
+            &admitted,
+            "b2",
+            OpenIntent::PrepareFresh,
+        )
+        .err()
+        .map(|error| error.to_string())
+    };
+    // A signature line naming this machine, in any case, is refused.
+    let line = "Research lead, restart on HOST-Q7";
+    let error = config_error(line, &format!("{line}\n"), "entry-6.note.md").unwrap();
+    assert!(error.contains("names this run's host"), "{error}");
+    // So is a bound note naming it, even when the line does not.
+    let line = "Research lead, fixture restart";
+    let error = config_error(
+        line,
+        &format!("Moved from host-q7.\n{line}\n"),
+        "entry-6.note.md",
+    )
+    .unwrap();
+    assert!(error.contains("names this run's host"), "{error}");
+    // Other host names in author text are accepted.
+    let line = "Research lead, restart after node-z failed";
+    assert_eq!(
+        config_error(
+            line,
+            &format!("node-z lost power.\n{line}\n"),
+            "entry-6.note.md"
+        ),
+        None
+    );
+    // A note under a free file name is refused.
+    let error = config_error(line, &format!("{line}\n"), "restart-notes.md").unwrap();
+    assert!(error.contains("must name its note"), "{error}");
+    // The authorized host's name is refused as well.
+    assert_eq!(
+        m5::record_prepare_host(&root.0, 2, "host-r9").unwrap(),
+        "host-r9"
+    );
+    let line = "Research lead, restart on host-r9";
+    let error = config_error(line, &format!("{line}\n"), "entry-6.note.md").unwrap();
+    assert!(error.contains("names this run's host"), "{error}");
+    m5::TEST_MACHINE_HOST.with(|host| *host.borrow_mut() = None);
 }
