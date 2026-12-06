@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use super::Fallible;
@@ -70,18 +70,22 @@ impl Reply {
 
 /// The worker side's request lines. The supervisor owns the other end of
 /// stdin: its exit must also stop a child whose game driver is stuck in an
-/// engine call, so end of input exits this process.
-pub(super) fn stdin_lines() -> Receiver<io::Result<String>> {
+/// engine call, so end of input exits this process. A failed thread spawn is
+/// an error, not a panic.
+pub(super) fn stdin_lines() -> Fallible<Receiver<io::Result<String>>> {
     let (input, requests) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        for line in io::stdin().lock().lines() {
-            if input.send(line).is_err() {
-                return;
+    std::thread::Builder::new()
+        .name("attempt-worker-stdin".to_owned())
+        .spawn(move || {
+            for line in io::stdin().lock().lines() {
+                if input.send(line).is_err() {
+                    return;
+                }
             }
-        }
-        std::process::exit(0);
-    });
-    requests
+            std::process::exit(0);
+        })
+        .map_err(|error| format!("starting the worker's input thread failed: {error}"))?;
+    Ok(requests)
 }
 
 /// Plays each attempt request in `requests` with `pilot`, answering with one
@@ -163,7 +167,7 @@ pub(super) fn run_worker(path: PathBuf, interval: Duration, typed: bool) -> Fall
             &path,
             interval,
             pilot,
-            stdin_lines(),
+            stdin_lines()?,
             &mut io::stdout().lock(),
         )
     })
@@ -176,8 +180,9 @@ pub(super) fn run_worker(path: PathBuf, interval: Duration, typed: bool) -> Fall
 /// passed on, even when it parses, but as end of output. A failed read is end
 /// of output too. The supervisor classifies either, and an undecodable line,
 /// by whether the worker exits (`worker_failed_by`). The reader stops at its
-/// first error.
-fn forward_frames(output: impl io::Read, send: mpsc::Sender<io::Result<String>>) {
+/// first error. It runs on its own thread, which the supervisor never joins:
+/// a read that a descendant's copy of the output keeps blocked is abandoned.
+fn forward_frames(output: impl io::Read, send: Sender<io::Result<String>>) {
     let mut reader = BufReader::new(output);
     loop {
         let mut line = Vec::new();
@@ -211,15 +216,37 @@ fn forward_frames(output: impl io::Read, send: mpsc::Sender<io::Result<String>>)
     }
 }
 
-/// A supervised attempt subprocess and its line protocol.
+/// Writes each queued line to a worker's input and reports each result, in
+/// order. It runs on its own thread, which the supervisor never joins: a write
+/// that never completes (the worker, or a descendant holding a copy of its
+/// input, never reads) is abandoned at its deadline, and the thread ends when
+/// the pipe does. It stops at its first error.
+fn forward_lines(mut input: impl Write, lines: Receiver<Vec<u8>>, written: Sender<io::Result<()>>) {
+    for line in lines {
+        let result = input.write_all(&line).and_then(|()| input.flush());
+        let failed = result.is_err();
+        if written.send(result).is_err() || failed {
+            return;
+        }
+    }
+}
+
+/// A supervised attempt subprocess and its line protocol. Its input and its
+/// output each have a thread of their own, and the supervisor waits only on
+/// their channels, always with a deadline, so no blocked pipe can hold it.
 pub(super) struct AttemptWorker {
-    pub(super) child: Child,
-    pub(super) input: ChildStdin,
+    child: Child,
+    /// Lines for the writer thread (`forward_lines`), which owns the input.
+    lines: Sender<Vec<u8>>,
+    /// The writer thread's result for each line.
+    written: Receiver<io::Result<()>>,
     /// Newline-terminated reply lines (`forward_frames`); the reader stops at
     /// the first read error or unterminated line.
     pub(super) replies: Receiver<io::Result<String>>,
     directory: PathBuf,
     next_id: u64,
+    /// Set once the process is retired, so the destructor leaves it alone.
+    retired: bool,
 }
 
 impl AttemptWorker {
@@ -257,20 +284,71 @@ impl AttemptWorker {
         let input = child.stdin.take().expect("piped attempt input");
         let output = child.stdout.take().expect("piped attempt output");
         let (send, replies) = mpsc::channel();
-        std::thread::spawn(move || forward_frames(output, send));
+        let (lines, queued) = mpsc::channel();
+        let (done, written) = mpsc::channel();
+        // A failed thread spawn is a typed launch failure, not a panic.
+        let started = std::thread::Builder::new()
+            .name("attempt-worker-output".to_owned())
+            .spawn(move || forward_frames(output, send))
+            .and_then(|_| {
+                std::thread::Builder::new()
+                    .name("attempt-worker-input".to_owned())
+                    .spawn(move || forward_lines(input, queued, done))
+            });
+        if let Err(error) = started {
+            let retired = retire_process(&mut child, Instant::now() + REAP_GRACE);
+            let _ = std::fs::remove_dir_all(&directory);
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "starting the attempt worker's pipe threads failed: {error}; {}",
+                    retired.describe()
+                ),
+            ));
+        }
         Ok(Self {
             child,
-            input,
+            lines,
+            written,
             replies,
             directory,
             next_id: 0,
+            retired: false,
         })
     }
 
-    pub(super) fn send(&mut self, value: &impl Serialize) -> io::Result<()> {
-        serde_json::to_writer(&mut self.input, value)?;
-        writeln!(self.input)?;
-        self.input.flush()
+    /// Sends one JSON line and waits, until `deadline` at most, for the writer
+    /// thread to have written it. A write still blocked then is abandoned with
+    /// its thread, and the caller retires the worker.
+    pub(super) fn send_by(&mut self, value: &impl Serialize, deadline: Instant) -> io::Result<()> {
+        let mut line = serde_json::to_vec(value)?;
+        line.push(b'\n');
+        let stopped = || {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the attempt worker's input writer has stopped",
+            )
+        };
+        self.lines.send(line).map_err(|_| stopped())?;
+        match self
+            .written
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(written) => written,
+            Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the attempt worker did not take its input line by its deadline",
+            )),
+            Err(RecvTimeoutError::Disconnected) => Err(stopped()),
+        }
+    }
+
+    /// Retires the process: an exit observed first is kept, and a live process
+    /// is killed and reaped within [`REAP_GRACE`]. It never waits longer, and
+    /// never after a failed kill.
+    pub(super) fn retire(&mut self) -> Retired {
+        self.retired = true;
+        retire_process(&mut self.child, Instant::now() + REAP_GRACE)
     }
 
     fn play(
@@ -282,16 +360,21 @@ impl AttemptWorker {
     ) -> io::Result<AttemptOutcome> {
         let id = self.next_id;
         self.next_id += 1;
-        self.send(&Request {
-            id,
-            cards: spec.decks.map(|deck| deck.card_ids()),
-            seats: spec.seats,
-            episode: spec.episode,
-            env_seed: spec.env_seed,
-            action_seed: spec.action_seed,
-            caps: *caps,
-            sample_pilot_path,
-        })?;
+        // A worker that does not take its request within one watchdog period
+        // fails the attempt (`worker_failed_by`).
+        self.send_by(
+            &Request {
+                id,
+                cards: spec.decks.map(|deck| deck.card_ids()),
+                seats: spec.seats,
+                episode: spec.episode,
+                env_seed: spec.env_seed,
+                action_seed: spec.action_seed,
+                caps: *caps,
+                sample_pilot_path,
+            },
+            Instant::now() + limit,
+        )?;
         let counter = game_decision_counter();
         let mut last_count = 0;
         let mut seen_at = Instant::now();
@@ -346,9 +429,17 @@ impl AttemptWorker {
 }
 
 impl Drop for AttemptWorker {
+    /// A worker nobody retired, such as an idle one at thread exit, is retired
+    /// here, bounded like every retirement. No attempt is open to carry a typed
+    /// failure, so a failed retirement is reported on stderr.
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if !self.retired {
+            let pid = self.child.id();
+            let retired = self.retire();
+            if !retired.is_clean() {
+                eprintln!("attempt worker pid {pid}: {}", retired.describe());
+            }
+        }
         let _ = std::fs::remove_dir_all(&self.directory);
     }
 }
@@ -378,9 +469,11 @@ pub(super) fn play_in_slot(
 }
 
 /// Plays one attempt on the started worker in `slot`. A watchdog end or any
-/// worker failure retires the worker; a failure is typed by
+/// worker failure retires the worker. A failure is typed by
 /// [`worker_failed_by`], which waits at most `EXIT_GRACE` (or the watchdog
-/// period, if shorter) for the worker to exit.
+/// period, if shorter) for the worker to exit, plus [`REAP_GRACE`] for a kill.
+/// A watchdog end stands only when its worker is killed and reaped: an exit
+/// observed first is a process death, and a failed retirement is worker I/O.
 pub(super) fn play_on_worker(
     slot: &mut Option<AttemptWorker>,
     spec: &AttemptSpec<'_>,
@@ -393,12 +486,21 @@ pub(super) fn play_on_worker(
             .expect("started attempt worker")
             .play(spec, caps, limit, sample_pilot_path);
     match result {
-        Ok(outcome) => {
-            if mtg_kernel::cube_pod_runner_v1::is_watchdog_end(&outcome.end) {
-                *slot = None;
+        Ok(outcome) if mtg_kernel::cube_pod_runner_v1::is_watchdog_end(&outcome.end) => {
+            let mut worker = slot.take().expect("started attempt worker");
+            let pid = worker.child.id();
+            match worker.retire() {
+                Retired::Killed => outcome,
+                Retired::Exited(status) => {
+                    process_death(pid, status, "it exited while its game was stalled")
+                }
+                retired => worker_failure(
+                    mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
+                    format!("pid {pid}: its game stalled; {}", retired.describe()),
+                ),
             }
-            outcome
         }
+        Ok(outcome) => outcome,
         Err(error) => worker_failed_by(
             slot.take().expect("started attempt worker"),
             error,
@@ -407,19 +509,22 @@ pub(super) fn play_on_worker(
     }
 }
 
-/// How long a worker whose output has ended may take to exit.
+/// How long a worker whose output has ended may take to exit in a game.
 const EXIT_GRACE: Duration = Duration::from_secs(30);
+/// How long a killed worker may take to exit before it is abandoned.
+pub(super) const REAP_GRACE: Duration = Duration::from_secs(2);
 const EXIT_POLL: Duration = Duration::from_millis(20);
 
-/// The typed failure of a worker whose protocol failed with `error`, deciding
-/// by `deadline` and never waiting past it:
-/// - a worker that has exited is a process death, with its exit status;
+/// The typed failure of a worker whose protocol failed with `error`. It takes
+/// at most `deadline` (a wait for an exit) plus [`REAP_GRACE`] (a kill):
+/// - an exit observed before any kill is a process death, with its status;
 /// - after end of output (a reply cut off mid-line or mid-character, or a
-///   failed read), a broken pipe or an undecodable line, the worker is given
-///   until `deadline` to exit, since the end can arrive just before it becomes
-///   waitable. A worker still alive then is killed and reaped, and is an I/O
-///   failure, so it can never hold the pod;
-/// - any other failure of a live worker is an I/O failure.
+///   failed read), a broken pipe or an undecodable line, the worker has until
+///   `deadline` to exit, since the end can arrive just before the exit can be
+///   observed;
+/// - any other worker, and one still alive at `deadline`, is killed and reaped
+///   within `REAP_GRACE`, an I/O failure that names a kill or reap that failed.
+///   A failed kill is never followed by a wait.
 pub(super) fn worker_failed_by(
     mut worker: AttemptWorker,
     error: io::Error,
@@ -430,35 +535,129 @@ pub(super) fn worker_failed_by(
         error.kind(),
         io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::InvalidData
     );
-    let status = loop {
-        match worker.child.try_wait() {
-            Ok(None) if ended && Instant::now() < deadline => std::thread::sleep(EXIT_POLL),
-            status => break status,
+    if ended {
+        if let Ok(Some(status)) = wait_until(&mut worker.child, deadline) {
+            worker.retired = true;
+            return process_death(pid, status, &error);
         }
-    };
-    match status {
-        Ok(Some(status)) => worker_failure(
-            mtg_kernel::cube_pod_runner_v1::ATTEMPT_PROCESS_DEATH,
-            format!("pid {pid}, {status}, {error}"),
-        ),
-        Ok(None) if ended => {
-            let _ = worker.child.kill();
-            let _ = worker.child.wait();
+    }
+    match worker.retire() {
+        Retired::Exited(status) => process_death(pid, status, &error),
+        retired => {
+            let late = if ended {
+                "it did not exit by its deadline; "
+            } else {
+                ""
+            };
             worker_failure(
                 mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
-                format!("pid {pid}: {error}; it did not exit in time and was killed"),
+                format!("pid {pid}: {error}; {late}{}", retired.describe()),
             )
         }
-        Ok(None) => worker_failure(
-            mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
-            format!("pid {pid}: {error}"),
-        ),
-        Err(wait) => worker_failure(
-            mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
-            format!("pid {pid}: {error}, wait failed: {wait}"),
-        ),
     }
 }
+
+fn process_death(pid: u32, status: ExitStatus, cause: impl std::fmt::Display) -> AttemptOutcome {
+    worker_failure(
+        mtg_kernel::cube_pod_runner_v1::ATTEMPT_PROCESS_DEATH,
+        format!("pid {pid}, {status}, {cause}"),
+    )
+}
+
+/// The process calls retirement makes. Tests stand in a process whose kill
+/// fails or that never exits, which no real child can be made to be.
+trait WorkerProcess {
+    fn kill(&mut self) -> io::Result<()>;
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
+}
+
+impl WorkerProcess for Child {
+    fn kill(&mut self) -> io::Result<()> {
+        Child::kill(self)
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        Child::try_wait(self)
+    }
+}
+
+/// How retiring a worker process ended.
+#[derive(Debug)]
+pub(super) enum Retired {
+    /// It had already exited: its status was observed before any kill.
+    Exited(ExitStatus),
+    /// It was killed, and it exited.
+    Killed,
+    /// The kill failed; it was not waited for.
+    KillFailed(io::Error),
+    /// It was killed but had not exited by the reap deadline; it was not
+    /// waited for any longer.
+    Unreaped,
+    /// Reading its status after the kill failed.
+    WaitFailed(io::Error),
+}
+
+impl Retired {
+    /// Whether the process is gone: it had exited, or it was killed and reaped.
+    pub(super) fn is_clean(&self) -> bool {
+        matches!(self, Retired::Exited(_) | Retired::Killed)
+    }
+
+    pub(super) fn describe(&self) -> String {
+        match self {
+            Retired::Exited(status) => format!("it had exited ({status})"),
+            Retired::Killed => "it was killed".to_owned(),
+            Retired::KillFailed(error) => format!("killing it failed: {error}"),
+            Retired::Unreaped => format!(
+                "it was killed but had not exited {} ms later",
+                REAP_GRACE.as_millis()
+            ),
+            Retired::WaitFailed(error) => {
+                format!("it was killed, but reading its status failed: {error}")
+            }
+        }
+    }
+}
+
+/// One look for an exit, then a kill and a wait until `deadline` at most. A
+/// failed kill returns at once.
+fn retire_process(process: &mut impl WorkerProcess, deadline: Instant) -> Retired {
+    if let Ok(Some(status)) = process.try_wait() {
+        return Retired::Exited(status);
+    }
+    if let Err(error) = process.kill() {
+        return Retired::KillFailed(error);
+    }
+    match wait_until(process, deadline) {
+        Ok(Some(_)) => Retired::Killed,
+        Ok(None) => Retired::Unreaped,
+        Err(error) => Retired::WaitFailed(error),
+    }
+}
+
+/// Polls `process` until it exits or `deadline` passes. Each sleep is clamped
+/// to the time left, so the last look is at the deadline, never a poll
+/// interval past it.
+fn wait_until(
+    process: &mut impl WorkerProcess,
+    deadline: Instant,
+) -> io::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = process.try_wait()? {
+            return Ok(Some(status));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(EXIT_POLL.min(left));
+    }
+}
+
+/// Tests: the scheduling allowance on top of a supervision bound (a deadline
+/// plus [`REAP_GRACE`]) when a test asserts that bound, launch included.
+#[cfg(test)]
+pub(super) const BOUND_SLACK: Duration = Duration::from_secs(2);
 
 /// Tests: whether process `pid` still exists.
 #[cfg(test)]
@@ -767,15 +966,19 @@ for line in sys.stdin:
     }
 
     /// Astra on PR3 (class A): a worker that ends its output but never exits
-    /// cannot hold the pod. It is killed and reaped within its bound and is an
-    /// I/O failure; the supervisor used to wait for its exit without limit.
+    /// cannot hold the pod. It is killed and reaped within its bound (the 2 s
+    /// watchdog period, then `REAP_GRACE`) and is an I/O failure; the
+    /// supervisor used to wait for its exit without limit. The test asserts
+    /// the bound itself; its 60 s guard only keeps a regression from hanging
+    /// the suite.
     #[test]
     fn a_worker_that_closes_its_output_and_lives_is_killed_in_time() {
+        let limit = Duration::from_secs(2);
         let (done, outcome) = mpsc::channel();
         std::thread::spawn(move || {
             let pilot = SupervisedUniformPilot {
                 typed: false,
-                limit: Duration::from_secs(2),
+                limit,
                 worker_command: Some(closes_output_and_lives),
             };
             let deck = canonical_deck(&[0; 40]);
@@ -786,9 +989,11 @@ for line in sys.stdin:
                 env_seed: 1,
                 action_seed: 2,
             };
-            let _ = done.send(pilot.play(&spec, &GameCaps::default()));
+            let started = Instant::now();
+            let outcome = pilot.play(&spec, &GameCaps::default());
+            let _ = done.send((outcome, started.elapsed()));
         });
-        let outcome = outcome
+        let (outcome, elapsed) = outcome
             .recv_timeout(Duration::from_secs(60))
             .expect("the supervisor waited on a live worker without bound");
         let GameEnd::SessionError { code, message } = &outcome.end else {
@@ -800,6 +1005,93 @@ for line in sys.stdin:
             "{message}"
         );
         assert!(message.contains("killed"), "{message}");
+        assert!(
+            elapsed <= limit + REAP_GRACE + BOUND_SLACK,
+            "{elapsed:?}: {message}"
+        );
         assert!(!process_alive(failure_pid(message)), "{message}");
+    }
+
+    /// A stand-in process for retirement: its kill can fail, and it can
+    /// never exit.
+    #[derive(Default)]
+    struct FakeProcess {
+        /// The exit code it reports from its first look on, if any.
+        exited: Option<u32>,
+        kill_fails: bool,
+        looks: u32,
+        kills: u32,
+    }
+
+    impl WorkerProcess for FakeProcess {
+        fn kill(&mut self) -> io::Result<()> {
+            self.kills += 1;
+            if self.kill_fails {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "fixture: access is denied",
+                ));
+            }
+            Ok(())
+        }
+
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            self.looks += 1;
+            Ok(self.exited.map(exit_status))
+        }
+    }
+
+    #[cfg(windows)]
+    fn exit_status(code: u32) -> ExitStatus {
+        std::os::windows::process::ExitStatusExt::from_raw(code)
+    }
+
+    #[cfg(unix)]
+    fn exit_status(code: u32) -> ExitStatus {
+        std::os::unix::process::ExitStatusExt::from_raw(i32::try_from(code).unwrap() << 8)
+    }
+
+    /// The lead's ruling of 12-06 14:16Z (Astra on 08b8d1567, class A). A
+    /// failed kill is typed and never followed by a wait, where the supervisor
+    /// used to discard kill errors before an unbounded wait. A killed process
+    /// that does not exit is abandoned at its reap deadline. An exit observed
+    /// first is kept, and that process is not killed.
+    #[test]
+    fn retirement_is_typed_and_bounded() {
+        let started = Instant::now();
+        let mut unkillable = FakeProcess {
+            kill_fails: true,
+            ..FakeProcess::default()
+        };
+        let retired = retire_process(&mut unkillable, Instant::now() + Duration::from_secs(600));
+        assert!(matches!(retired, Retired::KillFailed(_)), "{retired:?}");
+        assert!(!retired.is_clean());
+        assert!(retired.describe().contains("access is denied"));
+        assert_eq!(
+            (unkillable.looks, unkillable.kills),
+            (1, 1),
+            "no look after a failed kill"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let mut undying = FakeProcess::default();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let retired = retire_process(&mut undying, deadline);
+        assert!(matches!(retired, Retired::Unreaped), "{retired:?}");
+        assert!(!retired.is_clean());
+        assert_eq!(undying.kills, 1);
+        assert!(Instant::now() < deadline + Duration::from_secs(1));
+
+        let mut exited = FakeProcess {
+            exited: Some(47),
+            ..FakeProcess::default()
+        };
+        let retired = retire_process(&mut exited, Instant::now() + Duration::from_secs(600));
+        assert!(
+            matches!(&retired, Retired::Exited(status) if status.code() == Some(47)),
+            "{retired:?}"
+        );
+        assert!(retired.is_clean());
+        assert_eq!(exited.kills, 0, "an observed exit is never killed");
     }
 }

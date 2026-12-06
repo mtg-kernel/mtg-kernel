@@ -8,7 +8,7 @@ use super::{
     pinned, write_pin, Fixture, Scratch,
 };
 use crate::d9::{self, D9Binding, SupervisedD9Pilot};
-use crate::worker::{failure_pid, process_alive};
+use crate::worker::{failure_pid, process_alive, BOUND_SLACK, REAP_GRACE};
 use crate::{execute, m5, Args, Fallible, Inputs, ResultBox};
 use mtg_kernel::cube_draft_v1::{basic_land_ids, CubePool, GameCaps, GameEnd};
 use mtg_kernel::cube_pilot_adapter_v1::{
@@ -33,7 +33,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A real M2 FlatV9 genesis export and the M3 release config of its loaded pin.
 fn d9_export(root: &Path) -> (D9ExportV1, D9PilotConfig) {
@@ -191,15 +191,25 @@ fn d9_worker_loads_its_certified_export_and_refuses_any_other_binding() {
 /// A scripted worker: it checks the binding it receives, then answers per
 /// `D9_MODE` and plays fixture games.
 const D9_SCRIPT: &str = r#"
-import json, os, sys, time
+import json, os, subprocess, sys, time
 def die_mid_line(fragment, code):
     os.write(1, fragment)
     os.close(1)
     time.sleep(1)
     os._exit(code)
+def hold_pipes():
+    # A descendant that inherits this worker's input and output, uses
+    # neither, and outlives a startup bound.
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], stdin=0, stdout=1)
 mode = os.environ["D9_MODE"]
 if mode == "never-read-init":
     time.sleep(600)
+if mode == "descendant-holds-pipes":
+    hold_pipes()
+    time.sleep(600)
+if mode == "descendant-holds-pipes-then-exit":
+    hold_pipes()
+    os._exit(47)
 init = json.loads(sys.stdin.readline())
 pin = json.loads(os.environ["D9_PIN"])
 assert init["config"]["pin"] == pin, "the supervisor sent another binding"
@@ -727,23 +737,58 @@ fn a_slow_d9_worker_start_keeps_a_decision_zero_refusal() {
     assert_eq!(attempt.last_acting_seat, None);
 }
 
-/// Astra on PR3 (class A): startup has one deadline through the init write,
-/// the answer and any wait for exit. A worker that ends its output before it
-/// is ready but stays alive, or never takes its init line, is killed and
-/// reaped by the deadline and is an I/O failure, leaving no process behind.
-/// The supervisor used to wait for either without bound.
-#[test]
-fn d9_startup_is_bounded_and_retires_a_live_worker() {
-    let root = Scratch::new();
-    let (export, config) = d9_export(&root.0);
-    let digest = config.canonical_sha256().unwrap();
-    // An init line far larger than a pipe buffer: a worker that never reads it
-    // blocks the write itself.
+/// An export whose init line is far larger than a pipe buffer, so a worker
+/// that never reads it blocks the write itself.
+fn huge_init(export: &D9ExportV1) -> D9ExportV1 {
     let mut huge = export.clone();
     huge.card_semantics = Some(CardSemanticsConfigV1 {
         table_path: PathBuf::from("x".repeat(4 << 20)),
         table_sha256: "00".repeat(32),
     });
+    huge
+}
+
+/// Readies a scripted worker under `startup_limit` on a thread of its own and
+/// returns its failure's code and message and how long startup took. A
+/// startup still running after 60 s fails the test rather than hang the suite;
+/// the tests assert the bound itself.
+fn timed_startup(
+    binding: D9Binding,
+    command: Box<dyn Fn() -> Command + Send + Sync>,
+    startup_limit: Duration,
+    mode: &str,
+) -> (String, String, Duration) {
+    let (done, startup) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut pilot = SupervisedD9Pilot::new(Duration::from_secs(30), binding);
+        pilot.startup_limit = startup_limit;
+        pilot.worker_command = Some(command);
+        let started = Instant::now();
+        let outcome = pilot.prepare_attempt();
+        let _ = done.send((outcome, started.elapsed()));
+    });
+    let (outcome, elapsed) = startup
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|_| panic!("{mode}: startup waited without bound"));
+    let failure = outcome.unwrap_or_else(|| panic!("{mode}: startup succeeded"));
+    let GameEnd::SessionError { code, message } = &failure.end else {
+        panic!("{mode}: {failure:?}");
+    };
+    (code.clone(), message.clone(), elapsed)
+}
+
+/// Astra on PR3 (class A): startup has one deadline through the init write,
+/// the answer and any wait for exit. A worker that ends its output before it
+/// is ready but stays alive, or never takes its init line, is killed and
+/// reaped by the deadline (plus `REAP_GRACE` for the kill) and is an I/O
+/// failure, leaving no process behind. The supervisor used to wait for either
+/// without bound.
+#[test]
+fn d9_startup_is_bounded_and_retires_a_live_worker() {
+    let root = Scratch::new();
+    let (export, config) = d9_export(&root.0);
+    let digest = config.canonical_sha256().unwrap();
+    let limit = Duration::from_secs(2);
     for (mode, binding) in [
         (
             "close-output-before-ready",
@@ -751,28 +796,76 @@ fn d9_startup_is_bounded_and_retires_a_live_worker() {
         ),
         (
             "never-read-init",
-            D9Binding::unchecked_for_test(config.clone(), huge),
+            D9Binding::unchecked_for_test(config.clone(), huge_init(&export)),
         ),
     ] {
-        let command = scripted(&config.pin, &digest, mode);
-        let (done, startup) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut pilot = SupervisedD9Pilot::new(Duration::from_secs(30), binding);
-            pilot.startup_limit = Duration::from_secs(2);
-            pilot.worker_command = Some(command);
-            let _ = done.send(pilot.prepare_attempt());
-        });
-        let failure = startup
-            .recv_timeout(Duration::from_secs(60))
-            .unwrap_or_else(|_| panic!("{mode}: startup waited without bound"))
-            .unwrap_or_else(|| panic!("{mode}: startup succeeded"));
-        let GameEnd::SessionError { code, message } = &failure.end else {
-            panic!("{mode}: {failure:?}");
-        };
+        let (code, message, elapsed) =
+            timed_startup(binding, scripted(&config.pin, &digest, mode), limit, mode);
         assert_eq!(code, ATTEMPT_WORKER_IO, "{mode}: {message}");
         assert!(message.contains("killed"), "{mode}: {message}");
-        assert!(!process_alive(failure_pid(message)), "{mode}: {message}");
+        assert!(
+            elapsed <= limit + REAP_GRACE + BOUND_SLACK,
+            "{mode}: {elapsed:?}: {message}"
+        );
+        assert!(!process_alive(failure_pid(&message)), "{mode}: {message}");
     }
+}
+
+/// Astra on 08b8d1567 (class A) and the lead's ruling of 12-06 14:16Z:
+/// startup returns by its bound even when a descendant of the worker holds
+/// both of its pipes and never uses them, so the worker's kill ends neither
+/// the blocked init write nor its output. The supervisor abandons its pipe
+/// threads instead of joining them. On 08b8d1567 the scoped init writer was
+/// joined, so startup returned only when the descendant exited, about 20 s
+/// later.
+#[test]
+fn d9_startup_returns_by_its_bound_when_a_descendant_holds_the_pipes() {
+    let root = Scratch::new();
+    let (export, config) = d9_export(&root.0);
+    let digest = config.canonical_sha256().unwrap();
+    let limit = Duration::from_secs(3);
+    let mode = "descendant-holds-pipes";
+    let (code, message, elapsed) = timed_startup(
+        D9Binding::unchecked_for_test(config.clone(), huge_init(&export)),
+        scripted(&config.pin, &digest, mode),
+        limit,
+        mode,
+    );
+    assert_eq!(code, ATTEMPT_WORKER_IO, "{message}");
+    assert!(message.contains("init line"), "{message}");
+    assert!(message.contains("killed"), "{message}");
+    assert!(
+        elapsed <= limit + REAP_GRACE + BOUND_SLACK,
+        "{elapsed:?}: {message}"
+    );
+    assert!(!process_alive(failure_pid(&message)), "{message}");
+}
+
+/// Astra on 08b8d1567 (class A): a worker that has exited by the time its
+/// init write times out is a process death with its exit status, never worker
+/// I/O. Here a descendant holding its input keeps the write blocked after
+/// the worker exits 47. The timeout looks for an exit before it kills; on
+/// 08b8d1567 it killed first and reported worker I/O.
+#[test]
+fn d9_init_write_timeout_keeps_an_observed_exit() {
+    let root = Scratch::new();
+    let (export, config) = d9_export(&root.0);
+    let digest = config.canonical_sha256().unwrap();
+    let limit = Duration::from_secs(3);
+    let mode = "descendant-holds-pipes-then-exit";
+    let (code, message, elapsed) = timed_startup(
+        D9Binding::unchecked_for_test(config.clone(), huge_init(&export)),
+        scripted(&config.pin, &digest, mode),
+        limit,
+        mode,
+    );
+    assert_eq!(code, ATTEMPT_PROCESS_DEATH, "{message}");
+    assert!(message.contains("47"), "{message}");
+    assert!(message.contains("init line"), "{message}");
+    assert!(
+        elapsed <= limit + REAP_GRACE + BOUND_SLACK,
+        "{elapsed:?}: {message}"
+    );
 }
 
 /// Astra on PR3 (class B): when the initial and gate roles share a pin, each
