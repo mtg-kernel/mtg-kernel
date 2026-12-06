@@ -390,9 +390,11 @@ class FeaturesV12Tests(unittest.TestCase):
         chosen = copy.deepcopy(obs)
         chosen["projection"]["engine_context"]["pending_activation"]["object_cost_chosen"] = [
             copy.deepcopy(battlefield[-1]["stable"])]
-        self.assert_same_tensors(encode(chosen), plain)
-        self.assertEqual(chosen["projection"]["engine_context"]["pending_activation"]["object_cost_chosen"],
-                         [battlefield[-1]["stable"]], "the caller's observation is unchanged")
+        # The caller's own observation goes to the encoder (``encode`` would
+        # pass a copy), and it must come back unchanged.
+        before = copy.deepcopy(chosen)
+        self.assert_same_tensors(v12.encode_decision(chosen, legal_actions()), plain)
+        self.assertEqual(chosen, before, "the caller's observation is unchanged")
         for invalid in ({"arena_id": 1}, None):
             broken = copy.deepcopy(chosen)
             broken["projection"]["engine_context"]["pending_activation"]["object_cost_chosen"] = (
