@@ -1431,12 +1431,17 @@ impl PolicySurfaceV5 {
     pub fn apply(&mut self, state: &mut GameState, action: PolicyActionV5) -> Result<(), String> {
         let mut next_surface = self.clone();
         let mut next_state = state.clone();
-        next_surface.apply_in_place(
+        if let Err(refusal) = next_surface.apply_in_place(
             &mut next_state,
             action,
             EnvironmentBindingModeV5::Exact,
             None,
-        )?;
+        ) {
+            // Round 21 (A1): a refused answer's work still counts against the
+            // interval, as `engine::step` keeps it.
+            crate::step_bound_v1::carry_staged_work_v1(state, &mut next_state);
+            return Err(refusal);
+        }
         *self = next_surface;
         *state = next_state;
         Ok(())
@@ -1454,12 +1459,17 @@ impl PolicySurfaceV5 {
         }
         let mut next_surface = self.clone();
         let mut next_state = state.clone();
-        next_surface.apply_in_place(
+        if let Err(refusal) = next_surface.apply_in_place(
             &mut next_state,
             action,
             EnvironmentBindingModeV5::OwnedRevision(current_revision),
             Some(next_revision),
-        )?;
+        ) {
+            // Round 21 (A1): a refused answer's work still counts against the
+            // interval, as `engine::step` keeps it.
+            crate::step_bound_v1::carry_staged_work_v1(state, &mut next_state);
+            return Err(refusal);
+        }
         *self = next_surface;
         *state = next_state;
         Ok(())
