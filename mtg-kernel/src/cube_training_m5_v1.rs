@@ -32,63 +32,67 @@ fn m5_file_roles(kind: &str) -> &'static [&'static str] {
     }
 }
 
-/// Refinement 5: JSON that refuses duplicate member names anywhere, so no
-/// value can hide behind a later one with the same name.
+/// Refinements 5 and 6: the one strict reader, decoded as a JSON value.
 pub fn m5_strict_json(bytes: &[u8]) -> Result<Value, TrainingDriverError> {
-    struct Unique(Value);
+    strict_from_slice(bytes)
+}
+
+/// Refinement 6: the one strict reader. `bytes` must have no duplicate member
+/// names anywhere; then they decode as `T`.
+pub fn strict_from_slice<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, TrainingDriverError> {
+    struct Unique;
     impl<'de> Deserialize<'de> for Unique {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
             use serde::de::{Error, MapAccess, SeqAccess, Visitor};
             struct Strict;
             impl<'de> Visitor<'de> for Strict {
-                type Value = Value;
+                type Value = Unique;
                 fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                     f.write_str("JSON without duplicate member names")
                 }
-                fn visit_bool<E: Error>(self, value: bool) -> Result<Value, E> {
-                    Ok(value.into())
+                fn visit_bool<E: Error>(self, _: bool) -> Result<Unique, E> {
+                    Ok(Unique)
                 }
-                fn visit_i64<E: Error>(self, value: i64) -> Result<Value, E> {
-                    Ok(value.into())
+                fn visit_i64<E: Error>(self, _: i64) -> Result<Unique, E> {
+                    Ok(Unique)
                 }
-                fn visit_u64<E: Error>(self, value: u64) -> Result<Value, E> {
-                    Ok(value.into())
+                fn visit_u64<E: Error>(self, _: u64) -> Result<Unique, E> {
+                    Ok(Unique)
                 }
-                fn visit_f64<E: Error>(self, value: f64) -> Result<Value, E> {
-                    Ok(value.into())
+                fn visit_f64<E: Error>(self, _: f64) -> Result<Unique, E> {
+                    Ok(Unique)
                 }
-                fn visit_str<E: Error>(self, value: &str) -> Result<Value, E> {
-                    Ok(value.into())
+                fn visit_str<E: Error>(self, _: &str) -> Result<Unique, E> {
+                    Ok(Unique)
                 }
-                fn visit_unit<E: Error>(self) -> Result<Value, E> {
-                    Ok(Value::Null)
+                fn visit_unit<E: Error>(self) -> Result<Unique, E> {
+                    Ok(Unique)
                 }
-                fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Value, S::Error> {
-                    let mut values = Vec::new();
-                    while let Some(Unique(value)) = seq.next_element()? {
-                        values.push(value);
-                    }
-                    Ok(Value::Array(values))
+                fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Unique, S::Error> {
+                    while seq.next_element::<Unique>()?.is_some() {}
+                    Ok(Unique)
                 }
-                fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
-                    let mut values = serde_json::Map::new();
-                    while let Some((key, Unique(value))) = map.next_entry::<String, Unique>()? {
-                        if values.contains_key(&key) {
+                fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Unique, M::Error> {
+                    let mut seen = std::collections::BTreeSet::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !seen.insert(key.clone()) {
                             return Err(M::Error::custom(format!(
                                 "duplicate JSON member name {key:?}"
                             )));
                         }
-                        values.insert(key, value);
+                        map.next_value::<Unique>()?;
                     }
-                    Ok(Value::Object(values))
+                    Ok(Unique)
                 }
             }
-            deserializer.deserialize_any(Strict).map(Unique)
+            deserializer.deserialize_any(Strict)
         }
     }
     serde_json::from_slice::<Unique>(bytes)
-        .map(|Unique(value)| value)
-        .map_err(|error| invalid(format!("invalid JSON: {error}")))
+        .map_err(|error| invalid(format!("invalid JSON: {error}")))?;
+    serde_json::from_slice(bytes).map_err(TrainingDriverError::from)
 }
 
 /// The common header every M5 manifest entry carries, repeated per kind because
@@ -280,8 +284,7 @@ pub const M4_SMOKE_UPDATES: u64 = 2;
 /// canonical compact JSON of the struct, so its sha256 is the config hash. M3 fixes
 /// the London keep offset at positive zero: bits `0x00000000`, never negative zero.
 pub fn m5_pilot_config_sha256(bytes: &[u8], pin: &PilotPin) -> Result<String, TrainingDriverError> {
-    m5_strict_json(bytes)?;
-    let config: D9PilotConfig = serde_json::from_slice(bytes)
+    let config: D9PilotConfig = strict_from_slice(bytes)
         .map_err(|error| invalid(format!("invalid D9PilotConfig: {error}")))?;
     config.validate()?;
     if config.london_keep_offset_bits != 0 {

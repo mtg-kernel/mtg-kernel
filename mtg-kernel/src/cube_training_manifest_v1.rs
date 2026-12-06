@@ -172,7 +172,8 @@ struct ParsedEntry<'a> {
 }
 
 fn decode_entry<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, TrainingDriverError> {
-    serde_json::from_slice(body)
+    // Refinement 6: the one strict reader.
+    crate::cube_training_driver_v1::strict_from_slice(body)
         .map_err(|error| invalid(format!("invalid manifest entry JSON: {error}")))
 }
 

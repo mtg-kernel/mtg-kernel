@@ -188,10 +188,8 @@ impl CensusBaselinePin {
             "authorization",
         )?;
         inspect("census authorization", &authorization)?;
-        // Refinement 5: the JSON files refuse duplicate member names.
-        super::m5_strict_json(&bytes)?;
-        super::m5_strict_json(&manifest)?;
-        let manifest: CensusManifest = serde_json::from_slice(&manifest)?;
+        // Refinements 5 and 6: the one strict reader.
+        let manifest: CensusManifest = super::strict_from_slice(&manifest)?;
         if manifest.run != self.run
             || manifest.summary_sha256 != self.summary_sha256
             || manifest.build_sha256 != self.build_sha256
@@ -202,7 +200,7 @@ impl CensusBaselinePin {
                 "census-b manifest does not bind the summary and its authorization",
             ));
         }
-        let summary: CensusSummary = serde_json::from_slice(&bytes)?;
+        let summary: CensusSummary = super::strict_from_slice(&bytes)?;
         let shape = (
             summary.games,
             summary

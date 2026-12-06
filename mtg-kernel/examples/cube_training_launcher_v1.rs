@@ -163,42 +163,45 @@ struct TablePins<'a> {
 
 /// Refinement 5: parses JSON that refuses duplicate member names anywhere.
 fn strict_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> ResultBox<T> {
-    Ok(serde_json::from_value(
-        mtg_kernel::cube_training_driver_v1::m5_strict_json(bytes)?,
+    Ok(mtg_kernel::cube_training_driver_v1::strict_from_slice(
+        bytes,
     )?)
 }
 
-/// Refinements 4 and 5: refuses `bytes` that contain `host`, compared
-/// case-insensitively, in the raw text and, for JSON, in every decoded key and
-/// string, so neither an escape such as `\u0068` nor a duplicate member can hide
-/// a name. JSON with duplicate member names is refused outright.
+/// Refinements 4 to 6: refuses `bytes` that contain `host`, compared
+/// case-insensitively. The raw text is scanned first, so a value a later
+/// duplicate member would hide is still seen; then JSON bytes must pass the
+/// strict reader, and every decoded key and string is scanned, so an escape
+/// such as `\u0068` cannot hide a name either. Bytes that are not JSON at all
+/// (a syntax error, not a duplicate) are scanned as text only.
 fn refuse_host_bytes(what: &str, bytes: &[u8], host: &str) -> ResultBox<()> {
-    let is_json = serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_ok();
-    let decoded = if is_json {
-        Some(
-            strict_json::<Value>(bytes)
-                .map_err(|error| format!("{what} is not strict JSON: {error}"))?,
-        )
-    } else {
-        None
-    };
     let host = host.trim().to_ascii_lowercase();
+    let names = |named: bool| -> ResultBox<()> {
+        if named {
+            return Err(format!(
+                "{what} names this run's host; host identity never enters hashed bytes"
+            )
+            .into());
+        }
+        Ok(())
+    };
+    if !host.is_empty() {
+        names(
+            String::from_utf8_lossy(bytes)
+                .to_ascii_lowercase()
+                .contains(&host),
+        )?;
+    }
+    // A syntax check that ignores duplicates decides whether the bytes are JSON.
+    if serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_err() {
+        return Ok(());
+    }
+    let decoded = strict_json::<Value>(bytes)
+        .map_err(|error| format!("{what} is not strict JSON: {error}"))?;
     if host.is_empty() {
         return Ok(());
     }
-    let named = String::from_utf8_lossy(bytes)
-        .to_ascii_lowercase()
-        .contains(&host)
-        || decoded
-            .as_ref()
-            .is_some_and(|value| value_names_host(value, &host));
-    if named {
-        return Err(format!(
-            "{what} names this run's host; host identity never enters hashed bytes"
-        )
-        .into());
-    }
-    Ok(())
+    names(value_names_host(&decoded, &host))
 }
 
 /// Whether any decoded key or string in `value` contains `host` (lower-case),
@@ -248,6 +251,15 @@ impl TablePins<'_> {
         Ok(bytes)
     }
 
+    /// M5 parses with the one strict reader (refinement 6); D8 is unchanged.
+    fn parse<T: serde::de::DeserializeOwned>(&self, bytes: &[u8]) -> ResultBox<T> {
+        if self.host.is_some() {
+            strict_json(bytes)
+        } else {
+            Ok(serde_json::from_slice(bytes)?)
+        }
+    }
+
     fn load(&self) -> ResultBox<Tables> {
         let source = match self.host {
             None => CubeTableSourceV1::read_v1(&self.cube_table.path, &self.cube_table.sha256)?,
@@ -263,8 +275,7 @@ impl TablePins<'_> {
         if index.pin_sha256() != self.card_index_sha256 {
             return Err("derived card index sha256 mismatch".into());
         }
-        let ids: Vec<u16> =
-            serde_json::from_slice(&self.read(self.ordered_pool, "the ordered pool")?)?;
+        let ids: Vec<u16> = self.parse(&self.read(self.ordered_pool, "the ordered pool")?)?;
         let (pool, canonical_pin) = cube_pool_from_ordered_ids(&ids)?;
         let fence = self.read(self.fence, "the fence")?;
         let eligible = CubePool::from_json_texts(list, "{}", Some(std::str::from_utf8(&fence)?))?;
@@ -279,8 +290,7 @@ impl TablePins<'_> {
         if self.ordered_pool.sha256 != canonical_pin || ids != expected {
             return Err("ordered pool differs from the canonical D0.4 derivation".into());
         }
-        let db: Value =
-            serde_json::from_slice(&self.read(self.card_database, "the card database export")?)?;
+        let db: Value = self.parse(&self.read(self.card_database, "the card database export")?)?;
         if db["schema"] != "cube_card_ids/v1"
             || db["kernel_carddb_hash"] != format!("{KERNEL_CARDDB_HASH:016x}")
         {
@@ -598,7 +608,12 @@ fn verify_run_bytes(config: &RunConfig, entry: &Value, bytes: &[u8]) -> ResultBo
     {
         return Err("training_run differs from run.json, prefix or tripwire".into());
     }
-    let saved: RunConfig = serde_json::from_slice(bytes)?;
+    // Refinement 6: M5's run.json goes through the one strict reader; D8 is unchanged.
+    let saved: RunConfig = if config.m5.is_some() {
+        strict_json(bytes)?
+    } else {
+        serde_json::from_slice(bytes)?
+    };
     if saved.pins != config.pins
         || saved.launch_pins != config.launch_pins
         || saved.manifest_prefix_sha256 != config.manifest_prefix_sha256
@@ -638,8 +653,7 @@ struct CheckpointHeader {
 }
 
 fn stored_state_sha256(path: &Path) -> ResultBox<String> {
-    let file = io::BufReader::new(fs::File::open(path)?);
-    Ok(serde_json::from_reader::<_, CheckpointHeader>(file)?.state_sha256)
+    Ok(strict_json::<CheckpointHeader>(&fs::read(path)?)?.state_sha256)
 }
 
 fn emit(value: Value) -> ResultBox<()> {
@@ -947,12 +961,31 @@ fn failure_receipt(args: &Args, error: &dyn std::error::Error) -> Value {
     };
     let mut receipt = json!({"event":"exit","status":"error","error":error.to_string(),"run_id":format!("{namespace}/{}",args.run),"update":null,"checkpoint_state_sha256":null,"stop_kind":null});
     // D6 may have recorded the cause during open, before returning a driver.
-    let Ok(files) = fs::read_dir(root.join("stops")) else {
-        return receipt;
+    // Refinement 6: a failed lookup is reported in the receipt, never read as
+    // "no stop"; only a missing stops/ directory means there is none.
+    let lookup = |receipt: &mut Value, error: &dyn std::fmt::Display| {
+        receipt["stop_lookup_error"] = json!(error.to_string());
     };
-    let Some(path) = files
-        .flatten()
-        .map(|f| f.path())
+    let files = match fs::read_dir(root.join("stops")) {
+        Ok(files) => files,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return receipt,
+        Err(error) => {
+            lookup(&mut receipt, &error);
+            return receipt;
+        }
+    };
+    let mut stops = Vec::new();
+    for entry in files {
+        match entry {
+            Ok(entry) => stops.push(entry.path()),
+            Err(error) => {
+                lookup(&mut receipt, &error);
+                return receipt;
+            }
+        }
+    }
+    let Some(path) = stops
+        .into_iter()
         .filter(|p| {
             p.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
                 s.starts_with("stop-") && s.ends_with(".json") && !s.ends_with(".resolution.json")
@@ -967,25 +1000,35 @@ fn failure_receipt(args: &Args, error: &dyn std::error::Error) -> Value {
         kind: String,
         batch_index: u64,
     }
-    let stop: Option<Stop> = fs::File::open(path)
-        .ok()
-        .and_then(|file| serde_json::from_reader(io::BufReader::new(file)).ok());
-    if let Some(stop) = stop {
-        receipt["stop_kind"] = json!(stop.kind);
-        receipt["update"] = json!(stop.batch_index);
-        let published = |u| root.join(format!("updates/update-{u:04}/checkpoint.json"));
-        let current = published(stop.batch_index);
-        let checkpoint = if current.exists() {
-            current
-        } else {
-            stop.batch_index
-                .checked_sub(1)
-                .map(published)
-                .unwrap_or(root.join("initial/checkpoint.json"))
-        };
-        if let Ok(pin) = stored_state_sha256(&checkpoint) {
-            receipt["checkpoint_state_sha256"] = json!(pin);
+    let stop: Stop = match fs::read(&path)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| strict_json(&bytes).map_err(|error| error.to_string()))
+    {
+        Ok(stop) => stop,
+        Err(error) => {
+            lookup(&mut receipt, &error);
+            return receipt;
         }
+    };
+    receipt["stop_kind"] = json!(stop.kind);
+    receipt["update"] = json!(stop.batch_index);
+    let published = |u| root.join(format!("updates/update-{u:04}/checkpoint.json"));
+    let current = published(stop.batch_index);
+    let checkpoint = match current.try_exists() {
+        Ok(true) => current,
+        Ok(false) => stop
+            .batch_index
+            .checked_sub(1)
+            .map(published)
+            .unwrap_or(root.join("initial/checkpoint.json")),
+        Err(error) => {
+            lookup(&mut receipt, &error);
+            return receipt;
+        }
+    };
+    match stored_state_sha256(&checkpoint) {
+        Ok(pin) => receipt["checkpoint_state_sha256"] = json!(pin),
+        Err(error) => lookup(&mut receipt, &error),
     }
     receipt
 }

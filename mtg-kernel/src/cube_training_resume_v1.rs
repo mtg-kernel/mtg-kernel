@@ -152,14 +152,21 @@ pub(super) fn check_resume(
     if refuse_proof_over_stop && !stops.is_empty() {
         return Err(stopped());
     }
-    if stops
-        .iter()
-        .any(|path| read_json::<StopRecord>(path).is_ok_and(|stop| stop.kind == "process_death"))
-    {
+    let mut process_death = false;
+    for path in &stops {
+        // A torn record (parse error) is not a process death; a failed read is
+        // an error (refinement 6).
+        match read_json::<StopRecord>(path) {
+            Ok(stop) => process_death |= stop.kind == "process_death",
+            Err(TrainingDriverError::Io(message)) => return Err(TrainingDriverError::Io(message)),
+            Err(_) => {}
+        }
+    }
+    if process_death {
         return check_stop_ledger(root).map(|()| None);
     }
     let pending = update_directories(&root.join("pending"))?;
-    if !marker.exists() && pending.is_empty() {
+    if !marker.try_exists()? && pending.is_empty() {
         if config.resume.is_some() {
             return Err(invalid("resume entry supplied without an unrecorded exit"));
         }
@@ -191,7 +198,7 @@ pub(super) fn check_resume(
             .entry(batch)
             .or_default()
             .push(path.clone());
-        if path.join("stop.json").exists() {
+        if path.join("stop.json").try_exists()? {
             if refuse_proof_over_stop {
                 return Err(stopped());
             }
@@ -315,7 +322,7 @@ pub(super) fn check_resume(
     if receipt_path(root, proof.entry_seq).try_exists()? {
         return Err(invalid("resume entry was already used"));
     }
-    let previous = if marker.exists() {
+    let previous = if marker.try_exists()? {
         read_json::<Option<ResumeReceipt>>(&marker)?
     } else {
         None
@@ -351,10 +358,10 @@ impl RunnerMarker {
             )?;
         }
         let bytes = json_bytes(&receipt)?;
-        if resuming && path.exists() {
+        if resuming && path.try_exists()? {
             replace_bytes(&path, &bytes)?;
         } else {
-            if path.exists() {
+            if path.try_exists()? {
                 return Err(TrainingDriverError::ResumeAuthorizationRequired);
             }
             publish_bytes(&path, &bytes)?;
