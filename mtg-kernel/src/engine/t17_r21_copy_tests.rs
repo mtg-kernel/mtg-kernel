@@ -9,7 +9,10 @@
 //!   bound halt naming the resolving item, its recorded count is the bound
 //!   plus one (the staged work reached the live meter), the transaction is
 //!   rolled back (no copy, no creation record, and the history ends where the
-//!   transaction began), and nothing runs after it.
+//!   transaction began), and nothing runs after it. The run makes exactly one
+//!   crossing charge: a crossing dropped with the staged world lets the
+//!   program run on and cross again on the live world, with the same halt,
+//!   source and count (round 20's Lutri step).
 //!
 //! The Storm witnesses make two copies and also cross at the first copy's
 //! record, so a crossing on the later copy keeps the earlier copy's charge.
@@ -88,9 +91,25 @@ fn assert_copy_records_carried(
         "the copy records follow at least the answer's first charge"
     );
 
-    // Exact fit: the last record is step 65,536; every copy is made.
-    let (fitted, _) = answer_at(origin, STEP_BOUND_V1 - fit, &answer);
+    // Exact fit: the last record is step 65,536; every copy is made. The
+    // interval may still run out later, after the copies: then the run
+    // crosses there, once.
+    late_charges_v1::take_crossings();
+    let (fitted, fitted_stop) = answer_at(origin, STEP_BOUND_V1 - fit, &answer);
+    let fitted_crossings = late_charges_v1::take_crossings();
     assert_eq!(copy_records(&fitted, from), copies);
+    let fitted_ran_out = matches!(
+        fitted_stop,
+        Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            ..
+        }
+    );
+    assert_eq!(
+        fitted_crossings,
+        u64::from(fitted_ran_out),
+        "the exact fit crosses once if its interval runs out after the copies, else never"
+    );
     // Where the copy transaction's first record sits in the fitted history.
     let transaction_start = from
         + fitted
@@ -112,9 +131,11 @@ fn assert_copy_records_carried(
     for remaining in crossings {
         take_driver_counts_v1();
         late_charges_v1::take();
+        late_charges_v1::take_crossings();
         late_reads_v1::take();
         late_writes_v1::take();
         let (crossed, stop) = answer_at(origin, STEP_BOUND_V1 - remaining, &answer);
+        let crossing_charges = late_charges_v1::take_crossings();
         let late_charges = late_charges_v1::take();
         let late_reads = late_reads_v1::take();
         let late_writes = late_writes_v1::take();
@@ -134,6 +155,14 @@ fn assert_copy_records_carried(
             take_driver_counts_v1().last().copied(),
             Some(STEP_BOUND_V1 + 1),
             "the driver counted the staged crossing charge"
+        );
+        // The count above holds for any crossing. The crossing is the
+        // copy's own only if it is the run's one crossing charge: a crossing
+        // dropped with the staged world is followed by a second one on the
+        // live world.
+        assert_eq!(
+            crossing_charges, 1,
+            "the run crosses once, at the copy's record"
         );
         assert_eq!(copy_records(&crossed, from), 0);
         assert_eq!(copies_on_stack(&crossed), copies_on_stack(origin));

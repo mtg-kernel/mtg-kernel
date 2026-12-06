@@ -1822,6 +1822,8 @@ pub(crate) mod late_charges_v1 {
     thread_local! {
         static LATE_V1: RefCell<LateChargesV1> = const { RefCell::new((None, Vec::new())) };
         static CONTEXT_V1: RefCell<Vec<SiteV1>> = const { RefCell::new(Vec::new()) };
+        // Crossing charges since the last `take_crossings`, in any world.
+        static CROSSINGS_V1: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
     /// The caller of a commit entry point while it runs (dropped on return).
@@ -1854,6 +1856,7 @@ pub(crate) mod late_charges_v1 {
     pub(crate) fn note(steps: u64, at: SiteV1) {
         let bound = super::bound();
         if steps == bound.saturating_add(1) {
+            CROSSINGS_V1.with(|crossings| crossings.set(crossings.get() + 1));
             let crossing = site(at);
             LATE_V1.with(|late| late.borrow_mut().0 = Some(crossing));
         } else if steps > bound.saturating_add(1) {
@@ -1875,6 +1878,16 @@ pub(crate) mod late_charges_v1 {
     #[allow(dead_code)] // Its users are feature-gated sweeps.
     pub(crate) fn crossing_site() -> Option<String> {
         LATE_V1.with(|late| late.borrow().0.map(|crossing| show(Some(crossing.at))))
+    }
+
+    /// How many crossing charges this thread made since the last call, and
+    /// clears the count. A staged clone's charges count too, so a run that
+    /// keeps its crossing crosses once. A crossing lost with a dropped
+    /// staged world lets the program run on and cross again on the live
+    /// world, with the same halt, source and count.
+    #[allow(dead_code)] // Its users are feature-gated witnesses.
+    pub(crate) fn take_crossings() -> u64 {
+        CROSSINGS_V1.with(|crossings| crossings.replace(0))
     }
 
     /// The charges past a crossing since the last take, as `crossing site
