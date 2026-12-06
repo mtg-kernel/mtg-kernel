@@ -8,7 +8,8 @@
 //! - first crossing: that record is step 65,537. The driver returns the
 //!   bound halt naming the resolving item, its recorded count is the bound
 //!   plus one (the staged work reached the live meter), the transaction is
-//!   rolled back (no copy, no creation record), and nothing runs after it.
+//!   rolled back (no copy, no creation record, and the history ends where the
+//!   transaction began), and nothing runs after it.
 //!
 //! The Storm witnesses make two copies and also cross at the first copy's
 //! record, so a crossing on the later copy keeps the earlier copy's charge.
@@ -90,6 +91,15 @@ fn assert_copy_records_carried(
     // Exact fit: the last record is step 65,536; every copy is made.
     let (fitted, _) = answer_at(origin, STEP_BOUND_V1 - fit, &answer);
     assert_eq!(copy_records(&fitted, from), copies);
+    // Where the copy transaction's first record sits in the fitted history.
+    let transaction_start = from
+        + fitted
+            .engine
+            .event_history
+            .range_v2(from..fitted.engine.event_history.len())
+            .iter()
+            .position(|event| matches!(event, CommittedEvent::SpellCopyCreatedV1 { .. }))
+            .expect("the fitted answer records its copies");
 
     // First crossing at each record: the last, and (with two copies) the
     // first. The bound halt names the resolving item; the driver recorded
@@ -127,6 +137,25 @@ fn assert_copy_records_carried(
         );
         assert_eq!(copy_records(&crossed, from), 0);
         assert_eq!(copies_on_stack(&crossed), copies_on_stack(origin));
+        // The crossing is the transaction's own record: the history ends
+        // exactly where the transaction began. A crossing only carried to
+        // a later live charge (a dropped staged charge) leaves that later
+        // charge's receipt in its place.
+        assert_eq!(
+            crossed.engine.event_history.len(),
+            transaction_start,
+            "the history ends where the copy transaction began"
+        );
+        assert!(crossed
+            .engine
+            .event_history
+            .range_v2(from..transaction_start)
+            .iter()
+            .eq(fitted
+                .engine
+                .event_history
+                .range_v2(from..transaction_start)
+                .iter()));
         assert!(
             late_charges.is_empty(),
             "charges after the crossing: {late_charges:?}"
