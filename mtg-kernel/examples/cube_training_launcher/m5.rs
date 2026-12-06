@@ -166,6 +166,37 @@ pub(super) fn machine_host() -> ResultBox<String> {
     Ok(name)
 }
 
+/// A host name the host scan cannot protect (refinement 7, 15:49Z): shorter
+/// than 3 characters, or made only of hex digits, so it could match inside a
+/// digest the driver writes. Refused, typed, before any write.
+#[derive(Debug)]
+pub(super) struct UnsafeHostName {
+    pub(super) host: String,
+}
+
+impl std::fmt::Display for UnsafeHostName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "host name {:?} is shorter than 3 characters or only hex digits, so the host scan cannot keep it out of hashed bytes; M5 refuses it (rename the host, or have the lead record another)",
+            self.host
+        )
+    }
+}
+
+impl std::error::Error for UnsafeHostName {}
+
+/// Refuses a current or authorized host name the host scan cannot protect.
+pub(super) fn check_host_name(host: &str) -> ResultBox<()> {
+    let host = host.trim();
+    if host.chars().count() < 3 || host.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(Box::new(UnsafeHostName {
+            host: host.to_owned(),
+        }));
+    }
+    Ok(())
+}
+
 /// Reads the note `entry` binds, once, and checks it against `note_sha256`. An
 /// absent or mismatched note is refused. Every later check (signature line,
 /// host text) uses these same bytes.
@@ -274,6 +305,7 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
     // Refinement 4: every input whose digest reaches hashed bytes is scanned for
     // this machine's name on its one read, before anything is written.
     let machine = machine_host()?;
+    check_host_name(&machine)?;
     let build_bytes = inputs.build_record.read()?;
     refuse_host_bytes("the build record", &build_bytes, &machine)?;
     let build: BuildRecord = strict_json(&build_bytes)?;
@@ -693,6 +725,9 @@ pub(super) fn settle_first_preparation(
         )
     };
     let committed = recorded_prepare_host(root, lineage).map_err(unreadable)?;
+    if let Some(host) = &committed {
+        check_host_name(host)?;
+    }
     let provisional =
         read_host_record(&provisional_host_path(root, lineage), lineage).map_err(unreadable)?;
     let recorded = committed.clone().or(provisional);

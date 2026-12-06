@@ -3334,3 +3334,37 @@ fn m5_b1_lookups_are_typed_refusals() {
     remove_directory_link(&b1);
     m5_set_host(None);
 }
+
+#[test]
+fn m5_hex_only_or_short_host_names_are_refused_before_any_write() {
+    // Refinement 7, 15:49Z: a current or authorized host name with no character
+    // outside [0-9a-fA-F], or shorter than 3 characters, is refused, typed, at
+    // admission or settlement, with the root unchanged (m5_launch checks it).
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    for host in ["cafe", "BEEF01", "q7", "a1"] {
+        m5_set_host(Some(host));
+        let error = m5_launch(&args, &spec).unwrap_err();
+        let typed = error
+            .downcast_ref::<m5::UnsafeHostName>()
+            .unwrap_or_else(|| panic!("{host}: {error}"));
+        assert_eq!(typed.host, host);
+    }
+    assert!(!root.0.join("b1").exists());
+    // The authorized host: a committed record naming a hex-only host refuses
+    // this (well-named) machine's K1 and B1 launches alike.
+    m5_set_host(Some("host-a"));
+    assert_eq!(
+        m5::record_prepare_host(&root.0, 1, "dead01").unwrap(),
+        "dead01"
+    );
+    for run in ["b1", "k1"] {
+        let error = m5_launch(&m5_args(&root.0, "m5-prepare", run), &spec).unwrap_err();
+        let typed = error
+            .downcast_ref::<m5::UnsafeHostName>()
+            .unwrap_or_else(|| panic!("{run}: {error}"));
+        assert_eq!(typed.host, "dead01");
+    }
+    assert!(!root.0.join("b1").exists() && !root.0.join("k1").exists());
+    m5_set_host(None);
+}
