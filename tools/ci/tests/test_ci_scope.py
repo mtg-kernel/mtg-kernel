@@ -636,7 +636,20 @@ class ViewerScopeTests(unittest.TestCase):
         # fails too, which is conservative and intended. The check covers ci.yml and every local action it uses
         # (`uses: ./...`), followed through actions that use other local actions, each visited once; a referenced
         # local action without an action.yml or action.yaml fails. Actions only other workflows use are out of scope.
-        local_use = re.compile(r"""^\s*(?:-\s+)?uses:\s*["']?\./([^\s"'#@]+)""", re.MULTILINE)
+        # It is a tripwire for direct mentions in ci.yml and the local action manifests it reaches, not a proof
+        # against indirection: a call inside a repository script that a step or action runs is out of scope by
+        # design, since any such check can be defeated by one more layer of scripts. The site build stays covered
+        # whatever ci.yml does, because viewer.yml's verify job runs on every viewer-scope path.
+        # The uses key and its path may each be unquoted, single-quoted or double-quoted.
+        local_use = re.compile(r"""^\s*(?:-\s+)?(?:uses|"uses"|'uses')\s*:\s*["']?\./([^\s"'#@]+)""", re.MULTILINE)
+        fixtures = ["uses: ./a/b", "- uses: ./a/b", "- \"uses\": ./a/b", "- 'uses': ./a/b", "\"uses\": \"./a/b\"",
+                    "'uses': './a/b'", "uses : ./a/b@v1", "uses: \"./a/b\" # note"]
+        for fixture in fixtures:
+            with self.subTest(fixture=fixture):
+                self.assertEqual(local_use.findall("      " + fixture + "\n"), ["a/b"])
+        for fixture in ("uses: actions/checkout@v4", "# uses: ./a/b", "name: uses: ./a/b", "\"uses: ./a/b\""):
+            with self.subTest(fixture=fixture):
+                self.assertEqual(local_use.findall("      " + fixture + "\n"), [])
         files = {".github/workflows/ci.yml": WORKFLOW}
         pending = local_use.findall(WORKFLOW.read_text(encoding="utf-8"))
         visited = set()
