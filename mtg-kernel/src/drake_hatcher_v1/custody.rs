@@ -535,7 +535,7 @@ pub(super) fn replay_prefix_probe_for_test(
     feature = "limited-fdn-fixtures",
     not(feature = "standard-magezero-fixtures")
 ))]
-pub(super) fn clear_replay_prefix_for_test() {
+pub(crate) fn clear_replay_prefix_for_test() {
     drop(REPLAY_PREFIX.with(|cache| cache.take()));
 }
 
@@ -589,7 +589,7 @@ thread_local! {
     feature = "limited-fdn-fixtures",
     not(feature = "standard-magezero-fixtures")
 ))]
-pub(super) fn reset_replay_memo_for_test() {
+pub(crate) fn reset_replay_memo_for_test() {
     REPLAY_MEMO.with(|cache| *cache.borrow_mut() = ReplayMemo::default());
     REPLAY_MEMO_STATS.with(|stats| stats.set(ReplayMemoStats::default()));
 }
