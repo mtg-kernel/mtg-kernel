@@ -31,6 +31,101 @@ fn m5_file_roles(kind: &str) -> &'static [&'static str] {
     }
 }
 
+/// The common header every M5 manifest entry carries, repeated per kind because
+/// serde refuses `deny_unknown_fields` with a flattened header.
+macro_rules! m5_entry {
+    ($name:ident { $($(#[$attr:meta])* $field:ident: $ty:ty,)* }) => {
+        #[derive(Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct $name {
+            seq: u64,
+            kind: String,
+            time_et: String,
+            prefix_sha256: String,
+            files: std::collections::BTreeMap<String, String>,
+            $($(#[$attr])* $field: $ty,)*
+        }
+    };
+}
+
+m5_entry!(D11SignedEntry {
+    lead_branch: String,
+});
+m5_entry!(BuildEntry {
+    build_record_sha256: String,
+    platform: String,
+});
+m5_entry!(CensusEntry {
+    census: CensusBaselinePin,
+    scope: String,
+    drafted_blocks: u64,
+    drafted_games: u64,
+    accepted: bool,
+});
+m5_entry!(PilotEntry {
+    role: String,
+    pin: PilotPin,
+    config_sha256: String,
+});
+m5_entry!(SizingEntry {
+    q8: Q8Record,
+    initial_state_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lead_authorization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note_sha256: Option<String>,
+});
+m5_entry!(RestartEntry {
+    lineage: u64,
+    signature_line: String,
+    note_path: String,
+    note_sha256: String,
+    initial_state_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_checkpoint_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    q8: Option<Q8Record>,
+});
+m5_entry!(TrainingRunEntry {
+    run_id: String,
+    tripwire: TripwireMode,
+});
+m5_entry!(ResumeEntry {
+    run_id: String,
+    last_published_update: u64,
+    resume_batch: u64,
+});
+
+/// Decodes `entry` with its kind's `deny_unknown_fields` schema and renders only
+/// those known fields as canonical compact JSON (sorted keys).
+fn canonical_m5_entry(kind: &str, entry: &Value) -> Result<String, TrainingDriverError> {
+    fn render<T: Serialize + serde::de::DeserializeOwned>(
+        entry: &Value,
+    ) -> Result<String, TrainingDriverError> {
+        let typed: T = serde_json::from_value(entry.clone()).map_err(|error| {
+            invalid(format!(
+                "invalid M5 manifest entry {} ({}): {error}",
+                entry["seq"], entry["kind"]
+            ))
+        })?;
+        Ok(to_canonical_compact_json(&serde_json::to_value(&typed)?)?)
+    }
+    match kind {
+        "d11_signed" => render::<D11SignedEntry>(entry),
+        "m5_build" => render::<BuildEntry>(entry),
+        "m5_census" => render::<CensusEntry>(entry),
+        "m5_pilot" => render::<PilotEntry>(entry),
+        "m5_sizing" => render::<SizingEntry>(entry),
+        "restart" => render::<RestartEntry>(entry),
+        "training_run" => render::<TrainingRunEntry>(entry),
+        "resume" => render::<ResumeEntry>(entry),
+        _ => Err(invalid(format!("unknown M5 manifest entry kind {kind}"))),
+    }
+}
+
 /// Ruling 3, refinement 3: an M5 manifest's pinned bytes are host-free by
 /// construction. They must be exactly the canonical rendering of its entries,
 /// `## Entry <seq>: <kind>`, a blank line and one fenced canonical compact JSON
@@ -43,6 +138,18 @@ pub fn verify_m5_manifest_bytes(bytes: &[u8]) -> Result<Vec<Value>, TrainingDriv
         let kind = entry["kind"]
             .as_str()
             .ok_or_else(|| invalid("M5 manifest entry has no kind"))?;
+        // Refinements 2 and 4: no entry names a host, and a resume entry carries
+        // no host-naming text (the signed host sidecar does).
+        if entry.get("host").is_some() {
+            return Err(invalid(
+                "no M5-MANIFEST.md entry may name a host (no host or host-naming text in hashed bytes)",
+            ));
+        }
+        if kind == "resume" && entry.get("host_loss_evidence").is_some() {
+            return Err(invalid(
+                "an M5 resume entry carries no host or free text (no host or host-naming text in hashed bytes)",
+            ));
+        }
         let files = entry["files"]
             .as_object()
             .ok_or_else(|| invalid("M5 manifest entry has no files map"))?;
@@ -54,10 +161,12 @@ pub fn verify_m5_manifest_bytes(bytes: &[u8]) -> Result<Vec<Value>, TrainingDriv
                 "an M5 manifest entry pins a file outside its kind's fixed roles",
             ));
         }
+        // Only the kind's known fields are rendered, so an unknown field anywhere
+        // makes the bytes differ and is refused.
         rendered.push_str(&format!(
             "## Entry {}: {kind}\n\n```json\n{}\n```\n",
             index + 1,
-            to_canonical_compact_json(entry)?
+            canonical_m5_entry(kind, entry)?
         ));
     }
     if rendered.as_bytes() != bytes {
@@ -208,7 +317,7 @@ pub struct M5Sizing {
 }
 
 /// `deck_signal_summary.Q8Sizing.to_record()`, every field required and typed.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Q8Record {
     spread: String,
@@ -226,7 +335,7 @@ struct Q8Record {
     marks: Q8Marks,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Q8Marks {
     b1: CheckpointMarks,

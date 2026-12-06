@@ -155,6 +155,43 @@ struct TablePins<'a> {
     fence: &'a Pinned,
     read_plan: &'a Pinned,
     card_index_sha256: &'a str,
+    /// M5 only (refinement 4): this machine's name, refused in every pinned
+    /// file's bytes, scanned on the same single read that checks the pin. D8
+    /// passes None and is unchanged.
+    host: Option<&'a str>,
+}
+
+/// Refinement 4: refuses `bytes` that contain `host`, compared case-insensitively.
+fn refuse_host_bytes(what: &str, bytes: &[u8], host: &str) -> ResultBox<()> {
+    let host = host.trim().to_ascii_lowercase();
+    if !host.is_empty()
+        && String::from_utf8_lossy(bytes)
+            .to_ascii_lowercase()
+            .contains(&host)
+    {
+        return Err(format!(
+            "{what} names this run's host; host identity never enters hashed bytes"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// The cube table's single read with `CubeTableSourceV1::read_v1`'s file checks,
+/// so the same bytes are scanned and parsed.
+fn read_table_bytes(path: &Path) -> ResultBox<Vec<u8>> {
+    const CAP: u64 = 64 * 1024 * 1024;
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > CAP {
+        return Err("the table must be a regular file of at most 64 MiB".into());
+    }
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(file, CAP + 1), &mut bytes)?;
+    if bytes.len() as u64 > CAP {
+        return Err("the table exceeds 64 MiB".into());
+    }
+    Ok(bytes)
 }
 
 struct Tables {
@@ -164,17 +201,34 @@ struct Tables {
 }
 
 impl TablePins<'_> {
+    /// One read per pinned file; in M5 those same bytes are host-scanned.
+    fn read(&self, pinned: &Pinned, what: &str) -> ResultBox<Vec<u8>> {
+        let bytes = pinned.read()?;
+        if let Some(host) = self.host {
+            refuse_host_bytes(what, &bytes, host)?;
+        }
+        Ok(bytes)
+    }
+
     fn load(&self) -> ResultBox<Tables> {
-        let source = CubeTableSourceV1::read_v1(&self.cube_table.path, &self.cube_table.sha256)?;
-        let list = self.cube_list.read()?;
+        let source = match self.host {
+            None => CubeTableSourceV1::read_v1(&self.cube_table.path, &self.cube_table.sha256)?,
+            Some(host) => {
+                let bytes = read_table_bytes(&self.cube_table.path)?;
+                refuse_host_bytes("the cube table", &bytes, host)?;
+                CubeTableSourceV1::from_bytes_v1(&bytes, &self.cube_table.sha256)?
+            }
+        };
+        let list = self.read(self.cube_list, "the cube list")?;
         let list = std::str::from_utf8(&list)?;
         let (index, _) = CardIndexV1::provisional_v1(list, &source)?;
         if index.pin_sha256() != self.card_index_sha256 {
             return Err("derived card index sha256 mismatch".into());
         }
-        let ids: Vec<u16> = serde_json::from_slice(&self.ordered_pool.read()?)?;
+        let ids: Vec<u16> =
+            serde_json::from_slice(&self.read(self.ordered_pool, "the ordered pool")?)?;
         let (pool, canonical_pin) = cube_pool_from_ordered_ids(&ids)?;
-        let fence = self.fence.read()?;
+        let fence = self.read(self.fence, "the fence")?;
         let eligible = CubePool::from_json_texts(list, "{}", Some(std::str::from_utf8(&fence)?))?;
         let basics = basic_land_ids()?;
         let mut expected: Vec<_> = eligible
@@ -187,7 +241,8 @@ impl TablePins<'_> {
         if self.ordered_pool.sha256 != canonical_pin || ids != expected {
             return Err("ordered pool differs from the canonical D0.4 derivation".into());
         }
-        let db: Value = serde_json::from_slice(&self.card_database.read()?)?;
+        let db: Value =
+            serde_json::from_slice(&self.read(self.card_database, "the card database export")?)?;
         if db["schema"] != "cube_card_ids/v1"
             || db["kernel_carddb_hash"] != format!("{KERNEL_CARDDB_HASH:016x}")
         {
@@ -214,7 +269,9 @@ impl TablePins<'_> {
         if index.ids().iter().any(|id| !exported.contains(id)) {
             return Err("card database export omits indexed cards".into());
         }
-        if !std::str::from_utf8(&self.read_plan.read()?)?.contains("mtg-kernel-cube-read-plan/v3") {
+        if !std::str::from_utf8(&self.read(self.read_plan, "the read plan")?)?
+            .contains("mtg-kernel-cube-read-plan/v3")
+        {
             return Err("expected the v3 D8 read plan".into());
         }
         let table = source.bind_v1(&index)?;
@@ -259,6 +316,7 @@ impl Inputs {
             fence: &self.fence,
             read_plan: &self.read_plan,
             card_index_sha256: &self.card_index_sha256,
+            host: None,
         }
         .load()?;
         let manifest = self.manifest.read()?;

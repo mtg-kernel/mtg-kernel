@@ -1121,7 +1121,11 @@ fn m5_use_manifest(root: &Path, spec: &mut Value, manifest: &str) {
 /// The b1 plan error for `spec`, or None when admitted.
 fn m5_b1_config_error(root: &Path, spec: &Value) -> Option<String> {
     let inputs: m5::M5Inputs = serde_json::from_value(spec.clone()).unwrap();
-    let admitted = m5::admit(&inputs).unwrap();
+    // Strict entry schemas and bound notes are checked at admission.
+    let admitted = match m5::admit(&inputs) {
+        Ok(admitted) => admitted,
+        Err(error) => return Some(error.to_string()),
+    };
     m5::config(
         &m5_args(root, "m5-prepare", "b1"),
         &inputs,
@@ -1173,6 +1177,7 @@ fn m5_genesis(args: &Args, spec: &Value) -> String {
         fence: &inputs_pinned(spec, "fence"),
         read_plan: &inputs_pinned(spec, "read_plan"),
         card_index_sha256: spec["card_index_sha256"].as_str().unwrap(),
+        host: None,
     }
     .load()
     .unwrap()
@@ -1718,7 +1723,10 @@ fn m5_restart_and_sign_off_lines_must_match_their_signed_note() {
     };
     let config_error = |restart: &Value| {
         let inputs: m5::M5Inputs = serde_json::from_value(restart.clone()).unwrap();
-        let admitted = m5::admit(&inputs).unwrap();
+        let admitted = match m5::admit(&inputs) {
+            Ok(admitted) => admitted,
+            Err(error) => return Some(error.to_string()),
+        };
         let args = m5_args(&root.0, "m5-prepare", "b2");
         m5::config(&args, &inputs, &admitted, "b2", OpenIntent::PrepareFresh)
             .err()
@@ -1779,14 +1787,18 @@ fn m5_q8_flags_must_be_typed_and_match_the_evidence_and_marks() {
         .as_object_mut()
         .unwrap()
         .remove("requires_halt_authorization");
-    assert!(error_for(missing, json!({}))
-        .unwrap()
-        .contains("invalid Q8 record"));
+    let error = error_for(missing, json!({})).unwrap();
+    assert!(
+        error.contains("invalid Q8 record") || error.contains("invalid M5 manifest entry"),
+        "{error}"
+    );
     let mut mistyped = q8.clone();
     mistyped["requires_spread_sign_off"] = json!("false");
-    assert!(error_for(mistyped, json!({}))
-        .unwrap()
-        .contains("invalid Q8 record"));
+    let error = error_for(mistyped, json!({})).unwrap();
+    assert!(
+        error.contains("invalid Q8 record") || error.contains("invalid M5 manifest entry"),
+        "{error}"
+    );
     // 52 of 1,024 halts is above 5%: the flag must say so, and the lead must sign.
     let mut unflagged = q8.clone();
     unflagged["halt_share"] = json!("13/256");
@@ -1886,48 +1898,44 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
         "entry-6.note.md",
         b"Research lead, fixture restart\n",
     );
-    let admitted_for = |extra: Value| {
+    // A present but malformed checkpoint pin is refused, never fresh genesis.
+    // A wrong JSON type is refused by the entry's strict schema at admission, a
+    // null by canonical rendering, and a malformed string by the lineage plan.
+    for pin in [json!(5), json!(null), json!("not-a-sha256")] {
         let mut entry = json!({"lineage":2,"signature_line":"Research lead, fixture restart",
             "note_path":"entry-6.note.md","note_sha256":note["sha256"],
-            "initial_state_sha256":state});
-        for (key, value) in extra.as_object().unwrap() {
-            entry[key] = value.clone();
-        }
-        let manifest = m5_manifest_with(
-            &spec,
-            json!({}),
-            &state,
-            serde_json::from_str(M5_Q8_S_0_09).unwrap(),
-            json!({}),
-        );
-        let mut manifest = manifest;
+            "initial_state_sha256":state,"initial_checkpoint_sha256":pin});
+        entry["lineage"] = json!(2);
+        let mut manifest = m5_manifest(&spec, json!({}), &state);
         append_entry(&mut manifest, 6, "restart", entry);
         let mut restart = spec.clone();
         m5_use_manifest(&root.0, &mut restart, &manifest);
         let inputs: m5::M5Inputs = serde_json::from_value(restart).unwrap();
-        let admitted = m5::admit(&inputs).unwrap();
-        (inputs, admitted)
-    };
-    // A present but malformed checkpoint pin is refused, never fresh genesis.
-    for pin in [json!(5), json!(null), json!("not-a-sha256")] {
-        let (inputs, admitted) = admitted_for(json!({"initial_checkpoint_sha256":pin}));
-        let error = m5::config(
-            &m5_args(&root.0, "m5-prepare", "b2"),
-            &inputs,
-            &admitted,
-            "b2",
-            OpenIntent::PrepareFresh,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("not a sha256"), "{pin}: {error}");
+        let error = match m5::admit(&inputs) {
+            Err(error) => error.to_string(),
+            Ok(admitted) => m5::config(
+                &m5_args(&root.0, "m5-prepare", "b2"),
+                &inputs,
+                &admitted,
+                "b2",
+                OpenIntent::PrepareFresh,
+            )
+            .unwrap_err()
+            .to_string(),
+        };
+        assert!(
+            error.contains("not a sha256")
+                || error.contains("invalid M5 manifest entry")
+                || error.contains("canonical entries"),
+            "{pin}: {error}"
+        );
     }
     // Ruling 3: a restart entry never names a host, for any lineage, lineage 1
     // included, so no host enters a pinned pre-run entry.
     let machine = m5::machine_host().unwrap();
     let mut entry = json!({"signature_line":"Research lead, fixture restart",
         "note_path":"entry-6.note.md","note_sha256":note["sha256"],
-        "initial_state_sha256":state,"host":machine});
+        "initial_state_sha256":state,"host":"another-host"});
     for lineage in [1, 2] {
         entry["lineage"] = json!(lineage);
         let mut manifest = m5_manifest(&spec, json!({}), &state);
@@ -2012,7 +2020,7 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
     assert!(resume_error().contains("needs its signed host sidecar"));
     // A resume entry that names a host, or carries host-loss text, is refused.
     for extra in [
-        json!({"host":machine}),
+        json!({"host":"another-host"}),
         json!({"host_loss_evidence":"node-a rebooted"}),
     ] {
         let mut entry = json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0});
@@ -2572,5 +2580,220 @@ fn m5_hashed_text_never_names_this_runs_host() {
     let line = "Research lead, restart on host-r9";
     let error = config_error(line, &format!("{line}\n"), "entry-6.note.md").unwrap();
     assert!(error.contains("names this run's host"), "{error}");
+    m5::TEST_MACHINE_HOST.with(|host| *host.borrow_mut() = None);
+}
+
+/// The fixture manifest rebuilt entry by entry with valid prefix digests, with
+/// `change` applied to entry `target` (1-based) first.
+fn m5_rebuilt(manifest: &str, target: usize, change: impl Fn(&mut Value)) -> String {
+    let mut out = String::new();
+    for (index, mut entry) in shakedown_entry_values(manifest.as_bytes())
+        .unwrap()
+        .into_iter()
+        .enumerate()
+    {
+        if index + 1 == target {
+            change(&mut entry);
+        }
+        let kind = entry["kind"].as_str().unwrap().to_owned();
+        append_entry(&mut out, index + 1, &kind, entry);
+    }
+    out
+}
+
+#[test]
+fn m5_unknown_entry_fields_are_refused_for_every_kind() {
+    // Class 4: every entry decodes with its kind's deny_unknown_fields schema,
+    // and only known fields are rendered, so an extra field anywhere is refused.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let mut manifest = m5_manifest(&spec, json!({}), &state);
+    let note = write_pin(
+        &root.0,
+        "entry-6.note.md",
+        b"Research lead, fixture restart\n",
+    );
+    append_entry(
+        &mut manifest,
+        6,
+        "restart",
+        json!({"lineage":2,"signature_line":"Research lead, fixture restart",
+            "note_path":"entry-6.note.md","note_sha256":note["sha256"],"initial_state_sha256":state}),
+    );
+    append_entry(
+        &mut manifest,
+        7,
+        "resume",
+        json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0}),
+    );
+    let mut clean = spec.clone();
+    m5_use_manifest(&root.0, &mut clean, &manifest);
+    assert!(m5::admit(&serde_json::from_value(clean).unwrap()).is_ok());
+    for (target, kind) in (1..=7).zip([
+        "d11_signed",
+        "m5_build",
+        "m5_census",
+        "m5_pilot",
+        "m5_sizing",
+        "restart",
+        "resume",
+    ]) {
+        let altered = m5_rebuilt(&manifest, target, |entry| {
+            entry["comment"] = json!("moved from node-a");
+        });
+        let error =
+            mtg_kernel::cube_training_driver_v1::verify_m5_manifest_bytes(altered.as_bytes())
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("unknown field"), "{kind}: {error}");
+        let mut spec_altered = spec.clone();
+        m5_use_manifest(&root.0, &mut spec_altered, &altered);
+        assert!(m5_launch(&args, &spec_altered).is_err(), "{kind}");
+    }
+    // A nested schema too: an extra field inside the sizing entry's Q8 record.
+    let altered = m5_rebuilt(&manifest, 5, |entry| {
+        entry["q8"]["note"] = json!("x");
+    });
+    assert!(
+        mtg_kernel::cube_training_driver_v1::verify_m5_manifest_bytes(altered.as_bytes()).is_err()
+    );
+    assert!(!root.0.join("b1").exists());
+}
+
+#[test]
+fn m5_bound_notes_are_read_once_and_must_match_their_digest() {
+    // Class 1: every note a hashed entry binds, selected lineage or not, is read
+    // once, digest-checked and host-scanned at admission; absent or mismatched
+    // notes are refused.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let with_restart = |lineage: u64, note_sha256: &Value| {
+        let mut manifest = m5_manifest(&spec, json!({}), &state);
+        append_entry(
+            &mut manifest,
+            6,
+            "restart",
+            json!({"lineage":lineage,"signature_line":"Research lead, fixture restart",
+                "note_path":"entry-6.note.md","note_sha256":note_sha256,
+                "initial_state_sha256":state}),
+        );
+        let mut restart = spec.clone();
+        m5_use_manifest(&root.0, &mut restart, &manifest);
+        restart
+    };
+    // Lineage 3 is not the one being prepared, yet its note is still checked.
+    let pinned_note = json!(sha256_hex(b"Research lead, fixture restart\n"));
+    let absent = m5_launch(&args, &with_restart(3, &pinned_note))
+        .unwrap_err()
+        .to_string();
+    assert!(absent.contains("is absent"), "{absent}");
+    // A clean substitute under the fixed name does not match the pinned digest.
+    write_pin(&root.0, "entry-6.note.md", b"Research lead, substitute\n");
+    let mismatched = m5_launch(&args, &with_restart(3, &pinned_note))
+        .unwrap_err()
+        .to_string();
+    assert!(mismatched.contains("sha256 differs"), "{mismatched}");
+    assert!(!root.0.join("b1").exists());
+    // The matching note is admitted, and b1 prepares.
+    write_pin(
+        &root.0,
+        "entry-6.note.md",
+        b"Research lead, fixture restart\n",
+    );
+    let prepared = m5_launch(&args, &with_restart(3, &pinned_note)).unwrap();
+    assert_eq!(prepared.last().unwrap()["status"], "prepared");
+}
+
+#[test]
+fn m5_author_strings_naming_this_host_are_refused_before_any_write() {
+    // Class 2: the build profile reaches run.json, so it takes a closed format,
+    // and every pinned input is scanned for this machine's name on its one read.
+    m5::TEST_MACHINE_HOST.with(|host| *host.borrow_mut() = Some("host-q7".to_owned()));
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let with_profile = |profile: &str| {
+        let mut build: Value = serde_json::from_slice(
+            &fs::read(spec["build_record"]["path"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        build["profile"] = json!(profile);
+        let mut altered = spec.clone();
+        altered["build_record"] = write_pin(
+            &root.0,
+            &format!("build-record-{}.json", sha256_hex(profile.as_bytes())),
+            build.to_string().as_bytes(),
+        );
+        let manifest = m5_manifest(&altered, json!({}), &state);
+        m5_use_manifest(&root.0, &mut altered, &manifest);
+        m5_launch(&args, &altered).unwrap_err().to_string()
+    };
+    let error = with_profile("release-HOST-Q7");
+    assert!(error.contains("names this run's host"), "{error}");
+    let error = with_profile("release profile/2");
+    assert!(error.contains("build profile"), "{error}");
+    // A census authorization naming this machine is refused too.
+    let mut census = spec.clone();
+    fs::write(
+        census["baseline"]["authorization"].as_str().unwrap(),
+        b"Research lead, authorized on host-q7",
+    )
+    .unwrap();
+    let authorization = pinned(&PathBuf::from(
+        census["baseline"]["authorization"].as_str().unwrap(),
+    ));
+    census["baseline"]["pin"]["authorization_sha256"] = authorization["sha256"].clone();
+    let manifest = m5_manifest(&census, json!({}), &state);
+    m5_use_manifest(&root.0, &mut census, &manifest);
+    let error = m5_launch(&args, &census).unwrap_err().to_string();
+    assert!(
+        error.contains("names this run's host") || error.contains("authorization"),
+        "{error}"
+    );
+    assert!(!root.0.join("b1").exists());
+    m5::TEST_MACHINE_HOST.with(|host| *host.borrow_mut() = None);
+}
+
+#[test]
+fn m5_first_preparation_interrupted_after_run_json_completes_on_its_host() {
+    // Class 3: B1 holds run.json and only a provisional record (a crash between
+    // the driver's open and the commit). Another host gets a typed refusal naming
+    // the provisional host; that host completes the commit idempotently.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5::TEST_MACHINE_HOST.with(|host| *host.borrow_mut() = Some("host-a".to_owned()));
+    let first = m5_launch(&args, &spec).unwrap().pop().unwrap();
+    let committed = m5::prepare_host_path(&root.0, 1);
+    fs::rename(&committed, m5::provisional_host_path(&root.0, 1)).unwrap();
+    assert!(root.0.join("b1/run.json").is_file());
+
+    m5::TEST_MACHINE_HOST.with(|host| *host.borrow_mut() = Some("host-b".to_owned()));
+    let error = m5_launch(&args, &spec).unwrap_err();
+    let typed = error
+        .downcast_ref::<m5::InterruptedPreparation>()
+        .expect("a typed interrupted-preparation error");
+    assert_eq!(typed.host, "host-a");
+    assert!(error
+        .to_string()
+        .contains("rerun the preparation on host-a"));
+    assert!(!committed.exists());
+
+    m5::TEST_MACHINE_HOST.with(|host| *host.borrow_mut() = Some("host-a".to_owned()));
+    let again = m5_launch(&args, &spec).unwrap().pop().unwrap();
+    assert_eq!(again["status"], "prepared");
+    for key in [
+        "run_json_sha256",
+        "checkpoint_state_sha256",
+        "prefix_sha256",
+    ] {
+        assert_eq!(again[key], first[key], "{key}");
+    }
+    assert_eq!(
+        m5::authorized_host(&root.0, 1).unwrap().as_deref(),
+        Some("host-a")
+    );
+    assert!(!m5::provisional_host_path(&root.0, 1).exists());
     m5::TEST_MACHINE_HOST.with(|host| *host.borrow_mut() = None);
 }

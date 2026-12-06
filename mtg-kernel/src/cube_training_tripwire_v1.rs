@@ -92,6 +92,9 @@ pub const M5_CENSUS_DRAFTED_BLOCKS: u64 = 15;
 pub const M5_CENSUS_DRAFTED_GAMES: u64 = 200_004;
 pub const CENSUS_ELIGIBLE_SCHEMA_V2: &str = ELIGIBLE_SUMMARY_SCHEMA;
 
+/// A caller's check over each census file's pinned bytes, run on the single read.
+pub type CensusInspect<'a> = dyn FnMut(&str, &[u8]) -> Result<(), TrainingDriverError> + 'a;
+
 impl CensusBaselinePin {
     /// Validate the declared census inputs without opening or mutating a run.
     pub fn verify_files(&self, files: &CensusBaselineFiles) -> Result<(), TrainingDriverError> {
@@ -102,11 +105,16 @@ impl CensusBaselinePin {
     /// pin names a confirming drafted census (`census-b-r<k>`) of this build record
     /// and fence, and its pinned summary covers all 200,004 drafted games with
     /// eligible denominators. A dealt, partial or earlier-build census is refused.
+    ///
+    /// Each census file is read once; `inspect` sees exactly the pinned bytes
+    /// that are checked, so a caller's own check (such as M5's host-text rule)
+    /// covers the same bytes.
     pub fn verify_m5(
         &self,
         files: &CensusBaselineFiles,
         build_record_sha256: &str,
         fence_sha256: &str,
+        inspect: &mut CensusInspect<'_>,
     ) -> Result<(), TrainingDriverError> {
         let confirming = self
             .run
@@ -122,18 +130,8 @@ impl CensusBaselinePin {
                 "the census baseline is stale: its build record or fence differs",
             ));
         }
-        self.load(files)?;
-        let summary: CensusSummary = serde_json::from_slice(&pinned_bytes(
-            &files.summary,
-            &self.summary_sha256,
-            "summary",
-        )?)?;
-        if summary.games != M5_CENSUS_DRAFTED_GAMES
-            || summary
-                .tripwire
-                .as_ref()
-                .is_none_or(|eligible| eligible.schema != CENSUS_ELIGIBLE_SCHEMA_V2)
-        {
+        let (_, (games, eligible_v2)) = self.load_inspected(files, inspect)?;
+        if games != M5_CENSUS_DRAFTED_GAMES || !eligible_v2 {
             return Err(invalid(
                 "the census summary is incomplete: it needs all 200,004 drafted games and eligible counts",
             ));
@@ -150,6 +148,18 @@ impl CensusBaselinePin {
         &self,
         files: &CensusBaselineFiles,
     ) -> Result<CensusRates, TrainingDriverError> {
+        self.load_inspected(files, &mut |_, _| Ok(()))
+            .map(|(rates, _)| rates)
+    }
+
+    /// Reads each census file once, checks it against its pin, hands those bytes
+    /// to `inspect`, and returns the rates with the summary's game count and
+    /// whether it carries eligible v2 denominators.
+    fn load_inspected(
+        &self,
+        files: &CensusBaselineFiles,
+        inspect: &mut CensusInspect<'_>,
+    ) -> Result<(CensusRates, (u64, bool)), TrainingDriverError> {
         let valid_run = self.run == "census-b"
             || self
                 .run
@@ -169,12 +179,15 @@ impl CensusBaselinePin {
             return Err(invalid("invalid census-b baseline pins"));
         }
         let bytes = pinned_bytes(&files.summary, &self.summary_sha256, "summary")?;
+        inspect("census summary", &bytes)?;
         let manifest = pinned_bytes(&files.manifest, &self.manifest_sha256, "manifest")?;
-        pinned_bytes(
+        inspect("census manifest", &manifest)?;
+        let authorization = pinned_bytes(
             &files.authorization,
             &self.authorization_sha256,
             "authorization",
         )?;
+        inspect("census authorization", &authorization)?;
         let manifest: CensusManifest = serde_json::from_slice(&manifest)?;
         if manifest.run != self.run
             || manifest.summary_sha256 != self.summary_sha256
@@ -186,7 +199,15 @@ impl CensusBaselinePin {
                 "census-b manifest does not bind the summary and its authorization",
             ));
         }
-        CensusRates::from_summary(serde_json::from_slice(&bytes)?)
+        let summary: CensusSummary = serde_json::from_slice(&bytes)?;
+        let shape = (
+            summary.games,
+            summary
+                .tripwire
+                .as_ref()
+                .is_some_and(|eligible| eligible.schema == CENSUS_ELIGIBLE_SCHEMA_V2),
+        );
+        Ok((CensusRates::from_summary(summary)?, shape))
     }
 }
 

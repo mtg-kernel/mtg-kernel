@@ -51,8 +51,8 @@
 //! it. No manifest entry names a host, so none enters a hashed byte.
 
 use super::{
-    advance, predecessor_plan, set_table_metadata, valid_lead_branch, verify_run, Args, Baseline,
-    Mode, Pinned, ResultBox, TablePins, Tables,
+    advance, predecessor_plan, refuse_host_bytes, set_table_metadata, valid_lead_branch,
+    verify_run, Args, Baseline, Mode, Pinned, ResultBox, TablePins, Tables,
 };
 use mtg_kernel::cube_pod_runner_v1::{seed, PodPins, SeedPart};
 use mtg_kernel::cube_read_plan_v1::sha256_hex;
@@ -60,7 +60,8 @@ use mtg_kernel::cube_training_driver_v1::{
     load_checkpoint_read_only_bytes_v1, m5_pilot_config_sha256, m5_run_id, m5_run_phase,
     verify_m5_manifest_bytes, CensusBaselinePin, Checkpoint, M5Phase, M5RunBinding, M5Sizing,
     OpenIntent, PilotPin, PilotProvider, ResumeAuthorization, RunConfig, TrainingDriver,
-    M4_SMOKE_NAMESPACE, M5_CENSUS_DRAFTED_BLOCKS, M5_CENSUS_DRAFTED_GAMES, M5_NAMESPACE,
+    TrainingDriverError, M4_SMOKE_NAMESPACE, M5_CENSUS_DRAFTED_BLOCKS, M5_CENSUS_DRAFTED_GAMES,
+    M5_NAMESPACE,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -118,6 +119,8 @@ pub(super) struct Admitted {
     machine_host: String,
     /// Signed notes are named relative to the manifest's directory.
     manifest_dir: PathBuf,
+    /// Each hashed entry's signed note, read once and digest-checked at admission.
+    notes: BTreeMap<u64, Vec<u8>>,
 }
 
 fn lower_hex(text: &str, len: usize) -> bool {
@@ -162,10 +165,29 @@ pub(super) fn machine_host() -> ResultBox<String> {
     Ok(name)
 }
 
-/// D0's restart rule: `entry[line_field]` begins "Research lead,", is not a
-/// pending placeholder, and equals a complete line of the note at `note_path`,
-/// whose sha256 equals `note_sha256`.
-fn check_lead_signature(entry: &Value, line_field: &str, manifest_dir: &Path) -> ResultBox<()> {
+/// Reads the note `entry` binds, once, and checks it against `note_sha256`. An
+/// absent or mismatched note is refused. Every later check (signature line,
+/// host text) uses these same bytes.
+fn read_signed_note(entry: &Value, manifest_dir: &Path) -> ResultBox<Vec<u8>> {
+    let note = entry["note_path"]
+        .as_str()
+        .filter(|note| !note.is_empty())
+        .ok_or("the entry names no signed note")?;
+    let pin = entry["note_sha256"]
+        .as_str()
+        .ok_or("the entry has no signed note sha256")?;
+    let bytes = fs::read(manifest_dir.join(note))
+        .map_err(|error| format!("the signed note {note} is absent: {error}"))?;
+    if sha256_hex(&bytes) != pin {
+        return Err("the signed note's sha256 differs from its entry".into());
+    }
+    Ok(bytes)
+}
+
+/// D0's restart rule on a note already read and digest-checked: `entry[line_field]`
+/// begins "Research lead,", has no word "pending", and equals a complete line of
+/// `note`.
+fn check_lead_signature(entry: &Value, line_field: &str, note: &[u8]) -> ResultBox<()> {
     let line = entry[line_field]
         .as_str()
         .filter(|line| {
@@ -176,24 +198,22 @@ fn check_lead_signature(entry: &Value, line_field: &str, manifest_dir: &Path) ->
                     .any(|word| word.eq_ignore_ascii_case("pending"))
         })
         .ok_or_else(|| format!("{line_field} lacks the research lead's signature line"))?;
-    let note = entry["note_path"]
-        .as_str()
-        .filter(|note| !note.is_empty())
-        .ok_or_else(|| format!("{line_field} names no signed note"))?;
-    let pin = entry["note_sha256"]
-        .as_str()
-        .ok_or_else(|| format!("{line_field} has no signed note sha256"))?;
-    let bytes = fs::read(manifest_dir.join(note))?;
-    if sha256_hex(&bytes) != pin {
-        return Err("the signed note's sha256 differs from its entry".into());
-    }
-    if !std::str::from_utf8(&bytes)?
+    if !std::str::from_utf8(note)?
         .lines()
         .any(|note_line| note_line.trim_end_matches('\r') == line)
     {
         return Err("the signature line is not a complete line of its signed note".into());
     }
     Ok(())
+}
+
+/// The note a hashed entry binds, as read and digest-checked at admission.
+fn bound_note<'a>(admitted: &'a Admitted, entry: &Value) -> ResultBox<&'a [u8]> {
+    let seq = entry["seq"].as_u64().ok_or("manifest entry has no seq")?;
+    Ok(admitted
+        .notes
+        .get(&seq)
+        .ok_or_else(|| format!("manifest entry {seq} has no signed note"))?)
 }
 
 /// Refinement 4: the fixed note name of hashed manifest entry `seq`, beside the
@@ -225,14 +245,13 @@ pub(super) fn refuse_host_text(admitted: &Admitted, hosts: &[&str]) -> ResultBox
             )
             .into());
         }
-        if let (Some(note), Some(_)) = (entry["note_path"].as_str(), entry.get("note_sha256")) {
-            let path = admitted.manifest_dir.join(note);
-            if path.try_exists()? && names_host(&String::from_utf8_lossy(&fs::read(&path)?)) {
-                return Err(format!(
-                    "the note entry {seq} binds names this run's host; host identity never enters hashed bytes"
-                )
-                .into());
-            }
+    }
+    for (seq, note) in &admitted.notes {
+        if names_host(&String::from_utf8_lossy(note)) {
+            return Err(format!(
+                "the note entry {seq} binds names this run's host; host identity never enters hashed bytes"
+            )
+            .into());
         }
     }
     Ok(())
@@ -248,7 +267,22 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
     if env::consts::ARCH != "x86_64" {
         return Err("M5 runs on x86-64 hosts (D11.2, LA5)".into());
     }
-    let build: BuildRecord = serde_json::from_slice(&inputs.build_record.read()?)?;
+    // Refinement 4: every input whose digest reaches hashed bytes is scanned for
+    // this machine's name on its one read, before anything is written.
+    let machine = machine_host()?;
+    let build_bytes = inputs.build_record.read()?;
+    refuse_host_bytes("the build record", &build_bytes, &machine)?;
+    let build: BuildRecord = serde_json::from_slice(&build_bytes)?;
+    // The profile reaches run.json, so it takes a closed format.
+    let closed_profile = !build.profile.is_empty()
+        && build.profile.len() <= 64
+        && build
+            .profile
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !closed_profile {
+        return Err("the build profile must be 1 to 64 of [A-Za-z0-9._-]".into());
+    }
     if build.schema != BUILD_RECORD_SCHEMA
         || !lower_hex(&build.source_commit, 40)
         || !(lower_hex(&build.crate_tree, 40) || lower_hex(&build.crate_tree, 64))
@@ -275,9 +309,11 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
         fence: &inputs.fence,
         read_plan: &inputs.read_plan,
         card_index_sha256: &inputs.card_index_sha256,
+        host: Some(&machine),
     }
     .load()?;
     let manifest = inputs.manifest.read()?;
+    refuse_host_bytes("M5-MANIFEST.md", &manifest, &machine)?;
     // Prefix digests are over the committed LF bytes.
     if !manifest.ends_with(b"\n") || manifest.contains(&b'\r') {
         return Err("M5-MANIFEST.md must use LF line endings and end with LF".into());
@@ -328,7 +364,14 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
         );
     }
     // Refinement 4: a hashed entry names its signed note only by the fixed
-    // per-entry name, so no free file name enters the pinned bytes.
+    // per-entry name. Each bound note is read once, digest-checked and scanned.
+    let manifest_dir = inputs
+        .manifest
+        .path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let mut notes = BTreeMap::new();
     for entry in &entries {
         if let Some(note) = entry.get("note_path") {
             let seq = entry["seq"].as_u64().ok_or("manifest entry has no seq")?;
@@ -339,6 +382,9 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
                 )
                 .into());
             }
+            let bytes = read_signed_note(entry, &manifest_dir)?;
+            refuse_host_bytes("a signed note", &bytes, &machine)?;
+            notes.insert(seq, bytes);
         }
     }
     Ok(Admitted {
@@ -346,13 +392,9 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
         entries,
         launcher_sha256,
         profile: build.profile,
-        machine_host: machine_host()?,
-        manifest_dir: inputs
-            .manifest
-            .path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default(),
+        machine_host: machine,
+        manifest_dir,
+        notes,
     })
 }
 
@@ -381,6 +423,10 @@ fn census(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<CensusBaselinePin
         &baseline.files(),
         &inputs.build_record.sha256,
         &inputs.fence.sha256,
+        &mut |what, bytes| {
+            refuse_host_bytes(what, bytes, &admitted.machine_host)
+                .map_err(|error| TrainingDriverError::Invalid(error.to_string()))
+        },
     )?;
     Ok(baseline.pin.clone())
 }
@@ -394,7 +440,9 @@ fn p1(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<(PilotPin, String)> {
         .pilot_config
         .as_ref()
         .ok_or("M5 needs P1's D9PilotConfig")?;
-    let digest = m5_pilot_config_sha256(&file.read()?, &pin)?;
+    let bytes = file.read()?;
+    refuse_host_bytes("P1's D9PilotConfig", &bytes, &admitted.machine_host)?;
+    let digest = m5_pilot_config_sha256(&bytes, &pin)?;
     if entry["config_sha256"] != digest.as_str() {
         return Err("P1's D9PilotConfig differs from its manifest entry".into());
     }
@@ -412,7 +460,12 @@ fn lineage_plan(
     let q8 = |entry: &Value| -> ResultBox<M5Sizing> {
         let (sizing, needs_sign_off) = M5Sizing::from_q8_record(&entry["q8"])?;
         if needs_sign_off {
-            check_lead_signature(entry, "lead_authorization", &admitted.manifest_dir)?;
+            if entry.get("lead_authorization").is_none() {
+                return Err(
+                    "the Q8 record needs the research lead's lead_authorization line".into(),
+                );
+            }
+            check_lead_signature(entry, "lead_authorization", bound_note(admitted, entry)?)?;
         }
         Ok(sizing)
     };
@@ -425,7 +478,7 @@ fn lineage_plan(
     // D11.5 item 4: a restart lineage starts only under the lead's restart entry.
     let restart = unique(&admitted.entries, "restart", |e| e["lineage"] == lineage)?
         .ok_or_else(|| format!("restart lineage {lineage} has no restart entry"))?;
-    check_lead_signature(restart, "signature_line", &admitted.manifest_dir)?;
+    check_lead_signature(restart, "signature_line", bound_note(admitted, restart)?)?;
     if restart.get("host").is_some() {
         return Err(
             "a restart entry never names a host; a replacement host needs a lead resume entry"
@@ -495,7 +548,11 @@ pub(super) fn read_host_sidecar(admitted: &Admitted, seq: u64) -> ResultBox<Opti
         .as_str()
         .filter(|host| !host.trim().is_empty())
         .ok_or("the host sidecar names no host")?;
-    check_lead_signature(&sidecar, "signature_line", &admitted.manifest_dir)?;
+    if sidecar.get("signature_line").is_none() {
+        return Err("the host sidecar lacks the research lead's signature line".into());
+    }
+    let note = read_signed_note(&sidecar, &admitted.manifest_dir)?;
+    check_lead_signature(&sidecar, "signature_line", &note)?;
     Ok(Some(host.to_owned()))
 }
 
@@ -516,8 +573,56 @@ pub(super) fn provisional_host_path(root: &Path, lineage: u64) -> PathBuf {
     ))
 }
 
-/// The host the lineage's first preparation committed, outside every hash.
-fn recorded_prepare_host(root: &Path, lineage: u64) -> ResultBox<Option<String>> {
+/// The B1 run of an interrupted first preparation holds run.json and only a
+/// provisional host record. It names that host and the recovery.
+#[derive(Debug)]
+pub(super) struct InterruptedPreparation {
+    pub(super) run: String,
+    pub(super) host: String,
+}
+
+impl std::fmt::Display for InterruptedPreparation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{run} was prepared on {host}, whose host record is uncommitted: rerun the preparation on {host}, or have the lead clear {run}",
+            run = self.run,
+            host = self.host
+        )
+    }
+}
+
+impl std::error::Error for InterruptedPreparation {}
+
+/// Refinement 3 recovery: a crash or a commit error after the driver opened B1
+/// leaves run.json with only a provisional record. On the provisional host the
+/// commit completes, idempotently and under the lineage lock; on any other host
+/// the typed error names it. Returns whether this call committed the record.
+fn recover_first_preparation(root: &Path, lineage: u64, machine: &str) -> ResultBox<bool> {
+    if recorded_prepare_host(root, lineage)?.is_some() {
+        return Ok(false);
+    }
+    let Some(host) = read_host_record(&provisional_host_path(root, lineage), lineage)? else {
+        return Ok(false);
+    };
+    let run = m5_run_id(M5Phase::B1, lineage);
+    // A provisional record alone, before the driver populated B1, never binds.
+    if !root.join(&run).join("run.json").try_exists()? {
+        return Ok(false);
+    }
+    if host != machine {
+        return Err(Box::new(InterruptedPreparation { run, host }));
+    }
+    let _lock = lock_preparation(root, lineage)?;
+    let committed = record_prepare_host(root, lineage, machine)?;
+    discard_provisional_host(root, lineage);
+    if committed != machine {
+        return Err("another host committed this lineage's preparation".into());
+    }
+    Ok(true)
+}
+
+fn read_host_record(path: &Path, lineage: u64) -> ResultBox<Option<String>> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Record {
@@ -525,19 +630,22 @@ fn recorded_prepare_host(root: &Path, lineage: u64) -> ResultBox<Option<String>>
         run_id: String,
         host: String,
     }
-    let builder = m5_run_id(M5Phase::B1, lineage);
-    let path = prepare_host_path(root, lineage);
     if !path.try_exists()? {
         return Ok(None);
     }
-    let record: Record = serde_json::from_slice(&fs::read(&path)?)?;
+    let record: Record = serde_json::from_slice(&fs::read(path)?)?;
     if record.schema != PREPARE_HOST_SCHEMA
-        || record.run_id != format!("{M5_NAMESPACE}/{builder}")
+        || record.run_id != format!("{M5_NAMESPACE}/{}", m5_run_id(M5Phase::B1, lineage))
         || record.host.trim().is_empty()
     {
-        return Err("invalid recorded preparation host".into());
+        return Err("invalid preparation host record".into());
     }
     Ok(Some(record.host))
+}
+
+/// The host the lineage's first preparation committed, outside every hash.
+fn recorded_prepare_host(root: &Path, lineage: u64) -> ResultBox<Option<String>> {
+    read_host_record(&prepare_host_path(root, lineage), lineage)
 }
 
 /// Syncs a directory and its parent where the platform has directory sync
@@ -753,8 +861,13 @@ fn archived_checkpoint(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Opti
     let Some(file) = &inputs.initial_checkpoint else {
         return Ok(None);
     };
-    let (checkpoint, _, _) =
-        load_checkpoint_read_only_bytes_v1(&file.read()?, &admitted.tables.table)?;
+    let bytes = file.read()?;
+    refuse_host_bytes(
+        "the archived initial checkpoint",
+        &bytes,
+        &admitted.machine_host,
+    )?;
+    let (checkpoint, _, _) = load_checkpoint_read_only_bytes_v1(&bytes, &admitted.tables.table)?;
     if checkpoint.state_sha256 != inputs.initial_state_sha256 {
         return Err("archived initial checkpoint state sha256 mismatch".into());
     }
@@ -789,8 +902,9 @@ pub(super) fn execute(
             "K2 waits for the certified gate pin (Gate 5); this launcher admits B1 and K1".into(),
         );
     }
-    // Ruling 3, refinement 3, on every path, proof-backed resumes included: the
-    // lineage runs only on the host its first preparation committed.
+    // Refinement 3 recovery first, then on every path, proof-backed resumes
+    // included: the lineage runs only on the host its first preparation committed.
+    let recovered = recover_first_preparation(&args.root, lineage, &admitted.machine_host)?;
     let authorized = authorized_host(&args.root, lineage)?;
     if let Some((seq, _)) = &args.resume {
         usize::try_from(*seq)
@@ -821,7 +935,8 @@ pub(super) fn execute(
         }
         _ => {}
     }
-    let intent = if args.prepare {
+    // A recovered B1 preparation reopens its existing run, idempotently.
+    let intent = if args.prepare && !(recovered && phase == M5Phase::B1) {
         OpenIntent::PrepareFresh
     } else {
         OpenIntent::Run
@@ -940,7 +1055,9 @@ pub(super) fn execute(
     let mut driver = match opened {
         Ok(driver) => driver,
         Err(error) => {
-            if first_preparation {
+            // A refused open removes the provisional record, unless the driver
+            // already published run.json: recovery then needs it.
+            if first_preparation && !root.join("run.json").try_exists().unwrap_or(true) {
                 discard_provisional_host(&args.root, lineage);
             }
             return Err(error);

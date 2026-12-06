@@ -10,8 +10,8 @@ use model::update_model;
 mod tripwire;
 use tripwire::{tripwire_window_sizes, CensusRates, TripwireTracker};
 pub use tripwire::{
-    CensusBaselineFiles, CensusBaselinePin, CENSUS_ELIGIBLE_SCHEMA_V2, M5_CENSUS_DRAFTED_BLOCKS,
-    M5_CENSUS_DRAFTED_GAMES,
+    CensusBaselineFiles, CensusBaselinePin, CensusInspect, CENSUS_ELIGIBLE_SCHEMA_V2,
+    M5_CENSUS_DRAFTED_BLOCKS, M5_CENSUS_DRAFTED_GAMES,
 };
 #[path = "cube_training_m5_v1.rs"]
 mod m5;

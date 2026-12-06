@@ -3963,7 +3963,7 @@ mod m5_driver_fixtures {
                 bytes
             }),
         ] {
-            let path = temp.join(format!("{name}-manifest.md"));
+            let path = temp.join(&format!("{name}-manifest.md"));
             fs::write(&path, &bytes).unwrap();
             let error =
                 mtg_kernel::cube_training_driver_v1::verify_m5_manifest_bytes(bytes.as_bytes())
