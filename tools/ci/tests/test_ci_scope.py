@@ -631,8 +631,10 @@ class ViewerScopeTests(unittest.TestCase):
         # ci.yml skips its Rust and Python jobs for viewer-only changes (the viewer scope), so no ci.yml job may run
         # the Pages builder web/engine/assemble_pages.py, which reads viewer/. Other workflows may run it: viewer.yml's
         # verify job already runs on every viewer-scope path (test_the_viewer_workflow_runs_on_every_website_path).
-        # A plain substring check: a comment naming it fails too, which is conservative and intended.
-        self.assertNotIn("web/engine/assemble_pages.py", WORKFLOW.read_text(encoding="utf-8"))
+        # A plain substring check on the bare name assemble_pages, so every spelling fails (the full path, quoted,
+        # `cd web/engine && python assemble_pages.py`, `python -m web.engine.assemble_pages`); a comment naming it
+        # fails too, which is conservative and intended.
+        self.assertNotIn("assemble_pages", WORKFLOW.read_text(encoding="utf-8"))
 
     def test_only_pinned_files_name_a_path_under_viewer(self):
         import subprocess
