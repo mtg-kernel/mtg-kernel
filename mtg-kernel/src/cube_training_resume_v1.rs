@@ -201,10 +201,15 @@ pub(super) fn check_resume(
         completed.insert(batch);
     }
     let mut pending_commits = Vec::new();
+    let mut pending_batches = BTreeSet::new();
     let mut abandoned: Option<(u64, PathBuf)> = None;
     let mut multiple_abandoned = false;
     for path in pending {
         let batch = index_from_update_path(&path)?;
+        // Two pending spellings of one batch are refused before any receipt.
+        if !pending_batches.insert(batch) {
+            return Err(invalid("two pending copies of one batch"));
+        }
         let Some(commit) = read_commit(&path, batch, false)? else {
             // L3 replays only uncommitted work: a commit.json that fails validation
             // is damage, never an interrupted batch (L3 publishes it atomically).

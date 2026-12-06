@@ -88,6 +88,9 @@ pub(super) fn read_resume_entry(
     seq: u64,
     records: RecordsManifest,
 ) -> Result<EntryProof, TrainingDriverError> {
+    if records == RecordsManifest::M5 {
+        crate::cube_training_driver_v1::verify_m5_manifest_bytes(manifest)?;
+    }
     let entries = parse_entries(manifest)?;
     let first = &entries[0];
     let selected = seq

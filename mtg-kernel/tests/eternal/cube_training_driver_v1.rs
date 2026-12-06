@@ -2645,6 +2645,57 @@ fn d8_alias_and_same_name_copies_are_settled_before_any_receipt() {
     );
 }
 
+#[test]
+fn d8_two_pending_copies_of_one_batch_are_refused_before_any_receipt() {
+    // Finding 2: two pending spellings of the next batch, with no published copy,
+    // are refused before a receipt; the same proof resumes once one is removed.
+    let temp = TempTestDir::new("d8-pending-aliases");
+    let root = temp.join("b1");
+    let pilot = FixturePilot(Arc::new(NaturalPilot));
+    let mut driver = TrainingDriver::open(
+        config(&root, "b1", Segment::BuilderOnly, 3),
+        model_rows(),
+        1234,
+    )
+    .unwrap();
+    for update in 0..3 {
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update })
+        );
+    }
+    drop(driver);
+    fs::create_dir_all(root.join("pending")).unwrap();
+    fs::rename(
+        root.join("updates/update-0002"),
+        root.join("pending/update-0002"),
+    )
+    .unwrap();
+    let alias = root.join("pending/update-2");
+    fs::create_dir_all(&alias).unwrap();
+    for entry in fs::read_dir(root.join("pending/update-0002")).unwrap() {
+        let path = entry.unwrap().path();
+        fs::copy(&path, alias.join(path.file_name().unwrap())).unwrap();
+    }
+    fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+    let proof = manifest_resume(&temp.join("manifest.md"), "b1", 3);
+
+    let before = directory_bytes(&root);
+    let mut resume = config(&root, "b1", Segment::BuilderOnly, 3);
+    resume.resume = Some(proof.clone());
+    let error = TrainingDriver::open(resume, model_rows(), 1234)
+        .err()
+        .expect("two pending copies of a batch are refused");
+    assert!(error.to_string().contains("two pending copies"), "{error}");
+    assert_eq!(directory_bytes(&root), before);
+
+    fs::remove_dir_all(&alias).unwrap();
+    let mut retry = config(&root, "b1", Segment::BuilderOnly, 3);
+    retry.resume = Some(proof);
+    let resumed = TrainingDriver::open(retry, model_rows(), 1234).expect("retry");
+    assert_eq!(resumed.next_update(), 3);
+}
+
 /// M5 driver tests that open `m5-train` plans without a launcher binding. They
 /// need the test-only `m5-driver-fixtures` feature (finding 7 of the PR2 review).
 #[cfg(feature = "m5-driver-fixtures")]
@@ -3263,8 +3314,9 @@ mod m5_driver_fixtures {
         manifest_git(&repo, &["init", "-q", "-b", "lead"]);
         let manifest = repo.join(M5_MANIFEST_REPO_PATH);
         fs::create_dir_all(manifest.parent().unwrap()).unwrap();
-        let mut bytes = "# M5 manifest\n\n".to_owned();
-        append_manifest_entry(
+        // Refinement 3: canonical entries only, no prose (unless `prose` is set).
+        let mut bytes = String::new();
+        append_m5_entry(
             &mut bytes,
             1,
             "d11_signed",
@@ -3273,7 +3325,7 @@ mod m5_driver_fixtures {
         fs::write(&manifest, &bytes).unwrap();
         manifest_git(&repo, &["add", "--", M5_MANIFEST_REPO_PATH]);
         manifest_git(&repo, &["commit", "-qm", "Pin D11"]);
-        append_manifest_entry(&mut bytes, 2, "resume", {
+        append_m5_entry(&mut bytes, 2, "resume", {
             let mut entry = serde_json::json!({
                 "run_id": if altered { "m5-train/b9-draft" } else { run_id },
                 "last_published_update": next.saturating_sub(1),
@@ -3303,6 +3355,21 @@ mod m5_driver_fixtures {
 
     /// `_runtime_host` is the host the resuming process runs on; the launcher checks
     /// it against the signed host sidecar, and it never enters the entry.
+    /// One canonical M5 manifest entry: heading, blank line, and a fenced compact
+    /// JSON block, as `verify_m5_manifest_bytes` requires.
+    fn append_m5_entry(manifest: &mut String, seq: u64, kind: &str, mut fields: serde_json::Value) {
+        fields["seq"] = seq.into();
+        fields["kind"] = kind.into();
+        fields["time_et"] = "2026-11-25 12:00 ET".into();
+        fields["prefix_sha256"] = sha256_hex(manifest.as_bytes()).into();
+        if fields.get("files").is_none() {
+            fields["files"] = serde_json::json!({});
+        }
+        manifest.push_str(&format!(
+            "## Entry {seq}: {kind}\n\n```json\n{fields}\n```\n"
+        ));
+    }
+
     fn m5_manifest_resume(
         manifest: &Path,
         run_id: &str,
@@ -3862,5 +3929,60 @@ mod m5_driver_fixtures {
             ));
         }
         assert_eq!(receipts[0], receipts[1]);
+    }
+
+    #[test]
+    fn m5_resume_refuses_prose_or_a_host_filename_in_the_manifest() {
+        // Refinement 3: the receipt digests host-free bytes by construction.
+        let temp = TempTestDir::new("m5-canonical-manifest");
+        let root = temp.join("b1");
+        let pilot = FixturePilot(Arc::new(SampledPilot));
+        let mut driver =
+            TrainingDriver::open(m5_store_config(&root, 2), model_rows(), 1234).unwrap();
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update: 0 })
+        );
+        drop(driver);
+        fs::create_dir_all(root.join("pending/update-0001/partial")).unwrap();
+        fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+        let before = directory_bytes(&root);
+        let proof = m5_manifest_resume(&temp.join("base.md"), "m5-train/b1", 1, M5_TEST_HOST);
+        let canonical = fs::read_to_string(&proof.manifest).unwrap();
+        for (name, bytes) in [
+            ("prose", format!("# Moved to node-a\n\n{canonical}")),
+            ("filename", {
+                let mut bytes = canonical.clone();
+                append_m5_entry(
+                    &mut bytes,
+                    3,
+                    "resume",
+                    serde_json::json!({"run_id":"m5-train/b1","last_published_update":0,
+                        "resume_batch":1,"files":{"node-a-boot.txt":"aa".repeat(32)}}),
+                );
+                bytes
+            }),
+        ] {
+            let path = temp.join(format!("{name}-manifest.md"));
+            fs::write(&path, &bytes).unwrap();
+            let error =
+                mtg_kernel::cube_training_driver_v1::verify_m5_manifest_bytes(bytes.as_bytes())
+                    .err()
+                    .expect("non-canonical M5 bytes are refused");
+            assert!(
+                error.to_string().contains("no prose") || error.to_string().contains("fixed roles"),
+                "{name}: {error}"
+            );
+        }
+        // Through the resume path itself: prose in the pinned manifest is refused
+        // before any receipt.
+        let mut prose = proof.clone();
+        let text = format!("Notes on node-a.\n{canonical}");
+        fs::write(&prose.manifest, &text).unwrap();
+        prose.manifest_sha256 = sha256_hex(text.as_bytes());
+        let mut resume = m5_store_config(&root, 2);
+        resume.resume = Some(prose);
+        assert!(TrainingDriver::open(resume, model_rows(), 1234).is_err());
+        assert_eq!(directory_bytes(&root), before);
     }
 }

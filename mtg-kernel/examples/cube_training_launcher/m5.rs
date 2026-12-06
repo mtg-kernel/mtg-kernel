@@ -31,33 +31,36 @@
 //!   the common fields: no host and no host-naming text such as host-loss
 //!   evidence. Each M5 resume has an unhashed sidecar `resume-<seq>.host.json`
 //!   beside the manifest with `schema`, `entry_seq`, `host`, `host_loss_evidence`,
-//!   `signature_line`, `note_path` and `note_sha256`. Its signed note must hold
-//!   exactly one line `Destination host: <host>` equal to the sidecar's `host`.
+//!   `signature_line`, `note_path` and `note_sha256`, signed per D0's note rule.
+//!
+//! The manifest's bytes are exactly the canonical rendering of its entries (no
+//! prose), and `files` keys are the kind's fixed roles (`verify_m5_manifest_bytes`).
 //!
 //! As D0 requires of restart entries, a signature or sign-off line authorizes
 //! only if it begins "Research lead,", has no word "pending", and equals a
 //! complete line of the note at `note_path` (relative to the manifest's
 //! directory), whose sha256 is `note_sha256`.
 //!
-//! Ruling 3 (with the 2026-12-06 refinement): the authorized host is the host of
-//! the latest signed resume host sidecar, if any; otherwise the runtime host the
-//! lineage's first preparation recorded in `m5-timing/prepare-host-b<n>.json`
-//! under ROOT, published durably before the driver populates the run. Neither is
-//! hashed. Every preparation, run and resume compares this machine's own name with
-//! it. No manifest entry names a host, so no host enters the pinned manifest, the
-//! pre-run prefix, `run.json`, a resume receipt or any other hashed byte.
+//! Ruling 3 with refinements 1 to 3: PR2 refuses any host change. The authorized
+//! host is the one the lineage's first preparation committed in
+//! `m5-timing/prepare-host-b<n>.json` under ROOT, outside every hash. That
+//! preparation writes a provisional record (which never binds) after its
+//! read-only checks, and commits it, first writer wins, only once the driver has
+//! opened and holds runner.lock. Every preparation, run and resume compares this
+//! machine's own name with the authorized host, and a resume's sidecar must name
+//! it. No manifest entry names a host, so none enters a hashed byte.
 
 use super::{
     advance, predecessor_plan, set_table_metadata, valid_lead_branch, verify_run, Args, Baseline,
     Mode, Pinned, ResultBox, TablePins, Tables,
 };
 use mtg_kernel::cube_pod_runner_v1::{seed, PodPins, SeedPart};
-use mtg_kernel::cube_read_plan_v1::{sha256_hex, shakedown_entry_values};
+use mtg_kernel::cube_read_plan_v1::sha256_hex;
 use mtg_kernel::cube_training_driver_v1::{
     load_checkpoint_read_only_bytes_v1, m5_pilot_config_sha256, m5_run_id, m5_run_phase,
-    CensusBaselinePin, Checkpoint, M5Phase, M5RunBinding, M5Sizing, OpenIntent, PilotPin,
-    PilotProvider, ResumeAuthorization, RunConfig, TrainingDriver, M4_SMOKE_NAMESPACE,
-    M5_CENSUS_DRAFTED_BLOCKS, M5_CENSUS_DRAFTED_GAMES, M5_NAMESPACE,
+    verify_m5_manifest_bytes, CensusBaselinePin, Checkpoint, M5Phase, M5RunBinding, M5Sizing,
+    OpenIntent, PilotPin, PilotProvider, ResumeAuthorization, RunConfig, TrainingDriver,
+    M4_SMOKE_NAMESPACE, M5_CENSUS_DRAFTED_BLOCKS, M5_CENSUS_DRAFTED_GAMES, M5_NAMESPACE,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -138,8 +141,19 @@ fn unique<'a>(
     Ok(first)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test builds only: stands in for this machine's name on this test thread.
+    pub(super) static TEST_MACHINE_HOST: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Ruling 3: the executing machine's own name, never a value carried by inputs.
 pub(super) fn machine_host() -> ResultBox<String> {
+    #[cfg(test)]
+    if let Some(host) = TEST_MACHINE_HOST.with(|host| host.borrow().clone()) {
+        return Ok(host);
+    }
     let output = std::process::Command::new("hostname").output()?;
     let name = String::from_utf8(output.stdout)?.trim().to_owned();
     if !output.status.success() || name.is_empty() {
@@ -226,7 +240,8 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
     if !manifest.ends_with(b"\n") || manifest.contains(&b'\r') {
         return Err("M5-MANIFEST.md must use LF line endings and end with LF".into());
     }
-    let entries = shakedown_entry_values(&manifest)?;
+    // Refinement 3: host-free by construction, canonical entries only.
+    let entries = verify_m5_manifest_bytes(&manifest)?;
     if entries[0]["kind"] != "d11_signed"
         || !entries[0]["lead_branch"]
             .as_str()
@@ -390,25 +405,10 @@ pub(super) fn host_sidecar_path(manifest_dir: &Path, seq: u64) -> PathBuf {
     manifest_dir.join(format!("resume-{seq}.host.json"))
 }
 
-/// The host of the latest resume entry's signed host sidecar. A sidecar must be
-/// signed per D0's note rule, and its signature line must name its host.
-pub(super) fn latest_signed_host(admitted: &Admitted) -> ResultBox<Option<String>> {
-    for entry in admitted.entries.iter().rev() {
-        if entry["kind"] != "resume" {
-            continue;
-        }
-        let seq = entry["seq"].as_u64().ok_or("resume entry has no seq")?;
-        if let Some(host) = read_host_sidecar(admitted, seq)? {
-            return Ok(Some(host));
-        }
-    }
-    Ok(None)
-}
-
-/// The verified host of resume entry `seq`'s sidecar, if it has one. The sidecar
-/// carries the host-loss evidence and passes D0's note rule, and its signed note
-/// binds exactly one destination host, in its `Destination host:` line, which
-/// must equal the sidecar's host. Other hosts the note mentions authorize nothing.
+/// Refinement 3: PR2 refuses any host change. A resume's signed, unhashed
+/// sidecar carries the boot or claim evidence; it passes D0's note rule (which
+/// reads the note once and checks the line in those bytes) and names its host,
+/// which the caller requires to be the lineage's recorded host.
 pub(super) fn read_host_sidecar(admitted: &Admitted, seq: u64) -> ResultBox<Option<String>> {
     let path = host_sidecar_path(&admitted.manifest_dir, seq);
     if !path.try_exists()? {
@@ -440,27 +440,11 @@ pub(super) fn read_host_sidecar(admitted: &Admitted, seq: u64) -> ResultBox<Opti
         .filter(|host| !host.trim().is_empty())
         .ok_or("the host sidecar names no host")?;
     check_lead_signature(&sidecar, "signature_line", &admitted.manifest_dir)?;
-    let note = sidecar["note_path"]
-        .as_str()
-        .ok_or("the host sidecar names no note")?;
-    let note = fs::read(admitted.manifest_dir.join(note))?;
-    let destinations: Vec<&str> = std::str::from_utf8(&note)?
-        .lines()
-        .filter_map(|line| line.trim_end_matches('\r').strip_prefix(DESTINATION_FIELD))
-        .collect();
-    if destinations != [host] {
-        return Err(
-            "the host sidecar's signed note does not bind its host as the one destination".into(),
-        );
-    }
     Ok(Some(host.to_owned()))
 }
 
-/// The fixed note field that binds a sidecar's destination host.
-const DESTINATION_FIELD: &str = "Destination host: ";
-
-/// Where the lineage's first preparation records its runtime host: under ROOT,
-/// outside the run directory, so it can be published before the driver runs.
+/// The lineage's committed first-preparation host record, under ROOT and outside
+/// the run directory and every hash.
 pub(super) fn prepare_host_path(root: &Path, lineage: u64) -> PathBuf {
     root.join("m5-timing").join(format!(
         "prepare-host-{}.json",
@@ -468,7 +452,15 @@ pub(super) fn prepare_host_path(root: &Path, lineage: u64) -> PathBuf {
     ))
 }
 
-/// The runtime host the lineage's first preparation recorded, outside every hash.
+/// The provisional record written before the driver opens. It never binds.
+pub(super) fn provisional_host_path(root: &Path, lineage: u64) -> PathBuf {
+    root.join("m5-timing").join(format!(
+        "prepare-host-{}.provisional.json",
+        m5_run_id(M5Phase::B1, lineage)
+    ))
+}
+
+/// The host the lineage's first preparation committed, outside every hash.
 fn recorded_prepare_host(root: &Path, lineage: u64) -> ResultBox<Option<String>> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -492,43 +484,99 @@ fn recorded_prepare_host(root: &Path, lineage: u64) -> ResultBox<Option<String>>
     Ok(Some(record.host))
 }
 
-/// Publishes the record with first-writer-wins semantics: a synced temp file is
-/// hard-linked to the record's name, which fails if a record exists, so no record
-/// is ever replaced. Then the directory is synced, and its parent too when the
-/// directory is new, where the platform has directory sync (Windows has none).
-/// Returns the recorded host, which is another writer's if that writer won.
-pub(super) fn record_prepare_host(root: &Path, lineage: u64, host: &str) -> ResultBox<String> {
+/// Syncs a directory and its parent where the platform has directory sync
+/// (Windows has none), whoever created the directory.
+fn sync_directory_and_parent(directory: &Path) -> ResultBox<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(directory)?.sync_all()?;
+        if let Some(parent) = directory.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = directory;
+    Ok(())
+}
+
+/// Staging names: process id and a process-wide counter.
+fn stage_names(prefix: &str) -> impl Iterator<Item = String> + '_ {
     static STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    (0..64).map(move |_| {
+        let n = STAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!(".{prefix}-{pid}-{n}.tmp")
+    })
+}
+
+/// Writes and syncs `bytes` in a new file under the first free candidate name,
+/// created exclusively: a leftover name, which may be a hard link to a published
+/// record after a crash, is skipped and never truncated.
+pub(super) fn stage_exclusive(
+    directory: &Path,
+    candidates: impl IntoIterator<Item = String>,
+    bytes: &[u8],
+) -> ResultBox<PathBuf> {
+    for name in candidates {
+        let path = directory.join(name);
+        match fs::File::create_new(&path) {
+            Ok(mut file) => {
+                std::io::Write::write_all(&mut file, bytes)?;
+                file.sync_all()?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err("no free staging name for the preparation host record".into())
+}
+
+fn prepare_host_bytes(lineage: u64, host: &str) -> ResultBox<Vec<u8>> {
+    let run_id = format!("{M5_NAMESPACE}/{}", m5_run_id(M5Phase::B1, lineage));
+    Ok(serde_json::to_vec(
+        &json!({"schema":PREPARE_HOST_SCHEMA,"run_id":run_id,"host":host}),
+    )?)
+}
+
+/// Before the driver opens: the provisional record, which never binds and which
+/// any later attempt, on any host, may replace.
+pub(super) fn write_provisional_host(root: &Path, lineage: u64, host: &str) -> ResultBox<()> {
+    let path = provisional_host_path(root, lineage);
+    let directory = path.parent().ok_or("invalid preparation host path")?;
+    fs::create_dir_all(directory)?;
+    let stage = stage_exclusive(
+        directory,
+        stage_names("prepare-host"),
+        &prepare_host_bytes(lineage, host)?,
+    )?;
+    fs::rename(&stage, &path)?;
+    sync_directory_and_parent(directory)
+}
+
+/// Best effort: a refused or finished preparation leaves no provisional record.
+pub(super) fn discard_provisional_host(root: &Path, lineage: u64) {
+    let _ = fs::remove_file(provisional_host_path(root, lineage));
+}
+
+/// Commits the record with first-writer-wins semantics: an exclusively created,
+/// synced staging file is hard-linked to the record's name, which fails if a
+/// record exists, so no record is ever replaced. Then the directory and its
+/// parent are synced. Returns the committed host, another writer's if it won.
+pub(super) fn record_prepare_host(root: &Path, lineage: u64, host: &str) -> ResultBox<String> {
     let path = prepare_host_path(root, lineage);
     let directory = path.parent().ok_or("invalid preparation host path")?;
-    #[cfg(unix)]
-    let created = !directory.try_exists()?;
     fs::create_dir_all(directory)?;
-    let run_id = format!("{M5_NAMESPACE}/{}", m5_run_id(M5Phase::B1, lineage));
-    let record = json!({"schema":PREPARE_HOST_SCHEMA,"run_id":run_id,"host":host});
-    let stage = directory.join(format!(
-        ".prepare-host-{}-{}.tmp",
-        std::process::id(),
-        STAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    {
-        let mut file = fs::File::create(&stage)?;
-        std::io::Write::write_all(&mut file, &serde_json::to_vec(&record)?)?;
-        file.sync_all()?;
-    }
+    let stage = stage_exclusive(
+        directory,
+        stage_names("prepare-host"),
+        &prepare_host_bytes(lineage, host)?,
+    )?;
     let linked = fs::hard_link(&stage, &path);
     fs::remove_file(&stage)?;
     match linked {
         Ok(()) => {
-            #[cfg(unix)]
-            {
-                fs::File::open(directory)?.sync_all()?;
-                if created {
-                    if let Some(parent) = directory.parent() {
-                        fs::File::open(parent)?.sync_all()?;
-                    }
-                }
-            }
+            sync_directory_and_parent(directory)?;
             Ok(host.to_owned())
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -540,7 +588,7 @@ pub(super) fn record_prepare_host(root: &Path, lineage: u64, host: &str) -> Resu
 }
 
 /// The lineage's preparation lock: an OS lock on a file under ROOT/m5-timing,
-/// held from the host record until the driver has populated the run.
+/// held from the provisional record until the committed record.
 fn lock_preparation(root: &Path, lineage: u64) -> ResultBox<fs::File> {
     let directory = root.join("m5-timing");
     fs::create_dir_all(&directory)?;
@@ -559,17 +607,9 @@ fn lock_preparation(root: &Path, lineage: u64) -> ResultBox<fs::File> {
     }
 }
 
-/// Ruling 3: the latest signed host sidecar's host, else the runtime host
-/// recorded by lineage `lineage`'s first preparation. None before that first
-/// preparation when no signed sidecar names a host.
-pub(super) fn authorized_host(
-    admitted: &Admitted,
-    root: &Path,
-    lineage: u64,
-) -> ResultBox<Option<String>> {
-    if let Some(host) = latest_signed_host(admitted)? {
-        return Ok(Some(host));
-    }
+/// Ruling 3, refinement 3: the authorized host is the host the lineage's first
+/// preparation committed. PR2 refuses any host change. None before that commit.
+pub(super) fn authorized_host(root: &Path, lineage: u64) -> ResultBox<Option<String>> {
     recorded_prepare_host(root, lineage)
 }
 
@@ -684,8 +724,9 @@ pub(super) fn execute(
             "K2 waits for the certified gate pin (Gate 5); this launcher admits B1 and K1".into(),
         );
     }
-    // Ruling 3, on every path, proof-backed resumes included.
-    let authorized = authorized_host(&admitted, &args.root, lineage)?;
+    // Ruling 3, refinement 3, on every path, proof-backed resumes included: the
+    // lineage runs only on the host its first preparation committed.
+    let authorized = authorized_host(&args.root, lineage)?;
     if let Some((seq, _)) = &args.resume {
         usize::try_from(*seq)
             .ok()
@@ -693,17 +734,20 @@ pub(super) fn execute(
             .and_then(|index| admitted.entries.get(index))
             .filter(|entry| entry["kind"] == "resume")
             .ok_or("the resume entry is absent from the pinned manifest")?;
-        // Refinement 2: an M5 resume's host-loss evidence lives in its signed sidecar.
+        // Refinement 2: an M5 resume's host-loss evidence lives in its signed sidecar,
+        // which names the recorded host; PR2 refuses any other host.
         let host = read_host_sidecar(&admitted, *seq)?
             .ok_or("an M5 resume needs its signed host sidecar with the host-loss evidence")?;
         if authorized.as_deref() != Some(host.as_str()) {
-            return Err("the resume sidecar's host is not the latest signed host".into());
+            return Err(
+                "the resume sidecar names another host; PR2 refuses any host change".into(),
+            );
         }
     }
     match &authorized {
         Some(host) if *host != admitted.machine_host => {
             return Err(
-                "this machine is not the authorized host; a replacement host needs a lead-signed resume entry"
+                "this machine is not the lineage's authorized host; PR2 refuses any host change"
                     .into(),
             );
         }
@@ -782,19 +826,14 @@ pub(super) fn execute(
             return Err("stored builder initial checkpoint state sha256 mismatch".into());
         }
     }
-    // Refinement 2: B1's preparation records its host only after the read-only
-    // checks above, under the lineage's preparation lock, first writer wins, and
-    // before the driver populates the run, so an interruption retries on it.
-    let _preparation_lock = if args.prepare && is_builder {
+    // Refinements 2 and 3: after the read-only checks above and under the
+    // lineage's preparation lock, B1's first preparation writes a provisional host
+    // record, which never binds. It commits only once the driver has opened and
+    // holds runner.lock, and a refused open discards it.
+    let first_preparation = args.prepare && is_builder && authorized.is_none();
+    let _preparation_lock = if first_preparation {
         let lock = lock_preparation(&args.root, lineage)?;
-        if record_prepare_host(&args.root, lineage, &admitted.machine_host)?
-            != admitted.machine_host
-        {
-            return Err(
-                "this machine is not the authorized host; another host prepared this lineage"
-                    .into(),
-            );
-        }
+        write_provisional_host(&args.root, lineage, &admitted.machine_host)?;
         Some(lock)
     } else {
         None
@@ -810,27 +849,48 @@ pub(super) fn execute(
             None => TrainingDriver::open(cfg, rows.clone(), init)?,
         })
     };
-    let mut driver = if is_builder {
-        open_builder(config)?
-    } else if args.prepare {
-        let builder_entry = training_entry(&admitted.entries, &builder_run)?
-            .ok_or_else(|| format!("missing {builder_run} entry"))?;
-        let mut previous = builder_config;
-        previous.manifest_prefix_sha256 = Some(
-            builder_entry["prefix_sha256"]
-                .as_str()
-                .ok_or_else(|| format!("missing {builder_run} prefix"))?
-                .to_owned(),
-        );
-        // A5: open the predecessor with the plan its verified run.json records.
-        let saved = verify_run(&previous, builder_entry)?;
-        let previous = predecessor_plan(previous, saved);
-        previous.preflight_open()?;
-        let builder = open_builder(previous)?;
-        TrainingDriver::start_pick_phase(&builder, config)?
-    } else {
-        TrainingDriver::open_existing_pick_phase(config, rows.clone())?
+    let opened = (|| -> ResultBox<TrainingDriver> {
+        Ok(if is_builder {
+            open_builder(config)?
+        } else if args.prepare {
+            let builder_entry = training_entry(&admitted.entries, &builder_run)?
+                .ok_or_else(|| format!("missing {builder_run} entry"))?;
+            let mut previous = builder_config;
+            previous.manifest_prefix_sha256 = Some(
+                builder_entry["prefix_sha256"]
+                    .as_str()
+                    .ok_or_else(|| format!("missing {builder_run} prefix"))?
+                    .to_owned(),
+            );
+            // A5: open the predecessor with the plan its verified run.json records.
+            let saved = verify_run(&previous, builder_entry)?;
+            let previous = predecessor_plan(previous, saved);
+            previous.preflight_open()?;
+            let builder = open_builder(previous)?;
+            TrainingDriver::start_pick_phase(&builder, config)?
+        } else {
+            TrainingDriver::open_existing_pick_phase(config, rows.clone())?
+        })
+    })();
+    let mut driver = match opened {
+        Ok(driver) => driver,
+        Err(error) => {
+            if first_preparation {
+                discard_provisional_host(&args.root, lineage);
+            }
+            return Err(error);
+        }
     };
+    if first_preparation {
+        let committed = record_prepare_host(&args.root, lineage, &admitted.machine_host)?;
+        discard_provisional_host(&args.root, lineage);
+        if committed != admitted.machine_host {
+            return Err(
+                "this machine is not the lineage's authorized host; another host prepared it"
+                    .into(),
+            );
+        }
+    }
     let run_id = format!("{M5_NAMESPACE}/{run}");
     let run_path = root.join("run.json");
     if args.prepare {
@@ -867,9 +927,6 @@ fn smoke(
         || args.resume.is_some()
     {
         return Err("the smoke takes no pilot, census, checkpoint or resume".into());
-    }
-    if latest_signed_host(&admitted)?.is_some_and(|host| host != admitted.machine_host) {
-        return Err("the smoke runs on the authorized host".into());
     }
     let mut cfg = RunConfig::m4_smoke(args.root.join(&args.run), args.run.as_str());
     cfg.workers = args.threads;

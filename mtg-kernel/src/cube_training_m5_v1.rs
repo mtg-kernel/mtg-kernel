@@ -8,7 +8,7 @@ use super::{
 };
 use crate::cube_pilot_adapter_v1::D9PilotConfig;
 use crate::cube_pod_runner_v1::{is_sha256_hex, PodRecordVersion};
-use crate::cube_read_plan_v1::{sha256_hex, to_canonical_compact_json};
+use crate::cube_read_plan_v1::{sha256_hex, shakedown_entry_values, to_canonical_compact_json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -19,6 +19,55 @@ pub const M5_LABEL: &str = "m5";
 pub const M5_PILOT_SAMPLE_DENOM: u64 = 16;
 /// D11.4 item 2: `U_K2 = 256` updates.
 pub const M5_K2_UPDATES: u64 = 256;
+/// The fixed `files` roles each M5 manifest entry kind may pin. No other key, and
+/// so no arbitrary file name, enters the pinned bytes.
+fn m5_file_roles(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "d11_signed" => &["d11", "m4_interfaces"],
+        "m5_build" => &["build_record"],
+        "m5_pilot" => &["pilot_config"],
+        "training_run" => &["run.json"],
+        _ => &[],
+    }
+}
+
+/// Ruling 3, refinement 3: an M5 manifest's pinned bytes are host-free by
+/// construction. They must be exactly the canonical rendering of its entries,
+/// `## Entry <seq>: <kind>`, a blank line and one fenced canonical compact JSON
+/// block each, with no prose anywhere, and each entry pins files only by its
+/// kind's fixed roles. Returns the entries.
+pub fn verify_m5_manifest_bytes(bytes: &[u8]) -> Result<Vec<Value>, TrainingDriverError> {
+    let entries = shakedown_entry_values(bytes)?;
+    let mut rendered = String::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let kind = entry["kind"]
+            .as_str()
+            .ok_or_else(|| invalid("M5 manifest entry has no kind"))?;
+        let files = entry["files"]
+            .as_object()
+            .ok_or_else(|| invalid("M5 manifest entry has no files map"))?;
+        if files
+            .keys()
+            .any(|key| !m5_file_roles(kind).contains(&key.as_str()))
+        {
+            return Err(invalid(
+                "an M5 manifest entry pins a file outside its kind's fixed roles",
+            ));
+        }
+        rendered.push_str(&format!(
+            "## Entry {}: {kind}\n\n```json\n{}\n```\n",
+            index + 1,
+            to_canonical_compact_json(entry)?
+        ));
+    }
+    if rendered.as_bytes() != bytes {
+        return Err(invalid(
+            "an M5 manifest holds only canonical entries, with no prose",
+        ));
+    }
+    Ok(entries)
+}
+
 /// D11.2 Gate 1 item 3: the isolated D15 uniform smoke, whose weights are discarded.
 pub const M4_SMOKE_NAMESPACE: &str = "m4-smoke";
 pub const M4_SMOKE_LABEL: &str = "smoke";
