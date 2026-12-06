@@ -5137,7 +5137,7 @@ fn sba_fixed_point_with_protected_triggers(
         // Every sweep counts against the driver call's step budget
         // (`step_bound_v1`): a sweep that keeps reporting a change halts
         // there instead of spinning.
-        if crate::step_bound_v1::inner_pass(state) {
+        if crate::step_bound_v1::inner_pass(state).is_err() {
             return any_changed;
         }
         // Refuse the entire sweep before legend/death/detachment mutations.
@@ -5243,6 +5243,12 @@ fn sba_fixed_point_with_protected_triggers(
                 protected_triggers,
             );
             crate::event::commit_sba_death_batch_v1(state, dying, protected_triggers);
+            // A departure may be the crossing: the sweep stops there (no
+            // counter, attachment, Role, Saga, loss or token step follows);
+            // the enclosing boundary returns the terminal.
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return true;
+            }
             if (cfg!(feature = "eternal-fixtures") || crate::graveyard_order_v1::enabled(state))
                 && state.engine.halted.is_some()
             {
@@ -5300,6 +5306,9 @@ fn sba_fixed_point_with_protected_triggers(
         // that lacks Equipment, is a creature, or is attached to itself or an
         // illegal/protected host.
         changed |= unattach_illegal_non_aura_attachments(state);
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return true;
+        }
         if !ordered_graveyard {
             let invalid_auras = state
                 .objects
@@ -5312,6 +5321,9 @@ fn sba_fixed_point_with_protected_triggers(
                     crate::event::ProposedEvent::zone_change(id, Zone::Graveyard),
                 );
                 changed = true;
+                if crate::step_bound_v1::work_exceeded_v1(state) {
+                    return true;
+                }
                 #[cfg(feature = "eternal-fixtures")]
                 if crate::full_text_v1::donor_refusal_at(
                     state,
@@ -5362,6 +5374,9 @@ fn sba_fixed_point_with_protected_triggers(
                 crate::event::ProposedEvent::zone_change(id, Zone::Graveyard),
             );
             changed = true;
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return true;
+            }
             #[cfg(feature = "eternal-fixtures")]
             if crate::full_text_v1::donor_refusal_at(
                 state,
@@ -5410,6 +5425,9 @@ fn sba_fixed_point_with_protected_triggers(
                 crate::event::ProposedEvent::zone_change(id, Zone::Graveyard),
             );
             changed = true;
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return true;
+            }
             #[cfg(feature = "eternal-fixtures")]
             if crate::full_text_v1::donor_refusal_at(
                 state,
@@ -5425,12 +5443,15 @@ fn sba_fixed_point_with_protected_triggers(
         // attempted to draw from an empty library loses. 704.5c: a player
         // with ten or more poison counters loses.
         for p in [PlayerId::P0, PlayerId::P1] {
-            let ps = &mut state.players[p.index()];
+            let ps = &state.players[p.index()];
             if !protected_players[p.index()]
                 && !ps.has_lost
                 && (ps.life <= 0 || ps.drew_from_empty || ps.poison_counters.0 >= 10)
             {
-                ps.has_lost = true;
+                if !crate::step_bound_v1::allow_natural_terminal_v1(state) {
+                    return any_changed || changed;
+                }
+                state.players[p.index()].has_lost = true;
                 changed = true;
             }
         }
@@ -5456,6 +5477,9 @@ fn sba_fixed_point_with_protected_triggers(
             .map(|(id, _)| id)
             .collect();
         for id in leaving {
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return true;
+            }
             if crate::event::cease_to_exist(state, id) {
                 changed = true;
                 #[cfg(feature = "eternal-fixtures")]
@@ -5498,6 +5522,10 @@ pub fn collect_and_process(state: &mut GameState) -> Vec<PendingTrigger> {
 /// spells; each cast must capture its triggers before the next one changes
 /// spell counts, source membership, or other trigger conditions.
 pub(crate) fn capture_triggers_without_sba(state: &mut GameState) -> Vec<PendingTrigger> {
+    // A crossed interval captures nothing: no event or object scan.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Vec::new();
+    }
     crate::engine::refresh_face_down_lookers(state);
     let mut waiting = crate::wildwood_scourge_v1::take_captures(state);
     waiting.extend(crate::raid_entry_custody_v1::take_captures(state));
@@ -5524,7 +5552,15 @@ pub(crate) fn capture_triggers_without_sba(state: &mut GameState) -> Vec<Pending
     // trigger must not disappear merely because its source dies during that
     // check, so match the pre-SBA batch while its sources still occupy the
     // zones from which their abilities function.
-    waiting.extend(triggers_from_events(state, &events, kicked_source));
+    let collected = triggers_from_events(state, &events, kicked_source);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Vec::new();
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::refresh_staged_eternal_entry_v1(state);
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "partial collector tail");
+    waiting.extend(collected);
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c6a_v1::clear_collected_exile_batches(state);
     waiting
@@ -5540,14 +5576,32 @@ pub(crate) fn capture_triggers_without_sba_owning(
     state: &mut GameState,
     resolving: &crate::state::StackItem,
 ) -> Vec<PendingTrigger> {
-    if state.stack.iter().any(|row| row == resolving) {
-        return capture_triggers_without_sba(state);
+    if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+        crossed.settle_at(state, resolving.source);
+        return Vec::new();
     }
+    if state.stack.iter().any(|row| row == resolving) {
+        let captures = capture_triggers_without_sba(state);
+        if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+            crossed.settle_at(state, resolving.source);
+            return Vec::new();
+        }
+        return captures;
+    }
+    let remaining_stack = state.stack.clone();
     let index = crate::engine::resolution_cast_v1::restore_index(state, resolving.v4.stack_item_id);
     state.stack.insert(index, resolving.clone());
-    let loaned = state.stack.clone();
     let captures = capture_triggers_without_sba(state);
-    if state.stack != loaned {
+    if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+        state.stack = remaining_stack;
+        crossed.settle_at(state, resolving.source);
+        return Vec::new();
+    }
+    if state.stack.len() != remaining_stack.len() + 1
+        || state.stack[index] != *resolving
+        || state.stack[..index] != remaining_stack[..index]
+        || state.stack[index + 1..] != remaining_stack[index..]
+    {
         state.engine.halted.get_or_insert((
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             resolving.source,
@@ -5574,7 +5628,8 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
     state: &mut GameState,
     mut waiting: Vec<PendingTrigger>,
 ) -> (Vec<PendingTrigger>, bool, bool) {
-    if state.pending_legend_rule_v1.is_some()
+    if crate::step_bound_v1::work_exceeded_v1(state)
+        || state.pending_legend_rule_v1.is_some()
         || crate::engine::halt_on_invalid_battlefield_pt(state)
     {
         return (Vec::new(), false, false);
@@ -5598,6 +5653,11 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
         }
     }
     let pre_sba = capture_triggers_without_sba(state);
+    // A crossing in the capture ends the checkpoint: no SBA sweep, second
+    // capture or target scan; the caller leaves its queue as it stood.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return (Vec::new(), false, false);
+    }
     // This checkpoint ends the resolving item's ownership of its kick marker.
     state.engine.pending_kicked_source = None;
     state.engine.battlemage_entry_v1.0 = None;
@@ -5624,7 +5684,10 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
     // checkpoint, not some later action. Match that second batch only after
     // the fixed point, then order both batches together under 603.3b.
     let sba_changed = sba_fixed_point_with_protected_triggers(state, &new_triggers);
-    if state.engine.halted.is_some() || state.pending_legend_rule_v1.is_some() {
+    if state.engine.halted.is_some()
+        || state.pending_legend_rule_v1.is_some()
+        || crate::step_bound_v1::work_exceeded_v1(state)
+    {
         return (Vec::new(), sba_changed, !new_triggers.is_empty());
     }
     // SBA entry/replacement work can itself commit counters. Merge those
@@ -5645,6 +5708,11 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
         );
     }
     let post_sba = triggers_from_events(state, &sba_events, None);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return (Vec::new(), sba_changed, false);
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::refresh_staged_eternal_entry_v1(state);
     #[cfg(feature = "eternal-fixtures")]
     if eternal_checkpoint_hold {
         new_triggers = crate::eternal_vintage_e7b_v1::dredge::take_captures(state);
@@ -5663,25 +5731,47 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
     // targets must be legal for the trigger's own source (protection,
     // "other than this"), the same set its target decision will offer.
     let triggered = !new_triggers.is_empty();
-    new_triggers.retain(|pending| {
-        let keep = crate::engine::pending_trigger_targets_can_complete(pending, state);
-        if !keep {
-            crate::banishing_light_v1::discard_without_targets(state, pending);
-            if crate::faebloom_trick_v43::drop_unavailable(state, pending).is_err()
-                || crate::stromkirk_dispatch_v1::unavailable(state, pending).is_err()
-                || crate::ashroot_dispatch_v2::unavailable(state, pending).is_err()
-                || crate::raid_entry_custody_v1::record_drop(state, pending).is_err()
-                || crate::fiendish_panda_v1::custody::unavailable(state, pending).is_err()
-            {
-                state.engine.halted = Some((
-                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                    pending.source,
-                ));
-            }
+    let mut kept = Vec::with_capacity(new_triggers.len());
+    for pending in new_triggers {
+        // A drop receipt may be the crossing: no later trigger is visited,
+        // checked or dropped, and placement keeps nothing.
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            break;
         }
-        keep
-    });
-    if state.engine.halted.is_some() {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "trigger placement visit");
+        if crate::engine::pending_trigger_targets_can_complete(&pending, state) {
+            kept.push(pending);
+            continue;
+        }
+        crate::banishing_light_v1::discard_without_targets(state, &pending);
+        if crate::engine::stop_crossed_at_v1(state, pending.source) {
+            break;
+        }
+        let refused = crate::faebloom_trick_v43::drop_unavailable(state, &pending).is_err()
+            || crate::step_bound_v1::work_exceeded_v1(state)
+            || crate::stromkirk_dispatch_v1::unavailable(state, &pending).is_err()
+            || crate::step_bound_v1::work_exceeded_v1(state)
+            || crate::ashroot_dispatch_v2::unavailable(state, &pending).is_err()
+            || crate::step_bound_v1::work_exceeded_v1(state)
+            || crate::raid_entry_custody_v1::record_drop(state, &pending).is_err()
+            || crate::step_bound_v1::work_exceeded_v1(state)
+            || crate::fiendish_panda_v1::custody::unavailable(state, &pending).is_err();
+        // A drop row may be the crossing: it settles with the dropped
+        // trigger's source (held here, outside the queue), and no later
+        // trigger is visited.
+        if crate::engine::stop_crossed_at_v1(state, pending.source) {
+            break;
+        }
+        if refused {
+            state.engine.halted = Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                pending.source,
+            ));
+        }
+    }
+    let new_triggers = kept;
+    if state.engine.halted.is_some() || crate::step_bound_v1::work_exceeded_v1(state) {
         return (Vec::new(), false, false);
     }
 
@@ -5738,6 +5828,9 @@ fn triggers_from_events(
     events: &[CommittedEvent],
     kicked_source: Option<ObjectId>,
 ) -> Vec<PendingTrigger> {
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Vec::new();
+    }
     let mut uses = state.trigger_uses_v1.clone().unwrap_or_default();
     uses.retain(|entry| {
         entry.turn == state.turn_key_v1()
@@ -5751,256 +5844,66 @@ fn triggers_from_events(
                 })
     });
     let mut new_triggers = state.legend_pending_v1.take().unwrap_or_default();
-    match crate::effect::curator_v1::collect(state, events) {
-        Ok(p) => new_triggers.extend(p),
-        Err(_) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ObjectId(0),
-            ));
-            return Vec::new();
-        }
+    // Collection can spend the last step in a receipt while returning a
+    // native result. Check the meter before accepting it or calling another
+    // collector.
+    macro_rules! collect {
+        ($collector:path, $error_source:expr) => {{
+            let result = $collector(state, events);
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return Vec::new();
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "trigger collector result",
+            );
+            match result {
+                Ok(pending) => new_triggers.extend(pending),
+                Err(error) => {
+                    state.engine.halted = Some((
+                        crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                        ($error_source)(error),
+                    ));
+                    return Vec::new();
+                }
+            }
+        }};
+        ($collector:path) => {
+            collect!($collector, |source| source)
+        };
     }
-    match crate::event::collect_copied_token_end_step_v1(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(_) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ObjectId(0),
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::effect::sphinx_lore_v1::collect(state, events) {
-        Ok(p) => new_triggers.extend(p),
-        Err(_) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ObjectId(0),
-            ));
-            return vec![];
-        }
-    }
-    match crate::effect::kaito_cunning_v75::collect(state, events) {
-        Ok(p) => new_triggers.extend(p),
-        Err(_) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ObjectId(0),
-            ));
-            return vec![];
-        }
-    }
-    match crate::effect::greatwurm_v1::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(_) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ObjectId(0),
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::event::collect_lathril_v1(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(_) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ObjectId(0),
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::effect::thousand_year_storm_v1::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(_) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ObjectId(0),
-            ));
-            return vec![];
-        }
-    }
-    match crate::event::collect_tutelage_v1(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(_) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ObjectId(0),
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::event::niv_mizzet_visionary_triggers_v1(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(source) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                source,
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::drake_hatcher_v1::custody::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(_) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ObjectId(0),
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::ashroot_dispatch_v2::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(source) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                source,
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::vampire_gourmand_dispatch_v2::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(source) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                source,
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::bloodthirsty_conqueror_v49::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(source) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                source,
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::snack_wide_life_v59::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(source) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                source,
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::high_society_hunter_v1::collect_attacks(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(source) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                source,
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::faebloom_trick_v43::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(source) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                source,
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::stromkirk_dispatch_v1::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(source) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                source,
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::banishing_light_v1::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(source) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                source,
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::cerberus_capture_v1::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(source) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                source,
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::fiendish_panda_v1::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(source) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                source,
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::fake_your_own_death_v50::death_custody::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(source) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                source,
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::authority_of_the_consuls_v1::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(source) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                source,
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::garruks_uprising_v1::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(source) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                source,
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::fishing_pole_v39::lifecycle::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(source) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                source,
-            ));
-            return Vec::new();
-        }
-    }
-    match crate::arahbo_v1::collect(state, events) {
-        Ok(pending) => new_triggers.extend(pending),
-        Err(source) => {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                source,
-            ));
-            return Vec::new();
-        }
-    }
+    collect!(crate::effect::curator_v1::collect, |_| ObjectId(0));
+    collect!(
+        crate::event::collect_copied_token_end_step_v1,
+        |_| ObjectId(0)
+    );
+    collect!(crate::effect::sphinx_lore_v1::collect, |_| ObjectId(0));
+    collect!(crate::effect::kaito_cunning_v75::collect, |_| ObjectId(0));
+    collect!(crate::effect::greatwurm_v1::collect, |_| ObjectId(0));
+    collect!(crate::event::collect_lathril_v1, |_| ObjectId(0));
+    collect!(
+        crate::effect::thousand_year_storm_v1::collect,
+        |_| ObjectId(0)
+    );
+    collect!(crate::event::collect_tutelage_v1, |_| ObjectId(0));
+    collect!(crate::event::niv_mizzet_visionary_triggers_v1);
+    collect!(crate::drake_hatcher_v1::custody::collect, |_| ObjectId(0));
+    collect!(crate::ashroot_dispatch_v2::collect);
+    collect!(crate::vampire_gourmand_dispatch_v2::collect);
+    collect!(crate::bloodthirsty_conqueror_v49::collect);
+    collect!(crate::snack_wide_life_v59::collect);
+    collect!(crate::high_society_hunter_v1::collect_attacks);
+    collect!(crate::faebloom_trick_v43::collect);
+    collect!(crate::stromkirk_dispatch_v1::collect);
+    collect!(crate::banishing_light_v1::collect);
+    collect!(crate::cerberus_capture_v1::collect);
+    collect!(crate::fiendish_panda_v1::collect);
+    collect!(crate::fake_your_own_death_v50::death_custody::collect);
+    collect!(crate::authority_of_the_consuls_v1::collect);
+    collect!(crate::garruks_uprising_v1::collect);
+    collect!(crate::fishing_pole_v39::lifecycle::collect);
+    collect!(crate::arahbo_v1::collect);
     if events.is_empty() {
         // Nothing can match an empty batch; only the use-ledger pruning
         // above is observable. Premodern wave P1a's hooks queue triggers
@@ -6078,7 +5981,11 @@ fn triggers_from_events(
             }
         }
     }
-    match crate::effect::kykar_v1::collect(state, events) {
+    let kykar = crate::effect::kykar_v1::collect(state, events);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Vec::new();
+    }
+    match kykar {
         Ok(pending) => new_triggers.extend(pending),
         Err(_error) => {
             #[cfg(test)]
@@ -6154,11 +6061,18 @@ fn triggers_from_events(
     // Consume only after every new capture in this batch validates. Refusal
     // leaves committed history intact, and a replay cannot collect again.
     for history_index in death_capture_authorities {
-        state.engine.event_history.push(
-            CommittedEvent::ControlledCreatureDeathCaptureCollectedV1 {
+        // A collection receipt may be the crossing: no further receipt and
+        // no event or object scan follows it.
+        if state
+            .engine
+            .event_history
+            .push(CommittedEvent::ControlledCreatureDeathCaptureCollectedV1 {
                 capture_history_index: u64::try_from(history_index).expect("bounded event history"),
-            },
-        );
+            })
+            .is_err()
+        {
+            return Vec::new();
+        }
     }
     let may_trigger = card_defs_with_event_triggers();
     let mut copied_definitions = Vec::new();
@@ -6971,7 +6885,11 @@ fn triggers_from_events(
     ));
     #[cfg(feature = "eternal-fixtures")]
     {
-        new_triggers.extend(crate::eternal_cards_v1::delayed_triggers(state, events));
+        let delayed = crate::eternal_cards_v1::delayed_triggers(state, events);
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return Vec::new();
+        }
+        new_triggers.extend(delayed);
         if events
             .iter()
             .any(|event| matches!(event, CommittedEvent::BeginningEndStep { .. }))
@@ -8167,7 +8085,8 @@ mod tests {
             let attacker = put(&mut state, actor, "Guttersnipe", Zone::Battlefield);
             let entrant = put(&mut state, actor, "Guttersnipe", Zone::Hand);
             state.step = Step::DeclareAttackers;
-            engine::step(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![attacker]))
+                .unwrap();
             crate::event::propose_and_commit(
                 &mut state,
                 crate::event::ProposedEvent::zone_change(entrant, Zone::Battlefield),
@@ -8213,11 +8132,19 @@ mod tests {
                 match engine::advance_until_decision(&mut stale) {
                     engine::Decision::CastSpellOrPass { .. } => {}
                     engine::Decision::DeclareBlockers { .. } => {
-                        engine::step(&mut stale, Action::DeclareBlockers(Vec::new())).unwrap();
+                        engine::issue_and_step_for_test(
+                            &mut stale,
+                            Action::DeclareBlockers(Vec::new()),
+                        )
+                        .unwrap();
                         continue;
                     }
                     engine::Decision::DeclareAttackers { .. } => {
-                        engine::step(&mut stale, Action::DeclareAttackers(Vec::new())).unwrap();
+                        engine::issue_and_step_for_test(
+                            &mut stale,
+                            Action::DeclareAttackers(Vec::new()),
+                        )
+                        .unwrap();
                         continue;
                     }
                     other => panic!("unexpected real Raid turn transition {other:?}"),
@@ -8225,7 +8152,7 @@ mod tests {
                 if stale.turn != original_turn {
                     break;
                 }
-                engine::step(&mut stale, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut stale, Action::Pass).unwrap();
             }
             assert_ne!(stale.turn, original_turn);
             assert!(stale.attack_declaration_turn_v1.is_none());
@@ -8247,7 +8174,7 @@ mod tests {
         for actor in [PlayerId::P0, PlayerId::P1] {
             let mut state = ready_state_for(actor);
             state.step = Step::DeclareAttackers;
-            engine::step(&mut state, Action::DeclareAttackers(vec![])).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![])).unwrap();
             let source = put(&mut state, actor, "Guttersnipe", Zone::Hand);
             crate::event::propose_and_commit(
                 &mut state,
@@ -8299,7 +8226,8 @@ mod tests {
                     decision,
                     crate::engine::Decision::CastSpellOrPass { .. }
                 ));
-                crate::engine::step(&mut state, crate::engine::Action::Pass).unwrap();
+                crate::engine::issue_and_step_for_test(&mut state, crate::engine::Action::Pass)
+                    .unwrap();
             }
             assert_eq!(state.step, crate::state::Step::BeginCombat);
             assert_eq!(state.engine.event_history.iter().filter(|event| {

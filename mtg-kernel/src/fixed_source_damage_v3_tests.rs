@@ -1,4 +1,6 @@
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use std::hash::{Hash, Hasher};
 #[test]
 fn absent_fixed_marker_has_no_hash_input_or_serialized_stack_field() {
@@ -50,12 +52,13 @@ fn future_real_firebrand_counter_primitive_owns_removal_and_refuses_erasure_both
         assert!(
             matches!(engine::advance_until_decision(&mut state),Decision::CastSpellOrPass{player,..} if player==caster)
         );
-        engine::step(&mut state, Action::ActivateAbility(fire, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(fire, 0)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         let _ = engine::advance_until_decision(&mut state);
         let item = state
             .stack
@@ -88,12 +91,12 @@ fn future_real_firebrand_counter_primitive_owns_removal_and_refuses_erasure_both
             .event_history
             .retain(|e| !matches!(e, CommittedEvent::FixedDamageRemovedV3 { .. }));
         let before = serde_json::to_vec(&erased).unwrap();
-        assert!(engine::step(&mut erased, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut erased, Action::Pass).is_err());
         assert_eq!(serde_json::to_vec(&erased).unwrap(), before);
         let mut reintroduced = state.clone();
         reintroduced.stack.push(item);
         let before = serde_json::to_vec(&reintroduced).unwrap();
-        assert!(engine::step(&mut reintroduced, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut reintroduced, Action::Pass).is_err());
         assert_eq!(serde_json::to_vec(&reintroduced).unwrap(), before);
     }
 }
@@ -126,12 +129,13 @@ fn closed_fixed_damage_proof_rejects_live_state_tamper_after_cached_cursor() {
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ));
-    engine::step(&mut state, Action::ActivateAbility(fire, 0)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(fire, 0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+        .unwrap();
     let _ = engine::advance_until_decision(&mut state);
     let item = state
         .stack
@@ -139,8 +143,8 @@ fn closed_fixed_damage_proof_rejects_live_state_tamper_after_cached_cursor() {
         .find(|i| i.source == fire)
         .unwrap()
         .clone();
-    engine::step(&mut state, Action::Pass).unwrap();
-    engine::step(&mut state, Action::Pass).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     let _ = engine::advance_until_decision(&mut state);
     assert!(state.stack.is_empty());
     assert_eq!(state.objects.get(target).zone, Zone::Graveyard);
@@ -162,7 +166,8 @@ fn closed_fixed_damage_proof_rejects_live_state_tamper_after_cached_cursor() {
             .event_history
             .push(CommittedEvent::UpkeepBegan {
                 player: PlayerId::P0,
-            });
+            })
+            .defer_crossing_v1();
     }
     let uses_before = proof_tests_v1::uses();
     validate_state(&state).unwrap();

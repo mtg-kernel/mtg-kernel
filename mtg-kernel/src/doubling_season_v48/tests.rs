@@ -1,6 +1,8 @@
 use super::*;
 use crate::event::{self, ProposedEvent};
 use crate::policy_observation_v6::tests::{put, ready_state_for};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 fn bytes(state: &GameState) -> Vec<u8> {
     serde_json::to_vec(state).unwrap()
@@ -162,7 +164,7 @@ fn actual_simultaneous_expanded_roster_original_control_and_private_receipt_refu
                 .clone();
             forged.engine.event_log.push(marker);
             let before = bytes(&forged);
-            assert!(engine::step(&mut forged, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut forged, Action::Pass).is_err());
             assert_eq!(bytes(&forged), before);
             let mut forged = restore(&stable);
             let event::CommittedEvent::TokenCreationReplacementV48 { creation } = forged
@@ -176,7 +178,7 @@ fn actual_simultaneous_expanded_roster_original_control_and_private_receipt_refu
             };
             creation.created.pop();
             let before = bytes(&forged);
-            assert!(engine::step(&mut forged, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut forged, Action::Pass).is_err());
             assert_eq!(bytes(&forged), before);
         }
     }
@@ -243,7 +245,7 @@ fn actual_ajani_entry_eight_and_genuine_zero_target_plus_cost_one() {
         );
         let ajani = put(&mut state, actor, "Ajani, Caller of the Pride", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::W.pool_index()] = 3;
-        engine::step(&mut state, Action::CastSpell(ajani)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(ajani)).unwrap();
         for _ in 0..32 {
             let d = engine::advance_until_decision(&mut state);
             assert!(!matches!(d, Decision::Halted { .. }), "{d:?}");
@@ -251,7 +253,7 @@ fn actual_ajani_entry_eight_and_genuine_zero_target_plus_cost_one() {
                 break;
             }
             assert!(matches!(d, Decision::CastSpellOrPass { .. }));
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert_eq!(crate::planeswalker_v1::loyalty(&state, ajani), Some(8));
         let mut restored = restore(&state);
@@ -259,12 +261,12 @@ fn actual_ajani_entry_eight_and_genuine_zero_target_plus_cost_one() {
             assert!(
                 matches!(engine::advance_until_decision(branch),Decision::CastSpellOrPass {player,..} if player==actor)
             );
-            engine::step(branch, Action::ActivateAbility(ajani, 0)).unwrap();
+            engine::issue_and_step_for_test(branch, Action::ActivateAbility(ajani, 0)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(branch),
                 Decision::ChooseEffectTargets { .. }
             ));
-            engine::step(branch, Action::FinishEffectSelection).unwrap();
+            engine::issue_and_step_for_test(branch, Action::FinishEffectSelection).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(branch),
                 Decision::CastSpellOrPass { .. }
@@ -277,7 +279,7 @@ fn actual_ajani_entry_eight_and_genuine_zero_target_plus_cost_one() {
                     engine::advance_until_decision(branch),
                     Decision::CastSpellOrPass { .. }
                 ));
-                engine::step(branch, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(branch, Action::Pass).unwrap();
             }
             crate::ajani_full_v42::lifecycle::validate_state(branch).unwrap();
             assert_eq!(crate::planeswalker_v1::loyalty(branch, ajani), Some(9));
@@ -295,7 +297,7 @@ fn cast_season(state: &mut GameState, actor: PlayerId) -> ObjectId {
     let source = put(state, actor, "Doubling Season", Zone::Hand);
     state.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = 1;
     state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 4;
-    engine::step(state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
     assert!(
         matches!(engine::advance_until_decision(state),Decision::CastSpellOrPass{player,..} if player==actor)
     );
@@ -311,7 +313,7 @@ fn cast_season(state: &mut GameState, actor: PlayerId) -> ObjectId {
             assert!(state.stack.is_empty());
             return source;
         }
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("actual Season spell did not resolve");
 }
@@ -344,7 +346,7 @@ fn paid_stack_source_for_entry_primitive(
         };
         state.players[owner.index()].mana_pool[color.pool_index()] += 1;
     }
-    engine::step(state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
     let mut decision = engine::advance_until_decision(state);
     if let Decision::ChooseTargets {
         player,
@@ -357,7 +359,8 @@ fn paid_stack_source_for_entry_primitive(
         assert_eq!(player, owner);
         assert_eq!(announced, source);
         assert!(legal_targets.contains(&Target::Object(target)));
-        engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         decision = engine::advance_until_decision(state);
     }
     assert!(matches!(decision, Decision::CastSpellOrPass { player, .. } if player == owner));
@@ -686,7 +689,7 @@ fn actual_original_world_rejects_rewritten_replacement_roster_after_source_depar
             for _ in 0..3 {
                 let mut branch = restore(&forged);
                 let before = bytes(&branch);
-                assert!(engine::step(&mut branch, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut branch, Action::Pass).is_err());
                 assert_eq!(bytes(&branch), before);
                 let mut automatic = restore(&forged);
                 assert!(matches!(
@@ -806,7 +809,7 @@ fn genuine_played_land_rule_entry_and_effect_entry_sample_distinct_origins() {
                 .len(),
             1
         );
-        engine::step(&mut state, Action::PlayLand(land)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::PlayLand(land)).unwrap();
         assert_eq!(state.objects.get(land).zone, Zone::Battlefield);
         assert_eq!(state.players[actor.index()].lands_played_this_turn, 1);
         assert_eq!(restore(&state), state);
@@ -935,7 +938,7 @@ fn genuine_arahbo_self_entry_is_expanded_once_and_full_roster_closure_both_seats
         let source = put(&mut state, actor, "Arahbo, the First Fang", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::W.pool_index()] = 1;
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 2;
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state),Decision::CastSpellOrPass {player,..} if player==actor)
         );
@@ -950,7 +953,7 @@ fn genuine_arahbo_self_entry_is_expanded_once_and_full_roster_closure_both_seats
                 break;
             }
             assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         let cat = crate::arahbo_v1::cat_token_definition().unwrap();
         let occurrences=state.engine.event_history.iter().enumerate().filter_map(|(i,event)|matches!(event,event::CommittedEvent::CreateToken {token_def,controller,..} if *token_def==cat && *controller==actor).then_some(i)).collect::<Vec<_>>();
@@ -965,7 +968,7 @@ fn genuine_arahbo_self_entry_is_expanded_once_and_full_roster_closure_both_seats
         // only the real second member must fail full volume authentication.
         state.engine.event_history[occurrences[1]] = event::CommittedEvent::Tap { object: source };
         let corrupted = state.clone();
-        assert!(engine::step(&mut state, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut state, Action::Pass).is_err());
         assert_eq!(state, corrupted);
         assert_ne!(before, state);
     }
@@ -988,7 +991,7 @@ fn genuine_paid_self_reflection_arahbo_token_self_entry_and_legend_held_custody_
         let source = put(&mut state, actor, "Arahbo, the First Fang", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::W.pool_index()] = 1;
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 2;
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         for _ in 0..32 {
             let decision = engine::advance_until_decision(&mut state);
             assert!(!matches!(decision, Decision::Halted { .. }), "{decision:?}");
@@ -999,15 +1002,15 @@ fn genuine_paid_self_reflection_arahbo_token_self_entry_and_legend_held_custody_
                 break;
             }
             assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         let reflection = put(&mut state, actor, "Self-Reflection", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 6;
-        engine::step(&mut state, Action::CastSpell(reflection)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(reflection)).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state),Decision::ChooseTargets {spell,remaining:1,can_finish:false,..} if spell==reflection)
         );
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(crate::state::Target::Object(source)),
         )
@@ -1031,7 +1034,7 @@ fn genuine_paid_self_reflection_arahbo_token_self_entry_and_legend_held_custody_
                 matches!(decision, Decision::CastSpellOrPass { .. }),
                 "{decision:?}"
             );
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(reached);
         let copies = state.engine.event_history[start..]
@@ -1067,7 +1070,8 @@ fn genuine_paid_self_reflection_arahbo_token_self_entry_and_legend_held_custody_
         let original = state.clone();
         for keep in std::iter::once(source).chain(copies.iter().copied()) {
             let mut branch = restore(&original);
-            engine::step(&mut branch, Action::ChooseLegendPermanent(keep)).unwrap();
+            engine::issue_and_step_for_test(&mut branch, Action::ChooseLegendPermanent(keep))
+                .unwrap();
             for _ in 0..48 {
                 let decision = engine::advance_until_decision(&mut branch);
                 assert!(!matches!(decision, Decision::Halted { .. }), "{decision:?}");
@@ -1078,13 +1082,13 @@ fn genuine_paid_self_reflection_arahbo_token_self_entry_and_legend_held_custody_
                     break;
                 }
                 match decision {
-                    Decision::OrderTriggers { pending, .. } => engine::step(
+                    Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                         &mut branch,
                         Action::OrderTriggers((0..pending.len()).collect()),
                     )
                     .unwrap(),
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut branch, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut branch, Action::Pass).unwrap()
                     }
                     other => panic!("unexpected genuine copy continuation {other:?}"),
                 }
@@ -1264,7 +1268,7 @@ fn assert_genuine_permanent_spell_copy_entry(
     }
     let source = put(&mut state, actor, "Arahbo, the First Fang", Zone::Hand);
     state.players[actor.index()].mana_pool[ManaColor::W.pool_index()] = 3;
-    engine::step(&mut state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
     assert!(
         matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
     );
@@ -1304,9 +1308,9 @@ fn assert_genuine_permanent_spell_copy_entry(
             }
             match decision {
                 Decision::CastSpellOrPass { .. } => {
-                    engine::step(&mut branch, Action::Pass).unwrap()
+                    engine::issue_and_step_for_test(&mut branch, Action::Pass).unwrap()
                 }
-                Decision::OrderTriggers { pending, .. } => engine::step(
+                Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                     &mut branch,
                     Action::OrderTriggers((0..pending.len()).collect()),
                 )
@@ -1443,7 +1447,11 @@ fn assert_permanent_copy_ability_custody(
             }
             8 => {
                 let duplicate = forged.engine.event_history[observation].clone();
-                forged.engine.event_history.push(duplicate);
+                forged
+                    .engine
+                    .event_history
+                    .push(duplicate)
+                    .defer_crossing_v1();
             }
             9 => {
                 let event::CommittedEvent::ZoneChange { from, .. } =
@@ -1465,7 +1473,11 @@ fn assert_permanent_copy_ability_custody(
             ),
             11 => {
                 let duplicate = forged.engine.event_history[entry_at].clone();
-                forged.engine.event_history.push(duplicate);
+                forged
+                    .engine
+                    .event_history
+                    .push(duplicate)
+                    .defer_crossing_v1();
             }
             _ => unreachable!(),
         }
@@ -1753,7 +1765,7 @@ fn original_effect_counter_world_binds_actor_recipient_and_actual_placement_befo
                     .is_err());
                 }
                 assert!(validate_token_journals(&forged).is_err());
-                assert!(engine::step(&mut forged, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut forged, Action::Pass).is_err());
                 assert_eq!(bytes(&forged), before);
                 let mut automatic = restore(&forged);
                 assert!(matches!(
@@ -1926,7 +1938,7 @@ fn genuine_wall_of_roots_cost_is_undoubled_and_overflow_is_readonly() {
         let mut result = None;
         for _ in 0..3 {
             let mut branch = restore(&original);
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut branch,
                 crate::engine::Action::ActivateManaAbility(roots),
             )
@@ -2071,7 +2083,7 @@ fn genuine_full_ajani_zero_target_cost_uses_same_quote_as_payment_before_resolut
         );
         let ajani = put(&mut state, actor, "Ajani, Caller of the Pride", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::W.pool_index()] = 3;
-        engine::step(&mut state, Action::CastSpell(ajani)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(ajani)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -2086,7 +2098,7 @@ fn genuine_full_ajani_zero_target_cost_uses_same_quote_as_payment_before_resolut
                 );
                 break;
             }
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert_eq!(crate::planeswalker_v1::loyalty(&state, ajani), Some(8));
         let cost = crate::planeswalker_v1::quote_loyalty_change_v48(
@@ -2109,11 +2121,12 @@ fn genuine_full_ajani_zero_target_cost_uses_same_quote_as_payment_before_resolut
         let mut result = None;
         for _ in 0..3 {
             let mut branch = restore(&original);
-            engine::step(&mut branch, Action::ActivateAbility(ajani, 0)).unwrap();
+            engine::issue_and_step_for_test(&mut branch, Action::ActivateAbility(ajani, 0))
+                .unwrap();
             assert!(
                 matches!(engine::advance_until_decision(&mut branch), Decision::ChooseEffectTargets { source, can_finish: true, min_targets: 0, max_targets: 1, .. } if source == ajani)
             );
-            engine::step(&mut branch, Action::FinishEffectSelection).unwrap();
+            engine::issue_and_step_for_test(&mut branch, Action::FinishEffectSelection).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut branch),
                 Decision::CastSpellOrPass { .. }
@@ -2132,7 +2145,7 @@ fn genuine_full_ajani_zero_target_cost_uses_same_quote_as_payment_before_resolut
                     engine::advance_until_decision(&mut branch),
                     Decision::CastSpellOrPass { .. }
                 ));
-                engine::step(&mut branch, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut branch, Action::Pass).unwrap();
             }
             assert!(branch.stack.is_empty());
             assert_eq!(crate::planeswalker_v1::loyalty(&branch, ajani), Some(cost));
@@ -2163,7 +2176,7 @@ fn genuine_talent_level_order_changes_cost_rule_and_effect_quotes_without_joint_
             "this is the real Standard catalog without Season"
         );
         state.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = 2;
-        engine::step(&mut state, Action::CastSpell(talent)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(talent)).unwrap();
         engine::advance_until_decision(&mut state);
         for _ in 0..24 {
             if state.objects.get(talent).zone == Zone::Battlefield && state.stack.is_empty() {
@@ -2173,7 +2186,7 @@ fn genuine_talent_level_order_changes_cost_rule_and_effect_quotes_without_joint_
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
             ));
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert_eq!(crate::standard_cards_v1::class_level(&state, talent), 1);
         for origin in [
@@ -2188,7 +2201,8 @@ fn genuine_talent_level_order_changes_cost_rule_and_effect_quotes_without_joint_
         }
         for (ability, mana, level) in [(0, 1, 2), (1, 4, 3)] {
             state.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = mana;
-            engine::step(&mut state, Action::ActivateAbility(talent, ability)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(talent, ability))
+                .unwrap();
             engine::advance_until_decision(&mut state);
             assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
             for _ in 0..24 {
@@ -2199,7 +2213,7 @@ fn genuine_talent_level_order_changes_cost_rule_and_effect_quotes_without_joint_
                     engine::advance_until_decision(&mut state),
                     Decision::CastSpellOrPass { .. }
                 ));
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert_eq!(crate::standard_cards_v1::class_level(&state, talent), level);
         }
@@ -2253,11 +2267,11 @@ fn genuine_offer_counter_reward_is_one_whole_expanded_entry_roster_for_original_
         cast_season(&mut state, actor);
         let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::ChooseTargets { spell, .. } if spell == bolt)
         );
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(actor.opponent())),
         )
@@ -2265,7 +2279,7 @@ fn genuine_offer_counter_reward_is_one_whole_expanded_entry_roster_for_original_
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
         );
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor.opponent())
         );
@@ -2276,11 +2290,12 @@ fn genuine_offer_counter_reward_is_one_whole_expanded_entry_roster_for_original_
             Zone::Hand,
         );
         state.players[actor.opponent().index()].mana_pool[ManaColor::U.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(offer)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(offer)).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets == vec![Target::Object(bolt)])
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(bolt))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(bolt)))
+            .unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor.opponent())
         );
@@ -2299,7 +2314,7 @@ fn genuine_offer_counter_reward_is_one_whole_expanded_entry_roster_for_original_
                     engine::advance_until_decision(&mut branch),
                     Decision::CastSpellOrPass { .. }
                 ));
-                engine::step(&mut branch, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut branch, Action::Pass).unwrap();
             }
             assert!(branch.stack.is_empty());
             assert_eq!(branch.objects.get(bolt).zone, Zone::Graveyard);
@@ -2392,7 +2407,7 @@ fn paid_level_three_talent_checked_counter_placement_keeps_unsigned_loyalty_and_
             .count();
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player, .. } if player == actor));
-        engine::step(&mut state, Action::CastSpell(talent)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(talent)).unwrap();
         for _ in 0..24 {
             let decision = engine::advance_until_decision(&mut state);
             if state.stack.is_empty() && state.objects.get(talent).zone == Zone::Battlefield {
@@ -2402,12 +2417,13 @@ fn paid_level_three_talent_checked_counter_placement_keeps_unsigned_loyalty_and_
                 break;
             }
             assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert_eq!(state.objects.get(talent).zone, Zone::Battlefield);
         assert_eq!(crate::standard_cards_v1::class_level(&state, talent), 1);
         for (ability, level) in [(0, 2), (1, 3)] {
-            engine::step(&mut state, Action::ActivateAbility(talent, ability)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(talent, ability))
+                .unwrap();
             for _ in 0..24 {
                 let decision = engine::advance_until_decision(&mut state);
                 if state.stack.is_empty() && state.engine.pending_activation.is_none() {
@@ -2417,7 +2433,7 @@ fn paid_level_three_talent_checked_counter_placement_keeps_unsigned_loyalty_and_
                     break;
                 }
                 assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert_eq!(crate::standard_cards_v1::class_level(&state, talent), level);
         }

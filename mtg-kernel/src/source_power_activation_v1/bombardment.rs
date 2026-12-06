@@ -2,6 +2,7 @@
 use super::*;
 use crate::card_def::{CostComponent, PermanentFilter, TargetSpec};
 use crate::state::{AbilitySourceContractV4, BombardmentLkiV1, BombardmentPaidV1};
+use crate::step_bound_v1::{crossed_v1, ChargeV1};
 
 pub(crate) const COST: CostComponent = CostComponent::SacrificeControlled {
     count: 1,
@@ -203,13 +204,14 @@ pub(crate) fn departed_source(
     Ok(Some(facts))
 }
 
-pub(crate) fn before_departure(state: &mut GameState, object: ObjectId) {
+pub(crate) fn before_departure(state: &mut GameState, object: ObjectId) -> ChargeV1 {
+    crossed_v1(state)?;
     if !cfg!(feature = "eternal-fixtures") || state.stack.is_empty() {
-        return;
+        return Ok(());
     }
     let source = AbilitySourceContractV4::capture(state, object);
     if source.zone != Zone::Battlefield {
-        return;
+        return Ok(());
     }
     if state.stack.iter().any(|item| {
         !item.v4.bombardment_lki_v1.is_empty()
@@ -224,16 +226,19 @@ pub(crate) fn before_departure(state: &mut GameState, object: ObjectId) {
         state
             .engine
             .event_history
-            .push(CommittedEvent::SourceDamageBeforeLeavingV1 { damage_source });
+            .push(CommittedEvent::SourceDamageBeforeLeavingV1 { damage_source })?;
     }
+    Ok(())
 }
 
-pub(crate) fn before_batch_departures(state: &mut GameState, events: &[ProposedEvent]) {
+pub(crate) fn before_batch_departures(state: &mut GameState, events: &[ProposedEvent]) -> ChargeV1 {
+    crossed_v1(state)?;
     for event in events {
         if let ProposedEvent::ZoneChange(change) = event {
             if change.to_zone != Zone::Battlefield {
-                before_departure(state, change.object);
+                before_departure(state, change.object)?;
             }
         }
     }
+    Ok(())
 }

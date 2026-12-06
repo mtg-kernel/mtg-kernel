@@ -201,7 +201,7 @@ pub(crate) fn revoker_name_options(state: &GameState, player: PlayerId) -> Vec<u
 }
 
 /// The Phyrexian Revoker that just entered and has not chosen a name.
-fn revoker_needing_name(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn revoker_needing_name(state: &GameState) -> Option<ObjectId> {
     let id = crate::card_def::card_id_by_name(PHYREXIAN_REVOKER)?;
     [PlayerId::P0, PlayerId::P1]
         .into_iter()
@@ -419,6 +419,9 @@ pub(crate) fn apply_entry_counters(
 /// Records a card its owner discarded (or cycled, which discards it), in
 /// games with a Hollow One. Called before the card leaves the hand.
 pub(crate) fn note_discard(state: &mut GameState, card: ObjectId) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let Some(live) = state.objects.try_get(card) else {
         return;
     };

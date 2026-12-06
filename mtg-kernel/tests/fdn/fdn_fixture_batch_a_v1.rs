@@ -71,6 +71,9 @@ fn priority(surface: &mut HarnessSurfaceV2, state: &mut GameState) -> Decision {
 }
 
 fn apply(surface: &mut HarnessSurfaceV2, state: &mut GameState, action: Action) {
+    // The answer replies to the decision the surface's driver issues for this
+    // world, which the test may have changed since its last decision.
+    let _ = surface.next_decision(state);
     surface.apply(state, SurfaceAction::Action(action)).unwrap();
 }
 
@@ -292,7 +295,7 @@ fn fleeting_distraction_rejects_a_noncreature_target_without_spending_mana() {
     );
     let spell = put(&mut state, PlayerId::P0, "Fleeting Distraction", Zone::Hand);
     state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
-    engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(spell)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
@@ -300,7 +303,7 @@ fn fleeting_distraction_rejects_a_noncreature_target_without_spending_mana() {
     let before = state.clone();
     assert!(engine::step(&mut state, Action::ChooseTarget(Target::Object(land))).is_err());
     assert_eq!(state, before);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
 }
 
 #[test]
@@ -374,7 +377,7 @@ fn cathar_illegal_target_rejects_without_costs_and_lost_target_does_not_refund_c
     let land = put(&mut state, PlayerId::P1, "Plains", Zone::Battlefield);
     assert!(engine::step(&mut state, Action::ActivateAbility(cathar, 0)).is_err());
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
-    engine::step(&mut state, Action::ActivateAbility(cathar, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(cathar, 0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
@@ -384,7 +387,7 @@ fn cathar_illegal_target_rejects_without_costs_and_lost_target_does_not_refund_c
         assert!(engine::step(&mut state, Action::ChooseTarget(Target::Object(illegal))).is_err());
         assert_eq!(state, before);
     }
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(artifact))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(artifact))).unwrap();
     let mut surface = surface();
     priority(&mut surface, &mut state);
     assert_eq!(state.objects.get(cathar).zone, Zone::Graveyard);

@@ -59,11 +59,14 @@ mod printed {
         for _ in 0..40 {
             match engine::advance_until_decision(state) {
                 Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
-                Decision::OrderTriggers { pending, .. } => {
-                    engine::step(state, Action::OrderTriggers((0..pending.len()).collect()))
-                        .unwrap()
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
                 }
+                Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
+                    state,
+                    Action::OrderTriggers((0..pending.len()).collect()),
+                )
+                .unwrap(),
                 other => panic!("unexpected actual entry decision {other:?}"),
             }
         }
@@ -208,7 +211,7 @@ mod printed {
                 validate_state(&replay).unwrap();
                 replay.stack.push(item);
                 let before = serde_json::to_vec(&replay).unwrap();
-                assert!(engine::step(&mut replay, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut replay, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&replay).unwrap(), before);
             }
         }

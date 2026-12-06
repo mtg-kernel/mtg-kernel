@@ -1,6 +1,8 @@
 //! Definition-owned private Curator look/partition/opponent-pile program.
 //! No predecessor public projection or caller-authored operation supplies authority.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     state::StackItemKind,
     trigger::{TriggerCondition, TriggeredAbilityDef},
@@ -210,7 +212,7 @@ pub(crate) fn record_entry(state: &mut GameState, entry: usize) {
         source,
     };
     state.engine.event_log.push(receipt.clone());
-    state.engine.event_history.push(receipt);
+    state.engine.event_history.push(receipt).defer_crossing_v1();
 }
 pub(crate) fn entry_source(
     state: &GameState,
@@ -277,6 +279,7 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[event::CommittedEvent],
 ) -> Result<Vec<crate::trigger::PendingTrigger>, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let mut found = Vec::new();
     let mut consumed = Vec::new();
     for event in events {
@@ -317,7 +320,8 @@ pub(crate) fn collect(
             .event_history
             .push(event::CommittedEvent::CuratorCollectedV1 {
                 entry_history_index,
-            });
+            })
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     Ok(found)
 }
@@ -431,7 +435,8 @@ pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), Str
         .push(event::CommittedEvent::CuratorPublishedV1 {
             entry_history_index,
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn finish(state: &mut GameState, item: &StackItem) -> Result<(), String> {
@@ -441,7 +446,8 @@ pub(crate) fn finish(state: &mut GameState, item: &StackItem) -> Result<(), Stri
         .event_history
         .push(event::CommittedEvent::CuratorFinishedV1 {
             entry_history_index,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -720,7 +726,8 @@ fn stage(state: &mut GameState, p: &mut EffectContinuation, c: ChoiceV1) -> Resu
         .push(event::CommittedEvent::CuratorProgressV1 {
             entry_history_index: c.entry,
             choice: Box::new(c.clone()),
-        });
+        })
+        .defer_crossing_v1();
     if c.phase == 1 {
         p.choice = Some(PendingEffectChoice::ChooseBoolean {
             player: c.player.opponent(),
@@ -832,7 +839,7 @@ pub(crate) fn apply(
                         controller: c.player,
                         planned,
                     };
-                    event::propose_and_commit_batch(
+                    let result = event::try_propose_and_commit_batch(
                         &mut final_state,
                         roster
                             .iter()
@@ -841,18 +848,40 @@ pub(crate) fn apply(
                             })
                             .collect(),
                     );
+                    if result.is_err() {
+                        crate::step_bound_v1::carry_staged_work_v1(state, &mut final_state);
+                    }
+                    result.map_err(BoundCrossedV1::into_native_v1)?;
                     if final_state.engine.halted.is_some() {
                         return Err("Curator native pile move halted".into());
                     }
                 }
             } else {
-                commit_zone_change_batch(&mut final_state, &hand, Zone::Hand, true)?;
-                commit_zone_change_batch(&mut final_state, &order, Zone::Graveyard, true)?;
+                try_commit_staged_zone_change_batch_v1(
+                    state,
+                    &mut final_state,
+                    &hand,
+                    Zone::Hand,
+                    true,
+                )
+                .map_err(StopV1::into_native_v1)?;
+                try_commit_staged_zone_change_batch_v1(
+                    state,
+                    &mut final_state,
+                    &order,
+                    Zone::Graveyard,
+                    true,
+                )
+                .map_err(StopV1::into_native_v1)?;
             }
             if final_state.engine.halted.is_some() {
                 return Err("Curator native pile move halted".into());
             }
             finish(&mut final_state, &p.resolving_item)?;
+            if let Err(crossed) = crossed_v1(&final_state) {
+                crate::step_bound_v1::carry_staged_work_v1(state, &mut final_state);
+                return Err(crossed.into_native_v1());
+            }
             *state = final_state;
             Ok(false)
         }

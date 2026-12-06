@@ -1,5 +1,7 @@
 //! Shared replacement inputs. No registry entry or consumer admission.
 use crate::event_history_v1::EventKindV1;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{
         CardCapability, CardType, Keywords, TargetSpec, TokenCounterReplacementDefV48, CARD_DEFS,
@@ -601,7 +603,8 @@ pub(crate) fn record_bait_transfer_input(
                 actor,
                 original,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(Some(index))
 }
 pub(crate) fn record_bait_transfer_applied(
@@ -630,7 +633,8 @@ pub(crate) fn record_bait_transfer_applied(
                 before,
                 after,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn bait_transfer_balance(
@@ -818,7 +822,10 @@ impl TokenInputV48 {
             .collect()
     }
 }
-pub(crate) fn record_token_input(state: &mut GameState, mut input: TokenInputV48) -> u64 {
+pub(crate) fn record_token_input(
+    state: &mut GameState,
+    mut input: TokenInputV48,
+) -> Result<u64, crate::step_bound_v1::BoundCrossedV1> {
     input.index = state.engine.event_history.len() as u64;
     let index = input.index;
     state
@@ -826,8 +833,8 @@ pub(crate) fn record_token_input(state: &mut GameState, mut input: TokenInputV48
         .event_history
         .push(crate::event::CommittedEvent::TokenCreationInputV48 {
             input: Box::new(input),
-        });
-    index
+        })?;
+    Ok(index)
 }
 
 /// Intrinsic input binding on the actual issued counter occurrence. The
@@ -1113,7 +1120,7 @@ pub(crate) fn record_token_creation(
     start: usize,
     input: u64,
     original: Vec<TokenRequestV48>,
-) -> Result<(), String> {
+) -> Result<(), crate::step_bound_v1::StopV1> {
     if original.is_empty() {
         return Ok(());
     }
@@ -1139,8 +1146,8 @@ pub(crate) fn record_token_creation(
                 original,
                 created,
             }),
-        });
-    validate_token_journals(state)
+        })?;
+    validate_token_journals(state).map_err(crate::step_bound_v1::StopV1::from)
 }
 
 struct TokenJournalsValidKeyV48;

@@ -37,6 +37,7 @@ use crate::standard_cards_v1::{
     StandardChosenActionV1, StandardOpV1, StandardPermanentFilterV1, StandardTargetV1,
 };
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, StackItemKind, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -469,10 +470,16 @@ fn exiled_to_bottom_in_random_order(
         return;
     }
     for card in &exiled {
-        event::propose_and_commit(
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "cascade bottom iteration");
+        if event::try_propose_and_commit(
             state,
             ProposedEvent::public_library_insert(card.object, event::LibraryPlacement::Bottom),
-        );
+        )
+        .is_err()
+        {
+            return;
+        }
     }
     let moved = exiled
         .iter()
@@ -1192,6 +1199,22 @@ pub(crate) fn drive(
     op: &E9bOpV1,
     path: Vec<u16>,
 ) -> Result<bool, String> {
+    try_drive(state, continuation, op, path).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, continuation.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+fn try_drive(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    op: &E9bOpV1,
+    path: Vec<u16>,
+) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     let controller = continuation.ctx.controller;
     match op {
         E9bOpV1::CascadeV1 => {
@@ -1218,7 +1241,7 @@ pub(crate) fn drive(
                 return Ok(false);
             };
             let controlled = state.objects.get(target).controller == controller;
-            event::propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Hand));
+            event::try_propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Hand))?;
             if controlled {
                 push_frame(continuation, draw_one(), &path);
             }
@@ -1399,13 +1422,13 @@ pub(crate) fn drive(
                 .take(count)
                 .copied()
                 .collect::<Vec<_>>();
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 milled
                     .iter()
                     .map(|&card| ProposedEvent::zone_change(card, Zone::Graveyard))
                     .collect(),
-            );
+            )?;
             let creatures = milled
                 .into_iter()
                 .filter(|&card| {
@@ -1546,7 +1569,13 @@ fn cascade_exile(state: &mut GameState, continuation: &mut EffectContinuation, p
     let mut exiled = Vec::new();
     let mut hit = None;
     while let Some(&top) = state.players[player.index()].library.first() {
-        event::propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile));
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "cascade exile iteration");
+        if event::try_propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile))
+            .is_err()
+        {
+            return;
+        }
         let live = state.objects.get(top);
         if live.zone != Zone::Exile {
             break;
@@ -1599,8 +1628,14 @@ fn finish_pieces(
     chosen: &[EffectObjectBinding],
 ) {
     for card in chosen {
-        if binding_live(state, *card) {
-            event::propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Hand));
+        if binding_live(state, *card)
+            && event::try_propose_and_commit(
+                state,
+                ProposedEvent::zone_change(card.object, Zone::Hand),
+            )
+            .is_err()
+        {
+            return;
         }
     }
     let rest = revealed
@@ -1624,7 +1659,8 @@ fn finish_tavern(
         if !binding_live(state, *card) {
             return Err("a You Meet in a Tavern card left the library".into());
         }
-        event::propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Hand));
+        event::try_propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Hand))
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
         if state.objects.get(card.object).zone == Zone::Hand {
             // spellbench-public-reveal: hand card revealed by the card rules.
             state.reveal_distinct_hand_card(player.opponent(), player, card.object)?;
@@ -1733,7 +1769,7 @@ pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Vec<PendingTrigger> {
-    if !cfg!(feature = "eternal-fixtures") {
+    if !cfg!(feature = "eternal-fixtures") || crossed_v1(state).is_err() {
         return Vec::new();
     }
     for event in events {
@@ -1757,7 +1793,12 @@ pub(crate) fn delayed_triggers(
             } => thief_trigger(state, object, controller_before),
             _ => {}
         }
+        if crossed_v1(state).is_err() {
+            return Vec::new();
+        }
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "E9b trigger cleanup");
     prune(state);
     let Some(eternal) = state.eternal_v1.as_mut() else {
         return Vec::new();
@@ -1869,7 +1910,16 @@ fn pestilence_triggers(state: &mut GameState) {
 
 /// Arcane Denial: "at the beginning of the next turn's upkeep".
 fn denial_triggers(state: &mut GameState) {
-    if let Err(source) = crate::eternal_cards_v1::owned_draws_v1::denial::queue_due(state) {
+    let queued = crate::eternal_cards_v1::owned_draws_v1::denial::queue_due(state);
+    if crossed_v1(state).is_err() {
+        return;
+    }
+    if let Err(source) = queued {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+            state,
+            "Arcane Denial observer refusal",
+        );
         halt(state, source);
         return;
     }

@@ -26,6 +26,7 @@ use crate::eternal_legacy_e5b_v1::CONFLUENCE_MODES;
 use crate::ids::ObjectId;
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{GameState, Target, Zone};
+use crate::step_bound_v1::ChargeV1;
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -211,55 +212,56 @@ pub(crate) fn granted_keywords(state: &GameState, object: ObjectId) -> Keywords 
 // ---- Execution ----------------------------------------------------------------------
 
 /// Runs one of this module's leaves.
-pub(crate) fn execute(op: &S1mOpV1, ctx: &ExecCtx, state: &mut GameState) {
+pub(crate) fn execute(op: &S1mOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     match op {
-        S1mOpV1::BattleshipEntersV1 => battleship_enters_resolve(ctx, state),
+        S1mOpV1::BattleshipEntersV1 => battleship_enters_resolve(ctx, state)?,
         S1mOpV1::StationV1 => station_resolve(ctx, state),
-        S1mOpV1::FieryConfluenceV1 { modes } => fiery_confluence_resolve(ctx, state, *modes),
+        S1mOpV1::FieryConfluenceV1 { modes } => fiery_confluence_resolve(ctx, state, *modes)?,
     }
+    Ok(())
 }
 
 /// Destroys `object` through the engine's destroy leaf (indestructible and
 /// regeneration apply).
-fn destroy(ctx: &ExecCtx, state: &mut GameState, object: ObjectId) {
+fn destroy(ctx: &ExecCtx, state: &mut GameState, object: ObjectId) -> ChargeV1 {
     let mut ctx = ctx.clone();
     ctx.targets = vec![Target::Object(object)];
     ctx.target_contracts = Vec::new();
-    crate::effect::execute(
+    crate::effect::try_execute_v1(
         &EffectOp::DestroyObject {
             object: ObjectRef::Target(0),
         },
         &ctx,
         state,
-    );
+    )
 }
 
-fn damage_each_creature(ctx: &ExecCtx, state: &mut GameState, amount: i32) {
-    crate::effect::execute(
+fn damage_each_creature(ctx: &ExecCtx, state: &mut GameState, amount: i32) -> ChargeV1 {
+    crate::effect::try_execute_v1(
         &EffectOp::DamageAllCreatures {
             filter: CreatureFilter::All,
             amount,
         },
         ctx,
         state,
-    );
+    )
 }
 
 /// The entry trigger's resolution. Its only target is judged from the
 /// trigger's frozen source; if it is illegal, the ability doesn't resolve
 /// and deals no damage (608.2b, the card's ruling). The Battleship deals the
 /// damage even if it has left, as it last existed.
-fn battleship_enters_resolve(ctx: &ExecCtx, state: &mut GameState) {
+fn battleship_enters_resolve(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(target) = crate::eternal_premodern_p1b_v1::legal_object_target_from_ability_source(
         ctx,
         state,
         0,
         BATTLESHIP_TARGET,
     ) else {
-        return;
+        return Ok(());
     };
-    destroy(ctx, state, target);
-    damage_each_creature(ctx, state, BATTLESHIP_DAMAGE);
+    destroy(ctx, state, target)?;
+    damage_each_creature(ctx, state, BATTLESHIP_DAMAGE)
 }
 
 /// Station's resolution. If the Battleship is still the incarnation that
@@ -299,31 +301,37 @@ fn station_resolve(ctx: &ExecCtx, state: &mut GameState) {
 /// damage mode chosen more than once a separate damage event, each destroy
 /// mode its own target slot. An illegal artifact is skipped; if every
 /// target is illegal, the engine doesn't resolve the spell (608.2b).
-fn fiery_confluence_resolve(ctx: &ExecCtx, state: &mut GameState, modes: [u8; 3]) {
+fn fiery_confluence_resolve(ctx: &ExecCtx, state: &mut GameState, modes: [u8; 3]) -> ChargeV1 {
     let spec = fiery_confluence_target(modes);
     let mut ordered = modes;
     ordered.sort_unstable();
     let mut artifact_slot = 0usize;
     for mode in ordered {
         match mode {
-            0 => damage_each_creature(ctx, state, 1),
-            1 => crate::effect::execute(
+            0 => damage_each_creature(ctx, state, 1)?,
+            1 => crate::effect::try_execute_v1(
                 &EffectOp::DealDamage {
                     target: TargetRef::Opponent,
                     amount: 2,
                 },
                 ctx,
                 state,
-            ),
+            )?,
             _ => {
                 let slot = artifact_slot;
                 artifact_slot += 1;
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "Fiery Confluence artifact target",
+                );
                 if let Some(artifact) =
                     crate::eternal_premodern_p1a_v1::legal_object_target(ctx, state, slot, spec)
                 {
-                    destroy(ctx, state, artifact);
+                    destroy(ctx, state, artifact)?;
                 }
             }
         }
     }
+    Ok(())
 }

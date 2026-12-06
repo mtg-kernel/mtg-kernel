@@ -322,7 +322,7 @@ mod printed {
         let source = put(&mut state, actor, "Soul-Shackled Zombie", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 4;
         engine::advance_until_decision(&mut state);
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         for _ in 0..30 {
             match engine::advance_until_decision(&mut state) {
                 Decision::ChooseTargets {
@@ -331,7 +331,9 @@ mod printed {
                     remaining: 2,
                     ..
                 } if spell == source => return (state, source, graveyard.try_into().unwrap()),
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("actual cast did not reach Zombie ETB: {other:?}"),
             }
         }
@@ -468,9 +470,13 @@ mod printed {
     fn public_captured_controller_stale_target_and_coherent_forgery_are_bound_read_only() {
         for actor in [PlayerId::P0, PlayerId::P1] {
             let (mut state, source, cards) = to_etb(actor, "Fireblast");
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(cards[0]))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(cards[0])),
+            )
+            .unwrap();
             engine::advance_until_decision(&mut state);
-            engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
             engine::advance_until_decision(&mut state);
             crate::standard_cards_v1::gain_control(&mut state, source, actor.opponent());
             event::propose_and_commit(&mut state, ProposedEvent::zone_change(source, Zone::Hand));
@@ -525,7 +531,11 @@ mod printed {
     fn real_noncreature_only_selection_exiles_without_drain_and_changed_prefix_refuses() {
         for actor in [PlayerId::P0, PlayerId::P1] {
             let (mut state, _, cards) = to_etb(actor, "Fireblast");
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(cards[1]))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(cards[1])),
+            )
+            .unwrap();
             engine::advance_until_decision(&mut state);
             let mut session = owned(state);
             let mut projector = HumanZombieProjectorV13::new(actor.into());

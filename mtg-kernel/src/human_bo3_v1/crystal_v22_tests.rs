@@ -189,8 +189,9 @@ fn ward_state(actor: PlayerId) -> crate::state::GameState {
         ["Lightning Bolt", "Lightning Bolt"].map(|name| put(&mut state, actor, name, Zone::Hand));
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 8;
     for spell in spells {
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(terror))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(terror)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -272,12 +273,13 @@ fn future_printed_bolt_mixed_menu_public_human_submit_and_owning_restore_both_se
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == caster)
         );
-        engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         let _ = engine::advance_until_decision(&mut state); // Genuine finalization.
         for _ in 0..8 {
             let d = engine::advance_until_decision(&mut state);
@@ -285,7 +287,7 @@ fn future_printed_bolt_mixed_menu_public_human_submit_and_owning_restore_both_se
                 break;
             }
             assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::ChooseEffectOption { player, .. } if player == actor));
@@ -398,12 +400,16 @@ fn future_incinerating_private_human_discard_decline_and_owning_restore_both_sea
             assert!(
                 matches!(engine::advance_until_decision(&mut state),Decision::CastSpellOrPass {player,..} if player==actor)
             );
-            engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { .. }
             ));
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             let _ = engine::advance_until_decision(&mut state);
             for _ in 0..10 {
                 let d = engine::advance_until_decision(&mut state);
@@ -411,7 +417,7 @@ fn future_incinerating_private_human_discard_decline_and_owning_restore_both_sea
                     break;
                 }
                 assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             let Some(crate::effect::PendingEffectChoice::ChooseOption {
                 purpose: crate::effect::EffectOptionChoicePurpose::CrystalPreventionV1 { choice },
@@ -434,7 +440,7 @@ fn future_incinerating_private_human_discard_decline_and_owning_restore_both_sea
                     )
                 })
                 .unwrap();
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseEffectOption(u16::try_from(selected).unwrap()),
             )
@@ -547,13 +553,17 @@ fn future_bite_human_binds_resolving_spell_separately_from_actual_damage_source(
             },
         });
         engine::advance_until_decision(&mut state);
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         for target in [dealer, recipient] {
             assert!(
                 matches!(engine::advance_until_decision(&mut state),Decision::ChooseTargets {legal_targets,..}
                 if legal_targets.contains(&Target::Object(target)))
             );
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
         }
         engine::advance_until_decision(&mut state);
         for _ in 0..10 {
@@ -562,7 +572,7 @@ fn future_bite_human_binds_resolving_spell_separately_from_actual_damage_source(
                 break;
             }
             assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(
             matches!(engine::advance_until_decision(&mut state),Decision::ChooseEffectOption {player,source,..}
@@ -639,12 +649,15 @@ fn future_indrik_program_menu_public_human_submit_retry_and_owning_restore() {
                 match decision {
                     Decision::ChooseTargets { legal_targets, .. } => {
                         assert!(legal_targets.contains(&Target::Object(target)));
-                        engine::step(&mut state, Action::ChooseTarget(Target::Object(target)))
-                            .unwrap();
+                        engine::issue_and_step_for_test(
+                            &mut state,
+                            Action::ChooseTarget(Target::Object(target)),
+                        )
+                        .unwrap();
                     }
                     Decision::ChooseEffectOption { .. } => break,
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
                     _ => panic!("real Indrik prompt {decision:?}"),
                 }
@@ -732,12 +745,13 @@ fn future_firebrand_fixed_history_human_menu_retry_rollback_and_safe_capture_bot
         assert!(
             matches!(engine::advance_until_decision(&mut core),Decision::CastSpellOrPass{player,..} if player==caster)
         );
-        engine::step(&mut core, Action::ActivateAbility(fire, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut core, Action::ActivateAbility(fire, 0)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut core),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(&mut core, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut core, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         let _ = engine::advance_until_decision(&mut core);
         for _ in 0..8 {
             let d = engine::advance_until_decision(&mut core);
@@ -745,7 +759,7 @@ fn future_firebrand_fixed_history_human_menu_retry_rollback_and_safe_capture_bot
                 break;
             }
             assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-            engine::step(&mut core, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut core, Action::Pass).unwrap();
         }
         assert!(
             matches!(engine::advance_until_decision(&mut core),Decision::ChooseEffectOption{player,..} if player==chooser)
@@ -826,7 +840,8 @@ fn future_printed_gorehorn_menu_public_human_safe_facts_and_owning_rollback_both
             engine::advance_until_decision(&mut state),
             Decision::DeclareAttackers { .. }
         ));
-        engine::step(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![attacker]))
+            .unwrap();
         for _ in 0..40 {
             let d = engine::advance_until_decision(&mut state);
             if state.step == Step::Main2
@@ -835,9 +850,12 @@ fn future_printed_gorehorn_menu_public_human_safe_facts_and_owning_rollback_both
                 break;
             }
             match d {
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 Decision::DeclareBlockers { .. } => {
-                    engine::step(&mut state, Action::DeclareBlockers(vec![])).unwrap()
+                    engine::issue_and_step_for_test(&mut state, Action::DeclareBlockers(vec![]))
+                        .unwrap()
                 }
                 other => panic!("actual combat {other:?}"),
             }
@@ -846,7 +864,7 @@ fn future_printed_gorehorn_menu_public_human_safe_facts_and_owning_rollback_both
         let gorehorn = put(&mut state, caster, "Gorehorn Raider", Zone::Hand);
         state.players[caster.index()].mana_pool[ManaColor::R.pool_index()] = 1;
         state.players[caster.index()].mana_pool[ManaColor::C.pool_index()] = 4;
-        engine::step(&mut state, Action::CastSpell(gorehorn)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(gorehorn)).unwrap();
         let _ = engine::advance_until_decision(&mut state);
         for _ in 0..12 {
             let d = engine::advance_until_decision(&mut state);
@@ -854,13 +872,14 @@ fn future_printed_gorehorn_menu_public_human_safe_facts_and_owning_rollback_both
                 break;
             }
             assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         let _ = engine::advance_until_decision(&mut state);
         state.engine.next_replacement_id = 1;
         state.engine.active_replacements.push(ActiveReplacement {
@@ -878,7 +897,7 @@ fn future_printed_gorehorn_menu_public_human_safe_facts_and_owning_rollback_both
                 break;
             }
             assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(
             matches!(engine::advance_until_decision(&mut state),Decision::ChooseEffectOption { player, .. } if player==chooser)

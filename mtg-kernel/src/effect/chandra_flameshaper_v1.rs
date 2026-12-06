@@ -2,6 +2,8 @@
 //! Pinned Mage a5c90fe180021e70e2a644ade00eeab07f857a40,
 //! Mage.Sets/src/mage/cards/c/ChandraFlameshaper.java. No consumer admission.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{card_def, event::CommittedEvent as E, ids::StackItemId};
 use serde::{Deserialize, Serialize};
 #[path = "chandra_flameshaper_public_v74.rs"]
@@ -242,9 +244,13 @@ fn rows(state: &GameState) -> impl Iterator<Item = (usize, &JournalV74)> {
         })
 }
 fn append(state: &mut GameState, journal: JournalV74) {
-    state.engine.event_history.push(E::ChandraFlameshaperV74 {
-        journal: Box::new(journal),
-    });
+    state
+        .engine
+        .event_history
+        .push(E::ChandraFlameshaperV74 {
+            journal: Box::new(journal),
+        })
+        .defer_crossing_v1();
 }
 fn at(state: &GameState, index: u64) -> Result<&JournalV74, String> {
     match usize::try_from(index)
@@ -1118,6 +1124,7 @@ pub(super) fn apply_grant(
                 permission,
             },
         );
+        crate::step_bound_v1::crossed_native_v1(state)?;
     }
     append(state, JournalV74::Completed { publication });
     Ok(())
@@ -1144,83 +1151,86 @@ pub(super) fn begin(
                 [crate::mana::ManaColor::R.pool_index()]
             .checked_add(3)
             .ok_or("Chandra red mana exceeds native pool width")?;
-            let mut staged = state.clone();
-            event::propose_and_commit(
-                &mut staged,
-                event::ProposedEvent::mana_add(
-                    p.ctx.controller,
-                    vec![crate::mana::ManaColor::R; 3],
-                ),
-            );
-            if staged.engine.halted.is_some() {
-                return Err("Chandra mana event halted".into());
-            }
-            let prefix = bind_library_top(&staged, p.ctx.controller, 3);
-            let original = prefix
-                .iter()
-                .map(|b| crate::rl::card_ref(&staged, b.object).map_err(|e| e.to_string()))
-                .collect::<Result<Vec<_>, _>>()?;
-            let input = staged.engine.event_history.len() as u64;
-            append(
-                &mut staged,
-                JournalV74::ExileInput {
-                    publication,
-                    prefix: prefix.clone(),
-                    original,
-                },
-            );
-            let start = staged.engine.event_history.len();
-            commit_zone_change_batch(&mut staged, &prefix, Zone::Exile, false)?;
-            let mut cards = Vec::new();
-            let mut moves = Vec::new();
-            for old in &prefix {
-                let o = staged.objects.get(old.object);
-                if o.zone != Zone::Exile
-                    || old.expected_zone_change_count.checked_add(1) != Some(o.zone_change_count)
-                {
-                    return Err("Chandra exile replacement outside supported batch".into());
+            return standard_exile::stage_exile_v1(state, p.ctx.source, |staged| {
+                event::try_propose_and_commit(
+                    staged,
+                    event::ProposedEvent::mana_add(
+                        p.ctx.controller,
+                        vec![crate::mana::ManaColor::R; 3],
+                    ),
+                )?;
+                if staged.engine.halted.is_some() {
+                    return Err("Chandra mana event halted".into());
                 }
-                cards.push(EffectObjectBinding {
-                    object: old.object,
-                    expected_zone: Zone::Exile,
-                    expected_zone_change_count: o.zone_change_count,
-                });
-                moves.push(staged.engine.event_history.iter().enumerate().skip(start).find_map(|(i,e)|matches!(e,E::ZoneChange{object,from:Zone::Library,to:Zone::Exile,..}if *object==old.object).then_some(i as u64)).ok_or("Chandra exile departure absent")?);
-            }
-            let cap = staged.engine.event_history.len() as u64;
-            let public = cards
-                .iter()
-                .map(|b| crate::rl::card_ref(&staged, b.object).map_err(|e| e.to_string()))
-                .collect::<Result<Vec<_>, _>>()?;
-            append(
-                &mut staged,
-                JournalV74::Exiled {
-                    input,
-                    cards: cards.clone(),
-                    public,
-                    moves,
-                },
-            );
-            if cards.len() > 1 {
-                p.choice = Some(PendingEffectChoice::SelectTargets {
-                    player: p.ctx.controller,
-                    path: vec![],
-                    selected: vec![],
-                    legal: cards.into_iter().map(candidate).collect(),
-                    min_targets: 1,
-                    max_targets: 1,
-                    ordered: false,
-                    purpose: EffectTargetSelectionPurpose::ChandraExileV74 { capture: cap },
-                });
-                *state = staged;
-                return Ok(true);
-            }
-            if let Some(chosen) = cards.first() {
-                apply_grant(&mut staged, p, cap, *chosen)?
-            } else {
-                append(&mut staged, JournalV74::Completed { publication });
-            }
-            *state = staged;
+                let prefix = bind_library_top(staged, p.ctx.controller, 3);
+                let original = prefix
+                    .iter()
+                    .map(|b| crate::rl::card_ref(staged, b.object).map_err(|e| e.to_string()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let input = staged.engine.event_history.len() as u64;
+                append(
+                    staged,
+                    JournalV74::ExileInput {
+                        publication,
+                        prefix: prefix.clone(),
+                        original,
+                    },
+                );
+                crossed_v1(staged)?;
+                let start = staged.engine.event_history.len();
+                try_commit_zone_change_batch_v1(staged, &prefix, Zone::Exile, false)?;
+                let mut cards = Vec::new();
+                let mut moves = Vec::new();
+                for old in &prefix {
+                    let o = staged.objects.get(old.object);
+                    if o.zone != Zone::Exile
+                        || old.expected_zone_change_count.checked_add(1) != Some(o.zone_change_count)
+                    {
+                        return Err("Chandra exile replacement outside supported batch".into());
+                    }
+                    cards.push(EffectObjectBinding {
+                        object: old.object,
+                        expected_zone: Zone::Exile,
+                        expected_zone_change_count: o.zone_change_count,
+                    });
+                    moves.push(staged.engine.event_history.iter().enumerate().skip(start).find_map(|(i,e)|matches!(e,E::ZoneChange{object,from:Zone::Library,to:Zone::Exile,..}if *object==old.object).then_some(i as u64)).ok_or("Chandra exile departure absent")?);
+                }
+                let cap = staged.engine.event_history.len() as u64;
+                let public = cards
+                    .iter()
+                    .map(|b| crate::rl::card_ref(staged, b.object).map_err(|e| e.to_string()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                append(
+                    staged,
+                    JournalV74::Exiled {
+                        input,
+                        cards: cards.clone(),
+                        public,
+                        moves,
+                    },
+                );
+                crossed_v1(staged)?;
+                if cards.len() > 1 {
+                    p.choice = Some(PendingEffectChoice::SelectTargets {
+                        player: p.ctx.controller,
+                        path: vec![],
+                        selected: vec![],
+                        legal: cards.into_iter().map(candidate).collect(),
+                        min_targets: 1,
+                        max_targets: 1,
+                        ordered: false,
+                        purpose: EffectTargetSelectionPurpose::ChandraExileV74 { capture: cap },
+                    });
+                    return Ok(true);
+                }
+                if let Some(chosen) = cards.first() {
+                    apply_grant(staged, p, cap, *chosen)?
+                } else {
+                    append(staged, JournalV74::Completed { publication });
+                }
+                Ok(false)
+            })
+            .map_err(StopV1::into_native_v1);
         }
         1 => {
             if let Some(proposal) = copy_proposal(state, &p.ctx)? {
@@ -1266,7 +1276,8 @@ pub(super) fn begin(
                     events.push(proposal);
                 }
             }
-            event::propose_and_commit_batch(state, events);
+            event::try_propose_and_commit_batch(state, events)
+                .map_err(BoundCrossedV1::into_native_v1)?;
             if state.engine.halted.is_some() {
                 return Err("Chandra damage batch halted".into());
             }

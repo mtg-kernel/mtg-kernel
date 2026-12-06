@@ -1,4 +1,6 @@
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{self, CardCapability, CardType, Keywords, Subtype},
     engine::{self, Action, Decision},
@@ -99,7 +101,7 @@ fn assert_readonly_tamper(state: &GameState, viewer: PlayerId) {
     }
     let mut bad = state.clone();
     let marker = bad.engine.event_history.iter().find(|event| matches!(event, E::ControlledCreatureDeathCaptureV1 { source, .. } if source.card_def == 459)).unwrap().clone();
-    bad.engine.event_history.push(marker);
+    bad.engine.event_history.push(marker).defer_crossing_v1();
     let before = serde_json::to_vec(&bad).unwrap();
     assert!(capture(&bad, viewer).is_err());
     assert_eq!(serde_json::to_vec(&bad).unwrap(), before);
@@ -169,7 +171,8 @@ fn paid_simultaneous_deaths_native_order_source_departure_response_restore_and_r
                 assert_eq!(facts.deaths.len(), 2);
                 assert!(facts.returns.iter().all(|r| r.stage == StageV62::Held));
                 restore(&state);
-                engine::step(&mut state, Action::OrderTriggers(vec![1, 0])).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::OrderTriggers(vec![1, 0]))
+                    .unwrap();
                 break;
             }
             quiet(&mut state, d);
@@ -338,7 +341,11 @@ fn paid_replication_creates_real_call_copy_and_distinct_original_sources_both_se
             {
                 assert_eq!(spell, replication);
                 assert!(legal_targets.contains(&Target::Object(call)));
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(call))).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut state,
+                    Action::ChooseTarget(Target::Object(call)),
+                )
+                .unwrap();
                 selected = true;
                 break;
             }

@@ -77,7 +77,7 @@ fn prior_keeps_a_waiting_ability_source_shuffled_into_the_library() {
     state.players[opp.index()].mana_pool[ManaColor::C.pool_index()] = 2;
     state.active_player = opp;
     state.priority_player = opp;
-    engine::step(&mut state, Action::ActivateAbility(lembas, 0)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(lembas, 0)).unwrap();
     // Pass until Lembas's leave trigger has shuffled it into the library and
     // the actor holds priority over the waiting Food ability.
     let mut reached = false;
@@ -91,7 +91,7 @@ fn prior_keeps_a_waiting_ability_source_shuffled_into_the_library() {
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     }
     assert!(reached, "fixture did not reach the waiting Food ability");
     let item = state.stack.last().expect("Food ability waits");
@@ -165,26 +165,30 @@ pub(crate) fn load_pinned_lembas_root_v1(fixture: &str) -> (serde_json::Value, G
                 controller: item.controller,
             },
         );
-        state.engine.event_history.insert(
-            at,
-            CommittedEvent::PublishedCastIdentityV1 {
-                receipt: ReceiptV1 {
-                    spell_cast_history_index: (at + 1) as u64,
-                    spell: item.source,
-                    owner: contract.owner,
-                    controller: item.controller,
-                    origin_zone: origin.origin_zone,
-                    origin_zone_change_count: origin.origin_zone_change_count,
-                    stack_zone_change_count: contract.zone_change_count,
-                    stack_item_id: item.v4.stack_item_id,
-                    public_identity: PublicIdentityV1::Known {
-                        card_def: contract.card_def,
+        state
+            .engine
+            .event_history
+            .insert(
+                at,
+                CommittedEvent::PublishedCastIdentityV1 {
+                    receipt: ReceiptV1 {
+                        spell_cast_history_index: (at + 1) as u64,
+                        spell: item.source,
+                        owner: contract.owner,
+                        controller: item.controller,
+                        origin_zone: origin.origin_zone,
+                        origin_zone_change_count: origin.origin_zone_change_count,
+                        stack_zone_change_count: contract.zone_change_count,
+                        stack_item_id: item.v4.stack_item_id,
+                        public_identity: PublicIdentityV1::Known {
+                            card_def: contract.card_def,
+                        },
+                        future_sight_overload: None,
+                        life_x_paid_v1: None,
                     },
-                    future_sight_overload: None,
-                    life_x_paid_v1: None,
                 },
-            },
-        );
+            )
+            .unwrap();
     }
     (record, state)
 }

@@ -52,7 +52,7 @@ fn deal(start: PlayerId, own: &[u16], other: &[u16]) -> GameState {
 fn keep(state: &mut GameState, player: PlayerId, mulligan: bool) {
     assert!(matches!(engine::advance_until_decision(state),
         Decision::ChooseLondonMulligan { player: actual, .. } if actual == player));
-    engine::step(state, Action::ChooseLondonMulligan { mulligan }).unwrap();
+    crate::issue_v1::step(state, Action::ChooseLondonMulligan { mulligan }).unwrap();
 }
 
 fn choices(state: &mut GameState, player: PlayerId) -> Vec<ObjectId> {
@@ -72,11 +72,11 @@ fn choices(state: &mut GameState, player: PlayerId) -> Vec<ObjectId> {
 }
 
 fn pick(state: &mut GameState, card: ObjectId) {
-    engine::step(state, Action::ChooseEffectTarget(Target::Object(card))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseEffectTarget(Target::Object(card))).unwrap();
 }
 
 fn finish(state: &mut GameState) {
-    engine::step(state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(state, Action::FinishEffectSelection).unwrap();
 }
 
 fn restore(state: &GameState) -> GameState {
@@ -188,7 +188,7 @@ fn native_leyline_and_chancellor_order_restore_and_first_spell_both_seats() {
                         && state.step == Step::Main1
                     {
                         state.players[start.index()].mana_pool[5] = 1;
-                        engine::step(&mut state, Action::CastSpell(mox)).unwrap();
+                        crate::issue_v1::step(&mut state, Action::CastSpell(mox)).unwrap();
                         assert!(matches!(
                             engine::advance_until_decision(&mut state),
                             Decision::CastSpellOrPass { .. }
@@ -206,12 +206,12 @@ fn native_leyline_and_chancellor_order_restore_and_first_spell_both_seats() {
                         if countered && state.stack.is_empty() {
                             break;
                         }
-                        engine::step(&mut state, Action::Pass).unwrap();
+                        crate::issue_v1::step(&mut state, Action::Pass).unwrap();
                     }
                 }
                 Decision::ChooseEffectOption { player, .. } if cast && !countered => {
                     assert_eq!(player, start);
-                    engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+                    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
                     countered = true;
                 }
                 other => panic!("unexpected first-turn decision: {other:?}"),
@@ -251,7 +251,7 @@ fn native_opening_only_uses_kept_cards_and_refuses_tampered_owner_both_seats() {
         };
         assert_eq!((player, remaining), (start, 1));
         let bottom = candidates[1];
-        engine::step(&mut state, Action::ChooseLondonBottom(bottom)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseLondonBottom(bottom)).unwrap();
         keep(&mut state, start, false);
         let legal = choices(&mut state, start);
         assert_eq!(legal.len(), 6);

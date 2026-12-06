@@ -525,11 +525,14 @@ pub(crate) fn finish_selection(
                 return Ok(false);
             }
             crate::engine::commit_discarded_cards(state, &cards);
+            crate::step_bound_v1::crossed_native_v1(state)?;
             if state.engine.halted.is_some() {
                 return Ok(false);
             }
             // "If you do, search your library for a creature card, reveal
             // it, put it into your hand, then shuffle."
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Speaker search frame");
             push(
                 continuation,
                 EffectOp::SearchLibraryToHand {

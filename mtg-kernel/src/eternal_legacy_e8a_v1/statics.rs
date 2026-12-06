@@ -213,7 +213,7 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
 // ---- Valgavoth's Lair ---------------------------------------------------------------
 
 /// The Valgavoth's Lair that entered without a chosen color.
-fn lair_needing_color(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn lair_needing_color(state: &GameState) -> Option<ObjectId> {
     let id = crate::card_def::card_id_by_name(VALGAVOTHS_LAIR)?;
     [PlayerId::P0, PlayerId::P1]
         .into_iter()

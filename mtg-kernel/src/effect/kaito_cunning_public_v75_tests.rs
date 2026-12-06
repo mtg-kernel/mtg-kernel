@@ -166,7 +166,7 @@ fn genuine_paid_optional_target_draw_private_discard_full_counters_and_restore_b
                 .is_none());
             let mut replay = restore(&s);
             for state in [&mut s, &mut replay] {
-                engine::step(state, Action::Discard(vec![choices[0]])).unwrap();
+                engine::issue_and_step_for_test(state, Action::Discard(vec![choices[0]])).unwrap();
                 finish(state);
             }
             assert_eq!(s, replay);
@@ -229,7 +229,7 @@ fn genuine_paid_departed_plus_one_and_reentered_target_keep_original_roles_both_
                 .unwrap()
                 .active_on_original
         );
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut s,
             Action::Discard(vec![*choices.iter().find(|x| **x != k).unwrap()]),
         )
@@ -546,7 +546,7 @@ fn genuine_paid_return_recast_battlefield_order_and_membership_refuse_readonly_b
         assert!(
             matches!(next(&mut s),engine::Decision::CastSpellOrPass{castable_spells,..}if castable_spells.contains(&first))
         );
-        engine::step(&mut s, Action::CastSpell(first)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(first)).unwrap();
         crate::engine::time_stop_v1::tests::priority(&mut s, p);
         assert!(s.engine.pending_cast.is_none());
         assert_eq!(
@@ -665,7 +665,8 @@ fn genuine_paid_sources_native_legend_deferred_combat_capture_restores_and_rejec
         assert_eq!(bad, before);
         let mut replay = restore(&s);
         for state in [&mut s, &mut replay] {
-            engine::step(state, Action::ChooseLegendPermanent(observer)).unwrap();
+            engine::issue_and_step_for_test(state, Action::ChooseLegendPermanent(observer))
+                .unwrap();
             finish(state);
         }
         assert_eq!(s, replay);

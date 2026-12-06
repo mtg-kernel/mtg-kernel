@@ -4,6 +4,8 @@ use super::*;
 use crate::event::{ActiveReplacement, CommittedEvent, DamageProposed, ReplacementEffectKind};
 use crate::event_history_v1::EventKindV1;
 use crate::state::CrystalPreventionStartedV1;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PreventionV1 {
@@ -321,7 +323,8 @@ pub(crate) fn shield_operation(
     state: &mut GameState,
     replacement: &ActiveReplacement,
     amount: i32,
-) -> Result<(), String> {
+) -> Result<(), crate::step_bound_v1::StopV1> {
+    crate::step_bound_v1::crossed_v1(state)?;
     if !crate::twinflame_tyrant_v1::combat::shield_is_owned(state, replacement) && !boundaries(state).any(|b| b.pending.as_deref().and_then(|p| p.choice.as_ref())
         .is_some_and(|c| matches!(c, PendingEffectChoice::ChooseOption {
             purpose: EffectOptionChoicePurpose::CrystalPreventionV1 { choice }, ..
@@ -353,7 +356,7 @@ pub(crate) fn shield_operation(
     state
         .engine
         .event_history
-        .push(CommittedEvent::CrystalShieldOperationV1 { operation });
+        .push(CommittedEvent::CrystalShieldOperationV1 { operation })?;
     Ok(())
 }
 fn collect_expected_shields(
@@ -1557,7 +1560,8 @@ fn record(state: &mut GameState, owner: &OwnerV1, answer: Option<AnswerV1>) -> R
         .event_history
         .push(CommittedEvent::CrystalPreventionBoundaryV1 {
             boundary: Box::new(boundary),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 const CRYSTAL_HISTORY_KINDS: [EventKindV1; 15] = [
@@ -2459,7 +2463,12 @@ fn drive_owned(state: &mut GameState, owner: &OwnerV1) -> Result<ResumableProgre
                 }
                 let start = state.engine.event_history.len();
                 let survivors = batch_survivors(&capture.initial_outcomes, &capture.ctx)?;
-                crate::event::commit_crystal_prepared_batch(state, survivors, &capture, owner);
+                if let Err(crossed) =
+                    crate::event::commit_crystal_prepared_batch(state, survivors, &capture, owner)
+                {
+                    crossed.settle_at(state, capture.ctx.source);
+                    return Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into());
+                }
                 if state.engine.halted.is_some() {
                     state.engine.pending_effect = Some(pending);
                     return Err("Crystal complete batch commit halted".into());
@@ -2488,6 +2497,7 @@ fn drive_owned(state: &mut GameState, owner: &OwnerV1) -> Result<ResumableProgre
                 crate::event::propose_and_commit_crystal_life_gain_owned(
                     state, *player, *amount, owner,
                 );
+                crate::step_bound_v1::crossed_native_v1(state)?;
                 if state.engine.halted.is_some() {
                     state.engine.pending_effect = Some(pending);
                     return Err("Crystal owned following life gain halted".into());
@@ -2531,7 +2541,8 @@ fn drive_owned(state: &mut GameState, owner: &OwnerV1) -> Result<ResumableProgre
         .event_history
         .push(CommittedEvent::CrystalExecutionV1 {
             execution: Box::new(execution),
-        });
+        })
+        .defer_crossing_v1();
     record(state, owner, None)?;
     #[cfg(test)]
     if owner.root == super::chandra_flameshaper_v1::minus_four() {
@@ -3559,6 +3570,7 @@ pub(crate) fn answer_discard(state: &mut GameState, target: Option<Target>) -> R
     if let Some(selected) = selected {
         let start = state.engine.event_history.len();
         crate::engine::commit_discarded_card(state, selected.object);
+        crate::step_bound_v1::crossed_native_v1(state)?;
         if state.engine.halted.is_some() {
             return Err("Crystal accepted discard halted".into());
         }
@@ -3577,6 +3589,7 @@ pub(crate) fn answer_discard(state: &mut GameState, target: Option<Target>) -> R
         crate::event::propose_and_commit_crystal_discard_draw_owned(
             state, &capture, selected, &owner,
         );
+        crate::step_bound_v1::crossed_native_v1(state)?;
         if state.engine.halted.is_some() {
             return Err("Crystal following draw halted".into());
         }
@@ -3619,7 +3632,8 @@ pub(crate) fn answer_discard(state: &mut GameState, target: Option<Target>) -> R
         .event_history
         .push(CommittedEvent::CrystalExecutionV1 {
             execution: Box::new(execution),
-        });
+        })
+        .defer_crossing_v1();
     record(state, &owner, None)?;
     Ok(())
 }
@@ -4373,6 +4387,7 @@ fn capture_batch(
                     crate::event::ProposedEvent::Damage(proposal.proposed_with_context(ctx)),
                 )
             };
+            crate::step_bound_v1::crossed_native_v1(state)?;
             if state.engine.halted.is_some() {
                 return Err("Crystal batch replacement preparation halted".into());
             }
@@ -4398,7 +4413,8 @@ fn capture_batch(
         .event_history
         .push(CommittedEvent::CrystalBatchPreparedV3 {
             capture: Box::new(capture.clone()),
-        });
+        })
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     Ok(capture)
 }
 fn validate_batch_preparations(state: &GameState) -> Result<(), String> {
@@ -5696,7 +5712,12 @@ pub(crate) fn answer(state: &mut GameState, index: u16) -> Result<(), String> {
                 .history_index;
             let start = state.engine.event_history.len();
             let survivors = batch_survivors(&progress.outcomes, &capture.ctx)?;
-            crate::event::commit_crystal_prepared_batch(state, survivors, &capture, &owner);
+            if let Err(crossed) =
+                crate::event::commit_crystal_prepared_batch(state, survivors, &capture, &owner)
+            {
+                crossed.settle_at(state, capture.ctx.source);
+                return Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into());
+            }
             if state.engine.halted.is_some() {
                 return Err("Crystal answered simultaneous batch halted".into());
             }
@@ -5736,7 +5757,8 @@ pub(crate) fn answer(state: &mut GameState, index: u16) -> Result<(), String> {
                 .event_history
                 .push(CommittedEvent::CrystalExecutionV1 {
                     execution: Box::new(execution),
-                });
+                })
+                .defer_crossing_v1();
         }
         next_choice.map(menu)
     } else {
@@ -5766,7 +5788,8 @@ pub(crate) fn answer(state: &mut GameState, index: u16) -> Result<(), String> {
             .event_history
             .push(CommittedEvent::TwinflameReplacementOperationV38 {
                 operation: Box::new(operation),
-            });
+            })
+            .defer_crossing_v1();
     }
     record(state, &owner, Some(answer))?;
     Ok(())
@@ -5881,7 +5904,8 @@ pub(crate) fn answer_program_choice(state: &mut GameState, option: u16) -> Resul
                 before: Box::new(before.clone()),
                 option,
             }),
-        });
+        })
+        .defer_crossing_v1();
     let execution = ExecutionV1 {
         history_index: u32::try_from(state.engine.event_history.len())
             .map_err(|_| "Crystal execution exceeds u32")?,
@@ -5899,7 +5923,8 @@ pub(crate) fn answer_program_choice(state: &mut GameState, option: u16) -> Resul
         .event_history
         .push(CommittedEvent::CrystalExecutionV1 {
             execution: Box::new(execution),
-        });
+        })
+        .defer_crossing_v1();
     state.engine.pending_effect = Some(after);
     record(state, &owner, None)?;
     Ok(())

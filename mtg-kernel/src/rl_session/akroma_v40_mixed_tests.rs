@@ -12,9 +12,9 @@ fn decision(state: &mut GameState) -> Decision {
 }
 fn cast_target(state: &mut GameState, actor: PlayerId, card: ObjectId, target: ObjectId) {
     assert_eq!(state.priority_player, actor);
-    engine::step(state, Action::CastSpell(card)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(card)).unwrap();
     assert!(matches!(decision(state), Decision::ChooseTargets { .. }));
-    engine::step(
+    engine::issue_and_step_for_test(
         state,
         Action::ChooseTarget(crate::state::Target::Object(target)),
     )
@@ -35,7 +35,7 @@ fn resolve(state: &mut GameState, card: ObjectId) {
         {
             return;
         }
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("real spell did not finish");
 }
@@ -244,7 +244,7 @@ fn actual_memorial_and_employment_control_grants_full_union_and_legacy_refusal_b
         let (mut state, spell, target) = setup(actor);
         let memorial = put(&mut state, actor, "Akroma's Memorial", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 7;
-        engine::step(&mut state, Action::CastSpell(memorial)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(memorial)).unwrap();
         resolve(&mut state, memorial);
         assert_eq!(state.objects.get(memorial).zone, Zone::Battlefield);
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 3;

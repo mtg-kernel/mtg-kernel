@@ -187,6 +187,8 @@ fn next(state: &mut GameState) -> Decision {
 }
 
 fn act(state: &mut GameState, action: Action) {
+    // The answer replies to the decision the driver issues for this world.
+    let _ = engine::advance_until_decision(state);
     engine::step(state, action.clone()).unwrap_or_else(|error| panic!("{action:?}: {error}"));
 }
 
@@ -9628,7 +9630,7 @@ fn animate_dead_receipts_refuse_mismatched_or_unevidenced_incarnations() {
 
     let invented_draw = || {
         let mut drawn = state.clone();
-        drawn
+        let _ = drawn
             .engine
             .event_history
             .push(mtg_kernel::event::CommittedEvent::Draw {
@@ -9649,7 +9651,7 @@ fn animate_dead_receipts_refuse_mismatched_or_unevidenced_incarnations() {
         expected_zone: live.zone,
         expected_zone_change_count: live.zone_change_count,
     };
-    aborted
+    let _ = aborted
         .engine
         .event_history
         .push(mtg_kernel::event::CommittedEvent::PaidCostCardCastAbortedV1 { restored });
@@ -9728,7 +9730,7 @@ fn animate_dead_receipts_refuse_an_early_entry_that_invented_moves_explain() {
     let invented = |moves: Vec<mtg_kernel::event::CommittedEvent>| {
         let mut changed = state.clone();
         for event in moves {
-            changed.engine.event_history.push(event);
+            let _ = changed.engine.event_history.push(event);
         }
         changed
     };
@@ -9807,11 +9809,11 @@ fn animate_dead_receipts_refuse_a_battlefield_to_battlefield_first_move() {
         controller_before: P0,
     };
     let mut balanced = state.clone();
-    balanced.engine.event_history.push(in_place.clone());
+    let _ = balanced.engine.event_history.push(in_place.clone());
     balanced.objects.get_mut(animate).zone_change_count += 1;
     assert_copy_restore_refused(serde_json::to_value(&balanced).unwrap(), Action::Pass);
     let mut unchanged = state.clone();
-    unchanged.engine.event_history.push(in_place);
+    let _ = unchanged.engine.event_history.push(in_place);
     assert_copy_restore_refused(serde_json::to_value(&unchanged).unwrap(), Action::Pass);
 }
 

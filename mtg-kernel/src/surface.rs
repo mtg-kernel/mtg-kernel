@@ -425,8 +425,13 @@ impl HarnessSurfaceV1 {
                             self.combat_priority_round_seen = Some(state.engine.priority_round);
                         }
                         if self.combat_priority_spent[player.index()] {
-                            engine::step(state, Action::Pass)
-                                .expect("Pass is always legal in an offered priority window");
+                            if let Some(terminal) = forced_step_terminal_v1(
+                                state,
+                                Action::Pass,
+                                "Pass is always legal in an offered priority window",
+                            ) {
+                                return terminal;
+                            }
                             self.record(
                                 SuppressionReason::CombatPriorityActionSpent,
                                 "Pass (forced: one action per round already taken)",
@@ -455,8 +460,13 @@ impl HarnessSurfaceV1 {
                                 .last()
                                 .is_some_and(|item| item.controller == *player);
                         if stack_top_is_fresh_own_item {
-                            engine::step(state, Action::Pass)
-                                .expect("Pass is always legal in an offered priority window");
+                            if let Some(terminal) = forced_step_terminal_v1(
+                                state,
+                                Action::Pass,
+                                "Pass is always legal in an offered priority window",
+                            ) {
+                                return terminal;
+                            }
                             self.record(
                                 SuppressionReason::StackTopIsCastersOwn,
                                 "Pass (forced: caster's own cast/activation still unresolved on the stack this round)",
@@ -472,8 +482,13 @@ impl HarnessSurfaceV1 {
                         && activatable_abilities.is_empty();
                     let step_gated = harness_never_offers_priority(state.step);
                     if step_gated || no_real_option {
-                        engine::step(state, Action::Pass)
-                            .expect("Pass is always legal in an offered priority window");
+                        if let Some(terminal) = forced_step_terminal_v1(
+                            state,
+                            Action::Pass,
+                            "Pass is always legal in an offered priority window",
+                        ) {
+                            return terminal;
+                        }
                         self.record(
                             if step_gated {
                                 SuppressionReason::StepGated
@@ -489,8 +504,13 @@ impl HarnessSurfaceV1 {
                 }
                 Decision::DeclareAttackers { eligible, .. } => {
                     if eligible.is_empty() {
-                        engine::step(state, Action::DeclareAttackers(Vec::new()))
-                            .expect("declaring zero attackers is always legal here");
+                        if let Some(terminal) = forced_step_terminal_v1(
+                            state,
+                            Action::DeclareAttackers(Vec::new()),
+                            "declaring zero attackers is always legal here",
+                        ) {
+                            return terminal;
+                        }
                         self.record(
                             SuppressionReason::NoEligibleAttacker,
                             "DeclareAttackers([])",
@@ -507,7 +527,11 @@ impl HarnessSurfaceV1 {
                     }
                     // Every attacker had zero eligible blockers: nothing left
                     // to ask, apply the (empty) combined pick immediately.
-                    self.finish_blockers_reshape(state);
+                    // Its crossing ends the call at once: no record, hash
+                    // or advance after it.
+                    if let Some(terminal) = self.finish_blockers_reshape(state) {
+                        return terminal;
+                    }
                     continue;
                 }
                 _ => {}
@@ -519,6 +543,10 @@ impl HarnessSurfaceV1 {
 
     /// Applies the answer to the most recently returned [`SurfaceDecision`].
     pub fn apply(&mut self, state: &mut GameState, action: SurfaceAction) -> Result<(), String> {
+        // An interval that already crossed admits no answer: settled here,
+        // before the reshape records a block or finishes, and before the
+        // Storm receipt check scans the stack.
+        crate::step_bound_v1::refuse_crossed_entry_v1(state)?;
         engine::restore_preflight_v1(state).map_err(|(_, error)| error)?;
         if self.blockers.is_some() {
             engine::validate_storm_cast_receipts_v1(state)?;
@@ -539,7 +567,9 @@ impl HarnessSurfaceV1 {
                     reshape.accumulated.push((b, attacker));
                 }
                 if reshape.remaining.is_empty() {
-                    self.finish_blockers_reshape(state);
+                    // A crossing is the next driver call's terminal, which
+                    // it returns before any work.
+                    let _terminal = self.finish_blockers_reshape(state);
                 }
                 Ok(())
             }
@@ -584,7 +614,10 @@ impl HarnessSurfaceV1 {
 
     /// Applies the fully-accumulated blocker assignment as one combined
     /// `engine::Action::DeclareBlockers` and clears the reshape state.
-    fn finish_blockers_reshape(&mut self, state: &mut GameState) {
+    /// Applies the combined pick. The terminal when its work crossed the
+    /// bound: the caller returns it with no suppression record, hash or
+    /// further advance (`step_bound_v1`).
+    fn finish_blockers_reshape(&mut self, state: &mut GameState) -> Option<SurfaceDecision> {
         let reshape = self
             .blockers
             .take()
@@ -593,9 +626,24 @@ impl HarnessSurfaceV1 {
             reshape.remaining.is_empty(),
             "finish_blockers_reshape called before every attacker was asked"
         );
-        engine::step(state, Action::DeclareBlockers(reshape.accumulated))
-            .expect("accumulated blocks were already checked legal one attacker at a time");
+        forced_step_terminal_v1(
+            state,
+            Action::DeclareBlockers(reshape.accumulated),
+            "accumulated blocks were already checked legal one attacker at a time",
+        )
     }
+}
+
+/// A forced answer inside one driver call. When its work crossed the bound,
+/// the call returns the terminal at once: no suppression record, hash or
+/// further advance runs after the crossing (`step_bound_v1`).
+fn forced_step_terminal_v1(
+    state: &mut GameState,
+    action: Action,
+    legal: &str,
+) -> Option<SurfaceDecision> {
+    engine::step(state, action).expect(legal);
+    crate::step_bound_v1::crossed_terminal_v1(state).map(SurfaceDecision::Decision)
 }
 
 #[cfg(test)]

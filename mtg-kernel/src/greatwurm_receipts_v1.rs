@@ -1,4 +1,6 @@
 //! Native committed debits and final trigger outcomes for the finite Greatwurm owner.
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     effect::greatwurm_v1::UnitV1,
     engine::greatwurm_cast_v1::{self, PaidV1},
@@ -66,7 +68,8 @@ fn record(state: &mut GameState, journal: JournalV1) {
         .event_history
         .push(E::GreatwurmCommitReceiptV1 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn record_debit(state: &mut GameState, id: StackItemId, units: [DebitV1; 6]) {

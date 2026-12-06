@@ -128,7 +128,28 @@ impl ActivePile {
         opponent_slots.retain(|id| !shown.iter().any(|row| row.original.object == *id));
         let mut progress_count = 0;
         let mut reveal_count = 0;
-        for event in state.engine.event_history.iter_mut() {
+        // Each row is edited by its index, so the fork keeps its metered
+        // proof for the rows before the first one edited.
+        let rows: Vec<usize> = state
+            .engine
+            .event_history
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| {
+                matches!(
+                    event,
+                    CommittedEvent::CuratorProgressV1 { .. }
+                        | CommittedEvent::CuratorReceiptV1 { .. }
+                )
+            })
+            .map(|(at, _)| at)
+            .collect();
+        for at in rows {
+            let event = state
+                .engine
+                .event_history
+                .get_mut(at)
+                .ok_or("sampled Curator row moved")?;
             match event {
                 CommittedEvent::CuratorProgressV1 {
                     entry_history_index,

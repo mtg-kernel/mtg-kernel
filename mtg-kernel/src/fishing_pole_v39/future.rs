@@ -5,6 +5,8 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::fishing_pole_v39::lifecycle::{self, JournalV39};
 use crate::mana::ManaColor;
 use crate::state::Step;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 fn ready(actor: PlayerId) -> GameState {
     let forest = crate::card_def::card_id_by_name("Forest").unwrap();
@@ -34,10 +36,14 @@ fn finish(state: &mut GameState) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
-            Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(state, Action::Pass).unwrap()
             }
+            Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
+                state,
+                Action::OrderTriggers((0..pending.len()).collect()),
+            )
+            .unwrap(),
             other => panic!("actual Fishing traversal {other:?}"),
         }
     }
@@ -48,7 +54,7 @@ fn fixture(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
     let host = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
     let pole = put(&mut state, actor, "Fishing Pole", Zone::Hand);
     state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-    engine::step(&mut state, Action::CastSpell(pole)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(pole)).unwrap();
     finish(&mut state);
     assert_eq!(state.objects.get(pole).zone, Zone::Battlefield);
     equip(&mut state, actor, pole, host);
@@ -58,9 +64,9 @@ fn equip(state: &mut GameState, actor: PlayerId, pole: ObjectId, host: ObjectId)
     assert_eq!(state.step, Step::Main1);
     assert_eq!(state.priority_player, actor);
     state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 2;
-    engine::step(state, Action::ActivateAbility(pole, 0)).unwrap();
+    engine::issue_and_step_for_test(state, Action::ActivateAbility(pole, 0)).unwrap();
     assert!(matches!(next(state), Decision::ChooseTargets { .. }));
-    engine::step(state, Action::ChooseTarget(Target::Object(host))).unwrap();
+    engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(host))).unwrap();
     finish(state);
     assert_eq!(state.objects.get(pole).v4.attached_to.unwrap().object, host);
 }
@@ -92,11 +98,11 @@ fn add(
     assert!(
         matches!(next(state),Decision::CastSpellOrPass {activatable_abilities,..} if activatable_abilities.contains(&(host,index)))
     );
-    engine::step(state, Action::ActivateAbility(host, index)).unwrap();
+    engine::issue_and_step_for_test(state, Action::ActivateAbility(host, index)).unwrap();
     assert!(
         matches!(next(state),Decision::ChooseCostTargets {player,candidates,..} if player==actor && candidates.contains(&pole))
     );
-    engine::step(state, Action::ChooseCostTarget(pole)).unwrap();
+    engine::issue_and_step_for_test(state, Action::ChooseCostTarget(pole)).unwrap();
     next(state);
     assert!(state.engine.pending_activation.is_none());
     assert_eq!(
@@ -132,7 +138,7 @@ fn snapshot(state: &GameState) -> GameState {
 }
 fn refuses(state: &mut GameState) {
     let before = serde_json::to_vec(state).unwrap();
-    assert!(engine::step(state, Action::Pass).is_err());
+    assert!(engine::issue_and_step_for_test(state, Action::Pass).is_err());
     assert_eq!(serde_json::to_vec(state).unwrap(), before);
 }
 #[test]
@@ -155,7 +161,7 @@ fn printed_cast_equip_named_cost_first_and_zero_bait_real_untap_both_seats() {
                 x_count: 0
             })]
         );
-        engine::step(&mut state, Action::ActivateManaAbility(host)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(host)).unwrap();
         assert!(state.objects.get(host).tapped);
         assert!(engine::attempt_untap(&mut state, host));
         let mut restored = snapshot(&state);
@@ -234,7 +240,7 @@ fn multiple_bait_remove_exactly_one_and_explicit_effect_untap_both_seats() {
             .last()
             .is_some_and(|i| i.inline_effect == Some(EffectOp::FishingPoleAddBaitV39))
         {
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             next(&mut state);
         }
         assert_eq!(state.objects.get(pole).counters.bait, 2);
@@ -259,9 +265,10 @@ fn multiple_poles_foreign_named_cost_short_mana_sickness_and_longbow_remain_dist
         equip(&mut state, actor, other, host);
         let bow = put(&mut state, actor, "Viridian Longbow", Zone::Battlefield);
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 3;
-        engine::step(&mut state, Action::ActivateAbility(bow, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(bow, 0)).unwrap();
         next(&mut state);
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(host))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(host)))
+            .unwrap();
         finish(&mut state);
         let native = u8::try_from(
             CARD_DEFS[state.objects.get(host).card_def as usize]
@@ -274,7 +281,11 @@ fn multiple_poles_foreign_named_cost_short_mana_sickness_and_longbow_remain_dist
         );
         state.objects.get_mut(host).summoning_sick = true;
         let before = serde_json::to_vec(&state).unwrap();
-        assert!(engine::step(&mut state, Action::ActivateAbility(host, native + 1)).is_err());
+        assert!(engine::issue_and_step_for_test(
+            &mut state,
+            Action::ActivateAbility(host, native + 1)
+        )
+        .is_err());
         assert_eq!(serde_json::to_vec(&state).unwrap(), before);
         state.objects.get_mut(host).summoning_sick = false;
         crate::standard_cards_v1::gain_control(&mut state, other, actor.opponent());
@@ -290,17 +301,24 @@ fn multiple_poles_foreign_named_cost_short_mana_sickness_and_longbow_remain_dist
             }
         }
         let before = serde_json::to_vec(&state).unwrap();
-        assert!(engine::step(&mut state, Action::ActivateAbility(host, native + 1)).is_err());
+        assert!(engine::issue_and_step_for_test(
+            &mut state,
+            Action::ActivateAbility(host, native + 1)
+        )
+        .is_err());
         assert_eq!(serde_json::to_vec(&state).unwrap(), before);
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-        engine::step(&mut state, Action::ActivateAbility(host, native + 1)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(host, native + 1))
+            .unwrap();
         assert!(
             matches!(next(&mut state),Decision::ChooseCostTargets {candidates,..} if candidates==[pole])
         );
         let before = serde_json::to_vec(&state).unwrap();
-        assert!(engine::step(&mut state, Action::ChooseCostTarget(other)).is_err());
+        assert!(
+            engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(other)).is_err()
+        );
         assert_eq!(serde_json::to_vec(&state).unwrap(), before);
-        engine::step(&mut state, Action::ChooseCostTarget(pole)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(pole)).unwrap();
         next(&mut state);
         finish(&mut state);
         assert_eq!(state.objects.get(pole).counters.bait, 1);
@@ -439,11 +457,14 @@ fn genuine_natural_untap_and_stun_replacement_mandatory_trigger_both_seats() {
                 break;
             }
             match decision {
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
-                Decision::DeclareAttackers { .. } => {
-                    engine::step(&mut state, Action::DeclareAttackers(vec![])).unwrap()
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                 }
-                Decision::OrderTriggers { pending, .. } => engine::step(
+                Decision::DeclareAttackers { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![]))
+                        .unwrap()
+                }
+                Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                     &mut state,
                     Action::OrderTriggers((0..pending.len()).collect()),
                 )
@@ -477,17 +498,20 @@ fn actual_registered_quirion_return_forest_cost_untaps_equipped_host_and_origina
             .copied()
             .find(|id| CARD_DEFS[state.objects.get(*id).card_def as usize].name == "Forest")
             .unwrap();
-        engine::step(&mut state, Action::ActivateAbility(ranger, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(ranger, 0)).unwrap();
         // The current engine stages the target and named physical Forest
         // cost independently; service only actual offered stages.
         for _ in 0..4 {
             match next(&mut state) {
-                Decision::ChooseTargets { .. } => {
-                    engine::step(&mut state, Action::ChooseTarget(Target::Object(host))).unwrap()
-                }
+                Decision::ChooseTargets { .. } => engine::issue_and_step_for_test(
+                    &mut state,
+                    Action::ChooseTarget(Target::Object(host)),
+                )
+                .unwrap(),
                 Decision::ChooseCostTargets { candidates, .. } => {
                     assert!(candidates.contains(&forest));
-                    engine::step(&mut state, Action::ChooseCostTarget(forest)).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(forest))
+                        .unwrap();
                 }
                 Decision::CastSpellOrPass { .. } => break,
                 other => panic!("actual Ranger activation {other:?}"),
@@ -584,9 +608,10 @@ fn actual_witness_suppresses_granted_bait_but_not_equipment_own_untap_trigger_bo
         finish(&mut state);
         let witness = put(&mut state, actor, "Witness Protection", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(witness)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(witness)).unwrap();
         assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(host))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(host)))
+            .unwrap();
         finish(&mut state);
         assert!(grants(&state, host).is_empty());
         assert!(cost_candidates(&state, actor, host).is_empty());
@@ -642,7 +667,8 @@ fn manufactured_counter_operation_completion_requires_real_original_removal_both
                     bait: Some(0),
                     departure: None,
                 }),
-            });
+            })
+            .defer_crossing_v1();
         manufactured
             .engine
             .event_history
@@ -653,7 +679,8 @@ fn manufactured_counter_operation_completion_requires_real_original_removal_both
                     change: None,
                     token: None,
                 }),
-            });
+            })
+            .defer_crossing_v1();
         for mut branch in [manufactured.clone(), snapshot(&manufactured)] {
             refuses(&mut branch);
             assert_eq!(
@@ -784,7 +811,7 @@ fn genuine_copied_pole_grant_and_original_controller_untap_survive_departure_res
         state.objects.get_mut(host).summoning_sick = false;
         crate::standard_cards_v1::gain_control(&mut state, pole, actor);
         equip(&mut state, actor, pole, host);
-        engine::step(&mut state, Action::ActivateManaAbility(host)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(host)).unwrap();
         assert!(engine::attempt_untap(&mut state, host));
         next(&mut state);
         let original_pole = crate::state::AbilitySourceContractV4::capture(&state, pole);
@@ -944,7 +971,7 @@ fn mixed_memorial(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
     let (mut state, host, pole) = copied_pole(actor);
     let memorial = put(&mut state, actor, "Akroma's Memorial", Zone::Hand);
     state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 7;
-    engine::step(&mut state, Action::CastSpell(memorial)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(memorial)).unwrap();
     finish(&mut state);
     assert!(engine::has_effective_keyword(
         &state,
@@ -953,9 +980,10 @@ fn mixed_memorial(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
     ));
     let bow = put(&mut state, actor, "Viridian Longbow", Zone::Battlefield);
     state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 3;
-    engine::step(&mut state, Action::ActivateAbility(bow, 0)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(bow, 0)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(host))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(host)))
+        .unwrap();
     finish(&mut state);
     state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
     crate::rl::policy_observation_extensions_fishing_union_v40(&state, state.priority_player)
@@ -1347,7 +1375,7 @@ fn actual_season_bait_and_complete_fish_roster_original_controller_restore() {
             .unwrap();
         creation.created.pop();
         let before = serde_json::to_vec(&forged).unwrap();
-        assert!(engine::step(&mut forged, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut forged, Action::Pass).is_err());
         assert_eq!(serde_json::to_vec(&forged).unwrap(), before);
         assert_eq!(state.engine.event_history, saved);
     }

@@ -223,7 +223,15 @@ fn destroy_all_creatures_no_regeneration(
             pending.ctx.controller,
             creatures.iter().map(|link| link.object),
         );
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return 0;
+        }
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(
+        state,
+        "Decree of Pain destruction batch",
+    );
     event::propose_and_commit_batch(
         state,
         creatures
@@ -231,9 +239,14 @@ fn destroy_all_creatures_no_regeneration(
             .map(|link| ProposedEvent::zone_change(link.object, Zone::Graveyard))
             .collect(),
     );
-    if state.engine.halted.is_some() || crate::graveyard_order_v1::paused(state) {
+    if crate::step_bound_v1::crossed_v1(state).is_err()
+        || state.engine.halted.is_some()
+        || crate::graveyard_order_v1::paused(state)
+    {
         return 0;
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Decree of Pain destroyed roster");
     let destroyed = creatures
         .iter()
         .filter(|&&link| {

@@ -1878,7 +1878,11 @@ mod tests {
                 } => assert!(activatable_abilities.contains(&(monolith, 0))),
                 other => panic!("expected priority, got {other:?}"),
             }
-            crate::engine::step(&mut state, Action::ActivateAbility(monolith, 0)).unwrap();
+            crate::engine::issue_and_step_for_test(
+                &mut state,
+                Action::ActivateAbility(monolith, 0),
+            )
+            .unwrap();
         }
         (state, monolith)
     }
@@ -2151,6 +2155,55 @@ mod tests {
             assert_eq!(
                 active.game_state().engine.halted,
                 Some((UnsupportedMechanic::StackSizeCapExceeded, monolith))
+            );
+        }
+    }
+
+    /// c4 rows 25 and 26 (round 12): an opening deal that crosses the work
+    /// bound ends the reset there. The halted world gets none of the reset's
+    /// setup (Foundations combat first), and the session's first response is
+    /// the terminal. Below that point the reset sets combat up as before.
+    #[test]
+    #[cfg(feature = "limited-fdn-fixtures")]
+    fn a_crossing_in_the_opening_deal_writes_no_reset_setup() {
+        use crate::ids::PlayerId;
+        let forest = card_id_by_name("Forest").unwrap();
+        let elves = card_id_by_name("Llanowar Elves").unwrap();
+        let cards = [vec![forest; 20], vec![elves; 20]].concat();
+        let identity = content_identity(&cards);
+        let reset = || {
+            RlEpisodeSessionV1::reset_with_custom_decks_companions_london_shroud_stack_cap_and_effect_rows_v1(
+                7,
+                123,
+                8192,
+                16384,
+                None,
+                PlayerId::P0,
+                [identity.clone(), identity.clone()],
+                [&cards, &cards],
+                [None, None],
+                None,
+                PriorityModeV1::EngineWindowsV1,
+                true,
+                true,
+                true,
+                false,
+            )
+        };
+        let fit = reset().unwrap();
+        assert!(fit.game_state().engine.combat.foundations_v1.is_some());
+        // Each bound below the deal's own charges makes one of them the
+        // crossing (the deal of 2 x 7 cards charges more than 13 steps).
+        for bound in [0, 1, 6, 13] {
+            let crossed = crate::step_bound_v1::with_bound_v1(bound, || reset().unwrap());
+            let state = crossed.game_state();
+            assert!(
+                state.engine.combat.foundations_v1.is_none(),
+                "bound {bound}: combat set up after the crossing"
+            );
+            assert!(
+                matches!(crossed.current_response(), RlSessionResponseV1::Terminal(_)),
+                "bound {bound}: the first response is not the terminal"
             );
         }
     }

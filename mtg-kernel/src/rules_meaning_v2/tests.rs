@@ -92,7 +92,7 @@ mod fdn {
             );
             let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
             state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-            engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
             let mut restored = serde_json::from_slice::<crate::state::GameState>(
                 &serde_json::to_vec(&state).unwrap(),
             )

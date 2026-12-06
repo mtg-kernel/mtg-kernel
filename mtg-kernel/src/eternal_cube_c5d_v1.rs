@@ -61,6 +61,7 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTriggerV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Step, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -578,7 +579,7 @@ fn stage_balance(
     mut remove: Vec<EffectObjectBinding>,
     players: &[PlayerId],
     path: Vec<u16>,
-) -> Result<bool, String> {
+) -> Result<bool, StopV1> {
     for (index, &player) in players.iter().enumerate() {
         if crate::eternal_cube_c9c_v1::opponent_effect_cant_cause_discard_or_sacrifice(
             state,
@@ -612,13 +613,18 @@ fn stage_balance(
         );
         return Ok(true);
     }
-    apply_balance(state, part, &remove);
+    apply_balance(state, part, &remove)?;
     Ok(false)
 }
 
 /// Discards or sacrifices `remove` (those still where they were counted),
-/// both players' cards in one batch.
-fn apply_balance(state: &mut GameState, part: BalancePartV1, remove: &[EffectObjectBinding]) {
+/// both players' cards in one batch. A crossing sacrifice marker ends the
+/// sacrifice there: no later marker and no batch follow it.
+fn apply_balance(
+    state: &mut GameState,
+    part: BalancePartV1,
+    remove: &[EffectObjectBinding],
+) -> crate::step_bound_v1::ChargeV1 {
     let live = remove
         .iter()
         .copied()
@@ -626,20 +632,23 @@ fn apply_balance(state: &mut GameState, part: BalancePartV1, remove: &[EffectObj
         .map(|binding| binding.object)
         .collect::<Vec<_>>();
     if live.is_empty() {
-        return;
+        return Ok(());
     }
     match part {
-        BalancePartV1::Hand => crate::engine::commit_discarded_cards(state, &live),
+        BalancePartV1::Hand => {
+            crate::engine::commit_discarded_cards(state, &live);
+            Ok(())
+        }
         BalancePartV1::Lands | BalancePartV1::Creatures => {
             for &object in &live {
-                event::log_sacrifice(state, object);
+                event::log_sacrifice_owned(state, object, None)?;
             }
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 live.iter()
                     .map(|&object| ProposedEvent::zone_change(object, Zone::Graveyard))
                     .collect(),
-            );
+            )
         }
     }
 }
@@ -941,12 +950,17 @@ fn stage_copy(
     player: PlayerId,
     selected: Vec<EffectObjectBinding>,
     path: Vec<u16>,
-) -> Result<bool, String> {
+) -> Result<bool, StopV1> {
     let def = &CARD_DEFS[usize::from(template.card_def)];
     if def.attachment.is_none() {
-        event::propose_and_commit_batch(state, vec![copy_proposal(template, player)]);
+        event::try_propose_and_commit_batch(state, vec![copy_proposal(template, player)])?;
         return Ok(false);
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(
+        state,
+        "Fractured Identity Aura host setup",
+    );
     let count = crate::doubling_season_v48::ReplacementInputV48::capture(state, player)
         .replaced_token_count(1)?;
     let hosts = aura_hosts(state, template);
@@ -970,7 +984,7 @@ fn stage_copy(
                     zone_change_count: host.expected_zone_change_count,
                 })
                 .collect(),
-        );
+        )?;
         return Ok(false);
     }
     offer(
@@ -993,7 +1007,7 @@ fn drive_fractured_identity(
     state: &mut GameState,
     continuation: &mut EffectContinuation,
     path: Vec<u16>,
-) -> Result<bool, String> {
+) -> Result<bool, StopV1> {
     let ctx = continuation.ctx.clone();
     let Some(target) = legal_target(&ctx, state, TargetSpec::NonlandPermanent, 0) else {
         return Ok(false);
@@ -1001,7 +1015,7 @@ fn drive_fractured_identity(
     let victim_controller = state.objects.get(target).controller;
     // The copiable values as the permanent last existed on the battlefield.
     let template = copy_template(state, target)?;
-    event::propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Exile));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Exile))?;
     if state.engine.halted.is_some() {
         return Ok(false);
     }
@@ -1022,7 +1036,11 @@ fn drive_fractured_identity(
 /// departure is hidden from the other player as foretell's is: the move is
 /// committed with the concealed-exile mark, and the event is marked visible
 /// to the owner only). The exile incarnations are added to `exiled`.
-fn exile_hand_face_down(state: &mut GameState, player: PlayerId, exiled: &mut Vec<ObjectLinkV4>) {
+fn exile_hand_face_down(
+    state: &mut GameState,
+    player: PlayerId,
+    exiled: &mut Vec<ObjectLinkV4>,
+) -> ChargeV1 {
     let hand = state.players[player.index()].hand.clone();
     for card in hand {
         if state.objects.get(card).zone != Zone::Hand {
@@ -1030,7 +1048,7 @@ fn exile_hand_face_down(state: &mut GameState, player: PlayerId, exiled: &mut Ve
         }
         let history_start = state.engine.event_history.len();
         state.reveal_meaning_v3.set_concealed_exile(Some(card));
-        event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+        event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))?;
         state.reveal_meaning_v3.set_concealed_exile(None);
         if state.engine.halted.is_some() || state.objects.get(card).zone != Zone::Exile {
             continue;
@@ -1055,15 +1073,16 @@ fn exile_hand_face_down(state: &mut GameState, player: PlayerId, exiled: &mut Ve
     }
     // The other player cannot tell which cards left the hand.
     state.forget_hand_after_face_down_departure_v1(player);
+    Ok(())
 }
 
-fn run_jar_exile(ctx: &ExecCtx, state: &mut GameState) {
+fn run_jar_exile(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let source = ability_source(ctx, state);
     let mut exiled = Vec::new();
     for player in [ctx.controller, ctx.controller.opponent()] {
-        exile_hand_face_down(state, player, &mut exiled);
+        exile_hand_face_down(state, player, &mut exiled)?;
         if state.engine.halted.is_some() {
-            return;
+            return Ok(());
         }
     }
     let created_in_end_step =
@@ -1078,19 +1097,20 @@ fn run_jar_exile(ctx: &ExecCtx, state: &mut GameState) {
         created_in_end_step,
         queued: false,
     });
+    Ok(())
 }
 
 /// "At the beginning of the next end step, each player discards their hand
 /// and returns to their hand each card they exiled this way." A card that
 /// left exile in the meantime stays where it went.
-fn run_jar_return(ctx: &ExecCtx, state: &mut GameState, serial: u32) {
+fn run_jar_return(ctx: &ExecCtx, state: &mut GameState, serial: u32) -> ChargeV1 {
     let Some(position) = read_state(state).and_then(|ledger| {
         ledger
             .jars
             .iter()
             .position(|record| record.serial == serial)
     }) else {
-        return;
+        return Ok(());
     };
     let record = c5d_state(state).jars.remove(position);
     // Each player discards their hand, all at once (respecting Tamiyo's static).
@@ -1112,9 +1132,10 @@ fn run_jar_return(ctx: &ExecCtx, state: &mut GameState, serial: u32) {
         );
     }
     crate::engine::commit_discarded_cards(state, &hands);
+    crossed_v1(state)?;
     if state.engine.halted.is_some() {
         halt(state, ctx.source);
-        return;
+        return Ok(());
     }
     let returning = record
         .cards
@@ -1124,16 +1145,16 @@ fn run_jar_return(ctx: &ExecCtx, state: &mut GameState, serial: u32) {
         .map(|card| card.object)
         .collect::<Vec<_>>();
     if returning.is_empty() {
-        return;
+        return Ok(());
     }
     let history_start = state.engine.event_history.len();
-    event::propose_and_commit_batch(
+    event::try_propose_and_commit_batch(
         state,
         returning
             .iter()
             .map(|&card| ProposedEvent::zone_change(card, Zone::Hand))
             .collect(),
-    );
+    )?;
     // The cards go back to their owners' hands unseen by the other player.
     for index in history_start..state.engine.event_history.len() {
         let CommittedEvent::ZoneChange {
@@ -1152,6 +1173,7 @@ fn run_jar_return(ctx: &ExecCtx, state: &mut GameState, serial: u32) {
                 .record_visibility_v2(index, object, 1 << owner.index());
         }
     }
+    Ok(())
 }
 
 // ---- Triggered abilities ------------------------------------------------------------
@@ -1267,17 +1289,25 @@ pub(crate) fn delayed_triggers(
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C5dOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+pub(crate) fn try_execute(op: &C5dOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
         C5dOpV1::ProftCountersV1 => run_proft_counters(ctx, state),
         C5dOpV1::PalantirCounterV1 => run_palantir_counter(ctx, state),
-        C5dOpV1::JarExileV1 => run_jar_exile(ctx, state),
-        C5dOpV1::JarReturnV1 { serial } => run_jar_return(ctx, state, *serial),
+        C5dOpV1::JarExileV1 => return run_jar_exile(ctx, state),
+        C5dOpV1::JarReturnV1 { serial } => return run_jar_return(ctx, state, *serial),
         // Choices run in `drive`.
         C5dOpV1::VoteExileV1
         | C5dOpV1::BalanceV1 { .. }
         | C5dOpV1::PalantirMillV1
         | C5dOpV1::FracturedIdentityV1 => halt(state, ctx.source),
     }
+    crossed_v1(state)
 }
 
 /// Runs one of this module's leaves in the resumable interpreter.
@@ -1287,6 +1317,22 @@ pub(crate) fn drive(
     op: &C5dOpV1,
     path: Vec<u16>,
 ) -> Result<bool, String> {
+    try_drive(state, continuation, op, path).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, continuation.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+pub(crate) fn try_drive(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    op: &C5dOpV1,
+    path: Vec<u16>,
+) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     match op {
         C5dOpV1::VoteExileV1 => {
             let caster = continuation.ctx.controller;
@@ -1298,6 +1344,7 @@ pub(crate) fn drive(
                 caster,
                 path,
             )
+            .map_err(StopV1::from)
         }
         C5dOpV1::BalanceV1 { part } => {
             let active = state.active_player;
@@ -1315,7 +1362,7 @@ pub(crate) fn drive(
         }
         C5dOpV1::FracturedIdentityV1 => drive_fractured_identity(state, continuation, path),
         other => {
-            execute(other, &continuation.ctx, state);
+            try_execute(other, &continuation.ctx, state)?;
             Ok(false)
         }
     }
@@ -1329,6 +1376,23 @@ pub(crate) fn finish_selection(
     kind: &C5dChoiceV1,
     bindings: Vec<EffectObjectBinding>,
 ) -> Result<bool, String> {
+    try_finish_selection(state, continuation, choice, kind, bindings).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, continuation.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+pub(crate) fn try_finish_selection(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    choice: &E3ChoiceV1,
+    kind: &C5dChoiceV1,
+    bindings: Vec<EffectObjectBinding>,
+) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     match kind {
         C5dChoiceV1::BalanceKeepV1 {
             part,
@@ -1365,6 +1429,7 @@ pub(crate) fn finish_selection(
                 caster,
                 choice.path.clone(),
             )
+            .map_err(StopV1::from)
         }
         C5dChoiceV1::AuraHostV1 {
             template, selected, ..

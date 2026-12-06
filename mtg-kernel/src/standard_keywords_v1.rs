@@ -295,6 +295,9 @@ pub(crate) fn advance_day_night(state: &mut GameState, previous_active: PlayerId
 /// battlefield and it's neither; then daybound permanents show their front
 /// face by day and their back face by night.
 pub(crate) fn sync_day_night(state: &mut GameState) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let daybound: Vec<ObjectId> = state
         .objects
         .iter()
@@ -307,13 +310,20 @@ pub(crate) fn sync_day_night(state: &mut GameState) {
     let designation = *state.day_night_v1.get_or_insert(DayNightV1::Day);
     let face = u8::from(designation == DayNightV1::Night);
     for id in daybound {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+            state,
+            "daybound transform iteration",
+        );
         if state.objects.get(id).v4.face_index != face
             && !crate::copy_entry_v1::cannot_transform_in_place(state, id)
-        {
-            crate::event::propose_and_commit(
+            && crate::event::try_propose_and_commit(
                 state,
                 crate::event::ProposedEvent::transform_in_place(id, face),
-            );
+            )
+            .is_err()
+        {
+            return;
         }
     }
 }
@@ -408,15 +418,20 @@ fn needs_power_lki(card_def: u16) -> bool {
 /// Bookkeeping just before `object` changes zones: last-known power for
 /// leave triggers, and descend (700.14) for a permanent card going to its
 /// owner's graveyard.
-pub(crate) fn before_zone_change(state: &mut GameState, object: ObjectId, to: Zone) {
-    before_zone_change_with_power(state, object, to, None);
+pub(crate) fn before_zone_change(
+    state: &mut GameState,
+    object: ObjectId,
+    to: Zone,
+) -> crate::step_bound_v1::ChargeV1 {
+    before_zone_change_with_power(state, object, to, None)
 }
 pub(crate) fn before_zone_change_with_power(
     state: &mut GameState,
     object: ObjectId,
     to: Zone,
     frozen: Option<i32>,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     let live = state.objects.get(object);
     if live.zone == Zone::Battlefield && needs_power_lki(live.card_def) {
         let marker = CommittedEvent::PowerBeforeLeavingBattlefield {
@@ -425,7 +440,7 @@ pub(crate) fn before_zone_change_with_power(
             power: frozen.unwrap_or_else(|| crate::engine::effective_power(state, object)),
         };
         state.engine.event_log.push(marker.clone());
-        state.engine.event_history.push(marker);
+        state.engine.event_history.push(marker)?;
     }
     let live = state.objects.get(object);
     if live.zone == Zone::Battlefield
@@ -437,9 +452,10 @@ pub(crate) fn before_zone_change_with_power(
             zone_change_count: live.zone_change_count,
         };
         state.engine.event_log.push(marker.clone());
-        state.engine.event_history.push(marker);
+        state.engine.event_history.push(marker)?;
     }
     record_descended_zone_change_v1(state, object, to);
+    Ok(())
 }
 /// Native characteristic bookkeeping without publishing a departure receipt.
 pub(crate) fn record_descended_zone_change_v1(state: &mut GameState, object: ObjectId, to: Zone) {

@@ -880,19 +880,23 @@ pub(crate) mod tests {
             let spell = put(&mut state, actor, "Involuntary Employment", Zone::Hand);
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 3;
             state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-            engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { .. }
             ));
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(creature)),
+            )
+            .unwrap();
             for _ in 0..16 {
                 let d = engine::advance_until_decision(&mut state);
                 assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
                 if state.objects.get(spell).zone == Zone::Graveyard && state.stack.is_empty() {
                     break;
                 }
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert_eq!(state.objects.get(spell).zone, Zone::Graveyard);
             assert_eq!(state.objects.get(creature).controller, actor);
@@ -906,11 +910,11 @@ pub(crate) mod tests {
             state.objects.get(tyrant).card_def
         ));
         let before = serde_json::to_vec(&state).unwrap();
-        assert!(engine::step(&mut state, Action::CastSpell(tyrant)).is_err());
+        assert!(engine::issue_and_step_for_test(&mut state, Action::CastSpell(tyrant)).is_err());
         assert_eq!(serde_json::to_vec(&state).unwrap(), before);
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 3;
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 2;
-        engine::step(&mut state, Action::CastSpell(tyrant)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(tyrant)).unwrap();
         for _ in 0..16 {
             if state.objects.get(tyrant).zone == Zone::Battlefield && state.stack.is_empty() {
                 break;
@@ -920,7 +924,7 @@ pub(crate) mod tests {
             if state.objects.get(tyrant).zone == Zone::Battlefield && state.stack.is_empty() {
                 break;
             }
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert_eq!(state.objects.get(tyrant).zone, Zone::Battlefield);
         let recipient = put(
@@ -947,8 +951,8 @@ pub(crate) mod tests {
             });
         let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(target)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(target)).unwrap();
         for _ in 0..16 {
             let d = engine::advance_until_decision(&mut state);
             if crate::effect::crystal_prevention_v1::is_choice(&state) {
@@ -956,7 +960,7 @@ pub(crate) mod tests {
                 break;
             }
             assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(crate::effect::crystal_prevention_v1::is_choice(&state));
         state
@@ -1026,7 +1030,7 @@ pub(crate) mod tests {
                         .iter()
                         .position(|o| o.kind == "multiplier")
                         .unwrap();
-                    crate::engine::step(
+                    crate::engine::issue_and_step_for_test(
                         branch,
                         crate::engine::Action::ChooseEffectOption(index as u16),
                     )
@@ -1059,7 +1063,7 @@ pub(crate) mod tests {
         let tyrant = put(&mut state, actor, "Twinflame Tyrant", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 3;
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 2;
-        engine::step(&mut state, Action::CastSpell(tyrant)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(tyrant)).unwrap();
         for _ in 0..24 {
             let decision = engine::advance_until_decision(&mut state);
             if state.objects.get(tyrant).zone == Zone::Battlefield && state.stack.is_empty() {
@@ -1069,7 +1073,7 @@ pub(crate) mod tests {
                 matches!(decision, Decision::CastSpellOrPass { .. }),
                 "{decision:?}"
             );
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert_eq!(state.objects.get(tyrant).zone, Zone::Battlefield);
         let dragon = put(&mut state, actor, "Shivan Dragon", Zone::Battlefield);
@@ -1097,9 +1101,10 @@ pub(crate) mod tests {
                 matches!(decision, Decision::CastSpellOrPass { .. }),
                 "{decision:?}"
             );
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
-        engine::step(&mut state, Action::DeclareAttackers(vec![tyrant, dragon])).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![tyrant, dragon]))
+            .unwrap();
         for _ in 0..24 {
             let decision = engine::advance_until_decision(&mut state);
             if crate::twinflame_tyrant_v1::combat::has_pending(&state) {
@@ -1107,9 +1112,12 @@ pub(crate) mod tests {
             }
             match decision {
                 Decision::DeclareBlockers { .. } => {
-                    engine::step(&mut state, Action::DeclareBlockers(vec![])).unwrap()
+                    engine::issue_and_step_for_test(&mut state, Action::DeclareBlockers(vec![]))
+                        .unwrap()
                 }
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("actual combat allocation entry {other:?}"),
             }
         }

@@ -8,6 +8,11 @@ use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, StackItem, StackItemKind, Target, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
+#[cfg(feature = "eternal-fixtures")]
+use crate::step_bound_v1::StopV1;
+use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -198,7 +203,8 @@ pub(crate) fn record_activated_ability(
     state: &mut GameState,
     id: StackItemId,
     payment_history_start: usize,
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
+    crossed_v1(state)?;
     let Some(row) = state
         .stack
         .last()
@@ -229,7 +235,7 @@ pub(crate) fn record_activated_ability(
         .event_history
         .push(CommittedEvent::CopyProducerAbilityPublishedV1 {
             publication: Box::new(publication),
-        });
+        })?;
     Ok(())
 }
 
@@ -237,10 +243,11 @@ pub(crate) fn record_activated_ability(
 pub(crate) fn record_triggered_ability(
     state: &mut GameState,
     item: &StackItem,
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     use crate::eternal_cards_v1::EternalOpV1;
     use crate::eternal_e5a_v1::E5aOpV1;
     use crate::standard_cards_v1::StandardOpV1;
+    crossed_v1(state)?;
     let Some((_, _, source)) = ability_route(item) else {
         return Ok(());
     };
@@ -299,7 +306,7 @@ pub(crate) fn record_triggered_ability(
         .event_history
         .push(CommittedEvent::CopyProducerAbilityPublishedV1 {
             publication: Box::new(publication),
-        });
+        })?;
     Ok(())
 }
 
@@ -773,15 +780,20 @@ pub enum ProvenanceV1 {
 }
 
 fn push_provenance(state: &mut GameState, journal: ProvenanceV1) {
+    try_push_provenance(state, journal).defer_crossing_v1();
+}
+
+fn try_push_provenance(state: &mut GameState, journal: ProvenanceV1) -> ChargeV1 {
+    crossed_v1(state)?;
     if !cfg!(feature = "eternal-fixtures") {
-        return;
+        return Ok(());
     }
     state
         .engine
         .event_history
         .push(event::CommittedEvent::CopyEntryProvenanceV1 {
             journal: Box::new(journal),
-        });
+        })
 }
 
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
@@ -792,8 +804,8 @@ pub(crate) fn record_land_animated(
     until_end_of_turn: bool,
     stack_item: crate::ids::StackItemId,
     animation_timestamp: u64,
-) {
-    push_provenance(
+) -> ChargeV1 {
+    try_push_provenance(
         state,
         ProvenanceV1::LandAnimated {
             host,
@@ -802,7 +814,7 @@ pub(crate) fn record_land_animated(
             stack_item,
             animation_timestamp,
         },
-    );
+    )
 }
 
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
@@ -832,15 +844,15 @@ pub(crate) fn record_entry_copy_applied(
     host: ObjectLinkV4,
     donor: ObjectLinkV4,
     values: CopiableValuesV1,
-) {
-    push_provenance(
+) -> ChargeV1 {
+    try_push_provenance(
         state,
         ProvenanceV1::EntryCopyApplied {
             host,
             donor,
             values,
         },
-    );
+    )
 }
 
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
@@ -878,8 +890,8 @@ pub(crate) fn record_token_copy_created(
     donor: ObjectLinkV4,
     values: CopiableValuesV1,
     stack_item: crate::ids::StackItemId,
-) {
-    push_provenance(
+) -> ChargeV1 {
+    try_push_provenance(
         state,
         ProvenanceV1::TokenCopyCreated {
             token,
@@ -889,7 +901,7 @@ pub(crate) fn record_token_copy_created(
             values,
             stack_item,
         },
-    );
+    )
 }
 
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
@@ -915,15 +927,16 @@ pub(crate) fn record_copy_discard_paid(
 pub(crate) fn record_ability_countered_if_relevant(
     state: &mut GameState,
     item: &crate::state::StackItem,
-) {
+) -> ChargeV1 {
     use crate::effect::EffectOp;
     use crate::eternal_cards_v1::EternalOpV1;
     use crate::eternal_cube_c8b_v1::C8bOpV1;
     use crate::eternal_cube_c8c_v1::C8cOpV1;
     use crate::standard_cards_v1::StandardOpV1;
 
+    crossed_v1(state)?;
     if item.kind == crate::state::StackItemKind::Spell {
-        return;
+        return Ok(());
     }
     let kind = match item.inline_effect.as_ref() {
         Some(EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::C8bV1(
@@ -950,7 +963,7 @@ pub(crate) fn record_ability_countered_if_relevant(
                     })
                 })
             else {
-                return;
+                return Ok(());
             };
             CounteredAbilityKindV1::LandAnimate { host }
         }
@@ -970,7 +983,7 @@ pub(crate) fn record_ability_countered_if_relevant(
                 ) =>
         {
             let Some(ability_index) = item.v4.activated_ability_index.map(usize::from) else {
-                return;
+                return Ok(());
             };
             let Some(source) = item
                 .v4
@@ -986,22 +999,22 @@ pub(crate) fn record_ability_countered_if_relevant(
                     })
                 })
             else {
-                return;
+                return Ok(());
             };
             CounteredAbilityKindV1::EffectDiscard {
                 source,
                 ability_index,
             }
         }
-        _ => return,
+        _ => return Ok(()),
     };
-    push_provenance(
+    try_push_provenance(
         state,
         ProvenanceV1::AbilityCountered {
             stack_item: item.v4.stack_item_id,
             kind,
         },
-    );
+    )
 }
 
 fn object_was_link_on_battlefield_prior_to(
@@ -4152,11 +4165,11 @@ pub(crate) fn installed_values_match(
 #[cfg(all(test, feature = "eternal-fixtures"))]
 mod tests {
     use super::*;
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, Action, Decision};
     use crate::state::{Step, Target, Zone};
 
-    fn completed_copy_state(player: PlayerId, donor_name: &str) -> GameState {
-        let cards = ["Reanimate", "Phyrexian Metamorph", donor_name, "Island"]
+    fn offered_copy_state(player: PlayerId, donor_name: &str) -> (GameState, ObjectId, ObjectId) {
+        let cards = ["Island", "Reanimate", "Phyrexian Metamorph", donor_name]
             .map(|name| card_id_by_name(name).unwrap());
         let mut state = GameState::new_from_libraries(
             &cards,
@@ -4192,33 +4205,52 @@ mod tests {
         let entrant = place("Phyrexian Metamorph", Zone::Graveyard);
         let donor = place(donor_name, Zone::Battlefield);
         state.players[player.index()].mana_pool[crate::mana::ManaColor::B.pool_index()] = 1;
+        advance_until_decision(&mut state);
+        crate::engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        advance_until_decision(&mut state);
+        crate::engine::issue_and_step_for_test(
+            &mut state,
+            Action::ChooseTarget(Target::Object(entrant)),
+        )
+        .unwrap();
+        for _ in 0..24 {
+            match advance_until_decision(&mut state) {
+                Decision::ChooseEffectTargets { source, .. } if source == entrant => {
+                    return (state, entrant, donor);
+                }
+                Decision::CastSpellOrPass { .. } => {
+                    crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+                }
+                other => panic!("unexpected copy decision: {other:?}"),
+            }
+        }
+        panic!("missing copy decision")
+    }
+
+    fn completed_copy_state(player: PlayerId, donor_name: &str) -> GameState {
+        let (mut state, entrant, donor) = offered_copy_state(player, donor_name);
         let surface = crate::policy_surface_v5::PolicySurfaceV5::new();
         let flat = |state: &GameState| {
             crate::rl::observe_policy_v5_unhashed_for_flat_policy(
                 state, &surface, player, 0, 0, 0, 1,
             )
         };
-        advance_until_decision(&mut state);
-        step(&mut state, Action::CastSpell(spell)).unwrap();
-        advance_until_decision(&mut state);
-        step(&mut state, Action::ChooseTarget(Target::Object(entrant))).unwrap();
-        let mut chose = false;
+        assert!(flat(&state).is_err());
+        crate::engine::issue_and_step_for_test(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(donor)),
+        )
+        .unwrap();
         for _ in 0..24 {
             let response = advance_until_decision(&mut state);
             let action = match response {
-                Decision::ChooseEffectTargets { source, .. } if source == entrant => {
-                    assert!(flat(&state).is_err());
-                    chose = true;
-                    Action::ChooseEffectTarget(Target::Object(donor))
-                }
                 Decision::ChooseMeddlingMageNameV1 { .. } => Action::ChooseEffectOption(0),
-                Decision::CastSpellOrPass { .. } if chose && state.stack.is_empty() => break,
+                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
                 Decision::CastSpellOrPass { .. } => Action::Pass,
                 other => panic!("unexpected copy decision: {other:?}"),
             };
-            step(&mut state, action).unwrap();
+            crate::engine::issue_and_step_for_test(&mut state, action).unwrap();
         }
-        assert!(chose);
         assert_eq!(state.objects.get(entrant).zone, Zone::Battlefield);
         assert_eq!(
             state.objects.get(entrant).card_def,
@@ -4226,6 +4258,50 @@ mod tests {
         );
         assert_eq!(flat(&state).is_ok(), donor_name == "Mind Stone");
         state
+    }
+
+    #[test]
+    fn reanimated_metamorph_prepared_receipt_stops_before_entry_receipt() {
+        use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+        use crate::step_bound_v1::receipt_tests_v1::around_receipt;
+
+        let (state, entrant, donor) = offered_copy_state(PlayerId::P0, "Mind Stone");
+        let reanimate = state
+            .stack
+            .last()
+            .expect("Reanimate still resolving")
+            .source;
+        assert_ne!(reanimate, ObjectId(0));
+        let life = state.players[0].life;
+        crate::step_bound_v1::late_writes_v1::take();
+        let ((below, _), (crossed, _)) = around_receipt(
+            &state,
+            |state| crate::engine::step(state, Action::ChooseEffectTarget(Target::Object(donor))),
+            |event| {
+                matches!(event, CommittedEvent::MeddlingMageEntryV1 { journal }
+                if matches!(journal.as_ref(), JournalV1::NoncastCopyPrepared { copy }
+                    if copy.physical.source == entrant))
+            },
+        );
+        let entered = |state: &GameState| {
+            state.engine.event_history.iter().any(|event| {
+                matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Graveyard, to: Zone::Battlefield, .. }
+                    if *object == entrant)
+            })
+        };
+        assert!(entered(&below));
+        assert!(!entered(&crossed));
+        assert_eq!(crossed.players[0].life, life);
+        assert!(
+            !crate::step_bound_v1::late_writes_v1::take().contains(&"Reanimate life-loss effect")
+        );
+        assert_eq!(
+            crossed.engine.halted,
+            Some((
+                crate::engine::UnsupportedMechanic::StepBoundExceeded,
+                reanimate
+            ))
+        );
     }
 
     #[test]
@@ -4261,11 +4337,14 @@ mod tests {
                         castable_spells,
                         ..
                     } if actor == player && castable_spells.contains(&walk) => {
-                        step(&mut state, Action::CastSpell(walk)).unwrap();
+                        crate::engine::issue_and_step_for_test(&mut state, Action::CastSpell(walk))
+                            .unwrap();
                         cast = true;
                         break;
                     }
-                    Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                    Decision::CastSpellOrPass { .. } => {
+                        crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                    }
                     other => panic!("unexpected Time Walk cast decision: {other:?}"),
                 }
             }
@@ -4275,7 +4354,9 @@ mod tests {
                     break;
                 }
                 match advance_until_decision(&mut state) {
-                    Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                    Decision::CastSpellOrPass { .. } => {
+                        crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                    }
                     other => panic!("unexpected Time Walk resolution decision: {other:?}"),
                 }
             }

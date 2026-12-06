@@ -128,13 +128,15 @@ pub(crate) fn apply_entry(state: &mut GameState, object: ObjectId) {
         let pending = &mut c2a_state(state).passage_pending;
         if !pending.contains(&entering) {
             pending.push(entering);
+            #[cfg(feature = "eternal-fixtures")]
+            crate::engine::stage_eternal_entry_owner_v1(state);
         }
     } else if SHOCKLANDS.contains(&def.name) {
         crate::eternal_cards_v1::e3::note_life_entry(state, object);
     }
 }
 
-fn live_passage_pending(state: &GameState) -> Option<ObjectLinkV4> {
+pub(crate) fn live_passage_pending(state: &GameState) -> Option<ObjectLinkV4> {
     read_state(state)?
         .passage_pending
         .iter()

@@ -1,6 +1,8 @@
 //! Native Vivien loyalty and persistent timestamped emblem. Original committed
 //! payment/publication inputs are provenance, not a whole-history attestation.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{card_def, event::CommittedEvent as E, ids::StackItemId, state::StackItemKind};
 use serde::{Deserialize, Serialize};
 
@@ -279,9 +281,13 @@ fn rows(state: &GameState) -> impl DoubleEndedIterator<Item = (usize, &JournalV1
         })
 }
 fn append(state: &mut GameState, journal: JournalV1) {
-    state.engine.event_history.push(E::VivienReidV1 {
-        journal: Box::new(journal),
-    });
+    state
+        .engine
+        .event_history
+        .push(E::VivienReidV1 {
+            journal: Box::new(journal),
+        })
+        .defer_crossing_v1();
 }
 fn at(state: &GameState, index: u64) -> Result<&JournalV1, String> {
     match usize::try_from(index)

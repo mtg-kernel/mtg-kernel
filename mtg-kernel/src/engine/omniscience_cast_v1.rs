@@ -1,6 +1,8 @@
 //! FDN161: optional exact-source Hand-only base-cost alternative.
 //! Source history remains native mutable-world structure, not caller authority.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -118,7 +120,8 @@ fn append_options(
     state
         .engine
         .event_history
-        .push(CommittedEvent::OmniscienceCastOptionsV1 { options });
+        .push(CommittedEvent::OmniscienceCastOptionsV1 { options })
+        .defer_crossing_v1();
     ChoiceV1 {
         options_history_index: index,
         free: if paid { None } else { Some(true) },
@@ -341,7 +344,8 @@ pub(super) fn record_finalized(
             choice,
             source: p.source_contract,
             stack_item_id,
-        });
+        })
+        .defer_crossing_v1();
     Ok(Some(index))
 }
 /// The native paid receipt also outlives a physical spell for its Storm

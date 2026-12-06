@@ -1,4 +1,6 @@
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     effect::genesis_wave_v1::tests::{choose, finish, paid, ready, restore, subset},
     genesis_wave_public_v69::{self as public, StageV69},
@@ -96,7 +98,7 @@ fn independent_prepaid_wave_public_hidden_libraries_and_orphan_progress_refuse_r
         if let crate::event::CommittedEvent::GenesisWaveProgressV1 { item, .. } = &mut e {
             item.controller = item.controller.opponent();
         }
-        bad.engine.event_history.push(e);
+        bad.engine.event_history.push(e).defer_crossing_v1();
         let bytes = serde_json::to_vec(&bad).unwrap();
         for viewer in [p, p.opponent()] {
             assert!(public::capture(&bad, viewer).is_err());
@@ -181,14 +183,17 @@ fn genuine_paid_wave_native_virtual_copy_public_lineage_and_terminal_are_exact_b
             match d {
                 crate::engine::Decision::ChooseEffectTargets { legal_targets, .. } => {
                     if let Some(target) = legal_targets.first() {
-                        crate::engine::step(
+                        crate::engine::issue_and_step_for_test(
                             &mut s,
                             crate::engine::Action::ChooseEffectTarget(*target),
                         )
                         .unwrap();
                     } else {
-                        crate::engine::step(&mut s, crate::engine::Action::FinishEffectSelection)
-                            .unwrap();
+                        crate::engine::issue_and_step_for_test(
+                            &mut s,
+                            crate::engine::Action::FinishEffectSelection,
+                        )
+                        .unwrap();
                     }
                 }
                 d => crate::effect::genesis_wave_v1::tests::pass(&mut s, d),

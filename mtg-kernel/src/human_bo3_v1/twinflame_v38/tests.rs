@@ -179,9 +179,19 @@ fn ward_state(actor: PlayerId) -> GameState {
     let spells =
         ["Lightning Bolt", "Lightning Bolt"].map(|name| put(&mut state, actor, name, Zone::Hand));
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 8;
+    // Each answer replies to the decision the driver issued.
+    assert!(matches!(
+        engine::advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
     for spell in spells {
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(terror))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        assert!(matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::ChooseTargets { .. }
+        ));
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(terror)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }

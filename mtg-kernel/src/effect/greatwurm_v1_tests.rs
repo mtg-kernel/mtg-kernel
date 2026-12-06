@@ -1,6 +1,8 @@
 //! Genuine paid native Greatwurm fixtures. Native counter/control primitives are
 //! labelled explicitly and never described as paid spell coverage.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     engine::{self, Action, Decision},
     policy_observation_v6::tests::put,
@@ -60,7 +62,7 @@ fn pass(s: &mut GameState, d: Decision) {
         }
         d => panic!("Greatwurm native decision {d:?}"),
     };
-    engine::step(s, a).unwrap();
+    engine::issue_and_step_for_test(s, a).unwrap();
 }
 fn priority(s: &mut GameState, p: PlayerId) {
     for _ in 0..32 {
@@ -86,7 +88,7 @@ fn cast(s: &mut GameState, p: PlayerId, n: &str, targets: &[Target], cost: usize
     assert!(
         matches!(next(s),Decision::CastSpellOrPass{castable_spells,..}if castable_spells.contains(&card))
     );
-    engine::step(s, Action::CastSpell(card)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(card)).unwrap();
     let mut chosen = 0;
     for _ in 0..16 {
         match next(s) {
@@ -97,7 +99,7 @@ fn cast(s: &mut GameState, p: PlayerId, n: &str, targets: &[Target], cost: usize
             } => {
                 assert_eq!(player, p);
                 assert!(legal_targets.contains(&targets[chosen]));
-                engine::step(s, Action::ChooseTarget(targets[chosen])).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseTarget(targets[chosen])).unwrap();
                 chosen += 1;
             }
             Decision::CastSpellOrPass { player, .. } => {
@@ -145,7 +147,7 @@ pub(crate) fn begin_graveyard(s: &mut GameState, p: PlayerId, card: ObjectId) {
     assert!(
         matches!(next(s),Decision::CastSpellOrPass{castable_spells,..}if castable_spells.contains(&card))
     );
-    engine::step(s, Action::CastSpell(card)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(card)).unwrap();
     assert!(
         matches!(next(s),Decision::ChooseEffectOption{player,source,..}if player==p && source==card)
     );
@@ -178,8 +180,9 @@ fn pick_unit(s: &mut GameState, p: PlayerId, permanent: ObjectId, kind: CounterK
     assert_eq!(usize::from(option_count), menu.len());
     let before = s.clone();
     let mut replay = restore(s);
-    engine::step(s, Action::ChooseEffectOption(u16::try_from(index).unwrap())).unwrap();
-    engine::step(
+    engine::issue_and_step_for_test(s, Action::ChooseEffectOption(u16::try_from(index).unwrap()))
+        .unwrap();
+    engine::issue_and_step_for_test(
         &mut replay,
         Action::ChooseEffectOption(u16::try_from(index).unwrap()),
     )
@@ -437,7 +440,7 @@ fn partial_counter_plan_forgery_stale_control_and_unaffordable_cast_are_readonly
         let donor = put(&mut s, p, "Axgard Cavalry", Zone::Battlefield);
         s.objects.get_mut(donor).counters.charge = 5;
         let before = s.clone();
-        assert!(engine::step(&mut s, Action::CastSpell(w)).is_err());
+        assert!(engine::issue_and_step_for_test(&mut s, Action::CastSpell(w)).is_err());
         assert_eq!(s, before);
         s.objects.get_mut(donor).counters.charge = 6;
         begin_graveyard(&mut s, p, w);
@@ -491,11 +494,15 @@ fn partial_counter_plan_forgery_stale_control_and_unaffordable_cast_are_readonly
                 }
             }
             let original = bad.clone();
-            assert!(engine::step(&mut bad, Action::ChooseEffectOption(0)).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut bad, Action::ChooseEffectOption(0)).is_err()
+            );
             assert_eq!(bad, original);
         }
         let original = s.clone();
-        assert!(engine::step(&mut s, Action::ChooseEffectOption(u16::MAX)).is_err());
+        assert!(
+            engine::issue_and_step_for_test(&mut s, Action::ChooseEffectOption(u16::MAX)).is_err()
+        );
         assert_eq!(s, original);
     }
 }
@@ -635,7 +642,7 @@ fn paid_observer_native_wave_public_api_changed_root_and_capture_tamper_refuse_b
                         capture.amount += 1;
                     }
                 }
-                1 => bad.engine.event_history.push(receipt),
+                1 => bad.engine.event_history.push(receipt).defer_crossing_v1(),
                 2 => {
                     if let event::CommittedEvent::GreatwurmCombatCaptureV1 { capture } =
                         &mut bad.engine.event_history[capture_history_index as usize]
@@ -688,7 +695,8 @@ fn genuine_paid_printing_real_declared_trample_combat_counts_one_entire_wave_bot
             match d {
                 Decision::DeclareAttackers { player, eligible } if player == p => {
                     assert!(eligible.contains(&w));
-                    engine::step(&mut s, Action::DeclareAttackers(vec![w])).unwrap();
+                    engine::issue_and_step_for_test(&mut s, Action::DeclareAttackers(vec![w]))
+                        .unwrap();
                     attacked = true;
                 }
                 Decision::DeclareBlockers {
@@ -699,10 +707,14 @@ fn genuine_paid_printing_real_declared_trample_combat_counts_one_entire_wave_bot
                     assert!(legal_blockers
                         .iter()
                         .any(|(attacker, bs)| *attacker == w && bs.contains(&blocker)));
-                    engine::step(&mut s, Action::DeclareBlockers(vec![(blocker, w)])).unwrap();
+                    engine::issue_and_step_for_test(
+                        &mut s,
+                        Action::DeclareBlockers(vec![(blocker, w)]),
+                    )
+                    .unwrap();
                     blocked = true;
                 }
-                Decision::ChooseCombatDamageRange { .. } => engine::step(
+                Decision::ChooseCombatDamageRange { .. } => engine::issue_and_step_for_test(
                     &mut s,
                     Action::ChooseCombatDamageRange { upper_half: false },
                 )
@@ -944,8 +956,13 @@ fn native_generic_grant_preserves_distinct_genuinely_paid_graveyard_routes_both_
                 .printed_route
                 .is_none());
             let mut replay = restore(&s);
-            engine::step(&mut s, Action::ChooseEffectOption(u16::from(printed))).unwrap();
-            engine::step(&mut replay, Action::ChooseEffectOption(u16::from(printed))).unwrap();
+            engine::issue_and_step_for_test(&mut s, Action::ChooseEffectOption(u16::from(printed)))
+                .unwrap();
+            engine::issue_and_step_for_test(
+                &mut replay,
+                Action::ChooseEffectOption(u16::from(printed)),
+            )
+            .unwrap();
             assert_eq!(s, replay);
             if printed {
                 for _ in 0..6 {

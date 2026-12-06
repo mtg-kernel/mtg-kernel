@@ -71,7 +71,7 @@ fn pass_until(state: &mut GameState, done: impl Fn(&GameState) -> bool) -> Decis
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while passing: {other:?}"),
         }
     }
@@ -95,7 +95,7 @@ fn pass_until_idle_watching(state: &mut GameState, watched: ObjectId) -> bool {
             return seen;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving to idle: {other:?}"),
         }
     }
@@ -134,13 +134,13 @@ fn snacker_game(seed: u64, me: PlayerId) -> SnackerGame {
 /// Snacker's trigger alone on the stack with the active player holding
 /// priority.
 fn snacker_trigger_on_the_stack(game: &mut SnackerGame) {
-    engine::step(&mut game.state, Action::CastSpell(game.deep_analysis)).unwrap();
+    crate::issue_v1::step(&mut game.state, Action::CastSpell(game.deep_analysis)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut game.state),
         Decision::ChooseTargets { .. }
     ));
     let me = game.me;
-    engine::step(&mut game.state, Action::ChooseTarget(Target::Player(me))).unwrap();
+    crate::issue_v1::step(&mut game.state, Action::ChooseTarget(Target::Player(me))).unwrap();
     let snacker = game.snacker;
     let decision = pass_until(&mut game.state, |state| {
         state.stack.len() == 1 && state.stack[0].source == snacker
@@ -155,7 +155,7 @@ fn snacker_trigger_on_the_stack(game: &mut SnackerGame) {
 /// The active player passes with the trigger on the stack, so the opponent
 /// receives priority.
 fn opponent_gets_priority(game: &mut SnackerGame) {
-    engine::step(&mut game.state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut game.state, Action::Pass).unwrap();
     let opponent = game.me.opponent();
     let decision = engine::advance_until_decision(&mut game.state);
     assert!(
@@ -195,12 +195,12 @@ fn sneaky_snacker_stays_exiled_when_nihil_spellbomb_answers_its_trigger() {
         );
         snacker_trigger_on_the_stack(&mut game);
         opponent_gets_priority(&mut game);
-        engine::step(&mut game.state, Action::ActivateAbility(spellbomb, 0)).unwrap();
+        crate::issue_v1::step(&mut game.state, Action::ActivateAbility(spellbomb, 0)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut game.state),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(&mut game.state, Action::ChooseTarget(Target::Player(me))).unwrap();
+        crate::issue_v1::step(&mut game.state, Action::ChooseTarget(Target::Player(me))).unwrap();
         pass_until_idle_watching(&mut game.state, game.snacker);
         assert_eq!(game.state.objects.get(spellbomb).zone, Zone::Graveyard);
         assert_snacker_stayed_in_exile(&game);
@@ -223,7 +223,7 @@ fn sneaky_snacker_stays_exiled_when_relic_of_progenitus_answers_its_trigger() {
         game.state.players[me.opponent().index()].mana_pool[ManaColor::C.pool_index()] = 1;
         snacker_trigger_on_the_stack(&mut game);
         opponent_gets_priority(&mut game);
-        engine::step(&mut game.state, Action::ActivateAbility(relic, 1)).unwrap();
+        crate::issue_v1::step(&mut game.state, Action::ActivateAbility(relic, 1)).unwrap();
         pass_until_idle_watching(&mut game.state, game.snacker);
         assert_eq!(game.state.objects.get(relic).zone, Zone::Exile);
         assert_snacker_stayed_in_exile(&game);
@@ -241,7 +241,7 @@ fn sneaky_snacker_cast_from_hand_enters_untapped() {
         state.players[me.index()].mana_pool[ManaColor::U.pool_index()] = 1;
         state.players[me.index()].mana_pool[ManaColor::B.pool_index()] = 1;
 
-        engine::step(&mut state, Action::CastSpell(snacker)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(snacker)).unwrap();
         assert!(pass_until_idle_watching(&mut state, snacker));
 
         assert_eq!(state.objects.get(snacker).zone, Zone::Battlefield);
@@ -292,7 +292,7 @@ fn sneaky_snacker_exiled_before_the_third_draw_never_triggers() {
             "Relic of Progenitus",
             Zone::Battlefield,
         );
-        engine::step(&mut game.state, Action::ActivateAbility(relic, 1)).unwrap();
+        crate::issue_v1::step(&mut game.state, Action::ActivateAbility(relic, 1)).unwrap();
         let triggered = pass_until_idle_watching(&mut game.state, game.snacker);
         assert!(!triggered, "no Sneaky Snacker trigger was put on the stack");
         assert_eq!(game.state.players[me.index()].draws_this_turn, 3);

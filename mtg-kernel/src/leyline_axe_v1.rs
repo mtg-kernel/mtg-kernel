@@ -1,5 +1,7 @@
 //! Native opening-hand action for Leyline Axe.
 //! Its equipment bonuses/equip payment reuse the ordinary native attachment path.
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{self, CardType, Keywords},
     effect::{EffectOp, ObjectRef},
@@ -429,6 +431,12 @@ pub(crate) fn validate(state: &GameState) -> Result<(), String> {
     }
     Ok(())
 }
+pub(crate) fn source_at_staging_v1(state: &GameState) -> Option<ObjectId> {
+    let pending = state.leyline_opening_v1?;
+    let original = input(state, pending.input_history_index).ok()?;
+    Some(original.candidates.get(pending.next as usize)?.object)
+}
+
 pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>, String> {
     validate(state)?;
     if state.leyline_opening_v1.is_none() && !already_started(state) {
@@ -453,8 +461,11 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
                     .event_history
                     .push(CommittedEvent::LeylineOpeningV1 {
                         record: RecordV1::Input(Box::new(input)),
-                    });
+                    })
+                    .map_err(|crossed| crossed.into_native_v1())?;
                 state.leyline_opening_v1 = Some(opening);
+                let source = source_at_staging_v1(state);
+                crate::engine::record_leyline_owner_v1(state, source);
             }
         }
     }
@@ -470,7 +481,8 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
                 record: RecordV1::Finished {
                     input_history_index: opening.input_history_index,
                 },
-            });
+            })
+            .defer_crossing_v1();
         state.leyline_opening_v1 = None;
         validate(state)?;
         return Ok(None);
@@ -511,6 +523,11 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
             &mut scene,
             ProposedEvent::zone_change(source, Zone::Battlefield),
         );
+        if let Err(crossed) = crate::step_bound_v1::crossed_v1(&scene) {
+            crossed.settle_at(&mut scene, source);
+            *state = scene;
+            return Ok(());
+        }
         if scene.engine.halted.is_some() {
             return Err("native opening entry halted".into());
         }
@@ -533,7 +550,13 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
                 accept: option == 1,
                 entry_history_index: entry,
             },
-        });
+        })
+        .defer_crossing_v1();
+    if let Err(crossed) = crate::step_bound_v1::crossed_v1(&scene) {
+        crossed.settle_at(&mut scene, source);
+        *state = scene;
+        return Ok(());
+    }
     scene.leyline_opening_v1 = Some(OpeningV1 {
         next: pending
             .next
@@ -541,6 +564,8 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
             .ok_or("opening ordinal overflow")?,
         ..pending
     });
+    let source = source_at_staging_v1(&scene);
+    crate::engine::record_leyline_owner_v1(&mut scene, source);
     validate(&scene)?;
     *state = scene;
     Ok(())

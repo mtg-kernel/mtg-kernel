@@ -281,7 +281,7 @@ fn selection_restore_refuses_coherent_rule_candidate_and_incarnation_forgeries_b
                     .event_log
                     .push(altered.engine.event_history.last().unwrap().clone());
             } else if forgery == 9 {
-                altered
+                let _ = altered
                     .engine
                     .event_history
                     .push(altered.engine.event_history.last().unwrap().clone());
@@ -592,7 +592,7 @@ fn original_journal_cannot_close_or_restart_the_real_mandatory_return_both_seats
         closed.history_index = forged.engine.event_history.len() as u32;
         closed.ordinal += 1;
         closed.pending = None;
-        forged
+        let _ = forged
             .engine
             .event_history
             .push(CommittedEvent::InspirationResolutionBoundaryV1 { receipt: closed });

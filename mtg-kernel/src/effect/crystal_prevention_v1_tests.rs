@@ -72,12 +72,12 @@ fn payment_comparison_never_accepts_an_unpublished_crystal_marker_on_registered_
         let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
         state.players[actor.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] = 1;
         engine::advance_until_decision(&mut state);
-        engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(actor.opponent())),
         )
@@ -144,12 +144,16 @@ fn absent_crystal_real_incinerating_keeps_legacy_optional_cost_and_replay() {
             assert!(
                 matches!(engine::advance_until_decision(&mut state),Decision::CastSpellOrPass {player,..} if player==actor)
             );
-            engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { .. }
             ));
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             engine::advance_until_decision(&mut state);
             for _ in 0..10 {
                 let d = engine::advance_until_decision(&mut state);
@@ -157,7 +161,7 @@ fn absent_crystal_real_incinerating_keeps_legacy_optional_cost_and_replay() {
                     break;
                 }
                 assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert!(
                 matches!(engine::advance_until_decision(&mut state),Decision::ChooseOptionalCost {player,discard_payable:true,..}
@@ -168,7 +172,7 @@ fn absent_crystal_real_incinerating_keeps_legacy_optional_cost_and_replay() {
             let bytes = serde_json::to_vec(&state).unwrap();
             let mut replay: GameState = serde_json::from_slice(&bytes).unwrap();
             for current in [&mut state, &mut replay] {
-                engine::step(
+                engine::issue_and_step_for_test(
                     current,
                     Action::ChooseOptionalCost(if pay {
                         OptionalCostChoice::Discard
@@ -182,7 +186,7 @@ fn absent_crystal_real_incinerating_keeps_legacy_optional_cost_and_replay() {
                         engine::advance_until_decision(current),
                         Decision::Discard { .. }
                     ));
-                    engine::step(current, Action::Discard(vec![card])).unwrap();
+                    engine::issue_and_step_for_test(current, Action::Discard(vec![card])).unwrap();
                 }
                 for _ in 0..15 {
                     let d = engine::advance_until_decision(current);
@@ -190,7 +194,7 @@ fn absent_crystal_real_incinerating_keeps_legacy_optional_cost_and_replay() {
                         break;
                     }
                     assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-                    engine::step(current, Action::Pass).unwrap();
+                    engine::issue_and_step_for_test(current, Action::Pass).unwrap();
                 }
                 assert_eq!(current.objects.get(spell).zone, Zone::Graveyard);
                 assert_eq!(
@@ -501,21 +505,24 @@ fn closed_crystal_prevention_proof_rejects_live_state_tamper_after_cached_cursor
     let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
     state.players[actor.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] = 1;
     engine::advance_until_decision(&mut state);
-    engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+        .unwrap();
     for _ in 0..16 {
         let decision = engine::advance_until_decision(&mut state);
         if state.stack.is_empty() && state.engine.pending_effect.is_none() {
             break;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             Decision::ChooseEffectOption { .. } => {
-                engine::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(0)).unwrap();
             }
             other => panic!("unexpected decision during Crystal resolution: {other:?}"),
         }

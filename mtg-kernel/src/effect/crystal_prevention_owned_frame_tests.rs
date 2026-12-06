@@ -49,9 +49,10 @@ fn at_prevention(actor: PlayerId) -> (GameState, ObjectId, ObjectId, ObjectId, O
     assert!(
         matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
     );
-    engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+        .unwrap();
     assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
     assert!(state.engine.pending_cast.is_none());
     assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
@@ -64,7 +65,7 @@ fn at_prevention(actor: PlayerId) -> (GameState, ObjectId, ObjectId, ObjectId, O
             return (state, spell, target, discard, draw);
         }
         assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     }
     panic!("actual mixed Incinerating prevention menu not reached");
 }
@@ -95,7 +96,7 @@ fn refusal(state: &GameState) {
     for mut bad in [state.clone(), restored(state)] {
         let bytes = serde_json::to_vec(&bad).unwrap();
         assert!(crate::effect::validate_pending_effect_choice(&bad).is_err());
-        assert!(engine::step(&mut bad, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
         assert_eq!(serde_json::to_vec(&bad).unwrap(), bytes);
         let mut expected = restored(&bad);
         assert!(matches!(
@@ -124,7 +125,7 @@ fn real_optional_discard_frame_reaches_pay_decline_and_restores_both_choices_bot
             let mut replay = restored(&state);
             for branch in [&mut state, &mut replay] {
                 let index = barricade(branch);
-                engine::step(branch, Action::ChooseEffectOption(index)).unwrap();
+                engine::issue_and_step_for_test(branch, Action::ChooseEffectOption(index)).unwrap();
                 assert!(matches!(next(branch), Decision::ChooseEffectTargets {
                     player, min_targets: 0, max_targets: 1, can_finish: true, ref legal_targets, ..
                 } if player == actor && legal_targets == &[Target::Object(discard)]));
@@ -134,7 +135,7 @@ fn real_optional_discard_frame_reaches_pay_decline_and_restores_both_choices_bot
             assert_eq!(state, replay);
             let offered = restored(&state);
             for branch in [&mut state, &mut replay] {
-                engine::step(
+                engine::issue_and_step_for_test(
                     branch,
                     if pay {
                         Action::ChooseEffectTarget(Target::Object(discard))
@@ -163,7 +164,7 @@ fn real_optional_discard_frame_reaches_pay_decline_and_restores_both_choices_bot
             }
             assert_eq!(state, replay);
             let mut replay = restored(&offered);
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut replay,
                 if pay {
                     Action::ChooseEffectTarget(Target::Object(discard))
@@ -256,7 +257,7 @@ fn skeleton_graveyard_return_resolves_under_mixed_crystal_prevention_both_seats(
             matches!(next(&mut state), Decision::CastSpellOrPass { activatable_abilities, .. }
             if activatable_abilities.contains(&(skeleton, 0)))
         );
-        engine::step(&mut state, Action::ActivateAbility(skeleton, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(skeleton, 0)).unwrap();
         let mut replay = restored(&state);
         for game in [&mut state, &mut replay] {
             for _ in 0..8 {
@@ -264,7 +265,7 @@ fn skeleton_graveyard_return_resolves_under_mixed_crystal_prevention_both_seats(
                 if game.stack.is_empty() && game.objects.get(skeleton).zone == Zone::Battlefield {
                     break;
                 }
-                engine::step(game, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(game, Action::Pass).unwrap();
             }
             let returned = game.objects.get(skeleton);
             assert_eq!((returned.zone, returned.tapped), (Zone::Battlefield, true));

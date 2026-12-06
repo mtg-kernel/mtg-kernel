@@ -137,14 +137,14 @@ fn cast_counter_at(
 ) -> ObjectId {
     state.players[PlayerId::P0.index()].mana_pool[ManaColor::U.pool_index()] += 1;
     let spell = put_object(state, PlayerId::P0, PlayerId::P0, card_name, Zone::Hand);
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
     let mut decision = engine::advance_until_decision(state);
     if let Some(mode) = mode {
         if matches!(
             decision,
             Decision::ChooseSpellMode { spell: source, mode_count: 2, .. } if source == spell
         ) {
-            engine::step(state, Action::ChooseSpellMode(mode)).unwrap();
+            crate::issue_v1::step(state, Action::ChooseSpellMode(mode)).unwrap();
             decision = engine::advance_until_decision(state);
         } else {
             assert_eq!(
@@ -162,7 +162,7 @@ fn cast_counter_at(
         decision,
         Decision::ChooseTargets { spell: source, .. } if source == spell
     ));
-    engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::CastSpellOrPass { .. }
@@ -175,7 +175,7 @@ fn pass_until_choice_or_empty(state: &mut GameState) -> Decision {
         let decision = engine::advance_until_decision(state);
         match decision {
             Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
-                engine::step(state, Action::Pass).unwrap();
+                crate::issue_v1::step(state, Action::Pass).unwrap();
             }
             other => return other,
         }
@@ -377,12 +377,12 @@ fn force_spike_payment_choice_is_public_deterministic_and_snapshot_stable() {
     assert_eq!(decoded, *state.engine.pending_effect.as_ref().unwrap());
 
     let snapshot = state.snapshot();
-    engine::step(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
     let _ = engine::advance_until_decision(&mut state);
     assert_eq!(state.objects.get(target).zone, Zone::Graveyard);
 
     state.restore(&snapshot);
-    engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
     let _ = engine::advance_until_decision(&mut state);
     assert_eq!(state.objects.get(target).zone, Zone::Stack);
     assert!(state.objects.get(payer_lands[0]).tapped);
@@ -402,14 +402,14 @@ fn spell_pierce_requires_two_generic_and_never_targets_creatures() {
         "Spell Pierce",
         Zone::Hand,
     );
-    engine::step(&mut state, Action::CastSpell(pierce)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(pierce)).unwrap();
     let decision = engine::advance_until_decision(&mut state);
     let Decision::ChooseTargets { legal_targets, .. } = decision else {
         panic!("Spell Pierce should choose a target")
     };
     assert_eq!(legal_targets, vec![Target::Object(noncreature)]);
     assert!(!legal_targets.contains(&Target::Object(creature)));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Object(noncreature)),
     )

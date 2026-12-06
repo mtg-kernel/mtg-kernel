@@ -11,6 +11,8 @@ use crate::card_def::{
 use crate::effect::{EffectOp, ExecCtx, PlayerRef};
 use crate::mana::ManaColor;
 use crate::state::{GameState, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub mod death_custody;
 pub mod grant_primitive;
@@ -314,7 +316,8 @@ mod tests {
                     .event_history
                     .push(CommittedEvent::FakeJournalV50 {
                         journal: Box::new(orphan),
-                    });
+                    })
+                    .defer_crossing_v1();
                 for _ in 0..3 {
                     injected =
                         serde_json::from_slice(&serde_json::to_vec(&injected).unwrap()).unwrap();
@@ -358,7 +361,8 @@ mod tests {
                     .event_history
                     .push(crate::event::CommittedEvent::FakeJournalV50 {
                         journal: Box::new(journal),
-                    });
+                    })
+                    .defer_crossing_v1();
                 for _ in 0..3 {
                     state = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
                     let before = state.clone();
@@ -600,8 +604,8 @@ mod tests {
                 let mut replay: GameState = serde_json::from_slice(&before).unwrap();
                 let history_start = state.engine.event_history.len();
                 let action = crate::engine::Action::ActivateManaAbilityChoice(treasure, color);
-                crate::engine::step(&mut state, action.clone()).unwrap();
-                crate::engine::step(&mut replay, action).unwrap();
+                crate::engine::issue_and_step_for_test(&mut state, action.clone()).unwrap();
+                crate::engine::issue_and_step_for_test(&mut replay, action).unwrap();
                 assert_eq!(
                     serde_json::to_vec(&state).unwrap(),
                     serde_json::to_vec(&replay).unwrap()

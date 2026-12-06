@@ -1,5 +1,7 @@
 use super::*;
 use crate::policy_observation_v6::tests::{put, ready_state_for};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[test]
 #[cfg(not(all(
@@ -21,7 +23,8 @@ fn foreign_restored_capture_refuses_readonly_before_begin_index_both_seats() {
             state
                 .engine
                 .event_history
-                .push(CommittedEvent::CerberusCaptureV1 { capture });
+                .push(CommittedEvent::CerberusCaptureV1 { capture })
+                .defer_crossing_v1();
             let replay: GameState =
                 serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
             let before = serde_json::to_vec(&replay).unwrap();

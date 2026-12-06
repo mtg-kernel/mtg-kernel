@@ -280,7 +280,7 @@ fn lembas_shuffled_below_its_etb_trigger_remains_a_real_steppable_choice() {
         put(&mut state, PlayerId::P1, name, Zone::Library);
     }
     state.players[0].mana_pool[crate::mana::ManaColor::C.pool_index()] = 8;
-    engine::step(&mut state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
     let mut sacrificed = false;
     let mut choice = false;
     for _ in 0..32 {
@@ -290,10 +290,11 @@ fn lembas_shuffled_below_its_etb_trigger_remains_a_real_steppable_choice() {
                     && player == PlayerId::P0
                     && state.objects.get(source).zone == Zone::Battlefield
                 {
-                    engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0))
+                        .unwrap();
                     sacrificed = true;
                 } else {
-                    engine::step(&mut state, Action::Pass).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 }
             }
             Decision::ChooseEffectTargets { .. } => {

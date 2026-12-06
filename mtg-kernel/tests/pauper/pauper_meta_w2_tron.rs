@@ -337,7 +337,7 @@ fn urzas_tower_adds_one_colorless_without_the_other_two_pieces() {
         "a conditional yield must not exile the piece from the automatic payment path"
     );
 
-    engine::step(&mut state, Action::ActivateManaAbility(tower)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(tower)).unwrap();
     assert!(state.objects.get(tower).tapped);
     assert_eq!(
         state.players[PlayerId::P0.index()].mana_pool,
@@ -354,13 +354,13 @@ fn assembled_tron_makes_tower_add_three_and_mine_and_power_plant_add_two() {
     let mut state = ready_main1(&["Forest"; 8], &["Forest"; 8]);
     let (tower, mine, power_plant) = assembled_tron(&mut state);
 
-    engine::step(&mut state, Action::ActivateManaAbility(tower)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(tower)).unwrap();
     assert_eq!(colorless(&state), 3, "the Tower adds {{C}}{{C}}{{C}}");
 
-    engine::step(&mut state, Action::ActivateManaAbility(mine)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(mine)).unwrap();
     assert_eq!(colorless(&state), 5, "the Mine adds {{C}}{{C}}");
 
-    engine::step(&mut state, Action::ActivateManaAbility(power_plant)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(power_plant)).unwrap();
     assert_eq!(colorless(&state), 7, "the Power Plant adds {{C}}{{C}}");
 
     assert_eq!(
@@ -383,11 +383,11 @@ fn a_second_copy_of_the_same_piece_does_not_assemble_tron() {
     // no permanent here is an Urza's Power-Plant. So neither Tower may
     // stand in as the other's missing Power-Plant, and the Mine, which
     // needs a Tower and a Power-Plant, is short the Power-Plant too.
-    engine::step(&mut state, Action::ActivateManaAbility(first_tower)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(first_tower)).unwrap();
     assert_eq!(colorless(&state), 1);
-    engine::step(&mut state, Action::ActivateManaAbility(second_tower)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(second_tower)).unwrap();
     assert_eq!(colorless(&state), 2);
-    engine::step(&mut state, Action::ActivateManaAbility(mine)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(mine)).unwrap();
     assert_eq!(
         colorless(&state),
         3,
@@ -431,7 +431,7 @@ fn automatic_payment_taps_one_tower_for_a_three_generic_spell() {
         ),
         other => panic!("expected CastSpellOrPass, got {other:?}"),
     }
-    engine::step(&mut state, Action::CastSpell(enforcer)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(enforcer)).unwrap();
     // The cast finalizes (and therefore pays) inside the engine's own
     // advance, exactly as `tests/pauper_meta_w1_snuff_out_and_duals.rs`
     // observes. Stopping at the very next decision keeps the spell on the
@@ -453,7 +453,7 @@ fn surplus_tron_mana_floats_after_a_cheaper_spell() {
     let (tower, mine, power_plant) = assembled_tron(&mut state);
     let spellbomb = put_object(&mut state, PlayerId::P0, "Nihil Spellbomb", Zone::Hand);
 
-    engine::step(&mut state, Action::CastSpell(spellbomb)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(spellbomb)).unwrap();
     engine::advance_until_decision(&mut state);
     assert_eq!(state.stack.len(), 1, "the artifact spell is on the stack");
 
@@ -483,9 +483,9 @@ fn losing_a_piece_drops_the_yield_back_to_one() {
     );
     assert_eq!(state.objects.get(mine).zone, Zone::Graveyard);
 
-    engine::step(&mut state, Action::ActivateManaAbility(tower)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(tower)).unwrap();
     assert_eq!(colorless(&state), 1, "the Tower is back to one colorless");
-    engine::step(&mut state, Action::ActivateManaAbility(power_plant)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(power_plant)).unwrap();
     assert_eq!(
         colorless(&state),
         2,

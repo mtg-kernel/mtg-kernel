@@ -287,6 +287,7 @@ impl Costs {
         prefix: &[ObjectId],
         order: Option<bool>,
         reserved: &[ObjectId],
+        meter: &crate::step_bound_v1::PreviewMeterV1,
     ) -> Option<(SpellManaPaymentV1, Payment)> {
         let printed_exiles = matches!(
             self.printed.component(),
@@ -321,8 +322,12 @@ impl Costs {
             player,
             source,
             reserved,
+            meter,
         };
         let project_mana = |protected: &[ObjectId]| {
+            if meter.crossed() {
+                return None;
+            }
             let mut excluded = reserved.to_vec();
             excluded.extend_from_slice(protected);
             let mana =
@@ -331,7 +336,13 @@ impl Costs {
             let mut projected = state.clone();
             projected.engine.pending_cast = None;
             projected.engine.pending_discard = None;
-            mana.commit(&mut projected, player, source);
+            meter.run(&mut projected, |projected| {
+                mana.commit(projected, player, source);
+            });
+            // A crossing in the projected mana payment ends the preview.
+            if meter.crossed() {
+                return None;
+            }
             projected
                 .engine
                 .halted
@@ -350,6 +361,11 @@ impl Costs {
             })
             .collect();
         for route_first in [false, true] {
+            // A crossing in an earlier attempt ends the quote: the next order
+            // reads no candidates.
+            if meter.crossed() {
+                return None;
+            }
             if order.is_some_and(|wanted| wanted != route_first)
                 || (route_first && self.printed.count() == 0)
             {
@@ -421,7 +437,15 @@ impl Costs {
                     reserved_land,
                     |mut first_picks| {
                         let mut after = projected.clone();
-                        ctx.pay(&mut after, groups[0], &mut first_picks);
+                        meter.run(&mut after, |after| {
+                            ctx.pay(after, groups[0], &mut first_picks);
+                        });
+                        // A crossing in the first group's payment (two
+                        // Mountains sacrificed for Fireblast) ends the preview
+                        // before the second group's candidates are read.
+                        if meter.crossed() {
+                            return None;
+                        }
                         ctx.complete(&after, groups[1], second, None, |mut second_picks| {
                             ctx.canonicalize(&after, groups[1], &mut second_picks);
                             Some(Payment {
@@ -436,6 +460,9 @@ impl Costs {
             };
             if let Some(plan) = complete(&projected) {
                 return Some((mana, plan));
+            }
+            if meter.crossed() {
+                return None;
             }
             if !lost.is_empty() {
                 // Only protect permanents actually lost to the first mana
@@ -464,6 +491,7 @@ impl Costs {
         pending: &PendingCast,
         order: bool,
         picks: &[ObjectId],
+        meter: &crate::step_bound_v1::PreviewMeterV1,
     ) -> bool {
         let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
         let method = finalized_cast_method(pending, pending.source_contract.cast_method, def);
@@ -492,11 +520,18 @@ impl Costs {
             picks,
             Some(order),
             &[],
+            meter,
         )
         .is_some()
     }
 
-    pub(super) fn next(self, state: &GameState, pending: &PendingCast, first: bool) -> Decision {
+    pub(super) fn next(
+        self,
+        state: &GameState,
+        pending: &PendingCast,
+        first: bool,
+        meter: &crate::step_bound_v1::PreviewMeterV1,
+    ) -> Decision {
         let groups = self.groups(first);
         let len = pending.sacrifice_chosen.len();
         let first_count = usize::from(groups[0].count());
@@ -533,12 +568,19 @@ impl Costs {
         }
         candidates.extend_from_slice(&seat.battlefield);
         let mut picks = pending.sacrifice_chosen.clone();
-        candidates.retain(|&id| {
+        let mut payable = Vec::with_capacity(candidates.len());
+        for id in candidates {
+            // The caller settles a crossing; no further candidate is tried.
+            if meter.crossed() {
+                break;
+            }
             picks.push(id);
-            let payable = self.can_finish(state, pending, first, &picks);
+            if self.can_finish(state, pending, first, &picks, meter) {
+                payable.push(id);
+            }
             picks.pop();
-            payable
-        });
+        }
+        let candidates = payable;
         Decision::ChooseCostTargets {
             player: pending.controller,
             source: pending.spell,
@@ -595,10 +637,19 @@ struct Context<'a> {
     player: PlayerId,
     source: ObjectId,
     reserved: &'a [ObjectId],
+    /// The preview meter a quote's scratch payments run on (a detached one
+    /// for the live payment, which charges the live world itself).
+    meter: &'a crate::step_bound_v1::PreviewMeterV1,
 }
 
 impl Context<'_> {
     fn candidates(&self, state: &GameState, group: Group) -> Option<Vec<ObjectId>> {
+        // Tests: no candidate read follows the preview's crossing.
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_meter_crossed(
+            self.meter,
+            "compound quote candidate read",
+        );
         let player = self.player;
         if let Group::OptionalSacrifice(kind) = group {
             return Some(
@@ -683,6 +734,9 @@ impl Context<'_> {
         reserved_land: Option<ObjectId>,
         mut finish: impl FnMut(Vec<ObjectId>) -> Option<T>,
     ) -> Option<T> {
+        if self.meter.crossed() {
+            return None;
+        }
         let mut candidates = self.candidates(state, group)?;
         if let Some(land) = reserved_land {
             candidates.retain(|id| *id != land);
@@ -701,8 +755,12 @@ impl Context<'_> {
             choices: &[ObjectId],
             needed: usize,
             picks: &mut Vec<ObjectId>,
+            meter: &crate::step_bound_v1::PreviewMeterV1,
             finish: &mut impl FnMut(Vec<ObjectId>) -> Option<T>,
         ) -> Option<T> {
+            if meter.crossed() {
+                return None;
+            }
             if picks.len() == needed {
                 return finish(picks.clone());
             }
@@ -710,29 +768,39 @@ impl Context<'_> {
                 return None;
             }
             for (i, &id) in choices.iter().enumerate() {
+                // A preview that crossed tries no further pick.
+                if meter.crossed() {
+                    return None;
+                }
                 if picks.contains(&id) {
                     continue;
                 }
                 picks.push(id);
-                if let Some(output) = fill(&choices[i + 1..], needed, picks, finish) {
+                if let Some(output) = fill(&choices[i + 1..], needed, picks, meter, finish) {
                     return Some(output);
                 }
                 picks.pop();
             }
             None
         }
-        fill(&candidates, needed, &mut prefix.to_vec(), &mut |picks| {
-            if let Group::Alternative(components) = group {
-                validate_cost_component_choices_v1(
-                    state,
-                    self.player,
-                    self.source,
-                    components,
-                    &picks,
-                )?;
-            }
-            finish(picks)
-        })
+        fill(
+            &candidates,
+            needed,
+            &mut prefix.to_vec(),
+            self.meter,
+            &mut |picks| {
+                if let Group::Alternative(components) = group {
+                    validate_cost_component_choices_v1(
+                        state,
+                        self.player,
+                        self.source,
+                        components,
+                        &picks,
+                    )?;
+                }
+                finish(picks)
+            },
+        )
     }
 
     fn canonicalize(&self, state: &GameState, group: Group, picks: &mut Vec<ObjectId>) {
@@ -804,16 +872,23 @@ impl Payment {
         player: PlayerId,
         source: ObjectId,
     ) -> Vec<PaidCostRefV4> {
+        let meter = crate::step_bound_v1::PreviewMeterV1::detached();
         let ctx = Context {
             player,
             source,
             reserved: &[],
+            meter: &meter,
         };
         let mut receipts = Vec::new();
         let mut optional = None;
         for (group, picks) in &self.groups {
             let mut picks = picks.clone();
             ctx.pay(state, *group, &mut picks);
+            // A crossing in this group's moves ends the payment there: no
+            // capture, receipt or later group (the caller checks the latch).
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return receipts;
+            }
             if matches!(group, Group::OptionalSacrifice(_)) {
                 optional = Some(PaidCostRefV4::capture(state, picks[0]));
                 continue;

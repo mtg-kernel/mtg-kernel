@@ -664,13 +664,19 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
             return;
         }
         let permanent = ability.v4.ability_source_contract;
-        if crate::engine::counter_stack_item_by_id(state, target).is_err() {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ctx.source,
-            ));
-            return;
+        match crate::engine::counter_stack_item_by_id(state, target) {
+            Err(crate::step_bound_v1::StopV1::Crossed(_)) => return,
+            Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+                state.engine.halted = Some((
+                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    ctx.source,
+                ));
+                return;
+            }
+            Ok(_) => {}
         }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Tidebinder stack scan");
         if state
             .stack
             .iter()
@@ -1245,7 +1251,11 @@ mod doubling_season_transfer_tests_v48 {
             let mut zeroed = state.clone();
             zeroed.objects.get_mut(other).counters.bait = 0;
             let before = zeroed.clone();
-            assert!(crate::engine::step(&mut zeroed, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut zeroed,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(zeroed, before);
             crate::doubling_season_v48::validate_token_journals(&state).unwrap();
             crate::fishing_pole_v39::lifecycle::validate_state(&state).unwrap();
@@ -1263,12 +1273,20 @@ mod doubling_season_transfer_tests_v48 {
                 .unwrap();
             changed.engine.event_history[at] = event::CommittedEvent::Tap { object: recipient };
             let before = changed.clone();
-            assert!(crate::engine::step(&mut changed, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut changed,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(changed, before);
             let mut changed = state.clone();
             changed.objects.get_mut(recipient).counters.bait = 0;
             let before = changed.clone();
-            assert!(crate::engine::step(&mut changed, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut changed,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(changed, before);
             let mut changed = state.clone();
             for event in &mut changed.engine.event_history {
@@ -1278,7 +1296,11 @@ mod doubling_season_transfer_tests_v48 {
                 }
             }
             let before = changed.clone();
-            assert!(crate::engine::step(&mut changed, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut changed,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(changed, before);
         }
     }

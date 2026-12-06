@@ -247,9 +247,10 @@ fn paid_prefix_hidden_pair_native_human_wire_numeric_and_restore_both_seats() {
         let hidden = put(&mut state, actor.opponent(), "Forest", Zone::Hand);
         state.objects.get_mut(first).counters.charge = 120_000;
         state.objects.get_mut(first).counters.stash = 300;
-        engine::step(&mut state, engine::Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, engine::Action::ActivateAbility(source, 0))
+            .unwrap();
         engine::advance_until_decision(&mut state);
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             engine::Action::ChooseEffectTarget(Target::Object(second)),
         )

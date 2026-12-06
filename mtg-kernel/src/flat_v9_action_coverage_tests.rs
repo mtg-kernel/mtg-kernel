@@ -1999,6 +1999,15 @@ fn flat_v9_coverage_s_zero_instances_encode_unchanged() {
     assert_zero_controls_v1(&runs);
 }
 
+/// Answers the decision a fixture's world stands at. An answer needs an
+/// issued decision (#1070's admission rule): a world built or changed in
+/// place is issued its standing decision first, which fails if the driver
+/// would still change the world.
+fn answer_standing_v1(state: &mut GameState, action: Action) {
+    engine::issue_standing_decision_v1(state).expect("the fixture stands at a decision");
+    engine::step(state, action).unwrap();
+}
+
 /// Design v8 B16 (precedent `tests/eternal/eternal_ward_public_v1.rs`,
 /// `ward_of_a_copy_that_left_the_battlefield_still_resolves`): the
 /// opponent's Phyrexian Metamorph copies their Kappa Cannoneer; `actor`'s
@@ -2016,7 +2025,7 @@ fn tidebinder_reverted_copy_v1(actor: PlayerId) -> RunV1 {
         opponent,
         &[(ManaColor::U, 1), (ManaColor::C, 3)],
     );
-    engine::step(&mut state, Action::CastSpell(metamorph)).unwrap();
+    answer_standing_v1(&mut state, Action::CastSpell(metamorph));
     for _ in 0..40 {
         match engine::advance_until_decision(&mut state) {
             Decision::ChooseEffectTargets { legal_targets, .. }
@@ -2055,7 +2064,7 @@ fn tidebinder_reverted_copy_v1(actor: PlayerId) -> RunV1 {
     assert_eq!(engine::effective_name(&state, metamorph), "Kappa Cannoneer");
     let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
     add_mana_v1(&mut state, actor, &[(ManaColor::R, 1)]);
-    engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+    answer_standing_v1(&mut state, Action::CastSpell(bolt));
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
@@ -3861,8 +3870,8 @@ fn flat_v9_rebuild_keeps_renumbered_spell_copy_records() {
     let mut state = ready_v1(actor);
     let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
     add_mana_v1(&mut state, actor, &[(ManaColor::R, 1)]);
-    engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
-    engine::step(
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+    engine::issue_and_step_for_test(
         &mut state,
         Action::ChooseTarget(Target::Player(actor.opponent())),
     )
@@ -3892,7 +3901,7 @@ fn flat_v9_rebuild_keeps_renumbered_spell_copy_records() {
                     engine::advance_until_decision(&mut state),
                     Decision::CastSpellOrPass { .. }
                 ));
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             engine::advance_until_decision(&mut state);
             assert!(!state.stack.iter().any(|item| item.source == second));

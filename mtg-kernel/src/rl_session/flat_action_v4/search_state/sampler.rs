@@ -1087,7 +1087,7 @@ mod tests {
                     assert!(
                         matches!(decision, Decision::ChooseTargets { player, .. } if player == controller)
                     );
-                    engine::step(
+                    engine::issue_and_step_for_test(
                         &mut state,
                         Action::ChooseTarget(crate::state::Target::Player(actor)),
                     )

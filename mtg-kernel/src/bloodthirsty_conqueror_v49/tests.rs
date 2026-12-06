@@ -3,6 +3,8 @@ use crate::event::{self, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::policy_observation_v6::tests::put;
 use crate::state::Target;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 fn ready(actor: PlayerId) -> GameState {
     let mut state = crate::extra_turn_v1::tests::ready(actor);
     put(&mut state, actor, "Forest", Zone::Hand);
@@ -222,11 +224,14 @@ pub(crate) mod future_printed {
                 return;
             }
             match decision {
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
-                Decision::OrderTriggers { pending, .. } => {
-                    engine::step(state, Action::OrderTriggers((0..pending.len()).collect()))
-                        .unwrap()
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
                 }
+                Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
+                    state,
+                    Action::OrderTriggers((0..pending.len()).collect()),
+                )
+                .unwrap(),
                 other => panic!("actual Conqueror completion {other:?}"),
             }
         }
@@ -241,7 +246,7 @@ pub(crate) mod future_printed {
         assert!(
             matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
         );
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         finish(&mut state);
         assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
         (state, source)
@@ -249,7 +254,7 @@ pub(crate) mod future_printed {
     fn readonly(mut state: GameState) {
         state = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         let before = serde_json::to_vec(&state).unwrap();
-        assert!(engine::step(&mut state, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut state, Action::Pass).is_err());
         assert_eq!(serde_json::to_vec(&state).unwrap(), before);
         assert!(matches!(
             engine::advance_until_decision(&mut state),
@@ -310,7 +315,8 @@ pub(crate) mod future_printed {
                                     input: u64::MAX,
                                     countered: true,
                                 }),
-                            });
+                            })
+                            .defer_crossing_v1();
                         forged
                             .engine
                             .event_history
@@ -319,7 +325,8 @@ pub(crate) mod future_printed {
                                     removal,
                                     gain: None,
                                 }),
-                            });
+                            })
+                            .defer_crossing_v1();
                     }
                     _ => {
                         let mut changed = item.clone();
@@ -374,7 +381,7 @@ pub(crate) mod future_printed {
                 for (color, amount) in pool {
                     state.players[actor.index()].mana_pool[color.pool_index()] = amount;
                 }
-                engine::step(&mut state, Action::CastSpell(object)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(object)).unwrap();
                 assert!(
                     matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
                 );
@@ -387,7 +394,7 @@ pub(crate) mod future_printed {
             }
             assert!(crate::drake_hatcher_v1::custody::relevant(&state));
             state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-            engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
             let Decision::ChooseTargets {
                 player,
                 legal_targets,
@@ -398,7 +405,7 @@ pub(crate) mod future_printed {
             };
             assert_eq!(player, actor);
             assert!(legal_targets.contains(&Target::Player(actor.opponent())));
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(Target::Player(actor.opponent())),
             )
@@ -419,9 +426,9 @@ pub(crate) mod future_printed {
                 }
                 match decision {
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
-                    Decision::OrderTriggers { pending, .. } => engine::step(
+                    Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                         &mut state,
                         Action::OrderTriggers((0..pending.len()).collect()),
                     )
@@ -505,7 +512,8 @@ pub(crate) mod future_printed {
                     1 => {
                         bad.engine
                             .event_history
-                            .push(bad.engine.event_history[sidecar].clone());
+                            .push(bad.engine.event_history[sidecar].clone())
+                            .defer_crossing_v1();
                     }
                     2 => {
                         bad.engine.event_history.swap(sidecar, sidecar + 1);
@@ -568,7 +576,8 @@ pub(crate) mod future_printed {
             orphan
                 .engine
                 .event_history
-                .push(state.engine.event_history[sidecar].clone());
+                .push(state.engine.event_history[sidecar].clone())
+                .defer_crossing_v1();
             let before = orphan.clone();
             assert!(validate(&orphan).is_err());
             assert_eq!(orphan, before);
@@ -599,7 +608,8 @@ pub(crate) mod future_printed {
                 matches!(next(&mut state), Decision::ChooseTargets { player, legal_targets, .. }
                 if player == actor && legal_targets.contains(&Target::Object(held)))
             );
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(held))).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(held)))
+                .unwrap();
             finish(&mut state);
             assert_eq!(state.objects.get(held).zone, Zone::Exile);
             assert!(!state.engine.linked_exile_records.is_empty());
@@ -921,7 +931,7 @@ fn ordinary_losses_before_paid_entry_and_after_departure_keep_owned_input_comple
         assert!(
             matches!(engine::advance_until_decision(&mut state),Decision::CastSpellOrPass{player,..} if player==actor)
         );
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         future_printed::finish(&mut state);
         assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
         assert_eq!(state.objects.get(source).zone, Zone::Battlefield);

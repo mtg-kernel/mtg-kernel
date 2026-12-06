@@ -54,7 +54,7 @@ pub(crate) mod tests {
         let source = put(&mut state, player, "Bloom Tender", Zone::Hand);
         state.players[player.index()].mana_pool = [0, 0, 0, 0, 1, 1];
         engine::advance_until_decision(&mut state);
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         engine::advance_until_decision(&mut state);
         assert!(state.stack.iter().any(|item| item.source == source));
         for _ in 0..160 {
@@ -75,7 +75,7 @@ pub(crate) mod tests {
                 }
                 other => panic!("actual Bloom preparation {other:?}"),
             };
-            engine::step(&mut state, action).unwrap();
+            engine::issue_and_step_for_test(&mut state, action).unwrap();
         }
         panic!("actual Bloom cast/maturation did not complete");
     }

@@ -224,13 +224,13 @@ fn paid_order(actor: PlayerId) -> GameState {
     }
     let wings = put(&mut state, actor.opponent(), "Broken Wings", Zone::Hand);
     let before = native::taps(&state, actor.opponent());
-    engine::step(&mut state, NativeAction::CastSpell(wings)).unwrap();
+    engine::issue_and_step_for_test(&mut state, NativeAction::CastSpell(wings)).unwrap();
     assert!(
         matches!(engine::advance_until_decision(&mut state), NativeDecision::ChooseTargets {
         ref legal_targets, ..
     } if legal_targets.contains(&Target::Object(source)))
     );
-    engine::step(
+    engine::issue_and_step_for_test(
         &mut state,
         NativeAction::ChooseTarget(Target::Object(source)),
     )

@@ -72,14 +72,15 @@ fn settle(state: &mut GameState) -> Option<Decision> {
     for _ in 0..100 {
         match next(state) {
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             Decision::CastSpellOrPass { .. }
                 if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
             {
                 return None
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => return Some(other),
         }
     }
@@ -99,7 +100,7 @@ fn cast(state: &mut GameState, spell: ObjectId, targets: &[Target]) {
         "{} not castable",
         state.objects.get(spell).name
     );
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
     for target in targets {
         match next(state) {
             Decision::ChooseTargets { legal_targets, .. } => {
@@ -107,7 +108,7 @@ fn cast(state: &mut GameState, spell: ObjectId, targets: &[Target]) {
                     legal_targets.contains(target),
                     "{target:?} not in {legal_targets:?}"
                 );
-                engine::step(state, Action::ChooseTarget(*target)).unwrap();
+                crate::issue_v1::step(state, Action::ChooseTarget(*target)).unwrap();
             }
             other => panic!("expected targets, got {other:?}"),
         }
@@ -171,7 +172,7 @@ fn chandra_copies_omen_as_omen_and_both_spells_search() {
         match next(&mut state) {
             Decision::ChooseEffectTargets { .. } => {
                 searches += 1;
-                engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+                crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
             }
             Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
             Decision::CastSpellOrPass { .. } => {
@@ -179,7 +180,7 @@ fn chandra_copies_omen_as_omen_and_both_spells_search() {
                     item.is_copy
                         && item.v4.cast_method == Some(mtg_kernel::state::CastMethodV4::Omen)
                 });
-                engine::step(&mut state, Action::Pass).unwrap();
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap();
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -225,19 +226,19 @@ fn chandra_allows_retargeting_each_target_of_a_two_target_spell() {
     );
     let fire = put(&mut state, PlayerId::P0, "Cast into the Fire", Zone::Hand);
     add_mana(&mut state, PlayerId::P0, &[ManaColor::R], 1);
-    engine::step(&mut state, Action::CastSpell(fire)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(fire)).unwrap();
     if matches!(next(&mut state), Decision::ChooseSpellMode { .. }) {
-        engine::step(&mut state, Action::ChooseSpellMode(0)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseSpellMode(0)).unwrap();
     }
     for target in [first, second] {
         assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
     }
     assert!(matches!(
         settle(&mut state),
         Some(Decision::ChooseEffectTargets { .. })
     ));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(third)),
     )
@@ -249,7 +250,7 @@ fn chandra_allows_retargeting_each_target_of_a_two_target_spell() {
     let mut restored: GameState =
         serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
     for state in [&mut state, &mut restored] {
-        engine::step(state, Action::ChooseEffectTarget(Target::Object(fourth))).unwrap();
+        crate::issue_v1::step(state, Action::ChooseEffectTarget(Target::Object(fourth))).unwrap();
         settled(state);
         for target in [first, second, third, fourth] {
             assert_eq!(state.objects.get(target).zone, Zone::Graveyard);
@@ -269,7 +270,7 @@ fn cage_relation_retains_public_source_after_cage_leaves_without_revealing_card(
         settle(&mut state),
         Some(Decision::ChooseEffectTargets { .. })
     ));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(hidden)),
     )

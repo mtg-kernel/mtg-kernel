@@ -582,7 +582,7 @@ fn materialize_validated_copy_snapshot(
     copy.v4.optional_additional_cost_paid = None;
     // Additional costs are not paid again; their choices and X are copied.
     let id = copy.v4.stack_item_id;
-    record_spell_copy_creation_v1(state, source, id);
+    record_spell_copy_creation_v1(state, source, id).map_err(|crossed| crossed.into_native_v1())?;
     // The object and source contract exist now; stack membership does not
     // exist until the insertion below. The targeting logger then checks the
     // complete stack contract, including that unique membership.
@@ -592,7 +592,9 @@ fn materialize_validated_copy_snapshot(
     validate_spell_source_contract_fields(state, &copy)?;
     state.stack.push(copy);
     log_final_targeting_events(state, id)?;
-    crate::extra_turn_v1::record_publication(state, id);
+    if let Err(crossed) = crate::extra_turn_v1::record_publication(state, id) {
+        crossed.settle_at(state, source);
+    }
     Ok(())
 }
 
@@ -631,12 +633,12 @@ mod tests {
         state.players[0].hand.push(source);
         state.players[0].mana_pool[mana::ManaColor::R.pool_index()] = 1;
         state.players[0].mana_pool[5] = 1;
-        step(&mut state, Action::CastSpell(source)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -718,12 +720,12 @@ mod tests {
         let mut restored: GameState =
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
         for state in [&mut state, &mut restored] {
-            step(state, Action::Pass).unwrap();
+            issue_and_step_for_test(state, Action::Pass).unwrap();
             assert!(matches!(
                 advance_until_decision(state),
                 Decision::CastSpellOrPass { .. }
             ));
-            step(state, Action::Pass).unwrap();
+            issue_and_step_for_test(state, Action::Pass).unwrap();
             assert!(matches!(
                 advance_until_decision(state),
                 Decision::CastSpellOrPass { .. }

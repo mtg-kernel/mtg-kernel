@@ -1,6 +1,8 @@
 //! Scoped cooperation between original Raid ownership and the Crystal driver.
 use super::*;
 use crate::event_history_v1::EventKindV1;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BeginV1 {
     pub index: u32,
@@ -114,7 +116,8 @@ pub(crate) fn begin_owned(
         .event_history
         .push(CommittedEvent::GorehornCrystalBeginV1 {
             begin: Box::new(begin),
-        });
+        })
+        .defer_crossing_v1();
     begin_at(state, index)?;
     Ok(())
 }
@@ -237,7 +240,8 @@ pub(crate) fn finish_owned(
                 boundary,
                 item: Box::new(item.clone()),
             }),
-        });
+        })
+        .defer_crossing_v1();
     validate(state)
 }
 pub(crate) fn validate(state: &GameState) -> Result<(), String> {
@@ -379,7 +383,7 @@ mod tests {
                 crate::engine::advance_until_decision(&mut state),
                 crate::engine::Decision::CastSpellOrPass { .. }
             ));
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut state,
                 crate::engine::Action::ActivateManaAbility(elves),
             )

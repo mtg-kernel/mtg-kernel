@@ -85,7 +85,7 @@ where
             return;
         }
         let action = choose(state, &decision);
-        step(state, action).unwrap_or_else(|err| panic!("step failed: {err:?}"));
+        issue_and_step_for_test(state, action).unwrap_or_else(|err| panic!("step failed: {err:?}"));
     }
     panic!("state did not settle within 64 decisions");
 }
@@ -99,7 +99,7 @@ fn dashed_ragavan_effective_keywords_matches_has_effective_keyword() {
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ));
-    step(&mut state, Action::CastSpell(ragavan)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(ragavan)).unwrap();
     settle_with(&mut state, |_, decision| match decision {
         Decision::ChooseCastMode { .. } => Action::ChooseCastMode(CastMode::Alternative),
         Decision::CastSpellOrPass { .. } => Action::Pass,
@@ -126,7 +126,7 @@ fn dashed_ragavan_effective_keywords_matches_has_effective_keyword() {
         advance_until_decision(&mut normal_state),
         Decision::CastSpellOrPass { .. }
     ));
-    step(&mut normal_state, Action::CastSpell(normal_ragavan)).unwrap();
+    issue_and_step_for_test(&mut normal_state, Action::CastSpell(normal_ragavan)).unwrap();
     settle_with(&mut normal_state, |_, decision| match decision {
         Decision::ChooseCastMode { .. } => Action::ChooseCastMode(CastMode::Normal),
         Decision::CastSpellOrPass { .. } => Action::Pass,
@@ -203,7 +203,7 @@ fn shadowspear_strip_effective_keywords_matches_has_effective_keyword() {
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ));
-    step(&mut state, Action::ActivateAbility(spear, 0)).unwrap();
+    issue_and_step_for_test(&mut state, Action::ActivateAbility(spear, 0)).unwrap();
     settle_with(&mut state, |_, decision| match decision {
         Decision::CastSpellOrPass { .. } => Action::Pass,
         other => panic!("unexpected decision while activating Shadowspear: {other:?}"),

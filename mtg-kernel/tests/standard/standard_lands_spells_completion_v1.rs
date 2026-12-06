@@ -82,14 +82,15 @@ fn settle(state: &mut GameState) -> Option<Decision> {
     for _ in 0..200 {
         match next(state) {
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             Decision::CastSpellOrPass { .. }
                 if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
             {
                 return None
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => return Some(other),
         }
     }
@@ -110,12 +111,12 @@ fn cast(state: &mut GameState, spell: ObjectId, targets: &[Target]) {
         "{} not castable",
         state.objects.get(spell).name
     );
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
     for &target in targets {
         match next(state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert!(legal_targets.contains(&target), "{target:?} not legal");
-                engine::step(state, Action::ChooseTarget(target)).unwrap();
+                crate::issue_v1::step(state, Action::ChooseTarget(target)).unwrap();
             }
             other => panic!("expected a target choice, got {other:?}"),
         }
@@ -280,7 +281,7 @@ fn soulstone_animation_survives_cleanup_and_has_all_creature_types() {
     );
     state.players[0].mana_pool = pool(&[], 4);
     next(&mut state);
-    engine::step(&mut state, Action::ActivateAbility(land, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(land, 0)).unwrap();
     settled(&mut state);
     assert_eq!(engine::effective_power(&state, land), 3);
     assert!(engine::object_has_type(&state, land, CardType::Land));
@@ -328,9 +329,9 @@ fn otawara_channels_with_legendary_reduction_and_returns_artifacts() {
     );
     state.players[0].mana_pool = pool(&[(ManaColor::U, 1)], 2);
     next(&mut state);
-    engine::step(&mut state, Action::ActivateAbility(land, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(land, 0)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
     assert_eq!(state.objects.get(target).zone, Zone::Hand);
@@ -405,7 +406,7 @@ fn united_battlefront_filters_optional_picks_and_puts_them_on_battlefield() {
     let Target::Object(chosen) = legal_targets[0] else {
         panic!()
     };
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(chosen)),
     )
@@ -417,7 +418,7 @@ fn united_battlefront_filters_optional_picks_and_puts_them_on_battlefield() {
             ..
         }
     ));
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(chosen).zone, Zone::Battlefield);
     // Synthesizer's ETB exiles the unexamined eighth card, proving the
@@ -441,7 +442,7 @@ fn invoke_despair_sacrifices_each_type_or_loses_life_and_draws() {
     cast(&mut state, spell, &[Target::Player(PlayerId::P1)]);
     if let Some(Decision::ChooseEffectTargets { legal_targets, .. }) = settle(&mut state) {
         assert!(legal_targets.contains(&Target::Object(target)));
-        engine::step(
+        crate::issue_v1::step(
             &mut state,
             Action::ChooseEffectTarget(Target::Object(target)),
         )
@@ -511,7 +512,7 @@ fn katilda_hasty_human_mana_agrees_for_manual_activation_and_automatic_payment()
     for manual in [false, true] {
         let mut current = state.clone();
         if manual {
-            engine::step(
+            crate::issue_v1::step(
                 &mut current,
                 Action::ActivateManaAbilityChoice(human, ManaColor::R),
             )
@@ -554,14 +555,14 @@ fn hajar_locks_in_legendary_creatures_and_katilda_grants_colored_mana() {
         Zone::Battlefield,
     );
     next(&mut state);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ActivateManaAbilityChoice(hajar, ManaColor::R),
     )
     .unwrap();
     assert!(state.objects.get(hajar).tapped);
     assert_eq!(state.players[0].mana_pool[ManaColor::R.pool_index()], 1);
-    engine::step(&mut state, Action::ActivateAbility(hajar, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(hajar, 0)).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(hajar).zone, Zone::Graveyard);
     assert_eq!(engine::effective_power(&state, katilda), 2);
@@ -610,10 +611,13 @@ fn halana_samples_source_power_on_resolution_and_uses_departure_lki() {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert!(legal_targets.contains(&Target::Object(target)));
                 assert!(!legal_targets.contains(&Target::Object(source)));
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+                crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target)))
+                    .unwrap();
                 break;
             }
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -639,9 +643,9 @@ fn ertai_can_choose_one_of_two_abilities_from_the_same_departed_source() {
     );
     state.players[0].mana_pool = pool(&[], 4);
     next(&mut state);
-    engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
     next(&mut state);
-    engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
     // Announcing an activation stages its payment. Drain that announcement
     // before inspecting the two distinct completed stack items.
     assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
@@ -662,9 +666,9 @@ fn ertai_can_choose_one_of_two_abilities_from_the_same_departed_source() {
     };
     assert!(legal_modes.contains(&0));
     assert!(legal_modes.contains(&2));
-    engine::step(&mut state, Action::ChooseTriggerMode(0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTriggerMode(0)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::StackItem(selected)),
     )
@@ -695,7 +699,7 @@ fn ertai_can_choose_one_of_two_abilities_from_the_same_departed_source() {
             break;
         }
         assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-        engine::step(&mut state, Action::Pass).unwrap();
+        crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     }
     assert!(!state
         .stack
@@ -726,11 +730,11 @@ fn skrelv_color_choice_is_public_and_grants_expire() {
     );
     state.players[0].mana_pool = pool(&[(ManaColor::W, 1)], 0);
     next(&mut state);
-    engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
     assert!(
         matches!(next(&mut state),Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(target)) && !legal_targets.contains(&Target::Object(source)))
     );
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
     assert!(matches!(
         settle(&mut state),
         Some(Decision::ChooseEffectOption {
@@ -738,7 +742,7 @@ fn skrelv_color_choice_is_public_and_grants_expire() {
             ..
         })
     ));
-    engine::step(&mut state, Action::ChooseEffectOption(3)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(3)).unwrap();
     settled(&mut state);
     let rules = mtg_kernel::standard_legends_v1::characteristics(&state, target).unwrap();
     assert_eq!(rules.toxic, 1);
@@ -784,9 +788,9 @@ fn melira_delayed_return_tracks_the_protected_incarnation() {
         Zone::Battlefield,
     );
     next(&mut state);
-    engine::step(&mut state, Action::ActivateAbility(melira, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(melira, 0)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(melira).zone, Zone::Exile);
     assert!(state.objects.get(target).v4.melira_protection_v1.is_some());
@@ -834,11 +838,11 @@ fn lagrella_returns_both_players_creatures_and_counters_only_its_controllers() {
             ..
         })
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(ours))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(ours))).unwrap();
     assert!(
         matches!(next(&mut state),Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(theirs)) && !legal_targets.contains(&Target::Object(other_ours)))
     );
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(theirs))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(theirs))).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(ours).zone, Zone::Exile);
     assert_eq!(state.objects.get(theirs).zone, Zone::Exile);
@@ -869,10 +873,12 @@ fn shanna_payment_is_bounded_by_actual_life_gain_and_available_mana() {
     let mut chose = false;
     for _ in 0..30 {
         match next(&mut state) {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             Decision::ChooseEffectOption { option_count, .. } => {
                 assert_eq!(option_count, 4);
-                engine::step(&mut state, Action::ChooseEffectOption(2)).unwrap();
+                crate::issue_v1::step(&mut state, Action::ChooseEffectOption(2)).unwrap();
                 chose = true;
                 break;
             }
@@ -916,9 +922,11 @@ fn djeru_exile_permission_casts_free_at_normal_timing() {
     );
     for _ in 0..30 {
         match next(&mut state) {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             Decision::DeclareAttackers { .. } => {
-                engine::step(&mut state, Action::DeclareAttackers(vec![djeru])).unwrap();
+                crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![djeru])).unwrap();
                 break;
             }
             other => panic!("unexpected preattack {other:?}"),
@@ -937,7 +945,7 @@ fn djeru_exile_permission_casts_free_at_normal_timing() {
     let Target::Object(chosen) = legal_targets[0] else {
         panic!()
     };
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(chosen)),
     )
@@ -965,17 +973,17 @@ fn djeru_exile_permission_casts_free_at_normal_timing() {
                     main = true;
                     break;
                 }
-                engine::step(&mut state, Action::Pass).unwrap();
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap();
             }
             Decision::DeclareBlockers { .. } => {
-                engine::step(&mut state, Action::DeclareBlockers(vec![])).unwrap()
+                crate::issue_v1::step(&mut state, Action::DeclareBlockers(vec![])).unwrap()
             }
             other => panic!("unexpected combat {other:?}"),
         }
     }
     assert!(main);
     assert_eq!(state.players[0].mana_pool, [0; 6]);
-    engine::step(&mut state, Action::CastSpell(chosen)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(chosen)).unwrap();
     next(&mut state);
     assert!(matches!(
         state
@@ -1016,7 +1024,7 @@ fn gwenna_mixed_mana_resolves_immediately_and_obeys_both_spending_categories() {
     assert!(
         matches!(next(&mut state),Decision::CastSpellOrPass{activatable_abilities,..} if activatable_abilities.iter().filter(|(id,_)|*id==gwenna).count()==15)
     );
-    engine::step(&mut state, Action::ActivateAbility(gwenna, 13)).unwrap(); // RG
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(gwenna, 13)).unwrap(); // RG
     assert!(state.stack.is_empty());
     assert!(state.objects.get(gwenna).tapped);
     assert_eq!(state.players[0].mana_pool, [0; 6]);
@@ -1038,7 +1046,7 @@ fn gwenna_mixed_mana_resolves_immediately_and_obeys_both_spending_categories() {
     assert_eq!(creature_cast.objects.get(hajar).zone, Zone::Battlefield);
     assert!(creature_cast.players[0].restricted_mana_pool.0.is_empty());
     assert_eq!(creature_cast.objects.get(gwenna).counters.plus1_plus1, 0);
-    engine::step(&mut state, Action::ActivateAbility(bash, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(bash, 0)).unwrap();
     settled(&mut state);
     assert!(state.players[0].restricted_mana_pool.0.is_empty());
 }
@@ -1087,13 +1095,13 @@ fn selected_land_untaps_apply_stun_independently() {
         Some(Decision::ChooseEffectTargets { .. })
     ));
     state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(stunned)),
     )
     .unwrap();
     next(&mut state);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(ordinary)),
     )

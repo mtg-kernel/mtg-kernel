@@ -97,7 +97,8 @@ pub(crate) fn begin(
         return Err("Eternal fixed draw already started its original instruction".into());
     }
     if dredge::owned_draw_needs_stage(state, drawer, count) {
-        start_instruction(state, pending, instruction, source, count, extra);
+        start_instruction(state, pending, instruction, source, count, extra)
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     } else {
         event::draw_instruction(state, drawer, count);
     }

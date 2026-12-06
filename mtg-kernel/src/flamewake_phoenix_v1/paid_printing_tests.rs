@@ -66,7 +66,7 @@ fn priority(state: &mut GameState, actor: PlayerId) {
             return;
         }
         assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("priority not reached");
 }
@@ -81,7 +81,7 @@ fn settle(state: &mut GameState) {
             return;
         }
         assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("stack not settled");
 }
@@ -137,14 +137,14 @@ fn paid_in(mut state: GameState, actor: PlayerId) -> (GameState, ObjectId) {
     for _ in 0..3 {
         let mountain = put(&mut state, actor, "Mountain", Zone::Battlefield);
         priority(&mut state, actor);
-        engine::step(&mut state, Action::ActivateManaAbility(mountain)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(mountain)).unwrap();
         assert!(state.objects.get(mountain).tapped);
     }
     assert_eq!(
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()],
         3
     );
-    engine::step(&mut state, Action::CastSpell(phoenix)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(phoenix)).unwrap();
     let public = phoenix_v56(&state);
     assert_eq!(public.spells.len(), 1);
     assert_eq!(public.spells[0].source.object, phoenix.0);
@@ -175,12 +175,13 @@ fn dead_in((mut state, phoenix): (GameState, ObjectId), actor: PlayerId) -> (Gam
         .find(|id| CARD_DEFS[usize::from(state.objects.get(*id).card_def)].name == "Lightning Bolt")
         .unwrap();
     priority(&mut state, opponent);
-    engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
     assert!(
         matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. }
         if legal_targets.contains(&Target::Object(phoenix)))
     );
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(phoenix))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(phoenix)))
+        .unwrap();
     settle(&mut state);
     assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
     assert_eq!(state.objects.get(phoenix).zone, Zone::Graveyard);
@@ -214,7 +215,7 @@ fn combat_trigger(state: &mut GameState, phoenix: ObjectId) {
             return;
         }
         assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("genuine combat trigger not reached");
 }
@@ -236,7 +237,7 @@ fn payment(state: &mut GameState, actor: PlayerId, phoenix: ObjectId) {
             return;
         }
         assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("payment not reached");
 }
@@ -248,7 +249,7 @@ fn attack_menu(state: &mut GameState) -> Vec<ObjectId> {
             return eligible;
         }
         assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("declare attackers not reached");
 }
@@ -297,7 +298,7 @@ fn paid_death_combat_payment_restore_and_hasty_required_flying_attack_both_seats
         let before_payment = untapped_mountains(&state, actor);
         replay = restore(&state); // actual optional payment prompt
         for branch in [&mut state, &mut replay] {
-            engine::step(branch, Action::ChooseEffectBoolean(true)).unwrap();
+            engine::issue_and_step_for_test(branch, Action::ChooseEffectBoolean(true)).unwrap();
             assert_eq!(branch.objects.get(phoenix).zone, Zone::Graveyard);
             assert_eq!(untapped_mountains(branch, actor), before_payment);
         }
@@ -319,9 +320,12 @@ fn paid_death_combat_payment_restore_and_hasty_required_flying_attack_both_seats
         for branch in [&mut state, &mut replay] {
             assert!(attack_menu(branch).contains(&phoenix));
             let before = serde_json::to_vec(branch).unwrap();
-            assert!(engine::step(branch, Action::DeclareAttackers(vec![])).is_err());
+            assert!(
+                engine::issue_and_step_for_test(branch, Action::DeclareAttackers(vec![])).is_err()
+            );
             assert_eq!(serde_json::to_vec(branch).unwrap(), before);
-            engine::step(branch, Action::DeclareAttackers(vec![phoenix])).unwrap();
+            engine::issue_and_step_for_test(branch, Action::DeclareAttackers(vec![phoenix]))
+                .unwrap();
             assert!(branch.objects.get(phoenix).tapped);
             let mut reached_blockers = false;
             for _ in 0..16 {
@@ -338,7 +342,7 @@ fn paid_death_combat_payment_restore_and_hasty_required_flying_attack_both_seats
                     break;
                 }
                 assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-                engine::step(branch, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(branch, Action::Pass).unwrap();
             }
             assert!(reached_blockers, "real blocker menu not reached");
         }
@@ -398,9 +402,9 @@ fn graveyard_return_triggers_only_on_its_owners_actual_combat_both_seats() {
         put(&mut state, actor, "Serra Angel", Zone::Battlefield);
         combat_trigger(&mut state, phoenix);
         payment(&mut state, actor, phoenix);
-        engine::step(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
         assert!(!attack_menu(&mut state).contains(&phoenix));
-        engine::step(&mut state, Action::DeclareAttackers(vec![])).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![])).unwrap();
         let mut replay = restore(&state);
         for branch in [&mut state, &mut replay] {
             let mut reached = false;
@@ -419,7 +423,7 @@ fn graveyard_return_triggers_only_on_its_owners_actual_combat_both_seats() {
                     break;
                 }
                 assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-                engine::step(branch, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(branch, Action::Pass).unwrap();
             }
             assert!(reached, "actual opposing combat not reached");
         }
@@ -450,7 +454,8 @@ fn decline_or_unpayable_return_preserves_graveyard_and_never_pays_both_seats() {
             for branch in [&mut state, &mut replay] {
                 if payable {
                     payment(branch, actor, phoenix);
-                    engine::step(branch, Action::ChooseEffectBoolean(false)).unwrap();
+                    engine::issue_and_step_for_test(branch, Action::ChooseEffectBoolean(false))
+                        .unwrap();
                 }
                 assert!(!attack_menu(branch).contains(&phoenix));
                 assert_eq!(branch.objects.get(phoenix).zone, Zone::Graveyard);
@@ -491,7 +496,8 @@ fn stale_graveyard_incarnation_cannot_return_and_countered_trigger_keeps_cast_co
                 );
                 assert!(state.objects.get(phoenix).zone_change_count > captured.zone_change_count);
                 payment(&mut state, actor, phoenix);
-                engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::ChooseEffectBoolean(true))
+                    .unwrap();
             }
             let mut replay = restore(&state);
             for branch in [&mut state, &mut replay] {
@@ -560,10 +566,14 @@ fn guarded_payment_rejects_changed_cost_consequence_or_branch_without_mutation_b
                 _ => *player = actor.opponent(),
             }
             let before = serde_json::to_vec(&forged).unwrap();
-            assert!(engine::step(&mut forged, Action::ChooseEffectBoolean(true)).is_err());
+            assert!(engine::issue_and_step_for_test(
+                &mut forged,
+                Action::ChooseEffectBoolean(true)
+            )
+            .is_err());
             assert_eq!(serde_json::to_vec(&forged).unwrap(), before);
         }
-        engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
         for change in 0..3 {
             let mut forged = restore(&state);
             let pending = forged.engine.pending_effect.as_mut().unwrap();
@@ -593,7 +603,7 @@ fn guarded_payment_rejects_changed_cost_consequence_or_branch_without_mutation_b
             // actual printed root, rather than pass their equality check.
             change_frame(frame);
             let before = serde_json::to_vec(&forged).unwrap();
-            assert!(engine::step(&mut forged, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut forged, Action::Pass).is_err());
             assert_eq!(serde_json::to_vec(&forged).unwrap(), before);
         }
         let mut replay = restore(&state);
@@ -626,7 +636,7 @@ fn printed_attack_requirement_obeys_tapped_and_defender_constraints_both_seats()
             let mut replay = restore(&state);
             for branch in [&mut state, &mut replay] {
                 assert!(!attack_menu(branch).contains(&phoenix));
-                engine::step(branch, Action::DeclareAttackers(vec![])).unwrap();
+                engine::issue_and_step_for_test(branch, Action::DeclareAttackers(vec![])).unwrap();
             }
             same(&state, &replay);
         }
@@ -657,7 +667,11 @@ fn genuine_payment_stages_refuse_erased_choice_and_free_consequence_both_seats()
         for answer in [None, Some(false), Some(true)] {
             let mut checkpoint = restore(&state);
             if let Some(answer) = answer {
-                engine::step(&mut checkpoint, Action::ChooseEffectBoolean(answer)).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut checkpoint,
+                    Action::ChooseEffectBoolean(answer),
+                )
+                .unwrap();
             }
             crate::effect::validate_pending_effect_choice(&checkpoint).unwrap();
             for erase_only in [false, true] {
@@ -682,8 +696,13 @@ fn genuine_payment_stages_refuse_erased_choice_and_free_consequence_both_seats()
             let before = untapped_mountains(&checkpoint, actor);
             let mut replay = restore(&checkpoint);
             if answer.is_none() {
-                engine::step(&mut checkpoint, Action::ChooseEffectBoolean(false)).unwrap();
-                engine::step(&mut replay, Action::ChooseEffectBoolean(false)).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut checkpoint,
+                    Action::ChooseEffectBoolean(false),
+                )
+                .unwrap();
+                engine::issue_and_step_for_test(&mut replay, Action::ChooseEffectBoolean(false))
+                    .unwrap();
             }
             settle(&mut checkpoint);
             settle(&mut replay);
@@ -706,13 +725,13 @@ fn genuine_payment_stages_refuse_erased_choice_and_free_consequence_both_seats()
 
 fn cast_owned(state: &mut GameState, actor: PlayerId, spell: ObjectId, target: Option<Target>) {
     priority(state, actor);
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
     if let Some(target) = target {
         assert!(
             matches!(next(state), Decision::ChooseTargets { legal_targets, .. }
             if legal_targets.contains(&target))
         );
-        engine::step(state, Action::ChooseTarget(target)).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(target)).unwrap();
     }
     settle(state);
     let permanent = CARD_DEFS[usize::from(state.objects.get(spell).card_def)]
@@ -746,7 +765,7 @@ fn paid_dead_phoenix_and_treasure(actor: PlayerId) -> (GameState, ObjectId, Obje
     for _ in 0..2 {
         let swamp = put(&mut state, actor, "Swamp", Zone::Battlefield);
         priority(&mut state, actor);
-        engine::step(&mut state, Action::ActivateManaAbility(swamp)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(swamp)).unwrap();
     }
     cast_owned(&mut state, actor, fake, Some(Target::Object(phoenix)));
     let opposing = state.players[actor.opponent().index()]
@@ -841,7 +860,8 @@ fn real_paid_treasure_mana_returns_phoenix_or_retains_declined_cost_with_restore
             let event_start = state.engine.event_history.len();
             let mut replay = restore(&state);
             for branch in [&mut state, &mut replay] {
-                engine::step(branch, Action::ChooseEffectBoolean(accept)).unwrap();
+                engine::issue_and_step_for_test(branch, Action::ChooseEffectBoolean(accept))
+                    .unwrap();
                 assert_eq!(branch.objects.get(treasure).zone, Zone::Battlefield);
                 assert_eq!(branch.engine.mana_ability_activations, activation_count);
             }
@@ -904,7 +924,7 @@ fn two_real_paid_phoenixes_order_in_the_active_apnap_group_and_restore_both_seat
         for _ in 0..3 {
             let land = put(&mut state, actor, "Mountain", Zone::Battlefield);
             priority(&mut state, actor);
-            engine::step(&mut state, Action::ActivateManaAbility(land)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land)).unwrap();
         }
         cast_owned(&mut state, actor, second, None);
         let bolt = state.players[actor.opponent().index()]
@@ -950,14 +970,16 @@ fn two_real_paid_phoenixes_order_in_the_active_apnap_group_and_restore_both_seat
                     found = true;
                     break;
                 }
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("actual two-Phoenix ordering:{other:?}"),
             }
         }
         assert!(found);
         let mut replay = restore(&state);
         for branch in [&mut state, &mut replay] {
-            engine::step(branch, Action::OrderTriggers(vec![1, 0])).unwrap();
+            engine::issue_and_step_for_test(branch, Action::OrderTriggers(vec![1, 0])).unwrap();
             let before = untapped_mountains(branch, actor);
             let mut answered = Vec::new();
             for _ in 0..48 {
@@ -967,10 +989,13 @@ fn two_real_paid_phoenixes_order_in_the_active_apnap_group_and_restore_both_seat
                         assert!([first, second].contains(&source));
                         assert!(!answered.contains(&source));
                         answered.push(source);
-                        engine::step(branch, Action::ChooseEffectBoolean(true)).unwrap();
+                        engine::issue_and_step_for_test(branch, Action::ChooseEffectBoolean(true))
+                            .unwrap();
                     }
                     Decision::CastSpellOrPass { .. } if branch.stack.is_empty() => break,
-                    Decision::CastSpellOrPass { .. } => engine::step(branch, Action::Pass).unwrap(),
+                    Decision::CastSpellOrPass { .. } => {
+                        engine::issue_and_step_for_test(branch, Action::Pass).unwrap()
+                    }
                     other => panic!("actual two-Phoenix resolution:{other:?}"),
                 }
             }
@@ -1125,7 +1150,7 @@ fn real_paid_control_suppression_and_token_copy_do_not_change_graveyard_owner_bo
             payment(&mut state, actor, phoenix);
             let mut replay = restore(&state);
             for branch in [&mut state, &mut replay] {
-                engine::step(branch, Action::ChooseEffectBoolean(true)).unwrap();
+                engine::issue_and_step_for_test(branch, Action::ChooseEffectBoolean(true)).unwrap();
                 settle(branch);
                 assert_eq!(branch.objects.get(phoenix).zone, Zone::Battlefield);
                 assert_eq!(branch.objects.get(phoenix).controller, actor);
@@ -1182,7 +1207,8 @@ fn v56_paid_rods_grant_phoenix_damage_without_a_return_root_both_seats() {
             for _ in 0..2 {
                 let swamp = put(&mut state, actor, "Swamp", Zone::Battlefield);
                 priority(&mut state, actor);
-                engine::step(&mut state, Action::ActivateManaAbility(swamp)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(swamp))
+                    .unwrap();
             }
             cast_owned(&mut state, actor, rod, None);
             let hero = state.objects.get(rod).v4.attached_to.unwrap().object;
@@ -1191,14 +1217,19 @@ fn v56_paid_rods_grant_phoenix_damage_without_a_return_root_both_seats() {
             for _ in 0..3 {
                 let mountain = put(&mut state, actor, "Mountain", Zone::Battlefield);
                 priority(&mut state, actor);
-                engine::step(&mut state, Action::ActivateManaAbility(mountain)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(mountain))
+                    .unwrap();
             }
-            engine::step(&mut state, Action::ActivateAbility(rod, 0)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(rod, 0)).unwrap();
             assert!(
                 matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. }
                 if legal_targets.contains(&Target::Object(phoenix)))
             );
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(phoenix))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(phoenix)),
+            )
+            .unwrap();
             settle(&mut state);
             assert_eq!(
                 state.objects.get(rod).v4.attached_to.unwrap().object,
@@ -1211,10 +1242,11 @@ fn v56_paid_rods_grant_phoenix_damage_without_a_return_root_both_seats() {
         for _ in 0..2 {
             let island = put(&mut state, actor, "Island", Zone::Battlefield);
             priority(&mut state, actor);
-            engine::step(&mut state, Action::ActivateManaAbility(island)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(island))
+                .unwrap();
         }
         let life = state.players[actor.opponent().index()].life;
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         assert!(
             matches!(next(&mut state), Decision::OrderTriggers { player, pending }
             if player == actor && pending.len() == 2)
@@ -1241,7 +1273,7 @@ fn v56_paid_rods_grant_phoenix_damage_without_a_return_root_both_seats() {
         assert!(facts.ferocious_now[actor.index()]);
         let mut replay = restore(&state);
         for branch in [&mut state, &mut replay] {
-            engine::step(branch, Action::OrderTriggers(vec![1, 0])).unwrap();
+            engine::issue_and_step_for_test(branch, Action::OrderTriggers(vec![1, 0])).unwrap();
             assert!(matches!(next(branch), Decision::CastSpellOrPass { .. }));
             let grants = branch
                 .stack
@@ -1296,7 +1328,8 @@ fn v56_paid_current_published_payment_answer_and_completed_absence_restore_both_
             let before = untapped_mountains(&state, actor);
             let mut replay = restore(&state);
             for branch in [&mut state, &mut replay] {
-                engine::step(branch, Action::ChooseEffectBoolean(accept)).unwrap();
+                engine::issue_and_step_for_test(branch, Action::ChooseEffectBoolean(accept))
+                    .unwrap();
                 let answered = phoenix_v56(branch);
                 assert_eq!(
                     answered.triggers[0].stage,
@@ -1368,7 +1401,7 @@ fn v56_offered_payment_keeps_original_incarnation_and_does_not_recheck_ferocious
         let before = untapped_mountains(&state, actor);
         let mut replay = restore(&state);
         for branch in [&mut state, &mut replay] {
-            engine::step(branch, Action::ChooseEffectBoolean(true)).unwrap();
+            engine::issue_and_step_for_test(branch, Action::ChooseEffectBoolean(true)).unwrap();
             assert_eq!(
                 phoenix_v56(branch).triggers[0].stage,
                 StageV56::AcceptedAwaitingPayment
@@ -1424,7 +1457,7 @@ fn v56_genuine_paid_prompt_and_answer_forgeries_refuse_before_publication_both_s
         let mut changed = real;
         changed.triggers[0].stage = StageV56::Published;
         assert!(public::validate(&state, &changed).is_err());
-        engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
         let mut erased = restore(&state);
         erased
             .engine

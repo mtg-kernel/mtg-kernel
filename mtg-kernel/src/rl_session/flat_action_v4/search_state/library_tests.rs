@@ -40,7 +40,7 @@ pub(crate) fn fixture(
     }
     s.players[actor.index()].mana_pool[crate::mana::ManaColor::G.pool_index()] = 4;
     s.players[actor.index()].mana_pool[crate::mana::ManaColor::W.pool_index()] = 4;
-    engine::step(
+    engine::issue_and_step_for_test(
         &mut s,
         if form == 1 {
             Action::CastSpell(source)
@@ -51,10 +51,16 @@ pub(crate) fn fixture(
     .unwrap();
     for _ in 0..24 {
         match engine::advance_until_decision(&mut s) {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut s, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(&mut s, Action::Pass).unwrap()
+            }
             Decision::ChooseEffectTargets { legal_targets, .. } => {
                 if partial {
-                    engine::step(&mut s, Action::ChooseEffectTarget(legal_targets[0])).unwrap();
+                    engine::issue_and_step_for_test(
+                        &mut s,
+                        Action::ChooseEffectTarget(legal_targets[0]),
+                    )
+                    .unwrap();
                     assert!(matches!(
                         engine::advance_until_decision(&mut s),
                         Decision::ChooseEffectTargets {

@@ -21,6 +21,7 @@ use crate::event::{self, LibraryPlacement, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::standard_cards_v1::StandardOpV1;
 use crate::state::{GameState, StackItem, StackItemKind, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::TriggeredAbilityDef;
 use serde::{Deserialize, Serialize};
 
@@ -525,7 +526,7 @@ fn discard_and_make_spirits(
     ctx: &ExecCtx,
     state: &mut GameState,
     cards: &[EffectObjectBinding],
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     let cards = cards
         .iter()
         .copied()
@@ -541,20 +542,25 @@ fn discard_and_make_spirits(
         }
     }
     crate::engine::commit_discarded_cards(state, &cards);
+    crossed_v1(state)?;
     if state.engine.halted.is_some() || types.is_empty() {
         return Ok(());
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Occult Epiphany Spirit setup");
     let token = crate::card_def::card_id_by_name("White Flying Spirit Token")
         .ok_or("the White Flying Spirit Token row is missing")?;
     for _ in 0..types.len() {
-        crate::effect::execute(
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Occult Epiphany Spirit loop");
+        crate::effect::try_execute_v1(
             &EffectOp::CreateToken {
                 token_def: token,
                 controller: PlayerRef::Controller,
             },
             ctx,
             state,
-        );
+        )?;
     }
     Ok(())
 }
@@ -581,22 +587,31 @@ pub(crate) fn delayed_effect_matches(_name: &str, _effect: &EffectOp) -> bool {
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+pub(crate) fn try_execute(op: &C1aOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
         C1aOpV1::OustV1 => {
             let Some(object) = legal_target(ctx, state, TargetSpec::Creature, 0) else {
-                return;
+                return Ok(());
             };
             let controller = state.objects.get(object).controller;
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::public_library_insert(object, LibraryPlacement::SecondFromTop),
-            );
-            event::propose_and_commit(state, ProposedEvent::life_gain(controller, 3));
+            )?;
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Oust life gain");
+            event::try_propose_and_commit(state, ProposedEvent::life_gain(controller, 3))?;
         }
         C1aOpV1::DamnOverloadV1 => destroy_all_creatures_no_regeneration(state),
         C1aOpV1::UnexpectedlyAbsentV1 => {
             let Some(object) = legal_target(ctx, state, TargetSpec::NonlandPermanent, 0) else {
-                return;
+                return Ok(());
             };
             event::propose_and_commit(
                 state,
@@ -610,21 +625,25 @@ pub(crate) fn execute(op: &C1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         // is made, or, when it can't be, the spell is countered.
         C1aOpV1::MysticPayV1 { spell } => {
             let Some(payer) = stack_spell(state, *spell).map(|item| item.controller) else {
-                return;
+                return Ok(());
             };
             match crate::mana::can_pay(&THREE, 0, payer, state) {
                 Some(plan) => {
                     crate::engine::pay_plan(state, payer, &plan);
                 }
                 None => {
-                    if crate::engine::counter_stack_item_by_id(state, *spell).is_err() {
+                    if let Err(crate::step_bound_v1::StopV1::Refused(_)) =
+                        crate::engine::counter_stack_item_by_id(state, *spell)
+                    {
                         halt(state, ctx.source);
                     }
                 }
             }
         }
         C1aOpV1::MysticCounterV1 { spell } => {
-            if crate::engine::counter_stack_item_by_id(state, *spell).is_err() {
+            if let Err(crate::step_bound_v1::StopV1::Refused(_)) =
+                crate::engine::counter_stack_item_by_id(state, *spell)
+            {
                 halt(state, ctx.source);
             }
         }
@@ -638,6 +657,7 @@ pub(crate) fn execute(op: &C1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         | C1aOpV1::StopIfWonV1
         | C1aOpV1::MysticStepV1 { .. } => halt(state, ctx.source),
     }
+    crossed_v1(state)
 }
 
 /// Runs one of this module's leaves in the resumable interpreter.
@@ -647,6 +667,22 @@ pub(crate) fn drive(
     op: &C1aOpV1,
     path: Vec<u16>,
 ) -> Result<bool, String> {
+    try_drive(state, continuation, op, path).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, continuation.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+pub(crate) fn try_drive(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    op: &C1aOpV1,
+    path: Vec<u16>,
+) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     match op {
         C1aOpV1::PathToExileV1 => {
             let Some(object) = legal_target(&continuation.ctx, state, TargetSpec::Creature, 0)
@@ -656,7 +692,7 @@ pub(crate) fn drive(
             // The creature's controller may search. A zone change resets
             // the controller, so name the searcher before exiling.
             let searcher = player_ref(&continuation.ctx, state.objects.get(object).controller);
-            event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
+            event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile))?;
             push(
                 continuation,
                 crate::eternal_cards_v1::may_search(searcher, basic_land_search(searcher, 1)),
@@ -674,7 +710,7 @@ pub(crate) fn drive(
                 return Ok(false);
             };
             let searcher = player_ref(&continuation.ctx, state.objects.get(object).controller);
-            event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
+            event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile))?;
             // "For each creature exiled this way": nothing is found when it
             // was not exiled.
             if was_exiled(state, object) {
@@ -694,13 +730,13 @@ pub(crate) fn drive(
             if creatures.is_empty() {
                 return Ok(false);
             }
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 creatures
                     .iter()
                     .map(|&(object, _)| ProposedEvent::zone_change(object, Zone::Exile))
                     .collect(),
-            );
+            )?;
             if state.engine.halted.is_some() {
                 return Ok(false);
             }
@@ -772,7 +808,8 @@ pub(crate) fn drive(
             // shuffles their hand and graveyard into their library; the
             // draws and the untap are the program's next instructions.
             crate::eternal_legacy_e7a_v1::mark_self_exile(&continuation.ctx, state);
-            crate::eternal_legacy_e7a_v1::shuffle_echo_libraries(state)?;
+            crate::eternal_legacy_e7a_v1::shuffle_echo_libraries(state)
+                .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
             Ok(false)
         }
         C1aOpV1::StopIfWonV1 => {
@@ -809,9 +846,14 @@ pub(crate) fn drive(
                     }
                     let id = item.v4.stack_item_id;
                     if crate::mana::can_pay(&THREE, 0, item.controller, state).is_none() {
-                        if crate::engine::counter_stack_item_by_id(state, id).is_err() {
-                            return Err("Mystic Confluence could not counter its target".into());
-                        }
+                        crate::engine::counter_stack_item_by_id(state, id).map_err(|stop| {
+                            match stop {
+                                StopV1::Crossed(_) => stop,
+                                StopV1::Refused(_) => {
+                                    "Mystic Confluence could not counter its target".into()
+                                }
+                            }
+                        })?;
                         return Ok(false);
                     }
                     push(
@@ -844,7 +886,7 @@ pub(crate) fn drive(
             }
         }
         other => {
-            execute(other, &continuation.ctx, state);
+            try_execute(other, &continuation.ctx, state)?;
             Ok(false)
         }
     }
@@ -857,7 +899,7 @@ pub(crate) fn finish_selection(
     _choice: &E3ChoiceV1,
     kind: &C1aChoiceV1,
     bindings: Vec<EffectObjectBinding>,
-) -> Result<bool, String> {
+) -> Result<bool, StopV1> {
     match kind {
         C1aChoiceV1::OccultDiscardV1 => {
             let ctx = continuation.ctx.clone();
@@ -866,3 +908,7 @@ pub(crate) fn finish_selection(
         }
     }
 }
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "eternal_cube_step_bound_tests.rs"]
+mod step_bound_tests;

@@ -32,6 +32,7 @@ use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, StackItemKind, Step, Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -1121,7 +1122,7 @@ fn note_spell_casts(state: &mut GameState, events: &[CommittedEvent]) {
 fn miracle_draws<'a>(
     state: &'a GameState,
     events: &'a [CommittedEvent],
-) -> impl Iterator<Item = ObjectId> + 'a {
+) -> impl Iterator<Item = (usize, PlayerId, ObjectId)> + 'a {
     events.iter().enumerate().filter_map(move |(index, event)| {
         let CommittedEvent::Draw {
             player,
@@ -1130,24 +1131,47 @@ fn miracle_draws<'a>(
         else {
             return None;
         };
-        (miracle_cost(state, card).is_some()
+        let seat = state.players.get(player.index())?;
+        (miracle_draw_link_v1(state, card).is_some()
             && draw_ordinal_at(events, index, player, state) == 1
-            && state.players[player.index()].hand.contains(&card))
-        .then_some(card)
+            && seat.hand.contains(&card))
+        .then_some((index, player, card))
     })
 }
 
 fn note_miracle_draws(state: &mut GameState, events: &[CommittedEvent]) {
     let offers: Vec<_> = miracle_draws(state, events)
-        .map(|card| live_link(state, card))
+        .map(|(_, _, card)| live_link(state, card))
         .collect();
     if !offers.is_empty() {
         e5b_state(state).miracle_offers.extend(offers);
+        #[cfg(feature = "eternal-fixtures")]
+        crate::engine::stage_eternal_entry_owner_v1(state);
     }
 }
 
 pub(crate) fn uncollected_miracle_draw(state: &GameState) -> Option<ObjectId> {
-    miracle_draws(state, &state.engine.event_log).next()
+    miracle_draws(state, &state.engine.event_log)
+        .next()
+        .map(|(_, _, card)| card)
+}
+
+pub(crate) fn miracle_draw_link_v1(state: &GameState, card: ObjectId) -> Option<ObjectLinkV4> {
+    let object = state.objects.try_get(card)?;
+    CARD_DEFS.get(usize::from(object.card_def))?;
+    (object.zone == Zone::Hand && miracle_cost(state, card).is_some())
+        .then(|| live_link(state, card))
+}
+
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn uncollected_miracle_links_v1(
+    state: &GameState,
+) -> [Option<(usize, ObjectLinkV4)>; 2] {
+    let mut first = [None; 2];
+    for (index, player, card) in miracle_draws(state, &state.engine.event_log) {
+        first[player.index()].get_or_insert_with(|| (index, live_link(state, card)));
+    }
+    first
 }
 
 pub(crate) fn next_draw_may_offer_miracle(state: &GameState, player: PlayerId) -> bool {
@@ -1460,7 +1484,7 @@ pub(crate) fn miracle_cost(
 }
 
 /// The first live miracle offer, dropping offers whose card left its hand.
-fn live_miracle_offer(state: &GameState) -> Option<ObjectLinkV4> {
+pub(crate) fn live_miracle_offer(state: &GameState) -> Option<ObjectLinkV4> {
     read_state(state)?
         .miracle_offers
         .iter()
@@ -1485,6 +1509,8 @@ pub(crate) fn answer_pending_decision(state: &mut GameState, option: u16) -> Res
         if let Some(eternal) = state.eternal_v1.as_mut() {
             eternal.e5b.miracle_offers.clear();
         }
+        #[cfg(feature = "eternal-fixtures")]
+        crate::engine::refresh_staged_eternal_entry_v1(state);
         return Ok(false);
     };
     if option > 1 {
@@ -1504,6 +1530,8 @@ pub(crate) fn answer_pending_decision(state: &mut GameState, option: u16) -> Res
         })
         .unwrap_or_default();
     e5b_state(state).miracle_offers = remaining;
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::stage_eternal_entry_owner_v1(state);
     if option == 1 {
         // spellbench-public-reveal: hand card revealed by the card rules.
         state.reveal_distinct_hand_card(player.opponent(), player, offer.object)?;
@@ -1733,23 +1761,32 @@ pub fn hamlet_name(state: &GameState, hamlet: ObjectId) -> Option<u16> {
 /// instead." One additional attempt per applicable Riddler, for the whole
 /// instruction before any individual draw replacement.
 pub(crate) fn riddler_extra_draws(state: &GameState, player: PlayerId, hand_len: usize) -> usize {
+    riddler_draw_sources(state, player, hand_len).count()
+}
+
+pub(crate) fn riddler_draw_sources(
+    state: &GameState,
+    player: PlayerId,
+    hand_len: usize,
+) -> impl Iterator<Item = ObjectId> + '_ {
     static RIDDLER: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
-    let Some(riddler) = *RIDDLER.get_or_init(|| card_id_by_name(QUANTUM_RIDDLER)) else {
-        return 0;
-    };
-    if hand_len > 1 {
-        return 0;
-    }
-    state.players[player.index()]
-        .battlefield
-        .iter()
-        .chain(state.players[player.opponent().index()].battlefield.iter())
-        .filter(|&&object| {
-            state.objects.get(object).card_def == riddler
-                && state.objects.get(object).controller == player
-                && active_named(state, object, QUANTUM_RIDDLER)
+    let riddler = *RIDDLER.get_or_init(|| card_id_by_name(QUANTUM_RIDDLER));
+    riddler
+        .filter(|_| hand_len <= 1)
+        .into_iter()
+        .flat_map(move |riddler| {
+            state.players[player.index()]
+                .battlefield
+                .iter()
+                .chain(state.players[player.opponent().index()].battlefield.iter())
+                .copied()
+                .filter(move |&object| {
+                    let live = state.objects.get(object);
+                    live.card_def == riddler
+                        && live.controller == player
+                        && active_named(state, object, QUANTUM_RIDDLER)
+                })
         })
-        .count()
 }
 
 /// Eldrazi Temple: "{T}: Add {C}{C}. Spend this mana only to cast colorless
@@ -1964,7 +2001,8 @@ pub(crate) fn finish_selection(
                 .iter()
                 .map(|binding| binding.object)
                 .collect::<Vec<_>>();
-            put_on_bottom(state, &order);
+            put_on_bottom(state, &order)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             stage_terminus(state, continuation, later, choice.path.clone())
         }
         E5bChoiceV1::AjaniKeepV1 { stage, kept } => {
@@ -1990,22 +2028,28 @@ fn counter_spell_item(state: &mut GameState, item: StackItemId, source: ObjectId
         .stack
         .iter()
         .any(|entry| entry.v4.stack_item_id == item && entry.kind == StackItemKind::Spell);
-    if present && crate::engine::counter_stack_item_by_id(state, item).is_err() {
+    if present
+        && matches!(
+            crate::engine::counter_stack_item_by_id(state, item),
+            Err(crate::step_bound_v1::StopV1::Refused(_))
+        )
+    {
         halt(state, source);
     }
 }
 
 /// Puts `objects` on the bottom of their owners' libraries, the first
 /// highest. Their order is public: they were on the battlefield.
-fn put_on_bottom(state: &mut GameState, objects: &[ObjectId]) {
+fn put_on_bottom(state: &mut GameState, objects: &[ObjectId]) -> ChargeV1 {
     for &object in objects {
         if state.objects.get(object).zone == Zone::Battlefield {
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::public_library_insert(object, event::LibraryPlacement::Bottom),
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 /// Terminus: each owner, in turn order, orders their creatures on the
@@ -2017,6 +2061,8 @@ fn stage_terminus(
     path: Vec<u16>,
 ) -> Result<bool, String> {
     for (index, &player) in players.iter().enumerate() {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Terminus owner iteration");
         let creatures = [PlayerId::P0, PlayerId::P1]
             .into_iter()
             .flat_map(|seat| state.players[seat.index()].battlefield.iter().copied())
@@ -2026,7 +2072,8 @@ fn stage_terminus(
             })
             .collect::<Vec<_>>();
         if creatures.len() <= 1 {
-            put_on_bottom(state, &creatures);
+            put_on_bottom(state, &creatures)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             continue;
         }
         let bindings = creatures
@@ -2104,29 +2151,33 @@ fn stage_ajani_keep(
         .into_iter()
         .filter(|&object| !kept.iter().any(|binding| binding.object == object))
         .collect::<Vec<_>>();
-    sacrifice_all(state, &doomed);
+    sacrifice_all(state, &doomed).map_err(BoundCrossedV1::into_native_v1)?;
     Ok(false)
 }
 
-fn sacrifice_all(state: &mut GameState, objects: &[ObjectId]) {
+fn sacrifice_all(state: &mut GameState, objects: &[ObjectId]) -> ChargeV1 {
     let objects = objects
         .iter()
         .copied()
         .filter(|&object| state.objects.get(object).zone == Zone::Battlefield)
         .collect::<Vec<_>>();
     if objects.is_empty() {
-        return;
+        return Ok(());
     }
     for &object in &objects {
-        event::log_sacrifice(state, object);
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "E5b sacrifice iteration");
+        event::log_sacrifice_owned(state, object, None)?;
     }
-    event::propose_and_commit_batch(
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "E5b sacrifice batch proposal");
+    event::try_propose_and_commit_batch(
         state,
         objects
             .iter()
             .map(|&object| ProposedEvent::zone_change(object, Zone::Graveyard))
             .collect(),
-    );
+    )
 }
 
 /// A choice among `options`, as a frame pushed for the interpreter.
@@ -2291,8 +2342,10 @@ pub(crate) fn drive(
                 return Ok(false);
             };
             let artifact = crate::engine::object_has_type(state, card.object, CardType::Artifact);
-            if !pay_effect_cast_mana(controller, colored, generic, state, artifact) {
-                return Ok(false);
+            match pay_effect_cast_mana(controller, colored, generic, state, artifact) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(crossed) => return Err(crossed.into_native_v1()),
             }
             let offered = offer_paid_cast(state, continuation, card, path);
             if offered {
@@ -2464,7 +2517,10 @@ pub(crate) fn drive(
             Ok(false)
         }
         other => {
-            execute(other, &continuation.ctx, state);
+            try_execute(other, &continuation.ctx, state).map_err(|crossed| {
+                crossed.settle_at(state, continuation.ctx.source);
+                crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+            })?;
             Ok(false)
         }
     }
@@ -2491,7 +2547,18 @@ fn raptor_exile(state: &mut GameState, ctx: &ExecCtx) -> Option<EffectObjectBind
     }
     let player = ctx.controller;
     while let Some(&top) = state.players[player.index()].library.first() {
-        event::propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile));
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+            state,
+            "Amped Raptor exile iteration",
+        );
+        if event::try_propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile))
+            .is_err()
+        {
+            return None;
+        }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Amped Raptor exile result");
         let live = state.objects.get(top);
         if live.zone != Zone::Exile {
             return None;
@@ -2525,19 +2592,25 @@ fn creature_count(state: &GameState, player: PlayerId) -> usize {
         .count()
 }
 
-fn add_plus_one_counters(state: &mut GameState, ctx: &ExecCtx, object: ObjectId, count: u8) {
+fn add_plus_one_counters(
+    state: &mut GameState,
+    ctx: &ExecCtx,
+    object: ObjectId,
+    count: u8,
+) -> crate::step_bound_v1::ChargeV1 {
     let binding = EffectObjectBinding {
         object,
         expected_zone: Zone::Battlefield,
         expected_zone_change_count: state.objects.get(object).zone_change_count,
     };
     for _ in 0..count {
-        crate::effect::execute(
+        crate::effect::try_execute_v1(
             &EffectOp::PutPlusOnePlusOneCounterOnBoundObject { object: binding },
             ctx,
             state,
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Exile `object`, then return it to the battlefield tapped under its
@@ -2570,7 +2643,12 @@ fn counter_target_ability(ctx: &ExecCtx, state: &mut GameState) {
                 StackItemKind::ActivatedAbility | StackItemKind::TriggeredAbility
             )
     });
-    if is_ability && crate::engine::counter_stack_item_by_id(state, item).is_err() {
+    if is_ability
+        && matches!(
+            crate::engine::counter_stack_item_by_id(state, item),
+            Err(crate::step_bound_v1::StopV1::Refused(_))
+        )
+    {
         halt(state, ctx.source);
     }
 }
@@ -2596,7 +2674,9 @@ fn counter_triggered_ability_or_colorless_spell(ctx: &ExecCtx, state: &mut GameS
         _ => None,
     };
     if let Some(item) = item {
-        if crate::engine::counter_stack_item_by_id(state, item).is_err() {
+        if let Err(crate::step_bound_v1::StopV1::Refused(_)) =
+            crate::engine::counter_stack_item_by_id(state, item)
+        {
             halt(state, ctx.source);
         }
     }
@@ -2653,7 +2733,10 @@ fn guide_angel(ctx: &ExecCtx, state: &mut GameState) {
     let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::AttackingCreature) else {
         return;
     };
-    add_plus_one_counters(state, ctx, object, 2);
+    // A crossing counter ends the program: no flying grant or Angel type.
+    if add_plus_one_counters(state, ctx, object, 2).is_err() {
+        return;
+    }
     if state.objects.get(object).zone != Zone::Battlefield {
         return;
     }
@@ -2704,14 +2787,20 @@ fn ocelot_pride(ctx: &ExecCtx, state: &mut GameState) {
     if !gained_life_this_turn(state, controller) {
         return;
     }
-    crate::effect::execute(
+    // A crossing in the Cat's creation is settled at this ability's source
+    // there: no city's blessing check or copy after it.
+    if crate::effect::try_execute_v1(
         &EffectOp::CreateToken {
             token_def: token_id(CAT_TOKEN),
             controller: PlayerRef::Controller,
         },
         ctx,
         state,
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     note_city_blessing(state);
     if !has_city_blessing(state, controller) {
         return;
@@ -2723,27 +2812,33 @@ fn ocelot_pride(ctx: &ExecCtx, state: &mut GameState) {
             live.v4.is_token && live.v4.entered_battlefield_this_turn
         })
         .collect::<Vec<_>>();
+    // The first copy that crosses ends the loop at this ability's source.
     for token in tokens {
-        crate::standard_cards_v1::create_token_copy(state, token, controller);
+        if let Err(crossed) =
+            crate::standard_cards_v1::try_create_token_copy(state, token, controller)
+        {
+            crossed.settle_at(state, ctx.source);
+            return;
+        }
     }
 }
 
-fn phelia_exile_target(ctx: &ExecCtx, state: &mut GameState) {
+fn phelia_exile_target(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(object) = legal_object_target(
         ctx,
         state,
         0,
         TargetSpec::StandardV1(StandardTargetV1::UpToOneOtherNonlandPermanentV1),
     ) else {
-        return;
+        return Ok(());
     };
-    event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile))?;
     let live = state.objects.get(object);
     if live.zone != Zone::Exile || live.v4.is_token {
-        return;
+        return Ok(());
     }
     let Some(source) = ctx.ability_source_contract else {
-        return;
+        return Ok(());
     };
     let card = live_link(state, object);
     e5b_state(state).phelia_returns.push(PheliaReturnV1 {
@@ -2751,23 +2846,25 @@ fn phelia_exile_target(ctx: &ExecCtx, state: &mut GameState) {
         controller: ctx.controller,
         card,
     });
+    Ok(())
 }
 
-fn phelia_return(ctx: &ExecCtx, state: &mut GameState, card: ObjectLinkV4) {
+fn phelia_return(ctx: &ExecCtx, state: &mut GameState, card: ObjectLinkV4) -> ChargeV1 {
     if !link_live_in(state, card, Zone::Exile) {
-        return;
+        return Ok(());
     }
     let owner = state.objects.get(card.object).owner;
-    event::propose_and_commit(
+    event::try_propose_and_commit(
         state,
         ProposedEvent::zone_change_to_battlefield_under_controller(card.object, owner),
-    );
+    )?;
     let returned = state.objects.get(card.object);
     if returned.zone == Zone::Battlefield && returned.controller == ctx.controller {
         if let Some(phelia) = live_ability_source(ctx, state) {
-            add_plus_one_counters(state, ctx, phelia, 1);
+            add_plus_one_counters(state, ctx, phelia, 1)?;
         }
     }
+    crossed_v1(state)
 }
 
 fn phlage_sacrifice_unless_escaped(ctx: &ExecCtx, state: &mut GameState) {
@@ -2795,11 +2892,17 @@ fn mobilize(ctx: &ExecCtx, state: &mut GameState, count: u8) {
     let mut tokens = Vec::new();
     for _ in 0..count {
         let start = state.engine.event_history.len();
-        crate::effect::execute(
+        // A crossing in a token ends the program: no later token, scan or
+        // record follows.
+        if crate::effect::try_execute_v1(
             &EffectOp::CreateTokenTappedAndAttacking { token_def: warrior },
             ctx,
             state,
-        );
+        )
+        .is_err()
+        {
+            return;
+        }
         let created = state
             .engine
             .event_history
@@ -2903,6 +3006,13 @@ fn eldrazi_confluence(ctx: &ExecCtx, state: &mut GameState, modes: [u8; 3]) {
 }
 
 pub(crate) fn execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+fn try_execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     let controller = ctx.controller;
     match op {
         E5bOpV1::CounterTargetAbilityV1 => counter_target_ability(ctx, state),
@@ -2917,7 +3027,7 @@ pub(crate) fn execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 .filter(|&object| crate::engine::has_effective_subtype(state, object, Subtype::Cat))
                 .collect::<Vec<_>>();
             for cat in cats {
-                add_plus_one_counters(state, ctx, cat, 1);
+                add_plus_one_counters(state, ctx, cat, 1)?;
             }
         }
         E5bOpV1::AjaniTokenThenDamageV1 => {
@@ -2951,8 +3061,8 @@ pub(crate) fn execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         E5bOpV1::GuideAngelV1 => guide_angel(ctx, state),
         E5bOpV1::LinebreakerV1 => linebreaker_pump_target(ctx, state),
         E5bOpV1::OcelotPrideV1 => ocelot_pride(ctx, state),
-        E5bOpV1::PheliaExileV1 => phelia_exile_target(ctx, state),
-        E5bOpV1::PheliaReturnV1 { card } => phelia_return(ctx, state, *card),
+        E5bOpV1::PheliaExileV1 => return phelia_exile_target(ctx, state),
+        E5bOpV1::PheliaReturnV1 { card } => return phelia_return(ctx, state, *card),
         E5bOpV1::PhlageSacrificeUnlessEscapedV1 => phlage_sacrifice_unless_escaped(ctx, state),
         E5bOpV1::PayOneEnergyV1 => {
             if crate::eternal_cards_v1::pay_energy(state, controller, 1).is_none() {
@@ -2969,7 +3079,7 @@ pub(crate) fn execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 })
                 .map(|token| token.object)
                 .collect::<Vec<_>>();
-            sacrifice_all(state, &doomed);
+            sacrifice_all(state, &doomed)?;
         }
         E5bOpV1::CreateSandWarriorV1 => crate::effect::execute(&sand_warrior(), ctx, state),
         E5bOpV1::HamletNameV1 { card_def } => {
@@ -3008,4 +3118,5 @@ pub(crate) fn execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         | E5bOpV1::HamletChooseNameV1
         | E5bOpV1::SandScoutSearchV1 => halt(state, ctx.source),
     }
+    crossed_v1(state)
 }

@@ -125,7 +125,9 @@ fn registered_zonechange_and_copy_token_etb_capture_exact_source_then_survive_de
         for _ in 0..40 {
             match engine::advance_until_decision(state) {
                 Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 other => panic!("unexpected actual ETB decision: {other:?}"),
             }
         }

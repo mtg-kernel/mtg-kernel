@@ -1,6 +1,8 @@
 //! Definition-owned Kykar modes and one-shot next-end-step exile return.
 //! Receipts are native mutable-world history, not a public execution capability.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub(crate) fn definition(id: u16) -> bool {
     cfg!(all(
@@ -563,6 +565,7 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[event::CommittedEvent],
 ) -> Result<Vec<crate::trigger::PendingTrigger>, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if !events
         .iter()
         .any(|e| matches!(e, event::CommittedEvent::BeginningEndStep { .. }))
@@ -631,7 +634,8 @@ pub(crate) fn collect(
             .push(event::CommittedEvent::KykarDelayedCollectedV1 {
                 schedule_history_index: index,
                 end_step_history_index: end,
-            });
+            })
+            .map_err(BoundCrossedV1::into_native_v1)?;
         result.push(crate::trigger::PendingTrigger {
             controller: source.controller,
             source: source.source,
@@ -719,7 +723,8 @@ pub(super) fn execute(
                     owner,
                     departure_history_index: u64::try_from(departure)
                         .map_err(|_| "Kykar departure width")?,
-                });
+                })
+                .defer_crossing_v1();
         }
         EffectOp::KykarReturnV1 {
             schedule_history_index,

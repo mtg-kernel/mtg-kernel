@@ -1,5 +1,7 @@
 use super::*;
 use crate::policy_observation_v6::tests::{put, ready_state_for};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 fn bytes(state: &GameState) -> Vec<u8> {
     serde_json::to_vec(state).unwrap()
@@ -23,9 +25,12 @@ fn finish(state: &mut GameState) -> Decision {
             {
                 return decision;
             }
-            Decision::CastSpellOrPass { .. } => step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                issue_and_step_for_test(state, Action::Pass).unwrap()
+            }
             Decision::OrderTriggers { pending, .. } => {
-                step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                issue_and_step_for_test(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             other => panic!("actual paid PT fixture: {other:?}"),
         }
@@ -44,7 +49,7 @@ fn paid_hatcher(actor: PlayerId) -> (GameState, ObjectId) {
     let hatcher = put(&mut state, actor, "Drake Hatcher", Zone::Hand);
     state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
     state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(hatcher)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(hatcher)).unwrap();
     assert!(
         matches!(finish(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
     );
@@ -60,7 +65,7 @@ fn pay_think_twice(state: &mut GameState, actor: PlayerId) -> ObjectId {
     let spell = put(state, actor, "Think Twice", Zone::Hand);
     state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
     state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-    step(state, Action::CastSpell(spell)).unwrap();
+    issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
     // The real cast is staged. Advance before asserting actual publication,
     // payment or the materialized printed Prowess trigger.
     assert!(matches!(
@@ -165,7 +170,7 @@ fn retained_out_of_envelope_placement_refuses_step_producers_and_sba_readonly_bo
         for _ in 0..3 {
             let mut branch = restore(&state);
             let before = bytes(&branch);
-            assert!(step(&mut branch, Action::Pass).is_err());
+            assert!(issue_and_step_for_test(&mut branch, Action::Pass).is_err());
             assert_eq!(bytes(&branch), before);
             assert!(crate::drake_public_v53::capture(&branch).is_err());
             assert!(crate::elenda_public_v52::capture(&branch).is_err());
@@ -273,7 +278,8 @@ fn shared_query_preserves_cancellation_and_sequence_stops_on_lower_boundary_both
                             output: std::sync::Arc::new(output_scene),
                         },
                     }),
-                });
+                })
+                .defer_crossing_v1();
             expected.engine.drake_ledger_v1.issued = original
                 .engine
                 .drake_ledger_v1

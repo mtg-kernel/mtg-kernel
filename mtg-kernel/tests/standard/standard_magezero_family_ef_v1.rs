@@ -253,7 +253,7 @@ fn next(state: &mut GameState) -> Decision {
 }
 
 fn act(state: &mut GameState, action: Action) {
-    engine::step(state, action.clone()).unwrap_or_else(|err| panic!("{action:?}: {err}"));
+    crate::issue_v1::step(state, action.clone()).unwrap_or_else(|err| panic!("{action:?}: {err}"));
 }
 
 /// Passes priority until the stack is empty and the active player has
@@ -3516,7 +3516,7 @@ fn smithy_taps_exactly_five_and_barracks_tracks_floating_mana_after_untap() {
     }
     let marker = mtg_kernel::event::CommittedEvent::BeginningPrecombatMainV1 { active_player: P0 };
     state.engine.event_log.push(marker.clone());
-    state.engine.event_history.push(marker);
+    let _ = state.engine.event_history.push(marker);
     loop {
         match next(&mut state) {
             Decision::CastSpellOrPass { .. } => act(&mut state, Action::Pass),

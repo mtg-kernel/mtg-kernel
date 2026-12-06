@@ -1,5 +1,7 @@
 use super::*;
 use crate::ids::ObjectId;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 fn tap(id: u32) -> CommittedEvent {
     CommittedEvent::Tap {
@@ -25,9 +27,11 @@ fn counted(history: &EventHistoryV1) -> bool {
 fn counts_follow_every_mutation() {
     let mut history = EventHistoryV1::new();
     assert!(!history.has_any(&[EventKindV1::Tap]));
-    history.push(tap(1));
-    history.extend([tap(2), tap(3), upkeep()]);
-    history.insert(1, tap(4));
+    history.push(tap(1)).defer_crossing_v1();
+    history
+        .try_extend([tap(2), tap(3), upkeep()])
+        .defer_crossing_v1();
+    history.insert(1, tap(4)).defer_crossing_v1();
     assert!(counted(&history) && history.counts[EventKindV1::Tap as usize] == 4);
     history.remove(0);
     history.retain(|event| *event != tap(2));
@@ -40,7 +44,7 @@ fn counts_follow_every_mutation() {
     // runs until a counting method recounts.
     history[0] = upkeep();
     assert!(history.stale && history.has_any(&[EventKindV1::Tap]));
-    history.push(tap(5));
+    history.push(tap(5)).defer_crossing_v1();
     history.pop();
     assert!(counted(&history) && !history.has_any(&[EventKindV1::Tap]));
     for event in &mut history {
@@ -60,9 +64,9 @@ fn counts_follow_every_mutation() {
 #[test]
 fn kind_scans_read_their_kinds_and_every_event_when_forced() {
     let mut history = EventHistoryV1::from((0..70).map(tap).collect::<Vec<_>>());
-    history.push(upkeep());
-    history.extend((70..140).map(tap));
-    history.push(upkeep());
+    history.push(upkeep()).defer_crossing_v1();
+    history.try_extend((70..140).map(tap)).defer_crossing_v1();
+    history.push(upkeep()).defer_crossing_v1();
     let read = |history: &EventHistoryV1| {
         history
             .of_kinds_v2(&[EventKindV1::UpkeepBegan])
@@ -116,7 +120,7 @@ fn kind_scans_of_absent_kinds_yield_nothing_unless_the_counts_are_stale() {
     history[130] = upkeep();
     assert!(history.stale && !history.counts.contains(&1));
     assert_eq!(upkeeps(&history), [130]);
-    history.push(upkeep());
+    history.push(upkeep()).defer_crossing_v1();
     assert!(counted(&history));
     assert_eq!(upkeeps(&history), [130, 200]);
     history.retain(|event| *event != upkeep());
@@ -179,9 +183,9 @@ fn logical_ranges_and_shared_prefixes_preserve_vec_observations() {
         .is_none());
     assert!(history.get_range_v2(..=usize::MAX).is_none());
     let prefix = history.prefix_v1(2049);
-    history.push(upkeep());
+    history.push(upkeep()).defer_crossing_v1();
     history[64] = upkeep();
-    history.push(tap(9999));
+    history.push(tap(9999)).defer_crossing_v1();
     assert_eq!(snapshot, events);
     assert_eq!(prefix, events[..2049]);
     assert!(counted(&history));
@@ -196,7 +200,7 @@ fn history_common_prefix_and_equality_follow_exact_events_after_cold_edits() {
     assert_eq!(original.common_prefix_len_v2(&fork), 2049);
     assert_eq!(fork.common_prefix_len_v2(&original), 2049);
     assert_ne!(original, fork);
-    fork.push(upkeep());
+    fork.push(upkeep()).defer_crossing_v1();
     assert_eq!(original.common_prefix_len_v2(&fork), 2049);
     let mut copy = original.clone();
     assert_eq!(original, copy);
@@ -205,7 +209,7 @@ fn history_common_prefix_and_equality_follow_exact_events_after_cold_edits() {
     assert_ne!(original, copy);
     copy[64] = tap(64);
     assert_eq!(original, copy);
-    copy.push(upkeep());
+    copy.push(upkeep()).defer_crossing_v1();
     assert_eq!(copy.common_prefix_len_v2(&original), original.len());
 }
 
@@ -1088,7 +1092,7 @@ mod guard_audit {
 fn a_prefix_copy_resumes_its_chain_and_digests_like_a_plain_copy() {
     let mut history = EventHistoryV1::new();
     for id in 0..60 {
-        history.push(tap(id));
+        history.push(tap(id)).defer_crossing_v1();
         if id % 3 == 0 {
             history.chain_digest_v2();
         }
@@ -1127,12 +1131,12 @@ fn a_prefix_copy_resumes_its_chain_and_digests_like_a_plain_copy() {
 fn a_long_digest_keeps_stride_prefixes_for_any_earlier_copy() {
     let mut history = EventHistoryV1::new();
     for id in 0..300 {
-        history.push(tap(id));
+        history.push(tap(id)).defer_crossing_v1();
     }
     history.chain_digest_v2();
     // Recent digests past the stride never evict a stride prefix.
     for id in 300..340 {
-        history.push(tap(id));
+        history.push(tap(id)).defer_crossing_v1();
         history.chain_digest_v2();
     }
     for len in [0, 63, 64, 65, 150, 299, 301] {
@@ -1158,8 +1162,8 @@ fn a_prefix_memo_lasts_exactly_while_its_events_are_unchanged() {
     assert_eq!(memo(&history), Some(6));
 
     // Appending and changing only later events keep it; clones carry it.
-    history.push(tap(10));
-    history.insert(6, tap(11));
+    history.push(tap(10)).defer_crossing_v1();
+    history.insert(6, tap(11)).defer_crossing_v1();
     history.remove(6);
     history.truncate(8);
     history.pop();
@@ -1182,7 +1186,7 @@ fn a_prefix_memo_lasts_exactly_while_its_events_are_unchanged() {
     // Any change to the covered events drops it.
     type Change = fn(&mut EventHistoryV1);
     let changes: [Change; 7] = [
-        |h| h.insert(5, tap(20)),
+        |h| h.insert(5, tap(20)).defer_crossing_v1(),
         |h| {
             h.remove(5);
         },
@@ -1234,8 +1238,8 @@ fn proofs_last_exactly_while_their_events_are_unchanged() {
     );
 
     // Appending and changing only later events keep them; clones carry them.
-    history.push(tap(10));
-    history.insert(8, tap(11));
+    history.push(tap(10)).defer_crossing_v1();
+    history.insert(8, tap(11)).defer_crossing_v1();
     history.remove(8);
     history.truncate(9);
     history.pop();
@@ -1266,7 +1270,7 @@ fn proofs_last_exactly_while_their_events_are_unchanged() {
     // Any change to the covered events drops them.
     type Change = fn(&mut EventHistoryV1);
     let changes: [Change; 7] = [
-        |h| h.insert(5, tap(20)),
+        |h| h.insert(5, tap(20)).defer_crossing_v1(),
         |h| {
             h.remove(5);
         },

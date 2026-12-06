@@ -262,7 +262,7 @@ fn target_actions(state: &GameState, decision: &Decision) -> Vec<(ObjectId, Stri
 }
 
 fn cast_for_mode(state: &mut GameState, blast: ObjectId, mode: u8) -> Decision {
-    engine::step(state, Action::CastSpell(blast)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(blast)).unwrap();
     let decision = engine::advance_until_decision(state);
     match decision {
         Decision::ChooseSpellMode {
@@ -271,7 +271,7 @@ fn cast_for_mode(state: &mut GameState, blast: ObjectId, mode: u8) -> Decision {
             mode_count: 2,
             ..
         } if spell == blast => {
-            engine::step(state, Action::ChooseSpellMode(mode)).unwrap();
+            crate::issue_v1::step(state, Action::ChooseSpellMode(mode)).unwrap();
             engine::advance_until_decision(state)
         }
         decision @ Decision::ChooseTargets { spell, .. } if spell == blast => {
@@ -292,7 +292,7 @@ fn choose_target(state: &mut GameState, decision: &Decision, target: ObjectId) {
         Decision::ChooseTargets { legal_targets, .. }
             if legal_targets.contains(&Target::Object(target))
     ));
-    engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
 }
 
 fn resolve_blast(state: &mut GameState, blast: ObjectId) -> Decision {
@@ -302,7 +302,7 @@ fn resolve_blast(state: &mut GameState, blast: ObjectId) -> Decision {
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving Blast: {other:?}"),
         }
     }
@@ -322,7 +322,7 @@ fn blue_elemental_blast_filters_red_targets_and_stabilizes_rl_actions() {
     );
     let blast = put_object(&mut state, PlayerId::P0, "Blue Elemental Blast", Zone::Hand);
 
-    engine::step(&mut state, Action::CastSpell(blast)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(blast)).unwrap();
     let mode_decision = engine::advance_until_decision(&mut state);
     assert!(matches!(
         mode_decision,
@@ -343,7 +343,7 @@ fn blue_elemental_blast_filters_red_targets_and_stabilizes_rl_actions() {
         ]
     );
 
-    engine::step(&mut state, Action::ChooseSpellMode(0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseSpellMode(0)).unwrap();
     let counter_targets = engine::advance_until_decision(&mut state);
     let first_counter_actions = target_actions(&state, &counter_targets);
     assert_eq!(
@@ -358,7 +358,7 @@ fn blue_elemental_blast_filters_red_targets_and_stabilizes_rl_actions() {
     assert_eq!(state.state_hash(), mode_hash);
     let restored_mode = engine::advance_until_decision(&mut state);
     assert_eq!(mode_actions(&state, &restored_mode), first_mode_actions);
-    engine::step(&mut state, Action::ChooseSpellMode(1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseSpellMode(1)).unwrap();
     let destroy_targets = engine::advance_until_decision(&mut state);
     let first_destroy_actions = target_actions(&state, &destroy_targets);
     assert_eq!(
@@ -417,7 +417,7 @@ fn blue_pending_cast_is_frozen_into_diagnostic_hash_v8() {
     let red_permanent = put_object(&mut state, PlayerId::P1, "Guttersnipe", Zone::Battlefield);
     let blast = put_object(&mut state, PlayerId::P0, "Blue Elemental Blast", Zone::Hand);
 
-    engine::step(&mut state, Action::CastSpell(blast)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(blast)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseSpellMode {
@@ -462,7 +462,7 @@ fn blue_pending_cast_is_frozen_into_diagnostic_hash_v8() {
     ));
     assert_eq!(legacy.diagnostic_state_hash(), 0x0931_82a3_ee7d_afab);
 
-    engine::step(&mut state, Action::ChooseSpellMode(1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseSpellMode(1)).unwrap();
     let decision = engine::advance_until_decision(&mut state);
     assert!(matches!(
         decision,

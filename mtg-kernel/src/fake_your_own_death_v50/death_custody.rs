@@ -378,6 +378,11 @@ pub(crate) fn resolve_owned(
             program: Box::new(owner.program.clone()),
         },
     );
+    if crate::engine::stop_crossed_at_v1(state, item.source) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Fake death return program");
     let EffectOp::Sequence(steps) = owner.program else {
         return Err("Fake resolution lost its ordered return/creation program".into());
     };
@@ -425,6 +430,11 @@ pub(crate) fn resolve_owned(
             replacement,
         },
     );
+    if crate::engine::stop_crossed_at_v1(state, item.source) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Fake death Treasure program");
     crate::effect::execute(steps.last().unwrap(), &owner.context, state);
     if state.engine.halted.is_some() {
         return Err("Fake owned Treasure creation halted".into());
@@ -1035,6 +1045,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     if !row_events(state).any(|e| journal(e).is_some())
         && !events.iter().any(|e| journal(e).is_some())
     {
@@ -1076,6 +1089,9 @@ pub(crate) fn collect(
                 captures: captures.clone(),
             },
         );
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return Ok(Vec::new());
+        }
         for (ordinal, capture) in captures.into_iter().enumerate() {
             emit(
                 state,
@@ -1085,9 +1101,17 @@ pub(crate) fn collect(
                     capture,
                 },
             );
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return Ok(Vec::new());
+            }
         }
         emit(state, JournalV50::CollectionCompleted { input });
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return Ok(Vec::new());
+        }
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Fake death pending triggers");
     Ok(pending)
 }
 

@@ -125,6 +125,9 @@ pub(crate) fn venture(
     path: Vec<u16>,
 ) -> Result<(), String> {
     occurrences::complete_bottommost(state, continuation.ctx.controller);
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Venture room scan");
     let options = next_rooms(state, continuation.ctx.controller)?;
     if let [(dungeon, room)] = options.as_slice() {
         return enter_room(state, &continuation.ctx, *dungeon, *room);
@@ -433,7 +436,7 @@ pub(super) fn resolve_acererak_attacks(
     let opponent = controller.opponent();
     let creatures = creatures_of(state, opponent);
     if creatures.is_empty() {
-        create_tokens(state, &continuation.ctx, ZOMBIE_TOKEN, 1);
+        create_tokens(state, &continuation.ctx, ZOMBIE_TOKEN, 1)?;
         return Ok(false);
     }
     offer(
@@ -461,12 +464,19 @@ const SKELETON_TOKEN: &str = "Black Skeleton Token";
 const ZOMBIE_TOKEN: &str = "Zombie Token";
 const THE_ATROPAL: &str = "The Atropal";
 
-fn create_tokens(state: &mut GameState, ctx: &ExecCtx, token: &str, count: usize) {
+fn create_tokens(
+    state: &mut GameState,
+    ctx: &ExecCtx,
+    token: &str,
+    count: usize,
+) -> Result<(), String> {
     let Some(token_def) = card_id_by_name(token) else {
         super::halt(state, ctx.source);
-        return;
+        return Ok(());
     };
     for _ in 0..count {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Dungeon token loop");
         crate::effect::execute(
             &EffectOp::CreateToken {
                 token_def,
@@ -475,7 +485,9 @@ fn create_tokens(state: &mut GameState, ctx: &ExecCtx, token: &str, count: usize
             ctx,
             state,
         );
+        crate::step_bound_v1::crossed_native_v1(state)?;
     }
+    Ok(())
 }
 
 // ---- Room abilities ----------------------------------------------------------------
@@ -550,10 +562,10 @@ pub(super) fn resolve_room(
             return Ok(stage_scry(state, continuation, player, 3, path));
         }
         // Goblin Lair: "Create a 1/1 red Goblin creature token."
-        (LOST_MINE_OF_PHANDELVER, 2) => create_tokens(state, &ctx, GOBLIN_TOKEN, 1),
+        (LOST_MINE_OF_PHANDELVER, 2) => create_tokens(state, &ctx, GOBLIN_TOKEN, 1)?,
         // Mine Tunnels, Goblin Bazaar: "Create a Treasure token."
         (LOST_MINE_OF_PHANDELVER, 3) | (DUNGEON_OF_THE_MAD_MAGE, 3) => {
-            create_tokens(state, &ctx, TREASURE_TOKEN, 1)
+            create_tokens(state, &ctx, TREASURE_TOKEN, 1)?;
         }
         // Storeroom: "Put a +1/+1 counter on target creature."
         (LOST_MINE_OF_PHANDELVER, 4) => {
@@ -616,10 +628,10 @@ pub(super) fn resolve_room(
         }
         // Runestone Caverns: "Exile the top two cards of your library. You
         // may play them."
-        (DUNGEON_OF_THE_MAD_MAGE, 6) => runestone_caverns(state, player),
+        (DUNGEON_OF_THE_MAD_MAGE, 6) => runestone_caverns(state, player)?,
         // Muiral's Graveyard: "Create two 1/1 black Skeleton creature
         // tokens."
-        (DUNGEON_OF_THE_MAD_MAGE, 7) => create_tokens(state, &ctx, SKELETON_TOKEN, 2),
+        (DUNGEON_OF_THE_MAD_MAGE, 7) => create_tokens(state, &ctx, SKELETON_TOKEN, 2)?,
         // Mad Wizard's Lair: "Draw three cards and reveal them. You may cast
         // one of them without paying its mana cost."
         (DUNGEON_OF_THE_MAD_MAGE, 9) => {
@@ -628,7 +640,10 @@ pub(super) fn resolve_room(
         // Trapped Entry: "Each player loses 1 life."
         (TOMB_OF_ANNIHILATION, 1) => {
             for loser in [state.active_player, state.active_player.opponent()] {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Trapped Entry loop");
                 event::propose_and_commit(state, ProposedEvent::life_loss(loser, 1));
+                crate::step_bound_v1::crossed_native_v1(state)?;
             }
         }
         // Veils of Fear: "Each player loses 2 life unless they discard a
@@ -652,7 +667,7 @@ pub(super) fn resolve_room(
         }
         // Cradle of the Death God: "Create The Atropal, a legendary 4/4 black
         // God Horror creature token with deathtouch."
-        (TOMB_OF_ANNIHILATION, 5) => create_tokens(state, &ctx, THE_ATROPAL, 1),
+        (TOMB_OF_ANNIHILATION, 5) => create_tokens(state, &ctx, THE_ATROPAL, 1)?,
         _ => return Err("unknown dungeon room".to_string()),
     }
     Ok(false)
@@ -765,12 +780,13 @@ fn finish_scry(
 /// Exiles the top two cards; their owner may play them for as long as they
 /// remain exiled. A permission that never expires is a `LaterTurn` grant
 /// for a turn that never comes.
-fn runestone_caverns(state: &mut GameState, player: PlayerId) {
+fn runestone_caverns(state: &mut GameState, player: PlayerId) -> Result<(), String> {
     for _ in 0..2 {
         let Some(&top) = state.players[player.index()].library.first() else {
             break;
         };
         event::propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile));
+        crate::step_bound_v1::crossed_native_v1(state)?;
         let exiled = state.objects.get(top);
         if exiled.zone != Zone::Exile {
             continue;
@@ -797,6 +813,7 @@ fn runestone_caverns(state: &mut GameState, player: PlayerId) {
         };
         state.engine.exile_play_permissions.push(permission);
     }
+    Ok(())
 }
 
 // ---- Mad Wizard's Lair -------------------------------------------------------------
@@ -988,12 +1005,20 @@ fn stage_punisher(
         return Ok(true);
     }
     for (player, card) in &chosen {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Dungeon punisher loop");
         match card {
             Some(card) if binding_live(state, *card) => {
                 if room == 2 {
                     crate::engine::commit_discarded_card(state, card.object);
                 } else {
                     event::log_sacrifice(state, card.object);
+                    crate::step_bound_v1::crossed_native_v1(state)?;
+                    #[cfg(test)]
+                    crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                        state,
+                        "Dungeon punisher sacrifice move",
+                    );
                     event::propose_and_commit(
                         state,
                         ProposedEvent::zone_change(card.object, Zone::Graveyard),
@@ -1003,6 +1028,7 @@ fn stage_punisher(
             Some(_) => return Err("a punisher choice left its zone".to_string()),
             None => event::propose_and_commit(state, ProposedEvent::life_loss(*player, 2)),
         }
+        crate::step_bound_v1::crossed_native_v1(state)?;
     }
     Ok(false)
 }
@@ -1069,14 +1095,19 @@ fn stage_oubliette(
             return Err("Oubliette's discard left the hand".to_string());
         }
         crate::engine::commit_discarded_card(state, card.object);
+        crate::step_bound_v1::crossed_native_v1(state)?;
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Oubliette sacrifice setup");
     let mut sacrificed = Vec::new();
     for permanent in chosen {
         if !sacrificed.contains(&permanent) {
             sacrificed.push(permanent);
         }
     }
-    super::sacrifice_all(state, player, &sacrificed);
+    // A crossing stops the sacrifice at its first move and stays latched
+    // for the dispatcher, which settles it.
+    let _crossed = super::sacrifice_all(state, player, &sacrificed);
     Ok(false)
 }
 
@@ -1145,9 +1176,9 @@ pub(super) fn finish(
         }
         E3ChoiceKindV1::ZombieUnlessSacrificeV1 { .. } => {
             if bindings.is_empty() {
-                create_tokens(state, &continuation.ctx.clone(), ZOMBIE_TOKEN, 1);
+                create_tokens(state, &continuation.ctx, ZOMBIE_TOKEN, 1)?;
             } else {
-                super::sacrifice_all(state, choice.player, &bindings);
+                let _crossed = super::sacrifice_all(state, choice.player, &bindings);
             }
             Ok(false)
         }

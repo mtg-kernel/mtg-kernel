@@ -48,7 +48,7 @@ fn activate(s: &mut GameState, p: PlayerId, c: ObjectId, index: u8, units: &[Tar
         crate::doubling_season_v48::CounterOriginV48::Cost,
     )
     .unwrap();
-    engine::step(s, Action::ActivateAbility(c, index)).unwrap();
+    engine::issue_and_step_for_test(s, Action::ActivateAbility(c, index)).unwrap();
     let mut picked = 0;
     for _ in 0..32 {
         match next(s) {
@@ -61,7 +61,7 @@ fn activate(s: &mut GameState, p: PlayerId, c: ObjectId, index: u8, units: &[Tar
                 assert_eq!(index, 1);
                 assert_eq!(picked, 0);
                 assert!(legal_targets.contains(&units[0]));
-                engine::step(s, Action::ChooseTarget(units[0])).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseTarget(units[0])).unwrap();
                 picked += 1;
             }
             Decision::ChooseEffectTargets {
@@ -77,10 +77,11 @@ fn activate(s: &mut GameState, p: PlayerId, c: ObjectId, index: u8, units: &[Tar
                 assert_eq!((min_targets, max_targets), (0, 8));
                 if units.is_empty() {
                     assert!(can_finish);
-                    engine::step(s, Action::FinishEffectSelection).unwrap();
+                    engine::issue_and_step_for_test(s, Action::FinishEffectSelection).unwrap();
                 } else {
                     assert!(legal_targets.contains(&units[picked]));
-                    engine::step(s, Action::ChooseEffectTarget(units[picked])).unwrap();
+                    engine::issue_and_step_for_test(s, Action::ChooseEffectTarget(units[picked]))
+                        .unwrap();
                     picked += 1;
                 }
             }
@@ -118,9 +119,13 @@ fn activate(s: &mut GameState, p: PlayerId, c: ObjectId, index: u8, units: &[Tar
         }) {
             // The completed answer awaits native Advance, never a second menu.
             let before = s.clone();
-            assert!(engine::step(s, Action::FinishEffectSelection).is_err());
+            assert!(engine::issue_and_step_for_test(s, Action::FinishEffectSelection).is_err());
             assert_eq!(*s, before);
-            assert!(engine::step(s, Action::ChooseEffectTarget(Target::Player(p))).is_err());
+            assert!(engine::issue_and_step_for_test(
+                s,
+                Action::ChooseEffectTarget(Target::Player(p))
+            )
+            .is_err());
             assert_eq!(*s, before);
         }
     }
@@ -158,7 +163,7 @@ fn exile_prompt(s: &mut GameState, p: PlayerId) -> Vec<ObjectId> {
     panic!("Chandra actual public exile choice absent")
 }
 fn answer_exile(s: &mut GameState, chosen: ObjectId) {
-    engine::step(s, Action::ChooseEffectTarget(Target::Object(chosen))).unwrap();
+    engine::issue_and_step_for_test(s, Action::ChooseEffectTarget(Target::Object(chosen))).unwrap();
     validate_pending_effect_choice(s).unwrap();
     let mut answered = restore(s);
     finish(s);
@@ -181,7 +186,7 @@ fn refuses(s: &GameState) {
     assert!(validate_state(s).is_err());
     assert_eq!(*s, before);
     let mut bad = restore(s);
-    assert!(engine::step(&mut bad, Action::Pass).is_err());
+    assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
     assert_eq!(bad, before);
 }
 #[test]
@@ -219,7 +224,7 @@ fn genuine_paid_plus_two_original_top_three_choice_ordinary_exile_cast_and_answe
                     matches!(d,Decision::CastSpellOrPass{ref castable_spells,..}if castable_spells.contains(&chosen)&&!castable_spells.contains(&library[0])&&!castable_spells.contains(&library[2]))
                 );
                 let taps = tapped(b, p);
-                engine::step(b, Action::CastSpell(chosen)).unwrap();
+                engine::issue_and_step_for_test(b, Action::CastSpell(chosen)).unwrap();
                 priority(b, p);
                 assert_eq!(tapped(b, p) - taps, 1);
                 assert_eq!(
@@ -257,7 +262,7 @@ fn genuine_paid_chosen_land_obeys_real_land_quota_and_permission_expires_at_clea
                 matches!(next(&mut s),Decision::CastSpellOrPass{land_drops,..}if land_drops.contains(&library[0])&&!land_drops.contains(&library[2]))
             );
             if play {
-                engine::step(&mut s, Action::PlayLand(library[0])).unwrap();
+                engine::issue_and_step_for_test(&mut s, Action::PlayLand(library[0])).unwrap();
                 assert_eq!(s.players[p.index()].lands_played_this_turn, 1);
                 assert_eq!(s.objects.get(library[0]).zone, Zone::Battlefield);
             }
@@ -612,7 +617,11 @@ fn genuine_paid_divided_damage_tyrant_shield_order_uses_real_affected_choice_and
                 choice.historical_source = historical_source;
                 let before = forged.clone();
                 assert!(validate_pending_effect_choice(&forged).is_err());
-                assert!(engine::step(&mut forged, Action::ChooseEffectOption(0)).is_err());
+                assert!(engine::issue_and_step_for_test(
+                    &mut forged,
+                    Action::ChooseEffectOption(0)
+                )
+                .is_err());
                 assert_eq!(forged, before);
             }
             let mut replay = restore(&s);
@@ -643,7 +652,8 @@ fn genuine_paid_divided_damage_tyrant_shield_order_uses_real_affected_choice_and
                         }
                     })
                     .unwrap();
-                engine::step(branch, Action::ChooseEffectOption(option as u16)).unwrap();
+                engine::issue_and_step_for_test(branch, Action::ChooseEffectOption(option as u16))
+                    .unwrap();
                 while branch
                     .engine
                     .pending_effect
@@ -651,7 +661,7 @@ fn genuine_paid_divided_damage_tyrant_shield_order_uses_real_affected_choice_and
                     .is_some_and(|pending| pending.choice.is_some())
                 {
                     assert!(matches!(next(branch), Decision::ChooseEffectOption { .. }));
-                    engine::step(branch, Action::ChooseEffectOption(0)).unwrap();
+                    engine::issue_and_step_for_test(branch, Action::ChooseEffectOption(0)).unwrap();
                 }
                 let ready = branch
                     .engine
@@ -785,17 +795,17 @@ fn genuine_paid_allocation_exile_and_public_api_forgeries_refuse_readonly_and_hi
         let mut s = ready(p);
         let c = walker(&mut s, p);
         priority(&mut s, p);
-        engine::step(&mut s, Action::ActivateAbility(c, 2)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ActivateAbility(c, 2)).unwrap();
         assert!(matches!(next(&mut s), Decision::ChooseEffectTargets { .. }));
         let before = s.clone();
-        assert!(engine::step(
+        assert!(engine::issue_and_step_for_test(
             &mut s,
             Action::ChooseEffectTarget(Target::Player(p.opponent()))
         )
         .is_err());
         assert_eq!(s, before);
         let recipient = put(&mut s, p.opponent(), "Axgard Cavalry", Zone::Battlefield);
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut s,
             Action::ChooseEffectTarget(Target::Object(recipient)),
         )
@@ -809,7 +819,7 @@ fn genuine_paid_allocation_exile_and_public_api_forgeries_refuse_readonly_and_hi
             bad.engine.pending_activation.as_ref().unwrap()
         )
         .is_err());
-        assert!(engine::step(&mut bad, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
         assert_eq!(bad, before);
     }
 }
@@ -854,7 +864,7 @@ fn genuine_paid_liliana_zombie_copy_uses_distinct_native_permit_and_raw_partial_
         assert!(
             matches!(next(&mut s),Decision::CastSpellOrPass{activatable_abilities,..}if activatable_abilities.contains(&(liliana,0)))
         );
-        engine::step(&mut s, Action::ActivateAbility(liliana, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ActivateAbility(liliana, 0)).unwrap();
         priority(&mut s, p);
         assert_eq!(crate::planeswalker_v1::loyalty(&s, liliana), Some(7));
         assert!(s

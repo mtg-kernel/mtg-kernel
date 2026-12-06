@@ -8,6 +8,8 @@ use crate::rl::{CardStableRefV1, RlContractError};
 use crate::state::{
     GameObject, GameState, StackItem, StackItemKind, StackTargetContractV4, Target, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 // The private snapshot never crosses a public or Human transport boundary.
@@ -131,7 +133,8 @@ pub(crate) fn begin_resolution(state: &mut GameState) -> Result<(), RlContractEr
             item: Box::new(item),
             timestamp: state.engine.next_effect_timestamp,
             recipient_snapshot,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -178,10 +181,14 @@ pub(crate) fn install(state: &mut GameState, ctx: &ExecCtx, object: ObjectId, ti
         .event_history
         .push(CommittedEvent::SowerRestrictionInstalledV1 {
             capture: Box::new(capture),
-        });
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn expire(state: &mut GameState) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let captures: Vec<_> = state
         .engine
         .event_history
@@ -201,10 +208,14 @@ pub(crate) fn expire(state: &mut GameState) {
         .cloned()
         .collect();
     for capture in captures {
-        state
+        if state
             .engine
             .event_history
-            .push(CommittedEvent::SowerRestrictionExpiredV1 { capture });
+            .push(CommittedEvent::SowerRestrictionExpiredV1 { capture })
+            .is_err()
+        {
+            return;
+        }
     }
 }
 

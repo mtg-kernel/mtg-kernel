@@ -2381,7 +2381,11 @@ mod tests {
                     .zip(bits.iter().copied())
                     .filter_map(|(id, include)| include.then_some(id))
                     .collect();
-                crate::engine::step(&mut expected, Action::DeclareAttackers(picked)).unwrap();
+                crate::engine::issue_and_step_for_test(
+                    &mut expected,
+                    Action::DeclareAttackers(picked),
+                )
+                .unwrap();
                 let mut surface = PolicySurfaceV5::new();
                 apply_attacker_bits(&mut surface, &mut scanned, &bits);
                 assert_eq!(scanned, expected, "count={count} mask={mask:#x}");

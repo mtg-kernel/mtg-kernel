@@ -34,7 +34,7 @@ fn entered_v1(state: &GameState, id: ObjectId) -> u32 {
 
 fn play_land_v1(state: &mut GameState, player: PlayerId) -> ObjectId {
     let land = put(state, player, "Mountain", Zone::Hand);
-    engine::step(state, Action::PlayLand(land)).unwrap();
+    engine::issue_and_step_for_test(state, Action::PlayLand(land)).unwrap();
     assert_eq!(state.objects.get(land).zone, Zone::Battlefield);
     land
 }
@@ -435,7 +435,7 @@ fn issue_740_extra_turn_land_stamps_for_both_starters() {
         let first = play_land_v1(&mut state, starter);
         let walk = put(&mut state, starter, "Time Walk", Zone::Hand);
         state.players[starter.index()].mana_pool[ManaColor::U.pool_index()] = 2;
-        engine::step(&mut state, Action::CastSpell(walk)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(walk)).unwrap();
         let round = state.turn;
         advance_to_next_main_for(&mut state, starter);
         assert_eq!(state.turn, round, "the extra turn keeps the round");
@@ -464,7 +464,7 @@ fn issue_740_plot_stamps_for_both_starters() {
         pool[ManaColor::B.pool_index()] = 1;
         pool[ManaColor::G.pool_index()] = 1;
         pool[ManaColor::C.pool_index()] = 1;
-        engine::step(&mut state, Action::PlotSpell(pillage)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::PlotSpell(pillage)).unwrap();
         assert_eq!(state.objects.get(pillage).zone, Zone::Exile);
         let plotted = |state: &GameState| {
             history_v1(state)

@@ -61,6 +61,7 @@ use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Zone};
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -395,9 +396,16 @@ fn baloth_triggers(state: &GameState, events: &[CommittedEvent], out: &mut Vec<P
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C5aOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+pub(crate) fn try_execute(op: &C5aOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
-        C5aOpV1::CuratorExileV1 => curator_exile_effect(ctx, state),
-        C5aOpV1::MonstrosityV1 => monstrosity_effect(ctx, state),
+        C5aOpV1::CuratorExileV1 => return curator_exile_effect(ctx, state),
+        C5aOpV1::MonstrosityV1 => return monstrosity_effect(ctx, state),
         C5aOpV1::DestroyTargetV1 => {
             if crate::eternal_premodern_p1a_v1::legal_object_target(
                 ctx,
@@ -434,6 +442,7 @@ pub(crate) fn execute(op: &C5aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
     }
+    crossed_v1(state)
 }
 
 /// Runs one of this module's leaves in the resumable interpreter.
@@ -443,35 +452,38 @@ pub(crate) fn drive(
     op: &C5aOpV1,
     _path: Vec<u16>,
 ) -> Result<bool, String> {
-    execute(op, &continuation.ctx, state);
+    try_execute(op, &continuation.ctx, state).map_err(|crossed| {
+        crossed.settle_at(state, continuation.ctx.source);
+        crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+    })?;
     Ok(false)
 }
 
 /// Keen-Eyed Curator: the target card, if it is still in a graveyard, is
 /// exiled and recorded with the Curator incarnation that activated the ability
 /// (the records of a Curator that left are never read again).
-fn curator_exile_effect(ctx: &ExecCtx, state: &mut GameState) {
+fn curator_exile_effect(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let spec = TargetSpec::StandardV1(StandardTargetV1::CardInAGraveyard);
     let Some(card) = crate::eternal_premodern_p1a_v1::legal_object_target(ctx, state, 0, spec)
     else {
-        return;
+        return Ok(());
     };
     let Some(contract) = ctx.ability_source_contract else {
         halt(state, ctx.source);
-        return;
+        return Ok(());
     };
     let curator = ObjectLinkV4 {
         object: contract.source,
         zone_change_count: contract.zone_change_count,
     };
-    event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))?;
     if !crate::state::battlefield_incarnation_holds(state, curator)
         || state
             .objects
             .try_get(card)
             .is_none_or(|live| live.zone != Zone::Exile)
     {
-        return;
+        return Ok(());
     }
     let exiled = link(state, card);
     let mut records: Vec<(ObjectLinkV4, ObjectLinkV4)> = read_state(state)
@@ -484,6 +496,7 @@ fn curator_exile_effect(ctx: &ExecCtx, state: &mut GameState) {
     });
     records.push((curator, exiled));
     c5a_state(state).curator_exiles = records;
+    Ok(())
 }
 
 /// The number of card types among the cards exiled with this Curator that are
@@ -507,21 +520,22 @@ fn curator_type_count(state: &GameState, curator: ObjectId) -> usize {
 
 /// Alpha Deathclaw: "Monstrosity 4." (701.37a) If the creature isn't monstrous,
 /// four +1/+1 counters go on it and it becomes monstrous, which triggers.
-fn monstrosity_effect(ctx: &ExecCtx, state: &mut GameState) {
+fn monstrosity_effect(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(source) = crate::eternal_premodern_p1a_v1::live_ability_source(ctx, state) else {
-        return;
+        return Ok(());
     };
     let me = link(state, source);
     let mut monstrous: Vec<ObjectLinkV4> = read_state(state)
         .map(|c5a| c5a.monstrous.clone())
         .unwrap_or_default();
     if monstrous.contains(&me) {
-        return;
+        return Ok(());
     }
     monstrous.retain(|record| crate::state::battlefield_incarnation_holds(state, *record));
     monstrous.push(me);
     c5a_state(state).monstrous = monstrous;
-    let _ = event::add_plus_one_counters(state, source, ctx.controller, 4);
+    event::try_add_plus_one_counters(state, source, ctx.controller, 4)
+        .or_else(StopV1::into_crossing_v1)?;
     // "When this creature ... becomes monstrous" is Alpha Deathclaw's own
     // triggered ability. Another creature activating a granted Monstrosity
     // ability (such as through Agatha's Soul Cauldron) becomes monstrous and
@@ -533,7 +547,7 @@ fn monstrosity_effect(ctx: &ExecCtx, state: &mut GameState) {
         .get(usize::from(state.objects.get(source).card_def))
         .is_some_and(|def| def.name == ALPHA_DEATHCLAW);
     if !is_deathclaw || !active_front_face(state, source) {
-        return;
+        return Ok(());
     }
     let controller = state.objects.get(source).controller;
     crate::eternal_premodern_p1a_v1::queue_trigger(
@@ -543,6 +557,7 @@ fn monstrosity_effect(ctx: &ExecCtx, state: &mut GameState) {
         deathclaw_destroy(),
         Some(TargetSpec::AnyPermanent),
     );
+    Ok(())
 }
 
 // ---- Hooks: statics -----------------------------------------------------------------

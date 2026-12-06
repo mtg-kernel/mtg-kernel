@@ -2,6 +2,8 @@
 //! declared before play. Explicit mutations below are negative/boundary
 //! primitives, never substitutes for casting or native entry.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     engine::{self, Action, Decision},
     policy_observation_v6::tests::put,
@@ -55,7 +57,7 @@ pub(crate) fn pass(s: &mut GameState, d: Decision) {
         }
         _ => panic!("unexpected native Wave decision {d:?}"),
     };
-    engine::step(s, a).unwrap();
+    engine::issue_and_step_for_test(s, a).unwrap();
 }
 fn priority(s: &mut GameState, p: PlayerId) {
     for _ in 0..32 {
@@ -94,7 +96,7 @@ pub(crate) fn paid(
     assert!(
         matches!(next(s),Decision::CastSpellOrPass{castable_spells,..}if castable_spells.contains(&spell))
     );
-    engine::step(s, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(spell)).unwrap();
     let mut chose = false;
     for _ in 0..16 {
         match next(s) {
@@ -107,7 +109,7 @@ pub(crate) fn paid(
                 assert!(!chose);
                 assert_eq!((player, source), (p, spell));
                 assert!(x < option_count);
-                engine::step(s, Action::ChooseEffectOption(x)).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseEffectOption(x)).unwrap();
                 chose = true;
             }
             Decision::ChooseFullRangeCastXValueV59 {
@@ -116,7 +118,7 @@ pub(crate) fn paid(
             } => {
                 assert!(!chose);
                 assert_eq!((player, source), (p, spell));
-                engine::step(s, Action::ChooseEffectOption(x.unwrap())).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseEffectOption(x.unwrap())).unwrap();
                 chose = true;
             }
             Decision::CastSpellOrPass { player, .. } => {
@@ -187,10 +189,10 @@ pub(crate) fn choose(s: &mut GameState, objects: &[ObjectId]) {
         assert!(
             matches!(next(s),Decision::ChooseEffectTargets{legal_targets,..}if legal_targets.contains(&Target::Object(*o)))
         );
-        engine::step(s, Action::ChooseEffectTarget(Target::Object(*o))).unwrap();
+        engine::issue_and_step_for_test(s, Action::ChooseEffectTarget(Target::Object(*o))).unwrap();
     }
     if s.engine.pending_effect.as_ref().unwrap().choice.is_some() {
-        engine::step(s, Action::FinishEffectSelection).unwrap();
+        engine::issue_and_step_for_test(s, Action::FinishEffectSelection).unwrap();
     }
     validate_pending_effect_choice(s).unwrap();
 }
@@ -210,13 +212,14 @@ pub(crate) fn finish(s: &mut GameState, wave: ObjectId) {
                     })
                 ));
                 if let Some(target) = legal_targets.last() {
-                    engine::step(s, Action::ChooseEffectTarget(*target)).unwrap();
+                    engine::issue_and_step_for_test(s, Action::ChooseEffectTarget(*target))
+                        .unwrap();
                 } else {
-                    engine::step(s, Action::FinishEffectSelection).unwrap();
+                    engine::issue_and_step_for_test(s, Action::FinishEffectSelection).unwrap();
                 }
             }
             Decision::ChooseEntryColorV36 { .. } | Decision::ChooseEntryCreatureTypeV1 { .. } => {
-                engine::step(s, Action::ChooseEffectOption(0)).unwrap()
+                engine::issue_and_step_for_test(s, Action::ChooseEffectOption(0)).unwrap()
             }
             d => pass(s, d),
         }
@@ -234,7 +237,7 @@ fn native_cast_announcement_is_not_a_paid_published_wave_before_x_and_payment_bo
         let spell = put(&mut s, p, "Genesis Wave", Zone::Hand);
         priority(&mut s, p);
         let before = tapped(&s, p);
-        engine::step(&mut s, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(spell)).unwrap();
         match next(&mut s) {
             Decision::ChooseFullRangeCastXValueV59 {
                 player,
@@ -278,7 +281,7 @@ fn native_cast_announcement_is_not_a_paid_published_wave_before_x_and_payment_bo
         }
         let mut replay = snapshot;
         for world in [&mut s, &mut replay] {
-            engine::step(world, Action::ChooseEffectOption(4)).unwrap();
+            engine::issue_and_step_for_test(world, Action::ChooseEffectOption(4)).unwrap();
             assert!(matches!(next(world), Decision::CastSpellOrPass { player, .. } if player == p));
             assert!(world.engine.pending_cast.is_none());
             assert_eq!(tapped(world, p) - before, 7);
@@ -413,7 +416,7 @@ fn genuine_paid_wave_subset_and_remaining_public_graveyard_order_restore_both_se
         choice.selected = vec![choice.prefix[0]];
         let frozen = bad.clone();
         assert!(validate_pending_effect_choice(&bad).is_err());
-        assert!(engine::step(
+        assert!(engine::issue_and_step_for_test(
             &mut bad,
             Action::ChooseEffectTarget(Target::Object(original[2]))
         )
@@ -459,7 +462,11 @@ fn genuine_paid_wave_aura_uses_preexisting_untargeted_host_and_unattachable_aura
                     matches!(d,Decision::ChooseEffectTargets{min_targets:1,max_targets:1,legal_targets,..}if legal_targets.contains(&Target::Object(host))&&!legal_targets.contains(&Target::Object(original[1])))
                 );
                 s = restore(&s);
-                engine::step(&mut s, Action::ChooseEffectTarget(Target::Object(host))).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut s,
+                    Action::ChooseEffectTarget(Target::Object(host)),
+                )
+                .unwrap();
                 s = restore(&s);
             }
             finish(&mut s, wave);
@@ -513,8 +520,8 @@ fn genuine_paid_wave_as_enters_and_season_replacements_finish_one_entry_batch_bo
             assert_eq!(s.objects.get(*o).zone, Zone::Library);
         }
         let mut replay = restore(&s);
-        engine::step(&mut s, Action::ChooseEffectOption(0)).unwrap();
-        engine::step(&mut replay, Action::ChooseEffectOption(0)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ChooseEffectOption(0)).unwrap();
+        engine::issue_and_step_for_test(&mut replay, Action::ChooseEffectOption(0)).unwrap();
         finish(&mut s, wave);
         finish(&mut replay, wave);
         assert_eq!(s, replay);
@@ -638,7 +645,7 @@ fn genuine_paid_wave_changed_pending_library_context_orphan_and_public_execution
                         .find(|e| matches!(e, event::CommittedEvent::GenesisWaveProgressV1 { .. }))
                         .unwrap()
                         .clone();
-                    bad.engine.event_history.push(old);
+                    bad.engine.event_history.push(old).defer_crossing_v1();
                 }
                 4 => {
                     if let Some(PendingEffectChoice::SelectTargets { legal, .. }) =
@@ -660,7 +667,9 @@ fn genuine_paid_wave_changed_pending_library_context_orphan_and_public_execution
                 }
             }
             let frozen = bad.clone();
-            assert!(engine::step(&mut bad, Action::FinishEffectSelection).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut bad, Action::FinishEffectSelection).is_err()
+            );
             assert_eq!(bad, frozen);
         }
         choose(&mut s, &[]);
@@ -702,7 +711,9 @@ fn independent_prepaid_wave_hidden_worlds_public_reveal_and_foreign_continuation
         let mut forged = restore(&a);
         forged.engine.pending_effect = foreign.engine.pending_effect.clone();
         let before = forged.clone();
-        assert!(engine::step(&mut forged, Action::FinishEffectSelection).is_err());
+        assert!(
+            engine::issue_and_step_for_test(&mut forged, Action::FinishEffectSelection).is_err()
+        );
         assert_eq!(forged, before);
         choose(&mut a, &ca);
         choose(&mut b, &cb);
@@ -755,18 +766,19 @@ fn genuine_paid_wave_counter_response_retains_x_source_and_never_reveals_both_se
         let counter = put(&mut s, p.opponent(), "Counterspell", Zone::Hand);
         let original = s.players[p.index()].library.clone();
         let wave = paid(&mut s, p, "Genesis Wave", Some(2), 5);
-        engine::step(&mut s, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::Pass).unwrap();
         priority(&mut s, p.opponent());
         let before = tapped(&s, p.opponent());
         assert!(
             matches!(next(&mut s),Decision::CastSpellOrPass{castable_spells,..}if castable_spells.contains(&counter))
         );
-        engine::step(&mut s, Action::CastSpell(counter)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(counter)).unwrap();
         let d = next(&mut s);
         assert!(
             matches!(d,Decision::ChooseTargets{legal_targets,..}if legal_targets.contains(&Target::Object(wave)))
         );
-        engine::step(&mut s, Action::ChooseTarget(Target::Object(wave))).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ChooseTarget(Target::Object(wave)))
+            .unwrap();
         assert!(matches!(next(&mut s),Decision::CastSpellOrPass{player,..}if player==p.opponent()));
         assert_eq!(tapped(&s, p.opponent()) - before, 2);
         assert_eq!(s.players[p.opponent().index()].mana_pool, [0; 6]);
@@ -878,7 +890,7 @@ fn genuine_paid_wave_terminal_requires_remainder_and_disposed_row_readonly_both_
                         departure: Some(Zone::Graveyard),
                     }
                 };
-                bad.engine.event_history.push(receipt);
+                bad.engine.event_history.push(receipt).defer_crossing_v1();
                 if variant != 0 {
                     bad.engine.pending_effect = None;
                 }
@@ -887,7 +899,7 @@ fn genuine_paid_wave_terminal_requires_remainder_and_disposed_row_readonly_both_
                 }
                 let frozen = bad.clone();
                 assert!(validate_state(&bad).is_err());
-                assert!(engine::step(&mut bad, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
                 assert_eq!(bad, frozen);
             }
             for keep_pending in [false, true] {
@@ -898,7 +910,7 @@ fn genuine_paid_wave_terminal_requires_remainder_and_disposed_row_readonly_both_
                 }
                 let frozen = bad.clone();
                 assert!(validate_state(&bad).is_err());
-                assert!(engine::step(&mut bad, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
                 assert_eq!(bad, frozen);
             }
             if x == 4 {
@@ -920,7 +932,7 @@ fn genuine_paid_wave_terminal_requires_remainder_and_disposed_row_readonly_both_
                 *input_history_index += 1;
                 let frozen = bad.clone();
                 assert!(validate_state(&bad).is_err());
-                assert!(engine::step(&mut bad, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
                 assert_eq!(bad, frozen);
             }
         }
@@ -947,7 +959,7 @@ fn genuine_paid_wave_native_copy_departure_record_stays_in_its_terminal_both_sea
         };
         *departure_start = at as u64;
         *departure_end = at as u64;
-        s.engine.event_history.insert(at, terminal);
+        s.engine.event_history.insert(at, terminal).unwrap();
     }
     for p in players() {
         let mut s = ready(
@@ -1018,19 +1030,27 @@ fn genuine_paid_wave_native_copy_departure_record_stays_in_its_terminal_both_sea
         let mut moved = s.clone();
         let record = moved.engine.event_history.remove(ceased);
         empty_segment(&mut moved, ceased);
-        moved.engine.event_history.insert(ceased + 1, record);
+        moved
+            .engine
+            .event_history
+            .insert(ceased + 1, record)
+            .unwrap();
         assert!(validate_state(&moved).is_err());
 
         // Changed to name the original's stack incarnation, in place.
         let mut changed = s.clone();
         changed.engine.event_history.remove(ceased);
-        changed.engine.event_history.insert(
-            ceased,
-            crate::event::CommittedEvent::SpellCopyCeasedV1 {
-                copy,
-                stack_item_id: original_id,
-            },
-        );
+        changed
+            .engine
+            .event_history
+            .insert(
+                ceased,
+                crate::event::CommittedEvent::SpellCopyCeasedV1 {
+                    copy,
+                    stack_item_id: original_id,
+                },
+            )
+            .unwrap();
         assert!(validate_state(&changed).is_err());
 
         // Removed, as a build before the record: the empty segment stands.

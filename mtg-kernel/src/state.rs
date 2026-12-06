@@ -7,6 +7,8 @@ use crate::card_def::TargetSpec;
 use crate::ids::{Arena, ObjectId, PlayerId, StackItemId};
 use crate::mana::ManaColor;
 use crate::reveal_meaning_v3::{RevealKnowledgeV3, RevealV3};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 
@@ -2627,7 +2629,7 @@ impl Eq for RestoredCastReceiptValidationV1 {}
 /// `legacy_randomization_bytes_are_sealed` below (a sealed golden byte/hash
 /// artifact predating this field) catches immediately.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "GameState")]
 pub struct GameState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_turn_v1: Option<crate::extra_turn_v1::ExtraTurnStateV1>,
@@ -2836,6 +2838,22 @@ pub struct GameState {
     /// `Decision::GameOver { winner: None }` for this state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mandatory_loop_draw_v1: Option<crate::mandatory_loop_v1::MandatoryLoopDrawV1>,
+}
+
+// Keep one generated wire layout. The Deserialize trait implementation also
+// hydrates the engine's transient decision sources from the decoded records.
+impl Serialize for GameState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        GameState::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for GameState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut state = GameState::deserialize(deserializer)?;
+        crate::engine::rebuild_pending_decision_owners_v1(&mut state);
+        Ok(state)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4018,6 +4036,11 @@ impl GameState {
         target: ObjectId,
         target_zone_change_count: u32,
     ) -> Result<(), ObjectId> {
+        // Attachment callers check the latched crossing separately from
+        // invalid attachment relations.
+        if crate::step_bound_v1::work_exceeded_v1(self) {
+            return Ok(());
+        }
         self.validate_attachment_relations()?;
         if source == target {
             return Err(source);
@@ -4077,6 +4100,9 @@ impl GameState {
             host_link,
         )
         .map_err(|_| source)?;
+        if crate::step_bound_v1::crossed_v1(self).is_err() {
+            return Ok(());
+        }
         if crate::doubling_season_v48::requires_successor(self) {
             crate::season_token_attachment_v48::record(
                 self,
@@ -5390,7 +5416,8 @@ mod tests {
             .event_history
             .push(crate::event::CommittedEvent::UpkeepBegan {
                 player: PlayerId::P0,
-            });
+            })
+            .defer_crossing_v1();
         let anchor = state.engine.event_history.len();
         state.reveal_library_top(PlayerId::P1, PlayerId::P0, 1);
         state.clear_library_knowledge(PlayerId::P0);

@@ -74,9 +74,10 @@ fn targets(state: &mut GameState) -> Decision {
     for _ in 0..32 {
         match next(state) {
             choice @ Decision::ChooseTargets { .. } => return choice,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             other => panic!("unexpected decision {other:?}"),
         }
@@ -92,12 +93,13 @@ fn settle(state: &mut GameState) {
             {
                 return
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::ChooseTargets {
                 can_finish: true, ..
-            } => engine::step(state, Action::FinishEffectSelection).unwrap(),
+            } => crate::issue_v1::step(state, Action::FinishEffectSelection).unwrap(),
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             other => panic!("unexpected decision {other:?}"),
         }
@@ -143,7 +145,7 @@ fn exact_metadata_colored_payment_and_lifelink_for_both_seats() {
         refuse(&mut state, Action::CastSpell(source));
         state.players[player.index()].mana_pool[5] = 3;
         state.players[player.index()].mana_pool[ManaColor::W.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(source)).unwrap();
         assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
         assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
         let mut replay = restored(&state);
@@ -157,7 +159,7 @@ fn exact_metadata_colored_payment_and_lifelink_for_both_seats() {
                 unreachable!();
             };
             assert!(legal_targets.is_empty() && can_finish);
-            engine::step(current, Action::FinishEffectSelection).unwrap();
+            crate::issue_v1::step(current, Action::FinishEffectSelection).unwrap();
             settle(current);
             assert_eq!(current.objects.get(source).zone, Zone::Battlefield);
         }
@@ -201,7 +203,8 @@ fn zero_one_or_two_distinct_other_controlled_creatures_and_partial_prefix_restor
                 refuse(&mut state, Action::ChooseTarget(Target::Object(excluded)));
             }
             if count > 0 {
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(first))).unwrap();
+                crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(first)))
+                    .unwrap();
                 let Decision::ChooseTargets {
                     remaining,
                     can_finish,
@@ -216,10 +219,11 @@ fn zero_one_or_two_distinct_other_controlled_creatures_and_partial_prefix_restor
             let mut replay = restored(&state);
             for current in [&mut state, &mut replay] {
                 if count == 2 {
-                    engine::step(current, Action::ChooseTarget(Target::Object(second))).unwrap();
+                    crate::issue_v1::step(current, Action::ChooseTarget(Target::Object(second)))
+                        .unwrap();
                     refuse(current, Action::ChooseTarget(Target::Object(first)));
                 } else {
-                    engine::step(current, Action::FinishEffectSelection).unwrap();
+                    crate::issue_v1::step(current, Action::FinishEffectSelection).unwrap();
                 }
                 settle(current);
                 assert_eq!(
@@ -258,8 +262,9 @@ fn each_target_rechecks_control_protection_and_incarnation_while_other_target_re
             let second = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
             let source = enter(&mut state, player);
             targets(&mut state);
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(first))).unwrap();
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(second))).unwrap();
+            crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(first))).unwrap();
+            crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(second)))
+                .unwrap();
             assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
             assert_eq!(state.stack.len(), 1);
             event::propose_and_commit(&mut state, ProposedEvent::zone_change(source, Zone::Exile));
@@ -344,8 +349,8 @@ fn returned_source_is_eligible_for_its_older_trigger_and_forged_original_self_is
             unreachable!();
         };
         assert_eq!(legal_targets, vec![self_target]);
-        engine::step(&mut state, Action::ChooseTarget(self_target)).unwrap();
-        engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseTarget(self_target)).unwrap();
+        crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
         let mut replay = restored(&state);
         for current in [&mut state, &mut replay] {
             settle(current);
@@ -366,16 +371,18 @@ fn actual_unblocked_combat_uses_printed_lifelink_for_both_seats() {
         enable_foundations_combat_v1(&mut state).unwrap();
         let source = put(&mut state, player, "Felidar Savior", Zone::Battlefield);
         state.step = Step::DeclareAttackers;
-        engine::step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
+        crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
         for _ in 0..32 {
             if state.players[player.opponent().index()].life < 20 {
                 break;
             }
             match next(&mut state) {
                 Decision::DeclareBlockers { .. } => {
-                    engine::step(&mut state, Action::DeclareBlockers(vec![])).unwrap()
+                    crate::issue_v1::step(&mut state, Action::DeclareBlockers(vec![])).unwrap()
                 }
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("unexpected combat decision {other:?}"),
             }
         }

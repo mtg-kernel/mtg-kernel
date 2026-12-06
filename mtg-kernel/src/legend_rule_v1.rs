@@ -273,6 +273,9 @@ pub(crate) fn answer(state: &mut GameState, keep: ObjectId) -> Result<(), String
 }
 
 pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>, String> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(None);
+    }
     let Some(pending) = state.pending_legend_rule_v1.as_ref() else {
         return Ok(None);
     };
@@ -283,6 +286,11 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
             candidates: group.objects.iter().map(|binding| binding.object).collect(),
         }));
     }
+    let source = pending
+        .kept
+        .last()
+        .expect("all legend groups answered")
+        .object;
     let mut graveyard = pending.pass.graveyard.clone();
     for (group, kept) in pending.pass.groups.iter().zip(&pending.kept) {
         graveyard.extend(
@@ -303,15 +311,28 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
             .collect::<Vec<_>>(),
         &[],
     );
+    if crate::engine::stop_crossed_at_v1(state, source) {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "legend departure batch");
     // The batch's departure observers need the held triggers before any
     // permanent moves. Graveyard-order replay retains this same pass.
-    event::propose_and_commit_batch(
-        state,
-        graveyard
-            .into_iter()
-            .map(|binding| ProposedEvent::zone_change(binding.object, Zone::Graveyard))
-            .collect(),
-    );
+    crate::step_bound_v1::with_processing_object_v1(state, source, |state| {
+        event::propose_and_commit_batch(
+            state,
+            graveyard
+                .into_iter()
+                .map(|binding| ProposedEvent::zone_change(binding.object, Zone::Graveyard))
+                .collect(),
+        );
+    });
+    // The batch may be the crossing: the pass stops there whatever it still
+    // holds (losses, ceasing tokens, triggers), and its record stays as it
+    // stood; the enclosing boundary returns the terminal.
+    if crate::engine::stop_crossed_at_v1(state, source) {
+        return Ok(None);
+    }
     let pending = state.pending_legend_rule_v1.take().unwrap();
     if crate::graveyard_order_v1::paused(state)
         || ((cfg!(feature = "eternal-fixtures") || crate::graveyard_order_v1::enabled(state))
@@ -319,11 +340,20 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
     {
         return Ok(None);
     }
+    if !pending.pass.losses.is_empty() && !crate::step_bound_v1::allow_natural_terminal_v1(state) {
+        return Ok(None);
+    }
     for player in pending.pass.losses {
         state.players[player.index()].has_lost = true;
     }
     for binding in pending.pass.ceasing {
-        event::cease_to_exist(state, binding.object);
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return Ok(None);
+        }
+        if let Err(crossed) = event::try_cease_to_exist(state, binding.object) {
+            crossed.settle_at(state, binding.object);
+            return Ok(None);
+        }
         #[cfg(feature = "eternal-fixtures")]
         if crate::full_text_v1::donor_refusal_at(
             state,
@@ -334,7 +364,15 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
             return Ok(None);
         }
     }
-    let triggers = trigger::collect_and_process_with_waiting(state, pending.waiting_triggers);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(None);
+    }
+    let triggers = crate::step_bound_v1::with_processing_object_v1(state, source, |state| {
+        trigger::collect_and_process_with_waiting(state, pending.waiting_triggers)
+    });
+    if crate::engine::stop_crossed_at_v1(state, source) {
+        return Ok(None);
+    }
     state.engine.pending_triggers.extend(triggers);
     Ok(None)
 }

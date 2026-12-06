@@ -484,15 +484,20 @@ pub(crate) fn citadel_cast(state: &GameState, source: ObjectId, player: PlayerId
 }
 
 /// Bolas's Citadel's life payment, made as the cast's other costs are
-/// paid.
-pub(crate) fn pay_citadel_life(state: &mut GameState, spell: ObjectId, player: PlayerId) {
+/// paid. A crossing in the payment is returned: the caller stops.
+pub(crate) fn pay_citadel_life(
+    state: &mut GameState,
+    spell: ObjectId,
+    player: PlayerId,
+) -> crate::step_bound_v1::ChargeV1 {
     if !citadel_cast(state, spell, player) {
-        return;
+        return Ok(());
     }
     let life = i32::from(crate::engine::object_mana_value(state, spell));
     if life > 0 {
-        event::propose_and_commit(state, ProposedEvent::life_payment(player, life));
+        event::try_propose_and_commit(state, ProposedEvent::life_payment(player, life))?;
     }
+    Ok(())
 }
 
 // ---- Yawgmoth's Will ----------------------------------------------------------------

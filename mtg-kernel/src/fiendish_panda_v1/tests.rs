@@ -2,6 +2,8 @@ use super::*;
 use crate::engine::{self, Action, Decision};
 use crate::event::{self, CommittedEvent};
 use crate::policy_observation_v6::tests::{put, ready_state_for};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[test]
 fn direct_panda_leaf_never_acquires_an_original_publication_owner() {
@@ -70,7 +72,8 @@ fn foreign_actual_gain_cannot_authorize_a_panda_root_or_an_orphan_collection_bot
                     .event_history
                     .push(CommittedEvent::FiendishPandaCaptureCollectedV1 {
                         capture_history_index: gain as u64,
-                    });
+                    })
+                    .defer_crossing_v1();
             } else {
                 state
                     .engine
@@ -79,7 +82,8 @@ fn foreign_actual_gain_cannot_authorize_a_panda_root_or_an_orphan_collection_bot
                         source: contract,
                         gain_history_index: gain as u64,
                         amount: 1,
-                    });
+                    })
+                    .defer_crossing_v1();
             }
             let before = serde_json::to_vec(&state).unwrap();
             assert!(validate_state(&state).is_err());
@@ -122,7 +126,7 @@ mod printed {
         assert!(validate_state(state).is_err());
         let mut rejected = state.clone();
         let bytes = serde_json::to_vec(&rejected).unwrap();
-        assert!(engine::step(&mut rejected, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut rejected, Action::Pass).is_err());
         assert_eq!(serde_json::to_vec(&rejected).unwrap(), bytes);
         assert!(matches!(
             engine::advance_until_decision(&mut rejected),
@@ -152,7 +156,7 @@ mod printed {
             let mut erased = state.clone();
             erased.engine.pending_triggers.clear();
             readonly_refusal(&erased);
-            engine::step(&mut state, Action::OrderTriggers(vec![0, 1])).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::OrderTriggers(vec![0, 1])).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
@@ -245,9 +249,74 @@ mod printed {
             assert!(execute(&mut state, &context, &effect).is_err());
             assert_eq!(serde_json::to_vec(&state).unwrap(), bytes);
             let input = state.engine.event_history.iter().find(|e| matches!(e, CommittedEvent::FiendishPandaJournalV1 { journal } if matches!(journal.as_ref(), custody::JournalV1::OperationInput { .. }))).unwrap().clone();
-            state.engine.event_history.push(input);
+            state.engine.event_history.push(input).defer_crossing_v1();
             readonly_refusal(&state);
         }
+    }
+
+    /// T17 row 19: the driver's Panda custody validation replays each
+    /// completed operation inside its own interval. Under a bound its first
+    /// replay charge crosses, and the call halts there with the bound halt and
+    /// the operation's own source (the Panda), not a refusal of the world or
+    /// a later charge's source.
+    #[test]
+    fn step_bound_panda_operation_replays_are_charged_to_the_interval_both_seats() {
+        use crate::engine::UnsupportedMechanic;
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(actor);
+            let source = panda(&mut state, actor);
+            event::propose_and_commit(&mut state, ProposedEvent::life_gain(actor, 5));
+            settle_stack(&mut state);
+            assert_eq!(state.objects.get(source).counters.plus1_plus1, 1);
+            let mut bounded = state.clone();
+            let halted = crate::step_bound_v1::with_bound_v1(0, || {
+                engine::advance_until_decision(&mut bounded)
+            });
+            assert_eq!(
+                halted,
+                Decision::Halted {
+                    mechanic: UnsupportedMechanic::StepBoundExceeded,
+                    source,
+                }
+            );
+            assert!(!matches!(
+                engine::advance_until_decision(&mut state),
+                Decision::Halted { .. }
+            ));
+        }
+    }
+
+    /// The crossing sweep from a world with a completed Panda operation:
+    /// every charge of each interval, the custody replays included, made the
+    /// crossing, ends that interval there, and no reconstruction runs outside
+    /// a metered frame.
+    #[test]
+    fn step_bound_every_charge_of_panda_custody_intervals_ends_at_the_crossing() {
+        use crate::step_bound_v1::{sweep_v1, unmetered_reconstructions_v1};
+        let mut swept = 0;
+        let mut late = Vec::new();
+        unmetered_reconstructions_v1::take();
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(actor);
+            panda(&mut state, actor);
+            event::propose_and_commit(&mut state, ProposedEvent::life_gain(actor, 5));
+            settle_stack(&mut state);
+            let (count, found) = sweep_v1::sweep(state, 8, u64::from(actor.0));
+            swept += count;
+            late.extend(found);
+        }
+        let unmetered = unmetered_reconstructions_v1::take();
+        assert!(swept > 20, "{swept}");
+        assert!(
+            late.is_empty(),
+            "{} intervals did not end at their crossing: {:?}",
+            late.len(),
+            late.iter().take(4).collect::<Vec<_>>()
+        );
+        assert!(
+            unmetered.is_empty(),
+            "unmetered reconstructions: {unmetered:?}"
+        );
     }
 
     fn death_publication(state: &mut GameState, source: ObjectId, target: ObjectId) {
@@ -256,7 +325,8 @@ mod printed {
             engine::advance_until_decision(state),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(state),
             Decision::CastSpellOrPass { .. }
@@ -419,9 +489,14 @@ mod printed {
                         pending: Box::new(pending),
                         input: capture,
                     }),
-                });
+                })
+                .defer_crossing_v1();
             readonly_refusal(&fabricated);
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
@@ -439,7 +514,8 @@ mod printed {
                         kind: custody::RemovalV1::NoLegalTarget,
                         input: publication,
                     }),
-                });
+                })
+                .defer_crossing_v1();
             state
                 .engine
                 .event_history
@@ -448,7 +524,8 @@ mod printed {
                         removal,
                         operation: None,
                     }),
-                });
+                })
+                .defer_crossing_v1();
             readonly_refusal(&state);
         }
     }
@@ -456,7 +533,9 @@ mod printed {
         for _ in 0..32 {
             match engine::advance_until_decision(state) {
                 Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 other => panic!("unexpected genuine root resolution decision {other:?}"),
             }
         }
@@ -538,10 +617,11 @@ mod printed {
                     ProposedEvent::zone_change(source, Zone::Graveyard),
                 );
                 match engine::advance_until_decision(&mut state) {
-                    Decision::ChooseTargets { .. } => {
-                        engine::step(&mut state, Action::ChooseTarget(Target::Object(recipient)))
-                            .unwrap()
-                    }
+                    Decision::ChooseTargets { .. } => engine::issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseTarget(Target::Object(recipient)),
+                    )
+                    .unwrap(),
                     Decision::CastSpellOrPass { .. } => {}
                     other => panic!("unexpected actual Panda death placement {other:?}"),
                 }
@@ -581,19 +661,20 @@ mod printed {
             crate::policy_observation_v6::tests::advance_to_next_main_for(&mut state, actor);
             state.players[actor.index()].mana_pool[ManaColor::W.pool_index()] = 1;
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 2;
-            engine::step(&mut state, Action::CastSpell(aura)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(aura)).unwrap();
             for _ in 0..24 {
                 if state.objects.get(exiled).zone == Zone::Exile {
                     break;
                 }
                 match engine::advance_until_decision(&mut state) {
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
-                    Decision::ChooseTargets { .. } => {
-                        engine::step(&mut state, Action::ChooseTarget(Target::Object(exiled)))
-                            .unwrap()
-                    }
+                    Decision::ChooseTargets { .. } => engine::issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseTarget(Target::Object(exiled)),
+                    )
+                    .unwrap(),
                     other => panic!("unexpected actual Banishing exile decision {other:?}"),
                 }
             }
@@ -635,7 +716,7 @@ mod printed {
                 Decision::CastSpellOrPass { player, castable_spells, .. }
                     if player == actor && castable_spells.contains(&season)
             ));
-            engine::step(&mut state, Action::CastSpell(season)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(season)).unwrap();
             settle_stack(&mut state);
             assert_eq!(state.objects.get(season).zone, Zone::Battlefield);
             assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
@@ -666,7 +747,7 @@ mod printed {
         state.players[actor.index()].mana_pool[ManaColor::W.pool_index()] = 1;
         state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 1;
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 2;
-        engine::step(state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
         assert!(
             matches!(engine::advance_until_decision(state), Decision::CastSpellOrPass { player, .. } if player == actor)
         );
@@ -678,7 +759,7 @@ mod printed {
                 engine::advance_until_decision(state),
                 Decision::CastSpellOrPass { .. }
             ));
-            engine::step(state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(state, Action::Pass).unwrap();
         }
         panic!("genuine paid Panda creature spell did not resolve");
     }

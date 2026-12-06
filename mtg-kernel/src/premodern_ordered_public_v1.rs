@@ -515,6 +515,19 @@ mod tests {
     use super::*;
     use crate::{event, policy_observation_v6::tests::put, state::Step};
 
+    /// The driver issues the hand-built world's graveyard order decision, so
+    /// the answer is admitted against it.
+    fn issue_order_decision(state: &mut GameState) {
+        let decision = engine::advance_until_decision(state);
+        assert!(
+            !matches!(
+                decision,
+                engine::Decision::Halted { .. } | engine::Decision::GameOver { .. }
+            ),
+            "{decision:?}"
+        );
+    }
+
     #[test]
     fn paired_hidden_worlds_preserve_public_order_and_both_native_presentations() {
         let surface = crate::surface_v2::HarnessSurfaceV2::new();
@@ -572,6 +585,9 @@ mod tests {
                 Some(&prompt),
                 observe_human_order(&a, owner).unwrap().as_ref()
             );
+            // An answer follows the driver's issued decision, as every caller
+            // of `choose_human_order` has it (round 9's admission).
+            issue_order_decision(&mut a);
             assert_eq!(
                 prompt.action_labels,
                 [
@@ -727,6 +743,8 @@ mod tests {
                 assert_eq!(numeric.ordered.order_choice.is_some(), viewer == owner);
             }
             let prompt = observe_human(&a, owner).unwrap().order_choice.unwrap();
+            issue_order_decision(&mut a);
+            issue_order_decision(&mut b);
             choose_human_order(&mut a, owner, &prompt, 1).unwrap();
             choose_human_order(&mut b, owner, &prompt, 1).unwrap();
             assert_eq!(a.players[owner.index()].graveyard, [second, first]);

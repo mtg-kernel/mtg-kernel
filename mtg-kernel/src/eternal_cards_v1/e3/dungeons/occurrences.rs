@@ -3,16 +3,17 @@
 use super::{leads_to, room_of, room_target_spec, ACERERAK};
 use crate::card_def::TargetSpec;
 use crate::effect::{EffectContinuation, EffectOp};
-use crate::eternal_cards_v1::owned_draws_v1::{record, JournalV1};
+use crate::eternal_cards_v1::owned_draws_v1::{record, try_record, JournalV1};
 use crate::eternal_cards_v1::EternalOpV1;
 use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
-use crate::ids::{PlayerId, StackItemId};
+use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::standard_cards_v1::StandardOpV1;
 use crate::state::{
     AbilitySourceContractV4, GameState, InitiativeTriggerBindingV1, InitiativeTriggerKindV1,
     StackItem, StackItemKind, UndercityRoomV1, Zone, UNDERCITY_DUNGEON_ID_V1,
 };
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, DeferCrossingV1 as _};
 use crate::trigger::PendingTrigger;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -122,6 +123,7 @@ pub(super) fn entered(
         state,
         JournalV1::DungeonRoomV1(RoomJournalV1::Entered(entry)),
     );
+    crate::step_bound_v1::crossed_native_v1(state)?;
     Ok(entered_at)
 }
 
@@ -167,7 +169,7 @@ pub(crate) fn enter_undercity(
             },
         };
         state.engine.event_log.push(event.clone());
-        state.engine.event_history.push(event);
+        state.engine.event_history.push(event).defer_crossing_v1();
     } else {
         crate::event::log_initiative_trigger(
             state,
@@ -176,6 +178,7 @@ pub(crate) fn enter_undercity(
             InitiativeTriggerKindV1::UndercityRoom(room),
         )?;
     }
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let marker = &mut state.players[player.index()].dungeon;
     marker.dungeon_id = Some(UNDERCITY_DUNGEON_ID_V1);
     marker.room_id = Some(room.stable_id());
@@ -567,29 +570,39 @@ fn bottommost(state: &GameState, player: PlayerId) -> Option<BottommostV1> {
     })
 }
 
-fn remove(state: &mut GameState, player: PlayerId, bottom: BottommostV1) {
+fn remove(
+    state: &mut GameState,
+    player: PlayerId,
+    bottom: BottommostV1,
+) -> Result<(), (BoundCrossedV1, ObjectId)> {
     let dungeon = bottom.dungeon();
     let entry = match bottom {
         BottommostV1::ForgottenRealms { entry, .. } => Some(entry),
         BottommostV1::Undercity { entry, .. } => entry,
     };
-    if let Some(entry) = entry {
+    let recorded = entry.map(|entry| {
         let colors = crate::eternal_legacy_e9a_v1::statics::painter_mask(state);
-        record(
-            state,
-            JournalV1::DungeonRoomV1(RoomJournalV1::Removed {
-                last_room: entry.entered_at,
-                occurrence: entry.occurrence,
-                colors,
-            }),
-        );
-    }
+        (entry, colors)
+    });
     let marker = &mut state.players[player.index()].dungeon;
     if let Err(index) = marker.completed_dungeons.binary_search(&dungeon) {
         marker.completed_dungeons.insert(index, dungeon);
     }
     marker.dungeon_id = None;
     marker.room_id = None;
+    // The receipt describes the removed dungeon even when its charge ends play.
+    if let Some((entry, colors)) = recorded {
+        try_record(
+            state,
+            JournalV1::DungeonRoomV1(RoomJournalV1::Removed {
+                last_room: entry.entered_at,
+                occurrence: entry.occurrence,
+                colors,
+            }),
+        )
+        .map_err(|crossed| (crossed, entry.source.source))?;
+    }
+    Ok(())
 }
 
 impl BottommostV1 {
@@ -727,8 +740,13 @@ impl BottommostV1 {
 /// Another venture removes a bottommost dungeon before starting the next one,
 /// even while room abilities from the old occurrence still wait.
 pub(crate) fn complete_bottommost(state: &mut GameState, player: PlayerId) {
+    if crossed_v1(state).is_err() {
+        return;
+    }
     if let Some(bottom) = bottommost(state, player) {
-        remove(state, player, bottom);
+        remove(state, player, bottom)
+            .map_err(|(crossed, _)| crossed)
+            .defer_crossing_v1();
     }
 }
 
@@ -777,13 +795,21 @@ pub(crate) fn undercity_requires_successor(state: &GameState) -> bool {
 /// 704.5t. Protect triggered rooms before placement as well as published rooms
 /// and a room whose resolution is suspended for a native choice.
 pub(crate) fn complete_ready(state: &mut GameState, protected: &[PendingTrigger]) -> bool {
+    if crossed_v1(state).is_err() {
+        return false;
+    }
     let mut changed = false;
     for player in [PlayerId::P0, PlayerId::P1] {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Dungeon removal loop");
         let Some(bottom) = bottommost(state, player) else {
             continue;
         };
         if !bottom.has_waiting_room(state, protected) {
-            remove(state, player, bottom);
+            if let Err((crossed, source)) = remove(state, player, bottom) {
+                crossed.settle_at(state, source);
+                return changed;
+            }
             changed = true;
         }
     }

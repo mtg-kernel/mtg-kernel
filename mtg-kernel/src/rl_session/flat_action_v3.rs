@@ -1489,8 +1489,8 @@ pub(crate) fn avenging_hunter_hidden_source_with_stack_historical_rows_state_v1(
     let bolt_target = put(&mut state, PlayerId::P1, "Myr Enforcer", Zone::Battlefield);
     let bolt = put(&mut state, PlayerId::P0, "Lightning Bolt", Zone::Hand);
     state.players[PlayerId::P0.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-    engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
-    engine::step(
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+    engine::issue_and_step_for_test(
         &mut state,
         Action::ChooseTarget(Target::Object(bolt_target)),
     )
@@ -1563,7 +1563,8 @@ pub(crate) fn goaded_attacker_fixture_state_v3(
 
     let (mut state, _hunter, goaded, ordinary) =
         avenging_hunter_undercity_arena_choose_targets_state_v1(goad_first);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(goaded))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(goaded)))
+        .unwrap();
     for _ in 0..48 {
         let decision = engine::advance_until_decision(&mut state);
         if !state.objects.get(goaded).v4.goaded_by.is_empty() {
@@ -1574,9 +1575,11 @@ pub(crate) fn goaded_attacker_fixture_state_v3(
             return (state, goaded, ordinary);
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             Decision::OrderTriggers { ref pending, .. } if pending.len() == 1 => {
-                engine::step(&mut state, Action::OrderTriggers(vec![0])).unwrap()
+                engine::issue_and_step_for_test(&mut state, Action::OrderTriggers(vec![0])).unwrap()
             }
             other => panic!("unexpected Arena goad fixture decision: {other:?}"),
         }
@@ -2083,10 +2086,12 @@ mod tests {
         state.players[0].library = library.iter().map(|&index| ids[index]).collect();
         state.players[0].library.extend(others);
         state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
-        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
         for _ in 0..16 {
             match engine::advance_until_decision(&mut state) {
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 Decision::ChooseEffectTargets { .. } => return state,
                 other => panic!("expected forest search, got {other:?}"),
             }

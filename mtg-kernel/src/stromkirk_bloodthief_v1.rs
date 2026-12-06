@@ -33,7 +33,7 @@ pub(crate) fn owns_definition(id: u16) -> bool {
     feature = "standard-magezero-fixtures"
 ))]
 pub(crate) fn record_begin(state: &mut GameState, beginning: usize) {
-    if !crate::life_loss_turn_v1::enabled() {
+    if crate::step_bound_v1::crossed_v1(state).is_err() || !crate::life_loss_turn_v1::enabled() {
         return;
     }
     let Some(CommittedEvent::BeginningEndStep { active_player, .. }) =
@@ -62,14 +62,18 @@ pub(crate) fn record_begin(state: &mut GameState, beginning: usize) {
         .collect();
     if !observers.is_empty() {
         let observers_index = state.engine.event_history.len();
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::StromkirkEndStepObserversV1 {
                 beginning_index: beginning as u64,
                 turn: state.turn_key_v1(),
                 observers,
-            });
+            })
+            .is_err()
+        {
+            return;
+        }
         crate::stromkirk_dispatch_v1::emit_captures(state, observers_index);
     }
 }

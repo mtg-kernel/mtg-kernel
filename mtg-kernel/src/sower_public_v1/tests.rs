@@ -1,5 +1,7 @@
 use super::*;
 use crate::policy_observation_v6::tests::put;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[test]
 fn ordinary_public_parts_and_hidden_identity_parity_keep_real_predecessor_fields() {
@@ -70,12 +72,13 @@ fn activated_target(actor: PlayerId, name: &str) -> (GameState, ObjectId, Object
     assert!(
         matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
     );
-    engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(recipient)))
+        .unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -91,7 +94,7 @@ fn activated_target(actor: PlayerId, name: &str) -> (GameState, ObjectId, Object
         if state.stack.is_empty() {
             break;
         }
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     }
     assert!(state.stack.is_empty());
     assert_eq!(
@@ -178,7 +181,7 @@ fn actual_registered_installation_current_control_departure_restore_and_cleanup(
                 matches!(decision, Decision::CastSpellOrPass { .. }),
                 "{decision:?}"
             );
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert_eq!(state.active_player, actor.opponent());
         assert!(crate::sower_restriction_capture_v1::active(&state)
@@ -297,7 +300,8 @@ fn missing_duplicate_coherent_capture_and_expired_reinsertion_refuse_readonly() 
         duplicate_targeted
             .engine
             .event_history
-            .insert(0, targeted[0].clone());
+            .insert(0, targeted[0].clone())
+            .defer_crossing_v1();
         cases.push(duplicate_targeted);
         let mut bad = state.clone();
         bad.engine.until_end_of_turn.clear();
@@ -308,7 +312,10 @@ fn missing_duplicate_coherent_capture_and_expired_reinsertion_refuse_readonly() 
             .retain(|event| !matches!(event, CommittedEvent::SowerRestrictionInstalledV1 { .. }));
         cases.push(bad);
         let mut bad = state.clone();
-        bad.engine.event_history.push(receipt.clone());
+        bad.engine
+            .event_history
+            .push(receipt.clone())
+            .defer_crossing_v1();
         cases.push(bad);
         let mut bad = state.clone();
         bad.engine.event_log.push(receipt.clone());
@@ -419,17 +426,21 @@ fn actual_witness_on_source_and_recipient_does_not_remove_resolved_rule() {
                     matches!(decision, Decision::CastSpellOrPass { .. }),
                     "{decision:?}"
                 );
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert!(
                 matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
             );
-            engine::step(&mut state, Action::CastSpell(aura)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(aura)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { .. }
             ));
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             for _ in 0..12 {
                 let decision = engine::advance_until_decision(&mut state);
                 assert!(
@@ -439,7 +450,7 @@ fn actual_witness_on_source_and_recipient_does_not_remove_resolved_rule() {
                 if state.stack.is_empty() {
                     break;
                 }
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert_eq!(state.objects.get(aura).zone, Zone::Battlefield);
             assert!(state.stack.is_empty());
@@ -476,7 +487,7 @@ fn genuine_paid_sower_and_frenzied_restrictions_partition_restore_and_refuse_for
         // Existing real attack/target/payment fixture. Printed permanents and
         // its initial floating red are support; no paid Goblin cast is claimed.
         let (mut state, _, recipient) = crate::frenzied_public_v1::tests::actual_payment(actor);
-        engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
         for _ in 0..16 {
             let decision = engine::advance_until_decision(&mut state);
             if state.engine.pending_effect.is_none()
@@ -489,7 +500,7 @@ fn genuine_paid_sower_and_frenzied_restrictions_partition_restore_and_refuse_for
                 matches!(decision, Decision::CastSpellOrPass { .. }),
                 "{decision:?}"
             );
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert_eq!(
             crate::effect::frenzied_goblin_resolution_v1::active(&state)
@@ -515,18 +526,22 @@ fn genuine_paid_sower_and_frenzied_restrictions_partition_restore_and_refuse_for
             put(&mut state, actor, "Forest", Zone::Battlefield),
         ];
         for land in [mountain, forests[0], forests[1]] {
-            engine::step(&mut state, Action::ActivateManaAbility(land)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land)).unwrap();
             assert!(state.objects.get(land).tapped);
             assert!(
                 matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
             );
         }
-        engine::step(&mut state, Action::ActivateAbility(sower, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(sower, 0)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
+        engine::issue_and_step_for_test(
+            &mut state,
+            Action::ChooseTarget(Target::Object(recipient)),
+        )
+        .unwrap();
         // Target selection precedes native activation finalization and payment.
         assert!(matches!(
             engine::advance_until_decision(&mut state),
@@ -550,7 +565,7 @@ fn genuine_paid_sower_and_frenzied_restrictions_partition_restore_and_refuse_for
                 matches!(decision, Decision::CastSpellOrPass { .. }),
                 "{decision:?}"
             );
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         let complete = crate::sower_restriction_capture_v1::complete_family(&state).unwrap();
         assert_eq!((complete.sower.len(), complete.frenzied.len()), (1, 1));
@@ -640,7 +655,7 @@ fn genuine_paid_sower_and_frenzied_restrictions_partition_restore_and_refuse_for
                 4 => {
                     let receipt = corrupt.engine.event_history.iter().find(|event| matches!(event,
                         CommittedEvent::SowerRestrictionInstalledV1 { .. })).unwrap().clone();
-                    corrupt.engine.event_history.push(receipt);
+                    corrupt.engine.event_history.push(receipt).defer_crossing_v1();
                 }
                 _ => {
                     // Both independent original targets remain genuine. Rewrite

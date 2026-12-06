@@ -253,14 +253,18 @@ pub(crate) fn untap(state: &mut GameState) -> Result<(), String> {
         .map(|g| g.index)
         .collect::<Vec<_>>();
     for installation in grants {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::StrongboxPermissionTurnStartedV1 {
                 installation,
                 turn,
                 holder,
-            });
+            })
+            .is_err()
+        {
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -289,7 +293,8 @@ pub(crate) fn cleanup(state: &mut GameState) -> Result<(), String> {
             turn,
             holder,
             installations: ids.clone(),
-        });
+        })
+        .map_err(BoundCrossedV1::into_native_v1)?;
     for installation in ids {
         state
             .engine
@@ -297,7 +302,8 @@ pub(crate) fn cleanup(state: &mut GameState) -> Result<(), String> {
             .push(CommittedEvent::StrongboxPermissionExpiredV1 {
                 installation,
                 cleanup,
-            });
+            })
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     Ok(())
 }

@@ -177,7 +177,7 @@ fn real_paid_cast_pending_and_finalized_stack_facts_follow_native_payment_both_s
             .authorized_printings
             .is_empty());
         mana(&mut s, actor, "Swamp", 3);
-        engine::step(&mut s, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(source)).unwrap();
         assert!(s.engine.pending_cast.is_some());
         let pending = roundtrip(&s, actor.opponent());
         assert_eq!(pending.casts.len(), 1);
@@ -211,7 +211,7 @@ fn paid_raid_food_response_and_sacrificed_original_activation_dynamic_amount_res
         assert_eq!(foods(&s, actor).len(), 1);
         assert_eq!(roundtrip(&s, actor).gained_this_turn[actor.index()], 1);
         mana(&mut s, actor, "Swamp", 3);
-        engine::step(&mut s, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ActivateAbility(source, 0)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut s),
             Decision::ChooseTargets { .. }
@@ -224,7 +224,11 @@ fn paid_raid_food_response_and_sacrificed_original_activation_dynamic_amount_res
         let bytes = serde_json::to_vec(&s).unwrap();
         let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
         for game in [&mut s, &mut restored] {
-            engine::step(game, Action::ChooseTarget(Target::Player(actor.opponent()))).unwrap();
+            engine::issue_and_step_for_test(
+                game,
+                Action::ChooseTarget(Target::Player(actor.opponent())),
+            )
+            .unwrap();
             engine::advance_until_decision(game);
             assert!(game.engine.pending_activation.is_none());
             assert_eq!(game.players[actor.index()].mana_pool, [0; 6]);
@@ -238,7 +242,7 @@ fn paid_raid_food_response_and_sacrificed_original_activation_dynamic_amount_res
             assert_eq!(a.original_controller_gained_this_turn_now, 1);
             let food = foods(game, actor)[0];
             mana(game, actor, "Swamp", 2);
-            engine::step(game, Action::ActivateAbility(food, 0)).unwrap();
+            engine::issue_and_step_for_test(game, Action::ActivateAbility(food, 0)).unwrap();
             engine::advance_until_decision(game);
             // Snack stays below the genuine Food response, retaining its original
             // actor and a dynamic total rather than freezing the one-life input.
@@ -246,9 +250,9 @@ fn paid_raid_food_response_and_sacrificed_original_activation_dynamic_amount_res
                 roundtrip(game, actor).activations[0].original_controller_gained_this_turn_now,
                 1
             );
-            engine::step(game, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(game, Action::Pass).unwrap();
             engine::advance_until_decision(game);
-            engine::step(game, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(game, Action::Pass).unwrap();
             engine::advance_until_decision(game);
             let after_food = roundtrip(game, actor);
             assert_eq!(after_food.gained_this_turn[actor.index()], 4);
@@ -375,7 +379,7 @@ fn genuine_two_paid_sources_held_apnap_order_and_no_raid_without_attack_both_sea
         let (mut s, source) = paid(actor);
         let other = put(&mut s, actor, "Midnight Snack", Zone::Hand);
         mana(&mut s, actor, "Swamp", 3);
-        engine::step(&mut s, Action::CastSpell(other)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(other)).unwrap();
         engine::advance_until_decision(&mut s);
         assert_eq!(s.players[actor.index()].mana_pool, [0; 6]);
         drain(&mut s);
@@ -406,7 +410,8 @@ fn genuine_two_paid_sources_held_apnap_order_and_no_raid_without_attack_both_sea
                     let bytes = serde_json::to_vec(&s).unwrap();
                     let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
                     for world in [&mut s, &mut restored] {
-                        engine::step(world, Action::OrderTriggers(vec![1, 0])).unwrap();
+                        engine::issue_and_step_for_test(world, Action::OrderTriggers(vec![1, 0]))
+                            .unwrap();
                         engine::advance_until_decision(world);
                         assert_eq!(roundtrip(world, actor).published_raid.len(), 2);
                         drain(world);
@@ -426,7 +431,7 @@ fn genuine_two_paid_sources_held_apnap_order_and_no_raid_without_attack_both_sea
                 }
                 other => panic!("actual Snack held window {other:?}"),
             };
-            engine::step(&mut s, action).unwrap();
+            engine::issue_and_step_for_test(&mut s, action).unwrap();
         }
         assert!(held);
     }
@@ -449,9 +454,10 @@ fn paid_witness_effective_suppression_uses_public_form_and_actual_gain_totals_re
         // Witness spell/target/payment is real; no Aura relation is injected.
         let witness = put(&mut s, actor, "Witness Protection", Zone::Hand);
         mana(&mut s, actor, "Island", 1);
-        engine::step(&mut s, Action::CastSpell(witness)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(witness)).unwrap();
         engine::advance_until_decision(&mut s);
-        engine::step(&mut s, Action::ChooseTarget(Target::Object(source))).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ChooseTarget(Target::Object(source)))
+            .unwrap();
         drain(&mut s);
         s.objects.get_mut(source).v4.face_down_v1 = None;
         let suppressed = roundtrip(&s, actor.opponent());

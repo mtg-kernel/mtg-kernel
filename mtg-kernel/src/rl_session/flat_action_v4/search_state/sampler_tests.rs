@@ -12,11 +12,13 @@ fn library_choice(card: &str) -> GameState {
         }
     }
     state.players[0].mana_pool[ManaColor::U.pool_index()] = 3;
-    engine::step(&mut state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
     for _ in 0..20 {
         match engine::advance_until_decision(&mut state) {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
-            Decision::ChooseTargets { .. } => engine::step(
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
+            Decision::ChooseTargets { .. } => engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(crate::state::Target::Player(PlayerId::P0)),
             )
@@ -66,16 +68,16 @@ fn historical_opponent_source(owner: PlayerId) -> (GameState, ObjectId) {
         state.players[owner.index()].mana_pool[color.pool_index()] = n;
     }
     state.players[other.index()].mana_pool[ManaColor::U.pool_index()] = 2;
-    engine::step(&mut state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ));
-    engine::step(&mut state, Action::Pass).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     engine::advance_until_decision(&mut state);
-    engine::step(&mut state, Action::CastSpell(counter)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(counter)).unwrap();
     engine::advance_until_decision(&mut state);
-    engine::step(
+    engine::issue_and_step_for_test(
         &mut state,
         Action::ChooseTarget(crate::state::Target::Object(source)),
     )
@@ -88,7 +90,7 @@ fn historical_opponent_source(owner: PlayerId) -> (GameState, ObjectId) {
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
         ));
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     }
     assert_eq!(state.stack.len(), 1);
     assert_eq!(state.objects.get(source).zone, Zone::Graveyard);

@@ -752,7 +752,11 @@ fn vintage_state(state: &mut GameState) -> &mut VintageStateV1 {
 
 pub(crate) fn finish_coveted_jewel_transfer(ctx: &ExecCtx, state: &mut GameState) {
     if let Some(jewel) = live_ability_source(ctx, state) {
-        crate::standard_cards_v1::gain_control(state, jewel, ctx.controller.opponent());
+        if crate::standard_cards_v1::try_gain_control(state, jewel, ctx.controller.opponent())
+            .is_err()
+        {
+            return;
+        }
         crate::engine::attempt_untap(state, jewel);
     }
 }
@@ -798,7 +802,9 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         VintageOpV1::BindCounterCastSpellV1 => halt(state, ctx.source),
         VintageOpV1::CounterCastSpellV1 { spell } => {
-            if crate::engine::counter_stack_item_by_id(state, *spell).is_err() {
+            if let Err(crate::step_bound_v1::StopV1::Refused(_)) =
+                crate::engine::counter_stack_item_by_id(state, *spell)
+            {
                 halt(state, ctx.source);
             }
         }
@@ -942,8 +948,12 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let Some(object) = legal_object_target(ctx, state) else {
                 return;
             };
-            if event::add_plus_one_counters(state, object, ctx.controller, 3).is_err() {
-                halt(state, ctx.source);
+            if let Err(stop) = event::try_add_plus_one_counters(state, object, ctx.controller, 3) {
+                if let Err(crossed) = stop.into_crossing_v1() {
+                    crossed.settle_at(state, ctx.source);
+                } else {
+                    halt(state, ctx.source);
+                }
                 return;
             }
             if !crate::engine::object_has_type(state, object, CardType::Creature) {
@@ -979,7 +989,10 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 None => grants.push((link, *level, timestamp)),
             }
         }
-        VintageOpV1::EnterIfStillOnStackV1 => enter_battlefield(ctx, state),
+        // A crossing entry stays latched; nothing follows it here.
+        VintageOpV1::EnterIfStillOnStackV1 => {
+            let _ = enter_battlefield(ctx, state);
+        }
         VintageOpV1::LookAtOpponentHandV1 => {
             let viewer = ctx.controller;
             let opponent = viewer.opponent();
@@ -995,7 +1008,10 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
         VintageOpV1::EnterNamingV1 { named } => {
-            enter_battlefield(ctx, state);
+            // A crossing entry ends the program: no naming record follows.
+            if enter_battlefield(ctx, state).is_err() {
+                return;
+            }
             let Some(live) = state.objects.try_get(ctx.source) else {
                 return;
             };
@@ -1040,7 +1056,9 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     crate::engine::pay_plan(state, player, &plan);
                 }
                 None => {
-                    if crate::engine::counter_stack_item_by_id(state, *spell).is_err() {
+                    if let Err(crate::step_bound_v1::StopV1::Refused(_)) =
+                        crate::engine::counter_stack_item_by_id(state, *spell)
+                    {
                         halt(state, ctx.source);
                     }
                 }
@@ -1068,21 +1086,22 @@ fn live_link(state: &GameState, object: ObjectId) -> ObjectLinkV4 {
 
 /// The resolving permanent spell enters the battlefield, if it is still on
 /// the stack.
-fn enter_battlefield(ctx: &ExecCtx, state: &mut GameState) {
+fn enter_battlefield(ctx: &ExecCtx, state: &mut GameState) -> crate::step_bound_v1::ChargeV1 {
     if state
         .objects
         .try_get(ctx.source)
         .is_some_and(|live| live.zone == Zone::Stack)
     {
-        crate::effect::execute(
+        crate::effect::try_execute_v1(
             &EffectOp::MoveObject {
                 object: crate::effect::ObjectRef::ThisSource,
                 to_zone: Zone::Battlefield,
             },
             ctx,
             state,
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Phyrexian Metamorph: "You may have this creature enter as a copy of any
@@ -1112,7 +1131,8 @@ pub(crate) fn enter_as_copy(
                 halt(state, ctx.source);
                 return;
             }
-            enter_battlefield(ctx, state);
+            // A crossing entry stays latched; nothing follows it here.
+            let _ = enter_battlefield(ctx, state);
             return;
         }
         Ok(None) => {}
@@ -1124,7 +1144,10 @@ pub(crate) fn enter_as_copy(
     // The colors of mana spent to cast the Metamorph, read while it is still
     // the spell (0 when it was not cast), for a copied sunburst.
     let colors_spent = crate::eternal_lurrus_v1::colors_spent_on(state, ctx.source);
-    enter_battlefield(ctx, state);
+    // A crossing entry ends the program: no copy record follows.
+    if enter_battlefield(ctx, state).is_err() {
+        return;
+    }
     let host = ctx.source;
     if state.objects.get(host).zone != Zone::Battlefield {
         return;
@@ -1955,8 +1978,17 @@ pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Vec<PendingTrigger> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
     let mut triggers = opening_hand_triggers(state, events);
-    triggers.extend(first_spell_triggers(state, events));
+    let first_spells = first_spell_triggers(state, events);
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Vintage cast observer tail");
+    triggers.extend(first_spells);
     triggers.extend(emblem_triggers(state, events));
     let Some(eternal) = state.eternal_v1.as_mut() else {
         return triggers;
@@ -2055,7 +2087,9 @@ fn first_spell_triggers(state: &mut GameState, events: &[CommittedEvent]) -> Vec
             continue;
         }
         if crate::eternal_opening_v1::record_first_spell_processed(state, caster, *spell).is_err() {
-            halt(state, *spell);
+            if !crate::step_bound_v1::work_exceeded_v1(state) {
+                halt(state, *spell);
+            }
             return Vec::new();
         }
         let vintage = vintage_state(state);

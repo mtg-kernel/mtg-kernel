@@ -560,7 +560,7 @@ fn original_observer_controller_survives_real_control_response_and_coherent_rewr
                             })
                             .unwrap()
                             .clone();
-                        bad.engine.event_history.push(row);
+                        let _ = bad.engine.event_history.push(row);
                     }
                     _ => {
                         let row = bad
@@ -670,31 +670,34 @@ fn mandatory_capture_survives_erased_pending_and_published_rows_or_fabricated_co
                     0 => {}
                     1 => {
                         let operation = bad.engine.event_history.len() as u64;
-                        bad.engine.event_history.push(
+                        let _ = bad.engine.event_history.push(
                             serde_json::from_value(serde_json::json!({
                                 "StromkirkOperationV2": {"capture_history_index":capture,
                                     "removal_history_index":capture, "outcome":"Countered"}
                             }))
                             .unwrap(),
                         );
-                        bad.engine
-                            .event_history
-                            .push(CommittedEvent::StromkirkCompletedV2 {
-                                capture_history_index: capture,
-                                operation_history_index: operation,
-                            });
+                        let _ =
+                            bad.engine
+                                .event_history
+                                .push(CommittedEvent::StromkirkCompletedV2 {
+                                    capture_history_index: capture,
+                                    operation_history_index: operation,
+                                });
                     }
                     2 => bad
                         .engine
                         .event_history
                         .retain(|e| !matches!(e, CommittedEvent::StromkirkCollectedV2 { .. })),
-                    _ => bad
-                        .engine
-                        .event_history
-                        .push(CommittedEvent::StromkirkCompletedV2 {
-                            capture_history_index: capture,
-                            operation_history_index: capture,
-                        }),
+                    _ => {
+                        let _ =
+                            bad.engine
+                                .event_history
+                                .push(CommittedEvent::StromkirkCompletedV2 {
+                                    capture_history_index: capture,
+                                    operation_history_index: capture,
+                                });
+                    }
                 }
                 refuses_corruption_readonly(&bad);
                 assert_eq!(bad.objects.get(source).counters.plus1_plus1, 0);
@@ -747,7 +750,7 @@ fn completed_real_counter_resolution_cannot_replay_saved_finalized_row_or_lose_o
                         .find(|e| matches!(e, CommittedEvent::StromkirkCompletedV2 { .. }))
                         .unwrap()
                         .clone();
-                    bad.engine.event_history.push(closed);
+                    let _ = bad.engine.event_history.push(closed);
                 }
             }
             refuses_corruption_readonly(&bad);
