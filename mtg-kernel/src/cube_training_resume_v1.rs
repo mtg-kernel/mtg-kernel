@@ -1,9 +1,9 @@
 use super::{
-    check_sampled_commit, check_stop_ledger, damaged, index_from_update_path, invalid, json_bytes,
-    proof_mismatch, proof_unneeded, publish_bytes, publish_fresh_bytes, published_update_indices,
-    read_commit, read_json, record_process_death, replace_bytes, run_samples_pilot_path,
-    sha256_hex, stop_paths, sync_directory, update_directories, update_name, HostLossPolicy,
-    RunConfig, StopRecord, TrainingDriverError,
+    check_sampled_commit, check_stop_ledger, damaged, external_io, index_from_update_path, invalid,
+    json_bytes, proof_mismatch, proof_unneeded, publish_bytes, publish_fresh_bytes,
+    published_update_indices, read_commit, read_json, record_process_death, replace_bytes,
+    run_samples_pilot_path, sha256_hex, stop_paths, sync_directory, update_directories,
+    update_name, HostLossPolicy, RunConfig, StopRecord, TrainingDriverError,
 };
 #[path = "cube_training_manifest_v1.rs"]
 mod manifest;
@@ -90,7 +90,8 @@ impl ResumeAuthorization {
         } else {
             RecordsManifest::Shakedown
         };
-        let manifest = fs::read(&self.manifest)?;
+        // Refinement 8 (origin): the resume manifest is an admitted input.
+        let manifest = fs::read(&self.manifest).map_err(external_io)?;
         let digest = sha256_hex(&manifest);
         if digest != self.manifest_sha256 {
             return Err(proof_mismatch(

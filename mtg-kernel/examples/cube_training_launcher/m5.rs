@@ -473,7 +473,7 @@ fn census(
                     .map_err(|error| TrainingDriverError::Invalid(error.to_string()))
             },
         )
-        .map_err(|error| evidence_io("the census baseline", error.into()))?;
+        .map_err(|error| external("the census baseline", error.into()))?;
     Ok((baseline.pin.clone(), evidence))
 }
 
@@ -488,7 +488,7 @@ fn p1(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<(PilotPin, String)> {
         .ok_or("M5 needs P1's D9PilotConfig")?;
     let bytes = file
         .read()
-        .map_err(|error| evidence_io("P1's D9PilotConfig", error))?;
+        .map_err(|error| external("P1's D9PilotConfig", error))?;
     refuse_host_bytes("P1's D9PilotConfig", &bytes, &admitted.machine_host)?;
     let digest = m5_pilot_config_sha256(&bytes, &pin)?;
     if entry["config_sha256"] != digest.as_str() {
@@ -709,7 +709,7 @@ pub(super) fn recovery_advice(
             "have the lead resolve the store error, then rerun {requested}; nothing is cleared"
         ),
         (Recovery::RestoreInput, _) => format!(
-            "have the lead restore read access to the named input, then rerun {requested}; nothing is cleared"
+            "have the lead restore or fix the named input or tool, then rerun {requested}; nothing is cleared"
         ),
         (Recovery::DropProof, _) => format!(
             "rerun {requested} without the resume entry; nothing is cleared"
@@ -1167,8 +1167,11 @@ pub(super) struct SharedPins {
 
 impl SharedPins {
     pub(super) fn read(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Self> {
-        let (pin, pilot_config_sha256) = p1(inputs, admitted)?;
-        let (baseline, evidence) = census(inputs, admitted)?;
+        // Refinement 8 (origin): every failure of these admitted inputs.
+        let (pin, pilot_config_sha256) =
+            p1(inputs, admitted).map_err(|error| external("P1's D9PilotConfig", error))?;
+        let (baseline, evidence) =
+            census(inputs, admitted).map_err(|error| external("the census baseline", error))?;
         Ok(Self {
             pin,
             pilot_config_sha256,
@@ -1178,39 +1181,41 @@ impl SharedPins {
     }
 }
 
-/// Round 23 (audit #8): an input (evidence, not the lineage store) that could
-/// not be read. `execute` turns it into a typed refusal that names the input
-/// and clears nothing.
+/// Refinement 8 (origin): a failure whose origin is outside the lineage store,
+/// an admitted input (the M5 inputs and their admission, the manifest and its
+/// entries, P1's config, the census files, an archived checkpoint). The
+/// classifier gives it restore-or-fix advice, which clears nothing.
 #[derive(Debug)]
-pub(super) struct EvidenceUnavailable {
+pub(super) struct ExternalInput {
     pub(super) input: String,
     pub(super) detail: String,
 }
 
-impl std::fmt::Display for EvidenceUnavailable {
+impl std::fmt::Display for ExternalInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} could not be read ({})", self.input, self.detail)
+        write!(f, "{} could not be used ({})", self.input, self.detail)
     }
 }
 
-impl std::error::Error for EvidenceUnavailable {}
+impl std::error::Error for ExternalInput {}
 
-/// An I/O failure reading the evidence `input` becomes `EvidenceUnavailable`;
-/// any other error passes through.
-fn evidence_io(input: &str, error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
-    let detail = match error.downcast_ref::<TrainingDriverError>() {
-        Some(TrainingDriverError::Io(message)) => Some(message.clone()),
-        _ => error
-            .downcast_ref::<std::io::Error>()
-            .map(|io| io.to_string()),
-    };
-    match detail {
-        Some(detail) => Box::new(EvidenceUnavailable {
-            input: input.to_owned(),
-            detail,
-        }),
-        None => error,
+/// Tags any failure loading the admitted input `input` with the external
+/// origin (shared loaders take the origin from their caller). Typed refusals
+/// pass through unchanged.
+pub(super) fn external(
+    input: &str,
+    error: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    if error.is::<InterruptedPreparation>()
+        || error.is::<UnsafeHostName>()
+        || error.is::<ExternalInput>()
+    {
+        return error;
     }
+    Box::new(ExternalInput {
+        input: input.to_owned(),
+        detail: error.to_string(),
+    })
 }
 
 /// One phase configuration from fresh reads of the shared pins (tests; the
@@ -1319,7 +1324,7 @@ fn archived_checkpoint(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Opti
     };
     let bytes = file
         .read()
-        .map_err(|error| evidence_io("the archived initial checkpoint", error))?;
+        .map_err(|error| external("the archived initial checkpoint", error))?;
     refuse_host_bytes(
         "the archived initial checkpoint",
         &bytes,
@@ -1337,16 +1342,29 @@ pub(super) fn launch(
     pilots: &dyn PilotProvider,
     output: impl FnMut(Value) -> ResultBox<()>,
 ) -> ResultBox<bool> {
-    let inputs: M5Inputs = strict_json(&fs::read(&args.inputs)?)?;
     match args.mode {
-        Mode::Smoke => smoke(args, &inputs, admit(&inputs)?, pilots, output),
+        Mode::Smoke => {
+            let inputs: M5Inputs = strict_json(&fs::read(&args.inputs)?)?;
+            smoke(args, &inputs, admit(&inputs)?, pilots, output)
+        }
         Mode::M5 => {
-            // Round 23 (audit #6): the requested lineage's binding is checked
-            // under its lock before admission's host-dependent scans, so another
-            // host is refused as a host change naming the bound host.
-            let lock = lock_and_check_binding(args)?;
-            let admitted = admit(&inputs)?;
-            execute_locked(args, &inputs, admitted, lock, pilots, output)
+            let result = (|| -> ResultBox<bool> {
+                // Refinement 8 (origin): the inputs file and admission are
+                // external; their failures never get clearing advice.
+                let inputs: M5Inputs = fs::read(&args.inputs)
+                    .map_err(Into::into)
+                    .and_then(|bytes| strict_json(&bytes))
+                    .map_err(|error| external("the M5 inputs file", error))?;
+                // Round 23 (audit #6): the requested lineage's binding is checked
+                // under its lock before admission's host-dependent scans, so
+                // another host is refused as a host change naming the bound host.
+                let lock = lock_and_check_binding(args)?;
+                let admitted =
+                    admit(&inputs).map_err(|error| external("the M5 admitted inputs", error))?;
+                execute_locked(args, &inputs, admitted, lock, pilots, output)
+            })();
+            // Every refusal goes through the classifier.
+            result.map_err(|error| classify(args, machine_host().ok().as_deref(), error))
         }
         Mode::D8 => Err("the D8 launcher takes D8 inputs".into()),
     }
@@ -1486,49 +1504,54 @@ fn execute_locked(
 ) -> ResultBox<bool> {
     let result = plan(args, inputs, &admitted, lock)
         .and_then(|plan| apply(plan, args, inputs, &admitted, pilots, output));
-    // Refinements 7 and 8: a store I/O error names the lineage and the
-    // recovery. Store reads are typed at their sites (`store_read`) as the
-    // driver's Io; other errors, such as a failed receipt write, pass through.
-    result.map_err(|error| {
-        // Round 23 (audit #8): unreadable evidence names its input and
-        // clears nothing.
-        if let Some(evidence) = error.downcast_ref::<EvidenceUnavailable>() {
-            return refused(
-                &args.run,
-                &args.run,
-                None,
-                &format!(
-                    "could not read its input {} ({})",
-                    evidence.input, evidence.detail
-                ),
-                Recovery::RestoreInput,
-                observe_binding(
-                    &args.root,
-                    m5_run_phase(&args.run).map_or(1, |(_, lineage)| lineage),
-                    &admitted.machine_host,
-                ),
-            );
-        }
-        // Refinement 8, "classify by type, with a safe default": every driver
-        // error is classified by its variant, never its text. Damage gets the
-        // phase's damage advice; a proof mismatch asks for the matching entry or
-        // none; every other driver error gets the default row, which clears
-        // nothing. Errors that are not the driver's pass through.
-        let Some(driver_error) = error.downcast_ref::<TrainingDriverError>() else {
-            return error;
-        };
-        let damage_kind = if args.prepare {
-            Recovery::LeadClears
-        } else {
-            Recovery::SignedResume
-        };
-        let (state, kind) = match driver_error {
+    result.map_err(|error| classify(args, Some(admitted.machine_host.as_str()), error))
+}
+
+/// Refinement 8, the classifier, through which every M5 refusal passes. By
+/// type and origin, never by message text:
+/// - typed refusals (`InterruptedPreparation`, `UnsafeHostName`) pass through;
+/// - an external origin (`ExternalInput`, the driver's `External`) gets
+///   restore-or-fix advice, which clears nothing;
+/// - the lineage store's damage or I/O gets the phase's damage advice, the only
+///   rows that may clear anything;
+/// - a proof mismatch asks for the matching entry, an unneeded proof for none;
+/// - everything else, any untyped error included, gets the default row, which
+///   names it and clears nothing.
+pub(super) fn classify(
+    args: &Args,
+    machine: Option<&str>,
+    error: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    if error.is::<InterruptedPreparation>() || error.is::<UnsafeHostName>() {
+        return error;
+    }
+    let lineage = m5_run_phase(&args.run).map_or(1, |(_, lineage)| lineage);
+    let binding = match machine {
+        Some(machine) => observe_binding(&args.root, lineage, machine),
+        None => Binding::Unknown,
+    };
+    let damage_kind = if args.prepare {
+        Recovery::LeadClears
+    } else {
+        Recovery::SignedResume
+    };
+    let (state, kind) = if let Some(input) = error.downcast_ref::<ExternalInput>() {
+        (
+            format!("could not use its input {} ({})", input.input, input.detail),
+            Recovery::RestoreInput,
+        )
+    } else if let Some(driver_error) = error.downcast_ref::<TrainingDriverError>() {
+        match driver_error {
             TrainingDriverError::Io(message) => (
                 format!(
                     "hit a store I/O error on {} ({message})",
-                    admitted.machine_host
+                    machine.unwrap_or("this machine")
                 ),
                 damage_kind,
+            ),
+            TrainingDriverError::External(message) => (
+                format!("hit an external failure ({message})"),
+                Recovery::RestoreInput,
             ),
             TrainingDriverError::ResumeAuthorizationRequired => (
                 "was interrupted (its runner marker remains)".to_owned(),
@@ -1547,20 +1570,11 @@ fn execute_locked(
                 Recovery::DropProof,
             ),
             other => (format!("failed ({other})"), Recovery::Inspect),
-        };
-        refused(
-            &args.run,
-            &args.run,
-            None,
-            &state,
-            kind,
-            observe_binding(
-                &args.root,
-                m5_run_phase(&args.run).map_or(1, |(_, lineage)| lineage),
-                &admitted.machine_host,
-            ),
-        )
-    })
+        }
+    } else {
+        (format!("failed ({error})"), Recovery::Inspect)
+    };
+    refused(&args.run, &args.run, None, &state, kind, binding)
 }
 
 /// A store read on an M5 path: a failure is the driver's typed store I/O error,
@@ -1711,7 +1725,10 @@ fn plan(
         SeedPart::Str(&genesis),
         SeedPart::Int(0),
     ])?;
-    let archived = archived_checkpoint(inputs, admitted)?;
+    // Refinement 8 (origin): every failure of the archived checkpoint, an
+    // admitted input, is external (the shared loader takes its caller's origin).
+    let archived = archived_checkpoint(inputs, admitted)
+        .map_err(|error| external("the archived initial checkpoint", error))?;
     let rows = &admitted.tables.rows;
     let expected_initial = match &archived {
         None => {

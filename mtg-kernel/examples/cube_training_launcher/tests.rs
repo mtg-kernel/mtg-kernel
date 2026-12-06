@@ -3502,7 +3502,7 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
     let drop_proof =
         |run: &str| format!("rerun {run} without the resume entry; nothing is cleared");
     let restore = |run: &str| {
-        format!("have the lead restore read access to the named input, then rerun {run}; nothing is cleared")
+        format!("have the lead restore or fix the named input or tool, then rerun {run}; nothing is cleared")
     };
     let change = |host: &str| {
         format!("the lineage's authorized host is {host}; PR2 refuses any host change")
@@ -4250,19 +4250,13 @@ fn m5_a_wrong_batch_resume_entry_asks_for_the_matching_entry() {
 
 #[test]
 fn m5_an_unclassified_driver_error_gets_the_default_row() {
-    // Refinement 8, safe default: a driver error of no damage or proof type
-    // (here P1's D9PilotConfig is not canonical compact JSON) names the error,
-    // the phase and the binding, and clears nothing.
+    // Refinement 8, safe default: an error of no typed kind or origin (here the
+    // plan's wrong-prefix refusal) names the error, the phase and the binding,
+    // and clears nothing.
     let root = Scratch::new();
     let (args, mut spec) = m5_fixture(&root.0);
     m5_set_host(Some("host-a"));
-    let path = PathBuf::from(spec["pilot_config"]["path"].as_str().unwrap());
-    let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    spec["pilot_config"] = write_pin(
-        &root.0,
-        "p1-config-pretty.json",
-        &serde_json::to_vec_pretty(&value).unwrap(),
-    );
+    spec["manifest_prefix_sha256"] = json!("0".repeat(64));
     let error = m5_launch(&args, &spec).unwrap_err();
     let message = error.to_string();
     assert_eq!(
@@ -4270,8 +4264,154 @@ fn m5_an_unclassified_driver_error_gets_the_default_row() {
         m5::Recovery::Inspect,
         "{message}"
     );
-    assert!(message.contains("not canonical compact JSON"), "{message}");
+    assert!(message.contains("exact manifest prefix"), "{message}");
     assert!(message.contains("phase B1 b1, binding absent"), "{message}");
+    assert!(message.contains("nothing is cleared"), "{message}");
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_only_lineage_store_origins_get_clearing_advice() {
+    // Refinement 8, origin: for every phase and launch kind, external failures
+    // (an admitted input, an external tool, an untyped error) get advice that
+    // clears nothing; only the lineage store's damage or I/O may clear.
+    let root = Scratch::new();
+    for (stage, run) in [
+        ("m5-prepare", "b1"),
+        ("m5-run", "b1"),
+        ("m5-prepare", "k1"),
+        ("m5-run", "k1"),
+    ] {
+        let args = m5_args(&root.0, stage, run);
+        let advice = |error: Box<dyn std::error::Error>| {
+            m5::classify(&args, Some("host-a"), error).to_string()
+        };
+        let external: Vec<Box<dyn std::error::Error>> = vec![
+            m5::external("an admitted input", "unreadable".into()),
+            Box::new(TrainingDriverError::External(
+                "git: program not found".into(),
+            )),
+            "an untyped refusal".into(),
+            Box::new(TrainingDriverError::Invalid(
+                "an untyped driver error".into(),
+            )),
+        ];
+        for error in external {
+            let text = advice(error);
+            assert!(text.contains("nothing is cleared"), "{stage} {run}: {text}");
+            assert!(
+                !text.contains("have the lead clear"),
+                "{stage} {run}: {text}"
+            );
+        }
+        for error in [
+            TrainingDriverError::Damaged("torn".into()),
+            TrainingDriverError::Io("unreadable".into()),
+        ] {
+            let text = advice(Box::new(error));
+            if stage == "m5-prepare" && run == "b1" {
+                assert!(text.contains("clear b1 and B1's host records"), "{text}");
+            }
+            assert!(
+                !text.contains("nothing is cleared"),
+                "{stage} {run}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn m5_a_malformed_archived_checkpoint_is_an_external_input() {
+    // Round 25 finding 1: a restart's archived checkpoint missing a required
+    // field is an admitted input, not lineage-store damage: preparing b2 gets
+    // restore-or-fix advice and clears nothing.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let note = write_pin(
+        &root.0,
+        "entry-6.note.md",
+        b"Research lead, fixture restart\n",
+    );
+    let archive = write_pin(&root.0, "archive.json", br#"{"schema":"incomplete"}"#);
+    let mut manifest = m5_manifest(&spec, json!({}), &state);
+    append_entry(
+        &mut manifest,
+        6,
+        "restart",
+        json!({"lineage":2,"signature_line":"Research lead, fixture restart",
+            "note_path":"entry-6.note.md","note_sha256":note["sha256"],
+            "initial_state_sha256":state,"initial_checkpoint_sha256":archive["sha256"]}),
+    );
+    let mut restart = spec.clone();
+    m5_use_manifest(&root.0, &mut restart, &manifest);
+    restart["initial_checkpoint"] = archive;
+    let error = m5_launch(&m5_args(&root.0, "m5-prepare", "b2"), &restart).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::RestoreInput,
+        "{message}"
+    );
+    assert!(
+        message.contains("the archived initial checkpoint"),
+        "{message}"
+    );
+    assert!(message.contains("nothing is cleared"), "{message}");
+    assert!(!message.contains("have the lead clear"), "{message}");
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_a_git_failure_is_external() {
+    // Round 25 finding 2: git failing to start during proof verification is
+    // the driver's External origin (it displays as I/O, so D8 is unchanged)
+    // and gets restore-or-fix advice, never the store's clearing advice.
+    let root = Scratch::new();
+    let args = m5_args(&root.0, "m5-run", "b1");
+    let error = m5::classify(
+        &args,
+        Some("host-a"),
+        Box::new(TrainingDriverError::External(
+            "git: program not found".into(),
+        )),
+    );
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::RestoreInput,
+        "{message}"
+    );
+    assert!(message.contains("nothing is cleared"), "{message}");
+    assert_eq!(
+        TrainingDriverError::External("x".into()).to_string(),
+        TrainingDriverError::Io("x".into()).to_string()
+    );
+}
+
+#[test]
+fn m5_an_unknown_file_role_is_an_external_admission_failure() {
+    // Round 25 finding 3: a manifest entry pinning an unknown file role fails
+    // admission; the refusal still goes through the classifier and gets
+    // restore-or-fix advice for the admitted inputs, clearing nothing.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let manifest = m5_rebuilt(&m5_manifest(&spec, json!({}), &state), 4, |entry| {
+        entry["files"] = json!({"pilot_config": "ab".repeat(32)});
+    });
+    let mut altered = spec.clone();
+    m5_use_manifest(&root.0, &mut altered, &manifest);
+    let error = m5_launch(&args, &altered).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::RestoreInput,
+        "{message}"
+    );
+    assert!(message.contains("fixed roles"), "{message}");
     assert!(message.contains("nothing is cleared"), "{message}");
     m5_set_host(None);
 }

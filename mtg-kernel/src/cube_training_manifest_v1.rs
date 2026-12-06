@@ -1,4 +1,4 @@
-use super::{invalid, sha256_hex, TrainingDriverError};
+use super::{external_io, invalid, sha256_hex, TrainingDriverError};
 use crate::cube_pod_runner_v1::is_sha256_hex;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -471,7 +471,13 @@ fn git_path(path: &Path) -> Result<String, TrainingDriverError> {
 }
 
 fn git(repository: &Path, args: &[&str]) -> Result<Vec<u8>, TrainingDriverError> {
-    git_output(git_command(repository, args).output()?, args[0])
+    // Refinement 8 (origin): git is an external tool.
+    git_output(
+        git_command(repository, args)
+            .output()
+            .map_err(external_io)?,
+        args[0],
+    )
 }
 
 fn git_with_input(
@@ -483,14 +489,16 @@ fn git_with_input(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(external_io)?;
     let mut stdin = process.stdin.take().expect("git stdin pipe");
     let output = std::thread::scope(|scope| {
         let write = scope.spawn(move || stdin.write_all(input.as_bytes()));
         let output = process.wait_with_output();
         write.join().expect("git input writer")?;
         output
-    })?;
+    })
+    .map_err(external_io)?;
     git_output(output, args[0])
 }
 

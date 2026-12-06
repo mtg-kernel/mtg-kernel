@@ -80,6 +80,10 @@ pub enum TrainingDriverError {
     /// A resume proof given to a run that needs none. It displays as `Invalid`
     /// does.
     ProofUnneeded(String),
+    /// Refinement 8 (origin): an I/O failure outside the lineage store (an
+    /// external tool such as git, or an admitted input such as the resume
+    /// manifest). It displays and maps as `Io` does, so D8 is unchanged.
+    External(String),
     Update(String),
     StoppedWithoutResolution,
     StoppedRequiresRestart,
@@ -91,7 +95,9 @@ pub enum TrainingDriverError {
 impl fmt::Display for TrainingDriverError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(message) => write!(f, "training store I/O error: {message}"),
+            Self::Io(message) | Self::External(message) => {
+                write!(f, "training store I/O error: {message}")
+            }
             Self::Pod(error) => write!(f, "{error}"),
             Self::Invalid(message)
             | Self::Damaged(message)
@@ -147,6 +153,11 @@ fn io_error(error: impl fmt::Display) -> TrainingDriverError {
 
 fn invalid(error: impl Into<String>) -> TrainingDriverError {
     TrainingDriverError::Invalid(error.into())
+}
+
+/// An I/O failure outside the lineage store (refinement 8, origin).
+fn external_io(error: std::io::Error) -> TrainingDriverError {
+    TrainingDriverError::External(error.to_string())
 }
 
 fn damaged(error: impl Into<String>) -> TrainingDriverError {
@@ -3534,7 +3545,7 @@ impl TrainingDriver {
             TrainingDriverError::Pod(PodRunnerError::ProcessDeath { .. }) => "process_death",
             TrainingDriverError::Update(_) => "update_failed",
             TrainingDriverError::Pod(PodRunnerError::Seat(_)) => "seat_error",
-            TrainingDriverError::Io(_) => "io_error",
+            TrainingDriverError::Io(_) | TrainingDriverError::External(_) => "io_error",
             TrainingDriverError::Invalid(_)
             | TrainingDriverError::Damaged(_)
             | TrainingDriverError::ProofMismatch(_)
