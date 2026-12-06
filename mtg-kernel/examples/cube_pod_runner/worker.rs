@@ -9,11 +9,12 @@ use mtg_kernel::cube_worker_liveness_v1::{
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::Fallible;
@@ -245,12 +246,14 @@ pub(super) struct AttemptWorker {
     pub(super) replies: Receiver<io::Result<String>>,
     directory: PathBuf,
     next_id: u64,
-    /// Set once the process is retired, so the destructor leaves it alone.
+    /// Set once the process is retired, so the destructor does not kill it
+    /// again.
     retired: bool,
 }
 
 impl AttemptWorker {
     pub(super) fn launch(limit: Duration, mut command: Command, flag: &str) -> io::Result<Self> {
+        remove_leftover_directories();
         let directory = loop {
             let index = NEXT_WORKER.fetch_add(1, Ordering::Relaxed);
             let candidate =
@@ -379,34 +382,40 @@ impl AttemptWorker {
         let mut last_count = 0;
         let mut seen_at = Instant::now();
         let live = self.directory.join("progress.live");
-        loop {
-            match self.replies.recv_timeout(POLL.min(limit / 4)) {
-                Ok(line) => {
-                    let reply: Reply = serde_json::from_str(&line?).map_err(io::Error::other)?;
-                    if reply.id != id {
-                        return Err(io::Error::other(format!(
-                            "unexpected attempt worker reply id {}",
-                            reply.id
-                        )));
-                    }
-                    counter.store(reply.decisions, Ordering::Relaxed);
-                    return Ok(reply.into_outcome());
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "attempt process closed its output",
-                    ))
-                }
-                Err(RecvTimeoutError::Timeout) => {}
+        let accept = |line: io::Result<String>| -> io::Result<AttemptOutcome> {
+            let reply: Reply = serde_json::from_str(&line?).map_err(io::Error::other)?;
+            if reply.id != id {
+                return Err(io::Error::other(format!(
+                    "unexpected attempt worker reply id {}",
+                    reply.id
+                )));
             }
-            let count = std::fs::read_to_string(&live)
-                .ok()
-                .and_then(|sample| {
-                    let (attempt, count) = sample.split_once(' ')?;
-                    (attempt.parse::<u64>().ok()? == id).then(|| count.parse::<u64>().ok())?
-                })
-                .unwrap_or(last_count);
+            counter.store(reply.decisions, Ordering::Relaxed);
+            Ok(reply.into_outcome())
+        };
+        loop {
+            // The watchdog's deadline is one period after the last progress
+            // seen. Each reply wait is clamped to the time left, and none
+            // starts once it has passed, so the watchdog check below decides
+            // first (lead ruling, 12-06 14:37Z). A reply seen only after the
+            // deadline stands only if that check finds new progress.
+            let deadline = seen_at + limit;
+            let left = deadline.saturating_duration_since(Instant::now());
+            let mut late = None;
+            if !left.is_zero() {
+                match self.replies.recv_timeout(POLL.min(limit / 4).min(left)) {
+                    Ok(line) if Instant::now() <= deadline => return accept(line),
+                    Ok(line) => late = Some(line),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "attempt process closed its output",
+                        ))
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+            let count = read_progress(&live, id).unwrap_or(last_count);
             let Some(next_seen_at) =
                 check_watchdog(&last_count, &count, seen_at, Instant::now(), limit)
             else {
@@ -424,24 +433,112 @@ impl AttemptWorker {
             seen_at = next_seen_at;
             last_count = count;
             counter.store(count, Ordering::Relaxed);
+            if let Some(line) = late {
+                return accept(line);
+            }
         }
     }
 }
 
 impl Drop for AttemptWorker {
-    /// A worker nobody retired, such as an idle one at thread exit, is retired
-    /// here, bounded like every retirement. No attempt is open to carry a typed
-    /// failure, so a failed retirement is reported on stderr.
+    /// No I/O (lead ruling, 12-06 14:37Z): a worker nobody retired, such as
+    /// an idle one at thread exit, gets a silent best-effort kill, reaped
+    /// within [`REAP_GRACE`], and its directory is left for the next launch to
+    /// remove. Failures are typed only on the explicit retire paths.
     fn drop(&mut self) {
         if !self.retired {
-            let pid = self.child.id();
-            let retired = self.retire();
-            if !retired.is_clean() {
-                eprintln!("attempt worker pid {pid}: {}", retired.describe());
-            }
+            let _ = retire_process(&mut self.child, Instant::now() + REAP_GRACE);
         }
-        let _ = std::fs::remove_dir_all(&self.directory);
+        leave_directory(std::mem::take(&mut self.directory));
     }
+}
+
+/// Worker directories left by destructors, which perform no I/O. The next
+/// launch removes them, keeping any it cannot remove for the one after.
+static LEFTOVER_DIRECTORIES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Tests: while set, launches leave the leftover directories alone, so a test
+/// can see what a destructor left.
+#[cfg(test)]
+static KEEP_LEFTOVERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn leave_directory(directory: PathBuf) {
+    LEFTOVER_DIRECTORIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(directory);
+}
+
+/// Removes the directories that destructors left (on the explicit launch
+/// path). Removal deletes entries without reading or writing any of them, so a
+/// FIFO among them cannot block it.
+fn remove_leftover_directories() {
+    let leftover = {
+        let mut held = LEFTOVER_DIRECTORIES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Checked under the lock, so no sweep can take a directory left
+        // while the flag is set.
+        #[cfg(test)]
+        if KEEP_LEFTOVERS.load(Ordering::SeqCst) {
+            return;
+        }
+        std::mem::take(&mut *held)
+    };
+    for directory in leftover {
+        if std::fs::remove_dir_all(&directory).is_err()
+            && std::fs::symlink_metadata(&directory).is_ok()
+        {
+            leave_directory(directory);
+        }
+    }
+}
+
+/// At most this many bytes of a heartbeat file are read.
+const HEARTBEAT_BYTES: u64 = 64;
+
+/// `O_NONBLOCK` where its value is known without a libc binding; elsewhere
+/// the regular-file checks in [`read_progress`] are the guard.
+#[cfg(unix)]
+const O_NONBLOCK: Option<i32> = if cfg!(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)) {
+    Some(0o4000)
+} else if cfg!(target_os = "macos") {
+    Some(0x0004)
+} else {
+    None
+};
+
+/// The decision count in a worker's heartbeat file for attempt `id`, if it
+/// holds one. The supervisor never blocks on this file (lead ruling, 12-06
+/// 14:37Z): anything but a regular file (a FIFO, a device, a directory, a
+/// symlink) is refused before it is opened. The open is non-blocking where
+/// the platform allows, the opened file must still be a regular file, and at
+/// most [`HEARTBEAT_BYTES`] are read. A refused or unreadable file counts as
+/// no progress, so the game's watchdog still bounds it.
+fn read_progress(path: &Path, id: u64) -> Option<u64> {
+    if !std::fs::symlink_metadata(path).ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    if let Some(flag) = O_NONBLOCK {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(flag);
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut sample = String::new();
+    file.take(HEARTBEAT_BYTES)
+        .read_to_string(&mut sample)
+        .ok()?;
+    let (attempt, count) = sample.split_once(' ')?;
+    (attempt.parse::<u64>().ok()? == id).then(|| count.parse::<u64>().ok())?
 }
 
 /// Plays one attempt on the calling thread's worker in `slot`, launching one
@@ -598,11 +695,6 @@ pub(super) enum Retired {
 }
 
 impl Retired {
-    /// Whether the process is gone: it had exited, or it was killed and reaped.
-    pub(super) fn is_clean(&self) -> bool {
-        matches!(self, Retired::Exited(_) | Retired::Killed)
-    }
-
     pub(super) fn describe(&self) -> String {
         match self {
             Retired::Exited(status) => format!("it had exited ({status})"),
@@ -691,6 +783,20 @@ pub(super) fn failure_pid(message: &str) -> u32 {
                 .ok()
         })
         .unwrap_or_else(|| panic!("no pid in {message:?}"))
+}
+
+/// Tests: the exit code a process-death message reports, even inside a longer
+/// error. The death reads "pid {pid}, {status}, {cause}", and the status field
+/// reads "exit code: N" on Windows and "exit status: N" on Unix, so a code is
+/// never confused with digits of the pid.
+#[cfg(test)]
+pub(super) fn failure_exit_code(message: &str) -> Option<i64> {
+    let (_, death) = message.split_once("pid ")?;
+    let status = death.split(", ").nth(1)?;
+    let code = status
+        .strip_prefix("exit code: ")
+        .or_else(|| status.strip_prefix("exit status: "))?;
+    code.parse().ok()
 }
 
 thread_local! {
@@ -949,7 +1055,7 @@ for line in sys.stdin:
                 mtg_kernel::cube_pod_runner_v1::ATTEMPT_PROCESS_DEATH,
                 "{message}"
             );
-            assert!(message.contains("43"), "{message}");
+            assert_eq!(failure_exit_code(message), Some(43), "{message}");
             assert_eq!(outcome.decisions, 0);
         }
     }
@@ -1065,7 +1171,6 @@ for line in sys.stdin:
         };
         let retired = retire_process(&mut unkillable, Instant::now() + Duration::from_secs(600));
         assert!(matches!(retired, Retired::KillFailed(_)), "{retired:?}");
-        assert!(!retired.is_clean());
         assert!(retired.describe().contains("access is denied"));
         assert_eq!(
             (unkillable.looks, unkillable.kills),
@@ -1078,7 +1183,6 @@ for line in sys.stdin:
         let deadline = Instant::now() + Duration::from_millis(300);
         let retired = retire_process(&mut undying, deadline);
         assert!(matches!(retired, Retired::Unreaped), "{retired:?}");
-        assert!(!retired.is_clean());
         assert_eq!(undying.kills, 1);
         assert!(Instant::now() < deadline + Duration::from_secs(1));
 
@@ -1091,7 +1195,145 @@ for line in sys.stdin:
             matches!(&retired, Retired::Exited(status) if status.code() == Some(47)),
             "{retired:?}"
         );
-        assert!(retired.is_clean());
         assert_eq!(exited.kills, 0, "an observed exit is never killed");
+    }
+
+    fn spec_for(deck: &mtg_kernel::cube_draft_v1::Deck) -> AttemptSpec<'_> {
+        AttemptSpec {
+            decks: [deck, deck],
+            seats: [0, 1],
+            episode: 0,
+            env_seed: 1,
+            action_seed: 2,
+        }
+    }
+
+    /// A worker that takes its request and answers it, with no progress,
+    /// 1.2 s later.
+    fn late_reply() -> Command {
+        let mut command = python();
+        command.args([
+            "-u",
+            "-c",
+            "import json, sys, time\nrequest = json.loads(sys.stdin.readline())\ntime.sleep(1.2)\nprint(json.dumps({'id': request['id'], 'decisions': 4, 'physical_decisions': None, 'policy_steps': None, 'end': {'kind': 'natural', 'winner_seat': 0, 'reason': 'fixture'}, 'last_action_source': None}), flush=True)\ntime.sleep(600)\n",
+        ]);
+        command
+    }
+
+    /// Astra on faad1a75d (class B) and the lead's ruling of 12-06 14:37Z: a
+    /// reply that comes after the watchdog's deadline, with no progress since
+    /// the last check, is not accepted. Here the watchdog period is 1.1 s with
+    /// a 250 ms poll. faad1a75d's last wait before its check then ran from
+    /// about 1.0 s to 1.25 s, so it accepted this reply at 1.2 s as a natural
+    /// end. Now the wait stops at 1.1 s and the watchdog ends the game.
+    #[test]
+    fn a_reply_after_the_watchdog_deadline_is_not_accepted() {
+        let pilot = SupervisedUniformPilot {
+            typed: false,
+            limit: Duration::from_millis(1_100),
+            worker_command: Some(late_reply),
+        };
+        let deck = canonical_deck(&[0; 40]);
+        let outcome = pilot.play(&spec_for(&deck), &GameCaps::default());
+        assert!(is_watchdog_end(&outcome.end), "{outcome:?}");
+        assert_eq!(outcome.decisions, 0);
+    }
+
+    /// The lead's ruling of 12-06 14:37Z: the supervisor reads a heartbeat
+    /// only from a regular file, and only the count of its own attempt.
+    #[test]
+    fn the_heartbeat_read_takes_only_a_regular_file() {
+        let directory =
+            std::env::temp_dir().join(format!("cube-heartbeat-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let live = directory.join("progress.live");
+        std::fs::write(&live, "3 7").unwrap();
+        assert_eq!(read_progress(&live, 3), Some(7));
+        assert_eq!(read_progress(&live, 4), None, "another attempt's count");
+        std::fs::remove_file(&live).unwrap();
+        assert_eq!(read_progress(&live, 3), None, "no file");
+        std::fs::create_dir(&live).unwrap();
+        assert_eq!(read_progress(&live, 3), None, "a directory is refused");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A worker that takes its request, puts a FIFO where its heartbeat file
+    /// goes, and never answers.
+    #[cfg(unix)]
+    fn fifo_heartbeat() -> Command {
+        let mut command = python();
+        command.args([
+            "-u",
+            "-c",
+            "import os, pathlib, sys, time\nsys.stdin.readline()\nos.mkfifo(pathlib.Path(sys.argv[2]).with_suffix('.live'))\ntime.sleep(600)\n",
+        ]);
+        command
+    }
+
+    /// Astra on faad1a75d (class A) and the lead's ruling of 12-06 14:37Z:
+    /// the supervisor never blocks on the worker's heartbeat file. A FIFO in
+    /// its place is refused before it is opened, so the game's watchdog still
+    /// ends the game within its bound. faad1a75d opened the FIFO, which
+    /// blocks until a writer appears, so it never reached the watchdog. Unix
+    /// only: Windows has no FIFOs in a directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_heartbeat_cannot_hold_the_supervisor() {
+        let limit = Duration::from_secs(1);
+        let (done, outcome) = mpsc::channel();
+        std::thread::spawn(move || {
+            let pilot = SupervisedUniformPilot {
+                typed: false,
+                limit,
+                worker_command: Some(fifo_heartbeat),
+            };
+            let deck = canonical_deck(&[0; 40]);
+            let started = Instant::now();
+            let outcome = pilot.play(&spec_for(&deck), &GameCaps::default());
+            let _ = done.send((outcome, started.elapsed()));
+        });
+        let (outcome, elapsed) = outcome
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the supervisor blocked on the heartbeat file");
+        assert!(is_watchdog_end(&outcome.end), "{outcome:?}");
+        assert!(elapsed <= limit + REAP_GRACE + BOUND_SLACK, "{elapsed:?}");
+    }
+
+    /// A worker that only sleeps.
+    fn sleeper() -> Command {
+        let mut command = python();
+        command.args(["-c", "import time\ntime.sleep(600)\n"]);
+        command
+    }
+
+    /// Resets [`KEEP_LEFTOVERS`] even when a test fails.
+    struct KeepLeftovers;
+
+    impl Drop for KeepLeftovers {
+        fn drop(&mut self) {
+            KEEP_LEFTOVERS.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// The lead's ruling of 12-06 14:37Z (Astra on faad1a75d, class B): a
+    /// destructor performs no I/O. A worker nobody retired gets a silent
+    /// kill, and its directory is left for the next launch to remove.
+    /// faad1a75d's destructor wrote failed retirements to stderr and removed
+    /// the directory itself.
+    #[test]
+    fn dropping_an_unretired_worker_only_kills_it() {
+        let worker = AttemptWorker::launch(Duration::from_secs(30), sleeper(), FLAG).unwrap();
+        let (pid, directory) = (worker.child.id(), worker.directory.clone());
+        let survived = {
+            let _keep = KeepLeftovers;
+            KEEP_LEFTOVERS.store(true, Ordering::SeqCst);
+            drop(worker);
+            directory.exists()
+        };
+        assert!(!process_alive(pid), "the destructor kills the worker");
+        assert!(survived, "the destructor removed the directory itself");
+        remove_leftover_directories();
+        assert!(!directory.exists(), "the launch path removes it");
     }
 }

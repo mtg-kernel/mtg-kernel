@@ -8,7 +8,7 @@ use super::{
     pinned, write_pin, Fixture, Scratch,
 };
 use crate::d9::{self, D9Binding, SupervisedD9Pilot};
-use crate::worker::{failure_pid, process_alive, BOUND_SLACK, REAP_GRACE};
+use crate::worker::{failure_exit_code, failure_pid, process_alive, BOUND_SLACK, REAP_GRACE};
 use crate::{execute, m5, Args, Fallible, Inputs, ResultBox};
 use mtg_kernel::cube_draft_v1::{basic_land_ids, CubePool, GameCaps, GameEnd};
 use mtg_kernel::cube_pilot_adapter_v1::{
@@ -343,7 +343,16 @@ fn supervised_d9_pilot_accepts_only_its_certified_worker_and_reports_child_death
                     panic!("{mode}: {:?}", outcomes[0]);
                 };
                 assert_eq!(actual, code, "{mode}: {message}");
-                assert!(message.contains(text), "{mode}: {message}");
+                if code == ATTEMPT_PROCESS_DEATH {
+                    // The typed exit code, never digits of the pid.
+                    assert_eq!(
+                        failure_exit_code(message),
+                        Some(text.parse().unwrap()),
+                        "{mode}: {message}"
+                    );
+                } else {
+                    assert!(message.contains(text), "{mode}: {message}");
+                }
                 assert_eq!(outcomes[0].decisions, 0, "{mode}");
             }
         }
@@ -416,7 +425,7 @@ fn d9_worker_death_mid_game_is_a_ledgered_process_death_stop() {
     assert_eq!(stop["pod"], 0);
     assert_eq!(stop["game"], 0);
     let error = stop["error"].as_str().unwrap();
-    assert!(error.contains("pid ") && error.contains("41"), "{error}");
+    assert_eq!(failure_exit_code(error), Some(41), "{error}");
     assert!(!root.0.join("b1/updates/update-0000").exists());
     let run_json = fs::read_to_string(root.0.join("b1/run.json")).unwrap();
     assert!(run_json.contains(&config.pin.checkpoint_sha256));
@@ -860,7 +869,7 @@ fn d9_init_write_timeout_keeps_an_observed_exit() {
         mode,
     );
     assert_eq!(code, ATTEMPT_PROCESS_DEATH, "{message}");
-    assert!(message.contains("47"), "{message}");
+    assert_eq!(failure_exit_code(&message), Some(47), "{message}");
     assert!(message.contains("init line"), "{message}");
     assert!(
         elapsed <= limit + REAP_GRACE + BOUND_SLACK,

@@ -203,11 +203,9 @@ fn io_failure(message: impl Into<String>) -> Box<AttemptOutcome> {
 /// `worker::REAP_GRACE`) and is an I/O failure, naming a retirement that
 /// failed.
 fn rejected(mut worker: AttemptWorker, message: String) -> Box<AttemptOutcome> {
-    let retired = worker.retire();
-    if retired.is_clean() {
-        io_failure(message)
-    } else {
-        io_failure(format!("{message}; {}", retired.describe()))
+    match worker.retire() {
+        worker::Retired::Exited(_) | worker::Retired::Killed => io_failure(message),
+        retired => io_failure(format!("{message}; {}", retired.describe())),
     }
 }
 
