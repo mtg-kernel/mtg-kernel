@@ -2637,7 +2637,16 @@ impl TrainingDriver {
         derive_published_fields(&mut config, &model_layout_pin(&initial_model))?;
         let layout = config.metadata.parameter_layout_sha256.clone();
         let census_rates = match (&config.tripwire, &config.census_evidence) {
-            (TripwireMode::Full { .. }, Some(evidence)) => Some(evidence.rates.clone()),
+            // Round 24 finding 3: verified evidence serves only the census it
+            // was verified for; any other pin is refused, never substituted.
+            (TripwireMode::Full { baseline }, Some(evidence)) => {
+                if evidence.pin != *baseline {
+                    return Err(invalid(
+                        "the verified census evidence belongs to another census than the run's pin",
+                    ));
+                }
+                Some(evidence.rates.clone())
+            }
             (TripwireMode::Full { baseline }, None) => {
                 let files = config.tripwire_files.as_ref().ok_or_else(|| {
                     invalid("matching census-b baseline needs its pinned evidence")

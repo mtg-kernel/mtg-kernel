@@ -62,6 +62,8 @@ pub struct CensusBaselinePin {
 #[derive(Debug, Clone)]
 pub struct CensusEvidence {
     pub(super) rates: CensusRates,
+    /// Round 24 finding 3: the complete census pin the rates were verified for.
+    pub(super) pin: CensusBaselinePin,
 }
 
 /// Local files used to authenticate a full-mode census baseline.
@@ -143,7 +145,10 @@ impl CensusBaselinePin {
                 "the census summary is incomplete: it needs all 200,004 drafted games and eligible counts",
             ));
         }
-        Ok(CensusEvidence { rates })
+        Ok(CensusEvidence {
+            rates,
+            pin: self.clone(),
+        })
     }
 
     pub(super) fn matches(&self, pins: &PodPins) -> bool {

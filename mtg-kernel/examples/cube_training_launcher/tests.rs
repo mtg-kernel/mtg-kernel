@@ -3477,7 +3477,11 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
     // host gets clearing advice, B1's always with B1's host records, K1-and-
     // later never clearing a host record.
     use m5::Binding::{Absent, OtherHost, ThisHost, Unknown};
-    use m5::Recovery::{AuthorizedElsewhere, LeadClears, ResolveStore, RestoreInput, SignedResume};
+    use m5::Recovery::{
+        AuthorizedElsewhere, DropProof, LeadClears, ResolveStore, RestoreInput, SignedResume,
+    };
+    let drop_proof =
+        |run: &str| format!("rerun {run} without the resume entry; nothing is cleared");
     let restore = |run: &str| {
         format!("have the lead restore read access to the named input, then rerun {run}; nothing is cleared")
     };
@@ -3517,6 +3521,7 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
             AuthorizedElsewhere,
             ResolveStore,
             RestoreInput,
+            DropProof,
         ] {
             for binding in [Absent, ThisHost, OtherHost("host-x".to_owned()), Unknown] {
                 let advice = match (&binding, kind) {
@@ -3525,6 +3530,7 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
                     (_, AuthorizedElsewhere) => change("host-a"),
                     (_, ResolveStore) => resolve(run),
                     (_, RestoreInput) => restore(run),
+                    (_, DropProof) => drop_proof(run),
                     (_, LeadClears) if !later => b1_clears(b),
                     (_, SignedResume) if !later => b1_resume(b),
                     (ThisHost, LeadClears) => later_clears(run),
@@ -3535,7 +3541,7 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
             }
         }
     }
-    assert_eq!(expected.len(), 100);
+    assert_eq!(expected.len(), 120);
     for (run, kind, binding, advice) in &expected {
         let row = format!("{run} {kind:?} {binding:?}");
         assert_eq!(
@@ -4000,5 +4006,149 @@ fn m5_unreadable_census_evidence_names_the_input_and_clears_nothing() {
     assert!(!message.contains("have the lead clear"), "{message}");
     fs::remove_dir(&summary).unwrap();
     fs::write(&summary, saved).unwrap();
+    m5_set_host(None);
+}
+
+/// The fixture's B1 prepared on host-a, with b1's training_run entry appended
+/// (the prepare prefix kept), for run-path tests.
+fn m5_prepared_for_run(root: &Path) -> Value {
+    let (_, spec) = m5_fixture(root);
+    m5_set_host(Some("host-a"));
+    let prepared = m5_launch(&m5_args(root, "m5-prepare", "b1"), &spec)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut training = spec.clone();
+    let mut manifest = fs::read_to_string(spec["manifest"]["path"].as_str().unwrap()).unwrap();
+    append_entry(
+        &mut manifest,
+        6,
+        "training_run",
+        json!({"run_id":"m5-train/b1","tripwire":prepared["tripwire"],
+            "files":{"run.json":prepared["run_json_sha256"]}}),
+    );
+    m5_use_manifest(root, &mut training, &manifest);
+    training["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    training
+}
+
+#[test]
+fn m5_an_unneeded_resume_entry_is_a_usage_refusal() {
+    // Round 24 finding 2: a resume entry given to a clean B1 (no marker, no
+    // pending batch) is a usage error: rerun without it, nothing cleared, and
+    // no damage advice.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let repo = root.0.join("records");
+    fs::create_dir_all(&repo).unwrap();
+    fixture_git(&repo, &["init", "-q", "-b", "lead"]);
+    let relative = "LANES/lead/reviews/cube-briefs-20261122/decl-20261124/d11/M5-MANIFEST.md";
+    let path = repo.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut manifest = fs::read_to_string(spec["manifest"]["path"].as_str().unwrap()).unwrap();
+    append_entry(
+        &mut manifest,
+        6,
+        "training_run",
+        json!({"run_id":"m5-train/b1","tripwire":prepared["tripwire"],
+            "files":{"run.json":prepared["run_json_sha256"]}}),
+    );
+    append_entry(
+        &mut manifest,
+        7,
+        "resume",
+        json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0}),
+    );
+    fs::write(&path, &manifest).unwrap();
+    fixture_git(&repo, &["add", "--", relative]);
+    fixture_git(&repo, &["commit", "-qm", "Pin b1 and a resume"]);
+    write_host_sidecar(path.parent().unwrap(), 7, "host-a", true);
+    let mut spec = spec.clone();
+    spec["manifest"] = pinned(&path);
+    spec["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    let resume_args = Args::parse(&[
+        "m5-run".into(),
+        root.0.display().to_string(),
+        "b1".into(),
+        root.0.join("m5-inputs").display().to_string(),
+        "--threads".into(),
+        "1".into(),
+        "--resume-entry".into(),
+        "7".into(),
+        "--records-repository".into(),
+        repo.display().to_string(),
+    ])
+    .unwrap();
+    let error = m5_launch(&resume_args, &spec).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::DropProof,
+        "{message}"
+    );
+    assert!(message.contains("without the resume entry"), "{message}");
+    assert!(!message.contains("have the lead clear"), "{message}");
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_census_evidence_is_bound_to_its_census() {
+    // Round 24 finding 3: rates verified for one census never serve a run
+    // pinned to another: the open refuses, before anything is written.
+    let root = Scratch::new();
+    let (args, spec) = m5_fixture(&root.0);
+    let inputs: m5::M5Inputs = serde_json::from_value(spec.clone()).unwrap();
+    let admitted = m5::admit(&inputs).unwrap();
+    let mut config = m5::config(&args, &inputs, &admitted, "b1", OpenIntent::PrepareFresh).unwrap();
+    let TripwireMode::Full { baseline } = &mut config.tripwire else {
+        panic!("M5 runs in Full mode");
+    };
+    baseline.run = "census-b-r2".to_owned();
+    let rows = TablePins {
+        cube_table: &inputs_pinned(&spec, "cube_table"),
+        cube_list: &inputs_pinned(&spec, "cube_list"),
+        ordered_pool: &inputs_pinned(&spec, "ordered_pool"),
+        card_database: &inputs_pinned(&spec, "card_database"),
+        fence: &inputs_pinned(&spec, "fence"),
+        read_plan: &inputs_pinned(&spec, "read_plan"),
+        card_index_sha256: spec["card_index_sha256"].as_str().unwrap(),
+        host: None,
+    }
+    .load()
+    .unwrap()
+    .rows;
+    let error = TrainingDriver::open(config, rows, 1234)
+        .err()
+        .expect("evidence for another census is refused");
+    assert!(error.to_string().contains("another census"), "{error}");
+    assert!(!root.0.join("b1").exists());
+}
+
+#[test]
+fn m5_damaged_stored_checkpoint_is_typed_damage() {
+    // Round 24 finding 4: a B1 run whose stored initial checkpoint is truncated
+    // gets the typed damage refusal with the run's advice, not a bare parse
+    // error.
+    let root = Scratch::new();
+    let training = m5_prepared_for_run(&root.0);
+    let checkpoint = root.0.join("b1/initial/checkpoint.json");
+    let bytes = fs::read(&checkpoint).unwrap();
+    fs::write(&checkpoint, &bytes[..bytes.len() / 2]).unwrap();
+    let error = m5_launch(&m5_args(&root.0, "m5-run", "b1"), &training).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::SignedResume,
+        "{message}"
+    );
+    assert!(
+        message.contains("damaged or inconsistent store state"),
+        "{message}"
+    );
     m5_set_host(None);
 }

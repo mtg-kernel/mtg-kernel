@@ -396,7 +396,11 @@ impl RunnerMarker {
             Err(error) => return Err(error.into()),
         }
         self.in_batch = true;
-        sync_directory(self.path.parent().expect("runner marker parent"))
+        // Round 24 finding 1: the qualified directory flush, so the removal is
+        // durable on Windows too (the plain sync is Unix-only).
+        super::TrainingDriver::sync_directory_durably(
+            self.path.parent().expect("runner marker parent"),
+        )
     }
 
     pub(super) fn start_batch(&mut self) {

@@ -639,6 +639,9 @@ pub(super) enum Recovery {
     /// An input (evidence outside the lineage store) could not be read: the
     /// lead restores it and reruns; nothing is cleared (round 23, audit #8).
     RestoreInput,
+    /// A resume entry was given to a run that needs none: rerun without it;
+    /// nothing is cleared (round 24 finding 2).
+    DropProof,
 }
 
 /// Refinement 8, 17:26Z: the lineage's binding as actually observed.
@@ -701,6 +704,9 @@ pub(super) fn recovery_advice(
         ),
         (Recovery::RestoreInput, _) => format!(
             "have the lead restore read access to the named input, then rerun {requested}; nothing is cleared"
+        ),
+        (Recovery::DropProof, _) => format!(
+            "rerun {requested} without the resume entry; nothing is cleared"
         ),
         (Recovery::LeadClears, _) if b1 => format!(
             "have the lead clear {builder} and B1's host records, then rerun the preparation"
@@ -1407,8 +1413,23 @@ fn damage_refusal(
     machine: &str,
     error: Box<dyn std::error::Error>,
 ) -> Box<dyn std::error::Error> {
+    let lineage = m5_run_phase(&args.run).map_or(1, |(_, lineage)| lineage);
     match error.downcast_ref::<TrainingDriverError>() {
-        Some(TrainingDriverError::Invalid(message)) => refused(
+        // Round 24 finding 2: a proof given to a run that needs none is a usage
+        // error: rerun without it; nothing is cleared.
+        Some(TrainingDriverError::Invalid(message))
+            if message.contains("resume entry supplied without an unrecorded exit") =>
+        {
+            refused(
+                &args.run,
+                &args.run,
+                None,
+                &format!("needs no resume entry ({message})"),
+                Recovery::DropProof,
+                observe_binding(&args.root, lineage, machine),
+            )
+        }
+        Some(TrainingDriverError::Invalid(message)) if is_store_damage(message) => refused(
             &args.run,
             &args.run,
             None,
@@ -1418,14 +1439,30 @@ fn damage_refusal(
             } else {
                 Recovery::SignedResume
             },
-            observe_binding(
-                &args.root,
-                m5_run_phase(&args.run).map_or(1, |(_, lineage)| lineage),
-                machine,
-            ),
+            observe_binding(&args.root, lineage, machine),
         ),
         _ => error,
     }
+}
+
+/// Round 24 finding 2: only store damage gets damage advice: a truncated or
+/// unparseable file (the strict reader's and serde's parse errors) or a byte
+/// mismatch against a pin, digest, commit or canonical form. Any other
+/// `Invalid` (a usage or configuration error) passes through unchanged.
+fn is_store_damage(message: &str) -> bool {
+    [
+        "invalid JSON",
+        "while parsing",
+        "trailing characters",
+        "expected value",
+        "differs from",
+        "damaged",
+        "canonical bytes",
+        "digest",
+        "immutable file",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker))
 }
 
 /// Run.json bytes pass the strict reader and the host scan.
@@ -1718,7 +1755,10 @@ fn plan(
     };
     if (!args.prepare && is_builder) || (args.prepare && !is_builder) {
         let stored = store_read(&builder_config.root.join("initial/checkpoint.json"))?;
-        let (stored, _, _) = load_checkpoint_read_only_bytes_v1(&stored, &admitted.tables.table)?;
+        // Round 24 finding 4: a truncated or damaged stored checkpoint is
+        // typed store damage.
+        let (stored, _, _) = load_checkpoint_read_only_bytes_v1(&stored, &admitted.tables.table)
+            .map_err(|error| damage_refusal(args, machine, error.into()))?;
         if stored.state_sha256 != expected_initial {
             return Err("stored builder initial checkpoint state sha256 mismatch".into());
         }
@@ -1983,7 +2023,37 @@ fn apply(
             entry.as_ref().ok_or("missing training_run entry")?,
             &bytes,
         )?;
-        advance(&mut driver, &run_id, &admitted.tables.pool, pilots, output)
+        // Round 24 finding 1: update receipts stream as they come; the exit is
+        // held until the driver has closed (fallibly, under the run lock).
+        let mut exit = None;
+        let clean = advance(
+            &mut driver,
+            &run_id,
+            &admitted.tables.pool,
+            pilots,
+            |receipt| {
+                if receipt["event"] == "exit" {
+                    exit = Some(receipt);
+                    Ok(())
+                } else {
+                    output(receipt)
+                }
+            },
+        )?;
+        driver.close().map_err(|error| {
+            refused(
+                run,
+                run,
+                None,
+                &format!("could not close its runner marker ({error})"),
+                Recovery::SignedResume,
+                observe_binding(&args.root, lineage, machine),
+            )
+        })?;
+        if let Some(receipt) = exit {
+            output(receipt)?;
+        }
+        Ok(clean)
     }
 }
 
