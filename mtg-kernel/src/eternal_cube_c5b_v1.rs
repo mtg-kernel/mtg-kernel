@@ -578,7 +578,12 @@ fn run_shuffle_source(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
         .commit_library_shuffle(source.owner, shuffle_token)
         .is_err()
     {
-        halt(state, ctx.source);
+        // Round 21 (A1): the discarded insert's work is carried back; a
+        // crossing stays latched in `state` for its boundary, and only a
+        // refusal halts at the source.
+        if !crate::step_bound_v1::carry_staged_work_v1(state, &mut staged) {
+            halt(state, ctx.source);
+        }
         return Ok(());
     }
     *state = staged;

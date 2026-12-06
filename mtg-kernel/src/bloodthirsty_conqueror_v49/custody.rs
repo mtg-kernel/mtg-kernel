@@ -427,7 +427,12 @@ fn runner_needed(
     let start = plain.engine.event_history.len();
     crate::event::propose_and_commit(&mut plain, gain.clone());
     let mut real = state.clone();
-    crate::event::propose_and_commit(&mut real, gain.clone());
+    // A read-only custody comparison on a detached meter: the simulated
+    // commit is uncharged and never depends on the live interval's position
+    // (round 21, A1).
+    crate::step_bound_v1::PreviewMeterV1::detached().run(&mut real, |real| {
+        crate::event::propose_and_commit(real, gain.clone())
+    });
     let replayed = plain.engine.event_history.range_v2(start..);
     Ok(replayed != real.engine.event_history.range_v2(start..))
 }

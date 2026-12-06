@@ -738,15 +738,13 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
             return;
         }
         let snapshot = counter_transfer_snapshot(state, source);
-        let mut staged = state.clone();
-        if apply_counter_transfer(&mut staged, target, ctx.controller, snapshot).is_none() {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ctx.source,
-            ));
-            return;
-        }
-        *state = staged;
+        // Round 21 (A1): every exit carries the staged work back.
+        let transferred = crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+            apply_counter_transfer(staged, target, ctx.controller, snapshot)
+                .map(|_| ())
+                .ok_or_else(|| "counter transfer refused".into())
+        });
+        halt_unless_transferred_v1(state, ctx, transferred);
         return;
     }
     if matches!(
@@ -816,35 +814,34 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
         {
             objects.push(ctx.source);
         }
-        let mut staged = state.clone();
         let mut owners: Vec<_> = objects
             .iter()
-            .map(|id| staged.objects.get(*id).owner)
+            .map(|id| state.objects.get(*id).owner)
             .collect();
         owners.sort_by_key(|owner| owner.index());
         owners.dedup();
-        crate::event::propose_and_commit_batch(
-            &mut staged,
-            objects
-                .iter()
-                .map(|&id| {
-                    crate::event::ProposedEvent::public_library_insert(
-                        id,
-                        crate::event::LibraryPlacement::Top,
-                    )
-                })
-                .collect(),
-        );
-        for owner in owners {
-            if staged.shuffle_library(owner).is_err() {
-                state.engine.halted = Some((
-                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                    ctx.source,
-                ));
-                return;
+        // Round 21 (A1): every exit carries the staged work back.
+        let shuffled = crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+            crate::event::propose_and_commit_batch(
+                staged,
+                objects
+                    .iter()
+                    .map(|&id| {
+                        crate::event::ProposedEvent::public_library_insert(
+                            id,
+                            crate::event::LibraryPlacement::Top,
+                        )
+                    })
+                    .collect(),
+            );
+            for owner in owners {
+                if staged.shuffle_library(owner).is_err() {
+                    return Err("library shuffle refused".into());
+                }
             }
-        }
-        *state = staged;
+            Ok(())
+        });
+        halt_unless_transferred_v1(state, ctx, shuffled);
         return;
     }
     if effect == CreatureEffectV1::MosswoodGraveyardAdventure {
@@ -1424,6 +1421,29 @@ mod doubling_season_transfer_tests_v48 {
             };
             assert!(apply_counter_transfer(&mut state, second, actor, overflow).is_none());
             assert_eq!(state, before);
+        }
+    }
+}
+
+/// Round 21 (A1): the end of a unit-returning effect's staged transaction.
+/// A crossing was carried to `state` with the staged work and stays latched
+/// for the enclosing boundary; a refusal fails closed at the effect's source.
+fn halt_unless_transferred_v1(
+    state: &mut GameState,
+    ctx: &crate::effect::ExecCtx,
+    result: Result<(), crate::step_bound_v1::StopV1>,
+) {
+    match result {
+        Ok(()) => {}
+        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
+            let charge: crate::step_bound_v1::ChargeV1 = Err(crossed);
+            crate::step_bound_v1::DeferCrossingV1::defer_crossing_v1(charge);
+        }
+        Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+            state.engine.halted = Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                ctx.source,
+            ));
         }
     }
 }

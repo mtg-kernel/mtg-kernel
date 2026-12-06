@@ -429,12 +429,18 @@ pub(crate) fn can_cast_exiled_without_mana(
         kicked_source: None,
         authorization: None,
     });
-    begin_cast_ex(
-        &mut projected,
-        controller,
-        card.object,
-        Some(CastMethodV4::Normal),
-    );
+    // A read-only castability check: the projected cast runs on a detached
+    // meter, so its work is uncharged and its result never depends on how
+    // much of the live interval is spent (round 21, A1; round 12's detached
+    // previews).
+    crate::step_bound_v1::PreviewMeterV1::detached().run(&mut projected, |projected| {
+        begin_cast_ex(
+            projected,
+            controller,
+            card.object,
+            Some(CastMethodV4::Normal),
+        )
+    });
     let Some(pending) = projected.engine.pending_cast.as_ref() else {
         return false;
     };
@@ -492,12 +498,18 @@ pub(crate) fn can_cast_from_graveyard_v1(
         kicked_source: None,
         authorization: None,
     });
-    begin_cast_ex(
-        &mut projected,
-        controller,
-        card.object,
-        Some(CastMethodV4::Normal),
-    );
+    // A read-only castability check: the projected cast runs on a detached
+    // meter, so its work is uncharged and its result never depends on how
+    // much of the live interval is spent (round 21, A1; round 12's detached
+    // previews).
+    crate::step_bound_v1::PreviewMeterV1::detached().run(&mut projected, |projected| {
+        begin_cast_ex(
+            projected,
+            controller,
+            card.object,
+            Some(CastMethodV4::Normal),
+        )
+    });
     let Some(pending) = projected.engine.pending_cast.as_ref() else {
         return false;
     };

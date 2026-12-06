@@ -90,7 +90,12 @@ pub(super) fn offered_free(state: &GameState, spell: ObjectId, player: PlayerId)
     let mut scene = state.clone();
     // The exact native announcement, with a freshly checked static source,
     // supplies the real pending spell forms/targets/costs on this projection.
-    materialize_begin_cast_with_omniscience_quote_v1(&mut scene, player, spell, quote);
+    // A read-only menu check: the projection runs on a detached meter, so
+    // its work is uncharged and its result never depends on how much of the
+    // live interval is spent (round 21, A1; round 12's detached previews).
+    crate::step_bound_v1::PreviewMeterV1::detached().run(&mut scene, |scene| {
+        materialize_begin_cast_with_omniscience_quote_v1(scene, player, spell, quote)
+    });
     let Some(pending) = scene.engine.pending_cast.as_ref() else {
         return false;
     };

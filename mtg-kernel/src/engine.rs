@@ -37933,7 +37933,7 @@ pub(crate) fn copy_resolving_spell_for_v1(
         },
         None => {
             if live.zone != Zone::Stack {
-                return Err("the copied spell is no longer on the stack".to_string());
+                return Err("the copied spell is no longer on the stack".into());
             }
             SpellCopyOriginV4 {
                 parent: source,
@@ -38131,7 +38131,7 @@ pub(crate) fn create_storm_spell_copies(
         || ctx.ability_source_contract.is_some()
         || ctx.kicked
     {
-        return Err("Storm resolution context changed from its bound trigger".to_string());
+        return Err("Storm resolution context changed from its bound trigger".into());
     }
     let copy_count = storm_copy_count_from_binding(state, binding)?;
     let parent = state.objects.get(binding.source_contract.source);

@@ -16,16 +16,31 @@ pub(crate) enum CounterTargetEffectV1 {
 }
 
 pub(crate) fn execute(mode: CounterTargetEffectV1, ctx: &ExecCtx, state: &mut GameState) {
-    if apply(mode, ctx, state).is_err() {
-        state.engine.halted = Some((
-            engine::UnsupportedMechanic::InvalidEffectContinuation,
-            ctx.source,
-        ));
+    match apply(mode, ctx, state) {
+        Ok(()) => {}
+        // Round 21 (A1): the staged counters' crossing is carried to this
+        // world with their work; this unit-returning routine leaves it
+        // latched for its enclosing boundary.
+        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
+            let charge: crate::step_bound_v1::ChargeV1 = Err(crossed);
+            crate::step_bound_v1::DeferCrossingV1::defer_crossing_v1(charge);
+        }
+        Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+            state.engine.halted = Some((
+                engine::UnsupportedMechanic::InvalidEffectContinuation,
+                ctx.source,
+            ));
+        }
     }
 }
 
-fn apply(mode: CounterTargetEffectV1, ctx: &ExecCtx, state: &mut GameState) -> Result<(), ()> {
-    let source = ctx.ability_source_contract.ok_or(())?;
+fn apply(
+    mode: CounterTargetEffectV1,
+    ctx: &ExecCtx,
+    state: &mut GameState,
+) -> Result<(), crate::step_bound_v1::StopV1> {
+    const REFUSED: &str = "counter target effect refused";
+    let source = ctx.ability_source_contract.ok_or(REFUSED)?;
     if source.source != ctx.source
         || source.controller != ctx.controller
         || ctx.targets.len() > 2
@@ -34,7 +49,7 @@ fn apply(mode: CounterTargetEffectV1, ctx: &ExecCtx, state: &mut GameState) -> R
             !matches!(target, Target::Object(_)) || ctx.targets[..i].contains(target)
         })
     {
-        return Err(());
+        return Err(REFUSED.into());
     }
     let filter = match mode {
         CounterTargetEffectV1::PutPlusOne => StandardTargetV1::UpToTwoControlledCreatures,
@@ -67,38 +82,39 @@ fn apply(mode: CounterTargetEffectV1, ctx: &ExecCtx, state: &mut GameState) -> R
     if targets.is_empty() {
         return Ok(());
     }
-    let mut staged = state.clone();
-    for target in targets {
-        match mode {
-            CounterTargetEffectV1::PutPlusOne => {
-                crate::standard_cards_v1::scale_counters_checked_v48(&staged, ctx.controller, 1)
-                    .map_err(|_| ())?;
-                crate::event::add_plus_one_counters(&mut staged, target, ctx.controller, 1)
-                    .map_err(|_| ())?;
-            }
-            CounterTargetEffectV1::DoubleEachKind => {
-                let live = staged.objects.get(target);
-                // These are CURRENT resolution counts, not announcement or
-                // source-departure LKI. Every native kind keeps its own width.
-                let current = CounterTransferV1 {
-                    counters: live.counters,
-                    extras: CounterExtrasV1 {
-                        loyalty: crate::planeswalker_v1::loyalty(&staged, target).unwrap_or(0),
-                        lifelink: live.v4.lifelink_keyword_counters,
-                        time: live.v4.time_counters_v1,
-                        finality: live.v4.creature_upgrade.as_ref().map_or(0, |v| v.finality),
-                    },
-                };
-                crate::standard_creatures_v1::place_counters_checked_v1(
-                    &mut staged,
-                    target,
-                    ctx.controller,
-                    current,
-                )
-                .ok_or(())?;
+    // Every target's counters commit together; every exit carries the staged
+    // work back (round 21, A1).
+    crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+        for target in targets {
+            match mode {
+                CounterTargetEffectV1::PutPlusOne => {
+                    crate::standard_cards_v1::scale_counters_checked_v48(staged, ctx.controller, 1)
+                        .map_err(|_| REFUSED)?;
+                    crate::event::add_plus_one_counters(staged, target, ctx.controller, 1)?;
+                }
+                CounterTargetEffectV1::DoubleEachKind => {
+                    let live = staged.objects.get(target);
+                    // These are CURRENT resolution counts, not announcement or
+                    // source-departure LKI. Every native kind keeps its own width.
+                    let current = CounterTransferV1 {
+                        counters: live.counters,
+                        extras: CounterExtrasV1 {
+                            loyalty: crate::planeswalker_v1::loyalty(staged, target).unwrap_or(0),
+                            lifelink: live.v4.lifelink_keyword_counters,
+                            time: live.v4.time_counters_v1,
+                            finality: live.v4.creature_upgrade.as_ref().map_or(0, |v| v.finality),
+                        },
+                    };
+                    crate::standard_creatures_v1::place_counters_checked_v1(
+                        staged,
+                        target,
+                        ctx.controller,
+                        current,
+                    )
+                    .ok_or(REFUSED)?;
+                }
             }
         }
-    }
-    *state = staged;
-    Ok(())
+        Ok(())
+    })
 }

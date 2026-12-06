@@ -1398,9 +1398,13 @@ pub(super) fn execute(
             if state.objects.try_get(s.source).is_some_and(|o| {
                 o.zone == Zone::Battlefield && o.zone_change_count == s.zone_change_count
             }) {
-                let mut staged = state.clone();
-                crate::planeswalker_v1::add_loyalty_counters_checked_v1(&mut staged, s.source, 1)?;
-                *state = staged;
+                // A refusal or crossing carries the staged work back, and a
+                // crossing is then latched in `state` (round 21, A1).
+                crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+                    crate::planeswalker_v1::add_loyalty_counters_checked_v1(staged, s.source, 1)
+                        .map_err(crate::step_bound_v1::StopV1::from)
+                })
+                .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
             }
         }
         5 => {

@@ -503,7 +503,13 @@ impl SelectedSpellManaCostsV1 {
                     // The real mana commitment owns depletion, ability
                     // removal, and all other source effects. Do not keep a
                     // second list of lands that can leave during payment.
-                    payment.commit(&mut projected, player, source);
+                    // A read-only payment quote on a detached meter: its work
+                    // is uncharged and never depends on the live interval's
+                    // position (round 21, A1).
+                    crate::step_bound_v1::PreviewMeterV1::detached()
+                        .run(&mut projected, |projected| {
+                            payment.commit(projected, player, source)
+                        });
                     let candidates = super::return_permanent_cost_candidates(
                         player,
                         &projected,

@@ -609,34 +609,37 @@ pub(super) fn execute(
         let original = state.objects.get(creature.source);
         let controller = original.controller;
         let before = original.counters.plus1_plus1;
-        let mut staged = state.clone();
-        let start = staged.engine.event_history.len();
-        crate::greatwurm_receipts_v1::record_dispatch(
-            &mut staged,
-            id,
-            crate::greatwurm_receipts_v1::DispatchV1::Resolve {
-                recipient: Some((controller, before)),
-            },
-        );
-        let mut counters = crate::standard_creatures_v1::CounterTransferV1::default();
-        counters.counters.plus1_plus1 = amount;
-        crate::standard_creatures_v1::place_counters_checked_v1(
-            &mut staged,
-            creature.source,
-            controller,
-            counters,
-        )
-        .ok_or("combat counter placement overflow")?;
-        crate::engine::validate_battlefield_pt(&staged).map_err(|_| "combat PT envelope")?;
-        let result = if state.greatwurm_commit_receipts_v1 {
-            Some(crate::greatwurm_receipts_v1::capture_placement(
-                &staged, creature, controller, start, before,
-            )?)
-        } else {
-            None
-        };
-        *state = staged;
-        result
+        // The receipt and the counters commit together; every exit carries the
+        // staged work back, and a crossing is then latched in `state`
+        // (round 21, A1).
+        crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+            let start = staged.engine.event_history.len();
+            crate::greatwurm_receipts_v1::record_dispatch(
+                staged,
+                id,
+                crate::greatwurm_receipts_v1::DispatchV1::Resolve {
+                    recipient: Some((controller, before)),
+                },
+            );
+            let mut counters = crate::standard_creatures_v1::CounterTransferV1::default();
+            counters.counters.plus1_plus1 = amount;
+            crate::standard_creatures_v1::place_counters_checked_v1(
+                staged,
+                creature.source,
+                controller,
+                counters,
+            )
+            .ok_or("combat counter placement overflow")?;
+            crate::engine::validate_battlefield_pt(staged).map_err(|_| "combat PT envelope")?;
+            Ok(if staged.greatwurm_commit_receipts_v1 {
+                Some(crate::greatwurm_receipts_v1::capture_placement(
+                    staged, creature, controller, start, before,
+                )?)
+            } else {
+                None
+            })
+        })
+        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
     } else {
         crate::greatwurm_receipts_v1::record_dispatch(
             state,

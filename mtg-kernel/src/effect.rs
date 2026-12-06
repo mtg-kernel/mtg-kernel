@@ -21913,53 +21913,49 @@ fn reveal_until_type_to_hand_random_bottom_v1(
     // The accepted operation has no intervening choice. Stage knowledge,
     // the hand move and the checked random transaction together so exhausted
     // randomness cannot leave a partial reveal or a partly moved library.
-    let mut projected = state.clone();
-    // spellbench-public-reveal: public reveal to both players.
-    for observer in [PlayerId::P0, PlayerId::P1] {
-        projected.reveal_library_top(observer, player, prefix.len());
-    }
-    if prefix.last().is_some_and(|binding| {
-        crate::card_def::CARD_DEFS[projected.objects.get(binding.object).card_def as usize]
-            .has_type(card_type)
-    }) {
-        let selected = prefix.pop().expect("nonempty matching prefix");
-        try_commit_staged_zone_change_batch_v1(
-            state,
-            &mut projected,
-            &[selected],
-            Zone::Hand,
-            true,
-        )
-        .map_err(StopV1::into_native_v1)?;
-        if projected.engine.halted.is_some() {
-            return Err("reveal-to-hand move halted".into());
+    // Every exit carries the staged work back, and a crossing is then
+    // latched in `state` (round 21, A1).
+    crate::step_bound_v1::staged_transaction_v1(state, |projected| {
+        // spellbench-public-reveal: public reveal to both players.
+        for observer in [PlayerId::P0, PlayerId::P1] {
+            projected.reveal_library_top(observer, player, prefix.len());
         }
-        if projected.objects.get(selected.object).zone == Zone::Hand {
-            // spellbench-public-reveal: hand card revealed by the card rules.
-            for observer in [PlayerId::P0, PlayerId::P1] {
-                projected.reveal_distinct_hand_card(observer, player, selected.object)?;
+        if prefix.last().is_some_and(|binding| {
+            crate::card_def::CARD_DEFS[projected.objects.get(binding.object).card_def as usize]
+                .has_type(card_type)
+        }) {
+            let selected = prefix.pop().expect("nonempty matching prefix");
+            try_commit_zone_change_batch_v1(projected, &[selected], Zone::Hand, true)?;
+            if projected.engine.halted.is_some() {
+                return Err("reveal-to-hand move halted".into());
+            }
+            if projected.objects.get(selected.object).zone == Zone::Hand {
+                // spellbench-public-reveal: hand card revealed by the card rules.
+                for observer in [PlayerId::P0, PlayerId::P1] {
+                    projected.reveal_distinct_hand_card(observer, player, selected.object)?;
+                }
             }
         }
-    }
-    if !prefix.is_empty() {
-        let expected_prefix = prefix
-            .iter()
-            .map(|binding| ObjectLinkV4 {
-                object: binding.object,
-                zone_change_count: binding.expected_zone_change_count,
-            })
-            .collect::<Vec<_>>();
-        let bottom = prefix
-            .iter()
-            .map(|binding| binding.object)
-            .collect::<Vec<_>>();
-        projected.apply_scry_result(player, &expected_prefix, &[], &bottom)?;
-        projected
-            .randomize_library_bottom_v1(player, prefix.len())
-            .map_err(|error| error.to_string())?;
-    }
-    *state = projected;
-    Ok(())
+        if !prefix.is_empty() {
+            let expected_prefix = prefix
+                .iter()
+                .map(|binding| ObjectLinkV4 {
+                    object: binding.object,
+                    zone_change_count: binding.expected_zone_change_count,
+                })
+                .collect::<Vec<_>>();
+            let bottom = prefix
+                .iter()
+                .map(|binding| binding.object)
+                .collect::<Vec<_>>();
+            projected.apply_scry_result(player, &expected_prefix, &[], &bottom)?;
+            projected
+                .randomize_library_bottom_v1(player, prefix.len())
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    })
+    .map_err(StopV1::into_native_v1)
 }
 
 fn validate_bound_hand_exact(
@@ -32851,13 +32847,16 @@ pub(crate) mod fiend_artisan_v1 {
         {
             return Err("Fiend exact pre-pop continuation changed".into());
         }
-        let mut transaction = state.clone();
-        let result = drive_with_native_row_v1(&mut transaction, &owner.owner)?;
-        if transaction.engine.halted.is_some() {
-            return Err("Fiend final native search scene halted".into());
-        }
-        *state = transaction;
-        Ok(result)
+        // Every exit carries the scene's work back, and a crossing is then
+        // latched in `state` (round 21, A1).
+        crate::step_bound_v1::staged_transaction_v1(state, |transaction| {
+            let result = drive_with_native_row_v1(transaction, &owner.owner)?;
+            if transaction.engine.halted.is_some() {
+                return Err("Fiend final native search scene halted".into());
+            }
+            Ok(result)
+        })
+        .map_err(crate::step_bound_v1::StopV1::into_native_v1)
     }
 }
 
