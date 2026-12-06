@@ -461,6 +461,24 @@ pub(super) fn m5_certified_fixture(root: &Path) -> (Args, Value) {
     (args, spec)
 }
 
+/// The lead's recovery before B1 is prepared again (PR2's refinement 7):
+/// clear b1 and B1's host records. Removing b1 alone leaves the committed
+/// host record, and the next preparation is refused as already prepared.
+fn m5_clear_b1(root: &Path) {
+    let b1 = root.join("b1");
+    if b1.exists() {
+        fs::remove_dir_all(b1).unwrap();
+    }
+    for record in [
+        m5::prepare_host_path(root, 1),
+        m5::provisional_host_path(root, 1),
+    ] {
+        if record.exists() {
+            fs::remove_file(record).unwrap();
+        }
+    }
+}
+
 /// Ruling 2 and D11.3 item 1 in M5: P1's export is certified before b1 opens,
 /// and, a host-local locator, it never changes `run.json`.
 #[test]
@@ -469,7 +487,7 @@ fn m5_prepare_certifies_p1s_export_and_keeps_it_out_of_run_json() {
     let (args, spec, export, _) = m5_export_fixture(&root.0);
     m5_launch(&args, &spec).unwrap();
     let without = fs::read(root.0.join("b1/run.json")).unwrap();
-    fs::remove_dir_all(root.0.join("b1")).unwrap();
+    m5_clear_b1(&root.0);
     let mut with_export = spec.clone();
     with_export["pilot_export"] = write_pin(
         &root.0,
@@ -480,7 +498,7 @@ fn m5_prepare_certifies_p1s_export_and_keeps_it_out_of_run_json() {
     assert_eq!(fs::read(root.0.join("b1/run.json")).unwrap(), without);
 
     let refuse = |name: &str, export: &D9ExportV1, expected: &str| {
-        let _ = fs::remove_dir_all(root.0.join("b1"));
+        m5_clear_b1(&root.0);
         let mut wrong = spec.clone();
         wrong["pilot_export"] = write_pin(&root.0, name, &serde_json::to_vec(export).unwrap());
         let error = m5_launch(&args, &wrong).unwrap_err().to_string();

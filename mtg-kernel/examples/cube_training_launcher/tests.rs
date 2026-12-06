@@ -1251,13 +1251,11 @@ fn m5_launch(args: &Args, spec: &Value) -> ResultBox<Vec<Value>> {
 }
 
 /// The lineage root, without the exact lock file of the active lineage
-/// (refinement 8: nothing else is excluded).
+/// (refinement 8: nothing else is excluded). The lock file is skipped by its
+/// exact path before any read: on Windows a lineage lock the test holds
+/// refuses reads of that file through any other handle (OS error 33).
 fn m5_snapshot(root: &Path, lineage: u64) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
-    let lock = m5::lineage_lock_path(root, lineage);
-    let lock = lock.file_name().unwrap().to_string_lossy().into_owned();
-    let mut tree = m5_tree(root);
-    tree.remove(&lock);
-    tree
+    m5_tree(root, &m5::lineage_lock_path(root, lineage))
 }
 
 /// Runs a refusal of lineage 1 that does not go through `m5_launch` and
@@ -2849,8 +2847,10 @@ fn m5_keep_pre_run_json_files(b1: &Path) {
 }
 
 /// Every file under `dir` with its bytes, every directory, and every link (by
-/// its target, not followed), by relative path.
-fn m5_tree(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+/// its target, not followed), by relative path, except the entry at exactly
+/// `skip`, which is neither listed nor opened (a directory there is still
+/// walked).
+fn m5_tree(dir: &Path, skip: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
     let mut tree = std::collections::BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(next) = stack.pop() {
@@ -2863,6 +2863,12 @@ fn m5_tree(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
                 .to_string_lossy()
                 .replace('\\', "/");
             let kind = entry.file_type().unwrap();
+            if path.as_path() == skip {
+                if kind.is_dir() {
+                    stack.push(path);
+                }
+                continue;
+            }
             if kind.is_symlink() {
                 let target = fs::read_link(&path).unwrap_or_default();
                 tree.insert(
