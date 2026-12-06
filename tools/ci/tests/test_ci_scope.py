@@ -633,8 +633,30 @@ class ViewerScopeTests(unittest.TestCase):
         # verify job already runs on every viewer-scope path (test_the_viewer_workflow_runs_on_every_website_path).
         # A plain substring check on the bare name assemble_pages, so every spelling fails (the full path, quoted,
         # `cd web/engine && python assemble_pages.py`, `python -m web.engine.assemble_pages`); a comment naming it
-        # fails too, which is conservative and intended.
-        self.assertNotIn("assemble_pages", WORKFLOW.read_text(encoding="utf-8"))
+        # fails too, which is conservative and intended. The check covers ci.yml and every local action it uses
+        # (`uses: ./...`), followed through actions that use other local actions, each visited once; a referenced
+        # local action without an action.yml or action.yaml fails. Actions only other workflows use are out of scope.
+        local_use = re.compile(r"""^\s*(?:-\s+)?uses:\s*["']?\./([^\s"'#@]+)""", re.MULTILINE)
+        files = {".github/workflows/ci.yml": WORKFLOW}
+        pending = local_use.findall(WORKFLOW.read_text(encoding="utf-8"))
+        visited = set()
+        while pending:
+            action = pending.pop().rstrip("/")
+            if action in visited:
+                continue
+            visited.add(action)
+            manifests = [ROOT / action / name for name in ("action.yml", "action.yaml")
+                         if (ROOT / action / name).is_file()]
+            self.assertTrue(manifests, f"local action ./{action} (used from ci.yml) has no action.yml or action.yaml")
+            for manifest in manifests:
+                files[manifest.relative_to(ROOT).as_posix()] = manifest
+                pending += local_use.findall(manifest.read_text(encoding="utf-8"))
+        # Not vacuous: ci.yml uses local actions today.
+        self.assertIn(".github/actions/cargo-build-cache", visited)
+        self.assertIn(".github/actions/memory-guard", visited)
+        for rel, path in sorted(files.items()):
+            with self.subTest(file=rel):
+                self.assertNotIn("assemble_pages", path.read_text(encoding="utf-8"))
 
     def test_only_pinned_files_name_a_path_under_viewer(self):
         import subprocess
