@@ -941,6 +941,18 @@ fn retraced_highway_robbery_exports_after_relic_exiles_the_discarded_land() {
     issue_and_step_for_test(&mut state, Action::CastSpell(wrenn)).unwrap();
     pass_until_stack_empty(&mut state);
     crate::planeswalker_v1::change_loyalty(&mut state, wrenn, 4);
+    // #1070 (round 20): the direct loyalty edit follows the driver's
+    // issued decision, which the issued-world fingerprint cannot see.
+    // Re-issue at the same point (same turn, step and priority holder, no
+    // game action) so the edited loyalty's ability is offered.
+    let point = (state.turn, state.step, state.priority_player);
+    let history = state.engine.event_history.len();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { player, .. } if player == point.2
+    ));
+    assert_eq!((state.turn, state.step, state.priority_player), point);
+    assert_eq!(state.engine.event_history.len(), history);
     issue_and_step_for_test(&mut state, Action::ActivateAbility(wrenn, 2)).unwrap();
     pass_until_stack_empty(&mut state);
 
@@ -1338,6 +1350,18 @@ fn resolved_retrace_offer_exports_after_reclamation_shuffles_the_discarded_land(
     issue_and_step_for_test(&mut state, Action::CastSpell(wrenn)).unwrap();
     pass_until_stack_empty(&mut state);
     crate::planeswalker_v1::change_loyalty(&mut state, wrenn, 4);
+    // #1070 (round 20): the direct loyalty edit follows the driver's
+    // issued decision, which the issued-world fingerprint cannot see.
+    // Re-issue at the same point (same turn, step and priority holder, no
+    // game action) so the edited loyalty's ability is offered.
+    let point = (state.turn, state.step, state.priority_player);
+    let history = state.engine.event_history.len();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { player, .. } if player == point.2
+    ));
+    assert_eq!((state.turn, state.step, state.priority_player), point);
+    assert_eq!(state.engine.event_history.len(), history);
     issue_and_step_for_test(&mut state, Action::ActivateAbility(wrenn, 2)).unwrap();
     pass_until_stack_empty(&mut state);
 
