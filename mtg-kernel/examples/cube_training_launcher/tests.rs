@@ -2518,7 +2518,8 @@ fn m5_resume_receipts_through_admission_on_two_hosts_match() {
     for host in ["host-a", "host-b"] {
         m5::TEST_MACHINE_HOST.with(|machine| *machine.borrow_mut() = Some(host.to_owned()));
         let root = Scratch::new();
-        let (args, mut spec) = m5_fixture(&root.0);
+        // PR3: m5-run plays P1 only through its certified export.
+        let (args, mut spec) = d9_tests::m5_certified_fixture(&root.0);
         let prepared = m5_launch(&args, &spec).unwrap().pop().unwrap();
         // The records repository: the manifest at its fixed path on the lead branch.
         let repo = root.0.join("records");
@@ -2563,12 +2564,14 @@ fn m5_resume_receipts_through_admission_on_two_hosts_match() {
             repo.display().to_string(),
         ])
         .unwrap();
-        // The receipt is published when the driver opens; the fixture provider then
-        // refuses the checkpoint pilot, which ends the run before any game.
-        let error = m5_launch_writes(&resume_args, &spec)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("D9 adapter"), "{error}");
+        // The receipt is published when the driver opens. P1 then plays only
+        // through its certified export, in a supervised D9 worker (PR3). This
+        // test binary is no launcher, so that worker exits before it is ready,
+        // and the run ends on a process-death stop before any game.
+        let receipts = m5_launch_writes(&resume_args, &spec).unwrap();
+        let exit = receipts.last().unwrap();
+        assert_eq!(exit["event"], "exit", "{exit}");
+        assert_eq!(exit["stop_kind"], "process_death", "{exit}");
         let receipt = fs::read(root.0.join("b1/resumes/entry-00000000000000000007.json")).unwrap();
         assert!(!String::from_utf8_lossy(&receipt).contains(host));
         results.push((
@@ -3864,7 +3867,9 @@ fn m5_interrupted_run_without_proof_gets_signed_resume_advice() {
     // from the recovery table (this host: B1's alternative clears b1 with B1's
     // host records), not the driver's shakedown message.
     let root = Scratch::new();
-    let (_, spec) = m5_fixture(&root.0);
+    // PR3: m5-run plays P1 only through its certified export, so the run
+    // reaches the driver's open.
+    let (_, spec) = d9_tests::m5_certified_fixture(&root.0);
     m5_set_host(Some("host-a"));
     let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
         .unwrap()
@@ -3933,7 +3938,9 @@ fn m5_damaged_pending_commit_gets_the_phase_advice() {
     // store damage. The relaunch is refused, typed, with the phase's table
     // advice (a B1 run: signed resume), keeping the damage diagnostic.
     let root = Scratch::new();
-    let (_, spec) = m5_fixture(&root.0);
+    // PR3: m5-run plays P1 only through its certified export, so the run
+    // reaches the driver's open.
+    let (_, spec) = d9_tests::m5_certified_fixture(&root.0);
     m5_set_host(Some("host-a"));
     let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
         .unwrap()
@@ -4075,7 +4082,9 @@ fn m5_an_unneeded_resume_entry_is_a_usage_refusal() {
     // pending batch) is a usage error: rerun without it, nothing cleared, and
     // no damage advice.
     let root = Scratch::new();
-    let (_, spec) = m5_fixture(&root.0);
+    // PR3: m5-run plays P1 only through its certified export, so the run
+    // reaches the driver's open.
+    let (_, spec) = d9_tests::m5_certified_fixture(&root.0);
     m5_set_host(Some("host-a"));
     let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
         .unwrap()
@@ -4193,7 +4202,9 @@ fn m5_a_wrong_batch_resume_entry_asks_for_the_matching_entry() {
     // intact interrupted B1 is a proof mismatch: supply the matching signed
     // entry; nothing is cleared, and no damage advice.
     let root = Scratch::new();
-    let (_, spec) = m5_fixture(&root.0);
+    // PR3: m5-run plays P1 only through its certified export, so the run
+    // reaches the driver's open.
+    let (_, spec) = d9_tests::m5_certified_fixture(&root.0);
     m5_set_host(Some("host-a"));
     let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
         .unwrap()
@@ -4434,7 +4445,9 @@ fn m5_a_records_repository_failure_is_external_through_the_real_conversion() {
     // value). The whole verification is external, so an interrupted B1 gets
     // restore-or-fix advice and nothing is cleared.
     let root = Scratch::new();
-    let (_, spec) = m5_fixture(&root.0);
+    // PR3: m5-run plays P1 only through its certified export, so the run
+    // reaches the driver's open.
+    let (_, spec) = d9_tests::m5_certified_fixture(&root.0);
     m5_set_host(Some("host-a"));
     let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
         .unwrap()

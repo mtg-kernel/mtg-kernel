@@ -4,8 +4,8 @@
 //! genesis (`write_fixture_export_v1`), not a trained or certified P1.
 
 use super::{
-    append_entry, append_training, fixture, m5_args, m5_fixture, m5_launch, m5_write_manifest,
-    pinned, write_pin, Fixture, Scratch,
+    append_entry, append_training, fixture, m5_args, m5_fixture, m5_launch, m5_refusal,
+    m5_set_host, m5_write_manifest, pinned, write_pin, Fixture, Scratch,
 };
 use crate::d9::{self, D9Binding, SupervisedD9Pilot};
 use crate::worker::{failure_exit_code, failure_pid, gone_within, BOUND_SLACK};
@@ -447,6 +447,20 @@ fn m5_export_fixture(root: &Path) -> (Args, Value, D9ExportV1, D9PilotConfig) {
     (args, spec, export, config)
 }
 
+/// PR2's M5 fixture with P1's certified export pinned as `pilot_export`: the
+/// pinned config names the export's real pin. PR2's run-path tests that must
+/// reach the driver's open use it, since `m5-run` plays P1 only through a
+/// certified export (Astra on f8c8564d8).
+pub(super) fn m5_certified_fixture(root: &Path) -> (Args, Value) {
+    let (args, mut spec, export, _) = m5_export_fixture(root);
+    spec["pilot_export"] = write_pin(
+        root,
+        "p1-export.json",
+        &serde_json::to_vec(&export).unwrap(),
+    );
+    (args, spec)
+}
+
 /// Ruling 2 and D11.3 item 1 in M5: P1's export is certified before b1 opens,
 /// and, a host-local locator, it never changes `run.json`.
 #[test]
@@ -517,12 +531,75 @@ fn m5_run_without_p1s_export_is_refused_before_the_run_opens() {
     assert_eq!(prepared["status"], "prepared");
     append_training(&mut spec, 6, &prepared);
     let before = tree_bytes(&root.0.join("b1"));
-    let error = m5_launch(&m5_args(&root.0, "m5-run", "b1"), &spec)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("pilot_export"), "{error}");
+    let error = m5_launch(&m5_args(&root.0, "m5-run", "b1"), &spec).unwrap_err();
+    let message = error.to_string();
+    // A missing export is an admitted input's failure: restore-or-fix advice
+    // that clears nothing (Astra on f8c8564d8).
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::RestoreInput,
+        "{message}"
+    );
+    assert!(message.contains("pilot_export"), "{message}");
+    assert!(message.contains("nothing is cleared"), "{message}");
     assert_eq!(tree_bytes(&root.0.join("b1")), before);
     assert!(!root.0.join("b1/runner-active.json").exists());
+}
+
+/// Astra on f8c8564d8: P1's export is certified only after PR2's read-only
+/// checks, so an export that cannot be certified never masks a damaged run.
+/// Here the stored initial checkpoint is truncated and the export is invalid:
+/// the refusal is the store damage, with the run's advice. f8c8564d8 certified
+/// the export first and reported it instead.
+#[test]
+fn an_invalid_export_never_masks_a_damaged_run() {
+    let root = Scratch::new();
+    let (args, mut spec, _, _) = m5_export_fixture(&root.0);
+    let prepared = m5_launch(&args, &spec).unwrap().pop().unwrap();
+    append_training(&mut spec, 6, &prepared);
+    let checkpoint = root.0.join("b1/initial/checkpoint.json");
+    let bytes = fs::read(&checkpoint).unwrap();
+    fs::write(&checkpoint, &bytes[..bytes.len() / 2]).unwrap();
+    spec["pilot_export"] = write_pin(&root.0, "p1-export-invalid.json", b"{}");
+    let error = m5_launch(&m5_args(&root.0, "m5-run", "b1"), &spec).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::SignedResume,
+        "{message}"
+    );
+    assert!(message.contains("found damaged store state"), "{message}");
+}
+
+/// Astra on f8c8564d8: like P1's config, the pinned export's bytes are
+/// host-scanned before they are parsed or certified, since its model paths
+/// are host-local. An export naming this run's host is refused, as an
+/// admitted input, with nothing written. f8c8564d8 never scanned it.
+#[test]
+fn the_pinned_export_is_host_scanned_before_certification() {
+    let root = Scratch::new();
+    let (args, mut spec, export, _) = m5_export_fixture(&root.0);
+    m5_set_host(Some("host-q8"));
+    let mut named = export.clone();
+    named.card_semantics = Some(CardSemanticsConfigV1 {
+        table_path: root.0.join("host-q8").join("card-semantics.json"),
+        table_sha256: "00".repeat(32),
+    });
+    spec["pilot_export"] = write_pin(
+        &root.0,
+        "p1-export-named.json",
+        &serde_json::to_vec(&named).unwrap(),
+    );
+    let error = m5_launch(&args, &spec).unwrap_err();
+    let message = error.to_string();
+    m5_set_host(None);
+    assert_eq!(
+        m5_refusal(error.as_ref()).0,
+        m5::Recovery::RestoreInput,
+        "{message}"
+    );
+    assert!(message.contains("names this run's host"), "{message}");
+    assert!(!root.0.join("b1").exists());
 }
 
 /// Ruling 2 at the driver's load: the runtime config must carry the digest

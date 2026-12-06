@@ -519,13 +519,21 @@ fn p1(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<(PilotPin, String, D9
 
 /// PR3: P1's certified export binding, when given. M2's loader must load
 /// exactly the certified pin from it under the certified config (ruling 2).
-/// The export is an admitted input, so any failure is external (refinement 8).
-fn p1_export(inputs: &M5Inputs, config: D9PilotConfig) -> ResultBox<Option<D9Binding>> {
+/// Like P1's config, the pinned bytes are host-scanned before they are parsed,
+/// since the export's model paths are host-local (Astra on f8c8564d8). The
+/// export is an admitted input, so any failure is external (refinement 8).
+fn p1_export(
+    inputs: &M5Inputs,
+    admitted: &Admitted,
+    config: D9PilotConfig,
+) -> ResultBox<Option<D9Binding>> {
     let Some(file) = &inputs.pilot_export else {
         return Ok(None);
     };
     let certify = || -> ResultBox<D9Binding> {
-        let export: D9ExportV1 = strict_json(&file.read()?)?;
+        let bytes = file.read()?;
+        refuse_host_bytes("P1's certified export", &bytes, &admitted.machine_host)?;
+        let export: D9ExportV1 = strict_json(&bytes)?;
         Ok(D9Binding::certify(config, export)?)
     };
     certify()
@@ -1561,6 +1569,10 @@ struct Plan {
     tripwire: Value,
     init: u64,
     archived: Option<Checkpoint>,
+    /// PR3: P1's certified export binding, certified once at the end of the
+    /// plan; the run's provider plays exactly this binding (Astra on
+    /// f8c8564d8).
+    p1: Option<D9Binding>,
 }
 
 /// `execute_locked` taking the lineage lock itself (tests; `launch` takes it
@@ -1767,8 +1779,6 @@ fn plan(
     };
     let shared = SharedPins::read(inputs, admitted)?;
     let config = config_with(args, inputs, admitted, run, intent, &shared)?;
-    // PR3: P1's certified export is checked before the run opens.
-    let p1_binding = p1_export(inputs, shared.pilot_config.clone())?;
     let entry = training_entry(&admitted.entries, run)?.cloned();
     if args.prepare {
         if entry.is_some() || inputs.manifest_prefix_sha256 != inputs.manifest.sha256 {
@@ -1782,11 +1792,6 @@ fn plan(
             entry.as_ref().ok_or("missing training_run entry")?,
             machine,
         )?;
-        // Lead, 2026-12-06: m5-run plays P1 only through its certified export, so a
-        // run without one is refused here, before it opens.
-        if p1_binding.is_none() {
-            return Err("m5-run needs P1's certified export (inputs pilot_export)".into());
-        }
     }
     config.preflight_open()?;
     let tripwire = serde_json::to_value(&config.tripwire)?;
@@ -1930,6 +1935,17 @@ fn plan(
     } else {
         None
     };
+    // PR3: P1's certified export comes after every read-only check above, so
+    // an export problem never masks a damaged run (Astra on f8c8564d8).
+    // m5-run plays P1 only through it (lead, 2026-12-06), so a missing export is
+    // refused here, before the run opens, as an admitted input's failure.
+    let p1 = p1_export(inputs, admitted, shared.pilot_config.clone())?;
+    if !args.prepare && p1.is_none() {
+        return Err(external(
+            "P1's certified export",
+            "m5-run plays P1 only through it, and inputs give no pilot_export".into(),
+        ));
+    }
     Ok(Plan {
         _lineage_lock: lineage_lock,
         lineage,
@@ -1944,6 +1960,7 @@ fn plan(
         tripwire,
         init,
         archived,
+        p1,
     })
 }
 
@@ -1970,6 +1987,7 @@ fn apply(
         tripwire,
         init,
         archived,
+        p1,
     } = plan;
     let machine = admitted.machine_host.as_str();
     let run = args.run.as_str();
@@ -2103,12 +2121,9 @@ fn apply(
             entry.as_ref().ok_or("missing training_run entry")?,
             &bytes,
         )?;
-        // PR3: P1 plays only through its certified export, in supervised D9
-        // workers.
-        let pilots = M5Pilots {
-            base: pilots,
-            p1: p1_binding,
-        };
+        // PR3: P1 plays only through the binding the plan certified, in
+        // supervised D9 workers.
+        let pilots = M5Pilots { base: pilots, p1 };
         // Round 24 finding 1: update receipts stream as they come; the exit is
         // held until the driver has closed (fallibly, under the run lock).
         let mut exit = None;
