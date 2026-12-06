@@ -17,9 +17,9 @@ use mtg_kernel::cube_training_driver_v1::fixtures::{
 };
 use mtg_kernel::cube_training_driver_v1::{
     check_stop_ledger, load_checkpoint_read_only_v1, prune_checkpoint, tripwire_games_for_test,
-    CensusBaselineFiles, CensusBaselinePin, LineageSegment, PilotPin, PilotProvider, PilotSchedule,
-    PilotSelection, PilotSwitch, ResumeAuthorization, RunConfig, RunOutcome, Segment,
-    TrainingDriver, TrainingDriverError, TripwireMode,
+    CensusBaselineFiles, CensusBaselinePin, LineageSegment, OpenIntent, PilotPin, PilotProvider,
+    PilotSchedule, PilotSelection, PilotSwitch, ResumeAuthorization, RunConfig, RunOutcome,
+    Segment, TrainingDriver, TrainingDriverError, TripwireMode,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -478,6 +478,43 @@ fn two_action_part3_uses_real_replay_cap_and_stop() {
 }
 
 #[test]
+fn a_pick_phase_preparation_writes_nothing_into_its_builder() {
+    // Round 20 finding 1: the completed builder is opened read-only as the
+    // pick phase's predecessor. No runner marker appears in it while it is
+    // open, so a crash there cannot leave one, and its store is byte-for-byte
+    // unchanged after the pick phase starts.
+    let temp = TempTestDir::new("read-only-builder");
+    let cube = pool();
+    let b1 = temp.join("b1");
+    let mut builder = TrainingDriver::open(
+        config(&b1, "b1", Segment::BuilderOnly, 1),
+        model_rows(),
+        1234,
+    )
+    .expect("open builder");
+    assert_eq!(
+        builder.run_next_update(&cube, &FixturePilot(Arc::new(NaturalPilot))),
+        Ok(RunOutcome::Published { update: 0 })
+    );
+    drop(builder);
+    let before = directory_bytes(&b1);
+    let mut read_only = config(&b1, "b1", Segment::BuilderOnly, 1);
+    read_only.open_intent = OpenIntent::ReadCompletedBuilder;
+    let builder =
+        TrainingDriver::open(read_only, model_rows(), 1234).expect("open builder read-only");
+    assert!(!b1.join("runner-active.json").exists());
+    let picks = TrainingDriver::start_pick_phase(
+        &builder,
+        config(&temp.join("k1"), "k1", Segment::PickPhase, 1),
+    )
+    .expect("start pick phase");
+    assert!(!b1.join("runner-active.json").exists());
+    drop(picks);
+    drop(builder);
+    assert_eq!(directory_bytes(&b1), before);
+}
+
+#[test]
 fn head_updates_and_optimizer_state_cross_the_segment_boundary() {
     let temp = TempTestDir::new("boundary");
     let cube = pool();
@@ -615,12 +652,14 @@ fn pinned_league_snapshot_cannot_be_pruned() {
     assert!(snapshot.exists());
 }
 
+#[cfg(feature = "m5-driver-fixtures")]
 #[test]
 fn uniform_pilot_lineage_is_refused_outside_shakedown() {
     let temp = TempTestDir::new("lineage");
     let mut config = config(&temp.join("m5"), "b2", Segment::PickPhase, 1);
     config.label = "training".to_owned();
     config.namespace = "m5-train".to_owned();
+    config.unbound_m5_fixture = true;
     config.pilot = PilotSchedule {
         initial: PilotSelection::Checkpoint { pin: pilot_pin() },
         switch: None,
@@ -636,12 +675,14 @@ fn uniform_pilot_lineage_is_refused_outside_shakedown() {
     assert!(error.to_string().contains("uniform-pilot lineage"));
 }
 
+#[cfg(feature = "m5-driver-fixtures")]
 #[test]
 fn missing_gate_pin_pauses_before_touching_a_batch() {
     let temp = TempTestDir::new("gate");
     let mut config = config(&temp.join("k2"), "k2", Segment::BuilderOnly, 1);
     config.label = "training".to_owned();
     config.namespace = "m5-train".to_owned();
+    config.unbound_m5_fixture = true;
     config.pilot = PilotSchedule {
         initial: PilotSelection::Checkpoint { pin: pilot_pin() },
         switch: Some(PilotSwitch {
@@ -2467,6 +2508,7 @@ fn resume_checks_receipt_binding_and_rejects_missing_game_fields() {
     assert!(error.to_string().contains("missing field") && error.to_string().contains("games"));
 }
 
+#[cfg(feature = "m5-driver-fixtures")]
 fn split_json_array_elements(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut elements = Vec::new();
@@ -2518,16 +2560,868 @@ fn signed_shakedown_checkpoint_marks_match_a6_and_d0() {
 }
 
 #[test]
-fn m5_l3_host_loss_replays_interrupted_batch_with_exact_checkpoint_and_straddling_tripwire_parity()
-{
-    use mtg_kernel::cube_pod_runner_v1::{PodRecordVersion, POD_RECORD_SCHEMA_V3};
-    use mtg_kernel::cube_seat_v1::{PilotSampleCounts, M4_INTERFACES_VERSION_V3};
-    use mtg_kernel::cube_training_driver_v1::HostLossPolicy;
+fn d8_pending_and_published_copies_reconcile_by_batch_number() {
+    // Finding 3: D0/D8 stores keep their directory spellings. Conflicting pending
+    // and published copies named update-1 are refused before any receipt.
+    let temp = TempTestDir::new("d8-batch-number");
+    let root = temp.join("b1");
+    let pilot = FixturePilot(Arc::new(NaturalPilot));
+    let mut driver = TrainingDriver::open(
+        config(&root, "b1", Segment::BuilderOnly, 2),
+        model_rows(),
+        1234,
+    )
+    .unwrap();
+    for update in 0..2 {
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update })
+        );
+    }
+    drop(driver);
+    fs::rename(
+        root.join("updates/update-0001"),
+        root.join("updates/update-1"),
+    )
+    .unwrap();
+    let pending = root.join("pending/update-1");
+    fs::create_dir_all(&pending).unwrap();
+    for entry in fs::read_dir(root.join("updates/update-1")).unwrap() {
+        let path = entry.unwrap().path();
+        fs::copy(&path, pending.join(path.file_name().unwrap())).unwrap();
+    }
+    fs::write(pending.join("update.json"), b"{}\n").unwrap();
+    let mut commit = read_value(&pending.join("commit.json"));
+    commit["files"]["update.json"] = sha256_hex(b"{}\n").into();
+    fs::write(
+        pending.join("commit.json"),
+        serde_json::to_vec_pretty(&commit).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+    let proof = manifest_resume(&temp.join("manifest.md"), "b1", 2);
 
-    struct StraddlingPilot;
-    impl GamePilot for StraddlingPilot {
+    let before = directory_bytes(&root);
+    let mut resume = config(&root, "b1", Segment::BuilderOnly, 2);
+    resume.resume = Some(proof.clone());
+    let error = TrainingDriver::open(resume, model_rows(), 1234)
+        .err()
+        .expect("conflicting copies of a batch are refused");
+    assert!(error.to_string().contains("commits differ"), "{error}");
+    assert_eq!(directory_bytes(&root), before);
+
+    // Without the conflicting copy, the same proof still authorizes the resume.
+    fs::remove_dir_all(&pending).unwrap();
+    fs::rename(
+        root.join("updates/update-1"),
+        root.join("updates/update-0001"),
+    )
+    .unwrap();
+    let mut retry = config(&root, "b1", Segment::BuilderOnly, 2);
+    retry.resume = Some(proof);
+    let resumed = TrainingDriver::open(retry, model_rows(), 1234).expect("retry");
+    assert_eq!(resumed.next_update(), 2);
+}
+
+#[test]
+fn d8_alias_and_same_name_copies_are_settled_before_any_receipt() {
+    // Finding 3: equal commits under different spellings are aliases and are
+    // refused before a receipt; the same name with an equal commit is reused.
+    let temp = TempTestDir::new("d8-batch-alias");
+    let root = temp.join("b1");
+    let pilot = FixturePilot(Arc::new(NaturalPilot));
+    let mut driver = TrainingDriver::open(
+        config(&root, "b1", Segment::BuilderOnly, 2),
+        model_rows(),
+        1234,
+    )
+    .unwrap();
+    for update in 0..2 {
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update })
+        );
+    }
+    drop(driver);
+    let copy_batch = |name: &str| {
+        let pending = root.join("pending").join(name);
+        fs::create_dir_all(&pending).unwrap();
+        for entry in fs::read_dir(root.join("updates/update-0001")).unwrap() {
+            let path = entry.unwrap().path();
+            fs::copy(&path, pending.join(path.file_name().unwrap())).unwrap();
+        }
+        pending
+    };
+    fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+    let proof = manifest_resume(&temp.join("manifest.md"), "b1", 2);
+
+    let alias = copy_batch("update-1");
+    let before = directory_bytes(&root);
+    let mut resume = config(&root, "b1", Segment::BuilderOnly, 2);
+    resume.resume = Some(proof.clone());
+    let error = TrainingDriver::open(resume, model_rows(), 1234)
+        .err()
+        .expect("an aliased copy of a batch is refused");
+    assert!(error.to_string().contains("different names"), "{error}");
+    assert_eq!(directory_bytes(&root), before);
+
+    // The same name with an equal commit: recovery reuses the published copy, and
+    // the same proof, still unspent, resumes.
+    fs::remove_dir_all(&alias).unwrap();
+    let same = copy_batch("update-0001");
+    let published = fs::read(root.join("updates/update-0001/commit.json")).unwrap();
+    let mut retry = config(&root, "b1", Segment::BuilderOnly, 2);
+    retry.resume = Some(proof);
+    let resumed = TrainingDriver::open(retry, model_rows(), 1234).expect("retry");
+    assert_eq!(resumed.next_update(), 2);
+    drop(resumed);
+    assert!(!same.exists());
+    assert_eq!(
+        fs::read(root.join("updates/update-0001/commit.json")).unwrap(),
+        published
+    );
+}
+
+#[test]
+fn d8_two_pending_copies_of_one_batch_are_refused_before_any_receipt() {
+    // Finding 2: two pending spellings of the next batch, with no published copy,
+    // are refused before a receipt; the same proof resumes once one is removed.
+    let temp = TempTestDir::new("d8-pending-aliases");
+    let root = temp.join("b1");
+    let pilot = FixturePilot(Arc::new(NaturalPilot));
+    let mut driver = TrainingDriver::open(
+        config(&root, "b1", Segment::BuilderOnly, 3),
+        model_rows(),
+        1234,
+    )
+    .unwrap();
+    for update in 0..3 {
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update })
+        );
+    }
+    drop(driver);
+    fs::create_dir_all(root.join("pending")).unwrap();
+    fs::rename(
+        root.join("updates/update-0002"),
+        root.join("pending/update-0002"),
+    )
+    .unwrap();
+    let alias = root.join("pending/update-2");
+    fs::create_dir_all(&alias).unwrap();
+    for entry in fs::read_dir(root.join("pending/update-0002")).unwrap() {
+        let path = entry.unwrap().path();
+        fs::copy(&path, alias.join(path.file_name().unwrap())).unwrap();
+    }
+    fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+    let proof = manifest_resume(&temp.join("manifest.md"), "b1", 3);
+
+    let before = directory_bytes(&root);
+    let mut resume = config(&root, "b1", Segment::BuilderOnly, 3);
+    resume.resume = Some(proof.clone());
+    let error = TrainingDriver::open(resume, model_rows(), 1234)
+        .err()
+        .expect("two pending copies of a batch are refused");
+    assert!(error.to_string().contains("two pending copies"), "{error}");
+    assert_eq!(directory_bytes(&root), before);
+
+    fs::remove_dir_all(&alias).unwrap();
+    let mut retry = config(&root, "b1", Segment::BuilderOnly, 3);
+    retry.resume = Some(proof);
+    let resumed = TrainingDriver::open(retry, model_rows(), 1234).expect("retry");
+    assert_eq!(resumed.next_update(), 3);
+}
+
+/// M5 driver tests that open `m5-train` plans without a launcher binding. They
+/// need the test-only `m5-driver-fixtures` feature (finding 7 of the PR2 review).
+#[cfg(feature = "m5-driver-fixtures")]
+mod m5_driver_fixtures {
+    use super::*;
+
+    #[test]
+    fn m5_l3_host_loss_replays_interrupted_batch_with_exact_checkpoint_and_straddling_tripwire_parity(
+    ) {
+        use mtg_kernel::cube_pod_runner_v1::{PodRecordVersion, POD_RECORD_SCHEMA_V3};
+        use mtg_kernel::cube_seat_v1::{PilotSampleCounts, M4_INTERFACES_VERSION_V3};
+        use mtg_kernel::cube_training_driver_v1::HostLossPolicy;
+
+        struct StraddlingPilot;
+        impl GamePilot for StraddlingPilot {
+            fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
+                let mut counts = PilotSampleCounts::default();
+                let card = spec.decks[0].card_ids()[0];
+                counts.decisions = 2;
+                counts.offered_decisions_by_card.insert(card, 2);
+                counts.offered_actions_by_card.insert(card, 3);
+                counts.chosen_by_card.insert(card, 1);
+                AttemptOutcome {
+                    decisions: 2,
+                    physical_decisions: Some(2),
+                    policy_steps: Some(2),
+                    end: GameEnd::Natural {
+                        winner_seat: Some(spec.seats[(spec.action_seed % 2) as usize]),
+                        reason: "m5-l3-fixture".to_owned(),
+                    },
+                    last_action_source: Some(card),
+                    first_player_seat: Some(spec.seats[0]),
+                    last_acting_seat: Some(spec.seats[(spec.action_seed % 2) as usize]),
+                    pilot_sample: Some(counts),
+                }
+            }
+        }
+
+        let make_m5_cfg = |root: &Path| {
+            let mut cfg = RunConfig::m5_unbound_fixture(
+                root,
+                "b1",
+                Segment::BuilderOnly,
+                2,
+                PilotSchedule {
+                    initial: PilotSelection::Checkpoint { pin: pilot_pin() },
+                    switch: None,
+                },
+            );
+            cfg.runtime_host = Some(M5_TEST_HOST.to_owned());
+            cfg
+        };
+
+        let temp = TempTestDir::new("m5-l3-replay");
+        let direct_root = temp.join("direct");
+        let cube = pool();
+        let pilot = FixturePilot(Arc::new(StraddlingPilot));
+
+        // Uninterrupted reference execution across 2 updates (2,240 games, straddling the rolling window).
+        let mut direct =
+            TrainingDriver::open(make_m5_cfg(&direct_root), model_rows(), 1234).unwrap();
+        for u in 0..2 {
+            assert_eq!(
+                direct.run_next_update(&cube, &pilot),
+                Ok(RunOutcome::Published { update: u })
+            );
+        }
+        let direct_sha = direct.checkpoint_state_sha256().to_owned();
+        let direct_u1_ckpt =
+            fs::read(direct_root.join("updates/update-0001/checkpoint.json")).unwrap();
+        let direct_u1_pods = fs::read(direct_root.join("updates/update-0001/pods.json")).unwrap();
+        let direct_u1_sample = fs::read(direct_root.join("pilot_path/update-0001.json")).unwrap();
+        let direct_tripwire_games = tripwire_games_for_test(&direct_root).unwrap();
+        assert_eq!(direct_tripwire_games, 2 * 16 * 70);
+        drop(direct);
+
+        // Simulate host loss mid-uncommitted update 1 (partial pods staged in pending/update-0001, no commit.json,
+        // runner-active.json left behind).
+        let replay_root = temp.join("replay");
+        let mut interrupted =
+            TrainingDriver::open(make_m5_cfg(&replay_root), model_rows(), 1234).unwrap();
+        assert_eq!(
+            interrupted.run_next_update(&cube, &pilot),
+            Ok(RunOutcome::Published { update: 0 })
+        );
+        drop(interrupted);
+        let pending_u1 = replay_root.join("pending/update-0001/partial");
+        fs::create_dir_all(&pending_u1).unwrap();
+        fs::write(pending_u1.join("pod-000016.json"), b"{\"partial\":true}").unwrap();
+        fs::write(replay_root.join("runner-active.json"), b"null\n").unwrap();
+
+        // R1 check: relaunching without a resume entry under L3 ReplayInterruptedBatch
+        // must fail closed with ResumeAuthorizationRequired and write NO stops/ record,
+        // leaving proof-backed recovery possible.
+        let no_proof_cfg = make_m5_cfg(&replay_root);
+        assert_eq!(
+            TrainingDriver::open(no_proof_cfg, model_rows(), 1234).err(),
+            Some(TrainingDriverError::ResumeAuthorizationRequired)
+        );
+        assert!(
+            !replay_root.join("stops").exists()
+                || fs::read_dir(replay_root.join("stops"))
+                    .unwrap()
+                    .next()
+                    .is_none(),
+            "unproven L3 relaunch must not write a permanent process_death stop"
+        );
+
+        // Verify D0 AbandonTouchedBatch would refuse this exact state, while M5 ReplayInterruptedBatch
+        // recovers cleanly with a pinned host-loss resume entry.
+        let mut resume_cfg = make_m5_cfg(&replay_root);
+        assert_eq!(
+            resume_cfg.host_loss_policy,
+            HostLossPolicy::ReplayInterruptedBatch
+        );
+        assert_eq!(resume_cfg.pod_record_version, PodRecordVersion::V3);
+        assert_eq!(resume_cfg.interfaces, M4_INTERFACES_VERSION_V3);
+        assert!(!resume_cfg.fill_pod_tails);
+        resume_cfg.resume = Some(m5_manifest_resume(
+            &temp.join("m5-resume.md"),
+            "m5-train/b1",
+            1,
+            M5_TEST_HOST,
+        ));
+
+        let mut resumed = TrainingDriver::open(resume_cfg, model_rows(), 1234).unwrap();
+        assert_eq!(resumed.next_update(), 1);
+        assert!(!replay_root.join("pending/update-0001").exists());
+        assert_eq!(
+            resumed.run_next_update(&cube, &pilot),
+            Ok(RunOutcome::Published { update: 1 })
+        );
+        assert_eq!(resumed.checkpoint_state_sha256(), direct_sha);
+        assert_eq!(
+            fs::read(replay_root.join("updates/update-0001/checkpoint.json")).unwrap(),
+            direct_u1_ckpt
+        );
+        assert_eq!(
+            fs::read(replay_root.join("updates/update-0001/pods.json")).unwrap(),
+            direct_u1_pods
+        );
+        assert_eq!(
+            fs::read(replay_root.join("pilot_path/update-0001.json")).unwrap(),
+            direct_u1_sample
+        );
+        assert_eq!(
+            fs::read(replay_root.join("updates/update-0001/pilot_path.json")).unwrap(),
+            direct_u1_sample
+        );
+        assert_eq!(
+            tripwire_games_for_test(&replay_root).unwrap(),
+            direct_tripwire_games
+        );
+        drop(resumed);
+
+        // Check v3 schema: timing sidecar stays outside commit.json, while deterministic
+        // pilot_path.json is pinned in commit.json and recovered idempotently if deleted.
+        let commit = read_value(&replay_root.join("updates/update-0001/commit.json"));
+        let commit_files = commit["files"].as_object().unwrap();
+        assert!(!commit_files.contains_key("timing"));
+        assert!(commit_files.contains_key("pilot_path.json"));
+        assert!(replay_root
+            .join("timing/update-0001/pod-000016.jsonl")
+            .is_file());
+        fs::remove_file(replay_root.join("pilot_path/update-0001.json")).unwrap();
+        let reopened = TrainingDriver::open(make_m5_cfg(&replay_root), model_rows(), 1234).unwrap();
+        drop(reopened);
+        assert_eq!(
+            fs::read(replay_root.join("pilot_path/update-0001.json")).unwrap(),
+            direct_u1_sample
+        );
+        let mut pods_raw = String::new();
+        std::io::Read::read_to_string(
+            &mut flate2::read::GzDecoder::new(
+                fs::File::open(replay_root.join("updates/update-0001/pods.json")).unwrap(),
+            ),
+            &mut pods_raw,
+        )
+        .unwrap();
+        let raw_pods = split_json_array_elements(&pods_raw);
+        assert_eq!(raw_pods.len(), 16);
+        mtg_kernel::cube_pod_runner_v1::validate_pod_record_json(raw_pods[0]).unwrap();
+        let pods: Vec<serde_json::Value> = serde_json::from_str(&pods_raw).unwrap();
+        assert_eq!(pods[0]["schema"], POD_RECORD_SCHEMA_V3);
+        assert_eq!(pods[0]["interfaces"], M4_INTERFACES_VERSION_V3);
+        let a0 = &pods[0]["games"][0]["attempts"][0];
+        assert!(a0["first_player_seat"].is_u64());
+        assert!(a0["last_acting_seat"].is_u64());
+        assert!(matches!(
+            a0["last_acting_arm"].as_str(),
+            Some("learning" | "older" | "fixture")
+        ));
+
+        // Idempotent reopen on clean recovered root changes no byte.
+        let reopened = TrainingDriver::open(make_m5_cfg(&replay_root), model_rows(), 1234).unwrap();
+        assert_eq!(reopened.checkpoint_state_sha256(), direct_sha);
+    }
+
+    #[test]
+    fn m5_l3_host_loss_preserves_execution_zero_watchdog_and_enforces_hang_on_second_expiry() {
+        struct AlwaysWatchdogPilot;
+        impl GamePilot for AlwaysWatchdogPilot {
+            fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
+                AttemptOutcome {
+                    decisions: 1,
+                    physical_decisions: None,
+                    policy_steps: None,
+                    end: watchdog_game_end(),
+                    last_action_source: None,
+                    first_player_seat: Some(spec.seats[0]),
+                    last_acting_seat: None,
+                    pilot_sample: None,
+                }
+            }
+        }
+
+        let temp = TempTestDir::new("m5-l3-watchdog-distinct");
+        let root = temp.join("b1");
+        let make_cfg = || {
+            let mut cfg = RunConfig::m5_unbound_fixture(
+                &root,
+                "b1",
+                Segment::BuilderOnly,
+                1,
+                PilotSchedule {
+                    initial: PilotSelection::Checkpoint { pin: pilot_pin() },
+                    switch: None,
+                },
+            );
+            cfg.runtime_host = Some(M5_TEST_HOST.to_owned());
+            cfg
+        };
+        let mut driver = TrainingDriver::open(make_cfg(), model_rows(), 1234).unwrap();
+        drop(driver);
+
+        // Simulate execution 0 already expired on watchdog (pod 0, game 0) and persisted
+        // watchdog/update-0000.json, followed by a host loss mid-execution-1.
+        fs::create_dir_all(root.join("watchdog")).unwrap();
+        let void_record = serde_json::json!({
+            "schema": "mtg-kernel-cube-stop/v1",
+            "kind": "watchdog_void",
+            "run": "b1",
+            "batch_index": 0,
+            "pod": 0,
+            "pairing": 0,
+            "game": 0,
+            "decks": [0, 1],
+            "attempts": [{"deal_seed": 1, "stop_kind": "terminal:watchdog", "last_action_source": null}],
+            "hang": null,
+            "first_watchdog_pod": 0,
+            "first_watchdog_game": 0,
+            "second_watchdog_pod": null,
+            "second_watchdog_game": null,
+            "firing": null,
+            "process_death": null,
+            "error": null,
+            "batch": []
+        });
+        fs::write(
+            root.join("watchdog/update-0000.json"),
+            serde_json::to_vec_pretty(&void_record).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("pending/update-0000/partial")).unwrap();
+        fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+
+        let mut resume_cfg = make_cfg();
+        resume_cfg.resume = Some(m5_manifest_resume(
+            &temp.join("wd-resume.md"),
+            "m5-train/b1",
+            0,
+            M5_TEST_HOST,
+        ));
+        driver = TrainingDriver::open(resume_cfg, model_rows(), 1234).unwrap();
+        let pilot = FixturePilot(Arc::new(AlwaysWatchdogPilot));
+        // Must immediately trigger hang/watchdog_stop on execution 1 (NOT grant another watchdog retry!).
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Stopped {
+                update: 0,
+                kind: "watchdog_stop".to_owned(),
+            })
+        );
+        let stop = read_value(&root.join("stops/stop-0000.json"));
+        assert_eq!(stop["hang"], true);
+        assert_eq!(stop["first_watchdog_pod"], 0);
+        assert_eq!(stop["first_watchdog_game"], 0);
+        assert_eq!(stop["second_watchdog_pod"], 0);
+        assert_eq!(stop["second_watchdog_game"], 0);
+        assert_eq!(stop["firing"]["rule"]["target"], "hang");
+        drop(driver);
+
+        // Ledger precedence over the watchdog budget: a later host loss with a resume
+        // entry never reopens the stopped batch. Nothing in the store changes, and the
+        // execution-0 watchdog record and the ledgered stop stay as they are.
+        fs::create_dir_all(root.join("pending/update-0000/partial")).unwrap();
+        fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+        let before = directory_bytes(&root);
+        let mut again = make_cfg();
+        again.resume = Some(m5_manifest_resume(
+            &temp.join("wd-resume-again.md"),
+            "m5-train/b1",
+            0,
+            M5_TEST_HOST,
+        ));
+        let error = TrainingDriver::open(again, model_rows(), 1234)
+            .err()
+            .expect("a ledgered stop is never resumed");
+        assert!(error.to_string().contains("holds a stop record"), "{error}");
+        assert_eq!(directory_bytes(&root), before);
+    }
+
+    #[test]
+    fn m5_v3_null_attribution_worker_parity_and_fill_pod_tails_ordered_stop() {
+        use mtg_kernel::cube_seat_v1::PilotSampleCounts;
+
+        // Pilot that exercises:
+        // - attempt 0 halt with decisions == 0 (explicit null last_acting_seat & last_acting_arm)
+        // - attempt 1 completed with non-null first_player_seat, last_acting_seat, last_acting_arm
+        // - deterministic sampled offered/chosen counts across 1 vs 4 workers.
+        struct ZeroDecisionThenNaturalPilot {
+            attempt0_action_seed: u64,
+        }
+        impl GamePilot for ZeroDecisionThenNaturalPilot {
+            fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
+                if spec.action_seed == self.attempt0_action_seed {
+                    return AttemptOutcome {
+                        decisions: 0,
+                        physical_decisions: Some(0),
+                        policy_steps: Some(0),
+                        end: GameEnd::SessionError {
+                            code: "reset_failed".to_owned(),
+                            message: "zero-decision halt".to_owned(),
+                        },
+                        last_action_source: None,
+                        first_player_seat: None,
+                        last_acting_seat: None,
+                        pilot_sample: None,
+                    };
+                }
+                let card = spec.decks[0].card_ids()[0];
+                let mut counts = PilotSampleCounts {
+                    decisions: 4,
+                    offered_decisions_null: 2,
+                    offered_actions_null: 3,
+                    chosen_null: 2,
+                    ..PilotSampleCounts::default()
+                };
+                counts.offered_decisions_by_card.insert(card, 3);
+                counts.offered_actions_by_card.insert(card, 5);
+                counts.chosen_by_card.insert(card, 2);
+                AttemptOutcome {
+                    decisions: 4,
+                    physical_decisions: Some(4),
+                    policy_steps: Some(4),
+                    end: GameEnd::Natural {
+                        winner_seat: Some(spec.seats[1]),
+                        reason: "natural".to_owned(),
+                    },
+                    last_action_source: Some(card),
+                    first_player_seat: Some(spec.seats[0]),
+                    last_acting_seat: Some(spec.seats[1]),
+                    pilot_sample: Some(counts),
+                }
+            }
+        }
+
+        let temp = TempTestDir::new("m5-v3-worker-parity");
+        let cube = pool();
+        let pod0_play_seed =
+            mtg_kernel::cube_pod_runner_v1::pod_play_seed("m5-train", "b1", 0).unwrap();
+        let pod0_game0_seed = mtg_kernel::cube_draft_v1::game_seed(pod0_play_seed, 0);
+        let attempt0_action_seed =
+            mtg_kernel::cube_pod_runner_v1::attempt_seeds(pod0_game0_seed, 0).2;
+        let pilot = FixturePilot(Arc::new(ZeroDecisionThenNaturalPilot {
+            attempt0_action_seed,
+        }));
+
+        let run_with_workers = |name: &str, workers: usize| {
+            let root = temp.join(name);
+            let mut cfg = RunConfig::m5_unbound_fixture(
+                &root,
+                "b1",
+                Segment::BuilderOnly,
+                1,
+                PilotSchedule {
+                    initial: PilotSelection::Checkpoint { pin: pilot_pin() },
+                    switch: None,
+                },
+            );
+            cfg.workers = workers;
+            cfg.pilot_sample_denom = 4;
+            let mut driver = TrainingDriver::open(cfg, model_rows(), 1234).unwrap();
+            assert_eq!(
+                driver.run_next_update(&cube, &pilot),
+                Ok(RunOutcome::Published { update: 0 })
+            );
+            (
+                driver.checkpoint_state_sha256().to_owned(),
+                fs::read(root.join("updates/update-0000/pods.json")).unwrap(),
+                fs::read(root.join("pilot_path/update-0000.json")).unwrap(),
+                root,
+            )
+        };
+
+        let (sha1, pods1, sample1, root1) = run_with_workers("w1", 1);
+        let (sha4, pods4, sample4, _root4) = run_with_workers("w4", 4);
+        assert_eq!(sha1, sha4);
+        assert_eq!(pods1, pods4);
+        assert_eq!(sample1, sample4);
+
+        let sample_doc = read_value(&root1.join("pilot_path/update-0000.json"));
+        assert_eq!(sample_doc["sample_denom"], 4);
+        assert_eq!(sample_doc["total_games"], 16 * 70);
+        assert!(sample_doc["sampled_games"].as_u64().unwrap() > 0);
+        let sampled_decisions = sample_doc["sampled_decisions"].as_u64().unwrap();
+        assert!(sampled_decisions > 0);
+        assert_eq!(sample_doc["sampled_refused_decisions"], 0);
+        let chosen_card_sum: u64 = sample_doc["chosen_by_card"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v.as_u64().unwrap())
+            .sum();
+        let chosen_null = sample_doc["chosen_null"].as_u64().unwrap();
+        assert_eq!(chosen_card_sum + chosen_null, sampled_decisions);
+
+        // R3 check: an uninstrumented pilot that omits pilot_sample on a sampled
+        // game with decisions > 0 must fail closed instead of silently reporting zeros.
+        struct UninstrumentedPilot;
+        impl GamePilot for UninstrumentedPilot {
+            fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
+                AttemptOutcome {
+                    decisions: 2,
+                    physical_decisions: Some(2),
+                    policy_steps: Some(2),
+                    end: GameEnd::Natural {
+                        winner_seat: Some(spec.seats[0]),
+                        reason: "natural".to_owned(),
+                    },
+                    last_action_source: None,
+                    first_player_seat: Some(spec.seats[0]),
+                    last_acting_seat: Some(spec.seats[0]),
+                    pilot_sample: None,
+                }
+            }
+        }
+        let uninst_root = temp.join("uninstrumented-r3");
+        let mut uninst_cfg = RunConfig::m5_unbound_fixture(
+            &uninst_root,
+            "b1",
+            Segment::BuilderOnly,
+            1,
+            PilotSchedule {
+                initial: PilotSelection::Checkpoint { pin: pilot_pin() },
+                switch: None,
+            },
+        );
+        uninst_cfg.workers = 1;
+        uninst_cfg.pilot_sample_denom = 1;
+        let mut uninst_driver = TrainingDriver::open(uninst_cfg, model_rows(), 1234).unwrap();
+        let uninst_pilot = FixturePilot(Arc::new(UninstrumentedPilot));
+        let err = uninst_driver
+            .run_next_update(&cube, &uninst_pilot)
+            .expect_err("uninstrumented pilot on sampled game must fail closed");
+        assert!(
+            matches!(
+                err,
+                TrainingDriverError::Pod(
+                    mtg_kernel::cube_pod_runner_v1::PodRunnerError::InvalidPlan(_)
+                )
+            ),
+            "unexpected error: {err:?}"
+        );
+        drop(uninst_driver);
+
+        // Verify at least one zero-decision halted attempt has explicit null last_acting_seat/arm.
+        let mut pods_raw = String::new();
+        std::io::Read::read_to_string(
+            &mut flate2::read::GzDecoder::new(
+                fs::File::open(root1.join("updates/update-0000/pods.json")).unwrap(),
+            ),
+            &mut pods_raw,
+        )
+        .unwrap();
+        for raw_pod in split_json_array_elements(&pods_raw) {
+            mtg_kernel::cube_pod_runner_v1::validate_pod_record_json(raw_pod).unwrap();
+        }
+        let pods: Vec<serde_json::Value> = serde_json::from_str(&pods_raw).unwrap();
+        let mut saw_zero_decision_null = false;
+        for pod in &pods {
+            for g in pod["games"].as_array().unwrap() {
+                for a in g["attempts"].as_array().unwrap() {
+                    if a["decisions"].as_u64() == Some(0) {
+                        assert!(a["last_acting_seat"].is_null());
+                        assert!(a["last_acting_arm"].is_null());
+                        saw_zero_decision_null = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_zero_decision_null,
+            "expected zero-decision halt with explicit null attribution"
+        );
+
+        // Verify --fill-pod-tails ordered stop on Checkpoint pilot when pod 0 stops while pod 1 runs.
+        struct Pod0RetryExhaustedPilot {
+            pod0_stop_seed: u64,
+        }
+        impl GamePilot for Pod0RetryExhaustedPilot {
+            fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
+                let sample = PilotSampleCounts {
+                    decisions: 1,
+                    offered_decisions_null: 1,
+                    offered_actions_null: 1,
+                    chosen_null: 1,
+                    ..PilotSampleCounts::default()
+                };
+                if spec.episode == 0
+                    && (0..=3u8).any(|k| {
+                        mtg_kernel::cube_pod_runner_v1::attempt_seeds(self.pod0_stop_seed, k).2
+                            == spec.action_seed
+                    })
+                {
+                    return AttemptOutcome {
+                        decisions: 1,
+                        physical_decisions: Some(1),
+                        policy_steps: Some(1),
+                        end: GameEnd::DecisionCap,
+                        last_action_source: None,
+                        first_player_seat: Some(spec.seats[0]),
+                        last_acting_seat: Some(spec.seats[0]),
+                        pilot_sample: Some(sample),
+                    };
+                }
+                AttemptOutcome {
+                    decisions: 1,
+                    physical_decisions: Some(1),
+                    policy_steps: Some(1),
+                    end: GameEnd::Natural {
+                        winner_seat: Some(spec.seats[0]),
+                        reason: "natural".to_owned(),
+                    },
+                    last_action_source: None,
+                    first_player_seat: Some(spec.seats[0]),
+                    last_acting_seat: Some(spec.seats[0]),
+                    pilot_sample: Some(sample),
+                }
+            }
+        }
+
+        let pod0_play_seed =
+            mtg_kernel::cube_pod_runner_v1::pod_play_seed("m5-train", "b1", 0).unwrap();
+        let pod0_game0_seed = mtg_kernel::cube_draft_v1::game_seed(pod0_play_seed, 0);
+        let stop_pilot = FixturePilot(Arc::new(Pod0RetryExhaustedPilot {
+            pod0_stop_seed: pod0_game0_seed,
+        }));
+
+        let run_stop = |name: &str, fill_pod_tails: bool| {
+            let root = temp.join(name);
+            let mut cfg = RunConfig::m5_unbound_fixture(
+                &root,
+                "b1",
+                Segment::BuilderOnly,
+                1,
+                PilotSchedule {
+                    initial: PilotSelection::Checkpoint { pin: pilot_pin() },
+                    switch: None,
+                },
+            );
+            cfg.workers = 4;
+            cfg.fill_pod_tails = fill_pod_tails;
+            let mut driver = TrainingDriver::open(cfg, model_rows(), 1234).unwrap();
+            let outcome = driver.run_next_update(&cube, &stop_pilot).unwrap();
+            assert_eq!(
+                outcome,
+                RunOutcome::Stopped {
+                    update: 0,
+                    kind: "retry_exhausted".to_owned(),
+                }
+            );
+            read_value(&root.join("stops/stop-0000.json"))
+        };
+
+        let stop_serial = run_stop("stop-serial", false);
+        let stop_tailed = run_stop("stop-tailed", true);
+        assert_eq!(stop_serial, stop_tailed);
+        assert_eq!(stop_tailed["pod"], 0);
+        assert_eq!(stop_tailed["game"], 0);
+        assert_eq!(stop_tailed["batch"].as_array().unwrap().len(), 1);
+    }
+
+    const M5_MANIFEST_REPO_PATH: &str =
+        "LANES/lead/reviews/cube-briefs-20261122/decl-20261124/d11/M5-MANIFEST.md";
+    const M5_TEST_HOST: &str = "m5-test-host";
+
+    /// A lead-branch `M5-MANIFEST.md` whose entry 2 resumes `run_id` at `next` on `host`.
+    /// With `altered`, a later lead commit edits that entry's host.
+    /// A lead-branch `M5-MANIFEST.md` whose entry 2 resumes `run_id` at `next`.
+    /// The entry names no host and carries no free text (ruling 3, refinement 2)
+    /// unless `extra` adds a field to test the refusal. With `altered`, a later
+    /// lead commit edits the entry.
+    fn m5_manifest_resume_with(
+        manifest: &Path,
+        run_id: &str,
+        next: u64,
+        extra: Option<(&str, &str)>,
+        altered: bool,
+    ) -> ResumeAuthorization {
+        let repo = manifest.with_extension(format!(
+            "repo-{}",
+            TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&repo).unwrap();
+        manifest_git(&repo, &["init", "-q", "-b", "lead"]);
+        let manifest = repo.join(M5_MANIFEST_REPO_PATH);
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        // Refinement 3: canonical entries only, no prose (unless `prose` is set).
+        let mut bytes = String::new();
+        append_m5_entry(
+            &mut bytes,
+            1,
+            "d11_signed",
+            serde_json::json!({"lead_branch": "lead"}),
+        );
+        fs::write(&manifest, &bytes).unwrap();
+        manifest_git(&repo, &["add", "--", M5_MANIFEST_REPO_PATH]);
+        manifest_git(&repo, &["commit", "-qm", "Pin D11"]);
+        append_m5_entry(&mut bytes, 2, "resume", {
+            let mut entry = serde_json::json!({
+                "run_id": if altered { "m5-train/b9-draft" } else { run_id },
+                "last_published_update": next.saturating_sub(1),
+                "resume_batch": next,
+            });
+            if let Some((key, value)) = extra {
+                entry[key] = value.into();
+            }
+            entry
+        });
+        fs::write(&manifest, &bytes).unwrap();
+        manifest_git(&repo, &["add", "--", M5_MANIFEST_REPO_PATH]);
+        manifest_git(&repo, &["commit", "-qm", "Record host loss"]);
+        if altered {
+            bytes = bytes.replace("m5-train/b9-draft", run_id);
+            fs::write(&manifest, &bytes).unwrap();
+            manifest_git(&repo, &["add", "--", M5_MANIFEST_REPO_PATH]);
+            manifest_git(&repo, &["commit", "-qm", "Edit the recorded evidence"]);
+        }
+        ResumeAuthorization {
+            manifest,
+            manifest_sha256: sha256_hex(bytes.as_bytes()),
+            entry_seq: 2,
+            records_repository: repo,
+        }
+    }
+
+    /// `_runtime_host` is the host the resuming process runs on; the launcher checks
+    /// it against the signed host sidecar, and it never enters the entry.
+    /// One canonical M5 manifest entry: heading, blank line, and a fenced compact
+    /// JSON block, as `verify_m5_manifest_bytes` requires.
+    fn append_m5_entry(manifest: &mut String, seq: u64, kind: &str, mut fields: serde_json::Value) {
+        fields["seq"] = seq.into();
+        fields["kind"] = kind.into();
+        fields["time_et"] = "2026-11-25 12:00 ET".into();
+        fields["prefix_sha256"] = sha256_hex(manifest.as_bytes()).into();
+        if fields.get("files").is_none() {
+            fields["files"] = serde_json::json!({});
+        }
+        manifest.push_str(&format!(
+            "## Entry {seq}: {kind}\n\n```json\n{fields}\n```\n"
+        ));
+    }
+
+    fn m5_manifest_resume(
+        manifest: &Path,
+        run_id: &str,
+        next: u64,
+        _runtime_host: &str,
+    ) -> ResumeAuthorization {
+        m5_manifest_resume_with(manifest, run_id, next, None, false)
+    }
+
+    /// A learned-pilot fixture that reports sampled pilot-path counts.
+    struct SampledPilot;
+
+    impl GamePilot for SampledPilot {
         fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
-            let mut counts = PilotSampleCounts::default();
+            let mut counts = mtg_kernel::cube_seat_v1::PilotSampleCounts::default();
             let card = spec.decks[0].card_ids()[0];
             counts.decisions = 2;
             counts.offered_decisions_by_card.insert(card, 2);
@@ -2549,504 +3443,410 @@ fn m5_l3_host_loss_replays_interrupted_batch_with_exact_checkpoint_and_straddlin
         }
     }
 
-    let make_m5_cfg = |root: &Path| {
-        let mut cfg = RunConfig::m5(
+    fn m5_store_config(root: &Path, updates: u64) -> RunConfig {
+        let mut cfg = RunConfig::m5_unbound_fixture(
             root,
             "b1",
             Segment::BuilderOnly,
-            2,
+            updates,
             PilotSchedule {
                 initial: PilotSelection::Checkpoint { pin: pilot_pin() },
                 switch: None,
             },
         );
-        cfg.host = Some("m5-test-host".to_owned());
+        cfg.runtime_host = Some(M5_TEST_HOST.to_owned());
         cfg
-    };
-
-    let temp = TempTestDir::new("m5-l3-replay");
-    let direct_root = temp.join("direct");
-    let cube = pool();
-    let pilot = FixturePilot(Arc::new(StraddlingPilot));
-
-    // Uninterrupted reference execution across 2 updates (2,240 games, straddling the rolling window).
-    let mut direct = TrainingDriver::open(make_m5_cfg(&direct_root), model_rows(), 1234).unwrap();
-    for u in 0..2 {
-        assert_eq!(
-            direct.run_next_update(&cube, &pilot),
-            Ok(RunOutcome::Published { update: u })
-        );
     }
-    let direct_sha = direct.checkpoint_state_sha256().to_owned();
-    let direct_u1_ckpt = fs::read(direct_root.join("updates/update-0001/checkpoint.json")).unwrap();
-    let direct_u1_pods = fs::read(direct_root.join("updates/update-0001/pods.json")).unwrap();
-    let direct_u1_sample = fs::read(direct_root.join("pilot_path/update-0001.json")).unwrap();
-    let direct_tripwire_games = tripwire_games_for_test(&direct_root).unwrap();
-    assert_eq!(direct_tripwire_games, 2 * 16 * 70);
-    drop(direct);
 
-    // Simulate host loss mid-uncommitted update 1 (partial pods staged in pending/update-0001, no commit.json,
-    // runner-active.json left behind).
-    let replay_root = temp.join("replay");
-    let mut interrupted =
-        TrainingDriver::open(make_m5_cfg(&replay_root), model_rows(), 1234).unwrap();
-    assert_eq!(
-        interrupted.run_next_update(&cube, &pilot),
-        Ok(RunOutcome::Published { update: 0 })
-    );
-    drop(interrupted);
-    let pending_u1 = replay_root.join("pending/update-0001/partial");
-    fs::create_dir_all(&pending_u1).unwrap();
-    fs::write(pending_u1.join("pod-000016.json"), b"{\"partial\":true}").unwrap();
-    fs::write(replay_root.join("runner-active.json"), b"null\n").unwrap();
+    fn m5_published_store(root: &Path, updates: u64) -> String {
+        let pilot = FixturePilot(Arc::new(SampledPilot));
+        let mut driver = TrainingDriver::open(m5_store_config(root, updates), model_rows(), 1234)
+            .expect("open M5 store");
+        for update in 0..updates {
+            assert_eq!(
+                driver.run_next_update(&pool(), &pilot),
+                Ok(RunOutcome::Published { update })
+            );
+        }
+        driver.checkpoint_state_sha256().to_owned()
+    }
 
-    // R1 check: relaunching without a resume entry under L3 ReplayInterruptedBatch
-    // must fail closed with ResumeAuthorizationRequired and write NO stops/ record,
-    // leaving proof-backed recovery possible.
-    let no_proof_cfg = make_m5_cfg(&replay_root);
-    assert_eq!(
-        TrainingDriver::open(no_proof_cfg, model_rows(), 1234).err(),
-        Some(TrainingDriverError::ResumeAuthorizationRequired)
-    );
-    assert!(
-        !replay_root.join("stops").exists()
-            || fs::read_dir(replay_root.join("stops"))
-                .unwrap()
-                .next()
-                .is_none(),
-        "unproven L3 relaunch must not write a permanent process_death stop"
-    );
-
-    // Verify D0 AbandonTouchedBatch would refuse this exact state, while M5 ReplayInterruptedBatch
-    // recovers cleanly with a pinned host-loss resume entry.
-    let mut resume_cfg = make_m5_cfg(&replay_root);
-    assert_eq!(
-        resume_cfg.host_loss_policy,
-        HostLossPolicy::ReplayInterruptedBatch
-    );
-    assert_eq!(resume_cfg.pod_record_version, PodRecordVersion::V3);
-    assert_eq!(resume_cfg.interfaces, M4_INTERFACES_VERSION_V3);
-    assert!(!resume_cfg.fill_pod_tails);
-    resume_cfg.resume = Some(manifest_resume(
-        &temp.join("m5-resume.md"),
-        "m5-train/b1",
-        1,
-    ));
-
-    let mut resumed = TrainingDriver::open(resume_cfg, model_rows(), 1234).unwrap();
-    assert_eq!(resumed.next_update(), 1);
-    assert!(!replay_root.join("pending/update-0001").exists());
-    assert_eq!(
-        resumed.run_next_update(&cube, &pilot),
-        Ok(RunOutcome::Published { update: 1 })
-    );
-    assert_eq!(resumed.checkpoint_state_sha256(), direct_sha);
-    assert_eq!(
-        fs::read(replay_root.join("updates/update-0001/checkpoint.json")).unwrap(),
-        direct_u1_ckpt
-    );
-    assert_eq!(
-        fs::read(replay_root.join("updates/update-0001/pods.json")).unwrap(),
-        direct_u1_pods
-    );
-    assert_eq!(
-        fs::read(replay_root.join("pilot_path/update-0001.json")).unwrap(),
-        direct_u1_sample
-    );
-    assert_eq!(
-        fs::read(replay_root.join("updates/update-0001/pilot_path.json")).unwrap(),
-        direct_u1_sample
-    );
-    assert_eq!(
-        tripwire_games_for_test(&replay_root).unwrap(),
-        direct_tripwire_games
-    );
-    drop(resumed);
-
-    // Check v3 schema: timing sidecar stays outside commit.json, while deterministic
-    // pilot_path.json is pinned in commit.json and recovered idempotently if deleted.
-    let commit = read_value(&replay_root.join("updates/update-0001/commit.json"));
-    let commit_files = commit["files"].as_object().unwrap();
-    assert!(!commit_files.contains_key("timing"));
-    assert!(commit_files.contains_key("pilot_path.json"));
-    assert!(replay_root
-        .join("timing/update-0001/pod-000016.jsonl")
-        .is_file());
-    fs::remove_file(replay_root.join("pilot_path/update-0001.json")).unwrap();
-    let reopened = TrainingDriver::open(make_m5_cfg(&replay_root), model_rows(), 1234).unwrap();
-    drop(reopened);
-    assert_eq!(
-        fs::read(replay_root.join("pilot_path/update-0001.json")).unwrap(),
-        direct_u1_sample
-    );
-    let mut pods_raw = String::new();
-    std::io::Read::read_to_string(
-        &mut flate2::read::GzDecoder::new(
-            fs::File::open(replay_root.join("updates/update-0001/pods.json")).unwrap(),
-        ),
-        &mut pods_raw,
-    )
-    .unwrap();
-    let raw_pods = split_json_array_elements(&pods_raw);
-    assert_eq!(raw_pods.len(), 16);
-    mtg_kernel::cube_pod_runner_v1::validate_pod_record_json(raw_pods[0]).unwrap();
-    let pods: Vec<serde_json::Value> = serde_json::from_str(&pods_raw).unwrap();
-    assert_eq!(pods[0]["schema"], POD_RECORD_SCHEMA_V3);
-    assert_eq!(pods[0]["interfaces"], M4_INTERFACES_VERSION_V3);
-    let a0 = &pods[0]["games"][0]["attempts"][0];
-    assert!(a0["first_player_seat"].is_u64());
-    assert!(a0["last_acting_seat"].is_u64());
-    assert!(matches!(
-        a0["last_acting_arm"].as_str(),
-        Some("learning" | "older" | "fixture")
-    ));
-
-    // Idempotent reopen on clean recovered root changes no byte.
-    let reopened = TrainingDriver::open(make_m5_cfg(&replay_root), model_rows(), 1234).unwrap();
-    assert_eq!(reopened.checkpoint_state_sha256(), direct_sha);
-}
-
-#[test]
-fn m5_l3_host_loss_preserves_execution_zero_watchdog_and_enforces_hang_on_second_expiry() {
-    struct AlwaysWatchdogPilot;
-    impl GamePilot for AlwaysWatchdogPilot {
-        fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
-            AttemptOutcome {
-                decisions: 1,
-                physical_decisions: None,
-                policy_steps: None,
-                end: watchdog_game_end(),
-                last_action_source: None,
-                first_player_seat: Some(spec.seats[0]),
-                last_acting_seat: None,
-                pilot_sample: None,
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let path = entry.unwrap().path();
+            let target = to.join(path.file_name().unwrap());
+            if path.is_dir() {
+                copy_tree(&path, &target);
+            } else if fs::metadata(&path).unwrap().len() == 0 {
+                fs::write(&target, b"").unwrap();
+            } else {
+                fs::copy(&path, &target).unwrap();
             }
         }
     }
 
-    let temp = TempTestDir::new("m5-l3-watchdog-distinct");
-    let root = temp.join("b1");
-    let make_cfg = || {
-        RunConfig::m5(
-            &root,
-            "b1",
-            Segment::BuilderOnly,
-            1,
-            PilotSchedule {
-                initial: PilotSelection::Checkpoint { pin: pilot_pin() },
-                switch: None,
-            },
-        )
-    };
-    let mut driver = TrainingDriver::open(make_cfg(), model_rows(), 1234).unwrap();
-    drop(driver);
-
-    // Simulate execution 0 already expired on watchdog (pod 0, game 0) and persisted
-    // watchdog/update-0000.json, followed by a host loss mid-execution-1.
-    fs::create_dir_all(root.join("watchdog")).unwrap();
-    let void_record = serde_json::json!({
-        "schema": "mtg-kernel-cube-stop/v1",
-        "kind": "watchdog_void",
-        "run": "b1",
-        "batch_index": 0,
-        "pod": 0,
-        "pairing": 0,
-        "game": 0,
-        "decks": [0, 1],
-        "attempts": [{"deal_seed": 1, "stop_kind": "terminal:watchdog", "last_action_source": null}],
-        "hang": null,
-        "first_watchdog_pod": 0,
-        "first_watchdog_game": 0,
-        "second_watchdog_pod": null,
-        "second_watchdog_game": null,
-        "firing": null,
-        "process_death": null,
-        "error": null,
-        "batch": []
-    });
-    fs::write(
-        root.join("watchdog/update-0000.json"),
-        serde_json::to_vec_pretty(&void_record).unwrap(),
-    )
-    .unwrap();
-    fs::create_dir_all(root.join("pending/update-0000/partial")).unwrap();
-    fs::write(root.join("runner-active.json"), b"null\n").unwrap();
-
-    let mut resume_cfg = make_cfg();
-    resume_cfg.resume = Some(manifest_resume(
-        &temp.join("wd-resume.md"),
-        "m5-train/b1",
-        0,
-    ));
-    driver = TrainingDriver::open(resume_cfg, model_rows(), 1234).unwrap();
-    let pilot = FixturePilot(Arc::new(AlwaysWatchdogPilot));
-    // Must immediately trigger hang/watchdog_stop on execution 1 (NOT grant another watchdog retry!).
-    assert_eq!(
-        driver.run_next_update(&pool(), &pilot),
-        Ok(RunOutcome::Stopped {
-            update: 0,
-            kind: "watchdog_stop".to_owned(),
-        })
-    );
-    let stop = read_value(&root.join("stops/stop-0000.json"));
-    assert_eq!(stop["hang"], true);
-    assert_eq!(stop["first_watchdog_pod"], 0);
-    assert_eq!(stop["first_watchdog_game"], 0);
-    assert_eq!(stop["second_watchdog_pod"], 0);
-    assert_eq!(stop["second_watchdog_game"], 0);
-    assert_eq!(stop["firing"]["rule"]["target"], "hang");
-}
-
-#[test]
-fn m5_v3_null_attribution_worker_parity_and_fill_pod_tails_ordered_stop() {
-    use mtg_kernel::cube_seat_v1::PilotSampleCounts;
-
-    // Pilot that exercises:
-    // - attempt 0 halt with decisions == 0 (explicit null last_acting_seat & last_acting_arm)
-    // - attempt 1 completed with non-null first_player_seat, last_acting_seat, last_acting_arm
-    // - deterministic sampled offered/chosen counts across 1 vs 4 workers.
-    struct ZeroDecisionThenNaturalPilot {
-        attempt0_action_seed: u64,
-    }
-    impl GamePilot for ZeroDecisionThenNaturalPilot {
-        fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
-            if spec.action_seed == self.attempt0_action_seed {
-                return AttemptOutcome {
-                    decisions: 0,
-                    physical_decisions: Some(0),
-                    policy_steps: Some(0),
-                    end: GameEnd::SessionError {
-                        code: "reset_failed".to_owned(),
-                        message: "zero-decision halt".to_owned(),
-                    },
-                    last_action_source: None,
-                    first_player_seat: None,
-                    last_acting_seat: None,
-                    pilot_sample: None,
-                };
-            }
-            let card = spec.decks[0].card_ids()[0];
-            let mut counts = PilotSampleCounts {
-                decisions: 4,
-                offered_decisions_null: 2,
-                offered_actions_null: 3,
-                chosen_null: 2,
-                ..PilotSampleCounts::default()
-            };
-            counts.offered_decisions_by_card.insert(card, 3);
-            counts.offered_actions_by_card.insert(card, 5);
-            counts.chosen_by_card.insert(card, 2);
-            AttemptOutcome {
-                decisions: 4,
-                physical_decisions: Some(4),
-                policy_steps: Some(4),
-                end: GameEnd::Natural {
-                    winner_seat: Some(spec.seats[1]),
-                    reason: "natural".to_owned(),
-                },
-                last_action_source: Some(card),
-                first_player_seat: Some(spec.seats[0]),
-                last_acting_seat: Some(spec.seats[1]),
-                pilot_sample: Some(counts),
-            }
-        }
-    }
-
-    let temp = TempTestDir::new("m5-v3-worker-parity");
-    let cube = pool();
-    let pod0_play_seed =
-        mtg_kernel::cube_pod_runner_v1::pod_play_seed("m5-train", "b1", 0).unwrap();
-    let pod0_game0_seed = mtg_kernel::cube_draft_v1::game_seed(pod0_play_seed, 0);
-    let attempt0_action_seed = mtg_kernel::cube_pod_runner_v1::attempt_seeds(pod0_game0_seed, 0).2;
-    let pilot = FixturePilot(Arc::new(ZeroDecisionThenNaturalPilot {
-        attempt0_action_seed,
-    }));
-
-    let run_with_workers = |name: &str, workers: usize| {
-        let root = temp.join(name);
-        let mut cfg = RunConfig::m5(
-            &root,
-            "b1",
-            Segment::BuilderOnly,
-            1,
-            PilotSchedule {
-                initial: PilotSelection::Checkpoint { pin: pilot_pin() },
-                switch: None,
-            },
-        );
-        cfg.workers = workers;
-        cfg.pilot_sample_denom = 4;
-        let mut driver = TrainingDriver::open(cfg, model_rows(), 1234).unwrap();
-        assert_eq!(
-            driver.run_next_update(&cube, &pilot),
-            Ok(RunOutcome::Published { update: 0 })
-        );
-        (
-            driver.checkpoint_state_sha256().to_owned(),
-            fs::read(root.join("updates/update-0000/pods.json")).unwrap(),
-            fs::read(root.join("pilot_path/update-0000.json")).unwrap(),
-            root,
-        )
-    };
-
-    let (sha1, pods1, sample1, root1) = run_with_workers("w1", 1);
-    let (sha4, pods4, sample4, _root4) = run_with_workers("w4", 4);
-    assert_eq!(sha1, sha4);
-    assert_eq!(pods1, pods4);
-    assert_eq!(sample1, sample4);
-
-    let sample_doc = read_value(&root1.join("pilot_path/update-0000.json"));
-    assert_eq!(sample_doc["sample_denom"], 4);
-    assert_eq!(sample_doc["total_games"], 16 * 70);
-    assert!(sample_doc["sampled_games"].as_u64().unwrap() > 0);
-    let sampled_decisions = sample_doc["sampled_decisions"].as_u64().unwrap();
-    assert!(sampled_decisions > 0);
-    assert_eq!(sample_doc["sampled_refused_decisions"], 0);
-    let chosen_card_sum: u64 = sample_doc["chosen_by_card"]
-        .as_object()
-        .unwrap()
-        .values()
-        .map(|v| v.as_u64().unwrap())
-        .sum();
-    let chosen_null = sample_doc["chosen_null"].as_u64().unwrap();
-    assert_eq!(chosen_card_sum + chosen_null, sampled_decisions);
-
-    // R3 check: an uninstrumented pilot that omits pilot_sample on a sampled
-    // game with decisions > 0 must fail closed instead of silently reporting zeros.
-    struct UninstrumentedPilot;
-    impl GamePilot for UninstrumentedPilot {
-        fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
-            AttemptOutcome {
-                decisions: 2,
-                physical_decisions: Some(2),
-                policy_steps: Some(2),
-                end: GameEnd::Natural {
-                    winner_seat: Some(spec.seats[0]),
-                    reason: "natural".to_owned(),
-                },
-                last_action_source: None,
-                first_player_seat: Some(spec.seats[0]),
-                last_acting_seat: Some(spec.seats[0]),
-                pilot_sample: None,
-            }
-        }
-    }
-    let uninst_root = temp.join("uninstrumented-r3");
-    let mut uninst_cfg = RunConfig::m5(
-        &uninst_root,
-        "b1",
-        Segment::BuilderOnly,
-        1,
-        PilotSchedule {
-            initial: PilotSelection::Checkpoint { pin: pilot_pin() },
-            switch: None,
-        },
-    );
-    uninst_cfg.workers = 1;
-    uninst_cfg.pilot_sample_denom = 1;
-    let mut uninst_driver = TrainingDriver::open(uninst_cfg, model_rows(), 1234).unwrap();
-    let uninst_pilot = FixturePilot(Arc::new(UninstrumentedPilot));
-    let err = uninst_driver
-        .run_next_update(&cube, &uninst_pilot)
-        .expect_err("uninstrumented pilot on sampled game must fail closed");
-    assert!(
-        matches!(
-            err,
-            TrainingDriverError::Pod(mtg_kernel::cube_pod_runner_v1::PodRunnerError::InvalidPlan(
-                _
-            ))
-        ),
-        "unexpected error: {err:?}"
-    );
-    drop(uninst_driver);
-
-    // Verify at least one zero-decision halted attempt has explicit null last_acting_seat/arm.
-    let mut pods_raw = String::new();
-    std::io::Read::read_to_string(
-        &mut flate2::read::GzDecoder::new(
-            fs::File::open(root1.join("updates/update-0000/pods.json")).unwrap(),
-        ),
-        &mut pods_raw,
-    )
-    .unwrap();
-    for raw_pod in split_json_array_elements(&pods_raw) {
-        mtg_kernel::cube_pod_runner_v1::validate_pod_record_json(raw_pod).unwrap();
-    }
-    let pods: Vec<serde_json::Value> = serde_json::from_str(&pods_raw).unwrap();
-    let mut saw_zero_decision_null = false;
-    for pod in &pods {
-        for g in pod["games"].as_array().unwrap() {
-            for a in g["attempts"].as_array().unwrap() {
-                if a["decisions"].as_u64() == Some(0) {
-                    assert!(a["last_acting_seat"].is_null());
-                    assert!(a["last_acting_arm"].is_null());
-                    saw_zero_decision_null = true;
+    /// The committed store: updates, the index copies, league and ledger.
+    fn store_bytes(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut output = BTreeMap::new();
+        for directory in ["updates", "pilot_path", "league", "stops", "watchdog"] {
+            let path = root.join(directory);
+            if path.exists() {
+                for (key, value) in directory_bytes(&path) {
+                    output.insert(Path::new(directory).join(key), value);
                 }
             }
         }
+        output
     }
-    assert!(
-        saw_zero_decision_null,
-        "expected zero-decision halt with explicit null attribution"
-    );
 
-    // Verify --fill-pod-tails ordered stop on Checkpoint pilot when pod 0 stops while pod 1 runs.
-    struct Pod0RetryExhaustedPilot {
-        pod0_stop_seed: u64,
-    }
-    impl GamePilot for Pod0RetryExhaustedPilot {
-        fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
-            let sample = PilotSampleCounts {
-                decisions: 1,
-                offered_decisions_null: 1,
-                offered_actions_null: 1,
-                chosen_null: 1,
-                ..PilotSampleCounts::default()
-            };
-            if spec.episode == 0
-                && (0..=3u8).any(|k| {
-                    mtg_kernel::cube_pod_runner_v1::attempt_seeds(self.pod0_stop_seed, k).2
-                        == spec.action_seed
-                })
-            {
-                return AttemptOutcome {
-                    decisions: 1,
-                    physical_decisions: Some(1),
-                    policy_steps: Some(1),
-                    end: GameEnd::DecisionCap,
-                    last_action_source: None,
-                    first_player_seat: Some(spec.seats[0]),
-                    last_acting_seat: Some(spec.seats[0]),
-                    pilot_sample: Some(sample),
-                };
+    #[test]
+    fn m5_l3_four_scratch_kill_points_recover_the_committed_update() {
+        let temp = TempTestDir::new("m5-l3-kill-points");
+        let reference = temp.join("reference");
+        let reference_state = m5_published_store(&reference, 2);
+        let expected = store_bytes(&reference);
+        let expected_games = tripwire_games_for_test(&reference).unwrap();
+        let pilot = FixturePilot(Arc::new(SampledPilot));
+        // D11.9 item 1, on scratch copies: killed before commit.json, between
+        // commit.json and the rename, between the rename and the index copies, and
+        // after the copies.
+        for (point, resume_batch) in [
+            ("before-commit", 1),
+            ("before-rename", 2),
+            ("before-index-copies", 2),
+            ("after-index-copies", 2),
+        ] {
+            let root = temp.join(point);
+            copy_tree(&reference, &root);
+            let published = root.join("updates/update-0001");
+            let pending = root.join("pending/update-0001");
+            if matches!(point, "before-commit" | "before-rename") {
+                fs::create_dir_all(root.join("pending")).unwrap();
+                fs::rename(&published, &pending).unwrap();
             }
-            AttemptOutcome {
-                decisions: 1,
-                physical_decisions: Some(1),
-                policy_steps: Some(1),
-                end: GameEnd::Natural {
-                    winner_seat: Some(spec.seats[0]),
-                    reason: "natural".to_owned(),
-                },
-                last_action_source: None,
-                first_player_seat: Some(spec.seats[0]),
-                last_acting_seat: Some(spec.seats[0]),
-                pilot_sample: Some(sample),
+            if point == "before-commit" {
+                fs::remove_file(pending.join("commit.json")).unwrap();
             }
+            if point != "after-index-copies" {
+                fs::remove_file(root.join("pilot_path/update-0001.json")).unwrap();
+            }
+            fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+
+            // Without proof the relaunch fails closed and changes no byte of the run.
+            let before = directory_bytes(&root);
+            assert_eq!(
+                TrainingDriver::open(m5_store_config(&root, 2), model_rows(), 1234).err(),
+                Some(TrainingDriverError::ResumeAuthorizationRequired),
+                "{point}"
+            );
+            assert_eq!(directory_bytes(&root), before, "{point}");
+
+            let mut resume = m5_store_config(&root, 2);
+            resume.resume = Some(m5_manifest_resume(
+                &temp.join(&format!("{point}.md")),
+                "m5-train/b1",
+                resume_batch,
+                M5_TEST_HOST,
+            ));
+            let mut resumed = TrainingDriver::open(resume, model_rows(), 1234).expect(point);
+            if resume_batch == 1 {
+                assert_eq!(
+                    resumed.run_next_update(&pool(), &pilot),
+                    Ok(RunOutcome::Published { update: 1 }),
+                    "{point}"
+                );
+            }
+            assert_eq!(resumed.next_update(), 2, "{point}");
+            assert_eq!(
+                resumed.checkpoint_state_sha256(),
+                reference_state,
+                "{point}"
+            );
+            drop(resumed);
+            assert!(!pending.exists(), "{point}");
+            assert_eq!(store_bytes(&root), expected, "{point}");
+            assert_eq!(
+                tripwire_games_for_test(&root).unwrap(),
+                expected_games,
+                "{point}"
+            );
         }
     }
 
-    let pod0_play_seed =
-        mtg_kernel::cube_pod_runner_v1::pod_play_seed("m5-train", "b1", 0).unwrap();
-    let pod0_game0_seed = mtg_kernel::cube_draft_v1::game_seed(pod0_play_seed, 0);
-    let stop_pilot = FixturePilot(Arc::new(Pod0RetryExhaustedPilot {
-        pod0_stop_seed: pod0_game0_seed,
-    }));
+    #[test]
+    fn m5_l3_refuses_to_replay_a_damaged_commit() {
+        let temp = TempTestDir::new("m5-l3-damaged-commit");
+        let root = temp.join("b1");
+        m5_published_store(&root, 2);
+        // The batch reached commit.json, but a committed file no longer matches it.
+        fs::create_dir_all(root.join("pending")).unwrap();
+        fs::rename(
+            root.join("updates/update-0001"),
+            root.join("pending/update-0001"),
+        )
+        .unwrap();
+        fs::remove_file(root.join("pilot_path/update-0001.json")).unwrap();
+        fs::write(root.join("pending/update-0001/update.json"), b"{}\n").unwrap();
+        fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+        let before = directory_bytes(&root);
+        let mut resume = m5_store_config(&root, 2);
+        resume.resume = Some(m5_manifest_resume(
+            &temp.join("damaged.md"),
+            "m5-train/b1",
+            1,
+            M5_TEST_HOST,
+        ));
+        let error = TrainingDriver::open(resume, model_rows(), 1234)
+            .err()
+            .expect("a damaged commit is never replayed");
+        assert!(error.to_string().contains("damaged commit.json"), "{error}");
+        assert_eq!(directory_bytes(&root), before);
+    }
 
-    let run_stop = |name: &str, fill_pod_tails: bool| {
-        let root = temp.join(name);
-        let mut cfg = RunConfig::m5(
-            &root,
+    #[test]
+    fn m5_sampled_commit_without_pilot_path_is_refused() {
+        let temp = TempTestDir::new("m5-missing-sample");
+        let root = temp.join("b1");
+        let pilot = FixturePilot(Arc::new(SampledPilot));
+        let mut driver =
+            TrainingDriver::open(m5_store_config(&root, 2), model_rows(), 1234).unwrap();
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update: 0 })
+        );
+        drop(driver);
+        // A commit that pins no pilot_path.json, consistent with its own files.
+        let update = root.join("updates/update-0000");
+        let mut commit = read_value(&update.join("commit.json"));
+        commit["files"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pilot_path.json")
+            .expect("sampled commit pins pilot_path.json");
+        fs::write(
+            update.join("commit.json"),
+            serde_json::to_vec_pretty(&commit).unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(update.join("pilot_path.json")).unwrap();
+        fs::remove_file(root.join("pilot_path/update-0000.json")).unwrap();
+        let before = directory_bytes(&root);
+        let error = TrainingDriver::open(m5_store_config(&root, 2), model_rows(), 1234)
+            .err()
+            .expect("a sampled commit must pin pilot_path.json");
+        assert!(
+            error.to_string().contains("lacks pilot_path.json"),
+            "{error}"
+        );
+        assert_eq!(directory_bytes(&root), before);
+    }
+
+    #[test]
+    fn m5_resume_entry_names_the_host_and_never_changes_run_json() {
+        let temp = TempTestDir::new("m5-replacement-host");
+        let root = temp.join("b1");
+        let pilot = FixturePilot(Arc::new(SampledPilot));
+        let mut driver =
+            TrainingDriver::open(m5_store_config(&root, 2), model_rows(), 1234).unwrap();
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update: 0 })
+        );
+        drop(driver);
+        let run_json = fs::read(root.join("run.json")).unwrap();
+        assert!(read_value(&root.join("run.json")).get("host").is_none());
+        fs::create_dir_all(root.join("pending/update-0001/partial")).unwrap();
+        fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+        let before = directory_bytes(&root);
+
+        // Ruling 3, refinements 1 and 2: an M5 resume entry names no host and
+        // carries no host-naming text, so none reaches the manifest or receipt.
+        for (name, extra) in [
+            ("hosted.md", ("host", "replacement-host")),
+            (
+                "evidence.md",
+                ("host_loss_evidence", "replacement-host rebooted"),
+            ),
+        ] {
+            let mut hosted = m5_store_config(&root, 2);
+            hosted.runtime_host = Some("replacement-host".to_owned());
+            hosted.resume = Some(m5_manifest_resume_with(
+                &temp.join(name),
+                "m5-train/b1",
+                1,
+                Some(extra),
+                false,
+            ));
+            let error = TrainingDriver::open(hosted, model_rows(), 1234)
+                .err()
+                .expect("an M5 resume entry carries no host text");
+            assert!(
+                error.to_string().contains("no host or host-naming text"),
+                "{error}"
+            );
+            assert_eq!(directory_bytes(&root), before);
+        }
+
+        // An entry edited after its lead commit never authorizes.
+        let mut altered = m5_store_config(&root, 2);
+        altered.runtime_host = Some("replacement-host".to_owned());
+        altered.resume = Some(m5_manifest_resume_with(
+            &temp.join("altered.md"),
+            "m5-train/b1",
+            1,
+            None,
+            true,
+        ));
+        assert!(TrainingDriver::open(altered, model_rows(), 1234).is_err());
+        assert_eq!(directory_bytes(&root), before);
+
+        // A host-free entry resumes on the replacement host, which the launcher
+        // authorizes through its signed sidecar; only the timing sidecar records it.
+        let mut named = m5_store_config(&root, 2);
+        named.runtime_host = Some("replacement-host".to_owned());
+        let proof =
+            m5_manifest_resume(&temp.join("named.md"), "m5-train/b1", 1, "replacement-host");
+        let manifest_bytes = fs::read(&proof.manifest).unwrap();
+        named.resume = Some(proof);
+        let mut resumed = TrainingDriver::open(named, model_rows(), 1234).unwrap();
+        assert_eq!(
+            resumed.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update: 1 })
+        );
+        drop(resumed);
+        assert_eq!(fs::read(root.join("run.json")).unwrap(), run_json);
+        let timing = fs::read_to_string(root.join("timing/update-0001/pod-000016.jsonl")).unwrap();
+        assert!(!timing.is_empty());
+        assert!(timing
+            .lines()
+            .all(|line| line.contains("\"host\":\"replacement-host\"")));
+        assert!(!String::from_utf8_lossy(&manifest_bytes).contains("replacement-host"));
+        for entry in fs::read_dir(root.join("resumes")).unwrap() {
+            let receipt = fs::read(entry.unwrap().path()).unwrap();
+            assert!(!String::from_utf8_lossy(&receipt).contains("replacement-host"));
+        }
+    }
+
+    #[test]
+    fn m5_full_baseline_mismatch_is_refused_not_downgraded() {
+        let temp = TempTestDir::new("m5-full-baseline");
+        let bytes = br#"{"games":1,"completed":1,"halted":0,"stop_kinds":[],"cards":[],"order_errors":[],"stop_kind_mismatches":[]}"#;
+        let (baseline, files) = baseline_fixture(&temp, "census-b-r2", bytes);
+        let root = temp.join("b1");
+        let mut config = m5_store_config(&root, 1);
+        // D8 would fall back to Q9 here, because the fence differs from the census's.
+        config.pins.binary = Some(baseline.build_sha256.clone());
+        config.pins.fence_record = Some("44".repeat(32));
+        config.tripwire = TripwireMode::Full { baseline };
+        config.tripwire_files = Some(files);
+        let error = TrainingDriver::open(config, model_rows(), 1234)
+            .err()
+            .expect("M5 never downgrades a Full baseline to Q9");
+        assert!(
+            error.to_string().contains("census baseline differs"),
+            "{error}"
+        );
+        assert!(!root.join("run.json").exists());
+    }
+
+    #[test]
+    fn m5_run_json_never_records_a_host() {
+        let temp = TempTestDir::new("m5-no-host");
+        let mut config = m5_store_config(&temp.join("b1"), 1);
+        config.host = Some(M5_TEST_HOST.to_owned());
+        let error = TrainingDriver::open(config, model_rows(), 1234)
+            .err()
+            .expect("ruling 3 keeps the host out of run.json");
+        assert!(
+            error.to_string().contains("never records a host"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn smoke_weights_never_seed_an_m5_lineage() {
+        let temp = TempTestDir::new("m4-smoke-lineage");
+        let mut config = config(&temp.join("m5"), "b2", Segment::PickPhase, 1);
+        config.label = "m5".to_owned();
+        config.namespace = "m5-train".to_owned();
+        config.unbound_m5_fixture = true;
+        let lineage = vec![LineageSegment {
+            segment: Segment::BuilderOnly,
+            run: "smoke".to_owned(),
+            pilots: vec![mtg_kernel::cube_pod_runner_v1::PilotKind::Uniform],
+        }];
+        let error = TrainingDriver::open_with_lineage(config, model_rows(), 1234, lineage)
+            .err()
+            .expect("an m4-smoke lineage must fail");
+        assert!(error.to_string().contains("uniform-pilot lineage"));
+        // The smoke itself is two uniform builder updates in its own namespace.
+        let smoke = RunConfig::m4_smoke(temp.join("smoke"), "smoke");
+        assert_eq!(smoke.namespace, "m4-smoke");
+        assert_eq!(smoke.update_range, [0, 2]);
+        let mut longer = smoke.clone();
+        longer.update_range = [0, 3];
+        assert!(TrainingDriver::open(longer, model_rows(), 1234)
+            .err()
+            .expect("the smoke plan is fixed")
+            .to_string()
+            .contains("two uniform builder updates"));
+    }
+
+    #[test]
+    fn m5_refused_resume_keeps_its_entry_for_a_retry() {
+        let temp = TempTestDir::new("m5-resume-retry");
+        let root = temp.join("b1");
+        m5_published_store(&root, 2);
+        // The batch reached a self-consistent commit that omits pilot_path.json.
+        let pending = root.join("pending/update-0001");
+        fs::create_dir_all(root.join("pending")).unwrap();
+        fs::rename(root.join("updates/update-0001"), &pending).unwrap();
+        let commit_bytes = fs::read(pending.join("commit.json")).unwrap();
+        let sample_bytes = fs::read(pending.join("pilot_path.json")).unwrap();
+        let mut commit = read_value(&pending.join("commit.json"));
+        commit["files"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pilot_path.json")
+            .expect("sampled commit pins pilot_path.json");
+        fs::write(
+            pending.join("commit.json"),
+            serde_json::to_vec_pretty(&commit).unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(pending.join("pilot_path.json")).unwrap();
+        fs::remove_file(root.join("pilot_path/update-0001.json")).unwrap();
+        fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+        let proof = m5_manifest_resume(&temp.join("retry.md"), "m5-train/b1", 2, M5_TEST_HOST);
+
+        // Refused before any receipt, marker or index is written.
+        let before = directory_bytes(&root);
+        let mut resume = m5_store_config(&root, 2);
+        resume.resume = Some(proof.clone());
+        let error = TrainingDriver::open(resume, model_rows(), 1234)
+            .err()
+            .expect("a sampled commit must pin pilot_path.json");
+        assert!(
+            error.to_string().contains("lacks pilot_path.json"),
+            "{error}"
+        );
+        assert_eq!(directory_bytes(&root), before);
+
+        // Once the batch is repaired, the same proof still authorizes the resume.
+        fs::write(pending.join("commit.json"), &commit_bytes).unwrap();
+        fs::write(pending.join("pilot_path.json"), &sample_bytes).unwrap();
+        let mut retry = m5_store_config(&root, 2);
+        retry.resume = Some(proof);
+        let resumed = TrainingDriver::open(retry, model_rows(), 1234).expect("retry");
+        assert_eq!(resumed.next_update(), 2);
+    }
+
+    #[test]
+    fn m5_plan_without_binding_is_refused() {
+        let temp = TempTestDir::new("m5-unbound");
+        let config = RunConfig::m5(
+            temp.join("b1"),
             "b1",
             Segment::BuilderOnly,
             1,
@@ -3055,24 +3855,176 @@ fn m5_v3_null_attribution_worker_parity_and_fill_pod_tails_ordered_stop() {
                 switch: None,
             },
         );
-        cfg.workers = 4;
-        cfg.fill_pod_tails = fill_pod_tails;
-        let mut driver = TrainingDriver::open(cfg, model_rows(), 1234).unwrap();
-        let outcome = driver.run_next_update(&cube, &stop_pilot).unwrap();
-        assert_eq!(
-            outcome,
-            RunOutcome::Stopped {
-                update: 0,
-                kind: "retry_exhausted".to_owned(),
-            }
-        );
-        read_value(&root.join("stops/stop-0000.json"))
-    };
+        let error = TrainingDriver::open(config, model_rows(), 1234)
+            .err()
+            .expect("a library caller cannot open an unbound M5 plan");
+        assert!(error.to_string().contains("needs its binding"), "{error}");
+        assert!(!temp.join("b1/run.json").exists());
+    }
 
-    let stop_serial = run_stop("stop-serial", false);
-    let stop_tailed = run_stop("stop-tailed", true);
-    assert_eq!(stop_serial, stop_tailed);
-    assert_eq!(stop_tailed["pod"], 0);
-    assert_eq!(stop_tailed["game"], 0);
-    assert_eq!(stop_tailed["batch"].as_array().unwrap().len(), 1);
+    #[test]
+    fn m5_overlapping_pending_and_published_commits_never_spend_the_proof() {
+        let temp = TempTestDir::new("m5-overlap");
+        let root = temp.join("b1");
+        m5_published_store(&root, 2);
+        // A pending copy of published update 1 whose own commit is valid but differs.
+        let published = root.join("updates/update-0001");
+        let pending = root.join("pending/update-0001");
+        copy_tree(&published, &pending);
+        fs::write(pending.join("update.json"), b"{\"altered\":true}\n").unwrap();
+        let mut commit = read_value(&pending.join("commit.json"));
+        commit["files"]["update.json"] = sha256_hex(b"{\"altered\":true}\n").into();
+        fs::write(
+            pending.join("commit.json"),
+            serde_json::to_vec_pretty(&commit).unwrap(),
+        )
+        .unwrap();
+        fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+        let proof = m5_manifest_resume(&temp.join("overlap.md"), "m5-train/b1", 2, M5_TEST_HOST);
+
+        let before = directory_bytes(&root);
+        let mut resume = m5_store_config(&root, 2);
+        resume.resume = Some(proof.clone());
+        let error = TrainingDriver::open(resume, model_rows(), 1234)
+            .err()
+            .expect("conflicting copies of a batch are refused");
+        assert!(error.to_string().contains("commits differ"), "{error}");
+        assert_eq!(directory_bytes(&root), before);
+
+        // Once the stray copy is removed, the same proof still authorizes the resume.
+        fs::remove_dir_all(&pending).unwrap();
+        let mut retry = m5_store_config(&root, 2);
+        retry.resume = Some(proof);
+        let resumed = TrainingDriver::open(retry, model_rows(), 1234).expect("retry");
+        assert_eq!(resumed.next_update(), 2);
+    }
+
+    #[test]
+    fn m5_noncanonical_batch_names_never_spend_the_proof() {
+        let temp = TempTestDir::new("m5-batch-names");
+        let root = temp.join("b1");
+        m5_published_store(&root, 2);
+        // update-1 is batch 1 too, beside the published update-0001.
+        let stray = root.join("pending/update-1");
+        copy_tree(&root.join("updates/update-0001"), &stray);
+        fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+        let proof = m5_manifest_resume(&temp.join("names.md"), "m5-train/b1", 2, M5_TEST_HOST);
+
+        let before = directory_bytes(&root);
+        let mut resume = m5_store_config(&root, 2);
+        resume.resume = Some(proof.clone());
+        let error = TrainingDriver::open(resume, model_rows(), 1234)
+            .err()
+            .expect("a noncanonical batch name is refused");
+        assert!(error.to_string().contains("canonical"), "{error}");
+        assert_eq!(directory_bytes(&root), before);
+
+        // Without the stray copy, the same proof still authorizes the resume.
+        fs::remove_dir_all(&stray).unwrap();
+        let mut retry = m5_store_config(&root, 2);
+        retry.resume = Some(proof);
+        let resumed = TrainingDriver::open(retry, model_rows(), 1234).expect("retry");
+        assert_eq!(resumed.next_update(), 2);
+    }
+
+    #[test]
+    fn m5_resume_receipts_on_two_hosts_are_byte_identical() {
+        // Ruling 3: only the unhashed sidecar and the timing sidecar may differ
+        // between hosts; the real resume receipts and the committed store match.
+        let temp = TempTestDir::new("m5-two-host-receipts");
+        let source = temp.join("source");
+        let pilot = FixturePilot(Arc::new(SampledPilot));
+        let mut driver =
+            TrainingDriver::open(m5_store_config(&source, 2), model_rows(), 1234).unwrap();
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update: 0 })
+        );
+        drop(driver);
+        fs::create_dir_all(source.join("pending/update-0001/partial")).unwrap();
+        fs::write(source.join("runner-active.json"), b"null\n").unwrap();
+        let proof = m5_manifest_resume(&temp.join("shared.md"), "m5-train/b1", 1, "either");
+        let mut receipts = Vec::new();
+        for host in ["host-a", "host-b"] {
+            let root = temp.join(host);
+            copy_tree(&source, &root);
+            let mut config = m5_store_config(&root, 2);
+            config.runtime_host = Some(host.to_owned());
+            config.resume = Some(proof.clone());
+            let mut resumed = TrainingDriver::open(config, model_rows(), 1234).unwrap();
+            assert_eq!(
+                resumed.run_next_update(&pool(), &pilot),
+                Ok(RunOutcome::Published { update: 1 })
+            );
+            drop(resumed);
+            let receipt = fs::read(root.join("resumes/entry-00000000000000000002.json")).unwrap();
+            assert!(!String::from_utf8_lossy(&receipt).contains(host));
+            receipts.push((
+                sha256_hex(&receipt),
+                store_bytes(&root),
+                fs::read(root.join("run.json")).unwrap(),
+            ));
+        }
+        assert_eq!(receipts[0], receipts[1]);
+    }
+
+    #[test]
+    fn m5_resume_refuses_prose_or_a_host_filename_in_the_manifest() {
+        // Refinement 3: the receipt digests host-free bytes by construction.
+        let temp = TempTestDir::new("m5-canonical-manifest");
+        let root = temp.join("b1");
+        let pilot = FixturePilot(Arc::new(SampledPilot));
+        let mut driver =
+            TrainingDriver::open(m5_store_config(&root, 2), model_rows(), 1234).unwrap();
+        assert_eq!(
+            driver.run_next_update(&pool(), &pilot),
+            Ok(RunOutcome::Published { update: 0 })
+        );
+        drop(driver);
+        fs::create_dir_all(root.join("pending/update-0001/partial")).unwrap();
+        fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+        let before = directory_bytes(&root);
+        let proof = m5_manifest_resume(&temp.join("base.md"), "m5-train/b1", 1, M5_TEST_HOST);
+        let canonical = fs::read_to_string(&proof.manifest).unwrap();
+        // Prose after the last entry leaves every entry's prefix hash intact, so
+        // only the canonical-bytes rule can refuse it (prose before an entry is
+        // refused earlier, by that entry's prefix hash).
+        for (name, bytes) in [
+            ("prose", format!("{canonical}\n# Moved to node-a\n")),
+            ("filename", {
+                let mut bytes = canonical.clone();
+                append_m5_entry(
+                    &mut bytes,
+                    3,
+                    "resume",
+                    serde_json::json!({"run_id":"m5-train/b1","last_published_update":0,
+                        "resume_batch":1,"files":{"node-a-boot.txt":"aa".repeat(32)}}),
+                );
+                bytes
+            }),
+        ] {
+            let path = temp.join(&format!("{name}-manifest.md"));
+            fs::write(&path, &bytes).unwrap();
+            let error =
+                mtg_kernel::cube_training_driver_v1::verify_m5_manifest_bytes(bytes.as_bytes())
+                    .expect_err("non-canonical M5 bytes are refused");
+            assert!(
+                error.to_string().contains("no prose") || error.to_string().contains("fixed roles"),
+                "{name}: {error}"
+            );
+        }
+        // Through the resume path itself: prose in the pinned manifest is refused
+        // before any receipt.
+        let mut prose = proof.clone();
+        let text = format!("{canonical}\nNotes on node-a.\n");
+        fs::write(&prose.manifest, &text).unwrap();
+        prose.manifest_sha256 = sha256_hex(text.as_bytes());
+        let mut resume = m5_store_config(&root, 2);
+        resume.resume = Some(prose);
+        let error = TrainingDriver::open(resume, model_rows(), 1234)
+            .err()
+            .expect("prose in the pinned manifest is refused");
+        assert!(error.to_string().contains("no prose"), "{error}");
+        assert_eq!(directory_bytes(&root), before);
+    }
 }

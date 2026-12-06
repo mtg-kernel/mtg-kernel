@@ -57,6 +57,15 @@ pub struct CensusBaselinePin {
     pub authorization_sha256: String,
 }
 
+/// Round 23 (audit #8): census rates already read and verified by a plan, so
+/// the driver's open uses them instead of reopening the census files.
+#[derive(Debug, Clone)]
+pub struct CensusEvidence {
+    pub(super) rates: CensusRates,
+    /// Round 24 finding 3: the complete census pin the rates were verified for.
+    pub(super) pin: CensusBaselinePin,
+}
+
 /// Local files used to authenticate a full-mode census baseline.
 #[derive(Debug, Clone)]
 pub struct CensusBaselineFiles {
@@ -86,10 +95,60 @@ fn pinned_bytes(path: &Path, pin: &str, artifact: &str) -> Result<Vec<u8>, Train
     Ok(bytes)
 }
 
+/// D11.2 Gate 2 item 2: the confirming census's 15 drafted blocks.
+pub const M5_CENSUS_DRAFTED_BLOCKS: u64 = 15;
+/// D11.2 Gate 2 item 2: 200,004 drafted games.
+pub const M5_CENSUS_DRAFTED_GAMES: u64 = 200_004;
+pub const CENSUS_ELIGIBLE_SCHEMA_V2: &str = ELIGIBLE_SUMMARY_SCHEMA;
+
+/// A caller's check over each census file's pinned bytes, run on the single read.
+pub type CensusInspect<'a> = dyn FnMut(&str, &[u8]) -> Result<(), TrainingDriverError> + 'a;
+
 impl CensusBaselinePin {
     /// Validate the declared census inputs without opening or mutating a run.
     pub fn verify_files(&self, files: &CensusBaselineFiles) -> Result<(), TrainingDriverError> {
         self.load(files).map(drop)
+    }
+
+    /// D11.2 Gate 2 and item 5, for M5 training and M5 read admission alike: the
+    /// pin names a confirming drafted census (`census-b-r<k>`) of this build record
+    /// and fence, and its pinned summary covers all 200,004 drafted games with
+    /// eligible denominators. A dealt, partial or earlier-build census is refused.
+    ///
+    /// Each census file is read once; `inspect` sees exactly the pinned bytes
+    /// that are checked, so a caller's own check (such as M5's host-text rule)
+    /// covers the same bytes.
+    pub fn verify_m5(
+        &self,
+        files: &CensusBaselineFiles,
+        build_record_sha256: &str,
+        fence_sha256: &str,
+        inspect: &mut CensusInspect<'_>,
+    ) -> Result<CensusEvidence, TrainingDriverError> {
+        let confirming = self
+            .run
+            .strip_prefix("census-b-r")
+            .is_some_and(|k| !k.starts_with('0') && k.parse::<u64>().is_ok_and(|k| k > 0));
+        if !confirming {
+            return Err(invalid(
+                "an M5 baseline must be a confirming census-b-r<k> run",
+            ));
+        }
+        if self.build_sha256 != build_record_sha256 || self.fence_sha256 != fence_sha256 {
+            return Err(invalid(
+                "the census baseline is stale: its build record or fence differs",
+            ));
+        }
+        let (rates, (games, eligible_v2)) = self.load_inspected(files, inspect)?;
+        if games != M5_CENSUS_DRAFTED_GAMES || !eligible_v2 {
+            return Err(invalid(
+                "the census summary is incomplete: it needs all 200,004 drafted games and eligible counts",
+            ));
+        }
+        Ok(CensusEvidence {
+            rates,
+            pin: self.clone(),
+        })
     }
 
     pub(super) fn matches(&self, pins: &PodPins) -> bool {
@@ -101,6 +160,18 @@ impl CensusBaselinePin {
         &self,
         files: &CensusBaselineFiles,
     ) -> Result<CensusRates, TrainingDriverError> {
+        self.load_inspected(files, &mut |_, _| Ok(()))
+            .map(|(rates, _)| rates)
+    }
+
+    /// Reads each census file once, checks it against its pin, hands those bytes
+    /// to `inspect`, and returns the rates with the summary's game count and
+    /// whether it carries eligible v2 denominators.
+    fn load_inspected(
+        &self,
+        files: &CensusBaselineFiles,
+        inspect: &mut CensusInspect<'_>,
+    ) -> Result<(CensusRates, (u64, bool)), TrainingDriverError> {
         let valid_run = self.run == "census-b"
             || self
                 .run
@@ -120,13 +191,17 @@ impl CensusBaselinePin {
             return Err(invalid("invalid census-b baseline pins"));
         }
         let bytes = pinned_bytes(&files.summary, &self.summary_sha256, "summary")?;
+        inspect("census summary", &bytes)?;
         let manifest = pinned_bytes(&files.manifest, &self.manifest_sha256, "manifest")?;
-        pinned_bytes(
+        inspect("census manifest", &manifest)?;
+        let authorization = pinned_bytes(
             &files.authorization,
             &self.authorization_sha256,
             "authorization",
         )?;
-        let manifest: CensusManifest = serde_json::from_slice(&manifest)?;
+        inspect("census authorization", &authorization)?;
+        // Refinements 5 and 6: the one strict reader.
+        let manifest: CensusManifest = super::strict_from_slice(&manifest)?;
         if manifest.run != self.run
             || manifest.summary_sha256 != self.summary_sha256
             || manifest.build_sha256 != self.build_sha256
@@ -137,7 +212,15 @@ impl CensusBaselinePin {
                 "census-b manifest does not bind the summary and its authorization",
             ));
         }
-        CensusRates::from_summary(serde_json::from_slice(&bytes)?)
+        let summary: CensusSummary = super::strict_from_slice(&bytes)?;
+        let shape = (
+            summary.games,
+            summary
+                .tripwire
+                .as_ref()
+                .is_some_and(|eligible| eligible.schema == CENSUS_ELIGIBLE_SCHEMA_V2),
+        );
+        Ok((CensusRates::from_summary(summary)?, shape))
     }
 }
 
@@ -174,7 +257,7 @@ struct CensusEligible {
     cards: Vec<CensusCard>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct CensusRates {
     stop_kinds: BTreeMap<String, Rate>,
     cards: BTreeMap<u16, Rate>,

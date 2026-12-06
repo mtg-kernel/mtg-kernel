@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from fractions import Fraction
 from contextlib import redirect_stdout
 
 CUBE_V1_DIR = Path(__file__).resolve().parent.parent
@@ -282,10 +283,14 @@ class Q8SizingTest(unittest.TestCase):
         for halted, needs_authorization in ((51, False), (52, True)):
             with self.subTest(halted=halted):
                 result = dss.q8_sizing(0.10, observed=1024, halted=halted, interruption=None)
-                self.assertEqual((result.spread, result.f_raw, result.f), (0.10, 1.0, 1.0))
+                # The binary64 0.10 is slightly above 1/10, so f is exactly just below 1.
+                self.assertEqual(result.spread, Fraction(0.10))
+                self.assertEqual(result.f_raw, (Fraction(1, 10) / Fraction(0.10)) ** 2)
+                self.assertEqual(result.f, result.f_raw)
+                self.assertLess(result.f, 1)
                 self.assertEqual((result.b1_updates, result.k1_updates, result.k2_updates), (128, 256, 256))
                 self.assertEqual(result.switch_update, 384)
-                self.assertEqual(result.halt_share, halted / 1024)
+                self.assertEqual(result.halt_share, Fraction(halted, 1024))
                 self.assertEqual(result.requires_halt_authorization, needs_authorization)
                 self.assertFalse(result.requires_spread_sign_off)
                 self.assertEqual(result.b1_marks, (32, 64, 96, 128))
@@ -293,33 +298,64 @@ class Q8SizingTest(unittest.TestCase):
 
     def test_finite_spreads_use_the_floor_and_cap_without_spread_sign_off(self):
         floor = dss.q8_sizing(0.20, observed=1024, halted=0, interruption=None)
-        self.assertEqual((floor.f_raw, floor.f), (0.25, 0.5))
+        self.assertEqual(floor.f, Fraction(1, 2))
+        self.assertLess(floor.f_raw, Fraction(1, 4))
         self.assertEqual((floor.b1_updates, floor.k1_updates, floor.switch_update), (64, 128, 192))
         self.assertEqual(floor.b1_marks, (16, 32, 48, 64))
         self.assertEqual(floor.k1_marks, (32, 64, 96, 128))
         self.assertFalse(floor.requires_spread_sign_off)
 
         cap = dss.q8_sizing(0.04, observed=1024, halted=0, interruption=None)
-        self.assertEqual((cap.f_raw, cap.f), (6.25, 4.0))
+        self.assertEqual(cap.f, 4)
+        self.assertGreater(cap.f_raw, 6)
         self.assertEqual((cap.b1_updates, cap.k1_updates, cap.switch_update), (512, 1024, 1536))
         self.assertEqual(cap.b1_marks, (128, 256, 384, 512))
         self.assertEqual(cap.k1_marks, (256, 512, 768, 1024))
         self.assertFalse(cap.requires_spread_sign_off)
 
+        # A2: a tiny positive spread records an exact finite f_raw, never inf.
         tiny = dss.q8_sizing(1e-200, observed=1024, halted=0, interruption=None)
-        self.assertEqual((tiny.f_raw, tiny.f), (float("inf"), 4.0))
+        self.assertIsInstance(tiny.f_raw, Fraction)
+        self.assertEqual(tiny.f_raw, (Fraction(1, 10) / Fraction(1e-200)) ** 2)
+        self.assertEqual(tiny.f, 4)
         self.assertFalse(tiny.requires_spread_sign_off)
+        record = json.loads(json.dumps(tiny.to_record(), allow_nan=False))
+        self.assertEqual(Fraction(record["f_raw"]), tiny.f_raw)
 
-    def test_undefined_or_nonpositive_spreads_use_the_cap_with_spread_sign_off(self):
-        for spread in (None, 0.0, -0.1, float("nan"), float("inf"), -float("inf")):
+    def test_sizes_are_exact_ceilings_of_the_rational_f(self):
+        # A1: binary64 rounds the 0.10 literal, the division and the square; the
+        # exact rational result must equal the exact ceiling of 128 * (1/10 / s)^2.
+        for spread in (0.1, 0.09, 0.0707106781186548, 0.1414213562373095, 0.11180339887498948):
             with self.subTest(spread=spread):
                 result = dss.q8_sizing(spread, observed=1024, halted=0, interruption=None)
-                self.assertIsNone(result.f_raw)
-                self.assertEqual(result.f, 4.0)
+                exact = min(Fraction(4), max(Fraction(1, 2), (Fraction(1, 10) / Fraction(spread)) ** 2))
+                self.assertEqual(result.f, exact)
+                self.assertEqual(result.b1_updates, -((-128 * exact.numerator) // exact.denominator))
+                self.assertEqual(result.k1_updates, -((-256 * exact.numerator) // exact.denominator))
+
+    def test_a_ceiling_boundary_follows_the_exact_value(self):
+        # A1: at s = 0.13333333333333333, binary64 gives 128 * f_raw just below 72 and
+        # ceil 72; the exact value of (1/10 / s)^2 puts 128 * f just above 72, so U_B1 = 73.
+        result = dss.q8_sizing(0.13333333333333333, observed=1024, halted=0, interruption=None)
+        self.assertGreater(128 * result.f, 72)
+        self.assertEqual(result.b1_updates, 73)
+
+    def test_undefined_or_nonpositive_spreads_use_the_cap_with_spread_sign_off(self):
+        cases = ((None, "undefined: absent"), (0.0, "undefined: zero"), (-0.1, "undefined: negative"),
+                 (float("nan"), "undefined: non-finite"), (float("inf"), "undefined: non-finite"),
+                 (-float("inf"), "undefined: non-finite"))
+        for spread, reason in cases:
+            with self.subTest(spread=spread):
+                result = dss.q8_sizing(spread, observed=1024, halted=0, interruption=None)
+                # A2: a reason string, never None, inf or NaN.
+                self.assertEqual((result.spread, result.f_raw), (reason, reason))
+                self.assertEqual(result.f, 4)
                 self.assertEqual((result.b1_updates, result.k1_updates, result.k2_updates), (512, 1024, 256))
                 self.assertEqual(result.switch_update, 1536)
                 self.assertTrue(result.requires_spread_sign_off)
                 self.assertFalse(result.requires_halt_authorization)
+                record = json.loads(json.dumps(result.to_record(), allow_nan=False))
+                self.assertEqual((record["spread"], record["f_raw"], record["f"]), (reason, reason, "4"))
 
     def test_fractional_dose_steps_include_final_checkpoints(self):
         result = dss.q8_sizing(0.09, observed=1024, halted=0, interruption=None)
@@ -327,6 +363,19 @@ class Q8SizingTest(unittest.TestCase):
         self.assertEqual(result.b1_marks, (40, 80, 120, 159))
         self.assertEqual(result.k1_marks, (80, 160, 240, 317))
         self.assertEqual(result.k2_marks, (64, 128, 192, 256))
+
+    def test_record_carries_marks_for_every_phase_at_s_0_09(self):
+        # P4: the record the launcher reads; 40 and 120 are off the 16-update league grid.
+        record = dss.q8_sizing(0.09, observed=1024, halted=0, interruption=None).to_record()
+        self.assertEqual(record["f"], "324518553658426726783156020576256/262860028463325629238805986426225")
+        self.assertEqual((record["b1_dose_step"], record["k1_dose_step"]), (40, 80))
+        self.assertEqual(record["marks"]["b1"], {"dose_reads": [40, 80, 120, 159], "owner_views": [159],
+                                                 "read_candidates": []})
+        self.assertEqual(record["marks"]["k1"], {"dose_reads": [80, 160, 240, 317], "owner_views": [158, 317],
+                                                 "read_candidates": [317]})
+        self.assertEqual(record["marks"]["k2"], {"dose_reads": [64, 128, 192, 256], "owner_views": [128, 256],
+                                                 "read_candidates": [256]})
+        self.assertEqual([mark for mark in record["marks"]["b1"]["dose_reads"] if mark % 16], [40, 120, 159])
 
 
 if __name__ == "__main__":
