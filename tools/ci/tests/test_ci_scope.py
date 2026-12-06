@@ -418,6 +418,57 @@ def viewer_workflow_trigger(event):
     return re.search(rf"^  {event}:\n((?:    .*\n)+)", triggers, re.MULTILINE)[1]
 
 
+PAGES_BUILDER = "web/engine/assemble_pages.py"
+
+
+def run_commands(text):
+    """The shell commands of every `run` step in a workflow or action body: block scalars (| or >) read to their
+    indentation, backslash continuations joined, comment lines and trailing comments dropped (shlex)."""
+    import shlex
+    lines = text.split("\n")
+    commands = []
+    index = 0
+    while index < len(lines):
+        match = re.match(r"^( *)(- )?run: *(.*)$", lines[index])
+        index += 1
+        if not match:
+            continue
+        column = len(match[1]) + (2 if match[2] else 0)
+        value = match[3]
+        if re.fullmatch(r"[|>][-+0-9]*", value):
+            body = []
+            while index < len(lines) and (not lines[index].strip() or
+                                          len(lines[index]) - len(lines[index].lstrip(" ")) > column):
+                body.append(lines[index].strip())
+                index += 1
+        else:
+            value = value.strip()
+            # A YAML-quoted one-line command: drop the YAML quotes, keep the shell text.
+            quoted = len(value) > 1 and value[0] in "'\"" and value[-1] == value[0]
+            body = [value[1:-1] if quoted else value]
+        script = "\n".join(body).replace("\\\n", " ")
+        for line in script.split("\n"):
+            try:
+                tokens = shlex.split(line, comments=True)
+            except ValueError:
+                tokens = line.split("#", 1)[0].split()
+            if tokens:
+                commands.append(tokens)
+    return commands
+
+
+def jobs_running(text, script):
+    """The jobs (by id; "" for a file without jobs, such as a composite action) whose run steps name script as a
+    shell word (quoted or not, with or without a leading ./)."""
+    if "\njobs:\n" in text:
+        parts = re.split(r"^  ([A-Za-z_][A-Za-z0-9_-]*):\n", text[text.index("\njobs:\n"):], flags=re.MULTILINE)
+        jobs = dict(zip(parts[1::2], parts[2::2]))
+    else:
+        jobs = {"": text}
+    return {job for job, body in jobs.items()
+            if any(token.removeprefix("./") == script for tokens in run_commands(body) for token in tokens)}
+
+
 def viewer_workflow_paths(event):
     """The `paths` filter of one trigger of viewer.yml, as regular expressions (GitHub globs: `**` crosses `/`)."""
     block = viewer_workflow_trigger(event)
@@ -632,16 +683,44 @@ class ViewerScopeTests(unittest.TestCase):
         # still runs it: viewer.yml's verify job runs it on every pull request (no job condition, see above) and
         # triggers on every website path (test_the_viewer_workflow_runs_on_every_website_path). No ci.yml job
         # runs it, so the viewer scope scheduling no ci.yml job loses nothing.
-        text = VIEWER_WORKFLOW.read_text(encoding="utf-8")
-        jobs = re.split(r"^  ([a-z][a-z-]*):\n", text[text.index("\njobs:\n"):], flags=re.MULTILINE)
-        jobs = dict(zip(jobs[1::2], jobs[2::2]))
-        command = "python3 web/engine/assemble_pages.py"
-        self.assertIn(command, jobs["verify"])
-        self.assertIn(command, jobs["publish"])
+        # Every workflow and composite action, executable run-step commands only (comments and step names do not
+        # count; quoting the path does not hide it).
+        runners = set()
+        for path in sorted((ROOT / ".github").rglob("*")):
+            if path.suffix in (".yml", ".yaml") and path.is_file():
+                rel = path.relative_to(ROOT).as_posix()
+                runners |= {(rel, job) for job in jobs_running(path.read_text(encoding="utf-8"), PAGES_BUILDER)}
+        self.assertEqual(runners, {(".github/workflows/viewer.yml", "verify"),
+                                   (".github/workflows/viewer.yml", "publish")})
         self.assertNotIn("assemble_pages", WORKFLOW.read_text(encoding="utf-8"))
         for event in ("pull_request", "push"):
             with self.subTest(event=event):
                 self.assertTrue(any(f.fullmatch("web/engine/assemble_pages.py") for f in viewer_workflow_paths(event)))
+
+    def test_the_run_step_reader_sees_commands_only(self):
+        def workflow(*lines):
+            return ("on: push\njobs:\n  a:\n    steps:\n" + "".join(line + "\n" for line in lines)
+                    + "  b:\n    steps: []\n")
+        runs = [
+            ("      - run: python3 web/engine/assemble_pages.py --out x", {"a"}),
+            ("      - run: python3 \"web/engine/assemble_pages.py\" --out x", {"a"}),
+            ("      - run: python3 './web/engine/assemble_pages.py'", {"a"}),
+            ("      - run: |\n          set -e\n          python3 \\\n"
+             "            web/engine/assemble_pages.py --out x", {"a"}),
+            ("      - name: x\n        run: >-\n          echo a &&\n"
+             "          python web/engine/assemble_pages.py", {"a"}),
+            ("      - run: |\n          # python3 web/engine/assemble_pages.py --out x\n          echo done", set()),
+            ("      - run: echo built  # python3 web/engine/assemble_pages.py", set()),
+            ("      - name: python3 web/engine/assemble_pages.py\n        run: echo x", set()),
+            ("      - run: python3 web/engine/assemble_pages.py.bak", set()),
+            ("      - run: |\n          echo x\n"
+             "      - name: web/engine/assemble_pages.py\n        run: echo y", set()),
+        ]
+        for lines, expected in runs:
+            with self.subTest(lines=lines):
+                self.assertEqual(jobs_running(workflow(lines), PAGES_BUILDER), expected)
+        self.assertEqual(jobs_running("runs:\n  steps:\n    - run: python3 web/engine/assemble_pages.py\n",
+                                      PAGES_BUILDER), {""})
 
     def test_only_pinned_files_name_a_path_under_viewer(self):
         import subprocess
