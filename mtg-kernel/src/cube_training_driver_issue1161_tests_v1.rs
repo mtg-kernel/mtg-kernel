@@ -1,0 +1,733 @@
+//! #1161: crash-recovery ordering gaps in the training driver, found by the
+//! #1153 audit. Each test passes with the fix and fails on main (cd16d8dbb):
+//! the crash states are scratch kill points on real one- and two-update
+//! stores, and resume proofs come from a real records repository.
+
+use super::*;
+use crate::cube_draft_v1::{basic_land_ids, GameCaps, GameEnd};
+use crate::cube_pilot_adapter_v1::D9DecodingMode;
+use crate::cube_pod_runner_v1::watchdog_game_end;
+use crate::cube_seat_v1::{AttemptOutcome, AttemptSpec};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+const MARKER: &str = "runner-active.json";
+const MANIFEST: &str =
+    "LANES/lead/reviews/cube-briefs-20261122/decl-20261124/d0/SHAKEDOWN-MANIFEST.md";
+
+/// A fresh scratch directory, removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        static ID: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "i1161-{tag}-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Every entry under `dir` with its bytes. The run lock is empty, and is
+/// not read (Windows refuses reads of a held lock).
+fn tree(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path
+                .strip_prefix(dir)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path.is_dir() {
+                found.insert(name, None);
+                stack.push(path);
+            } else if fs::metadata(&path).unwrap().len() == 0 {
+                found.insert(name, Some(Vec::new()));
+            } else {
+                found.insert(name, Some(fs::read(&path).unwrap()));
+            }
+        }
+    }
+    found
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let target = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_tree(&path, &target);
+        } else if fs::metadata(&path).unwrap().len() == 0 {
+            fs::write(&target, b"").unwrap();
+        } else {
+            fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+fn pool() -> CubePool {
+    CubePool::from_json_texts(
+        include_str!("../../data/cube_v1/mtgo_vintage_cube_20261007.json"),
+        include_str!("../../data/cube_v1/mtgo_vintage_cube_20261007_gaps.json"),
+        Some(r#"{"cards": []}"#),
+    )
+    .unwrap()
+}
+
+fn rows() -> Arc<ModelCardRowsV1> {
+    let mut ids = pool().ids().to_vec();
+    ids.extend(basic_land_ids().unwrap());
+    ids.sort_unstable();
+    ids.dedup();
+    let len = ids.len();
+    Arc::new(
+        ModelCardRowsV1::with_registry_basics_v1(ids, 1, vec![0.0; len], 1, vec![0.0; len])
+            .unwrap(),
+    )
+}
+
+fn pin() -> PilotPin {
+    PilotPin {
+        checkpoint_sha256: "11".repeat(32),
+        after_state_sha256: "22".repeat(32),
+        card_database_sha256: "33".repeat(32),
+        table_sha256: "44".repeat(32),
+        training_math: "portable-math-v1".to_owned(),
+        source_binary_sha256: "55".repeat(32),
+        decoding: "uniform-index-splitmix64-v1".to_owned(),
+    }
+}
+
+/// A builder run `test/b1` of `updates` updates under `policy`.
+fn config(root: &Path, updates: u64, policy: HostLossPolicy) -> RunConfig {
+    let mut config = RunConfig::shakedown(root, "b1", Segment::BuilderOnly);
+    config.update_range = [0, updates];
+    config.label = "test".to_owned();
+    config.namespace = "test".to_owned();
+    config.pilot.initial = PilotSelection::Checkpoint { pin: pin() };
+    config.pilot_configs = vec![D9PilotConfig::for_compiled_kernel(
+        pin(),
+        D9DecodingMode::SampleTemp1Wide,
+        0.0,
+    )];
+    config.host_loss_policy = policy;
+    config
+}
+
+/// The same run under L3 host-loss recovery.
+fn l3(root: &Path, updates: u64) -> RunConfig {
+    config(root, updates, HostLossPolicy::ReplayInterruptedBatch)
+}
+
+struct Natural;
+
+impl GamePilot for Natural {
+    fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
+        let key = spec.decks[0]
+            .card_ids()
+            .into_iter()
+            .fold(spec.action_seed, |key, id| {
+                key.rotate_left(11)
+                    .wrapping_mul(0x9e37_79b9)
+                    .wrapping_add(u64::from(id))
+            });
+        AttemptOutcome {
+            decisions: 3,
+            physical_decisions: Some(4),
+            policy_steps: Some(5),
+            end: GameEnd::Natural {
+                winner_seat: Some(spec.seats[((key ^ (key >> 32)) % 2) as usize]),
+                reason: "fixture".to_owned(),
+            },
+            last_action_source: None,
+            first_player_seat: None,
+            last_acting_seat: None,
+            pilot_sample: None,
+        }
+    }
+}
+
+/// The first attempt it plays expires on the watchdog; the rest are natural.
+#[derive(Default)]
+struct WatchdogOnce(AtomicBool);
+
+impl GamePilot for WatchdogOnce {
+    fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
+        if !self.0.swap(true, Ordering::SeqCst) {
+            return AttemptOutcome {
+                decisions: 0,
+                physical_decisions: Some(0),
+                policy_steps: Some(0),
+                end: watchdog_game_end(),
+                last_action_source: None,
+                first_player_seat: None,
+                last_acting_seat: None,
+                pilot_sample: None,
+            };
+        }
+        Natural.play(spec, caps)
+    }
+}
+
+struct Provider<P>(Arc<P>);
+
+impl<P: GamePilot + Sync + 'static> PilotProvider for Provider<P> {
+    fn load_checkpoint(
+        &self,
+        _pin: &PilotPin,
+        _config: &D9PilotConfig,
+    ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError> {
+        Ok(self.0.clone())
+    }
+}
+
+fn natural() -> Provider<Natural> {
+    Provider(Arc::new(Natural))
+}
+
+/// Opens `config` and publishes updates until `next` (exclusive) with `pilot`.
+fn publish(config: RunConfig, pilot: &dyn PilotProvider, next: u64) -> TrainingDriver {
+    let cube = pool();
+    let mut driver = TrainingDriver::open(config, rows(), 1234).unwrap();
+    for update in driver.next_update()..next {
+        assert_eq!(
+            driver.run_next_update(&cube, pilot),
+            Ok(RunOutcome::Published { update })
+        );
+    }
+    driver
+}
+
+/// A host loss in batch `update` before its commit: the published copy is
+/// gone, the batch is pending with partial rows, and the marker survives.
+fn interrupt(root: &Path, update: u64) {
+    let published = root.join("updates").join(update_name(update));
+    if published.exists() {
+        fs::remove_dir_all(published).unwrap();
+    }
+    fs::create_dir_all(
+        root.join("pending")
+            .join(update_name(update))
+            .join("partial"),
+    )
+    .unwrap();
+    fs::write(root.join(MARKER), b"null\n").unwrap();
+}
+
+fn git(repo: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "user.name=Fixture Lead",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.autocrlf=false",
+        ])
+        // Nothing runs in the background: on Linux a commit starts git's
+        // auto-maintenance detached, and it keeps writing in the repository.
+        .args([
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "maintenance.autoDetach=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "gc.autoDetach=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+}
+
+fn append_entry(manifest: &mut String, seq: u64, kind: &str, mut fields: Value) {
+    use std::fmt::Write as _;
+    fields["seq"] = seq.into();
+    fields["kind"] = kind.into();
+    fields["time_et"] = "2026-11-25 12:00 ET".into();
+    fields["prefix_sha256"] = sha256_hex(manifest.as_bytes()).into();
+    fields["files"] = serde_json::json!({});
+    writeln!(
+        manifest,
+        "## Entry {seq}: {kind}  \n\n``` json \n{}\n```\t\n",
+        serde_json::to_string_pretty(&fields).unwrap()
+    )
+    .unwrap();
+}
+
+/// A records repository with an append-only shakedown manifest: entry 1, then
+/// resume entries of `test/b1`, each added by its own commit on the lead
+/// branch.
+struct Records {
+    repo: PathBuf,
+    manifest: PathBuf,
+    bytes: String,
+    entries: u64,
+}
+
+impl Records {
+    fn new(dir: &Path) -> Self {
+        let repo = dir.join("records");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "lead"]);
+        let manifest = repo.join(MANIFEST);
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        let mut records = Self {
+            repo,
+            manifest,
+            bytes: "# Shakedown manifest\n\n".to_owned(),
+            entries: 0,
+        };
+        records.commit("d0_signed", serde_json::json!({"lead_branch": "lead"}));
+        records
+    }
+
+    fn commit(&mut self, kind: &str, fields: Value) -> u64 {
+        self.entries += 1;
+        append_entry(&mut self.bytes, self.entries, kind, fields);
+        fs::write(&self.manifest, &self.bytes).unwrap();
+        git(&self.repo, &["add", "--", MANIFEST]);
+        git(&self.repo, &["commit", "-qm", kind]);
+        self.entries
+    }
+
+    /// Appends a resume entry for `batch` and returns its seq.
+    fn append(&mut self, batch: u64) -> u64 {
+        self.commit(
+            "resume",
+            serde_json::json!({
+                "run_id": "test/b1",
+                "host_loss_evidence": "fixture host boot record",
+                "last_published_update": batch.saturating_sub(1),
+                "resume_batch": batch,
+            }),
+        )
+    }
+
+    /// The proof of entry `seq`, pinned to the manifest as it is now.
+    fn proof(&self, seq: u64) -> ResumeAuthorization {
+        ResumeAuthorization {
+            manifest: self.manifest.clone(),
+            manifest_sha256: sha256_hex(self.bytes.as_bytes()),
+            entry_seq: seq,
+            records_repository: self.repo.clone(),
+        }
+    }
+}
+
+fn with_proof(mut config: RunConfig, proof: &ResumeAuthorization) -> RunConfig {
+    config.resume = Some(proof.clone());
+    config
+}
+
+/// Opens `config`, which must be refused, and asserts nothing under `root`
+/// changed.
+fn refused(root: &Path, config: RunConfig) -> TrainingDriverError {
+    let before = tree(root);
+    let error = TrainingDriver::open(config, rows(), 1234)
+        .err()
+        .expect("the open is refused");
+    assert_eq!(tree(root), before, "a refused open changed the store");
+    error
+}
+
+fn tripwire_stop(batch_index: u64) -> StopRecord {
+    StopRecord {
+        schema: STOP_SCHEMA.to_owned(),
+        kind: "tripwire".to_owned(),
+        run: "b1".to_owned(),
+        batch_index,
+        pod: None,
+        pairing: None,
+        game: None,
+        decks: None,
+        attempts: Vec::new(),
+        hang: None,
+        first_watchdog_pod: None,
+        first_watchdog_game: None,
+        second_watchdog_pod: None,
+        second_watchdog_game: None,
+        firing: Some(TripwireFiring::immediate(TripwireRule::Hang)),
+        process_death: None,
+        error: None,
+        batch: Vec::new(),
+    }
+}
+
+/// Adds `name` with `bytes` to the batch directory `batch` and its commit.
+fn commit_file(batch: &Path, name: &str, bytes: &[u8]) {
+    fs::write(batch.join(name), bytes).unwrap();
+    let mut commit: CommitManifest = read_json(&batch.join("commit.json")).unwrap();
+    commit.files.insert(name.to_owned(), sha256_hex(bytes));
+    fs::write(batch.join("commit.json"), json_bytes(&commit).unwrap()).unwrap();
+}
+
+/// Finding 1: under L3, a relaunch without proof after the runner committed
+/// a tripwire stop (before the rename, and after it but before the ledger
+/// copy) is refused before recovery renames the batch, restores an index or
+/// writes the ledger. Both the pending and the published evidence stay.
+#[test]
+fn l3_committed_stop_is_refused_before_any_recovery() {
+    let scratch = Scratch::new("stop");
+    let reference = scratch.join("reference");
+    drop(publish(l3(&reference, 2), &natural(), 2));
+    let mut records = Records::new(&scratch.0);
+    let seq = records.append(1);
+    let proof = records.proof(seq);
+    for renamed in [false, true] {
+        let root = scratch.join(if renamed { "published" } else { "pending" });
+        copy_tree(&reference, &root);
+        let batch = root.join("pending/update-0001");
+        fs::create_dir_all(root.join("pending")).unwrap();
+        fs::rename(root.join("updates/update-0001"), &batch).unwrap();
+        commit_file(&batch, "stop.json", &json_bytes(&tripwire_stop(1)).unwrap());
+        if renamed {
+            fs::rename(&batch, root.join("updates/update-0001")).unwrap();
+        }
+        fs::write(root.join(MARKER), b"null\n").unwrap();
+        assert_eq!(
+            refused(&root, l3(&root, 2)),
+            TrainingDriverError::StoppedWithoutResolution,
+            "renamed={renamed}"
+        );
+        assert!(!root.join("stops").exists(), "renamed={renamed}");
+        // A resume entry never reopens it either, and changes nothing.
+        let error = refused(&root, with_proof(l3(&root, 2), &proof));
+        assert!(error.to_string().contains("holds a stop record"), "{error}");
+    }
+}
+
+/// Finding 2: a valid committed update beside a truncated league mirror and
+/// an interrupted next batch. The resume is refused before its receipt is
+/// published or the interrupted batch is deleted, and once the mirror is
+/// repaired the same entry resumes the run.
+#[test]
+fn a_refused_resume_keeps_its_proof_and_its_pending_batch() {
+    let scratch = Scratch::new("plan");
+    let reference = scratch.join("reference");
+    let expected = publish(l3(&reference, 2), &natural(), 2)
+        .checkpoint_state_sha256()
+        .to_owned();
+    let mut records = Records::new(&scratch.0);
+    let seq = records.append(1);
+    let proof = records.proof(seq);
+
+    // A league mirror: update 0 stages a League-pinned snapshot, and its
+    // mirror under league/ lost its second half.
+    let root = scratch.join("mirror");
+    copy_tree(&reference, &root);
+    interrupt(&root, 1);
+    let update = root.join("updates/update-0000");
+    let mut snapshot: Checkpoint = read_json(&update.join("checkpoint.json")).unwrap();
+    snapshot.pin_reasons.push(CheckpointPinReason::League);
+    snapshot.refresh_pin().unwrap();
+    let bytes = json_bytes(&snapshot).unwrap();
+    commit_file(&update, "league.json", &bytes);
+    let mirror = root.join(league_entry(&root, &snapshot).unwrap().path);
+    fs::write(&mirror, &bytes[..bytes.len() / 2]).unwrap();
+    let error = refused(&root, with_proof(l3(&root, 2), &proof));
+    assert!(
+        matches!(&error, TrainingDriverError::Damaged(message) if message.contains("league mirror")),
+        "{error:?}"
+    );
+    assert!(root.join("pending/update-0001/partial").is_dir());
+    assert!(!root.join("resumes").exists());
+    fs::remove_file(&mirror).unwrap();
+    let mut resumed = TrainingDriver::open(with_proof(l3(&root, 2), &proof), rows(), 1234)
+        .expect("the same entry resumes once the mirror is repaired");
+    assert_eq!(fs::read(&mirror).unwrap(), bytes);
+    assert_eq!(
+        resumed.run_next_update(&pool(), &natural()),
+        Ok(RunOutcome::Published { update: 1 })
+    );
+    assert_eq!(resumed.checkpoint_state_sha256(), expected);
+    drop(resumed);
+
+    // An active snapshot: the head's league entry (the builder's initial
+    // snapshot) is truncated. A batch would load it after the receipt.
+    let root = scratch.join("active");
+    copy_tree(&reference, &root);
+    interrupt(&root, 1);
+    let head: Checkpoint = read_json(&root.join("updates/update-0000/checkpoint.json")).unwrap();
+    let active = root.join(&head.league[0].path);
+    let bytes = fs::read(&active).unwrap();
+    fs::write(&active, &bytes[..bytes.len() / 2]).unwrap();
+    let error = refused(&root, with_proof(l3(&root, 2), &proof));
+    assert!(
+        matches!(error, TrainingDriverError::Damaged(_)),
+        "{error:?}"
+    );
+    assert!(root.join("pending/update-0001/partial").is_dir());
+    fs::write(&active, &bytes).unwrap();
+    let mut resumed = TrainingDriver::open(with_proof(l3(&root, 2), &proof), rows(), 1234)
+        .expect("the same entry resumes once the snapshot is repaired");
+    assert_eq!(
+        resumed.run_next_update(&pool(), &natural()),
+        Ok(RunOutcome::Published { update: 1 })
+    );
+    assert_eq!(resumed.checkpoint_state_sha256(), expected);
+}
+
+/// Finding 3, first state: the runner published entry 3's receipt and
+/// stopped before replacing the marker. The older entry 2 is refused against
+/// that durable receipt, without writes; a newer entry still resumes.
+#[test]
+fn a_receipt_published_before_the_marker_is_never_rolled_back() {
+    let scratch = Scratch::new("receipt");
+    let state = scratch.join("state");
+    drop(publish(l3(&state, 2), &natural(), 1));
+    interrupt(&state, 1);
+    let mut records = Records::new(&scratch.0);
+    let older = records.append(1);
+    let used = records.append(1);
+    let older = records.proof(older);
+    // The exact receipt entry 3 publishes, then the crash before the marker.
+    let copy = scratch.join("copy");
+    copy_tree(&state, &copy);
+    drop(
+        TrainingDriver::open(with_proof(l3(&copy, 2), &records.proof(used)), rows(), 1234).unwrap(),
+    );
+    let receipt = "resumes/entry-00000000000000000003.json";
+    fs::create_dir_all(state.join("resumes")).unwrap();
+    fs::copy(copy.join(receipt), state.join(receipt)).unwrap();
+    assert_eq!(fs::read(state.join(MARKER)).unwrap(), b"null\n");
+
+    let error = refused(&state, with_proof(l3(&state, 2), &older));
+    assert!(
+        matches!(&error, TrainingDriverError::ProofMismatch(message) if message.contains("new entry")),
+        "{error:?}"
+    );
+    let newer = records.append(1);
+    let resumed = TrainingDriver::open(
+        with_proof(l3(&state, 2), &records.proof(newer)),
+        rows(),
+        1234,
+    )
+    .expect("an entry after the latest receipt resumes");
+    assert_eq!(resumed.next_update(), 1);
+}
+
+/// Finding 3, second state: after a resume, a clean close and a clean
+/// reopen leave a null marker, and a later interruption must still check the
+/// entry against the latest durable receipt.
+#[test]
+fn a_null_marker_after_a_clean_close_never_rolls_back_the_history() {
+    let scratch = Scratch::new("null-marker");
+    let root = scratch.join("b1");
+    drop(publish(l3(&root, 3), &natural(), 1));
+    interrupt(&root, 1);
+    // Entry 2 (for batch 2) predates entry 3, which resumes batch 1.
+    let mut records = Records::new(&scratch.0);
+    let stale = records.append(2);
+    let used = records.append(1);
+    drop(publish(
+        with_proof(l3(&root, 3), &records.proof(used)),
+        &natural(),
+        2,
+    ));
+    assert!(
+        !root.join(MARKER).exists(),
+        "a clean close removes the marker"
+    );
+    drop(TrainingDriver::open(l3(&root, 3), rows(), 1234).unwrap());
+    // The reopened runner's null marker survives a host loss in batch 2.
+    interrupt(&root, 2);
+
+    let error = refused(&root, with_proof(l3(&root, 3), &records.proof(stale)));
+    assert!(
+        matches!(&error, TrainingDriverError::ProofMismatch(message) if message.contains("new entry")),
+        "{error:?}"
+    );
+    let fresh = records.append(2);
+    let resumed = TrainingDriver::open(
+        with_proof(l3(&root, 3), &records.proof(fresh)),
+        rows(),
+        1234,
+    )
+    .expect("an entry after the latest receipt resumes");
+    assert_eq!(resumed.next_update(), 2);
+}
+
+/// Finding 4: a new directory's entry is synced in its parent, outermost
+/// first, before anything inside it is relied on: a fresh segment directory
+/// (and its missing lineage directory), the stop ledger, the resume receipts
+/// and the first watchdog record. The log is the helper's own record of its
+/// calls, so the order is checked the same way on every platform.
+#[test]
+fn new_store_directories_are_durable_in_their_parents() {
+    let scratch = Scratch::new("durable");
+    let lineage = scratch.join("lineage");
+    let root = lineage.join("b1");
+    let abandon = || config(&root, 2, HostLossPolicy::AbandonTouchedBatch);
+    sync_log::take();
+    let mut driver = TrainingDriver::open(abandon(), rows(), 1234).unwrap();
+    let synced = sync_log::take();
+    assert_eq!(
+        synced.get(..3),
+        Some(&[scratch.0.clone(), lineage.clone(), root.clone()][..]),
+        "{synced:?}"
+    );
+
+    // The first watchdog record creates watchdog/.
+    assert_eq!(
+        driver.run_next_update(&pool(), &Provider(Arc::new(WatchdogOnce::default()))),
+        Ok(RunOutcome::Published { update: 0 })
+    );
+    assert!(root.join("watchdog/update-0000.json").is_file());
+    let synced = sync_log::take();
+    assert!(synced.contains(&root), "{synced:?}");
+    drop(driver);
+
+    // The stop ledger and the receipts directory, through the publication
+    // helper they share.
+    sync_log::take();
+    ledger_stop(&root, &tripwire_stop(1)).unwrap();
+    assert_eq!(sync_log::take(), vec![root.clone()]);
+    publish_fresh_bytes(
+        &root.join("resumes/entry-00000000000000000002.json"),
+        b"{}\n",
+    )
+    .unwrap();
+    assert_eq!(sync_log::take(), vec![root.clone()]);
+}
+
+/// Finding 5: a v3 stop record carries no host-dependent text; the full
+/// diagnostic, which quotes a local path here, is the unhashed sidecar
+/// stop-NNNN.error.txt, written after the record. The ledger never reads the
+/// sidecar and never requires it. D8 (v2) keeps its record bytes (residual).
+#[test]
+fn a_v3_stop_keeps_host_dependent_diagnostics_out_of_the_record() {
+    for v3 in [true, false] {
+        let scratch = Scratch::new("diagnostic");
+        let root = scratch.join("b1");
+        let mut config = config(&root, 1, HostLossPolicy::AbandonTouchedBatch);
+        if v3 {
+            config.interfaces = M4_INTERFACES_VERSION_V3.to_owned();
+            config.pod_record_version = PodRecordVersion::V3;
+        }
+        let mut driver = TrainingDriver::open(config.clone(), rows(), 1234).unwrap();
+        // Conflicting void evidence: publishing the first watchdog record
+        // fails with an error that quotes the record's local path.
+        fs::create_dir(root.join("watchdog")).unwrap();
+        fs::write(root.join("watchdog/update-0000.json"), b"conflicting").unwrap();
+        let error = driver
+            .run_next_update(&pool(), &Provider(Arc::new(WatchdogOnce::default())))
+            .unwrap_err();
+        drop(driver);
+        let diagnostic = error.to_string();
+        let local = scratch.0.file_name().unwrap().to_str().unwrap();
+        assert!(diagnostic.contains(local), "{diagnostic}");
+        let record = root.join("stops/stop-0000.json");
+        let sidecar = root.join("stops/stop-0000.error.txt");
+        let bytes = fs::read(&record).unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["kind"], "invalid");
+        if v3 {
+            assert_eq!(value["error"], "invalid training configuration");
+            assert!(!String::from_utf8_lossy(&bytes).contains(local));
+            assert_eq!(
+                fs::read_to_string(&sidecar).unwrap(),
+                format!("{diagnostic}\n")
+            );
+        } else {
+            assert_eq!(value["error"], diagnostic.as_str());
+            assert!(!sidecar.exists());
+        }
+        // With the sidecar present, and then without it, the ledger holds
+        // exactly the record and refuses the same way.
+        for present in [true, false] {
+            if !present && sidecar.exists() {
+                fs::remove_file(&sidecar).unwrap();
+            }
+            assert_eq!(stop_paths(&root).unwrap(), vec![record.clone()]);
+            assert_eq!(
+                TrainingDriver::open(config.clone(), rows(), 1234).err(),
+                Some(TrainingDriverError::StoppedWithoutResolution),
+                "v3={v3} present={present}"
+            );
+        }
+        fs::write(root.join("stops/stop-0000.resolution.json"), b"{}\n").unwrap();
+        assert_eq!(
+            TrainingDriver::open(config, rows(), 1234).err(),
+            Some(TrainingDriverError::StoppedRequiresRestart)
+        );
+    }
+}
+
+/// Finding 6: an execution-0 void record that lost only its final newline
+/// still parses, but would change `void_execution_sha256` and the replay
+/// copy. The resume refuses it before its receipt; the canonical record
+/// replays the batch byte for byte.
+#[test]
+fn a_void_record_must_be_canonical_for_a_replay() {
+    let scratch = Scratch::new("void");
+    let reference = scratch.join("reference");
+    let mut driver = publish(l3(&reference, 2), &natural(), 1);
+    assert_eq!(
+        driver.run_next_update(&pool(), &Provider(Arc::new(WatchdogOnce::default()))),
+        Ok(RunOutcome::Published { update: 1 })
+    );
+    drop(driver);
+    let void = fs::read(reference.join("watchdog/update-0001.json")).unwrap();
+    let receipt: Value = serde_json::from_slice(
+        &fs::read(reference.join("updates/update-0001/update.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["execution"], 1);
+    assert_eq!(receipt["void_execution_sha256"], sha256_hex(&void).as_str());
+    let mut records = Records::new(&scratch.0);
+    let seq = records.append(1);
+    let proof = records.proof(seq);
+
+    let root = scratch.join("truncated");
+    copy_tree(&reference, &root);
+    interrupt(&root, 1);
+    fs::write(
+        root.join("watchdog/update-0001.json"),
+        &void[..void.len() - 1],
+    )
+    .unwrap();
+    let error = refused(&root, with_proof(l3(&root, 2), &proof));
+    assert!(
+        matches!(&error, TrainingDriverError::Damaged(message) if message.contains("canonical")),
+        "{error:?}"
+    );
+
+    let root = scratch.join("canonical");
+    copy_tree(&reference, &root);
+    interrupt(&root, 1);
+    let mut resumed = TrainingDriver::open(with_proof(l3(&root, 2), &proof), rows(), 1234)
+        .expect("a canonical void record replays");
+    assert_eq!(
+        resumed.run_next_update(&pool(), &natural()),
+        Ok(RunOutcome::Published { update: 1 })
+    );
+    drop(resumed);
+    assert_eq!(
+        tree(&root.join("updates/update-0001")),
+        tree(&reference.join("updates/update-0001"))
+    );
+}

@@ -4307,6 +4307,10 @@ pub fn tripwire_games_for_test(root: &Path) -> Result<u64, TrainingDriverError> 
 }
 
 #[cfg(test)]
+#[path = "cube_training_driver_issue1161_tests_v1.rs"]
+mod issue1161_tests;
+
+#[cfg(test)]
 mod refinement7_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
