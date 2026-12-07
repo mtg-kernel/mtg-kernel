@@ -1841,6 +1841,15 @@ fn replay_general_input_v1(
     if has_pending(original) || locally_owned(original) {
         return Err("entry operation cannot recursively own another public checkpoint".into());
     }
+    // A Step or Advance replays its original world through the engine's own
+    // step or advance without their restore checks. That world was a game at
+    // an engine boundary, so a nested world restored from a save passes the
+    // checks a restored game passes there before it is replayed (#1135). A
+    // world the engine captured skips them (`check_restored_world_v1`).
+    if matches!(operation, OperationV1::Step(_) | OperationV1::Advance) {
+        crate::engine::check_restored_world_v1(original)
+            .map_err(|(_, error)| format!("entry operation's original world: {error}"))?;
+    }
     crate::effect::validate_pending_effect_choice(original)?;
     // Before staging, so the staged world inherits the history's chain.
     let origin = original_sha256(original);

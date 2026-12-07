@@ -7649,14 +7649,21 @@ pub(crate) fn restore_preflight_halt_v1(state: &GameState) -> Option<Decision> {
 pub(crate) fn validate_restored_cast_receipts_v1(
     state: &mut GameState,
 ) -> Result<(), (ObjectId, String)> {
+    check_restored_world_v1(state)?;
+    state.restored_cast_receipts_v1.0 = false;
+    Ok(())
+}
+
+/// The checks of [`validate_restored_cast_receipts_v1`] on a world that is
+/// only read, without recording that they passed. A world the engine built
+/// or already checked skips them; a deserialized world, such as the original
+/// world nested in a saved checkpoint, runs them each time.
+pub(crate) fn check_restored_world_v1(state: &GameState) -> Result<(), (ObjectId, String)> {
     if !state.restored_cast_receipts_v1.0 {
         return Ok(());
     }
     restore_preflight_v1(state)?;
-    let checked: &GameState = state;
-    guarded_restore_check_v1(|| check_restored_cast_receipts_v1(checked))?;
-    state.restored_cast_receipts_v1.0 = false;
-    Ok(())
+    guarded_restore_check_v1(|| check_restored_cast_receipts_v1(state))
 }
 
 /// The read-only body of [`validate_restored_cast_receipts_v1`].

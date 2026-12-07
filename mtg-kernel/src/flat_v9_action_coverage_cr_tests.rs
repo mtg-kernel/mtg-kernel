@@ -457,6 +457,66 @@ fn flat_v9_cr_c_show_and_tell_physical_stage_encodes_without_the_saved_answers()
     }
 }
 
+/// #1135: Show and Tell's copy-entry checkpoint keeps the world its
+/// resolution started from and replays it to authenticate the checkpoint.
+/// Restored from a save, that nested world passes the restore checks before
+/// the replay reads it. Here a card of the nested world is marked on the
+/// stack with no spell row, which those checks refuse in a restored game.
+/// The checkpoint's digest is recomputed, so the digest check alone does not
+/// refuse the save.
+#[test]
+fn flat_v9_cr_c_checkpoint_original_world_is_checked_before_its_replay() {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut state = cube_ready_v1(actor);
+    let _ = c_candidates_v1(&mut state, actor);
+    let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+    let spell = put(&mut state, actor, "Show and Tell", Zone::Hand);
+    let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 3)]);
+    let mut run = RunV1::cube(
+        label_v1("cr-c-show-and-tell-nested-world", actor),
+        actor,
+        state,
+    );
+    run.take("cast Show and Tell", cast_v1(spell));
+    drive_to_copy_menu_v1(&mut run, metamorph, |menu| {
+        menu.iter().position(object_target_v1(elves))
+    });
+    let restore = |state: &GameState| -> GameState {
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+    };
+    let live = run.state().clone();
+    crate::linked_aura_operation_v1::validate(&restore(&live)).unwrap();
+
+    let mut altered = live.clone();
+    let pending = altered
+        .engine
+        .linked_aura_operation_v1
+        .pending_meddling_mage_v1
+        .as_mut()
+        .expect("the copy-entry checkpoint");
+    assert!(matches!(
+        pending.operation,
+        crate::linked_aura_operation_v1::OperationV1::Advance
+            | crate::linked_aura_operation_v1::OperationV1::Step(_)
+    ));
+    let stray = pending.original.players[opponent.index()].library[0];
+    pending.original.objects.get_mut(stray).zone = Zone::Stack;
+    let reason = "physical stack source has no spell row";
+    // The nested world alone, restored as a game, is refused.
+    assert_eq!(
+        engine::validate_restored_cast_receipts_v1(&mut restore(&pending.original)),
+        Err((stray, reason.to_string()))
+    );
+    redigest_checkpoint_v1(&mut altered);
+    let error = crate::linked_aura_operation_v1::validate(&restore(&altered)).unwrap_err();
+    assert!(
+        error.contains(&format!("entry operation's original world: {reason}")),
+        "{error}"
+    );
+}
+
 /// B38: Tinker's unknown entrant binds as a one-card decision-local library;
 /// moving it to any depth among the unknown Forests leaves the copy menu's
 /// tensors and pairing byte-identical.
