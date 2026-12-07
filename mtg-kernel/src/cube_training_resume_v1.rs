@@ -1,10 +1,10 @@
 use super::{
     as_external, check_sampled_commit, check_stop_ledger, create_directory_durably, damaged,
-    external_io, index_from_update_path, invalid, json_bytes, plan_recovery, proof_mismatch,
-    proof_unneeded, publish_bytes, publish_fresh_bytes, published_update_indices, read_commit,
-    read_json, record_process_death, replace_bytes, run_samples_pilot_path, sha256_hex, stop_paths,
-    sync_directory, update_directories, update_name, HostLossPolicy, RunConfig, StopRecord,
-    TrainingDriverError,
+    external_io, index_from_update_path, invalid, json_bytes, ledger_path_for_kind, plan_recovery,
+    proof_mismatch, proof_unneeded, publish_bytes, publish_fresh_bytes, published_update_indices,
+    read_commit, read_json, record_process_death, replace_bytes, run_samples_pilot_path,
+    sha256_hex, stop_paths, sync_directory, update_directories, update_name, HostLossPolicy,
+    RunConfig, StopRecord, TrainingDriverError,
 };
 #[path = "cube_training_manifest_v1.rs"]
 mod manifest;
@@ -153,13 +153,13 @@ pub(super) fn check_resume(
     let root = &config.root;
     let marker = root.join(RUNNER_MARKER);
     let stops = stop_paths(root)?;
-    // D11.6 item 4: L3 never replays past a stop. Under L3 a resume entry offered
-    // for a stopped run is refused before any recovery, ledger or index write.
-    let refuse_proof_over_stop = config.resume.is_some()
-        && config.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch;
-    let stopped = || invalid("a resume entry cannot reopen a run whose batch holds a stop record");
-    if refuse_proof_over_stop && !stops.is_empty() {
-        return Err(stopped());
+    // D11.6 item 4: L3 never replays past a stop, and (#1161 finding 1) never
+    // repairs one either: every L3 stop is refused before any recovery, ledger
+    // or index write, with or without a resume entry.
+    if config.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch
+        || saved_policy_replays(root)?
+    {
+        refuse_l3_stop(config, &stops)?;
     }
     let mut process_death = false;
     for path in &stops {
@@ -210,10 +210,8 @@ pub(super) fn check_resume(
             .or_default()
             .push(path.clone());
         if path.join("stop.json").try_exists()? {
-            if refuse_proof_over_stop {
-                return Err(stopped());
-            }
-            // Recovery verifies and mirrors the committed stop before refusing.
+            // D8 only (L3 refused above): recovery verifies and mirrors the
+            // committed stop before refusing.
             return Ok(None);
         }
         completed.insert(batch);
@@ -244,9 +242,7 @@ pub(super) fn check_resume(
             continue;
         };
         if commit.files.contains_key("stop.json") {
-            if refuse_proof_over_stop {
-                return Err(stopped());
-            }
+            // D8 only (L3 refused above): recovery publishes the committed stop.
             return Ok(None);
         }
         // A pending copy of a published batch must hold the published commit, or
@@ -344,6 +340,54 @@ pub(super) fn check_resume(
     proof.verify(config, next, previous).map(Some)
 }
 
+/// #1161 finding 1: under L3 a run that holds a stop anywhere (a ledger
+/// record, a pending batch whose commit pins stop.json, or a published
+/// stop.json) is refused before any recovery, ledger or index write, and both
+/// the pending and the published evidence stay as they are. With a resume
+/// entry the refusal is D11.6 item 4's. Without one it is the stop ledger's
+/// own: no resolution while any committed stop is not yet in the ledger.
+fn refuse_l3_stop(config: &RunConfig, stops: &[PathBuf]) -> Result<(), TrainingDriverError> {
+    let root = &config.root;
+    let mut committed = Vec::new();
+    for path in update_directories(&root.join("updates"))? {
+        if path.join("stop.json").try_exists()? {
+            committed.push(path.join("stop.json"));
+        }
+    }
+    for path in update_directories(&root.join("pending"))? {
+        // A name that is not update-NNNN is refused below, as before.
+        let Ok(batch) = index_from_update_path(&path) else {
+            continue;
+        };
+        if read_commit(&path, batch, false, config.runtime_host.as_deref())?
+            .is_some_and(|commit| commit.files.contains_key("stop.json"))
+        {
+            committed.push(path.join("stop.json"));
+        }
+    }
+    if stops.is_empty() && committed.is_empty() {
+        return Ok(());
+    }
+    if config.resume.is_some() {
+        return Err(invalid(
+            "a resume entry cannot reopen a run whose batch holds a stop record",
+        ));
+    }
+    for path in &committed {
+        // A torn record (parse error) has no ledger copy; a failed read is an
+        // error (refinement 6).
+        let ledgered = match read_json::<StopRecord>(path) {
+            Ok(record) => ledger_path_for_kind(root, &record)?.is_some(),
+            Err(TrainingDriverError::Io(message)) => return Err(TrainingDriverError::Io(message)),
+            Err(_) => false,
+        };
+        if !ledgered {
+            return Err(TrainingDriverError::StoppedWithoutResolution);
+        }
+    }
+    check_stop_ledger(root)?;
+    Err(TrainingDriverError::StoppedWithoutResolution)
+}
 fn saved_policy_replays(root: &Path) -> Result<bool, TrainingDriverError> {
     let path = root.join("run.json");
     if !path.try_exists()? {
