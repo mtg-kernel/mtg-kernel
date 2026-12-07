@@ -3,8 +3,8 @@ use super::{
     external_io, index_from_update_path, invalid, json_bytes, ledger_path_for_kind, plan_recovery,
     proof_mismatch, proof_unneeded, publish_bytes, publish_fresh_bytes, published_update_indices,
     read_commit, read_json, record_process_death, replace_bytes, run_samples_pilot_path,
-    sha256_hex, stop_paths, sync_directory, update_directories, update_name, HostLossPolicy,
-    RunConfig, StopRecord, TrainingDriverError,
+    sha256_hex, stop_paths, store_directory, sync_directory, update_directories, update_name,
+    HostLossPolicy, RunConfig, StopRecord, TrainingDriverError,
 };
 #[path = "cube_training_manifest_v1.rs"]
 mod manifest;
@@ -332,11 +332,16 @@ pub(super) fn check_resume(
     if receipt_path(root, proof.entry_seq).try_exists()? {
         return Err(proof_mismatch("resume entry was already used"));
     }
-    let previous = if marker.try_exists()? {
+    let marked = if marker.try_exists()? {
         read_json::<Option<ResumeReceipt>>(&marker)?
     } else {
         None
     };
+    // #1161 finding 3: freshness is checked, under the run lock, against the
+    // latest durable receipt, not only the marker's. A stop between a receipt's
+    // publication and the marker's replacement, or a clean close and a fresh
+    // marker after it, never rolls the authorization history back.
+    let previous = latest_receipt(root, marked)?;
     proof.verify(config, next, previous).map(Some)
 }
 
@@ -388,6 +393,45 @@ fn refuse_l3_stop(config: &RunConfig, stops: &[PathBuf]) -> Result<(), TrainingD
     check_stop_ledger(root)?;
     Err(TrainingDriverError::StoppedWithoutResolution)
 }
+
+/// #1161 finding 3: the latest durable resume receipt (the one binding the
+/// longest manifest prefix), from `resumes/` and the marker's copy. Staging
+/// debris and other names are ignored; a receipt that does not parse or names
+/// another entry is damage.
+fn latest_receipt(
+    root: &Path,
+    marked: Option<ResumeReceipt>,
+) -> Result<Option<ResumeReceipt>, TrainingDriverError> {
+    let mut latest = marked;
+    let directory = root.join("resumes");
+    if !store_directory(&directory)? {
+        return Ok(latest);
+    }
+    for entry in fs::read_dir(&directory)? {
+        let path = entry?.path();
+        let Some(seq) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("entry-"))
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|seq| seq.len() == 20 && seq.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|seq| seq.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let receipt: ResumeReceipt = read_json(&path)?;
+        if receipt.entry_seq != seq {
+            return Err(damaged("a resume receipt names another entry"));
+        }
+        if latest.as_ref().is_none_or(|current| {
+            (receipt.manifest_len, receipt.entry_seq) > (current.manifest_len, current.entry_seq)
+        }) {
+            latest = Some(receipt);
+        }
+    }
+    Ok(latest)
+}
+
 fn saved_policy_replays(root: &Path) -> Result<bool, TrainingDriverError> {
     let path = root.join("run.json");
     if !path.try_exists()? {
