@@ -1803,6 +1803,52 @@ fn ledger_stop(root: &Path, stop: &StopRecord) -> Result<PathBuf, TrainingDriver
     Ok(path)
 }
 
+/// #1161 finding 5: the error text a hashed v3 stop record may carry. Store,
+/// external and configuration errors can quote local paths or platform text,
+/// and pod runner errors can quote worker I/O, so only their fixed class is
+/// kept. A failed update's message stays: `update_model` and `Snapshot::new`
+/// build it from computed values only (no I/O error or path is displayed).
+/// Anything else is a fixed text.
+fn host_free_error(error: &TrainingDriverError) -> String {
+    match error {
+        TrainingDriverError::Update(_) => error.to_string(),
+        TrainingDriverError::Io(_) | TrainingDriverError::External(_) => {
+            "training store I/O error".to_owned()
+        }
+        TrainingDriverError::Invalid(_)
+        | TrainingDriverError::ExternalInvalid(_)
+        | TrainingDriverError::Damaged(_)
+        | TrainingDriverError::ProofMismatch(_)
+        | TrainingDriverError::ProofUnneeded(_) => "invalid training configuration".to_owned(),
+        TrainingDriverError::Pod(_) => "pod runner error".to_owned(),
+        TrainingDriverError::StoppedWithoutResolution
+        | TrainingDriverError::StoppedRequiresRestart
+        | TrainingDriverError::RunAlreadyActive
+        | TrainingDriverError::ResumeAuthorizationRequired
+        | TrainingDriverError::PinnedCheckpoint => error.to_string(),
+    }
+}
+
+/// The unhashed diagnostic sidecar of the ledgered stop `stops/stop-NNNN.json`:
+/// `stops/stop-NNNN.error.txt`. The ledger scan reads only `stop-*.json`, so it
+/// never sees the sidecar, and nothing requires it.
+fn stop_diagnostic_path(ledgered: &Path) -> Option<PathBuf> {
+    let name = ledgered.file_name()?.to_str()?.strip_suffix(".json")?;
+    Some(ledgered.with_file_name(format!("{name}.error.txt")))
+}
+
+/// #1161 finding 5: writes the full diagnostic beside a v3 stop record, only
+/// after the record is durable, so a sidecar never exists without its record.
+/// A missing sidecar is acceptable (diagnostics only); an existing one is kept.
+fn write_stop_diagnostic(ledgered: &Path, diagnostic: &str) -> Result<(), TrainingDriverError> {
+    let path = stop_diagnostic_path(ledgered)
+        .ok_or_else(|| invalid("a ledgered stop record has no .json name"))?;
+    if path.try_exists()? {
+        return Ok(());
+    }
+    publish_fresh_bytes(&path, format!("{diagnostic}\n").as_bytes())
+}
+
 fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), TrainingDriverError> {
     let path = directory.join("stop.json");
     if !path.try_exists()? {
@@ -3722,6 +3768,11 @@ impl TrainingDriver {
                     .collect()
             },
         )?;
+        // #1161 finding 5: a v3 (M5 or smoke) stop record is hashed evidence,
+        // so it carries only host-free error text; the full diagnostic, which
+        // can quote local paths or platform text, goes to an unhashed sidecar
+        // once the record is durable. D8 (v2) records are unchanged.
+        let v3 = self.config.pod_record_version.is_v3();
         let mut stop = StopRecord {
             schema: STOP_SCHEMA.to_owned(),
             kind: kind.to_owned(),
@@ -3739,7 +3790,11 @@ impl TrainingDriver {
             second_watchdog_game: None,
             firing: None,
             process_death: None,
-            error: Some(error.to_string()),
+            error: Some(if v3 {
+                host_free_error(error)
+            } else {
+                error.to_string()
+            }),
             batch,
         };
         if let TrainingDriverError::Pod(PodRunnerError::ProcessDeath { pod, game, .. }) = error {
@@ -3749,7 +3804,10 @@ impl TrainingDriver {
             stop.process_death = Some(death_evidence(update.checked_sub(1))?);
         }
         apply_first_watchdog(&mut stop, first);
-        ledger_stop(&self.config.root, &stop)?;
+        let ledgered = ledger_stop(&self.config.root, &stop)?;
+        if v3 {
+            write_stop_diagnostic(&ledgered, &error.to_string())?;
+        }
         // A fully staged commit can still be published by recovery if the
         // rename failed. Preserve it alongside the error ledger.
         if pending.try_exists()? {
