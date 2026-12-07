@@ -1,9 +1,10 @@
 use super::{
-    as_external, check_sampled_commit, check_stop_ledger, damaged, external_io,
-    index_from_update_path, invalid, json_bytes, proof_mismatch, proof_unneeded, publish_bytes,
-    publish_fresh_bytes, published_update_indices, read_commit, read_json, record_process_death,
-    replace_bytes, run_samples_pilot_path, sha256_hex, stop_paths, sync_directory,
-    update_directories, update_name, HostLossPolicy, RunConfig, StopRecord, TrainingDriverError,
+    as_external, check_sampled_commit, check_stop_ledger, create_directory_durably, damaged,
+    external_io, index_from_update_path, invalid, json_bytes, proof_mismatch, proof_unneeded,
+    publish_bytes, publish_fresh_bytes, published_update_indices, read_commit, read_json,
+    record_process_death, replace_bytes, run_samples_pilot_path, sha256_hex, stop_paths,
+    sync_directory, update_directories, update_name, HostLossPolicy, RunConfig, StopRecord,
+    TrainingDriverError,
 };
 #[path = "cube_training_manifest_v1.rs"]
 mod manifest;
@@ -38,7 +39,9 @@ impl RunLock {
                         "cannot verify an interrupted run without runner.lock",
                     ));
                 }
-                fs::create_dir_all(root)?;
+                // #1161 finding 4: a new segment directory's entry in its
+                // parent is durable before the lock inside it is relied on.
+                create_directory_durably(root)?;
                 let file = options.create(true).truncate(false).open(&path)?;
                 file.sync_all()?;
                 sync_directory(root)?;

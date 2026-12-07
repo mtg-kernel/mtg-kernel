@@ -1271,10 +1271,65 @@ fn update_name(update: u64) -> String {
 /// Directory sync is a no-op on Windows, which has no portable handle for it, so
 /// power-loss durability of a rename there rests on the filesystem.
 fn sync_directory(path: &Path) -> Result<(), TrainingDriverError> {
+    #[cfg(test)]
+    sync_log::record(path);
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
     #[cfg(not(unix))]
     let _ = path;
+    Ok(())
+}
+
+/// Unit tests only: the directories this thread synced, in order (#1161
+/// finding 4). Never compiled into a production build.
+#[cfg(test)]
+mod sync_log {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(path: &Path) {
+        SYNCED.with(|synced| synced.borrow_mut().push(path.to_path_buf()));
+    }
+
+    pub(super) fn take() -> Vec<PathBuf> {
+        SYNCED.with(|synced| std::mem::take(&mut *synced.borrow_mut()))
+    }
+}
+
+/// #1161 finding 4: creates `directory` and any missing ancestors, and makes
+/// each new directory's entry in its parent durable (`sync_directory`) before
+/// a stop, receipt, watchdog or batch record inside it is relied on. A failed
+/// lookup is an error, never "absent" (refinement 6).
+fn create_directory_durably(directory: &Path) -> Result<(), TrainingDriverError> {
+    let mut created = Vec::new();
+    let mut next = Some(directory);
+    while let Some(path) = next {
+        match fs::metadata(path) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => created.push(path),
+            Err(error) => return Err(error.into()),
+        }
+        next = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+    }
+    if created.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(directory)?;
+    // Outermost first, so each entry is durable before the one inside it.
+    for path in created.into_iter().rev() {
+        let parent = match path.parent() {
+            Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+            Some(parent) => parent,
+            None => continue,
+        };
+        sync_directory(parent)?;
+    }
     Ok(())
 }
 
@@ -1302,7 +1357,7 @@ fn publish_fresh_bytes(path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverEr
     let parent = path
         .parent()
         .ok_or_else(|| invalid("published file has no parent"))?;
-    fs::create_dir_all(parent)?;
+    create_directory_durably(parent)?;
     let captured = capture_existing_publication_parent_v1(parent).map_err(io_error)?;
     let name = path
         .file_name()
@@ -1734,7 +1789,7 @@ fn ledger_path_for_kind(
 }
 
 fn ledger_stop(root: &Path, stop: &StopRecord) -> Result<PathBuf, TrainingDriverError> {
-    fs::create_dir_all(stop_directory(root))?;
+    create_directory_durably(&stop_directory(root))?;
     let path = if let Some(path) = ledger_path_for_kind(root, stop)? {
         path
     } else {
@@ -1993,7 +2048,7 @@ fn restore_update_pilot_path(
         ));
     }
     let dir = root.join("pilot_path");
-    fs::create_dir_all(&dir)?;
+    create_directory_durably(&dir)?;
     let dest = dir.join(format!("{}.json", update_name(update)));
     if dest.try_exists()? && fs::read(&dest)? == bytes {
         return Ok(());
@@ -2024,8 +2079,8 @@ fn recover(
 ) -> Result<(), TrainingDriverError> {
     let pending = root.join("pending");
     let updates = root.join("updates");
-    fs::create_dir_all(&pending)?;
-    fs::create_dir_all(&updates)?;
+    create_directory_durably(&pending)?;
+    create_directory_durably(&updates)?;
     let sampled = run_samples_pilot_path(root)?;
     for directory in update_directories(&pending)? {
         let name = directory
@@ -3483,7 +3538,7 @@ impl TrainingDriver {
         timings: &[AttemptTiming],
     ) -> Result<(), TrainingDriverError> {
         let dir = self.config.root.join("timing").join(update_name(update));
-        fs::create_dir_all(&dir)?;
+        create_directory_durably(&dir)?;
         let mut buf = String::new();
         for entry in timings {
             let line = TrainingTimingLine {
@@ -3564,9 +3619,7 @@ impl TrainingDriver {
                     .join("pending")
                     .join(update_name(update))
                     .join("partial");
-                fs::create_dir_all(&pending)
-                    .map_err(TrainingDriverError::from)
-                    .map_err(CollectFailure::Error)?;
+                create_directory_durably(&pending).map_err(CollectFailure::Error)?;
                 let bytes = json_bytes(&out.record).map_err(CollectFailure::Error)?;
                 write_synced(
                     &pending.join(format!("pod-{:06}.json", out.record.pod_index)),
@@ -3780,7 +3833,7 @@ impl TrainingDriver {
         pilot: &(dyn GamePilot + Sync),
         pending: &Path,
     ) -> Result<RunOutcome, TrainingDriverError> {
-        fs::create_dir_all(pending)?;
+        create_directory_durably(pending)?;
         sync_directory(pending)?;
         sync_directory(&self.config.root.join("pending"))?;
 
