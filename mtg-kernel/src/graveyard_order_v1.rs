@@ -467,6 +467,11 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
     let result = if let Some(pending) = state.engine.graveyard_order_v1.pending.as_ref() {
         let mut meter = state.engine.event_history.step_budget_v1();
         let validation = validate_pending_replay(state, pending, &mut meter);
+        // Round 24: a refusal is checked against the replay meter that produced
+        // it, before the carry settles that meter.
+        if let Err(refusal) = &validation {
+            crate::step_bound_v1::debug_assert_crossing_latched_in_budget_v1(Some(meter), refusal);
+        }
         // The validation's work counts on every outcome.
         match carry_replay_budget(state, meter) {
             Some(halt) => Ok(halt),
@@ -489,10 +494,17 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
                 Ok(decision.expect("native advance returns a decision"))
             }
             Err(StopV1::Crossed(crossed)) => Ok(crossed.settle_decision(state)),
-            Err(StopV1::Refused(refusal)) => match carry_replay_budget(state, meter) {
-                Some(halt) => Ok(halt),
-                None => Err(refusal),
-            },
+            Err(StopV1::Refused(refusal)) => {
+                // Round 24: checked against the replay meter before the carry.
+                crate::step_bound_v1::debug_assert_crossing_latched_in_budget_v1(
+                    Some(meter),
+                    &refusal,
+                );
+                match carry_replay_budget(state, meter) {
+                    Some(halt) => Ok(halt),
+                    None => Err(refusal),
+                }
+            }
         }
     };
     result.unwrap_or_else(|_| {
@@ -514,6 +526,11 @@ pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> 
             .ok_or("graveyard order choice is not in the native batch")?;
         let mut meter = state.engine.event_history.step_budget_v1();
         let validation = validate_pending_replay(state, pending, &mut meter);
+        // Round 24: a refusal is checked against the replay meter that produced
+        // it, before the carry settles that meter.
+        if let Err(refusal) = &validation {
+            crate::step_bound_v1::debug_assert_crossing_latched_in_budget_v1(Some(meter), refusal);
+        }
         // An issued answer's validation counts on every outcome: a
         // crossing settles here, a refusal keeps its charge.
         if carry_replay_budget(state, meter).is_some()
@@ -541,6 +558,11 @@ pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> 
                 return Ok(());
             }
             Err(StopV1::Refused(refusal)) => {
+                // Round 24: checked against the replay meter before the carry.
+                crate::step_bound_v1::debug_assert_crossing_latched_in_budget_v1(
+                    Some(meter),
+                    &refusal,
+                );
                 carry_replay_budget(state, meter);
                 return Err(refusal);
             }
@@ -554,6 +576,11 @@ pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> 
                 return Ok(());
             }
             Err(StopV1::Refused(refusal)) => {
+                // Round 24: checked against the replay meter before the carry.
+                crate::step_bound_v1::debug_assert_crossing_latched_in_budget_v1(
+                    Some(meter),
+                    &refusal,
+                );
                 carry_replay_budget(state, meter);
                 return Err(refusal);
             }
@@ -583,7 +610,9 @@ fn direct(state: &mut GameState, operation: OperationV1) {
         Err(StopV1::Crossed(crossed)) => {
             crossed.settle(state);
         }
-        Err(StopV1::Refused(_)) => {
+        Err(StopV1::Refused(refusal)) => {
+            // Round 24: checked against the replay meter before the carry.
+            crate::step_bound_v1::debug_assert_crossing_latched_in_budget_v1(Some(meter), &refusal);
             // The discarded operation's work still counts.
             if carry_replay_budget(state, meter).is_none() {
                 halt(state);

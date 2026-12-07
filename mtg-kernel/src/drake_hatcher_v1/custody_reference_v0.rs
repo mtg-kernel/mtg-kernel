@@ -329,7 +329,7 @@ pub(crate) fn validate_v0(state: &GameState) -> Result<(), String> {
                                 &state.engine.event_history,
                                 *start as usize,
                             )?;
-                            crate::linked_aura_operation_v1::as_recorded(|| {
+                            crate::linked_aura_operation_v1::as_recorded_in_frame(state, || {
                                 let replay = {
                                     #[cfg(test)]
                                     let _timing = crate::rl_session::test_timing_v1::span(

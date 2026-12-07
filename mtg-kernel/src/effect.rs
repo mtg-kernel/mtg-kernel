@@ -11392,6 +11392,10 @@ pub(crate) fn validate_copy_legal_targets_v1(
 }
 
 pub fn validate_pending_effect_choice(state: &GameState) -> Result<(), String> {
+    // Round 24 (the round-23 review's finding 2): a crossed interval refuses
+    // before any of the checks below (Kaito's walks the event log), leaving
+    // the crossing latched for its boundary.
+    crate::step_bound_v1::refuse_crossed_unsettled_v1(state)?;
     crate::drake_hatcher_v1::custody::with_validation_replay_keys(
         state,
         validate_pending_effect_choice_inner,
@@ -27623,6 +27627,24 @@ mod tests {
             Some(INTERVAL_CROSSED_V1)
         );
         assert_eq!(state, before, "nothing is examined, installed or settled");
+    }
+
+    /// Round 24 (the round-23 review's finding 2): the public effect-choice
+    /// validator on an interval that already crossed refuses before any of
+    /// its checks (Kaito's walks the event log), with the crossing latched.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn the_public_choice_validator_refuses_a_crossed_interval_first() {
+        use crate::step_bound_v1::{late_reads_v1, INTERVAL_CROSSED_V1, STEP_BOUND_V1};
+        let mut state = GameState::new_from_libraries(&[], &[], crate::rl::card_name, 1);
+        let mut budget = state.engine.event_history.step_budget_v1();
+        budget.steps = STEP_BOUND_V1 + 1;
+        state.engine.event_history.set_step_budget_v1(budget);
+        late_reads_v1::take();
+        let refused = validate_pending_effect_choice(&state);
+        let late = late_reads_v1::take();
+        assert!(late.is_empty(), "work after the crossing: {late:?}");
+        assert_eq!(refused.err().as_deref(), Some(INTERVAL_CROSSED_V1));
     }
 
     #[test]

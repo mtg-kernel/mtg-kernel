@@ -1068,7 +1068,9 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn frame_meter_v1(state: &GameState) -> Option<crate::event_history_v1::StepBudgetV1> {
+/// The meter of the innermost validation frame open for `state`, if any
+/// (round 24: the producing budget of a reconstruction under that frame).
+pub(crate) fn frame_meter_v1(state: &GameState) -> Option<crate::event_history_v1::StepBudgetV1> {
     let world = std::ptr::from_ref(state);
     VALIDATION_FRAMES_V1.with(|frames| {
         frames
@@ -1446,6 +1448,27 @@ pub(crate) fn debug_assert_crossing_latched_v1(state: &GameState, refusal: &str)
     debug_assert!(
         !is_crossing_refusal_v1(refusal) || work_exceeded_v1(state),
         "a crossing refusal reached a boundary whose world's meter holds no crossing"
+    );
+}
+
+/// Round 24: the structural guard against the budget that produced a
+/// refusal (a metered replay's budget or a validation frame's meter),
+/// checked before any settlement, carry or fallback consumes it. A reserved
+/// crossing string from a metered budget that holds no crossing fails here in
+/// debug builds. An unmetered attempt (`None`) is not checked: its replay ran
+/// on its own budget, which went with the replay, and a crossing of that
+/// budget refuses with the reserved string as an ordinary refusal (the
+/// crossed arm of the linked validation replay's rebuild, Drake's unmetered
+/// branch).
+#[inline]
+pub(crate) fn debug_assert_crossing_latched_in_budget_v1(
+    budget: Option<crate::event_history_v1::StepBudgetV1>,
+    refusal: &str,
+) {
+    debug_assert!(
+        !is_crossing_refusal_v1(refusal)
+            || budget.is_none_or(|budget| budget_crossed_v1(budget).is_err()),
+        "a crossing refusal came from a metered budget that holds no crossing"
     );
 }
 

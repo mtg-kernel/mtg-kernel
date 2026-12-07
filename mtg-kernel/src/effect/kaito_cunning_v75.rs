@@ -1470,6 +1470,8 @@ pub(crate) fn captured_evasion_markers(
     })
 }
 pub(crate) fn validate_state(state: &GameState) -> Result<(), String> {
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Kaito event-log scan");
     if state.engine.event_log.iter().any(|e|matches!(e,E::KaitoCunningV75{journal}if !matches!(journal.as_ref(),JournalV75::Combat{..}|JournalV75::Cast{..}))){return Err("Kaito private journal entered event dispatch".into())}
     let mut log_indices = std::collections::BTreeSet::new();
     for e in &state.engine.event_log {

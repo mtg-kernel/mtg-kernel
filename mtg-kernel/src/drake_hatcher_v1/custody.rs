@@ -727,7 +727,7 @@ pub(crate) fn compare_owned_pending_replay_for_test(state: &GameState) {
         .unwrap();
     let restored = Cell::new(0);
     verification(|| {
-        crate::linked_aura_operation_v1::as_recorded(|| {
+        crate::linked_aura_operation_v1::as_recorded_in_frame(state, || {
             let factory = || {
                 restored.set(restored.get() + 1);
                 Ok((*pending.original).clone())
@@ -1034,7 +1034,7 @@ pub(super) fn compare_owned_enclosing_replays_for_test(state: &GameState) -> usi
             continue;
         };
         verification(|| {
-            crate::linked_aura_operation_v1::as_recorded(|| {
+            crate::linked_aura_operation_v1::as_recorded_in_frame(state, || {
                 let restore =
                     || restore_world(original, &state.engine.event_history, *start as usize);
                 let input = restore()?;
@@ -3138,7 +3138,7 @@ fn check_row(
                 count_replay(hit, key.is_some());
                 if !hit {
                     verification(|| {
-                        crate::linked_aura_operation_v1::as_recorded(|| {
+                        crate::linked_aura_operation_v1::as_recorded_in_frame(state, || {
                             // Each version attempt gets its own owned input.
                             // A suspended replay may call the same factory to
                             // retain the original in its pending checkpoint.

@@ -2076,7 +2076,9 @@ mod tests {
     /// Round 23 (audit finding 5): full surface tracing takes no stack
     /// snapshot of a crossed interval, neither of the inner driver's raw
     /// decision nor of the surfaced one after the driver resets the meter.
-    /// The same world uncrossed is traced (the counter counts).
+    /// The same world uncrossed is traced (the counter counts). Round 24:
+    /// the interval crossed at entry, and crossed by the call's own work (the
+    /// inner site then runs with the crossing latched).
     #[test]
     fn surface_walk_takes_no_snapshot_of_a_crossed_interval() {
         let traced = || {
@@ -2114,6 +2116,40 @@ mod tests {
             take_walk_snapshots_v1(),
             0,
             "no snapshot of a crossed interval"
+        );
+
+        // Round 24 (the round-23 review's advisory): the call's own work
+        // crosses. The meter stands at the bound, uncrossed, so the driver
+        // runs the surface and the in-driver advance's first charge crosses:
+        // its terminal reaches the inner trace site with the interval crossed,
+        // then the surfaced site after the driver reset the meter.
+        let mut entered = empty_game();
+        let mut budget = entered.engine.event_history.step_budget_v1();
+        budget.steps = crate::step_bound_v1::STEP_BOUND_V1;
+        entered.engine.event_history.set_step_budget_v1(budget);
+        assert!(!crate::step_bound_v1::work_exceeded_v1(&entered));
+        crate::step_bound_v1::take_driver_counts_v1();
+        take_walk_snapshots_v1();
+        let decision = traced().next_decision_with_stack_cap(&mut entered, None);
+        assert!(
+            matches!(
+                decision,
+                SurfaceDecision::Decision(Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                    ..
+                })
+            ),
+            "{decision:?}"
+        );
+        assert_eq!(
+            crate::step_bound_v1::take_driver_counts_v1().last(),
+            Some(&(crate::step_bound_v1::STEP_BOUND_V1 + 1)),
+            "the call's own first charge crossed, and nothing ran after it"
+        );
+        assert_eq!(
+            take_walk_snapshots_v1(),
+            0,
+            "no snapshot of an interval crossed inside the call"
         );
     }
 

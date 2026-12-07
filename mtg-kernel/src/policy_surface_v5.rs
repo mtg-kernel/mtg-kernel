@@ -1353,6 +1353,17 @@ impl PolicySurfaceV5 {
                     .next_decision_with_stack_cap(state, max_stack_objects),
             ));
         }
+        // Round 24 (the round-23 review's finding 1): once a driver returned a
+        // crossed interval's terminal, it cleared the meter, but the terminal
+        // stays on record. It comes back as it is, the same halt and source,
+        // before any cached scan or Hunter order: a terminal admits no answer.
+        if let crate::step_bound_v1::IssuanceV1::Terminal(terminal) =
+            state.engine.event_history.issuance_v1()
+        {
+            return Ok(PolicyDecisionV5::Surface(SurfaceDecision::Decision(
+                Decision::clone(terminal),
+            )));
+        }
         if let Some(decision) = engine::restore_preflight_halt_v1(state) {
             return Ok(PolicyDecisionV5::Surface(SurfaceDecision::Decision(
                 decision,
@@ -3027,38 +3038,53 @@ mod tests {
         }
     }
 
-    /// Round 23 (audit finding 2): a retained policy surface with a combat
-    /// scan, asked for its decision on an interval another handle's answer
-    /// already crossed, returns the bound terminal from the metered driver.
-    /// No restore preflight, receipt or binding check and no cached scan
-    /// decision come first, and the terminal names the crossing's source.
+    /// Round 23 (audit finding 2) and round 24 (the round-23 review's
+    /// finding 1): a retained policy surface with a combat scan, asked for its
+    /// decision on an interval another handle's answer already crossed,
+    /// returns the bound terminal from the metered driver. No restore
+    /// preflight, receipt or binding check and no cached scan decision come
+    /// first, and the terminal names the crossing's source. The driver clears
+    /// the meter when it returns that terminal; a second query returns the
+    /// recorded terminal again, the same halt and source, never the cached
+    /// scan. Both bindings: exact, and owned with the scan's own revision.
     #[cfg(feature = "eternal-fixtures")]
     #[test]
     fn a_crossed_interval_skips_the_cached_combat_scan() {
         use crate::engine::{Decision, UnsupportedMechanic};
         use crate::step_bound_v1::{late_reads_v1, STEP_BOUND_V1};
-        let (mut state, candidates) = attacker_state(3);
-        let mut surface = PolicySurfaceV5::new();
-        assert!(matches!(
-            surface.next_decision(&mut state).unwrap(),
-            PolicyDecisionV5::AttackerInclusion { .. }
-        ));
-        let scan = surface.scan.clone();
-        let mut budget = state.engine.event_history.step_budget_v1();
-        budget.steps = STEP_BOUND_V1 + 1;
-        budget.halt_source = Some(candidates[2]);
-        state.engine.event_history.set_step_budget_v1(budget);
-        late_reads_v1::take();
-        let decision = surface.next_decision(&mut state).unwrap();
-        let late = late_reads_v1::take();
-        assert!(late.is_empty(), "work after the crossing: {late:?}");
-        assert_eq!(
-            decision,
-            PolicyDecisionV5::Surface(SurfaceDecision::Decision(Decision::Halted {
-                mechanic: UnsupportedMechanic::StepBoundExceeded,
-                source: candidates[2],
-            }))
-        );
-        assert_eq!(surface.scan, scan);
+        for owned in [None, Some(5u64)] {
+            let query = |surface: &mut PolicySurfaceV5, state: &mut GameState| match owned {
+                None => surface.next_decision(state),
+                Some(revision) => surface.next_decision_owned(state, revision),
+            };
+            let (mut state, candidates) = attacker_state(3);
+            let mut surface = PolicySurfaceV5::new();
+            assert!(matches!(
+                query(&mut surface, &mut state).unwrap(),
+                PolicyDecisionV5::AttackerInclusion { .. }
+            ));
+            let scan = surface.scan.clone();
+            let mut budget = state.engine.event_history.step_budget_v1();
+            budget.steps = STEP_BOUND_V1 + 1;
+            budget.halt_source = Some(candidates[2]);
+            state.engine.event_history.set_step_budget_v1(budget);
+            let halt = || {
+                PolicyDecisionV5::Surface(SurfaceDecision::Decision(Decision::Halted {
+                    mechanic: UnsupportedMechanic::StepBoundExceeded,
+                    source: candidates[2],
+                }))
+            };
+            for query_index in 0..2 {
+                late_reads_v1::take();
+                let decision = query(&mut surface, &mut state);
+                let late = late_reads_v1::take();
+                assert!(
+                    late.is_empty(),
+                    "work after the crossing ({owned:?}, query {query_index}): {late:?}"
+                );
+                assert_eq!(decision, Ok(halt()), "{owned:?}, query {query_index}");
+            }
+            assert_eq!(surface.scan, scan, "{owned:?}");
+        }
     }
 }

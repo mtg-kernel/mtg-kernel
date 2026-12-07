@@ -204,28 +204,32 @@ fn assert_copy_records_carried(
 
 /// Answers the driver's decisions until `stop` holds for one: priority is
 /// passed, the first offered target is chosen, and retargets are declined.
+/// The answer [`drive_to`] gives a decision on its way.
+fn drive_answer(decision: &Decision) -> Action {
+    match decision {
+        Decision::CastSpellOrPass { .. } => Action::Pass,
+        Decision::ChooseTargets { legal_targets, .. } => Action::ChooseTarget(legal_targets[0]),
+        Decision::Discard { count, choices, .. } => {
+            Action::Discard(choices.iter().copied().take(*count as usize).collect())
+        }
+        Decision::ChooseSpellCopyRetarget { .. } => Action::ChooseSpellCopyRetarget(false),
+        Decision::ChooseEffectTargets { legal_targets, .. } if !legal_targets.is_empty() => {
+            Action::ChooseEffectTarget(legal_targets[0])
+        }
+        Decision::ChooseEffectTargets {
+            can_finish: true, ..
+        } => Action::FinishEffectSelection,
+        other => panic!("unexpected decision on the way: {other:?}"),
+    }
+}
+
 fn drive_to(state: &mut GameState, stop: impl Fn(&GameState, &Decision) -> bool) -> Decision {
     for _ in 0..32 {
         let decision = advance_until_decision(state);
         if stop(state, &decision) {
             return decision;
         }
-        let action = match &decision {
-            Decision::CastSpellOrPass { .. } => Action::Pass,
-            Decision::ChooseTargets { legal_targets, .. } => Action::ChooseTarget(legal_targets[0]),
-            Decision::Discard { count, choices, .. } => {
-                Action::Discard(choices.iter().copied().take(*count as usize).collect())
-            }
-            Decision::ChooseSpellCopyRetarget { .. } => Action::ChooseSpellCopyRetarget(false),
-            Decision::ChooseEffectTargets { legal_targets, .. } if !legal_targets.is_empty() => {
-                Action::ChooseEffectTarget(legal_targets[0])
-            }
-            Decision::ChooseEffectTargets {
-                can_finish: true, ..
-            } => Action::FinishEffectSelection,
-            other => panic!("unexpected decision on the way: {other:?}"),
-        };
-        step(state, action).unwrap();
+        step(state, drive_answer(&decision)).unwrap();
     }
     panic!("the stop decision never came");
 }
@@ -371,6 +375,13 @@ fn a_resumed_chain_copy_departure_crossing_settles_as_the_bound_halt() {
     step(&mut state, Action::ChooseEffectTarget(Target::Player(P0))).unwrap();
     let _ = advance_until_decision(&mut state);
     assert_eq!(copies_on_stack(&state), 1, "the copy is on the stack");
+    let copy = state
+        .stack
+        .iter()
+        .find(|item| item.is_copy)
+        .map(|item| item.source)
+        .expect("the copy's stack item");
+    let origin = state.clone();
     let (swept, late, crossings) =
         crate::step_bound_v1::sweep_v1::sweep_scripted_crossings(state, &[], 6, 7);
     assert!(swept > 0, "the copy's intervals were swept");
@@ -383,6 +394,63 @@ fn a_resumed_chain_copy_departure_crossing_settles_as_the_bound_halt() {
     assert!(
         unbounded.is_empty(),
         "crossings without the bound halt: {unbounded:?}"
+    );
+
+    // Round 24 (the round-23 review's advisory): the exact source. The
+    // copy's departure record commits, then its own charge crosses; that
+    // crossing's bound halt names the copy itself. The answer whose interval
+    // departs the copy is found without a bound, then each charge of that
+    // interval is made the crossing in turn: the first branch holding the
+    // departure record is the record's own crossing.
+    let departed = |world: &GameState, from: usize| {
+        let history = &world.engine.event_history;
+        history.range_v2(from..history.len()).iter().any(|event| {
+            matches!(event, CommittedEvent::SpellCopyCeasedV1 { copy: ceased, .. }
+                if *ceased == copy)
+        })
+    };
+    let mut world = origin;
+    let mut decision = advance_until_decision(&mut world);
+    let mut departure_interval = None;
+    for _ in 0..16 {
+        let answer = drive_answer(&decision);
+        let before = world.clone();
+        let from = world.engine.event_history.len();
+        take_driver_counts_v1();
+        step(&mut world, answer.clone()).unwrap();
+        decision = advance_until_decision(&mut world);
+        let cost = take_driver_counts_v1().into_iter().sum::<u64>();
+        if departed(&world, from) {
+            departure_interval = Some((before, answer, cost));
+            break;
+        }
+    }
+    let (before, answer, cost) = departure_interval.expect("the copy departs");
+    let from = before.engine.event_history.len();
+    let departure = (1..=cost).find_map(|k| {
+        let mut branch = before.clone();
+        let terminal = crate::step_bound_v1::with_bound_v1(k - 1, || {
+            let _ = step(&mut branch, answer.clone());
+            advance_until_decision(&mut branch)
+        });
+        departed(&branch, from).then_some((k, branch, terminal))
+    });
+    let (charge, branch, terminal) = departure.expect("a charge of the interval departs the copy");
+    let history = &branch.engine.event_history;
+    assert!(
+        matches!(
+            history.range_v2(history.len() - 1..history.len()).iter().next(),
+            Some(CommittedEvent::SpellCopyCeasedV1 { copy: ceased, .. }) if *ceased == copy
+        ),
+        "the departure record is the crossing's (charge {charge}), with nothing after it"
+    );
+    assert_eq!(
+        terminal,
+        Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source: copy,
+        },
+        "the departure crossing (charge {charge} of {cost}) names the copy"
     );
 }
 

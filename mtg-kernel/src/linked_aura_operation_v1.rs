@@ -1313,13 +1313,13 @@ thread_local! {
     static ORIGIN_V1: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether new origin digests are v1 here ([`as_recorded`]).
+/// Whether new origin digests are v1 here ([`as_recorded_v1`]).
 pub(crate) fn origin_v1_active() -> bool {
     ORIGIN_V1.with(std::cell::Cell::get)
 }
 
 /// The digest an operation records for its original world: v2, or v1 while
-/// replaying an operation recorded before v2 ([`as_recorded`]).
+/// replaying an operation recorded before v2 ([`as_recorded_v1`]).
 fn original_sha256(state: &GameState) -> String {
     if ORIGIN_V1.with(std::cell::Cell::get) {
         origin_digest_v1(state)
@@ -1416,19 +1416,38 @@ pub(crate) fn origin_digests_for_test(state: &GameState) -> (String, String) {
     (origin_digest_v1(state), origin_digest_v2(state))
 }
 
-/// Checks a replay of a recorded operation as it was recorded: under v2, and
-/// only when that fails, once more with v1 digests, so an operation recorded
-/// before v2 still replays to its recorded bytes. A v1 failure reports the
-/// v2 error.
 /// The refusal of a checkpoint reconstruction whose driver budget crossed.
 /// It is final: no caller retries it under another digest or order.
 pub(crate) const VALIDATION_EXHAUSTED_V1: &str =
     "entry checkpoint validation exhausted the driver budget";
 
-pub(crate) fn as_recorded<T>(mut check: impl FnMut() -> Result<T, String>) -> Result<T, String> {
-    let current = check();
+/// Checks a replay of a recorded operation as it was recorded: under v2, and
+/// only when that fails, once more with v1 digests, so an operation recorded
+/// before v2 still replays to its recorded bytes. A v1 failure reports the
+/// v2 error.
+///
+/// Round 24 (the round-23 review's finding 3): each attempt runs against
+/// `context`, which holds the budget that produces its refusals
+/// (`producing_budget`, read after the attempt). Each attempt's error is
+/// checked against that budget (the structural guard) before any fallback.
+fn as_recorded_v1<T, C: ?Sized>(
+    context: &mut C,
+    producing_budget: impl Fn(&C) -> Option<crate::event_history_v1::StepBudgetV1>,
+    mut check: impl FnMut(&mut C) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut attempt = |context: &mut C| {
+        let result = check(context);
+        if let Err(refusal) = &result {
+            crate::step_bound_v1::debug_assert_crossing_latched_in_budget_v1(
+                producing_budget(context),
+                refusal,
+            );
+        }
+        result
+    };
+    let current = attempt(context);
     // Round 23: every reserved crossing string is final, not only the
-    // reconstruction's; the consumer classifies it against its meter.
+    // reconstruction's.
     if current.is_ok()
         || ORIGIN_V1.with(std::cell::Cell::get)
         || matches!(&current, Err(refusal) if crate::step_bound_v1::is_crossing_refusal_v1(refusal))
@@ -1443,7 +1462,7 @@ pub(crate) fn as_recorded<T>(mut check: impl FnMut() -> Result<T, String>) -> Re
     }
     ORIGIN_V1.with(|v1| v1.set(true));
     let restore = Restore;
-    let v1 = check();
+    let v1 = attempt(context);
     drop(restore);
     // Round 23 (audit finding 7): a crossing in the v1 attempt is final too.
     // It was replaced by the v2 attempt's digest refusal, which lost the
@@ -1452,6 +1471,30 @@ pub(crate) fn as_recorded<T>(mut check: impl FnMut() -> Result<T, String>) -> Re
         Err(refusal) if crate::step_bound_v1::is_crossing_refusal_v1(&refusal) => Err(refusal),
         v1 => v1.or(current),
     }
+}
+
+/// [`as_recorded_v1`] for a check that replays through `replay`: the
+/// replay's own budget produces its refusals.
+fn as_recorded_in_replay<T>(
+    replay: &mut ValidationReplayV1,
+    check: impl FnMut(&mut ValidationReplayV1) -> Result<T, String>,
+) -> Result<T, String> {
+    as_recorded_v1(replay, |replay| replay.0, check)
+}
+
+/// [`as_recorded_v1`] for a check whose replays report to the validation
+/// frame open for `state` (Drake custody): that frame's meter produces its
+/// refusals. With no frame open the replays are unmetered, and the guard
+/// does not check them (`step_bound_v1::debug_assert_crossing_latched_in_budget_v1`).
+pub(crate) fn as_recorded_in_frame<T>(
+    state: &GameState,
+    mut check: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    as_recorded_v1(
+        &mut (),
+        |_| crate::step_bound_v1::frame_meter_v1(state),
+        |_| check(),
+    )
 }
 
 #[cfg(feature = "limited-fdn-fixtures")]
@@ -2546,13 +2589,14 @@ pub(crate) fn preflight_with_validated_checkpoint<T>(
 /// Complete checkpoint reconstruction authenticates source incarnation,
 /// owner, menu, already committed choices, actual journal and operation tail.
 pub fn validate(state: &GameState) -> Result<(), String> {
-    if PREFLIGHT_CHECKPOINT.with(|current| current.get() == Some(std::ptr::from_ref(state))) {
-        return Ok(());
-    }
     // Round 23 (audit finding 3): an interval that already crossed refuses
     // before the checkpoint lookup or any detached replay (a fresh replay
     // budget would otherwise scan the journals and rebuild the origin).
+    // Round 24: before the preflight's cached success too.
     crate::step_bound_v1::refuse_crossed_unsettled_v1(state)?;
+    if PREFLIGHT_CHECKPOINT.with(|current| current.get() == Some(std::ptr::from_ref(state))) {
+        return Ok(());
+    }
     let mut replay = ValidationReplayV1::default();
     if !has_pending(state) {
         return validate_in_order(state, &mut replay).map(|_| ());
@@ -2567,9 +2611,15 @@ pub fn validate(state: &GameState) -> Result<(), String> {
 fn validate_for_driver(state: &mut GameState) -> Result<Option<hallow_replay::Order>, String> {
     let mut replay = ValidationReplayV1(Some(state.engine.event_history.step_budget_v1()));
     let result = validate_in_order(state, &mut replay);
+    // Round 24 (the round-23 review's finding 3): the error is checked against
+    // the replay's own budget, which produced it, before the carry settles
+    // that budget into the world.
+    if let Err(refusal) = &result {
+        crate::step_bound_v1::debug_assert_crossing_latched_in_budget_v1(replay.0, refusal);
+    }
     crate::step_bound_v1::carry_replay_budget_v1(state, replay.0.unwrap());
-    // Round 23 (audit finding 9): a rebuild's crossing string is classified
-    // against the carried meter here, before either driver caller branches.
+    // Round 23 (audit finding 9): then classified against the carried meter,
+    // before either driver caller branches.
     if let Err(refusal) = &result {
         let _ = crate::step_bound_v1::crossing_from_error_v1(refusal, state);
     }
@@ -2640,7 +2690,7 @@ fn validate_entry_checkpoint(
             }
             names_v2
         };
-        return as_recorded(|| {
+        return as_recorded_in_replay(replay, |replay| {
             let expected = replay.rebuild(
                 &pending.original,
                 &pending.operation,
@@ -2660,7 +2710,7 @@ fn validate_entry_checkpoint(
         {
             return Err("Kinship checkpoint lost independently committed operation".into());
         }
-        return as_recorded(|| {
+        return as_recorded_in_replay(replay, |replay| {
             let expected = replay.rebuild(
                 &p.original,
                 &p.operation,
@@ -2694,7 +2744,7 @@ fn validate_entry_checkpoint(
         {
             return Err("Fake Aura checkpoint lost independently committed original input".into());
         }
-        return as_recorded(|| {
+        return as_recorded_in_replay(replay, |replay| {
             let expected = replay.rebuild(
                 &pending.original,
                 &pending.operation,
@@ -2729,7 +2779,7 @@ fn validate_entry_checkpoint(
         {
             return Err("token attachment checkpoint lost independent original input".into());
         }
-        as_recorded(|| {
+        as_recorded_in_replay(replay, |replay| {
             let expected = replay.rebuild(
                 &pending.original,
                 &pending.operation,
@@ -2763,7 +2813,7 @@ fn validate_entry_checkpoint(
         {
             return Err("Banner checkpoint lost independently committed operation".into());
         }
-        return as_recorded(|| {
+        return as_recorded_in_replay(replay, |replay| {
             let expected = replay.rebuild(
                 &pending.original,
                 &pending.operation,
@@ -2792,7 +2842,7 @@ fn validate_entry_checkpoint(
             "linked Aura checkpoint lost its independently committed original operation".into(),
         );
     }
-    as_recorded(|| {
+    as_recorded_in_replay(replay, |replay| {
         let answers: Vec<_> = pending
             .answers
             .iter()
@@ -3396,6 +3446,12 @@ fn install_replayed(state: &mut GameState, answer: ReplayedV1) -> Result<(), Str
             Ok(())
         }
         Err(StopV1::Refused(refusal)) => {
+            // Round 24: checked against the replay's meter, which produced the
+            // refusal, before the carry settles it.
+            crate::step_bound_v1::debug_assert_crossing_latched_in_budget_v1(
+                Some(answer.meter),
+                &refusal,
+            );
             // The replayed world is discarded; the work it ran still counts
             // against this interval (`step_bound_v1`).
             crate::step_bound_v1::carry_replay_budget_v1(state, answer.meter);
@@ -3482,6 +3538,9 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
         Err(StopV1::Refused(error)) => {
             #[cfg(test)]
             eprintln!("Linked operation advance rejected the checkpoint");
+            // Round 24: checked against the replay's meter, which produced the
+            // refusal, before the carry settles it (and can return).
+            crate::step_bound_v1::debug_assert_crossing_latched_in_budget_v1(Some(meter), &error);
             // The discarded advance's work still counts against this call.
             if let Some(source) = crate::step_bound_v1::carry_replay_budget_v1(state, meter) {
                 return bound_halt(source);
@@ -3559,7 +3618,10 @@ pub(crate) fn event(state: &mut GameState, operation: OperationV1) -> bool {
         // The discarded operation's work still counts against the interval.
         // Round 23: a crossing string arrives latched with the carried meter
         // (the classifier); it stays latched for the driver.
+        // Round 24: checked against the replay's meter, which produced the
+        // refusal, before the carry settles it.
         Err(StopV1::Refused(refusal)) => {
+            crate::step_bound_v1::debug_assert_crossing_latched_in_budget_v1(Some(meter), &refusal);
             crate::step_bound_v1::carry_replay_budget_v1(state, meter);
             let _ = crate::step_bound_v1::crossing_from_error_v1(&refusal, state);
         }
@@ -6165,17 +6227,31 @@ mod runner_serde_tests {
         }
     }
 
-    /// Round 23 (audit finding 7): a crossing in either digest attempt is
-    /// final. The v1 attempt's crossing is not replaced by the v2 attempt's
-    /// digest refusal, and a crossing in the v2 attempt (any reserved
-    /// crossing string, not only the reconstruction's) is not retried.
+    /// Round 23 (audit finding 7) and round 24 (the round-23 review's
+    /// finding 3): a crossing in either digest attempt is final, and each
+    /// attempt's error is checked against the budget that produced it. With
+    /// the replay's budget latched, the v1 attempt's crossing is not replaced
+    /// by the v2 attempt's digest refusal, and a crossing in the v2 attempt
+    /// (any reserved crossing string) is not retried. The same string from a
+    /// metered replay whose budget holds no crossing trips the guard (a debug
+    /// assertion; a release build compiles it out). An unmetered replay's
+    /// string came from its own budget, which went with it (the crossed arm
+    /// of `ValidationReplayV1::rebuild`): an ordinary refusal, final too.
     #[test]
     fn a_crossing_in_either_digest_attempt_is_final() {
+        use crate::event_history_v1::StepBudgetV1;
         use crate::step_bound_v1::{
-            INTERVAL_CROSSED_V1, LINKED_REPLAY_CROSSED_V1, RECONSTRUCTION_CROSSED_V1,
+            INTERVAL_CROSSED_V1, LINKED_REPLAY_CROSSED_V1, RECONSTRUCTION_CROSSED_V1, STEP_BOUND_V1,
         };
+        let latched = || {
+            ValidationReplayV1(Some(StepBudgetV1 {
+                steps: STEP_BOUND_V1 + 1,
+                ..Default::default()
+            }))
+        };
+        let mut replay = latched();
         let mut attempts = 0;
-        let result: Result<(), String> = as_recorded(|| {
+        let result: Result<(), String> = as_recorded_in_replay(&mut replay, |_| {
             attempts += 1;
             if attempts == 1 {
                 Err("Meddling Mage checkpoint, entrant or original choice changed".into())
@@ -6190,8 +6266,9 @@ mod runner_serde_tests {
             LINKED_REPLAY_CROSSED_V1,
             INTERVAL_CROSSED_V1,
         ] {
+            let mut replay = latched();
             let mut attempts = 0;
-            let result: Result<(), String> = as_recorded(|| {
+            let result: Result<(), String> = as_recorded_in_replay(&mut replay, |_| {
                 attempts += 1;
                 Err(crossing.into())
             });
@@ -6199,6 +6276,24 @@ mod runner_serde_tests {
                 (attempts, result),
                 (1, Err(crossing.to_string())),
                 "{crossing}"
+            );
+            let mut uncrossed = ValidationReplayV1(Some(StepBudgetV1::default()));
+            let tripped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _: Result<(), String> =
+                    as_recorded_in_replay(&mut uncrossed, |_| Err(crossing.into()));
+            }))
+            .is_err();
+            assert_eq!(tripped, cfg!(debug_assertions), "{crossing}");
+            let mut unmetered = ValidationReplayV1(None);
+            let mut attempts = 0;
+            let result: Result<(), String> = as_recorded_in_replay(&mut unmetered, |_| {
+                attempts += 1;
+                Err(crossing.into())
+            });
+            assert_eq!(
+                (attempts, result),
+                (1, Err(crossing.to_string())),
+                "unmetered {crossing}"
             );
         }
     }
@@ -6215,6 +6310,32 @@ mod runner_serde_tests {
         state.engine.event_history.set_step_budget_v1(budget);
         assert_eq!(
             validate(&state),
+            Err(crate::step_bound_v1::INTERVAL_CROSSED_V1.to_string())
+        );
+        assert!(
+            state.engine.halted.is_none(),
+            "the crossing stays latched, unsettled"
+        );
+    }
+
+    /// Round 24 (the round-23 review's finding 2): a preflight that already
+    /// validated this world does not hand its cached success to an interval
+    /// that crossed since; the meter is read first.
+    #[test]
+    fn preflight_validation_refuses_a_crossed_interval_first() {
+        let mut state = GameState::new_from_libraries(&[], &[], |_| String::new(), 1);
+        assert_eq!(
+            preflight_with_validated_checkpoint(&mut state, |state| validate(state)),
+            Ok(())
+        );
+        let crossed = preflight_with_validated_checkpoint(&mut state, |state| {
+            let mut budget = state.engine.event_history.step_budget_v1();
+            budget.steps = crate::step_bound_v1::STEP_BOUND_V1 + 1;
+            state.engine.event_history.set_step_budget_v1(budget);
+            validate(state)
+        });
+        assert_eq!(
+            crossed,
             Err(crate::step_bound_v1::INTERVAL_CROSSED_V1.to_string())
         );
         assert!(

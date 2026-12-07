@@ -1,7 +1,9 @@
 //! Reproduce the damage frontier that actually created an open operation.
 //! A versionless capture must reproduce the entire serialized game under one
 //! historical rule set, including earlier answers and packet ordinals.
-use super::{as_recorded, has_pending, GameState, HallowCheckpointV1, ValidationReplayV1};
+use super::{
+    as_recorded_in_replay, has_pending, GameState, HallowCheckpointV1, ValidationReplayV1,
+};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 
@@ -88,7 +90,7 @@ pub(super) fn recorded_order(
     let marker = state.engine.linked_aura_operation_v1.damage_order;
     let mut check = |order: Order| {
         order.with(marker, || {
-            as_recorded(|| {
+            as_recorded_in_replay(replay, |replay| {
                 let expected = replay.rebuild(
                     &pending.original,
                     &pending.operation,

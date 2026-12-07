@@ -963,7 +963,7 @@ fn a_crossing_recovery_publishes_nothing_and_stops_its_replays() {
 /// once, at the charge that replay has when it runs by itself, measured in
 /// separate validations rather than read back from the run under test. A
 /// replay refused as recorded (origin digest v2) runs once more with v1
-/// digests (`linked_aura_operation_v1::as_recorded`), and both attempts are
+/// digests (`linked_aura_operation_v1::as_recorded_in_frame`), and both attempts are
 /// charged. An ordinary failure (a saved output changed) charges every
 /// replay before it once and the failing replay twice: its v2 attempt and its
 /// v1 retry, both refused. A Heraldic Banner entry recorded under origin
