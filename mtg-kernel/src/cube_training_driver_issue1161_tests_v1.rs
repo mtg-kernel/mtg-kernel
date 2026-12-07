@@ -481,7 +481,7 @@ fn a_refused_resume_keeps_its_proof_and_its_pending_batch() {
         "{error:?}"
     );
     assert!(root.join("pending/update-0001/partial").is_dir());
-    fs::write(&active, &bytes).unwrap();
+    fs::write(&active, bytes).unwrap();
     let mut resumed = TrainingDriver::open(with_proof(l3(&root, 2), &proof), rows(), 1234)
         .expect("the same entry resumes once the snapshot is repaired");
     assert_eq!(

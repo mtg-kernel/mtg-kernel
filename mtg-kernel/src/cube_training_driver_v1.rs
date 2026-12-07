@@ -1839,7 +1839,7 @@ fn stop_diagnostic_path(ledgered: &Path) -> Option<PathBuf> {
 
 /// #1161 finding 5: writes the full diagnostic beside a v3 stop record, only
 /// after the record is durable, so a sidecar never exists without its record.
-/// A missing sidecar is acceptable (diagnostics only); an existing one is kept.
+/// An existing sidecar is kept.
 fn write_stop_diagnostic(ledgered: &Path, diagnostic: &str) -> Result<(), TrainingDriverError> {
     let path = stop_diagnostic_path(ledgered)
         .ok_or_else(|| invalid("a ledgered stop record has no .json name"))?;
@@ -2409,7 +2409,10 @@ fn plan_recovery(config: &RunConfig, next: u64) -> Result<(), TrainingDriverErro
     }
     for path in update_directories(&root.join("pending"))? {
         let batch = index_from_update_path(&path)?;
-        if !batches.contains_key(&batch) && read_commit(&path, batch, false, host)?.is_some() {
+        if batches.contains_key(&batch) {
+            continue;
+        }
+        if read_commit(&path, batch, false, host)?.is_some() {
             batches.insert(batch, path);
         }
     }
@@ -3913,7 +3916,9 @@ impl TrainingDriver {
         apply_first_watchdog(&mut stop, first);
         let ledgered = ledger_stop(&self.config.root, &stop)?;
         if v3 {
-            write_stop_diagnostic(&ledgered, &error.to_string())?;
+            // Diagnostics only: a missing sidecar is acceptable, so a failed
+            // write never replaces the batch's own error or skips the cleanup.
+            let _ = write_stop_diagnostic(&ledgered, &error.to_string());
         }
         // A fully staged commit can still be published by recovery if the
         // rename failed. Preserve it alongside the error ledger.
