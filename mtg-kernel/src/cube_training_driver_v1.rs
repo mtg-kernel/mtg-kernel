@@ -1850,14 +1850,41 @@ fn first_watchdog(root: &Path, update: u64) -> Result<Option<(u64, u32)>, Traini
         return Ok(None);
     }
     let record: StopRecord = read_json(&path)?;
+    void_key(&record, update).map(Some)
+}
+
+/// The expired game a void watchdog record of `update` names.
+fn void_key(record: &StopRecord, update: u64) -> Result<(u64, u32), TrainingDriverError> {
     if record.kind != "watchdog_void" || record.batch_index != update {
         return Err(invalid("invalid void watchdog execution"));
     }
     record
         .first_watchdog_pod
         .zip(record.first_watchdog_game)
-        .map(Some)
         .ok_or_else(|| invalid("void execution missing expired game"))
+}
+
+/// #1161 finding 6: the execution-0 void record of `update` that an L3 replay
+/// reuses, read once. The bytes must be exactly the canonical writer's output
+/// for the record they parse as (a record that lost only its final newline
+/// still parses, but would change `void_execution_sha256` and the replay
+/// copy), and this one checked buffer is what the replay hashes and copies.
+fn void_execution(
+    root: &Path,
+    update: u64,
+) -> Result<Option<((u64, u32), Vec<u8>)>, TrainingDriverError> {
+    let bytes = match fs::read(watchdog_path(root, update)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let record: StopRecord = m5::strict_from_slice(&bytes).map_err(as_damage)?;
+    if json_bytes(&record)? != bytes {
+        return Err(damaged(
+            "the void watchdog record differs from its canonical bytes",
+        ));
+    }
+    Ok(Some((void_key(&record, update)?, bytes)))
 }
 
 fn apply_first_watchdog(stop: &mut StopRecord, first: Option<(u64, u32)>) {
@@ -3841,15 +3868,14 @@ impl TrainingDriver {
         // watchdog void so a host loss during execution 1 never resets the
         // 1-rerun watchdog budget. Under D0/D8 AbandonTouchedBatch, start
         // clean so conflicting pre-existing watchdog files fail at publish.
+        // #1161 finding 6: one canonical, checked buffer serves the key, the
+        // digest and the execution-0 copy.
         let (mut first_watchdog, mut void_execution) =
             if self.config.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch {
-                let first = first_watchdog(&self.config.root, update)?;
-                let void_bytes = if first.is_some() {
-                    Some(fs::read(watchdog_path(&self.config.root, update))?)
-                } else {
-                    None
-                };
-                (first, void_bytes)
+                match void_execution(&self.config.root, update)? {
+                    Some((first, bytes)) => (Some(first), Some(bytes)),
+                    None => (None, None),
+                }
             } else {
                 (None, None)
             };
