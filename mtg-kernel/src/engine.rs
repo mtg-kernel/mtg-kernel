@@ -6329,15 +6329,16 @@ fn validate_placed_storm_binding(
         || item.v4.ability_source_contract.is_some()
         || item.source != binding.source_contract.source
         || item.controller != binding.source_contract.controller
-        || item.v4.stack_item_id <= binding.producing_stack_item
+        || item.v4.stack_item_id == binding.producing_stack_item
     {
         return Err(STORM_TRIGGER_BINDING_MISMATCH);
     }
     let marker = usize::try_from(binding.spell_cast_event_index)
         .map_err(|_| STORM_TRIGGER_BINDING_MISMATCH)?;
     // Placement requires the original cast to be the unique live physical
-    // spell, including when a parent deferred the trigger. The trigger's ID
-    // must precede the next cast of that same object.
+    // spell, including when a parent deferred the trigger. The trigger is
+    // placed after that cast and before the next cast of that same object,
+    // which must show its receipt.
     let next_cast = state
         .engine
         .event_history
@@ -6347,14 +6348,78 @@ fn validate_placed_storm_binding(
                 && matches!(event, CommittedEvent::SpellCast { spell, .. }
                     if *spell == item.source)
         });
-    if let Some((at, _)) = next_cast {
-        if storm_cast_receipt(state, at)
-            .is_none_or(|(_, receipt)| item.v4.stack_item_id >= receipt.stack_item_id)
+    let next_receipt_at = match next_cast {
+        Some((at, _)) => Some(
+            storm_cast_receipt(state, at)
+                .ok_or(STORM_TRIGGER_BINDING_MISMATCH)?
+                .0,
+        ),
+        None => None,
+    };
+    // Rebuilding a game can renumber stack identities in any order (#1109's
+    // B21 rebuild), so the stack and the history place the trigger in time,
+    // not its number. Rows above the trigger went on the stack after it, so
+    // a spell row above it was cast or copied after the original cast. Rows
+    // below it went on the stack before it, so before that next cast.
+    let Some(row) = state
+        .stack
+        .iter()
+        .position(|row| row.v4.stack_item_id == item.v4.stack_item_id)
+    else {
+        return Ok(());
+    };
+    let recorded = recorded_spell_row_positions_v1(state);
+    for (index, other) in state.stack.iter().enumerate() {
+        let Some(recorded_at) = recorded(other) else {
+            continue;
+        };
+        if (index > row && recorded_at < marker)
+            || (index < row && next_receipt_at.is_some_and(|next| recorded_at >= next))
         {
             return Err(STORM_TRIGGER_BINDING_MISMATCH);
         }
     }
     Ok(())
+}
+
+/// Where the history places live spell rows: a copy's row at its creation
+/// record, any other spell row at the cast receipt that published its stack
+/// incarnation (a receipt an infoset export replaced with a template keeps
+/// its stack incarnation and its place). A row with neither has no place.
+/// Rebuilding a game can renumber stack identities without moving these
+/// records.
+fn recorded_spell_row_positions_v1(state: &GameState) -> impl Fn(&StackItem) -> Option<usize> {
+    let mut cast = std::collections::BTreeMap::new();
+    let mut created = std::collections::BTreeMap::new();
+    for (at, event) in state.engine.event_history.of_kinds_v2(&[
+        EventKindV1::PublishedCastIdentityV1,
+        EventKindV1::SpellCopyCreatedV1,
+    ]) {
+        match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                cast.entry(receipt.stack_item_id).or_insert(at);
+            }
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                ..
+            } => {
+                created.entry(*stack_item_id).or_insert((*copy, at));
+            }
+            _ => {}
+        }
+    }
+    move |row: &StackItem| {
+        if row.kind != StackItemKind::Spell {
+            return None;
+        }
+        let id = row.v4.stack_item_id;
+        created
+            .get(&id)
+            .filter(|(copy, _)| *copy == row.source)
+            .map(|&(_, at)| at)
+            .or_else(|| cast.get(&id).copied())
+    }
 }
 
 fn checked_original_storm_cast_receipt(

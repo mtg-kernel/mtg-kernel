@@ -3932,6 +3932,108 @@ fn flat_v9_rebuild_keeps_renumbered_spell_copy_records() {
     }
 }
 
+/// #1151: a B21 rebuild while a Storm trigger waits on the stack. Weather
+/// the Storm sits under its trigger, after two Lightning Bolts. Seeds 1 to 3
+/// renumber every stack identity, and a full reversal then turns their whole
+/// numeric order around, so the trigger's number falls below its producing
+/// cast's. Each rebuild keeps the decision, the restore check accepts the
+/// trigger's binding, and play goes on: the trigger copies Weather the Storm
+/// twice.
+#[test]
+fn flat_v9_rebuild_keeps_a_renumbered_live_storm_trigger() {
+    use crate::state::{StackItemKind, Target};
+
+    let actor = PlayerId::P0;
+    let mut state = ready_v1(actor);
+    let bolts = [(); 2].map(|()| put(&mut state, actor, "Lightning Bolt", Zone::Hand));
+    let weather = put(&mut state, actor, "Weather the Storm", Zone::Hand);
+    add_mana_v1(
+        &mut state,
+        actor,
+        &[(ManaColor::R, 2), (ManaColor::G, 1), (ManaColor::C, 1)],
+    );
+    for bolt in bolts {
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        engine::issue_and_step_for_test(
+            &mut state,
+            Action::ChooseTarget(Target::Player(actor.opponent())),
+        )
+        .unwrap();
+        assert!(matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+    }
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(weather)).unwrap();
+    assert!(matches!(
+        engine::advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    let [.., producer, trigger] = state.stack.as_slice() else {
+        panic!("Weather the Storm and its trigger are on the stack");
+    };
+    assert_eq!(
+        (producer.source, producer.kind),
+        (weather, StackItemKind::Spell)
+    );
+    assert_eq!(
+        (trigger.source, trigger.kind),
+        (weather, StackItemKind::TriggeredAbility)
+    );
+    let (producer, trigger) = (producer.v4.stack_item_id.0, trigger.v4.stack_item_id.0);
+    assert!(producer < trigger);
+    let life = [0, 1].map(|seat| state.players[seat].life);
+
+    let run = RunV1::new("storm-trigger-renumbering".into(), actor, state.clone());
+    // Every stack identity the state names, live or historical.
+    let ids: Vec<u64> = renumbering_v1(&state, 1).1.into_keys().collect();
+    assert!(ids.contains(&producer) && ids.contains(&trigger));
+    let reversal: std::collections::BTreeMap<u64, u64> =
+        ids.iter().copied().zip(ids.iter().rev().copied()).collect();
+    for (seed, full_reversal) in [(1, false), (2, false), (3, false), (1, true)] {
+        let (objects, mut stack_items) = renumbering_v1(&state, seed);
+        if full_reversal {
+            stack_items = reversal.clone();
+            assert!(stack_items[&trigger] < stack_items[&producer]);
+        }
+        let label = format!("seed {seed}, full reversal {full_reversal}");
+        let renumbered = relabeled_state_v1(&state, &objects, &stack_items);
+        engine::validate_storm_cast_receipts_v1(&renumbered)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let rebuilt = relabeled_session_v1(&run.session, &objects, &stack_items);
+        assert_eq!(
+            rebuilt.diagnostic_current_action_semantics(),
+            Some(run.menu()),
+            "{label}: {:?}",
+            rebuilt.current_response()
+        );
+        let mut played = rebuilt.game_state().clone();
+        while !played.stack.is_empty() {
+            match engine::advance_until_decision(&mut played) {
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut played, Action::Pass).unwrap();
+                }
+                other => panic!("{label}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            played
+                .objects
+                .get(ObjectId(objects[weather.0 as usize]))
+                .zone,
+            Zone::Graveyard,
+            "{label}"
+        );
+        // Weather the Storm and its two copies each gain 3 life; the Bolts
+        // deal 3 each.
+        assert_eq!(
+            [0, 1].map(|seat| played.players[seat].life),
+            [life[0] + 9, life[1] - 6],
+            "{label}"
+        );
+    }
+}
+
 #[test]
 fn flat_v9_rebuild_keeps_reanimated_glint_hawk_offer_after_control_changes() {
     use crate::card_def::card_id_by_name;
