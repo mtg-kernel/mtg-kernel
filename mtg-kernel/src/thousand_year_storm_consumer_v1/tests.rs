@@ -1,4 +1,6 @@
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{card_id_by_name, KERNEL_CARDDB_HASH},
     current_mixed_policy_v1::KaitoDecision,
@@ -524,7 +526,11 @@ fn paid_two_target_slots_and_x_copies_retain_native_choices_both_seats() {
             panic!()
         };
         *ordinal = 2;
-        malformed.engine.event_history.insert(at, row);
+        malformed
+            .engine
+            .event_history
+            .insert(at, row)
+            .defer_crossing_v1();
         assert!(public::validate_native(&malformed).is_err());
     }
 }

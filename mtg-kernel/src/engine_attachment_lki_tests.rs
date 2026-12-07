@@ -6,12 +6,12 @@ use crate::policy_observation_v6::tests::{put, ready_state};
 use crate::rl_session::{FastActorResponseV1, FastActorSessionV1};
 
 fn equip(state: &mut GameState, equipment: ObjectId, host: ObjectId) {
-    step(state, Action::ActivateAbility(equipment, 0)).unwrap();
+    issue_and_step_for_test(state, Action::ActivateAbility(equipment, 0)).unwrap();
     assert!(
         matches!(advance_until_decision(state), Decision::ChooseTargets { ref legal_targets, .. }
         if legal_targets.contains(&Target::Object(host)))
     );
-    step(state, Action::ChooseTarget(Target::Object(host))).unwrap();
+    issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(host))).unwrap();
     assert!(matches!(
         advance_until_decision(state),
         Decision::CastSpellOrPass { .. }
@@ -32,7 +32,7 @@ fn resolve_until(state: &mut GameState, done: impl Fn(&GameState) -> bool) {
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        step(state, Action::Pass).unwrap();
+        issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("focused stack resolution did not finish");
 }
@@ -84,12 +84,12 @@ fn assert_v3_observes_waiting_equip(state: &GameState, equipment: ObjectId) {
 fn equip_resolves_and_v3_observes_after_old_host_is_destroyed_in_response() {
     let (mut state, equipment, first, second, removal) = waiting_equip();
     let frozen = state.stack[0].v4.ability_source_contract.unwrap();
-    step(&mut state, Action::CastSpell(removal)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(removal)).unwrap();
     assert!(
         matches!(advance_until_decision(&mut state), Decision::ChooseTargets { ref legal_targets, .. }
         if legal_targets.contains(&Target::Object(first)))
     );
-    step(&mut state, Action::ChooseTarget(Target::Object(first))).unwrap();
+    issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(first))).unwrap();
     resolve_until(&mut state, |s| s.objects.get(first).zone == Zone::Graveyard);
     assert_eq!(
         state.stack.len(),
@@ -181,7 +181,7 @@ fn equip_source_identity_and_generation_tampering_still_rejects() {
                 break;
             }
             assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-            step(&mut tampered, Action::Pass).unwrap();
+            issue_and_step_for_test(&mut tampered, Action::Pass).unwrap();
         }
         assert!(
             tampered.engine.halted.is_some(),

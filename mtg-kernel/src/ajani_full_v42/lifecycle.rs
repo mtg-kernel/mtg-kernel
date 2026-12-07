@@ -10,6 +10,8 @@ use crate::state::{
     AbilityKindV4, AbilitySourceContractV4, GameState, StackItem, StackItemKind,
     StackTargetContractV4, Target, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -116,7 +118,8 @@ fn append(state: &mut GameState, j: JournalV42) {
         .event_history
         .push(CommittedEvent::AjaniJournalV42 {
             journal: Box::new(j),
-        });
+        })
+        .defer_crossing_v1();
 }
 fn relevant(state: &GameState) -> bool {
     state
@@ -511,10 +514,14 @@ pub(crate) fn complete(
                     (0..count)
                         .map(|_| ProposedEvent::create_token(token, item.controller))
                         .collect(),
-                );
+                )
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             }
             _ => return Err("Ajani unknown removed root".into()),
         }
+    }
+    if crate::engine::stop_crossed_at_v1(state, item.source) {
+        return Ok(());
     }
     if state.engine.halted.is_some() {
         return Err("Ajani atomic operation halted".into());

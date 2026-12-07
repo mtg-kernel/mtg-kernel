@@ -1,6 +1,8 @@
 use super::*;
 use crate::ids::PlayerId;
 use crate::policy_observation_v6::tests::{put, ready_state_for};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[test]
 fn registered_absence_preserves_state_hash_observation_and_restore_both_seats() {
@@ -122,14 +124,17 @@ fn departure_proofs_keep_the_live_checks_and_check_every_later_row() {
         };
         // A later snapshot whose departure is not the next event.
         let mut bad = state.clone();
-        bad.engine.event_history.push(snapshot.clone());
+        bad.engine
+            .event_history
+            .push(snapshot.clone())
+            .defer_crossing_v1();
         assert_eq!(
             checked(&bad),
             "color snapshot lacks exact committed battlefield departure"
         );
         // A later departure without its snapshot.
         let mut bad = state.clone();
-        bad.engine.event_history.push(departure);
+        bad.engine.event_history.push(departure).defer_crossing_v1();
         assert_eq!(
             checked(&bad),
             "battlefield departure lost its independent source color snapshot"
@@ -223,7 +228,7 @@ mod future_printed {
                 return;
             }
             assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-            engine::step(state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(state, Action::Pass).unwrap();
         }
         panic!("actual stack did not settle");
     }
@@ -299,7 +304,7 @@ mod future_printed {
             assert!(def.colors.is_empty());
             assert_eq!(def.controlled_creature_grant, Some(MEMORIAL));
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 7;
-            engine::step(&mut state, Action::CastSpell(source)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
             assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
             assert_eq!(state.objects.get(source).zone, Zone::Stack);
             assert_eq!(
@@ -372,17 +377,18 @@ mod future_printed {
             let bolt = put(&mut state, actor.opponent(), "Lightning Bolt", Zone::Hand);
             state.priority_player = actor.opponent();
             state.players[actor.opponent().index()].mana_pool[ManaColor::R.pool_index()] = 1;
-            engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
             assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(elf))).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(elf)))
+                .unwrap();
             assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             assert!(
                 matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
             );
             let source = put(&mut state, actor, "Akroma's Memorial", Zone::Hand);
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 7;
-            engine::step(&mut state, Action::CastSpell(source)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
             next(&mut state);
             let mut restored = restore(&state);
             for branch in [&mut state, &mut restored] {
@@ -424,9 +430,10 @@ mod future_printed {
             let elf = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
             let rod = put(&mut state, actor, "Black Mage's Rod", Zone::Battlefield);
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 3;
-            engine::step(&mut state, Action::ActivateAbility(rod, 0)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(rod, 0)).unwrap();
             assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(elf))).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(elf)))
+                .unwrap();
             settle(&mut state);
             assert!(state.objects.get(elf).attachments.contains(&rod));
             enter(&mut state, actor);
@@ -557,14 +564,15 @@ mod future_printed {
                 Zone::Battlefield,
             );
             state.step = Step::DeclareAttackers;
-            engine::step(&mut state, Action::DeclareAttackers(vec![elf])).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![elf]))
+                .unwrap();
             for _ in 0..20 {
                 let d = next(&mut state);
                 if matches!(d, Decision::DeclareBlockers { .. }) {
                     break;
                 }
                 assert!(matches!(d, Decision::CastSpellOrPass { .. }));
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert_eq!(state.step, Step::DeclareBlockers);
             assert!(!state.objects.get(elf).tapped);
@@ -572,13 +580,15 @@ mod future_printed {
             for branch in [&mut state, &mut restored] {
                 for forbidden in [red, black] {
                     let before = serde_json::to_vec(branch).unwrap();
-                    assert!(
-                        engine::step(branch, Action::DeclareBlockers(vec![(forbidden, elf)]))
-                            .is_err()
-                    );
+                    assert!(engine::issue_and_step_for_test(
+                        branch,
+                        Action::DeclareBlockers(vec![(forbidden, elf)])
+                    )
+                    .is_err());
                     assert_eq!(serde_json::to_vec(branch).unwrap(), before);
                 }
-                engine::step(branch, Action::DeclareBlockers(vec![(blue, elf)])).unwrap();
+                engine::issue_and_step_for_test(branch, Action::DeclareBlockers(vec![(blue, elf)]))
+                    .unwrap();
             }
             assert_eq!(
                 serde_json::to_vec(&state).unwrap(),
@@ -683,7 +693,7 @@ mod future_printed {
                     let mut restored = restore(&bad);
                     for branch in [&mut bad, &mut restored] {
                         let before = serde_json::to_vec(branch).unwrap();
-                        assert!(engine::step(branch, Action::Pass).is_err());
+                        assert!(engine::issue_and_step_for_test(branch, Action::Pass).is_err());
                         assert_eq!(serde_json::to_vec(branch).unwrap(), before);
                         let mut expected = restore(branch);
                         expected.engine.halted = Some((

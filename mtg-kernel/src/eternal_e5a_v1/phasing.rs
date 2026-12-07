@@ -23,6 +23,8 @@
 use super::{e5a_state, live_link, read_state};
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{GameState, ObjectLinkV4, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 
@@ -619,7 +621,11 @@ mod tests {
             creature_died_this_turn: false,
         };
         let due = |state: &mut GameState| {
-            state.engine.event_history.push(end.clone());
+            state
+                .engine
+                .event_history
+                .push(end.clone())
+                .defer_crossing_v1();
             state.engine.event_log.push(end.clone());
             crate::trigger::collect_and_process(state)
                 .into_iter()

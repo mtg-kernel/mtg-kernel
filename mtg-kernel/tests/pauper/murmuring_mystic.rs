@@ -98,7 +98,7 @@ fn cast_no_target(state: &mut GameState, player: PlayerId, spell: ObjectId) -> D
             ..
         } if offered == player && castable_spells.contains(&spell)
     ));
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
     engine::advance_until_decision(state)
 }
 
@@ -109,7 +109,7 @@ fn pass_until_stack_len(state: &mut GameState, wanted: usize) -> Decision {
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving stack: {other:?}"),
         }
     }
@@ -121,7 +121,7 @@ fn pass_until_copy_payment(state: &mut GameState) -> Decision {
         let decision = engine::advance_until_decision(state);
         match decision {
             Decision::ChooseSpellCopyPayment { .. } => return decision,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision before copy payment: {other:?}"),
         }
     }
@@ -217,12 +217,12 @@ fn flashback_cast_triggers_mystic_and_retains_the_flashback_stack_identity() {
         offer,
         Decision::CastSpellOrPass { ref castable_spells, .. } if castable_spells.contains(&dart)
     ));
-    engine::step(&mut state, Action::CastSpell(dart)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(dart)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { spell, .. } if spell == dart
     ));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -284,8 +284,8 @@ fn chain_lightning_copy_is_not_cast_and_does_not_create_a_second_bird() {
         offer,
         Decision::CastSpellOrPass { ref castable_spells, .. } if castable_spells.contains(&chain)
     ));
-    engine::step(&mut state, Action::CastSpell(chain)).unwrap();
-    engine::step(
+    crate::issue_v1::step(&mut state, Action::CastSpell(chain)).unwrap();
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -305,8 +305,8 @@ fn chain_lightning_copy_is_not_cast_and_does_not_create_a_second_bird() {
             spell,
         } if spell == chain
     ));
-    engine::step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
-    engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
     let retarget = engine::advance_until_decision(&mut state);
     let copy = match retarget {
         Decision::ChooseSpellCopyRetarget {
@@ -315,7 +315,7 @@ fn chain_lightning_copy_is_not_cast_and_does_not_create_a_second_bird() {
         } => copy,
         other => panic!("expected copy retarget decision, got {other:?}"),
     };
-    engine::step(&mut state, Action::ChooseSpellCopyRetarget(false)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseSpellCopyRetarget(false)).unwrap();
     assert!(state
         .stack
         .iter()
@@ -328,7 +328,7 @@ fn chain_lightning_copy_is_not_cast_and_does_not_create_a_second_bird() {
             spell,
         } if spell == copy
     ));
-    engine::step(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
     assert_eq!(bird_tokens(&state, PlayerId::P0).len(), 1);
     assert!(
         bird_tokens(&state, PlayerId::P1).is_empty(),
@@ -362,7 +362,7 @@ fn countering_the_spell_does_not_erase_the_already_created_trigger() {
         }
     ));
     assert_eq!(state.stack.len(), 2);
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -371,12 +371,12 @@ fn countering_the_spell_does_not_erase_the_already_created_trigger() {
             ..
         } if castable_spells.contains(&counter)
     ));
-    engine::step(&mut state, Action::CastSpell(counter)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(counter)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { spell, .. } if spell == counter
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(note))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(note))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -433,7 +433,7 @@ fn two_mystics_use_explicit_trigger_order_and_snapshot_restore_exactly() {
     );
     let snapshot = state.snapshot();
 
-    engine::step(&mut state, Action::OrderTriggers(vec![1, 0])).unwrap();
+    crate::issue_v1::step(&mut state, Action::OrderTriggers(vec![1, 0])).unwrap();
     assert_eq!(
         state
             .stack
@@ -454,7 +454,7 @@ fn two_mystics_use_explicit_trigger_order_and_snapshot_restore_exactly() {
             ref pending,
         } if pending.iter().map(|trigger| trigger.source).collect::<Vec<_>>() == mystics
     ));
-    engine::step(&mut state, Action::OrderTriggers(vec![1, 0])).unwrap();
+    crate::issue_v1::step(&mut state, Action::OrderTriggers(vec![1, 0])).unwrap();
     pass_until_stack_len(&mut state, 1);
     assert_eq!(state, first_result);
 }

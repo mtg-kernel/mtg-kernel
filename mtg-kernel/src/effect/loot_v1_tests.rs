@@ -60,7 +60,7 @@ fn pass(s: &mut GameState, d: Decision) {
         }
         d => panic!("native Loot decision {d:?}"),
     };
-    engine::step(s, a).unwrap();
+    engine::issue_and_step_for_test(s, a).unwrap();
 }
 pub(crate) fn priority(s: &mut GameState, p: PlayerId) {
     for _ in 0..24 {
@@ -116,7 +116,7 @@ pub(crate) fn activate(s: &mut GameState, p: PlayerId, source: ObjectId) -> Stac
     assert!(
         matches!(d,Decision::CastSpellOrPass{activatable_abilities,..}if activatable_abilities.contains(&(source,0)))
     );
-    engine::step(s, Action::ActivateAbility(source, 0)).unwrap();
+    engine::issue_and_step_for_test(s, Action::ActivateAbility(source, 0)).unwrap();
     assert!(matches!(next(s),Decision::CastSpellOrPass{player,..}if player==p));
     assert!(s.engine.pending_activation.is_none());
     assert_eq!(tapped(s, p) - before, 7);
@@ -163,14 +163,14 @@ pub(crate) fn prompt(s: &mut GameState, p: PlayerId) -> Vec<ObjectId> {
 }
 pub(crate) fn select(s: &mut GameState, card: Option<ObjectId>) {
     if let Some(c) = card {
-        engine::step(s, Action::ChooseEffectTarget(Target::Object(c))).unwrap();
+        engine::issue_and_step_for_test(s, Action::ChooseEffectTarget(Target::Object(c))).unwrap();
     }
     if s.engine
         .pending_effect
         .as_ref()
         .is_some_and(|p| p.choice.is_some())
     {
-        engine::step(s, Action::FinishEffectSelection).unwrap();
+        engine::issue_and_step_for_test(s, Action::FinishEffectSelection).unwrap();
     }
     finish_stack(s);
 }
@@ -195,7 +195,7 @@ fn cast(s: &mut GameState, p: PlayerId, name: &str, targets: &[Target], cost: us
     assert!(
         matches!(next(s),Decision::CastSpellOrPass{castable_spells,..}if castable_spells.contains(&card))
     );
-    engine::step(s, Action::CastSpell(card)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(card)).unwrap();
     let mut chosen = 0;
     for _ in 0..16 {
         match next(s) {
@@ -206,7 +206,7 @@ fn cast(s: &mut GameState, p: PlayerId, name: &str, targets: &[Target], cost: us
             } => {
                 assert_eq!(player, p);
                 assert!(legal_targets.contains(&targets[chosen]));
-                engine::step(s, Action::ChooseTarget(targets[chosen])).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseTarget(targets[chosen])).unwrap();
                 chosen += 1
             }
             Decision::CastSpellOrPass { player, .. } => {
@@ -251,13 +251,13 @@ fn genuine_paid_printing_land_allowance_and_sickness_no_refund_both_seats() {
         for n in 1..=2 {
             let land = put(&mut s, p, "Forest", Zone::Hand);
             assert!(land_menu(&mut s, p).contains(&land));
-            engine::step(&mut s, Action::PlayLand(land)).unwrap();
+            engine::issue_and_step_for_test(&mut s, Action::PlayLand(land)).unwrap();
             assert_eq!(s.players[p.index()].lands_played_this_turn, n);
         }
         let third = put(&mut s, p, "Forest", Zone::Hand);
         assert!(!land_menu(&mut s, p).contains(&third));
         let before = s.clone();
-        assert!(engine::step(&mut s, Action::PlayLand(third)).is_err());
+        assert!(engine::issue_and_step_for_test(&mut s, Action::PlayLand(third)).is_err());
         assert_eq!(s, before);
         // Genuine paid instant removes the actual allowance source after both plays.
         let other = put(&mut s, p.opponent(), "Llanowar Elves", Zone::Battlefield);
@@ -524,13 +524,14 @@ fn genuine_paid_private_candidates_unknown_prefix_and_public_api_tamper_refuse_b
             assert_eq!(bad, before);
         }
         let chosen = legal[0];
-        engine::step(&mut s, Action::ChooseEffectTarget(Target::Object(chosen))).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ChooseEffectTarget(Target::Object(chosen)))
+            .unwrap();
         if s.engine
             .pending_effect
             .as_ref()
             .is_some_and(|p| p.choice.is_some())
         {
-            engine::step(&mut s, Action::FinishEffectSelection).unwrap();
+            engine::issue_and_step_for_test(&mut s, Action::FinishEffectSelection).unwrap();
         }
         let mut bad = restore(&s);
         // The actual partition frame binds its answer through this fingerprint.
@@ -609,7 +610,7 @@ fn native_pre_sba_multiplicity_counts_sources_and_u8_boundary_refuses_readonly()
         s.players[p.index()].lands_played_this_turn = u8::MAX;
         let land = put(&mut s, p, "Forest", Zone::Hand);
         let before = s.clone();
-        assert!(engine::step(&mut s, Action::PlayLand(land)).is_err());
+        assert!(engine::issue_and_step_for_test(&mut s, Action::PlayLand(land)).is_err());
         assert_eq!(s, before);
     }
 }

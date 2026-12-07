@@ -206,50 +206,57 @@ pub(crate) fn answer(
             return Ok((remaining > 1).then_some(CreatureChoiceV1::GlissaCounters(remaining - 1)));
         }
         CreatureChoiceV1::FrillbackPayment | CreatureChoiceV1::ZoralinePayment => {
-            let mut projected = state.clone();
-            let colored = if kind == CreatureChoiceV1::FrillbackPayment {
-                vec![ManaColor::G; usize::from(answer)]
-            } else {
-                vec![ManaColor::W, ManaColor::B]
-            };
-            if kind == CreatureChoiceV1::ZoralinePayment {
-                crate::event::propose_and_commit(
-                    &mut projected,
-                    crate::event::ProposedEvent::life_payment(ctx.controller, 2),
-                );
-            }
-            if !crate::engine::pay_effect_mana(ctx.controller, &colored, 0, &mut projected) {
-                return Err("creature payment became unaffordable".into());
-            }
-            let source = ctx
-                .ability_source_contract
-                .ok_or("reflexive trigger lost its source contract")?;
-            let effect = if kind == CreatureChoiceV1::FrillbackPayment {
-                frillback_marker(answer)
-            } else {
-                zoraline_return()
-            };
-            let spec = trigger_target_spec(source.card_def, &effect)
-                .ok_or("reflexive trigger is not definition-owned")?;
-            projected
-                .engine
-                .pending_triggers
-                .push(crate::trigger::PendingTrigger {
-                    controller: ctx.controller,
-                    source: ctx.source,
-                    effect,
-                    target_spec: spec,
-                    is_madness_offer: false,
-                    kicked: false,
-                    targets: vec![],
-                    target_contracts: vec![],
-                    placement_ordered: false,
-                    source_contract: Some(source),
-                    granted_by: None,
-                    optional_additional_cost_paid: None,
-                    paid_cost_refs: vec![],
-                });
-            *state = projected;
+            // The payment and the reflexive trigger commit together; every
+            // exit carries the staged work back, and a crossing is then
+            // latched in `state` (round 21, A1).
+            crate::step_bound_v1::staged_transaction_v1(state, |projected| {
+                let colored = if kind == CreatureChoiceV1::FrillbackPayment {
+                    vec![ManaColor::G; usize::from(answer)]
+                } else {
+                    vec![ManaColor::W, ManaColor::B]
+                };
+                if kind == CreatureChoiceV1::ZoralinePayment {
+                    crate::event::propose_and_commit(
+                        projected,
+                        crate::event::ProposedEvent::life_payment(ctx.controller, 2),
+                    );
+                }
+                match crate::engine::pay_effect_mana(ctx.controller, &colored, 0, projected) {
+                    Ok(true) => {}
+                    Ok(false) => return Err("creature payment became unaffordable".into()),
+                    Err(crossed) => return Err(crossed.into()),
+                }
+                let source = ctx
+                    .ability_source_contract
+                    .ok_or("reflexive trigger lost its source contract")?;
+                let effect = if kind == CreatureChoiceV1::FrillbackPayment {
+                    frillback_marker(answer)
+                } else {
+                    zoraline_return()
+                };
+                let spec = trigger_target_spec(source.card_def, &effect)
+                    .ok_or("reflexive trigger is not definition-owned")?;
+                projected
+                    .engine
+                    .pending_triggers
+                    .push(crate::trigger::PendingTrigger {
+                        controller: ctx.controller,
+                        source: ctx.source,
+                        effect,
+                        target_spec: spec,
+                        is_madness_offer: false,
+                        kicked: false,
+                        targets: vec![],
+                        target_contracts: vec![],
+                        placement_ordered: false,
+                        source_contract: Some(source),
+                        granted_by: None,
+                        optional_additional_cost_paid: None,
+                        paid_cost_refs: vec![],
+                    });
+                Ok(())
+            })
+            .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
         }
     }
     Ok(None)

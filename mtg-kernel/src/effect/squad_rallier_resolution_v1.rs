@@ -5,6 +5,8 @@ use crate::card_def::CARD_DEFS;
 use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::state::{AbilitySourceContractV4, SquadRallierStartedBindingV1};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SquadRallierResolutionReceiptV1 {
@@ -522,7 +524,8 @@ pub(super) fn record_begin(state: &mut GameState) -> Result<(), String> {
     state
         .engine
         .event_history
-        .push(CommittedEvent::SquadRallierResolutionBoundaryV1 { receipt });
+        .push(CommittedEvent::SquadRallierResolutionBoundaryV1 { receipt })
+        .defer_crossing_v1();
     crate::raid_entry_custody_v1::record_started(state, stack_item_id)?;
     Ok(())
 }
@@ -567,7 +570,8 @@ pub(super) fn record_boundary(state: &mut GameState) -> Result<(), String> {
             .push(CommittedEvent::PrivateKeepOneRaidSkippedV1 {
                 resolving_stack_item: stack_item_id,
                 initial_boundary_history_index: first_index,
-            });
+            })
+            .defer_crossing_v1();
         state
             .engine
             .event_history
@@ -581,7 +585,8 @@ pub(super) fn record_boundary(state: &mut GameState) -> Result<(), String> {
                     source,
                     pending: None,
                 },
-            });
+            })
+            .defer_crossing_v1();
         return Ok(());
     }
     if state.engine.pending_effect.is_none()
@@ -589,10 +594,10 @@ pub(super) fn record_boundary(state: &mut GameState) -> Result<(), String> {
         && !state.engine.event_history.scan_for_v1(&[EventKindV1::ExilePlaySelectionCapturedV1]).iter().any(|e| matches!(e, CommittedEvent::ExilePlaySelectionCapturedV1 { resolving_stack_item, .. } if *resolving_stack_item == previous.stack_item_id)) {
         if previous.ordinal != 0 || state.player_attacked_this_turn_v1(previous.source.controller) { return Err("Strongbox skipped required exile operation".into()); }
         let stack_item_id=previous.stack_item_id; let first=previous.history_index; let source=previous.source;
-        state.engine.event_history.push(CommittedEvent::StrongboxRaidSkippedV1 { resolving_stack_item:stack_item_id, initial_boundary_history_index:first });
+        state.engine.event_history.push(CommittedEvent::StrongboxRaidSkippedV1 { resolving_stack_item:stack_item_id, initial_boundary_history_index:first }).defer_crossing_v1();
         let receipt=SquadRallierResolutionReceiptV1 { history_index:u32::try_from(state.engine.event_history.len()).map_err(|_|"Strongbox history overflow")?,
             previous_history_index:Some(first), ordinal:1, stack_item_id, source, pending:None };
-        state.engine.event_history.push(CommittedEvent::SquadRallierResolutionBoundaryV1 {receipt});
+        state.engine.event_history.push(CommittedEvent::SquadRallierResolutionBoundaryV1 {receipt}).defer_crossing_v1();
         return Ok(());
     }
     let receipt = SquadRallierResolutionReceiptV1 {
@@ -610,7 +615,8 @@ pub(super) fn record_boundary(state: &mut GameState) -> Result<(), String> {
     state
         .engine
         .event_history
-        .push(CommittedEvent::SquadRallierResolutionBoundaryV1 { receipt });
+        .push(CommittedEvent::SquadRallierResolutionBoundaryV1 { receipt })
+        .defer_crossing_v1();
     Ok(())
 }
 

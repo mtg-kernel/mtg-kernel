@@ -495,8 +495,11 @@ fn human_equivalent_team_haste_tokens_preserve_prompt_and_distinct_target_choice
                         .copied()
                         .find(|id| state.objects.get(*id).name == "Lightning Bolt")
                         .unwrap();
-                    crate::engine::step(&mut state, crate::engine::Action::CastSpell(bolt))
-                        .unwrap();
+                    crate::engine::issue_and_step_for_test(
+                        &mut state,
+                        crate::engine::Action::CastSpell(bolt),
+                    )
+                    .unwrap();
                 }
                 let visible = prompt(state, PlayerSeatV1::P0);
                 let tokens: Vec<_> = visible.state.public.battlefield[1]
@@ -1198,8 +1201,8 @@ fn human_chain_payment_state() -> GameState {
     put(&mut state, PlayerId::P1, "Great Furnace", Zone::Battlefield);
     put(&mut state, PlayerId::P1, "Great Furnace", Zone::Battlefield);
     put(&mut state, PlayerId::P1, "Forest", Zone::Hand);
-    engine::step(&mut state, Action::CastSpell(chain)).unwrap();
-    engine::step(
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+    engine::issue_and_step_for_test(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -1210,7 +1213,9 @@ fn human_chain_payment_state() -> GameState {
                 player: PlayerId::P1,
                 ..
             } => return state,
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected Chain payment path: {other:?}"),
         }
     }

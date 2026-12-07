@@ -167,6 +167,8 @@ fn next(state: &mut GameState) -> Decision {
 }
 
 fn act(state: &mut GameState, action: Action) {
+    // The answer replies to the decision the driver issues for this world.
+    let _ = engine::advance_until_decision(state);
     engine::step(state, action.clone()).unwrap_or_else(|error| panic!("{action:?}: {error}"));
 }
 
@@ -1841,11 +1843,13 @@ fn cast_triggers_need_no_spell_on_the_stack() {
 fn injected_departed_spell_cast_cannot_mint_standstill_draw_ownership() {
     let mut state = islands();
     let standstill = put(&mut state, P0, "Standstill", Zone::Battlefield);
-    let island = put(&mut state, P0, "Island", Zone::Battlefield);
+    put(&mut state, P0, "Island", Zone::Battlefield);
     let seal = put(&mut state, P0, "Seal of Cleansing", Zone::Graveyard);
     next(&mut state);
     // This is deliberately not an actual cast and has no finalized native
     // cast identity. It cannot borrow the old card ID to authorize draws.
+    // The driver's next advance reads it and halts on the Standstill; no
+    // answer (a mana activation used to be one) is admitted before that.
     state
         .engine
         .event_log
@@ -1853,7 +1857,6 @@ fn injected_departed_spell_cast_cannot_mint_standstill_draw_ownership() {
             spell: seal,
             controller: P0,
         });
-    act(&mut state, Action::ActivateManaAbility(island));
     assert!(
         matches!(engine::advance_until_decision(&mut state), Decision::Halted { source, .. } if source == standstill)
     );

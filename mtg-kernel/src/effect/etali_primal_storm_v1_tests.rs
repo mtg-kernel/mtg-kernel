@@ -23,8 +23,8 @@ pub(crate) fn next(s: &mut GameState) -> Decision {
 }
 pub(crate) fn answer(s: &mut GameState, a: Action) {
     let mut r = restored(s);
-    engine::step(s, a.clone()).unwrap();
-    engine::step(&mut r, a).unwrap();
+    engine::issue_and_step_for_test(s, a.clone()).unwrap();
+    engine::issue_and_step_for_test(&mut r, a).unwrap();
     assert_eq!(next(s), next(&mut r));
     assert_eq!(*s, r);
 }
@@ -501,7 +501,7 @@ fn paid_ready_resume_owner_binds_entire_pending_and_remaining_stack_without_publ
         );
         attack(&mut s, p, source);
         batch(&mut s, p);
-        engine::step(&mut s, Action::FinishEffectSelection).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::FinishEffectSelection).unwrap();
         let row = s
             .engine
             .pending_effect

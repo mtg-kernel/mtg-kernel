@@ -4,6 +4,8 @@
 //! not a public execution permit. Existing entry replay owns the entire native
 //! Step/Advance, including Aura hosts and simultaneous as-enters choices.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub(crate) fn definition(id: u16) -> bool {
     cfg!(all(
@@ -827,7 +829,8 @@ pub(crate) fn finish_terminal(
             departure_start: owner.departure_start as u64,
             departure_end: end as u64,
             departure,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -868,7 +871,8 @@ fn issue(state: &mut GameState, p: &mut EffectContinuation, c: ChoiceV1) -> Resu
         .push(event::CommittedEvent::GenesisWaveProgressV1 {
             item: Box::new(p.resolving_item.clone()),
             choice: Box::new(c.clone()),
-        });
+        })
+        .defer_crossing_v1();
     let rows = candidates(state, p, &c)?;
     let count = u16::try_from(rows.len()).map_err(|_| "Genesis Wave choice exceeds paid u16 X")?;
     if matches!(c.phase, PhaseV1::Graveyard { .. })
@@ -998,6 +1002,12 @@ pub(crate) fn apply(
             if state.engine.halted.is_some() {
                 return Err("Genesis Wave graveyard batch halted".into());
             }
+            // A crossing in the batch ends the resolution there: no remainder
+            // record. The resumable loop settles it with this spell's source
+            // (`step_bound_v1`).
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return Ok(false);
+            }
             let mut committed = c.clone();
             committed.ordinal += 1;
             committed.phase = PhaseV1::RemainderCommitted {
@@ -1019,7 +1029,8 @@ pub(crate) fn apply(
                 .push(event::CommittedEvent::GenesisWaveProgressV1 {
                     item: Box::new(p.resolving_item.clone()),
                     choice: Box::new(committed),
-                });
+                })
+                .defer_crossing_v1();
             return Ok(false);
         }
     }
@@ -1057,9 +1068,16 @@ pub(crate) fn apply(
         .collect();
     let entry_start = u64::try_from(state.engine.event_history.len())
         .map_err(|_| "Genesis Wave entry history width")?;
-    event::batch_with_linked_aura_attachments_v1(state, events, c.attachments.clone());
+    event::batch_with_linked_aura_attachments_v1(state, events, c.attachments.clone())
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     if state.engine.halted.is_some() {
         return Err("Genesis Wave simultaneous entry halted".into());
+    }
+    // A crossing in the entry batch (an observer of the entry included)
+    // ends the resolution there: no progress row for the graveyard step.
+    // The resumable loop settles it with this spell's source.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(false);
     }
     // An as-enters prompt retains the exact enclosing operation before any
     // entry. Its replay repeats this complete batch after the real answer.

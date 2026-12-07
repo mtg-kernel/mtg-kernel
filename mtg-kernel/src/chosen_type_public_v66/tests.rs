@@ -1,4 +1,6 @@
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     engine::{self, Action, Decision},
     event::{self, ProposedEvent},
@@ -61,7 +63,8 @@ fn reach_type(state: &mut GameState, actor: PlayerId) {
     panic!("actual complete creature-type choice absent")
 }
 fn choose(state: &mut GameState, chosen: CreatureTypeV60) {
-    engine::step(state, Action::ChooseEffectOption(chosen.choice_index())).unwrap();
+    engine::issue_and_step_for_test(state, Action::ChooseEffectOption(chosen.choice_index()))
+        .unwrap();
     assert!(state.engine.halted.is_none());
 }
 fn banner(state: &mut GameState, actor: PlayerId, chosen: CreatureTypeV60) -> ObjectId {
@@ -80,7 +83,7 @@ fn banner(state: &mut GameState, actor: PlayerId, chosen: CreatureTypeV60) -> Ob
 fn courtyard(state: &mut GameState, actor: PlayerId, chosen: CreatureTypeV60) -> ObjectId {
     priority(state, actor);
     let source = put(state, actor, "Secluded Courtyard", Zone::Hand);
-    engine::step(state, Action::PlayLand(source)).unwrap();
+    engine::issue_and_step_for_test(state, Action::PlayLand(source)).unwrap();
     reach_type(state, actor);
     let mut replay = restore(state);
     choose(state, chosen);
@@ -133,17 +136,21 @@ fn paid_banner_original_response_choice_scene_fellowship_boost_restore_and_forge
         // The genuinely paid spell is still counterable before the entry choice.
         assert_eq!(capture(&state, actor).unwrap().casts.len(), 1);
         let mut countered = restore(&state);
-        engine::step(&mut countered, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut countered, Action::Pass).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut countered), Decision::CastSpellOrPass { player, .. } if player == actor.opponent())
         );
         let counter = put(&mut countered, actor.opponent(), "Counterspell", Zone::Hand);
-        engine::step(&mut countered, Action::CastSpell(counter)).unwrap();
+        engine::issue_and_step_for_test(&mut countered, Action::CastSpell(counter)).unwrap();
         assert!(countered.stack.iter().any(|row| row.source == source));
         assert!(
             matches!(engine::advance_until_decision(&mut countered), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(source)))
         );
-        engine::step(&mut countered, Action::ChooseTarget(Target::Object(source))).unwrap();
+        engine::issue_and_step_for_test(
+            &mut countered,
+            Action::ChooseTarget(Target::Object(source)),
+        )
+        .unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut countered), Decision::CastSpellOrPass { player, .. } if player == actor.opponent())
         );
@@ -178,7 +185,10 @@ fn paid_banner_original_response_choice_scene_fellowship_boost_restore_and_forge
         }
         for index in [324, u16::MAX] {
             let mut bad = pending.clone();
-            assert!(engine::step(&mut bad, Action::ChooseEffectOption(index)).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut bad, Action::ChooseEffectOption(index))
+                    .is_err()
+            );
             assert_eq!(bad, pending);
         }
         let mut replay = restore(&state);
@@ -220,7 +230,7 @@ fn paid_banner_original_response_choice_scene_fellowship_boost_restore_and_forge
         forged.engine.event_log.push(marker.clone());
         refused(&forged);
         let mut forged = state.clone();
-        forged.engine.event_history.push(marker);
+        forged.engine.event_history.push(marker).defer_crossing_v1();
         refused(&forged);
         let mut raw = serde_json::to_value(&facts).unwrap();
         raw["active_entry_choice"]["private_answers"] = serde_json::json!([]);
@@ -393,7 +403,7 @@ fn genuine_courtyard_play_color_alternatives_original_float_reentry_activation_a
             matches!(engine::advance_until_decision(&mut cast_state), Decision::CastSpellOrPass { castable_spells, .. }
             if castable_spells.contains(&elf) && !castable_spells.contains(&bolt))
         );
-        engine::step(&mut cast_state, Action::CastSpell(elf)).unwrap();
+        engine::issue_and_step_for_test(&mut cast_state, Action::CastSpell(elf)).unwrap();
         priority(&mut cast_state, actor);
         assert!(cast_state.objects.get(spell_land).tapped);
         assert_eq!(cast_state.players[actor.index()].mana_pool, [0; 6]);
@@ -421,7 +431,7 @@ fn genuine_courtyard_play_color_alternatives_original_float_reentry_activation_a
         let view = capture(&state, actor).unwrap();
         assert_eq!(view.permanents[0].currently_payable_mana_colors.len(), 6);
         assert_eq!(view.permanents[0].current_fellowship, 0);
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ActivateManaAbilityChoice(source, ManaColor::B),
         )
@@ -483,19 +493,19 @@ fn genuine_courtyard_play_color_alternatives_original_float_reentry_activation_a
         let generic = put(&mut state, actor, "Soulstone Sanctuary", Zone::Battlefield);
         // Tap the new Elf source for C and pay a real Longbow cast so the
         // original Skeleton B is the only legal colored activation payment.
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ActivateManaAbilityChoice(source, ManaColor::C),
         )
         .unwrap();
         let bow = put(&mut state, actor, "Viridian Longbow", Zone::Hand);
-        engine::step(&mut state, Action::CastSpell(bow)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(bow)).unwrap();
         priority(&mut state, actor);
         settle(&mut state);
         assert!(!state.objects.get(generic).tapped);
         let mut replay = restore(&state);
         for branch in [&mut state, &mut replay] {
-            engine::step(branch, Action::ActivateAbility(skeleton, 0)).unwrap();
+            engine::issue_and_step_for_test(branch, Action::ActivateAbility(skeleton, 0)).unwrap();
             priority(branch, actor);
             assert!(branch.objects.get(generic).tapped);
             assert!(capture(branch, actor)
@@ -516,7 +526,7 @@ fn genuine_float_hidden_departure_and_control_change_hand_activation_restore_bot
     for actor in [PlayerId::P0, PlayerId::P1] {
         let mut state = ready(actor);
         let source = courtyard(&mut state, actor, CreatureTypeV60::Troll);
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ActivateManaAbilityChoice(source, ManaColor::U),
         )
@@ -554,7 +564,7 @@ fn genuine_float_hidden_departure_and_control_change_hand_activation_restore_bot
         let mut replay = restore(&state);
         for branch in [&mut state, &mut replay] {
             // Genuine Swampcycling{1}, from hand, paid from original U.
-            engine::step(branch, Action::ActivateAbility(troll, 0)).unwrap();
+            engine::issue_and_step_for_test(branch, Action::ActivateAbility(troll, 0)).unwrap();
             priority(branch, actor);
             assert_eq!(branch.objects.get(troll).zone, Zone::Graveyard);
             assert!(capture(branch, actor)
@@ -596,7 +606,8 @@ fn genuine_paid_replication_banner_copy_and_unrevealed_apnap_answers_restore_bot
             quiet(&mut state, d);
         }
         assert!(found);
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(source))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(source)))
+            .unwrap();
         reach_type(&mut state, actor);
         let mut replay = restore(&state);
         for branch in [&mut state, &mut replay] {

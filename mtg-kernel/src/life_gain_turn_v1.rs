@@ -6,6 +6,8 @@ use crate::ids::ObjectId;
 use crate::state::{
     AbilitySourceContractV4, FirstLifeGainCaptureV1, GameState, LifeGainTurnV1, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::{PendingTrigger, TriggerCondition};
 
 pub(crate) fn initialize_for_pool(state: &mut GameState) {
@@ -36,20 +38,26 @@ pub(crate) fn initialize_full_pool(state: &mut GameState) {
 }
 
 fn begin_turn(state: &mut GameState) {
+    // The ledger and the receipt that records it are one commit, the receipt
+    // last: a receipt that is the crossing charge has nothing written after
+    // it (the step entry stops at the same latch).
     let history_index = state.engine.event_history.len();
-    state
-        .engine
-        .event_history
-        .push(CommittedEvent::LifeGainTurnBeganV1 {
-            turn: state.turn_key_v1(),
-            active_player: state.active_player,
-        });
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "life gain turn ledger");
     state.life_gain_turn_v1 = Some(LifeGainTurnV1 {
         turn: state.turn_key_v1(),
         active_player: state.active_player,
         history_index,
         captures: Vec::new(),
     });
+    state
+        .engine
+        .event_history
+        .push(CommittedEvent::LifeGainTurnBeganV1 {
+            turn: state.turn_key_v1(),
+            active_player: state.active_player,
+        })
+        .defer_crossing_v1();
 }
 
 /// Reset for every actual turn entry, even when an extra turn retains the seat.
@@ -466,7 +474,8 @@ mod tests {
             .push(CommittedEvent::LifeGainTurnBeganV1 {
                 turn: state.turn_key_v1(),
                 active_player: state.active_player,
-            });
+            })
+            .defer_crossing_v1();
         assert!(event_ordinals(&state, &[]).unwrap_err().contains("newer"));
         state = valid;
         assert!(event_ordinals(

@@ -47,7 +47,7 @@ fn cleanup(state: &mut GameState) {
         }
         match decision {
             crate::engine::Decision::CastSpellOrPass { .. } => {
-                crate::engine::step(state, crate::engine::Action::Pass).unwrap();
+                crate::engine::issue_and_step_for_test(state, crate::engine::Action::Pass).unwrap();
             }
             other => panic!("unexpected cleanup decision {other:?}"),
         }
@@ -120,10 +120,10 @@ fn overlapping_control_effects_unwind_to_nonowner_baseline_and_survive_source_de
         let source = put(&mut state, controller, "Lightning Bolt", Zone::Hand);
         let target = put(&mut state, controller, "Llanowar Elves", Zone::Battlefield);
         // A real borrowed-creature baseline: changing control does not change ownership.
-        transfer(&mut state, target, controller.opponent());
+        transfer(&mut state, target, controller.opponent()).unwrap();
         for actor in [controller, controller, controller.opponent(), controller] {
             let context = ctx(&state, source, actor, target);
-            gain_control(&context, 0, &mut state);
+            gain_control(&context, 0, &mut state).unwrap();
             assert_eq!(state.objects.get(target).controller, actor);
         }
         crate::event::propose_and_commit(
@@ -173,7 +173,7 @@ fn stale_departed_reentered_and_protected_target_primitives_cannot_gain_control(
                 );
             }
             let before = serde_json::to_vec(&state).unwrap();
-            gain_control(&context, 0, &mut state);
+            gain_control(&context, 0, &mut state).unwrap();
             assert_eq!(before, serde_json::to_vec(&state).unwrap());
         }
         let mut state = ready_state();
@@ -195,7 +195,7 @@ fn stale_departed_reentered_and_protected_target_primitives_cannot_gain_control(
         );
         let context = ctx(&state, source, controller, target);
         let before = serde_json::to_vec(&state).unwrap();
-        gain_control(&context, 0, &mut state);
+        gain_control(&context, 0, &mut state).unwrap();
         assert_eq!(before, serde_json::to_vec(&state).unwrap());
     }
 }
@@ -211,7 +211,7 @@ fn control_effect_expiry_never_controls_a_reentered_incarnation() {
             Zone::Battlefield,
         );
         let context = ctx(&state, source, controller, target);
-        gain_control(&context, 0, &mut state);
+        gain_control(&context, 0, &mut state).unwrap();
         crate::event::propose_and_commit(
             &mut state,
             crate::event::ProposedEvent::zone_change(target, Zone::Hand),
@@ -242,14 +242,14 @@ fn control_change_removes_real_attackers_from_combat() {
             Zone::Battlefield,
         );
         let source = put(&mut state, controller, "Lightning Bolt", Zone::Hand);
-        crate::engine::step(
+        crate::engine::issue_and_step_for_test(
             &mut state,
             crate::engine::Action::DeclareAttackers(vec![target]),
         )
         .unwrap();
         assert!(state.engine.combat.attackers.contains(&target));
         let context = ctx(&state, source, controller, target);
-        gain_control(&context, 0, &mut state);
+        gain_control(&context, 0, &mut state).unwrap();
         assert!(!state.engine.combat.attackers.contains(&target));
         assert_eq!(state.objects.get(target).controller, controller);
     }
@@ -265,7 +265,7 @@ fn frozen_observations_refuse_expiring_control_for_both_viewers_without_hidden_d
         Zone::Battlefield,
     );
     let context = ctx(&state, source, PlayerId::P0, target);
-    gain_control(&context, 0, &mut state);
+    gain_control(&context, 0, &mut state).unwrap();
     let surface = crate::surface_v2::HarnessSurfaceV2::default();
     let policy = crate::policy_surface_v5::PolicySurfaceV5::new_with_engine_priority_v1();
     for viewer in [PlayerId::P0, PlayerId::P1] {
@@ -299,7 +299,7 @@ fn repeated_cleanup_clears_ordinary_and_restricted_mana_for_both_players() {
     for controller in [PlayerId::P0, PlayerId::P1] {
         let (mut state, source, target) =
             super::authority_tests::later_cleanup_priority(controller);
-        gain_control(&ctx(&state, source, controller, target), 0, &mut state);
+        gain_control(&ctx(&state, source, controller, target), 0, &mut state).unwrap();
         for player in &mut state.players {
             player.mana_pool = [9; 6];
             player
@@ -416,7 +416,7 @@ fn accepted_typed_aegis_copy_preserves_employment_target_and_refuses_foreign_or_
             &mut protected,
         );
         let protected_before = serde_json::to_vec(&protected).unwrap();
-        gain_control(&normalized_ctx, 0, &mut protected);
+        gain_control(&normalized_ctx, 0, &mut protected).unwrap();
         assert_eq!(protected_before, serde_json::to_vec(&protected).unwrap());
         let mut restored = replay(&state);
         for current in [&mut state, &mut restored] {

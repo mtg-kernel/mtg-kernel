@@ -2179,17 +2179,19 @@ mod tests {
         }
 
         fn resolve_vampiric_tutor_search(state: &mut GameState, actor: PlayerId) {
-            use crate::engine::{advance_until_decision, step, Decision};
+            use crate::engine::{advance_until_decision, Decision};
             let tutor = put(state, actor, "Vampiric Tutor", Zone::Hand);
             state.players[actor.index()].mana_pool[crate::mana::ManaColor::B.pool_index()] += 1;
-            step(state, Action::CastSpell(tutor)).unwrap();
+            crate::engine::issue_and_step_for_test(state, Action::CastSpell(tutor)).unwrap();
             for _ in 0..16 {
                 match advance_until_decision(state) {
                     Decision::ChooseEffectTargets { player, .. } => {
                         assert_eq!(player, actor);
                         return;
                     }
-                    Decision::CastSpellOrPass { .. } => step(state, Action::Pass).unwrap(),
+                    Decision::CastSpellOrPass { .. } => {
+                        crate::engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                    }
                     other => panic!("Vampiric Tutor fixture reached {other:?}"),
                 }
             }
@@ -2374,7 +2376,7 @@ mod tests {
         #[cfg(feature = "eternal-fixtures")]
         #[test]
         fn cube_portent_keeps_its_ordered_look_out_of_positionless_search() {
-            use crate::engine::{advance_until_decision, step, Decision};
+            use crate::engine::{advance_until_decision, Decision};
 
             let actor = PlayerId::P0;
             let mut state = ready_state_for(actor);
@@ -2383,14 +2385,18 @@ mod tests {
             }
             let portent = put(&mut state, actor, "Portent", Zone::Hand);
             state.players[actor.index()].mana_pool[crate::mana::ManaColor::U.pool_index()] = 1;
-            step(&mut state, Action::CastSpell(portent)).unwrap();
+            crate::engine::issue_and_step_for_test(&mut state, Action::CastSpell(portent)).unwrap();
             let mut found = false;
             for _ in 0..16 {
                 match advance_until_decision(&mut state) {
-                    Decision::ChooseTargets { .. } => {
-                        step(&mut state, Action::ChooseTarget(Target::Player(actor))).unwrap()
+                    Decision::ChooseTargets { .. } => crate::engine::issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseTarget(Target::Player(actor)),
+                    )
+                    .unwrap(),
+                    Decision::CastSpellOrPass { .. } => {
+                        crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
-                    Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
                     Decision::ChooseEffectTargets { player, .. } => {
                         assert_eq!(player, actor);
                         found = true;
@@ -2432,7 +2438,7 @@ mod tests {
         #[cfg(feature = "eternal-fixtures")]
         #[test]
         fn cube_non_search_library_choice_gains_no_decision_local_library() {
-            use crate::engine::{advance_until_decision, step, Action, Decision};
+            use crate::engine::{advance_until_decision, Action, Decision};
             for actor in [PlayerId::P0, PlayerId::P1] {
                 let mut state = ready_state_for(actor);
                 state.active_player = actor;
@@ -2442,7 +2448,8 @@ mod tests {
                 }
                 let oracle = put(&mut state, actor, "Thassa's Oracle", Zone::Hand);
                 state.players[actor.index()].mana_pool[crate::mana::ManaColor::U.pool_index()] += 2;
-                step(&mut state, Action::CastSpell(oracle)).unwrap();
+                crate::engine::issue_and_step_for_test(&mut state, Action::CastSpell(oracle))
+                    .unwrap();
                 let mut reached = false;
                 for _ in 0..32 {
                     match advance_until_decision(&mut state) {
@@ -2451,12 +2458,17 @@ mod tests {
                             reached = true;
                             break;
                         }
-                        Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
-                        Decision::OrderTriggers { pending, .. } => step(
-                            &mut state,
-                            Action::OrderTriggers((0..pending.len()).collect()),
-                        )
-                        .unwrap(),
+                        Decision::CastSpellOrPass { .. } => {
+                            crate::engine::issue_and_step_for_test(&mut state, Action::Pass)
+                                .unwrap()
+                        }
+                        Decision::OrderTriggers { pending, .. } => {
+                            crate::engine::issue_and_step_for_test(
+                                &mut state,
+                                Action::OrderTriggers((0..pending.len()).collect()),
+                            )
+                            .unwrap()
+                        }
                         other => panic!("Thassa's Oracle fixture reached {other:?}"),
                     }
                 }
@@ -2493,7 +2505,7 @@ mod tests {
         #[cfg(feature = "eternal-fixtures")]
         #[test]
         fn cube_doomsday_pile_keeps_public_graveyard_rows_after_its_library_and_v3_still_refuses() {
-            use crate::engine::{advance_until_decision, step, Action, Decision};
+            use crate::engine::{advance_until_decision, Action, Decision};
             for actor in [PlayerId::P0, PlayerId::P1] {
                 let mut state = ready_state_for(actor);
                 state.active_player = actor;
@@ -2507,14 +2519,18 @@ mod tests {
                     .collect();
                 let doomsday = put(&mut state, actor, "Doomsday", Zone::Hand);
                 state.players[actor.index()].mana_pool[crate::mana::ManaColor::B.pool_index()] += 3;
-                step(&mut state, Action::CastSpell(doomsday)).unwrap();
+                crate::engine::issue_and_step_for_test(&mut state, Action::CastSpell(doomsday))
+                    .unwrap();
                 loop {
                     match advance_until_decision(&mut state) {
                         Decision::ChooseEffectTargets { player, .. } => {
                             assert_eq!(player, actor);
                             break;
                         }
-                        Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                        Decision::CastSpellOrPass { .. } => {
+                            crate::engine::issue_and_step_for_test(&mut state, Action::Pass)
+                                .unwrap()
+                        }
                         other => panic!("Doomsday fixture reached {other:?}"),
                     }
                 }
@@ -2733,7 +2749,7 @@ mod tests {
             state: &mut GameState,
             mut stop: impl FnMut(&crate::engine::Decision) -> bool,
         ) -> crate::engine::Decision {
-            use crate::engine::{advance_until_decision, step, Action, CastMode, Decision};
+            use crate::engine::{advance_until_decision, Action, CastMode, Decision};
             for _ in 0..64 {
                 let decision = advance_until_decision(state);
                 if stop(&decision) {
@@ -2755,7 +2771,7 @@ mod tests {
                     }
                     other => panic!("fixture reached {other:?}"),
                 };
-                step(state, action).unwrap();
+                crate::engine::issue_and_step_for_test(state, action).unwrap();
             }
             panic!("fixture never reached its decision");
         }
@@ -2767,7 +2783,11 @@ mod tests {
             state.active_player = actor;
             state.priority_player = actor;
             let mox = put(&mut state, actor, "Mox Diamond", Zone::Hand);
-            crate::engine::step(&mut state, crate::engine::Action::CastSpell(mox)).unwrap();
+            crate::engine::issue_and_step_for_test(
+                &mut state,
+                crate::engine::Action::CastSpell(mox),
+            )
+            .unwrap();
             let decision = drive_until(&mut state, |decision| {
                 matches!(decision, crate::engine::Decision::ChooseEffectOption { .. })
             });
@@ -2814,7 +2834,11 @@ mod tests {
             let subtlety = put(&mut state, actor, "Subtlety", Zone::Hand);
             put(&mut state, actor, "Brainstorm", Zone::Hand);
             put(&mut state, actor, "Counterspell", Zone::Hand);
-            crate::engine::step(&mut state, crate::engine::Action::CastSpell(subtlety)).unwrap();
+            crate::engine::issue_and_step_for_test(
+                &mut state,
+                crate::engine::Action::CastSpell(subtlety),
+            )
+            .unwrap();
             let decision = drive_until(&mut state, |decision| {
                 matches!(decision, crate::engine::Decision::ChooseCostTargets { .. })
             });
@@ -2861,7 +2885,7 @@ mod tests {
         /// counter on `actor`'s Elvish Mystic, which now has the Druid's
         /// activated abilities.
         fn cauldron_grant_state(actor: PlayerId) -> (GameState, crate::ids::ObjectId) {
-            use crate::engine::{step, Action, Decision};
+            use crate::engine::{Action, Decision};
             use crate::state::Target;
             let mut state = ready_state_for(actor);
             state.active_player = actor;
@@ -2879,14 +2903,20 @@ mod tests {
                 "Devoted Druid",
                 Zone::Graveyard,
             );
-            step(&mut state, Action::ActivateAbility(cauldron, 0)).unwrap();
+            crate::engine::issue_and_step_for_test(
+                &mut state,
+                Action::ActivateAbility(cauldron, 0),
+            )
+            .unwrap();
             let mut wanted = [Target::Object(druid), Target::Object(mystic)].into_iter();
             for _ in 0..40 {
                 match crate::engine::advance_until_decision(&mut state) {
-                    Decision::ChooseTargets { .. } => {
-                        step(&mut state, Action::ChooseTarget(wanted.next().unwrap())).unwrap()
-                    }
-                    Decision::ChooseEffectTargets { .. } => step(
+                    Decision::ChooseTargets { .. } => crate::engine::issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseTarget(wanted.next().unwrap()),
+                    )
+                    .unwrap(),
+                    Decision::ChooseEffectTargets { .. } => crate::engine::issue_and_step_for_test(
                         &mut state,
                         Action::ChooseEffectTarget(wanted.next().unwrap()),
                     )
@@ -2896,7 +2926,9 @@ mod tests {
                     {
                         break
                     }
-                    Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                    Decision::CastSpellOrPass { .. } => {
+                        crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                    }
                     other => panic!("Cauldron fixture reached {other:?}"),
                 }
             }
@@ -3647,7 +3679,7 @@ mod tests {
             let inspiration_source = inspiration.players[0].hand[0];
             inspiration.players[0].mana_pool[crate::mana::ManaColor::C.pool_index()] = 2;
             inspiration.players[0].mana_pool[crate::mana::ManaColor::U.pool_index()] = 1;
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut inspiration,
                 crate::engine::Action::CastSpell(inspiration_source),
             )
@@ -3737,7 +3769,7 @@ mod tests {
             );
             control.players[0].mana_pool[crate::mana::ManaColor::C.pool_index()] = 3;
             control.players[0].mana_pool[crate::mana::ManaColor::R.pool_index()] = 2;
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut control,
                 crate::engine::Action::CastSpell(control_source),
             )
@@ -4509,7 +4541,7 @@ mod tests {
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
         ));
-        engine::step(&mut state, Action::CastSpell(charm)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(charm)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseSpellMode {
@@ -4599,7 +4631,7 @@ mod tests {
     #[cfg(feature = "eternal-fixtures")]
     mod bounce_land_choice {
         use super::*;
-        use crate::engine::{advance_until_decision, step, Action};
+        use crate::engine::{advance_until_decision, Action};
         use crate::flat_policy_v2::{
             flat_action_ref_projection_role_id_v2, FlatCompletedDungeonV2,
             FlatContextPathElementV2, FlatEffectSubtypeChangeV2, FlatObjectAbilityUseV2,
@@ -4663,14 +4695,16 @@ mod tests {
             let island = put(&mut state, PlayerId::P0, "Island", Zone::Battlefield);
             let land = put(&mut state, PlayerId::P0, name, Zone::Hand);
             let _ = advance_until_decision(&mut state);
-            step(&mut state, Action::PlayLand(land)).unwrap();
+            crate::engine::issue_and_step_for_test(&mut state, Action::PlayLand(land)).unwrap();
             for _ in 0..16 {
                 match advance_until_decision(&mut state) {
                     Decision::ChooseEffectTargets { legal_targets, .. } => {
                         assert_eq!(legal_targets.len(), 2, "{name}: the Island and itself");
                         return (state, island, land);
                     }
-                    Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                    Decision::CastSpellOrPass { .. } => {
+                        crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                    }
                     other => panic!("{name}: expected the land choice, got {other:?}"),
                 }
             }

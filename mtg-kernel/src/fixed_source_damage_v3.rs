@@ -10,6 +10,8 @@ use crate::source_power_activation_v1::bombardment;
 use crate::state::{
     AbilitySourceContractV4, GameObject, GameState, StackItem, StackItemKind, Target, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 
@@ -376,12 +378,17 @@ pub(crate) fn capture_departure(
         .event_history
         .push(CommittedEvent::FixedDamageDepartureV3 {
             departure: Box::new(departure),
-        });
+        })
+        .defer_crossing_v1();
     Ok(history_index)
 }
-pub(crate) fn record_paid(state: &mut GameState, id: StackItemId, departure: Option<u32>) {
+pub(crate) fn record_paid(
+    state: &mut GameState,
+    id: StackItemId,
+    departure: Option<u32>,
+) -> crate::step_bound_v1::ChargeV1 {
     let Some(departure) = departure else {
-        return;
+        return Ok(());
     };
     let history_index =
         u32::try_from(state.engine.event_history.len()).expect("bounded fixed payment history");
@@ -401,7 +408,7 @@ pub(crate) fn record_paid(state: &mut GameState, id: StackItemId, departure: Opt
         .event_history
         .push(CommittedEvent::FixedDamagePaidV3 {
             payment: Box::new(payment),
-        });
+        })
 }
 fn payment(state: &GameState, id: StackItemId) -> Result<&PaidV3, String> {
     let mut rows = state
@@ -769,7 +776,8 @@ pub(crate) fn record_removed(
                 item: Box::new(item),
                 outcome,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 

@@ -82,7 +82,7 @@ fn next_nonpriority(state: &mut GameState) -> Decision {
     for _ in 0..24 {
         let decision = engine::advance_until_decision(state);
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => return other,
         }
     }
@@ -96,7 +96,7 @@ fn pass_until(state: &mut GameState, done: impl Fn(&GameState) -> bool) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::Halted { mechanic, source } => {
                 panic!("unexpected halt {mechanic:?} from {source}")
             }
@@ -108,7 +108,7 @@ fn pass_until(state: &mut GameState, done: impl Fn(&GameState) -> bool) {
 
 fn begin_journey(state: &mut GameState, journey: ObjectId) -> Decision {
     state.players[0].mana_pool[ManaColor::W.pool_index()] = 2;
-    engine::step(state, Action::CastSpell(journey)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(journey)).unwrap();
     next_nonpriority(state)
 }
 
@@ -123,7 +123,7 @@ fn finish_journey_target(state: &mut GameState, decision: &Decision, target: Obj
         } if *spell == card_id_source(state, "Journey to Nowhere")
             && legal_targets.contains(&Target::Object(target))
     ));
-    engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
 }
 
 fn card_id_source(state: &GameState, name: &str) -> ObjectId {
@@ -238,7 +238,7 @@ fn guardian_protection_filters_monocolored_targets_blockers_and_damage() {
             .protection_from_monocolored
     );
 
-    engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(bolt)).unwrap();
     let targets = next_nonpriority(&mut state);
     assert!(matches!(
         targets,
@@ -314,10 +314,10 @@ fn guardian_protection_filters_monocolored_targets_blockers_and_damage() {
     let chain = put_object(&mut copied, PlayerId::P0, "Chain Lightning", Zone::Hand);
     copied.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
     copied.players[1].mana_pool[ManaColor::R.pool_index()] = 2;
-    engine::step(&mut copied, Action::CastSpell(chain)).unwrap();
+    crate::issue_v1::step(&mut copied, Action::CastSpell(chain)).unwrap();
     let chain_targets = next_nonpriority(&mut copied);
     assert!(matches!(chain_targets, Decision::ChooseTargets { .. }));
-    engine::step(
+    crate::issue_v1::step(
         &mut copied,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -329,9 +329,9 @@ fn guardian_protection_filters_monocolored_targets_blockers_and_damage() {
             ..
         }
     ));
-    engine::step(&mut copied, Action::ChooseSpellCopyPayment(true)).unwrap();
-    engine::step(&mut copied, Action::ChooseEffectOption(1)).unwrap();
-    engine::step(&mut copied, Action::ChooseSpellCopyRetarget(true)).unwrap();
+    crate::issue_v1::step(&mut copied, Action::ChooseSpellCopyPayment(true)).unwrap();
+    crate::issue_v1::step(&mut copied, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut copied, Action::ChooseSpellCopyRetarget(true)).unwrap();
     let copy_targets = engine::advance_until_decision(&mut copied);
     assert!(matches!(
         copy_targets,
@@ -513,7 +513,7 @@ fn prismatic_strands_choice_is_rl_stable_and_prevents_all_chosen_color_damage() 
     let mut state = ready_main(0x5052_4953_4d41_5401);
     let strands = put_object(&mut state, PlayerId::P0, "Prismatic Strands", Zone::Hand);
     state.players[0].mana_pool[ManaColor::W.pool_index()] = 3;
-    engine::step(&mut state, Action::CastSpell(strands)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(strands)).unwrap();
     let color_choice = next_nonpriority(&mut state);
     assert!(matches!(
         color_choice,
@@ -563,7 +563,7 @@ fn prismatic_strands_choice_is_rl_stable_and_prevents_all_chosen_color_damage() 
     let before_bad = state.clone();
     assert!(engine::step(&mut state, Action::ChooseEffectOption(5)).is_err());
     assert_eq!(state, before_bad);
-    engine::step(&mut state, Action::ChooseEffectOption(3)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(3)).unwrap();
     pass_until(&mut state, |state| {
         state.objects.get(strands).zone == Zone::Graveyard
     });
@@ -656,7 +656,7 @@ fn strands_flashback_taps_an_untapped_white_creature_and_is_fail_closed() {
     state.objects.get_mut(tapped_white).tapped = true;
     let nonwhite = put_object(&mut state, PlayerId::P0, "Faerie Seer", Zone::Battlefield);
 
-    engine::step(&mut state, Action::CastSpell(strands)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(strands)).unwrap();
     let cost = engine::advance_until_decision(&mut state);
     assert!(matches!(
         cost,
@@ -678,7 +678,7 @@ fn strands_flashback_taps_an_untapped_white_creature_and_is_fail_closed() {
     assert!(engine::step(&mut stale, Action::ChooseCostTarget(white)).is_err());
     assert_eq!(stale, stale_before_action);
 
-    engine::step(&mut state, Action::ChooseCostTarget(white)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseCostTarget(white)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -694,7 +694,7 @@ fn strands_flashback_taps_an_untapped_white_creature_and_is_fail_closed() {
 
     let color_choice = next_nonpriority(&mut state);
     assert!(matches!(color_choice, Decision::ChooseEffectOption { .. }));
-    engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
     pass_until(&mut state, |state| {
         state.objects.get(strands).zone == Zone::Exile
     });
@@ -708,7 +708,7 @@ fn modern_age_chapters_loot_privately_then_transform_with_exact_face_state() {
     let fodder = put_object(&mut state, PlayerId::P0, "Ponder", Zone::Hand);
     let age = put_object(&mut state, PlayerId::P0, "The Modern Age", Zone::Hand);
     state.players[0].mana_pool[ManaColor::U.pool_index()] = 2;
-    engine::step(&mut state, Action::CastSpell(age)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(age)).unwrap();
     let first_discard = next_nonpriority(&mut state);
     assert!(matches!(
         first_discard,
@@ -725,7 +725,7 @@ fn modern_age_chapters_loot_privately_then_transform_with_exact_face_state() {
     )
     .unwrap();
     assert!(!opponent.contains("Thoughtcast"));
-    engine::step(&mut state, Action::Discard(vec![fodder])).unwrap();
+    crate::issue_v1::step(&mut state, Action::Discard(vec![fodder])).unwrap();
     assert_eq!(state.objects.get(fodder).zone, Zone::Graveyard);
 
     state.step = Step::Draw;
@@ -741,7 +741,7 @@ fn modern_age_chapters_loot_privately_then_transform_with_exact_face_state() {
         .copied()
         .find(|&object| object != age)
         .unwrap();
-    engine::step(&mut state, Action::Discard(vec![discard])).unwrap();
+    crate::issue_v1::step(&mut state, Action::Discard(vec![discard])).unwrap();
 
     state.step = Step::Draw;
     state.priority_player = PlayerId::P0;
@@ -759,7 +759,9 @@ fn modern_age_chapters_loot_privately_then_transform_with_exact_face_state() {
             assert_eq!(state.objects.get(age).counters.lore, 3);
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             Decision::Halted { mechanic, source } => {
                 panic!("unexpected final-chapter halt {mechanic:?} from {source}")
             }

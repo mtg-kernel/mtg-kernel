@@ -6,6 +6,8 @@ use crate::event_history_v1::EventKindV1;
 use crate::ids::PlayerId;
 use crate::mana::{Cost, ManaColor, Pip};
 use crate::state::{AbilitySourceContractV4, GameState, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 pub(crate) mod custody;
 use crate::effect::EffectOp;
@@ -231,14 +233,18 @@ impl RecorderV49 {
         Some(original)
     }
     pub(crate) fn finish(self, state: &mut GameState) {
+        self.try_finish(state).defer_crossing_v1();
+    }
+
+    pub(crate) fn try_finish(self, state: &mut GameState) -> crate::step_bound_v1::ChargeV1 {
         let end = state.engine.event_history.len();
         let actual = losses(state, self.start, end).expect("actual committed interval exists");
         if actual.is_empty() {
-            return;
+            return Ok(());
         }
         let observers = observers(state);
         if observers.is_empty() && !self.retain_empty_observers {
-            return;
+            return Ok(());
         }
         let mut observer_state = state.clone();
         observer_state.engine.event_history.clear();
@@ -256,7 +262,7 @@ impl RecorderV49 {
                     original_world: self.original_world,
                     observer_world,
                 }),
-            });
+            })?;
         let batch_index = state.engine.event_history.len() as u64;
         let captures = observers
             .iter()
@@ -279,15 +285,16 @@ impl RecorderV49 {
                     observers,
                     input_history_index,
                 }),
-            });
+            })?;
         for observer in captures {
             let capture = CommittedEvent::ConquerorCapturedV49 {
                 batch_history_index: batch_index,
                 observer_index: observer,
             };
-            state.engine.event_history.push(capture.clone());
+            state.engine.event_history.push(capture.clone())?;
             state.engine.event_log.push(capture);
         }
+        Ok(())
     }
 }
 impl BatchV49 {
@@ -562,6 +569,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, crate::ids::ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     let mut pending = Vec::new();
     for event in events {
         let CommittedEvent::ConquerorCapturedV49 { .. } = event else {
@@ -596,12 +606,16 @@ pub(crate) fn collect(
             optional_additional_cost_paid: None,
             paid_cost_refs: Vec::new(),
         });
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::ConquerorCollectedV49 {
                 capture_history_index: *capture,
-            });
+            })
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
     }
     Ok(pending)
 }

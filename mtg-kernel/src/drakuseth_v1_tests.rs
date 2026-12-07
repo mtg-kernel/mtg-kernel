@@ -1,6 +1,8 @@
 //! Paid native FDN193 cases. Initial lands and recipients are support operands;
 //! mana, casting, turn progression, attack and target answers use engine actions.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{card_id_by_name, CardCapability, TargetSpec},
     engine::{self, Action, Decision},
@@ -220,16 +222,20 @@ fn next(state: &mut GameState) -> Decision {
 }
 fn quiet(state: &mut GameState, decision: Decision) {
     match decision {
-        Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+        Decision::CastSpellOrPass { .. } => {
+            engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+        }
         Decision::DeclareAttackers { .. } => {
-            engine::step(state, Action::DeclareAttackers(Vec::new())).unwrap()
+            engine::issue_and_step_for_test(state, Action::DeclareAttackers(Vec::new())).unwrap()
         }
         Decision::DeclareBlockers { .. } => {
-            engine::step(state, Action::DeclareBlockers(Vec::new())).unwrap()
+            engine::issue_and_step_for_test(state, Action::DeclareBlockers(Vec::new())).unwrap()
         }
-        Decision::OrderTriggers { pending, .. } => {
-            engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
-        }
+        Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
+            state,
+            Action::OrderTriggers((0..pending.len()).collect()),
+        )
+        .unwrap(),
         other => panic!("unexpected actual native choice: {other:?}"),
     }
 }
@@ -271,7 +277,7 @@ fn paid_in(mut state: GameState, actor: PlayerId, hidden: Option<&str>) -> (Game
         matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
     );
     for &land in &lands {
-        engine::step(&mut state, Action::ActivateManaAbility(land)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land)).unwrap();
     }
     assert_eq!(
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()],
@@ -281,7 +287,7 @@ fn paid_in(mut state: GameState, actor: PlayerId, hidden: Option<&str>) -> (Game
         matches!(next(&mut state), Decision::CastSpellOrPass { player, castable_spells, .. }
         if player == actor && castable_spells.contains(&source))
     );
-    engine::step(&mut state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
     assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
     assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
     assert!(lands.iter().all(|land| state.objects.get(*land).tapped));
@@ -305,7 +311,8 @@ pub(crate) fn attack(state: &mut GameState, source: ObjectId, actor: PlayerId) {
                     saw_sick_declaration = true;
                 } else if eligible.contains(&source) {
                     assert!(saw_sick_declaration);
-                    engine::step(state, Action::DeclareAttackers(vec![source])).unwrap();
+                    engine::issue_and_step_for_test(state, Action::DeclareAttackers(vec![source]))
+                        .unwrap();
                     assert_eq!(state.engine.combat.attackers.as_slice(), &[source]);
                     assert!(state.engine.event_history.iter().any(|event| matches!(event,
                         CommittedEvent::DeclaredAttacker { source: actual, source_zone_change_count, controller }
@@ -333,7 +340,7 @@ pub(crate) fn choose(state: &mut GameState, source: ObjectId, targets: &[Target]
             matches!(next(state), Decision::ChooseTargets { spell, legal_targets, can_finish, .. }
             if spell == source && legal_targets.contains(target) && can_finish == (index != 0))
         );
-        engine::step(state, Action::ChooseTarget(*target)).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(*target)).unwrap();
     }
     if targets.len() < 3 {
         assert!(matches!(
@@ -343,7 +350,7 @@ pub(crate) fn choose(state: &mut GameState, source: ObjectId, targets: &[Target]
                 ..
             }
         ));
-        engine::step(state, Action::FinishEffectSelection).unwrap();
+        engine::issue_and_step_for_test(state, Action::FinishEffectSelection).unwrap();
     }
     assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
     let row = state.stack.last().unwrap();
@@ -413,7 +420,9 @@ fn paid_attack_mandatory_first_zero_one_two_other_targets_and_every_target_check
             ];
             attack(&mut state, source, actor);
             let before = state.clone();
-            assert!(engine::step(&mut state, Action::FinishEffectSelection).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection).is_err()
+            );
             assert_eq!(state, before);
             let targets = [
                 Target::Player(actor.opponent()),
@@ -429,9 +438,13 @@ fn paid_attack_mandatory_first_zero_one_two_other_targets_and_every_target_check
                         if legal_targets.contains(target) && can_finish == (index != 0))
                     );
                     let saved = restored(branch);
-                    engine::step(branch, Action::ChooseTarget(*target)).unwrap();
+                    engine::issue_and_step_for_test(branch, Action::ChooseTarget(*target)).unwrap();
                     let mut alternative = saved;
-                    engine::step(&mut alternative, Action::ChooseTarget(*target)).unwrap();
+                    engine::issue_and_step_for_test(
+                        &mut alternative,
+                        Action::ChooseTarget(*target),
+                    )
+                    .unwrap();
                     assert_eq!(*branch, alternative);
                     if index + 1 < 3 {
                         let decision = next(branch);
@@ -439,12 +452,16 @@ fn paid_attack_mandatory_first_zero_one_two_other_targets_and_every_target_check
                             matches!(decision, Decision::ChooseTargets { legal_targets, .. } if !legal_targets.contains(target))
                         );
                         let before = branch.clone();
-                        assert!(engine::step(branch, Action::ChooseTarget(*target)).is_err());
+                        assert!(engine::issue_and_step_for_test(
+                            branch,
+                            Action::ChooseTarget(*target)
+                        )
+                        .is_err());
                         assert_eq!(*branch, before);
                     }
                 }
                 if count < 3 {
-                    engine::step(branch, Action::FinishEffectSelection).unwrap();
+                    engine::issue_and_step_for_test(branch, Action::FinishEffectSelection).unwrap();
                 }
                 assert!(matches!(next(branch), Decision::CastSpellOrPass { .. }));
                 let row = branch.stack.last().unwrap();
@@ -698,7 +715,7 @@ fn finish_mixed_prevention(
                     }
                 })
                 .unwrap_or(0);
-            engine::step(
+            engine::issue_and_step_for_test(
                 state,
                 Action::ChooseEffectOption(u16::try_from(preferred).unwrap()),
             )
@@ -805,7 +822,7 @@ fn paid_attack_player_finite_shield_choice_without_crystal_keeps_real_remaining_
                         };
                         first = false;
                         branch = restored(&branch);
-                        engine::step(
+                        engine::issue_and_step_for_test(
                             &mut branch,
                             Action::ChooseEffectOption(u16::try_from(index).unwrap()),
                         )
@@ -1151,7 +1168,7 @@ fn paid_attack_publication_departure_marker_forgeries_and_serialized_unowned_con
                 2=>forged.stack.last_mut().unwrap().targets[0]=Target::Player(actor),
                 _=>{
                     let duplicate=forged.engine.event_history.iter().find(|e|matches!(e,CommittedEvent::DrakusethDamageSourceV76{journal}if matches!(journal.as_ref(),owned::JournalV76::Published{..}))).unwrap().clone();
-                    forged.engine.event_history.push(duplicate);
+                    forged.engine.event_history.push(duplicate).defer_crossing_v1();
                 }
             }
             assert!(owned::validate_state(&forged).is_err());

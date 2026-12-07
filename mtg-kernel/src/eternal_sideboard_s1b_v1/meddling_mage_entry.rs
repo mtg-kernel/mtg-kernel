@@ -6,6 +6,8 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::linked_aura_operation_v1::{GeneralAnswerV36, GeneralChoiceV36, OperationV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -327,6 +329,13 @@ fn cast_receipt_matches(
             if *spell == source.source && *controller == source.controller)
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+thread_local! {
+    // A staged search can discard the receipt along with its preview.
+    pub(crate) static FIRST_PREPARED_CHARGE: std::cell::Cell<Option<(ObjectId, u64, bool)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl MetamorphCopyV1 {
     pub(crate) fn refresh_show_origin(&mut self, state: &GameState) {
         if let Some(origin) = &mut self.show_and_tell {
@@ -408,11 +417,26 @@ impl MetamorphCopyV1 {
                 || self.vial.is_some() && matches!(name, Some("Standstill" | "Aether Vial")))
     }
 
-    pub(crate) fn record_prepared(&mut self, state: &mut GameState) {
+    pub(crate) fn record_prepared(
+        &mut self,
+        state: &mut GameState,
+    ) -> crate::step_bound_v1::ChargeV1 {
+        crate::step_bound_v1::crossed_v1(state)?;
         if self.needs_prepared_receipt() {
             self.prepared_at = Some(state.engine.event_history.len());
-            record(state, JournalV1::NoncastCopyPrepared { copy: self.clone() });
+            let charge =
+                record_metered(state, JournalV1::NoncastCopyPrepared { copy: self.clone() });
+            #[cfg(all(test, feature = "eternal-fixtures"))]
+            if FIRST_PREPARED_CHARGE.get().is_none() {
+                FIRST_PREPARED_CHARGE.set(Some((
+                    self.physical.source,
+                    crate::step_bound_v1::steps_since_decision_v1(state),
+                    charge.is_err(),
+                )));
+            }
+            charge?;
         }
+        Ok(())
     }
 
     fn ability_origin_valid(
@@ -1118,7 +1142,22 @@ pub(crate) fn record(state: &mut GameState, journal: JournalV1) {
         .event_history
         .push(CommittedEvent::MeddlingMageEntryV1 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
+}
+
+/// [`record`] on a step-bound settlement path: the crossing, if this append
+/// is it (or follows it), returns to the caller (`step_bound_v1`).
+pub(crate) fn record_metered(
+    state: &mut GameState,
+    journal: JournalV1,
+) -> Result<(), crate::step_bound_v1::BoundCrossedV1> {
+    crate::step_bound_v1::append_v1(
+        state,
+        CommittedEvent::MeddlingMageEntryV1 {
+            journal: Box::new(journal),
+        },
+    )
 }
 
 /// The paid producer must still be resolving during the noncast entry.
@@ -2027,7 +2066,7 @@ pub(crate) fn note_departing_animate_uses(state: &mut GameState, id: ObjectId, f
 
 #[cfg(feature = "eternal-fixtures")]
 pub(crate) fn note_resolution_effect_discards(state: &mut GameState, history_before: usize) {
-    if state.step == crate::state::Step::Untap {
+    if crate::step_bound_v1::crossed_v1(state).is_err() || state.step == crate::state::Step::Untap {
         return;
     }
     let new_entries: Vec<(PlayerId, usize, ObjectId)> = state
@@ -2708,6 +2747,7 @@ fn validate_same_turn_discard_conservation(state: &GameState) -> Result<(), Stri
                         crate::engine::DiscardResume::None
                             | crate::engine::DiscardResume::FinishAbilityResolution { .. }
                             | crate::engine::DiscardResume::FinishEffectContinuation { .. }
+                            | crate::engine::DiscardResume::FinishResumedSpellDiscard { .. }
                     )
             })
             .map_or(0usize, |p| p.count as usize);
@@ -2762,7 +2802,7 @@ pub(crate) fn commit(
         zone_change_count: source.zone_change_count,
     };
     s1b_state(state).mage_names.push((link, named));
-    record(
+    record_metered(
         state,
         JournalV1::Named {
             operation,
@@ -2772,6 +2812,6 @@ pub(crate) fn commit(
             source,
             named,
         },
-    );
-    Ok(())
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::defer_to_replay)
 }

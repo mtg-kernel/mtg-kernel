@@ -27,6 +27,7 @@ use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{
     AbilitySourceContractV4, GameObject, GameState, ObjectLinkV4, ObjectStateV4, Step, Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -398,13 +399,29 @@ pub(crate) fn put_companion_into_hand(
     player: PlayerId,
     source: ObjectId,
 ) -> Result<(), String> {
+    try_put_companion_into_hand(state, player, source).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+fn try_put_companion_into_hand(
+    state: &mut GameState,
+    player: PlayerId,
+    source: ObjectId,
+) -> Result<(), StopV1> {
+    crossed_v1(state)?;
     if companion_action(state, player) != Some(source) {
-        return Err("the companion special action is not available".to_string());
+        return Err("the companion special action is not available".into());
     }
-    if !crate::engine::pay_effect_mana(player, &[], 3, state) {
-        return Err("the companion's {3} is not payable".to_string());
+    let paid = crate::engine::pay_effect_mana(player, &[], 3, state)?;
+    if !paid {
+        return Err("the companion's {3} is not payable".into());
     }
-    event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Hand));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Hand))?;
     if state.objects.get(source).zone == Zone::Hand {
         // spellbench-public-reveal: hand card revealed by the card rules.
         state.reveal_distinct_hand_card(player.opponent(), player, source)?;
@@ -880,30 +897,36 @@ pub(crate) fn finish_flame_of_anor(
     artifact: Option<u8>,
     creature: Option<u8>,
     spec: TargetSpec,
-) {
+) -> ChargeV1 {
     if let Some(slot) = artifact {
         if legal_object_target(ctx, state, usize::from(slot), spec).is_some() {
-            crate::effect::execute(
+            crate::effect::try_execute_v1(
                 &EffectOp::DestroyObject {
                     object: ObjectRef::Target(slot),
                 },
                 ctx,
                 state,
-            );
+            )?;
         }
     }
     if let Some(slot) = creature {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+            state,
+            "Flame of Anor creature target",
+        );
         if legal_object_target(ctx, state, usize::from(slot), spec).is_some() {
-            crate::effect::execute(
+            crate::effect::try_execute_v1(
                 &EffectOp::DealDamage {
                     target: crate::effect::TargetRef::Target(slot),
                     amount: 5,
                 },
                 ctx,
                 state,
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 /// Flame of Anor: "Choose one. If you control a Wizard as you cast this
@@ -1200,6 +1223,9 @@ pub(crate) fn delayed_triggers(
 /// Frog's "Whenever this creature deals combat damage to a player or
 /// planeswalker, draw a card." and Forth Eorlingas!'s monarch trigger.
 pub(crate) fn note_combat_damage(state: &mut GameState, events: &[CommittedEvent]) {
+    if crossed_v1(state).is_err() {
+        return;
+    }
     let mut frogs: Vec<ObjectId> = Vec::new();
     let mut damaged_players_by: Vec<PlayerId> = Vec::new();
     for event in events {
@@ -1502,7 +1528,7 @@ pub fn needle_name_options(state: &GameState, player: PlayerId) -> Vec<u16> {
 }
 
 /// The Pithing Needle that just entered and has not chosen a name.
-fn needle_needing_name(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn needle_needing_name(state: &GameState) -> Option<ObjectId> {
     let id = crate::card_def::card_id_by_name(PITHING_NEEDLE)?;
     [PlayerId::P0, PlayerId::P1]
         .into_iter()
@@ -1599,35 +1625,44 @@ fn live_ability_source(ctx: &ExecCtx, state: &GameState) -> Option<ObjectId> {
         .then_some(contract.source)
 }
 
-pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) {
+fn exile_creature_and_gain_life(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
+    let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::Creature) else {
+        return Ok(());
+    };
+    let controller = state.objects.get(object).controller;
+    let power = crate::engine::effective_power(state, object);
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile))?;
+    if power > 0 {
+        event::try_propose_and_commit(state, ProposedEvent::life_gain(controller, power))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     match op {
         LurrusOpV1::LookAtTargetHandV1 => {
             let Some(Target::Player(player)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             if player == ctx.controller || !ctx.target_incarnation_matches(0, state) {
-                return;
+                return Ok(());
             }
             for card in state.players[player.index()].hand.clone() {
                 // spellbench-reviewed-look: the card rules let a player look at the other hand.
-                if state
-                    .reveal_distinct_hand_card(ctx.controller, player, card)
-                    .is_err()
-                {
+                // Round 22: a crossing string arrives latched (the guard).
+                if crate::step_bound_v1::is_err_latched_v1(
+                    state.reveal_distinct_hand_card(ctx.controller, player, card),
+                    state,
+                ) {
                     halt(state, ctx.source);
-                    return;
+                    return crossed_v1(state);
                 }
             }
         }
         LurrusOpV1::ExileTargetCreatureGainPowerV1 => {
-            let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::Creature) else {
-                return;
-            };
-            let controller = state.objects.get(object).controller;
-            let power = crate::engine::effective_power(state, object);
-            event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
-            if power > 0 {
-                event::propose_and_commit(state, ProposedEvent::life_gain(controller, power));
+            if let Err(crossed) = exile_creature_and_gain_life(ctx, state) {
+                crossed.settle_at(state, ctx.source);
             }
         }
         LurrusOpV1::FlameOfAnorV1 {
@@ -1640,14 +1675,16 @@ pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) {
             // still legal (608.2b); the others still happen.
             if let Some(player) = draw.and_then(|slot| flame_draw_target(state, ctx, slot, *spec)) {
                 if !crate::eternal_cards_v1::owned_draws_v1::draw_uninterrupted(state, player, 2) {
-                    return;
+                    return crossed_v1(state);
                 }
             }
-            finish_flame_of_anor(state, ctx, *artifact, *creature, *spec);
+            finish_flame_of_anor(state, ctx, *artifact, *creature, *spec)?;
         }
         LurrusOpV1::ForthEorlingasV1 { token_def } => {
+            // A crossing in the tokens ends the program: no monarch watch
+            // follows.
             if ctx.x_value > 0 {
-                crate::effect::execute(
+                crate::effect::try_execute_v1(
                     &EffectOp::CreateTokensDynamic {
                         token_def: *token_def,
                         controller: PlayerRef::Controller,
@@ -1656,7 +1693,7 @@ pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     },
                     ctx,
                     state,
-                );
+                )?;
             }
             let source = AbilitySourceContractV4::capture(state, ctx.source);
             let watch = MonarchWatchV1 {
@@ -1669,10 +1706,10 @@ pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         LurrusOpV1::ManaDrainV1 => {
             let Some(Target::Object(spell)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             if !ctx.target_incarnation_matches(0, state) {
-                return;
+                return Ok(());
             }
             let Some(item) = state
                 .stack
@@ -1682,12 +1719,14 @@ pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 })
                 .cloned()
             else {
-                return;
+                return Ok(());
             };
             let amount = crate::engine::stack_spell_mana_value(state, &item);
-            if crate::engine::counter_stack_item_by_id(state, item.v4.stack_item_id).is_err() {
+            let countered = crate::engine::counter_stack_item_by_id(state, item.v4.stack_item_id);
+            crossed_v1(state)?;
+            if countered.is_err() {
                 halt(state, ctx.source);
-                return;
+                return Ok(());
             }
             let source = AbilitySourceContractV4::capture(state, ctx.source);
             lurrus_state(state).mana_drains.push(ManaDrainV1 {
@@ -1710,7 +1749,7 @@ pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) {
         LurrusOpV1::ConvergeExileTargetV1 => {
             let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::NonlandPermanent)
             else {
-                return;
+                return Ok(());
             };
             let colors = colors_spent(state, ctx.source);
             if crate::engine::object_mana_value(state, object) <= u16::from(colors) {
@@ -1719,14 +1758,14 @@ pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         LurrusOpV1::GrantFlashbackV1 => {
             let Some(Target::Object(card)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             let live = state.objects.get(card);
             if !ctx.target_incarnation_matches(0, state)
                 || live.zone != Zone::Graveyard
                 || live.owner != ctx.controller
             {
-                return;
+                return Ok(());
             }
             let grant = TurnGrantV1 {
                 card: live_link(state, card),
@@ -1740,7 +1779,7 @@ pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         LurrusOpV1::SourceGainsFlyingV1 => {
             let Some(source) = live_ability_source(ctx, state) else {
-                return;
+                return Ok(());
             };
             let binding = crate::effect::EffectObjectBinding {
                 object: source,
@@ -1759,4 +1798,5 @@ pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) {
         ),
         LurrusOpV1::BecomeMonarchV1 => crate::effect::execute(&EffectOp::BecomeMonarch, ctx, state),
     }
+    crossed_v1(state)
 }

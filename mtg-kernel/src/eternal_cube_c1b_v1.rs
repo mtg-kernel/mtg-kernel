@@ -20,6 +20,7 @@ use crate::eternal_cards_v1::EternalOpV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{GameState, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -433,6 +434,13 @@ fn slot_legal(ctx: &ExecCtx, state: &GameState, slot: u8, mask: u8) -> bool {
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C1bOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+pub(crate) fn try_execute(op: &C1bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
         C1bOpV1::HymnV1 => discard_at_random(ctx, state, 2),
         C1bOpV1::MindTwistV1 => discard_at_random(ctx, state, usize::from(ctx.x_value)),
@@ -464,10 +472,11 @@ pub(crate) fn execute(op: &C1bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 crate::effect::execute(&drain, ctx, state);
             }
         }
-        C1bOpV1::PestInfestationV1 => pest_infestation_resolves(ctx, state),
+        C1bOpV1::PestInfestationV1 => return pest_infestation_resolves(ctx, state),
         // Choices run in `drive`; the plain executor never reaches them.
         C1bOpV1::ChainSmogV1 | C1bOpV1::BrutalityRevealV1 { .. } => halt(state, ctx.source),
     }
+    crossed_v1(state)
 }
 
 /// The target player discards `count` cards at random, all at once (701.8).
@@ -501,7 +510,7 @@ fn discard_at_random(ctx: &ExecCtx, state: &mut GameState, count: usize) {
 /// the announced incarnations and still legal are destroyed as one batch,
 /// then twice X Pest tokens are created whether or not anything was
 /// destroyed.
-fn pest_infestation_resolves(ctx: &ExecCtx, state: &mut GameState) {
+fn pest_infestation_resolves(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let spec = TargetSpec::StandardV1(StandardTargetV1::C1bV1(
         targets::C1bTargetV1::ArtifactsAndEnchantmentsV1,
     ));
@@ -526,18 +535,21 @@ fn pest_infestation_resolves(ctx: &ExecCtx, state: &mut GameState) {
         }
     }
     let destroyed = crate::effect::without_regenerated_v1(state, victims);
+    crossed_v1(state)?;
     if !destroyed.is_empty() {
-        crate::event::propose_and_commit_batch(
+        crate::event::try_propose_and_commit_batch(
             state,
             destroyed
                 .into_iter()
                 .map(|object| crate::event::ProposedEvent::zone_change(object, Zone::Graveyard))
                 .collect(),
-        );
+        )?;
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Pest Infestation token setup");
     let Some(token_def) = crate::card_def::card_id_by_name(PEST_TOKEN) else {
         halt(state, ctx.source);
-        return;
+        return Ok(());
     };
     for _ in 0..ctx.x_value.saturating_mul(2) {
         crate::effect::execute(
@@ -548,7 +560,9 @@ fn pest_infestation_resolves(ctx: &ExecCtx, state: &mut GameState) {
             ctx,
             state,
         );
+        crossed_v1(state)?;
     }
+    Ok(())
 }
 
 /// Offers `kind` to `player` over `candidates`.
@@ -656,6 +670,12 @@ pub(crate) fn drive(
             if !hand.is_empty() {
                 crate::engine::commit_discarded_cards(state, &hand);
             }
+            // A crossing discard ends the spell: no copy offer (its target
+            // scan and frame clone) follows it. `e3::drive` settles the
+            // crossing with this spell.
+            if crossed_v1(state).is_err() {
+                return Ok(false);
+            }
             Ok(offer_chain_copy(state, continuation, player, path))
         }
         C1bOpV1::BrutalityRevealV1 { slot, mask } => {
@@ -700,7 +720,10 @@ pub(crate) fn drive(
             Ok(true)
         }
         _ => {
-            execute(op, &continuation.ctx, state);
+            try_execute(op, &continuation.ctx, state).map_err(|crossed| {
+                crossed.settle_at(state, continuation.ctx.source);
+                crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+            })?;
             Ok(false)
         }
     }
@@ -724,6 +747,10 @@ pub(crate) fn finish_selection(
                 .filter(|&card| state.objects.get(card).zone == Zone::Hand)
                 .collect::<Vec<_>>();
             crate::engine::commit_discarded_cards(state, &cards);
+            // As in `drive`; `e3::finish_selection` settles the crossing.
+            if crossed_v1(state).is_err() {
+                return Ok(false);
+            }
             Ok(offer_chain_copy(
                 state,
                 continuation,
@@ -735,13 +762,16 @@ pub(crate) fn finish_selection(
             let Some(&Target::Player(target)) = selected.first() else {
                 return Ok(false);
             };
+            // A crossing is latched in `state` by the copy's transaction
+            // (round 21).
             crate::engine::copy_resolving_spell_for_v1(
                 state,
                 continuation.ctx.source,
                 choice.player,
                 Target::Player(target),
                 TargetSpec::AnyPlayer,
-            )?;
+            )
+            .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
             Ok(false)
         }
         C1bChoiceV1::BrutalityDiscardV1 => {

@@ -5,6 +5,8 @@ use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::state::{GameState, StackItem, StackItemKind, StackTargetContractV4, Target, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 pub fn recipe() -> EffectOp {
@@ -227,7 +229,8 @@ pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), Stri
         .event_history
         .push(CommittedEvent::ZulAshurPublishedV1 {
             publication: Box::new(publication),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn acquire(state: &GameState, item: &StackItem) -> Result<Option<OwnerV1>, String> {
@@ -329,7 +332,8 @@ pub(crate) fn record_removal_input(
         .event_history
         .push(CommittedEvent::ZulAshurRemovalInputV1 {
             input: Box::new(input),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn remove_owned(
@@ -382,7 +386,8 @@ pub(crate) fn remove_owned(
         .event_history
         .push(CommittedEvent::ZulAshurRemovedV1 {
             removal: Box::new(removal),
-        });
+        })
+        .defer_crossing_v1();
     if outcome == OutcomeV1::Resolved {
         let installation = InstallationV1 {
             index: index(state)?,
@@ -397,7 +402,8 @@ pub(crate) fn remove_owned(
             .event_history
             .push(CommittedEvent::ZulAshurInstalledV1 {
                 installation: Box::new(installation),
-            });
+            })
+            .defer_crossing_v1();
     }
     Ok(())
 }
@@ -455,10 +461,16 @@ pub(crate) fn note_cleanup(state: &mut GameState) -> Result<(), String> {
             index: at,
             turn: state.turn_key_v1(),
             active_player: state.active_player,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Zul Ashur expiry scan");
     let active: Vec<_> = installations(state)
         .filter(|i| expiry_count(state, i.index) == 0)
         .map(|i| i.index)
@@ -485,14 +497,18 @@ pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
         installations: active.clone(),
     };
     let at = cleanup.index;
-    state
+    if state
         .engine
         .event_history
         .push(CommittedEvent::ZulAshurCleanupV1 {
             cleanup: Box::new(cleanup),
-        });
+        })
+        .is_err()
+    {
+        return Ok(());
+    }
     for installation in active {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::ZulAshurExpiredV1 {
@@ -500,7 +516,11 @@ pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
                     installation,
                     cleanup: at,
                 },
-            });
+            })
+            .is_err()
+        {
+            return Ok(());
+        }
     }
     Ok(())
 }

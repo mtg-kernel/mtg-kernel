@@ -282,7 +282,8 @@ mod fdn {
             assert!(!offered.contains(&Target::Object(land)));
             let mut replay = restored(&state);
             for current in [&mut state, &mut replay] {
-                step(current, Action::ChooseTarget(Target::Object(walkers[0]))).unwrap();
+                issue_and_step_for_test(current, Action::ChooseTarget(Target::Object(walkers[0])))
+                    .unwrap();
                 drain(&mut surface(), current, None);
             }
             assert_eq!(state.state_hash(), replay.state_hash());
@@ -389,7 +390,11 @@ mod fdn {
                     let (_, offered) = announce_bolt(&mut surface, &mut state, actor);
                     assert!(!offered.contains(&Target::Object(ajani)));
                     let before = serde_json::to_vec(&state).unwrap();
-                    assert!(step(&mut state, Action::ChooseTarget(Target::Object(ajani))).is_err());
+                    assert!(issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseTarget(Target::Object(ajani))
+                    )
+                    .is_err());
                     assert_eq!(before, serde_json::to_vec(&state).unwrap());
                     apply(
                         &mut surface,

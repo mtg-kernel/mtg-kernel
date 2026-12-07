@@ -59,7 +59,7 @@ fn next(state: &mut GameState) -> Decision {
 }
 fn pass(state: &mut GameState) {
     assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
-    engine::step(state, Action::Pass).unwrap();
+    crate::issue_v1::step(state, Action::Pass).unwrap();
 }
 fn priority(state: &mut GameState, actor: PlayerId) {
     for _ in 0..4 {
@@ -74,7 +74,7 @@ fn cast(state: &mut GameState, actor: PlayerId, card: ObjectId) {
     state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 20;
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 20;
     priority(state, actor);
-    engine::step(state, Action::CastSpell(card)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(card)).unwrap();
     pass(state);
     pass(state);
     assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
@@ -84,11 +84,11 @@ fn cast_witness(state: &mut GameState, actor: PlayerId, host: ObjectId) -> Objec
     let aura = put(state, actor, "Witness Protection", Zone::Hand);
     state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 20;
     priority(state, actor);
-    engine::step(state, Action::CastSpell(aura)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(aura)).unwrap();
     assert!(
         matches!(next(state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(host)))
     );
-    engine::step(state, Action::ChooseTarget(Target::Object(host))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(host))).unwrap();
     for _ in 0..16 {
         let boundary = next(state);
         if state.objects.get(aura).zone == Zone::Battlefield {
@@ -96,7 +96,7 @@ fn cast_witness(state: &mut GameState, actor: PlayerId, host: ObjectId) -> Objec
         }
         // Guttersnipe's real cast trigger resolves before this Aura.
         assert!(matches!(boundary, Decision::CastSpellOrPass { .. }));
-        engine::step(state, Action::Pass).unwrap();
+        crate::issue_v1::step(state, Action::Pass).unwrap();
     }
     panic!("Witness did not resolve before the queued Raid ability");
 }
@@ -106,7 +106,7 @@ fn restored(state: &GameState) -> GameState {
 fn main2_after_declaration(state: &mut GameState, actor: PlayerId, nonempty: bool) {
     let attacker = put(state, actor, "Guttersnipe", Zone::Battlefield);
     state.step = Step::DeclareAttackers;
-    engine::step(
+    crate::issue_v1::step(
         state,
         Action::DeclareAttackers(if nonempty { vec![attacker] } else { vec![] }),
     )
@@ -118,9 +118,9 @@ fn main2_after_declaration(state: &mut GameState, actor: PlayerId, nonempty: boo
             {
                 return
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::DeclareBlockers { .. } => {
-                engine::step(state, Action::DeclareBlockers(vec![])).unwrap()
+                crate::issue_v1::step(state, Action::DeclareBlockers(vec![])).unwrap()
             }
             d => panic!("unexpected combat decision {d:?}"),
         }

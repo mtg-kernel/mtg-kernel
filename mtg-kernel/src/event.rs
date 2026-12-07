@@ -15,6 +15,9 @@ use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::mana::ManaColor;
 use crate::state::{GameState, PaidCostRefV4, StackItemKind, Target, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1, StopV1};
 use serde::{Deserialize, Serialize};
 
 pub type ReplacementId = u32;
@@ -2735,7 +2738,8 @@ pub(crate) fn publish_niv_mizzet_visionary_trigger_v1(
             stack_item_id,
             observer,
             damage_history_index,
-        });
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn resolve_niv_mizzet_visionary_draw_count_v1(
@@ -2930,7 +2934,8 @@ pub(crate) fn log_plus_one_counters_added(
     player: PlayerId,
     count: i32,
 ) {
-    log_plus_one_counters_added_with_input_v48(state, object, player, count, None);
+    log_plus_one_counters_added_with_input_v48(state, object, player, count, None)
+        .defer_crossing_v1();
 }
 fn log_plus_one_counters_added_with_input_v48(
     state: &mut GameState,
@@ -2938,9 +2943,10 @@ fn log_plus_one_counters_added_with_input_v48(
     player: PlayerId,
     count: i32,
     input: Option<u64>,
-) {
+) -> ChargeV1 {
+    crossed_v1(state)?;
     if count <= 0 || !cfg!(feature = "limited-fdn-fixtures") {
-        return;
+        return Ok(());
     }
     let committed = CommittedEvent::PlusOneCountersAdded {
         object,
@@ -2950,20 +2956,40 @@ fn log_plus_one_counters_added_with_input_v48(
         replacement_input_v48: crate::doubling_season_v48::CounterInputRefV48(input),
     };
     state.engine.event_log.push(committed.clone());
-    state.engine.event_history.push(committed.clone());
+    state.engine.event_history.push(committed.clone())?;
     crate::wildwood_scourge_v1::capture_counter_event(state, &committed);
+    crossed_v1(state)
 }
 
-/// Exact checked placement, shared by counter doubling and ordinary effects.
+/// Native adapter for callers that leave a latched crossing to their boundary.
+/// Callers that continue the effect use `try_add_plus_one_counters`.
 pub(crate) fn add_plus_one_counters(
     state: &mut GameState,
     object: ObjectId,
     player: PlayerId,
     count: i32,
 ) -> Result<(), String> {
+    match try_add_plus_one_counters(state, object, player, count) {
+        Ok(()) => Ok(()),
+        Err(StopV1::Refused(error)) => Err(error),
+        Err(StopV1::Crossed(crossed)) => {
+            Err(crossed).defer_crossing_v1();
+            Ok(())
+        }
+    }
+}
+
+/// Exact checked placement, with the crossing distinct from a placement error.
+pub(crate) fn try_add_plus_one_counters(
+    state: &mut GameState,
+    object: ObjectId,
+    player: PlayerId,
+    count: i32,
+) -> Result<(), StopV1> {
+    crossed_v1(state)?;
     let live = state.objects.get(object);
     if live.zone != Zone::Battlefield || count < 0 {
-        return Err("invalid +1/+1 counter placement".to_string());
+        return Err("invalid +1/+1 counter placement".into());
     }
     let original = count;
     let replacement =
@@ -2992,7 +3018,7 @@ pub(crate) fn add_plus_one_counters(
     } else {
         None
     };
-    let input_index = replacement_input.map(|mut input| {
+    let input_index = if let Some(mut input) = replacement_input {
         input.index = state.engine.event_history.len() as u64;
         let at = input.index;
         state
@@ -3000,12 +3026,14 @@ pub(crate) fn add_plus_one_counters(
             .event_history
             .push(CommittedEvent::PlusCounterInputV48 {
                 input: Box::new(input),
-            });
-        at
-    });
+            })?;
+        Some(at)
+    } else {
+        None
+    };
     state.objects.get_mut(object).counters.plus1_plus1 = total;
     let counter_event = state.engine.event_history.len() as u64;
-    log_plus_one_counters_added_with_input_v48(state, object, player, count, input_index);
+    log_plus_one_counters_added_with_input_v48(state, object, player, count, input_index)?;
     if let Some(input) = input_index {
         let index = state.engine.event_history.len() as u64;
         state
@@ -3023,7 +3051,7 @@ pub(crate) fn add_plus_one_counters(
                     after: total,
                     counter_event,
                 }),
-            });
+            })?;
     }
     Ok(())
 }
@@ -3034,6 +3062,7 @@ pub(crate) fn add_soul_counter_to_ability_source_v1(
     state: &mut GameState,
     ctx: &crate::effect::ExecCtx,
 ) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let source = ctx
         .ability_source_contract
         .ok_or("soul placement lacks original source")?;
@@ -3077,11 +3106,15 @@ pub(crate) fn add_soul_counter_to_ability_source_v1(
         .event_history
         .push(CommittedEvent::SoulCounterInputV1 {
             input: Box::new(input),
-        });
+        })
+        .map_err(BoundCrossedV1::into_native_v1)?;
     state.objects.get_mut(source.source).counters.soul = after;
     state.engine.event_log.push(event.clone());
-    state.engine.event_history.push(event);
-    Ok(())
+    state
+        .engine
+        .event_history
+        .push(event)
+        .map_err(BoundCrossedV1::into_native_v1)
 }
 
 /// Runs the replace/prevent pass to a fixed point: repeatedly finds an
@@ -3437,13 +3470,15 @@ pub(crate) fn replacement_apply(
             ReplacementEffectKind::PreventNextDamage { remaining, .. },
             ProposedEvent::Damage(mut d),
         ) => {
-            if crate::effect::crystal_prevention_v1::shield_operation(state, repl, d.amount)
-                .is_err()
+            if let Err(stop) =
+                crate::effect::crystal_prevention_v1::shield_operation(state, repl, d.amount)
             {
-                state.engine.halted = Some((
-                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                    d.source,
-                ));
+                if stop.into_crossing_v1().is_ok() {
+                    state.engine.halted = Some((
+                        crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                        d.source,
+                    ));
+                }
                 return None;
             }
             let prevented = (*remaining).min(d.amount);
@@ -3553,6 +3588,9 @@ pub(crate) fn install_exile_if_dies(
     source: crate::state::AbilitySourceContractV4,
     target: crate::state::StackTargetContractV4,
 ) {
+    if crossed_v1(state).is_err() {
+        return;
+    }
     let Some(id) = state.engine.next_replacement_id.checked_add(1) else {
         state.engine.halted = Some((
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
@@ -3575,7 +3613,9 @@ pub(crate) fn install_exile_if_dies(
     };
     state.engine.next_replacement_id = id;
     state.engine.event_log.push(marker.clone());
-    state.engine.event_history.push(marker);
+    if state.engine.event_history.push(marker).is_err() {
+        return;
+    }
     state.engine.active_replacements.push(replacement);
 }
 
@@ -3788,7 +3828,10 @@ pub(crate) fn expire_exile_if_dies_replacements(state: &mut GameState) -> Result
     }
     let cleanup_index =
         u32::try_from(state.engine.event_history.len()).map_err(|_| expired[0].source)?;
-    state
+    // One receipt per expired replacement. A crossing at any of them ends
+    // the expiration there: no further receipt and no removal; the caller
+    // reads the same latch and stops.
+    if state
         .engine
         .event_history
         .push(CommittedEvent::ExileIfDiesReplacementCleanupV1 {
@@ -3796,17 +3839,26 @@ pub(crate) fn expire_exile_if_dies_replacements(state: &mut GameState) -> Result
             installations: expired.clone(),
             turn: state.turn_key_v1(),
             active_player: state.active_player,
-        });
-    for replacement in expired {
-        state
-            .engine
-            .event_history
-            .push(CommittedEvent::ExileIfDiesReplacementExpiredV1 {
+        })
+        .is_err()
+    {
+        return Ok(());
+    }
+    let (turn, active_player) = (state.turn_key_v1(), state.active_player);
+    if state
+        .engine
+        .event_history
+        .try_extend(expired.into_iter().map(|replacement| {
+            CommittedEvent::ExileIfDiesReplacementExpiredV1 {
                 replacement,
-                turn: state.turn_key_v1(),
-                active_player: state.active_player,
+                turn,
+                active_player,
                 cleanup_index,
-            });
+            }
+        }))
+        .is_err()
+    {
+        return Ok(());
     }
     state.engine.active_replacements.retain(|r| {
         !matches!(
@@ -3944,8 +3996,26 @@ fn preflight_wide_life_v59(state: &mut GameState, event: &ProposedEvent) -> bool
     true
 }
 
+#[cfg_attr(test, track_caller)]
 pub fn propose_and_commit(state: &mut GameState, event: ProposedEvent) {
+    #[cfg(test)]
+    let _caller = crate::step_bound_v1::late_charges_v1::enter(std::panic::Location::caller());
+    try_propose_and_commit(state, event).defer_crossing_v1();
+}
+
+/// [`propose_and_commit`] with the interval's crossing signal: a crossing in
+/// the commit ends it before the commit tail (no donor scan, no Hallow life)
+/// and returns to the caller, which stops.
+#[cfg_attr(test, track_caller)]
+pub(crate) fn try_propose_and_commit(
+    state: &mut GameState,
+    event: ProposedEvent,
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
+    #[cfg(test)]
+    let _caller = crate::step_bound_v1::late_charges_v1::enter(std::panic::Location::caller());
     propose_event(state, event, false);
+    crate::step_bound_v1::crossed_v1(state)?;
     // A committed event can change the graveyard top a Shapeshifter reads.
     let _ = crate::full_text_v1::donor_refusal_at(
         state,
@@ -3953,7 +4023,8 @@ pub fn propose_and_commit(state: &mut GameState, event: ProposedEvent) {
     );
     // Hallow's life for the damage this event's shield prevented (wave Pf1c).
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_pauper_pf1c_v1::gain_hallow_life(state);
+    crate::eternal_pauper_pf1c_v1::gain_hallow_life(state)?;
+    crate::step_bound_v1::crossed_v1(state)
 }
 
 fn propose_event(state: &mut GameState, mut event: ProposedEvent, individual_draw: bool) {
@@ -4012,20 +4083,30 @@ fn propose_event_without_linked_aura(
         ));
         return;
     }
-    if !individual_draw {
+    if cfg!(feature = "eternal-fixtures") && !individual_draw {
         if let ProposedEvent::Draw(draw) = &event {
             let player = draw.player;
-            let extra = draw_instruction_extra(state, player, 1);
-            if extra != 0 {
-                propose_and_commit_inner(state, event);
-                for _ in 0..extra {
-                    if !draw_instruction_continues(state, player) {
-                        break;
-                    }
-                    propose_and_commit_inner(state, ProposedEvent::draw(player));
+            // Freeze the sources before the first draw changes the hand size.
+            let sources: Vec<_> = crate::eternal_legacy_e5b_v1::riddler_draw_sources(
+                state,
+                player,
+                state.players[player.index()].hand.len(),
+            )
+            .take((u32::MAX - 1) as usize)
+            .collect();
+            propose_and_commit_inner(state, event);
+            for source in sources {
+                if !draw_instruction_continues(state, player) {
+                    break;
                 }
-                return;
+                crate::step_bound_v1::with_processing_object_v1(state, source, |state| {
+                    propose_and_commit_inner(state, ProposedEvent::draw(player));
+                });
+                if crate::engine::stop_crossed_at_v1(state, source) {
+                    return;
+                }
             }
+            return;
         }
     }
     propose_and_commit_inner(state, event);
@@ -4059,21 +4140,31 @@ pub(crate) fn draw_instruction_extra_at_hand_size(
 }
 
 pub(crate) fn draw_instruction_continues(state: &GameState, player: PlayerId) -> bool {
-    state.engine.halted.is_none()
-        && !crate::eternal_cards_v1::owned_draws_v1::draw_won_game(state, player)
+    !crate::step_bound_v1::work_exceeded_v1(state)
+        && (!cfg!(feature = "eternal-fixtures")
+            || (state.engine.halted.is_none()
+                && !crate::eternal_cards_v1::owned_draws_v1::draw_won_game(state, player)))
 }
 
 pub(crate) fn propose_draw_attempt(state: &mut GameState, player: PlayerId) {
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "draw proposal dispatch");
     propose_event(state, ProposedEvent::draw(player), true);
 }
 
 /// An uninterrupted draw instruction. Owners that can suspend freeze the
 /// adjusted total instead and call `propose_draw_attempt` for each attempt.
 pub(crate) fn draw_instruction(state: &mut GameState, player: PlayerId, count: u32) -> bool {
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return false;
+    }
     let count = count + draw_instruction_extra(state, player, count);
     for _ in 0..count {
         propose_draw_attempt(state, player);
-        if cfg!(feature = "eternal-fixtures") && !draw_instruction_continues(state, player) {
+        if !draw_instruction_continues(state, player) {
             return false;
         }
     }
@@ -4124,6 +4215,7 @@ pub(crate) fn propose_and_commit_twinflame_fiery_equipment_owned(
         state,
         ProposedEvent::zone_change(*equipment, crate::state::Zone::Exile),
     );
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if state.engine.halted.is_some() {
         return Err("Fiery actual equipment exile halted".into());
     }
@@ -4194,10 +4286,12 @@ pub(crate) fn commit_twinflame_ordered_scalar(
     let at = u32::try_from(state.engine.event_history.len())
         .map_err(|_| "ordered damage index overflow")?;
     commit_crystal_owned_damage(state, proposed);
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let gain_at = if let Some((player, amount)) = gain {
         let index = u32::try_from(state.engine.event_history.len())
             .map_err(|_| "ordered gain index overflow")?;
         commit(state, ProposedEvent::life_gain(player, amount));
+        crate::step_bound_v1::crossed_native_v1(state)?;
         Some(index)
     } else {
         None
@@ -4259,7 +4353,8 @@ fn prepare_commit_crystal_damage(
             .event_history
             .push(CommittedEvent::TwinflameDamagePreparationV38 {
                 preparation: Box::new(preparation),
-            });
+            })
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     // Full prevention commutes to the exact zero result, even when an
     // unchosen multiplier-first intermediate exceeds the damage representation.
@@ -4269,6 +4364,7 @@ fn prepare_commit_crystal_damage(
     } else {
         apply_replacements_inner(state, ProposedEvent::Damage(damage))
     };
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if state.engine.halted.is_some() {
         return Err("Crystal damage preparation halted".into());
     }
@@ -4288,6 +4384,7 @@ fn prepare_commit_crystal_damage(
         let at = u32::try_from(state.engine.event_history.len())
             .map_err(|_| "Crystal damage history exceeds u32")?;
         commit_crystal_owned_damage(state, final_event);
+        crate::step_bound_v1::crossed_native_v1(state)?;
         if !matches!(
             state.engine.event_history.get(at as usize),
             Some(CommittedEvent::Damage { .. })
@@ -4297,6 +4394,7 @@ fn prepare_commit_crystal_damage(
         damage_history = Some(at);
         if let Some((player, amount)) = gain {
             commit(state, ProposedEvent::life_gain(player, amount));
+            crate::step_bound_v1::crossed_native_v1(state)?;
         }
     }
     let at = u32::try_from(state.engine.event_history.len())
@@ -4316,7 +4414,8 @@ fn prepare_commit_crystal_damage(
                 output,
                 damage_history,
             }),
-        });
+        })
+        .map_err(BoundCrossedV1::into_native_v1)?;
     Ok(at)
 }
 pub(crate) fn propose_and_commit_crystal_discard_draw_owned(
@@ -4369,7 +4468,7 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
     if matches!(&event, ProposedEvent::Damage(damage)
         if crate::eternal_pauper_pf1c_v1::needs_redirect_batch(state, damage))
     {
-        batch_without_linked_aura_v1(state, vec![event]);
+        batch_without_linked_aura_v1(state, vec![event]).defer_crossing_v1();
         return;
     }
     // Hullbreacher: an opponent's draw (other than the first of their draw
@@ -4379,10 +4478,13 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
         if crate::eternal_cube_c6c_v1::prevents_draw(state, draw.player) {
             return;
         }
-        if let Some(owner) =
+        if let Some((source, owner)) =
             crate::eternal_sideboard_s1c_v1::statics::hullbreacher_replaces_draw(state, draw.player)
         {
-            crate::eternal_sideboard_s1c_v1::statics::create_treasure(state, owner);
+            crate::step_bound_v1::with_processing_object_v1(state, source, |state| {
+                crate::eternal_sideboard_s1c_v1::statics::create_treasure(state, owner);
+            });
+            crate::engine::stop_crossed_at_v1(state, source);
             return;
         }
     }
@@ -4393,14 +4495,18 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
                 || (cfg!(feature = "eternal-fixtures")
                     && crate::eternal_cube_c9c_v1::token_doubler_count(state, t.controller) > 0)
     ) {
-        batch_without_linked_aura_v1(state, vec![event]);
+        batch_without_linked_aura_v1(state, vec![event]).defer_crossing_v1();
         return;
     }
     if needs_final_zone_pt_plan_v1(state, std::slice::from_ref(&event)) {
         // Replace on a private proposal scene. A refused final PT must not
         // consume a prevention shield or publish its bookkeeping either.
         let mut replaced = state.clone();
-        let Some(final_event) = apply_replacements(&mut replaced, event) else {
+        let final_event = apply_replacements(&mut replaced, event);
+        if crate::step_bound_v1::carry_staged_work_v1(state, &mut replaced) {
+            return;
+        }
+        let Some(final_event) = final_event else {
             if let Some((_, source)) = replaced.engine.halted {
                 halt_zone_pt_v1(state, source);
             } else {
@@ -4422,10 +4528,14 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
             halt_zone_pt_v1(state, ObjectId(0));
             return;
         }
-        match crate::linked_aura_operation_v1::prepare_entry_colors(
+        let colors = crate::linked_aura_operation_v1::prepare_entry_colors(
             &mut replaced,
             std::slice::from_ref(&final_event),
-        ) {
+        );
+        if crate::step_bound_v1::carry_staged_work_v1(state, &mut replaced) {
+            return;
+        }
+        match colors {
             Ok(true) => {}
             Ok(false) => {
                 *state = replaced;
@@ -4437,7 +4547,7 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
             }
         }
         let input = crate::doubling_season_v48::entry_input(&replaced, &final_event);
-        let plan = match FinalZonePtPlanV1::capture(
+        let previewed = FinalZonePtPlanV1::capture(
             &replaced,
             std::slice::from_ref(&final_event),
             None,
@@ -4445,7 +4555,16 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
             std::slice::from_ref(&input),
             &[],
             &[],
-        ) {
+        );
+        // The discarded preview's work counts; a crossing there ends the commit.
+        replaced
+            .engine
+            .event_history
+            .set_step_budget_v1(previewed.meter);
+        if crate::step_bound_v1::carry_staged_work_v1(state, &mut replaced) {
+            return;
+        }
+        let plan = match previewed.plan {
             Ok(plan) => plan,
             Err(source) => {
                 halt_zone_pt_v1(state, source);
@@ -4465,7 +4584,7 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
             None,
             None,
         );
-        if state.engine.halted.is_none() {
+        if state.engine.halted.is_none() && crate::step_bound_v1::crossed_v1(state).is_ok() {
             if let Some((player, amount)) = lifelink_gain {
                 commit(state, ProposedEvent::life_gain(player, amount));
             }
@@ -4475,6 +4594,10 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
     if let Some(final_event) = apply_replacements(state, event) {
         let lifelink_gain = lifelink_gain_for(state, &final_event);
         commit(state, final_event);
+        // A crossing commit gains no lifelink life after it.
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return;
+        }
         if let Some((player, amount)) = lifelink_gain {
             commit(state, ProposedEvent::life_gain(player, amount));
         }
@@ -4575,7 +4698,8 @@ pub(crate) fn propose_and_commit_gorehorn_owned(
                 active,
                 prevention_overridden,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(index)
 }
 
@@ -4594,7 +4718,15 @@ fn preflight_historical_damage_v1(state: &mut GameState, event: &ProposedEvent) 
 
 /// Applies the (possibly rewritten) proposal to `GameState` and appends the
 /// resulting `CommittedEvent` to the event log for this resolution.
+#[cfg_attr(test, track_caller)]
 pub fn commit(state: &mut GameState, event: ProposedEvent) {
+    if crossed_v1(state).is_err() {
+        return;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "native commit dispatch");
+    #[cfg(test)]
+    let _caller = crate::step_bound_v1::late_charges_v1::enter(std::panic::Location::caller());
     if refuse_unowned_donated_damage(state, &event) {
         return;
     }
@@ -4795,6 +4927,9 @@ fn commit_with_entry_batch_and_source_color(
     mut progenitus_completions: Option<&mut Vec<crate::progenitus_v1::CompletionV1>>,
     mut blightsteel_shuffles: Option<&mut Vec<(PlayerId, ObjectId)>>,
 ) {
+    if crossed_v1(state).is_err() {
+        return;
+    }
     if !preflight_wide_life_v59(state, &event) {
         return;
     }
@@ -4914,8 +5049,12 @@ fn commit_with_entry_batch_and_source_color(
         }
     }
 
-    match crate::linked_aura_operation_v1::prepare_entry_colors(state, std::slice::from_ref(&event))
-    {
+    let colors =
+        crate::linked_aura_operation_v1::prepare_entry_colors(state, std::slice::from_ref(&event));
+    if crossed_v1(state).is_err() {
+        return;
+    }
+    match colors {
         Ok(true) => {}
         Ok(false) => return,
         Err(_) => {
@@ -4948,10 +5087,14 @@ fn commit_with_entry_batch_and_source_color(
     {
         let plan = progenitus_plan.expect("private same-library plan");
         let input = plan.record_input(state);
+        // The input receipt may be the crossing: the plan is not finished.
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return;
+        }
         if let Some(queue) = progenitus_completions.as_mut() {
             queue.push(crate::progenitus_v1::CompletionV1::new(plan, input, None));
-        } else if let Err(source) = plan.finish(state, input, None) {
-            halt_zone_pt_v1(state, source);
+        } else if let Err(error) = plan.finish(state, input, None) {
+            finish_progenitus_error(state, error).defer_crossing_v1();
         }
         return;
     }
@@ -5049,7 +5192,7 @@ fn commit_with_entry_batch_and_source_color(
     let local_zone_plan = if zone_plan.is_none()
         && needs_final_zone_pt_plan_v1(state, std::slice::from_ref(&event))
     {
-        match FinalZonePtPlanV1::capture(
+        let previewed = FinalZonePtPlanV1::capture(
             state,
             std::slice::from_ref(&event),
             authority_batch
@@ -5059,7 +5202,16 @@ fn commit_with_entry_batch_and_source_color(
             std::slice::from_ref(&counter_input),
             &[],
             &[],
-        ) {
+        );
+        // The discarded preview's work counts; a crossing there ends the commit.
+        state
+            .engine
+            .event_history
+            .set_step_budget_v1(previewed.meter);
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return;
+        }
+        match previewed.plan {
             Ok(plan) => Some(plan),
             Err(source) => {
                 halt_zone_pt_v1(state, source);
@@ -5189,6 +5341,10 @@ fn commit_with_entry_batch_and_source_color(
         ProposedEvent::Damage(damage) => {
             crate::eternal_premodern_p2c_v1::nishoba_damage_source(state, damage.source)
         }
+        _ => None,
+    };
+    let combat_source = match &event {
+        ProposedEvent::Damage(damage) if damage.is_combat => Some(damage.source),
         _ => None,
     };
     // A Damage endpoint is attributable to its indexed public object before
@@ -5362,8 +5518,12 @@ fn commit_with_entry_batch_and_source_color(
         matches!(&committed, CommittedEvent::ZoneChange { object, from, to, .. }
             if *object == snapshot.source.source && *from == snapshot.source.zone && to != from)
     }) {
-        crate::controlled_creature_grants_v1::log_departure_color(state, snapshot);
+        if crate::controlled_creature_grants_v1::log_departure_color(state, snapshot).is_err() {
+            return;
+        }
     }
+    #[cfg(feature = "eternal-fixtures")]
+    let decision_log_index = state.engine.event_log.len();
     state.engine.event_log.push(committed.clone());
     let committed_death = matches!(
         committed,
@@ -5380,7 +5540,9 @@ fn commit_with_entry_batch_and_source_color(
             if *object == copy.physical.source && *from == copy.physical.zone)
     });
     if let Some(copy) = metamorph_mage_copy.as_mut() {
-        copy.record_prepared(state);
+        if copy.record_prepared(state).is_err() {
+            return;
+        }
     }
     let entry_history_index = state.engine.event_history.len();
     if let CommittedEvent::Damage { source, target, .. } = &committed {
@@ -5410,9 +5572,23 @@ fn commit_with_entry_batch_and_source_color(
             .observation_journal
             .record_visibility_v2(entry_history_index, *object, mask);
     }
-    state.engine.event_history.push(committed);
+    // The commit's own receipt may be the crossing; so may any observer's
+    // below. Each step stops the tail at the first crossing (no further
+    // observer, receipt, linked return or counter): the commit returns and
+    // its caller stops at the same latch (`step_bound_v1`).
+    if let Err(crossed) = state.engine.event_history.push(committed) {
+        if let Some(source) = combat_source {
+            crossed.settle_at(state, source);
+        }
+        return;
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::note_committed_entry_choice_v1(state, decision_log_index);
     if let Some(departure) = linked_exile_departure {
         departure.record(state, entry_history_index);
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if let Some(departure) = curie_departure {
         crate::eternal_legacy_e7a_v1::curie::record_departure(
@@ -5421,6 +5597,9 @@ fn commit_with_entry_batch_and_source_color(
             departure,
         );
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if let Some(departure) = minsc_departure {
         crate::eternal_vintage_e7b_v1::minsc::record_departure(
             state,
@@ -5428,8 +5607,14 @@ fn commit_with_entry_batch_and_source_color(
             departure,
         );
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if let Some(departure) = full_text_departure {
         crate::full_text_v1::record_departure(state, entry_history_index, departure);
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if let Some(copy) = metamorph_mage_copy {
         let physical = copy.physical.source;
@@ -5447,8 +5632,14 @@ fn commit_with_entry_batch_and_source_color(
             return;
         }
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_sideboard_s1d_v1::statics::circle_spell_entered(state, entry_history_index);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     #[cfg(feature = "eternal-fixtures")]
     if let Some(source) = nishoba_source.filter(|source| {
         matches!(state.engine.event_history.get(entry_history_index),
@@ -5460,7 +5651,10 @@ fn commit_with_entry_batch_and_source_color(
             damage_history_index: entry_history_index as u64,
         };
         state.engine.event_log.push(receipt.clone());
-        state.engine.event_history.push(receipt);
+        state.engine.event_history.push(receipt).defer_crossing_v1();
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if let Some(operation) = harvester_operation {
         if operation.record(state, entry_history_index).is_err() {
@@ -5471,6 +5665,9 @@ fn commit_with_entry_batch_and_source_color(
             return;
         }
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if let Some((id, original)) = fiend_move {
         crate::fiend_artisan_receipts_v1::observe_arrival_visibility(
             state,
@@ -5479,6 +5676,9 @@ fn commit_with_entry_batch_and_source_color(
             entry_history_index,
         );
         crate::fiend_artisan_receipts_v1::record_move(state, id, original, entry_history_index);
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if let Some((parent, original)) = etali_move {
         crate::etali_primal_storm_receipts_v1::observe_exile_visibility(
@@ -5494,6 +5694,9 @@ fn commit_with_entry_batch_and_source_color(
             entry_history_index,
         );
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if let Some((cause, original)) = curator_move {
         if crate::curator_receipts_v1::record_move(state, cause, original, entry_history_index)
             .is_err()
@@ -5505,6 +5708,9 @@ fn commit_with_entry_batch_and_source_color(
             return;
         }
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if let Some(operation) = lathril_operation {
         if operation.record(state, entry_history_index).is_err() {
             state.engine.halted = Some((
@@ -5514,7 +5720,13 @@ fn commit_with_entry_batch_and_source_color(
             return;
         }
     }
+    if crossed_v1(state).is_err() {
+        return;
+    }
     record_copied_token_entry_v1(state, entry_history_index);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if let Err(source) =
         crate::full_text_v1::record_entry_trigger(state, entry_history_index, donated_entries)
     {
@@ -5524,7 +5736,13 @@ fn commit_with_entry_batch_and_source_color(
         ));
         return;
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     crate::effect::curator_v1::record_entry(state, entry_history_index);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if !tutelage_observers.is_empty()
         && matches!(
             state.engine.event_history.get(entry_history_index),
@@ -5539,7 +5757,10 @@ fn commit_with_entry_batch_and_source_color(
             observers: tutelage_observers,
         };
         state.engine.event_log.push(receipt.clone());
-        state.engine.event_history.push(receipt);
+        state.engine.event_history.push(receipt).defer_crossing_v1();
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if let Some(source) = niv_source_departure {
         if let Ok(departure_history_index) = u64::try_from(entry_history_index) {
@@ -5555,9 +5776,12 @@ fn commit_with_entry_batch_and_source_color(
                     source,
                     departure_history_index,
                 };
-                state.engine.event_history.push(receipt);
+                state.engine.event_history.push(receipt).defer_crossing_v1();
             }
         }
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if let Some((owner, original)) = edict_departure {
         if crate::edict_receipts_v1::record_move(state, owner, original, entry_history_index)
@@ -5569,6 +5793,9 @@ fn commit_with_entry_batch_and_source_color(
             ));
             return;
         }
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if !niv_mizzet_damage_captures.is_empty() {
         let damage_history_index = state.engine.event_history.len() - 1;
@@ -5610,8 +5837,13 @@ fn commit_with_entry_batch_and_source_color(
                 damage_history_index,
             };
             state.engine.event_log.push(receipt.clone());
-            state.engine.event_history.push(receipt);
+            if state.engine.event_history.push(receipt).is_err() {
+                return;
+            }
         }
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if let Some((source, Target::Player(player), amount)) = lathril_source {
         let receipt = CommittedEvent::LathrilCombatDamageV1 {
@@ -5621,10 +5853,16 @@ fn commit_with_entry_batch_and_source_color(
             amount,
         };
         state.engine.event_log.push(receipt.clone());
-        state.engine.event_history.push(receipt);
+        state.engine.event_history.push(receipt).defer_crossing_v1();
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if let Some(wave) = greatwurm_single {
-        if wave.finish(state, greatwurm_history_start).is_err() {
+        if let Err(stop) = wave.finish(state, greatwurm_history_start) {
+            if stop.into_crossing_v1().is_err() {
+                return;
+            }
             state.engine.halted = Some((
                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                 ObjectId(0),
@@ -5632,14 +5870,23 @@ fn commit_with_entry_batch_and_source_color(
             return;
         }
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if let Some(wave) = kaito_single {
-        if wave.finish(state, entry_history_index).is_err() {
+        if let Err(stop) = wave.finish(state, entry_history_index) {
+            if stop.into_crossing_v1().is_err() {
+                return;
+            }
             state.engine.halted = Some((
                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                 ObjectId(0),
             ));
             return;
         }
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if let Some((source, card_def, zone_change_count, power)) = alesha_power_departure {
         if zone_change_count
@@ -5655,8 +5902,11 @@ fn commit_with_entry_batch_and_source_color(
                 power,
             };
             state.engine.event_log.push(receipt.clone());
-            state.engine.event_history.push(receipt);
+            state.engine.event_history.push(receipt).defer_crossing_v1();
         }
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if let Some(object) = entry_counter_object {
         if crate::linked_aura_operation_v1::commit_entry_color(
@@ -5690,13 +5940,28 @@ fn commit_with_entry_batch_and_source_color(
             return;
         }
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     crate::banishing_light_v1::record_entry(state, entry_history_index);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     crate::life_loss_turn_v1::capture_committed_loss_at(state, entry_history_index);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if let Some(batch) = wide_conqueror {
         batch.finish(state);
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if let Some(batch) = conqueror_single {
         batch.finish(state);
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if committed_death {
         for mut capture in death_captures {
@@ -5715,18 +5980,38 @@ fn commit_with_entry_batch_and_source_color(
                 return;
             }
             state.engine.event_log.push(capture.clone());
-            state.engine.event_history.push(capture);
+            // A capture's receipt that crosses ends the loop: no later
+            // capture is bound or appended (the crossing stays latched for
+            // the boundary).
+            if state.engine.event_history.push(capture).is_err() {
+                return;
+            }
         }
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     crate::effect::harvester_v1::record_entry(state, entry_history_index);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     crate::effect::harvester_v1::record_graveyard_entry(state, entry_history_index);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if let Some(source) = single_graveyard_entry {
         crate::soul_shackled_zombie_v1::record_entry(state, source, entry_history_index);
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if let Some(capture) = crate::raid_entry_v1::record_entry(state, entry_history_index) {
-        if !defer_raid_entry {
-            crate::raid_entry_custody_v1::capture_entry(state, capture);
+        if !defer_raid_entry && crossed_v1(state).is_ok() {
+            crate::raid_entry_custody_v1::capture_entry(state, capture).defer_crossing_v1();
         }
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if let Some(batch) = garruk_batch.as_mut() {
         batch.record(state, entry_history_index)
@@ -5734,16 +6019,29 @@ fn commit_with_entry_batch_and_source_color(
         crate::garruks_uprising_v1::record_single_entry(state, entry_history_index)
     }
 
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if let Some(batch) = arahbo_batch.as_mut() {
         batch.record(state, entry_history_index);
     } else {
         crate::arahbo_v1::record_single_entry(state, entry_history_index);
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     crate::eternal_cube_c6c_v1::capture_single_entry(state, entry_history_index, defer_raid_entry);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if let Some(batch) = authority_batch.as_mut() {
         batch.record(entry_history_index);
     } else {
-        crate::authority_of_the_consuls_v1::record_entry(state, entry_history_index);
+        crate::authority_of_the_consuls_v1::record_entry(state, entry_history_index)
+            .defer_crossing_v1();
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if crate::effect::source_token_copy_v1::record_departure(
         state,
@@ -5756,6 +6054,9 @@ fn commit_with_entry_batch_and_source_color(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ObjectId(0),
         ));
+        return;
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
         return;
     }
     if crate::effect::chandra_flameshaper_v1::record_departure(
@@ -5771,19 +6072,31 @@ fn commit_with_entry_batch_and_source_color(
         ));
         return;
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if let Some(object) = left_battlefield {
         crate::standard_legends_v1::return_lagrella_exiles(
             state,
             object,
             state.objects.get(object).zone_change_count - 1,
         );
+        if crossed_v1(state).is_err() {
+            return;
+        }
         if !state.engine.linked_exile_records.is_empty() {
             let left_zone_change_count = state.objects.get(object).zone_change_count - 1;
-            crate::effect::return_cards_exiled_until_source_leaves(
+            // A crossing in the linked return ends this commit's tail: no
+            // further observer, receipt or return runs after it.
+            if crate::effect::return_cards_exiled_until_source_leaves(
                 state,
                 object,
                 left_zone_change_count,
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
         }
         // Cloak and Dagger, Entwined's exile until it leaves (eternal wave
         // E8a).
@@ -5797,10 +6110,19 @@ fn commit_with_entry_batch_and_source_color(
             );
         }
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     crate::life_gain_turn_v1::capture_committed_gain(state);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     // The predecessor first-gain hook consumes the actual last LifeGain.
     // Panda uses its original index and can then append its own markers.
     crate::fiendish_panda_v1::record_gain(state, entry_history_index);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if let Some(object) = entry_counter_object {
         if !season_entry_active {
             crate::standard_cards_v1::initialize_entry_counters(
@@ -5813,6 +6135,9 @@ fn commit_with_entry_batch_and_source_color(
         let count = live.counters.plus1_plus1;
         let controller = live.controller;
         log_plus_one_counters_added(state, object, controller, count);
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if let Some(source) = saga_source {
         if season_entry_active {
@@ -5829,13 +6154,19 @@ fn commit_with_entry_batch_and_source_color(
                 .lore
                 .min(i16::try_from(chapters).unwrap_or(i16::MAX));
             for chapter in 1..=count {
-                log_saga_chapter(state, source, chapter as u8);
+                // A crossing chapter marker ends the entry here.
+                if log_saga_chapter(state, source, chapter as u8).is_err() {
+                    return;
+                }
             }
         } else if crate::trigger::saga_has_chapter_abilities(state, source) {
             // 715.3a: the entry counter is the Saga's own ability, which a
             // Saga that enters without its abilities does not have.
             add_lore_counters(state, source, 1).expect("new Saga counters fit");
         }
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if let Some(plan) = progenitus_plan {
         let input = progenitus_input.expect("private Progenitus input");
@@ -5845,9 +6176,12 @@ fn commit_with_entry_batch_and_source_color(
                 input,
                 Some(entry_history_index),
             ));
-        } else if let Err(source) = plan.finish(state, input, Some(entry_history_index)) {
-            halt_zone_pt_v1(state, source);
+        } else if let Err(error) = plan.finish(state, input, Some(entry_history_index)) {
+            finish_progenitus_error(state, error).defer_crossing_v1();
         }
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
     }
     if let Some((owner, source, false)) = blightsteel_shuffle {
         if let Some(queue) = blightsteel_shuffles.as_mut() {
@@ -5881,6 +6215,12 @@ fn initialize_materialized_entry_v1(
         return Err(object);
     }
     Ok(())
+}
+
+/// A PT plan and the interval's meter after its discarded scene's work.
+struct PreviewedPtPlanV1 {
+    plan: Result<FinalZonePtPlanV1, ObjectId>,
+    meter: crate::event_history_v1::StepBudgetV1,
 }
 
 /// A fresh, private numeric scene plan. It contains no executable permission and
@@ -6051,6 +6391,36 @@ impl FinalZonePtPlanV1 {
             crate::effect::EffectObjectBinding,
         )],
         checkpoint_triggers: &[crate::trigger::PendingTrigger],
+    ) -> PreviewedPtPlanV1 {
+        let mut meter = original.engine.event_history.step_budget_v1();
+        let plan = Self::capture_metered(
+            original,
+            events,
+            authority_observers,
+            characteristics,
+            counter_inputs,
+            attachments,
+            checkpoint_triggers,
+            &mut meter,
+        );
+        PreviewedPtPlanV1 { plan, meter }
+    }
+
+    /// The discarded scene's work is written to `meter` on every outcome,
+    /// and a crossing in it ends the preview at once (`step_bound_v1`).
+    #[allow(clippy::too_many_arguments)]
+    fn capture_metered(
+        original: &GameState,
+        events: &[ProposedEvent],
+        authority_observers: Option<&[crate::state::AbilitySourceContractV4]>,
+        characteristics: Option<(ObjectId, crate::garruks_uprising_v1::EntryCharacteristicsV1)>,
+        counter_inputs: &[Option<crate::doubling_season_v48::ReplacementInputV48>],
+        attachments: &[(
+            crate::effect::EffectObjectBinding,
+            crate::effect::EffectObjectBinding,
+        )],
+        checkpoint_triggers: &[crate::trigger::PendingTrigger],
+        meter: &mut crate::event_history_v1::StepBudgetV1,
     ) -> Result<Self, ObjectId> {
         if events.len() != counter_inputs.len() {
             return Err(ObjectId(0));
@@ -6089,7 +6459,41 @@ impl FinalZonePtPlanV1 {
         // its private bookkeeping never escapes this discarded scene. All
         // members exist before the one layer-7 query.
         let mut scene = original.clone();
+        let result = Self::materialize_scene_v1(
+            &mut scene,
+            original,
+            events,
+            authority_observers,
+            characteristics,
+            counter_inputs,
+            attachments,
+            &plan,
+        );
+        *meter = scene.engine.event_history.step_budget_v1();
+        result.map(|()| plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_scene_v1(
+        scene: &mut GameState,
+        original: &GameState,
+        events: &[ProposedEvent],
+        authority_observers: Option<&[crate::state::AbilitySourceContractV4]>,
+        characteristics: Option<(ObjectId, crate::garruks_uprising_v1::EntryCharacteristicsV1)>,
+        counter_inputs: &[Option<crate::doubling_season_v48::ReplacementInputV48>],
+        attachments: &[(
+            crate::effect::EffectObjectBinding,
+            crate::effect::EffectObjectBinding,
+        )],
+        plan: &Self,
+    ) -> Result<(), ObjectId> {
+        // A crossing in the scene ends the preview: its caller carries the
+        // scene's meter and stops.
+        let crossed = |scene: &GameState| crate::step_bound_v1::work_exceeded_v1(scene);
         for (event, input) in events.iter().zip(counter_inputs) {
+            if crossed(scene) {
+                return Err(ObjectId(0));
+            }
             if matches!(event,ProposedEvent::ZoneChange(z)if z.to_zone==Zone::Library && original.objects.get(z.object).zone==Zone::Library && crate::progenitus_v1::definition(original.objects.get(z.object).card_def))
             {
                 continue;
@@ -6097,7 +6501,7 @@ impl FinalZonePtPlanV1 {
             let mut entry = characteristics;
             let metamorph_mage_copy = match event {
                 ProposedEvent::ZoneChange(change) if change.to_zone == Zone::Battlefield => {
-                    crate::linked_aura_operation_v1::metamorph_mage_copy(&scene, change.object)
+                    crate::linked_aura_operation_v1::metamorph_mage_copy(scene, change.object)
                 }
                 _ => None,
             };
@@ -6107,7 +6511,7 @@ impl FinalZonePtPlanV1 {
                     .as_ref()
                     .is_some_and(|input| !input.seasons.is_empty());
             let Some(materialized) = materialize_event_v1(
-                &mut scene,
+                scene,
                 event.clone(),
                 NativeMaterializationInputV1 {
                     authority_observers,
@@ -6115,7 +6519,7 @@ impl FinalZonePtPlanV1 {
                     counter_input: input,
                     season_entry_active: season,
                     token_input_index: None,
-                    mode: NativeMaterializationV1::FinalScene(&plan),
+                    mode: NativeMaterializationV1::FinalScene(plan),
                     abilities_removed_before: None,
                 },
             ) else {
@@ -6137,37 +6541,41 @@ impl FinalZonePtPlanV1 {
                 _ => None,
             };
             if let Some(object) = entrant {
-                initialize_materialized_entry_v1(&mut scene, event, object, input)?;
+                initialize_materialized_entry_v1(scene, event, object, input)?;
                 // Native static boosts authenticate the actual chosen entry
                 // against its real materialized row. Reuse the existing private
                 // constructor in this discarded scene; do not approximate that
                 // boost by merely writing v4.chosen_color.
                 let mut metamorph_mage_copy = metamorph_mage_copy;
                 if let Some(copy) = metamorph_mage_copy.as_mut() {
-                    copy.record_prepared(&mut scene);
+                    copy.record_prepared(scene).map_err(|_| object)?;
                 }
                 let entry_index = scene.engine.event_history.len();
-                scene
+                if scene
                     .engine
                     .event_history
-                    .push(materialized.committed.clone());
+                    .push(materialized.committed.clone())
+                    .is_err()
+                {
+                    return Err(ObjectId(0));
+                }
                 if let Some(copy) = metamorph_mage_copy {
                     crate::eternal_sideboard_s1b_v1::meddling_mage_entry::record_metamorph_copy(
-                        &mut scene,
+                        scene,
                         copy,
                         entry_index,
                     )
                     .map_err(|_| object)?;
                 }
                 crate::linked_aura_operation_v1::commit_entry_color(
-                    &mut scene,
+                    scene,
                     event,
                     object,
                     entry_index,
                 )
                 .and_then(|_| {
                     crate::linked_aura_operation_v1::commit_kinship_entry(
-                        &mut scene,
+                        scene,
                         event,
                         object,
                         entry_index,
@@ -6175,21 +6583,27 @@ impl FinalZonePtPlanV1 {
                 })
                 .and_then(|_| {
                     crate::linked_aura_operation_v1::commit_mage_entry(
-                        &mut scene,
+                        scene,
                         event,
                         object,
                         entry_index,
                     )
                 })
                 .map_err(|_| object)?;
+                if crossed(scene) {
+                    return Err(ObjectId(0));
+                }
                 if !season {
                     crate::standard_cards_v1::initialize_entry_counters(
-                        &mut scene,
+                        scene,
                         object,
                         input.as_ref(),
                     );
                 }
             }
+        }
+        if crossed(scene) {
+            return Err(ObjectId(0));
         }
         for &(aura, host) in attachments {
             if scene.objects.get(aura.object).zone == Zone::Battlefield {
@@ -6202,6 +6616,12 @@ impl FinalZonePtPlanV1 {
                         host.expected_zone_change_count,
                     )
                     .map_err(|_| aura.object)?;
+                // An attachment receipt that crossed (attach_object_exact
+                // returns Ok at the latch) ends the preview: no later
+                // attachment and no lifelink scan of the batch.
+                if crossed(scene) {
+                    return Err(ObjectId(0));
+                }
             }
         }
         // Lifelink is simultaneous with the damage. The exact source/controller
@@ -6212,13 +6632,12 @@ impl FinalZonePtPlanV1 {
                 .checked_add(amount)
                 .ok_or(ObjectId(0))?;
             #[cfg(feature = "standard-magezero-fixtures")]
-            crate::standard_cards_v1::record_life(&mut scene, player, amount, 0);
+            crate::standard_cards_v1::record_life(scene, player, amount, 0);
         }
         if let Some((_, source)) = scene.engine.halted {
             return Err(source);
         }
-        crate::engine::validate_battlefield_pt(&scene)?;
-        Ok(plan)
+        crate::engine::validate_battlefield_pt(scene)
     }
 }
 fn batch_lifelink_gains_v1(
@@ -6280,8 +6699,10 @@ fn direct_zone_scene_events_v1(state: &GameState, events: &[ProposedEvent]) -> V
         })
         .collect()
 }
+/// The PT plan of a direct batch. The preview's discarded work is carried
+/// to `state` on every outcome; callers check the crossing first.
 fn direct_zone_pt_plan_v1(
-    state: &GameState,
+    state: &mut GameState,
     events: &[ProposedEvent],
     checkpoint_triggers: &[crate::trigger::PendingTrigger],
 ) -> Result<Option<FinalZonePtPlanV1>, ObjectId> {
@@ -6298,7 +6719,7 @@ fn direct_zone_pt_plan_v1(
         .iter()
         .map(|event| crate::doubling_season_v48::entry_input(state, event))
         .collect::<Vec<_>>();
-    FinalZonePtPlanV1::capture(
+    let previewed = FinalZonePtPlanV1::capture(
         state,
         &final_events,
         None,
@@ -6306,8 +6727,25 @@ fn direct_zone_pt_plan_v1(
         &inputs,
         &[],
         checkpoint_triggers,
-    )
-    .map(Some)
+    );
+    state
+        .engine
+        .event_history
+        .set_step_budget_v1(previewed.meter);
+    previewed.plan.map(Some)
+}
+
+fn finish_progenitus_error(
+    state: &mut GameState,
+    error: crate::progenitus_v1::FinishErrorV1,
+) -> ChargeV1 {
+    match error {
+        crate::progenitus_v1::FinishErrorV1::Invalid(source) => {
+            halt_zone_pt_v1(state, source);
+            Ok(())
+        }
+        crate::progenitus_v1::FinishErrorV1::Crossed(crossed) => Err(crossed),
+    }
 }
 
 fn halt_zone_pt_v1(state: &mut GameState, source: ObjectId) {
@@ -6632,7 +7070,11 @@ fn materialize_event_v1(
                         face_index: state.objects.get(z.object).v4.face_index,
                     };
                     state.engine.event_log.push(marker.clone());
-                    state.engine.event_history.push(marker);
+                    // A departure marker may be the crossing: the move is not
+                    // materialized and its commit stops (`step_bound_v1`).
+                    if state.engine.event_history.push(marker).is_err() {
+                        return None;
+                    }
                 }
                 if from == Zone::Battlefield {
                     let live = state.objects.get(z.object);
@@ -6647,7 +7089,9 @@ fn materialize_event_v1(
                             face_index: live.v4.face_index,
                         };
                         state.engine.event_log.push(marker.clone());
-                        state.engine.event_history.push(marker);
+                        if state.engine.event_history.push(marker).is_err() {
+                            return None;
+                        }
                     }
                 }
                 if from == Zone::Battlefield {
@@ -6662,43 +7106,42 @@ fn materialize_event_v1(
                         #[cfg(feature = "standard-magezero-fixtures")]
                         crate::standard_statics_v1::record_creature_stats_lki(state, z.object);
                     }
-                    if departure_power.is_some() {
-                        crate::ashroot_animist_v1::before_departure_with_power(
-                            state,
-                            z.object,
-                            departure_power,
-                        );
-                    } else {
-                        crate::ashroot_animist_v1::before_departure(state, z.object);
-                    }
-                    if departure_pt.is_some() {
-                        crate::source_power_activation_v1::before_departure_with_pt(
-                            state,
-                            z.object,
-                            departure_pt,
-                        );
-                    } else {
-                        crate::source_power_activation_v1::before_departure(state, z.object);
-                    }
-                    crate::gorehorn_damage_v1::before_departure(state, z.object);
-                    crate::drakuseth_damage_source_v76::before_departure(state, z.object);
-                    crate::equipment_damage_source_v4::before_departure(state, z.object);
+                    crate::ashroot_animist_v1::before_departure_with_power(
+                        state,
+                        z.object,
+                        departure_power,
+                    )
+                    .ok()?;
+                    crate::source_power_activation_v1::before_departure_with_pt(
+                        state,
+                        z.object,
+                        departure_pt,
+                    )
+                    .ok()?;
+                    crate::gorehorn_damage_v1::before_departure(state, z.object).ok()?;
+                    crate::drakuseth_damage_source_v76::before_departure(state, z.object).ok()?;
+                    crate::equipment_damage_source_v4::before_departure(state, z.object).ok()?;
                     if z.to_zone != Zone::Battlefield {
                         crate::source_power_activation_v1::bombardment::before_departure(
                             state, z.object,
-                        );
+                        )
+                        .ok()?;
                     }
                 }
                 #[cfg(feature = "standard-magezero-fixtures")]
-                if departure_power.is_some() {
+                let departure = if departure_power.is_some() {
                     crate::standard_keywords_v1::before_zone_change_with_power(
                         state,
                         z.object,
                         z.to_zone,
                         departure_power,
-                    );
+                    )
                 } else {
-                    crate::standard_keywords_v1::before_zone_change(state, z.object, z.to_zone);
+                    crate::standard_keywords_v1::before_zone_change(state, z.object, z.to_zone)
+                };
+                #[cfg(feature = "standard-magezero-fixtures")]
+                if departure.is_err() {
+                    return None;
                 }
                 if from == Zone::Battlefield
                     && abilities_removed_before.unwrap_or_else(|| {
@@ -6712,7 +7155,9 @@ fn materialize_event_v1(
                         zone_change_count: state.objects.get(z.object).zone_change_count,
                     };
                     state.engine.event_log.push(marker.clone());
-                    state.engine.event_history.push(marker);
+                    if state.engine.event_history.push(marker).is_err() {
+                        return None;
+                    }
                 }
                 #[cfg(feature = "eternal-fixtures")]
                 if from == Zone::Battlefield {
@@ -7382,86 +7827,125 @@ fn pre_apply_batch_zone_replacements_v1(state: &mut GameState, events: &mut [Pro
     let _ = (state, events);
 }
 
+#[cfg_attr(test, track_caller)]
 pub fn propose_and_commit_batch(state: &mut GameState, events: Vec<ProposedEvent>) {
-    propose_and_commit_batch_unaudited(state, events);
-    finish_batch_audit(state);
+    #[cfg(test)]
+    let _caller = crate::step_bound_v1::late_charges_v1::enter(std::panic::Location::caller());
+    try_propose_and_commit_batch(state, events).defer_crossing_v1();
+}
+
+/// [`propose_and_commit_batch`] with the interval's crossing signal: a
+/// crossing ends the batch before its audit tail and returns to the caller.
+#[cfg_attr(test, track_caller)]
+pub(crate) fn try_propose_and_commit_batch(
+    state: &mut GameState,
+    mut events: Vec<ProposedEvent>,
+) -> ChargeV1 {
+    crossed_v1(state)?;
+    #[cfg(test)]
+    let _caller = crate::step_bound_v1::late_charges_v1::enter(std::panic::Location::caller());
+    let prepared = crate::linked_aura_operation_v1::prepare_copy_batch(state, &mut events);
+    crossed_v1(state)?;
+    if prepared {
+        commit_prepared_batch_unaudited(state, events)?;
+    }
+    finish_batch_audit(state)
 }
 
 /// Simultaneous batch that also sacrifices `sacrificed` (e.g., Goblin Welder).
 /// Runs the pre-batch copy hook before emitting `CommittedEvent::Sacrificed`
 /// so a suspended copy menu never snapshots a premature sacrifice marker.
+#[cfg_attr(test, track_caller)]
 pub fn propose_and_commit_sacrifice_batch(
     state: &mut GameState,
     sacrificed: ObjectId,
-    mut events: Vec<ProposedEvent>,
+    events: Vec<ProposedEvent>,
 ) {
-    if !crate::linked_aura_operation_v1::prepare_copy_batch(state, &mut events) {
-        return;
+    #[cfg(test)]
+    let _caller = crate::step_bound_v1::late_charges_v1::enter(std::panic::Location::caller());
+    if let Err(crossed) = try_propose_and_commit_sacrifice_batch(state, sacrificed, events) {
+        crossed.settle(state);
     }
-    log_sacrifice(state, sacrificed);
-    commit_prepared_batch_unaudited(state, events);
-    finish_batch_audit(state);
 }
 
-fn finish_batch_audit(state: &mut GameState) {
+pub(crate) fn try_propose_and_commit_sacrifice_batch(
+    state: &mut GameState,
+    sacrificed: ObjectId,
+    mut events: Vec<ProposedEvent>,
+) -> ChargeV1 {
+    crossed_v1(state)?;
+    let prepared = crate::linked_aura_operation_v1::prepare_copy_batch(state, &mut events);
+    crossed_v1(state)?;
+    if !prepared {
+        return Ok(());
+    }
+    log_sacrifice_owned(state, sacrificed, None)?;
+    commit_prepared_batch_unaudited(state, events)?;
+    finish_batch_audit(state)
+}
+
+fn finish_batch_audit(state: &mut GameState) -> ChargeV1 {
     // Audited after the batch, once an owner order has selected its final
     // graveyard top (the check defers while the order is still open).
     let _ = crate::full_text_v1::donor_refusal_at(
         state,
         crate::full_text_v1::DonorCheckSiteV1::BatchTail,
     );
+    crossed_v1(state)?;
     // Hallow's life for the damage the batch's shields prevented (wave Pf1c).
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_pauper_pf1c_v1::gain_hallow_life(state);
+    crate::eternal_pauper_pf1c_v1::gain_hallow_life(state)?;
+    crossed_v1(state)
 }
 
-fn propose_and_commit_batch_unaudited(state: &mut GameState, mut events: Vec<ProposedEvent>) {
-    if !crate::linked_aura_operation_v1::prepare_copy_batch(state, &mut events) {
-        return;
-    }
-    commit_prepared_batch_unaudited(state, events);
-}
-
-fn commit_prepared_batch_unaudited(state: &mut GameState, mut events: Vec<ProposedEvent>) {
+fn commit_prepared_batch_unaudited(
+    state: &mut GameState,
+    mut events: Vec<ProposedEvent>,
+) -> ChargeV1 {
     events.retain(|event| !crate::linked_aura_operation_v1::kept_in_graveyard(state, event));
     if events
         .iter()
         .any(|event| refuse_unowned_donated_damage(state, event))
     {
-        return;
+        return Ok(());
     }
     if crate::graveyard_order_v1::owns_operation(state) {
         crate::graveyard_order_v1::effect_batch(state, events);
-        return;
+        return crossed_v1(state);
     }
     if !preflight_wide_batch_v59(state, &events) {
-        return;
+        return Ok(());
     }
 
     if let Err(source) = crate::progenitus_v1::preview(state, &events) {
         halt_zone_pt_v1(state, source);
-        return;
+        return Ok(());
     }
     if events.iter().any(unsupported_partial_token_v1) {
         state.engine.halted = Some((
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ObjectId(0),
         ));
-        return;
+        return Ok(());
     }
-    if crate::linked_aura_operation_v1::needs_event_owner(state)
-        && crate::linked_aura_operation_v1::event(
+    if crate::linked_aura_operation_v1::needs_event_owner(state) {
+        let handled = crate::linked_aura_operation_v1::event(
             state,
             crate::linked_aura_operation_v1::OperationV1::Batch(events.clone()),
-        )
-    {
-        return;
+        );
+        crossed_v1(state)?;
+        if handled {
+            return Ok(());
+        }
     }
-    batch_without_linked_aura_v1(state, events);
+    batch_without_linked_aura_v1(state, events)
 }
 
-pub(crate) fn batch_without_linked_aura_v1(state: &mut GameState, events: Vec<ProposedEvent>) {
-    batch_with_linked_aura_attachments_v1(state, events, Vec::new());
+pub(crate) fn batch_without_linked_aura_v1(
+    state: &mut GameState,
+    events: Vec<ProposedEvent>,
+) -> ChargeV1 {
+    batch_with_linked_aura_attachments_v1(state, events, Vec::new())
 }
 
 /// Already authenticated untargeted attachment choices belong to this entry
@@ -7473,7 +7957,7 @@ pub(crate) fn batch_with_linked_aura_attachments_v1(
         crate::effect::EffectObjectBinding,
         crate::effect::EffectObjectBinding,
     )>,
-) {
+) -> ChargeV1 {
     batch_with_aura_token_hosts_v1(
         state,
         events,
@@ -7485,7 +7969,7 @@ pub(crate) fn batch_with_linked_aura_attachments_v1(
         None,
         None,
         None,
-    );
+    )
 }
 
 /// The bound copy continuation supplies one untargeted host per actual expanded
@@ -7495,7 +7979,7 @@ pub(crate) fn batch_with_copied_aura_hosts_v1(
     state: &mut GameState,
     event: ProposedEvent,
     hosts: Vec<crate::state::ObjectLinkV4>,
-) {
+) -> ChargeV1 {
     batch_with_aura_token_hosts_v1(
         state,
         vec![event],
@@ -7507,7 +7991,7 @@ pub(crate) fn batch_with_copied_aura_hosts_v1(
         None,
         None,
         None,
-    );
+    )
 }
 /// Consumes one private genuine finishing permit. It cannot be reconstructed
 /// from serialized frames or reused for a second batch.
@@ -7530,7 +8014,8 @@ pub(crate) fn commit_goblin_excess_tokens_owned(
         None,
         None,
         None,
-    );
+    )
+    .map_err(BoundCrossedV1::into_native_v1)?;
     if state.engine.halted.is_some() {
         return Err("excess token batch halted".into());
     }
@@ -7552,9 +8037,10 @@ fn batch_with_aura_token_hosts_v1(
     liliana_permit: Option<&crate::effect::liliana_dreadhorde_v1::TokenPermitV1<'_, '_>>,
     chandra_copy_permit: Option<&crate::effect::chandra_flameshaper_v1::CopyPermitV74<'_, '_>>,
     kaito_permit: Option<&crate::effect::kaito_cunning_v75::TokenPermitV75<'_, '_>>,
-) {
+) -> ChargeV1 {
+    crossed_v1(state)?;
     if !preflight_wide_batch_v59(state, &events) {
-        return;
+        return Ok(());
     }
     if events.iter().any(unsupported_partial_token_v1)
         && kykar_permit.is_none_or(|p| !p.allows(state, &events))
@@ -7567,14 +8053,14 @@ fn batch_with_aura_token_hosts_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ObjectId(0),
         ));
-        return;
+        return Ok(());
     }
     if excess_permit.is_some_and(|permit| !permit.allows(state, &events)) {
         state.engine.halted = Some((
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ObjectId(0),
         ));
-        return;
+        return Ok(());
     }
     let (mut events, token_requests) =
         match crate::doubling_season_v48::expand_tokens(state, events) {
@@ -7584,7 +8070,7 @@ fn batch_with_aura_token_hosts_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ObjectId(0),
                 ));
-                return;
+                return Ok(());
             }
         };
     if let Some(hosts) = aura_hosts {
@@ -7598,7 +8084,7 @@ fn batch_with_aura_token_hosts_v1(
                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                 ObjectId(0),
             ));
-            return;
+            return Ok(());
         }
         for (event, host) in events.iter_mut().zip(hosts) {
             let ProposedEvent::CreateToken(token) = event else {
@@ -7615,7 +8101,7 @@ fn batch_with_aura_token_hosts_v1(
                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                 ObjectId(0),
             ));
-            return;
+            return Ok(());
         }
     };
     if crate::doubling_season_v48::preflight_entry_roster(state, &events).is_err()
@@ -7625,7 +8111,7 @@ fn batch_with_aura_token_hosts_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ObjectId(0),
         ));
-        return;
+        return Ok(());
     }
     let token_input =
         match crate::doubling_season_v48::TokenInputV48::capture(state, &token_requests) {
@@ -7635,7 +8121,7 @@ fn batch_with_aura_token_hosts_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ObjectId(0),
                 ));
-                return;
+                return Ok(());
             }
         };
     // Validate the entire replacement roster before any shield or packet mutates.
@@ -7651,7 +8137,7 @@ fn batch_with_aura_token_hosts_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             source,
         ));
-        return;
+        return Ok(());
     }
     let garruk_batch = crate::garruks_uprising_v1::EntryBatchV1::capture();
     let arahbo_batch = crate::arahbo_v1::EntryBatchV1::capture();
@@ -7661,7 +8147,7 @@ fn batch_with_aura_token_hosts_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             crate::ids::ObjectId(0),
         ));
-        return;
+        return Ok(());
     }
     if let Some(source) = events.iter().find_map(|e| match e {
         ProposedEvent::Damage(d)
@@ -7675,117 +8161,96 @@ fn batch_with_aura_token_hosts_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             source,
         ));
-        return;
+        return Ok(());
     }
-    // Hallow-covered and ordinary portions are still one simultaneous damage
-    // batch. Keep Nishoba's once-per-batch receipt across both phases. A closure
-    // makes every early return, including a cloned-world yield/failure, pass
-    // through the matching close on the currently installed world.
+    // Keep Nishoba's once-per-batch receipt across both damage phases.
+    // A suspended or refused operation closes the scope. A crossing ends it in place.
     #[cfg(feature = "eternal-fixtures")]
     let hallow_nishoba_batch =
         crate::eternal_pauper_pf1c_v1::batch_has_covered_damage(state, &events)
             && crate::eternal_premodern_p2c_v1::statics::begin_damage_batch(state, &events);
-    (|| {
+    (|| -> ChargeV1 {
         #[cfg(feature = "eternal-fixtures")]
         let mut events = events;
         #[cfg(not(feature = "eternal-fixtures"))]
         let prepared_damage = crate::eternal_prevention_order_v1::PreparedDamageBatchV1::default();
         #[cfg(feature = "eternal-fixtures")]
-        let prepared_damage =
-            match crate::linked_aura_operation_v1::prepare_hallow_batch(state, &mut events) {
-                Ok(crate::eternal_prevention_order_v1::BatchDamageResultV1::Suspended) => return,
+        let prepared_damage = {
+            let result = crate::linked_aura_operation_v1::prepare_hallow_batch(state, &mut events);
+            match result {
+                Ok(crate::eternal_prevention_order_v1::BatchDamageResultV1::Suspended) => {
+                    return Ok(())
+                }
                 Ok(crate::eternal_prevention_order_v1::BatchDamageResultV1::Complete(plan)) => plan,
-                Err(_) => {
+                Err(stop) => {
+                    stop.into_crossing_v1()?;
                     state.engine.halted = Some((
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ObjectId(0),
                     ));
-                    return;
+                    return Ok(());
                 }
-            };
+            }
+        };
         let authority_batch = crate::authority_of_the_consuls_v1::EntryBatchV1::capture(state);
-        if needs_final_zone_pt_plan_v1(state, &events) {
+        let (survivors, zone_plan) = if needs_final_zone_pt_plan_v1(state, &events) {
             let mut replaced = state.clone();
-            #[cfg(feature = "eternal-fixtures")]
-            let nishoba_batch = crate::eternal_premodern_p2c_v1::statics::begin_damage_batch(
-                &mut replaced,
-                &events,
-            );
-            let mut survivors = events
-                .into_iter()
-                .enumerate()
-                .filter_map(|(at, event)| prepared_damage.apply(&mut replaced, at, event))
-                .collect::<Vec<_>>();
-            #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_premodern_p2c_v1::statics::end_damage_batch(
-                &mut replaced,
-                nishoba_batch,
-            );
-            if let Some((_, source)) = replaced.engine.halted {
-                halt_zone_pt_v1(state, source);
-                return;
-            }
-            match crate::linked_aura_operation_v1::prepare_entry_colors(&mut replaced, &survivors) {
-                Ok(true) => {}
-                Ok(false) => {
+            let preparation = run_batch_quote(state, &mut replaced, |quote| {
+                let mut survivors = prepared_damage.survivors(quote, events)?;
+                if let Some((_, source)) = quote.engine.halted {
+                    return Ok(BatchZonePreparationV1::Refused(source));
+                }
+                let colors =
+                    crate::linked_aura_operation_v1::prepare_entry_colors(quote, &survivors);
+                crossed_v1(quote)?;
+                match colors {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(BatchZonePreparationV1::Suspended),
+                    Err(_) => return Ok(BatchZonePreparationV1::Refused(ObjectId(0))),
+                }
+                pre_apply_batch_zone_replacements_v1(quote, &mut survivors);
+                let inputs = survivors
+                    .iter()
+                    .map(|event| crate::doubling_season_v48::entry_input(quote, event))
+                    .collect::<Vec<_>>();
+                let previewed = FinalZonePtPlanV1::capture(
+                    quote,
+                    &survivors,
+                    authority_batch
+                        .as_ref()
+                        .map(|batch| batch.observers.as_slice()),
+                    None,
+                    &inputs,
+                    &attachments,
+                    &[],
+                );
+                quote
+                    .engine
+                    .event_history
+                    .set_step_budget_v1(previewed.meter);
+                crossed_v1(quote)?;
+                Ok(match previewed.plan {
+                    Ok(plan) => BatchZonePreparationV1::Ready(survivors, plan),
+                    Err(source) => BatchZonePreparationV1::Refused(source),
+                })
+            })?;
+            match preparation {
+                BatchZonePreparationV1::Ready(survivors, plan) => {
                     *state = replaced;
-                    return;
+                    (survivors, Some(plan))
                 }
-                Err(_) => {
-                    halt_zone_pt_v1(state, ObjectId(0));
-                    return;
+                BatchZonePreparationV1::Suspended => {
+                    *state = replaced;
+                    return Ok(());
+                }
+                BatchZonePreparationV1::Refused(source) => {
+                    halt_zone_pt_v1(state, source);
+                    return Ok(());
                 }
             }
-            // The plan reads the batch's final destinations.
-            pre_apply_batch_zone_replacements_v1(&mut replaced, &mut survivors);
-            let inputs = survivors
-                .iter()
-                .map(|event| crate::doubling_season_v48::entry_input(&replaced, event))
-                .collect::<Vec<_>>();
-            let plan = match FinalZonePtPlanV1::capture(
-                &replaced,
-                &survivors,
-                authority_batch
-                    .as_ref()
-                    .map(|batch| batch.observers.as_slice()),
-                None,
-                &inputs,
-                &attachments,
-                &[],
-            ) {
-                Ok(plan) => plan,
-                Err(source) => {
-                    halt_zone_pt_v1(state, source);
-                    return;
-                }
-            };
-            *state = replaced;
-            commit_batch_survivors(
-                state,
-                survivors,
-                authority_batch,
-                EntryBatchCommitContextV1 {
-                    garruk_batch,
-                    arahbo_batch,
-                    attachments,
-                    raid_history_start,
-                    token_input,
-                    token_requests,
-                },
-                Some(plan),
-            );
-            return;
-        }
-        #[cfg(feature = "eternal-fixtures")]
-        let nishoba_batch =
-            crate::eternal_premodern_p2c_v1::statics::begin_damage_batch(state, &events);
-        let survivors: Vec<ProposedEvent> = events
-            .into_iter()
-            .enumerate()
-            .filter_map(|(at, event)| prepared_damage.apply(state, at, event))
-            .collect();
-        #[cfg(feature = "eternal-fixtures")]
-        crate::eternal_premodern_p2c_v1::statics::end_damage_batch(state, nishoba_batch);
+        } else {
+            (prepared_damage.survivors(state, events)?, None)
+        };
         commit_batch_survivors(
             state,
             survivors,
@@ -7798,12 +8263,47 @@ fn batch_with_aura_token_hosts_v1(
                 token_input,
                 token_requests,
             },
-            None,
-        );
-    })();
+            zone_plan,
+        )
+    })()?;
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_premodern_p2c_v1::statics::end_damage_batch(state, hallow_nishoba_batch);
+    Ok(())
 }
+enum BatchZonePreparationV1 {
+    Ready(Vec<ProposedEvent>, FinalZonePtPlanV1),
+    Suspended,
+    Refused(ObjectId),
+}
+
+/// Both private batch scenes charge the live interval, including on refusal or suspension.
+/// An active resolution can be holding its stack item outside both worlds.
+fn run_batch_quote<T>(
+    state: &mut GameState,
+    quote: &mut GameState,
+    run: impl FnOnce(&mut GameState) -> Result<T, BoundCrossedV1>,
+) -> Result<T, BoundCrossedV1> {
+    let enclosing = state
+        .engine
+        .event_history
+        .step_budget_v1()
+        .staged_effect_source;
+    let source = crate::step_bound_v1::batch_effect_source_v1(state);
+    quote
+        .engine
+        .event_history
+        .set_staged_effect_source_v1(source);
+    let result = run(quote);
+    crate::step_bound_v1::carry_staged_work_v1(state, quote);
+    let value = result?;
+    crossed_v1(state)?;
+    quote
+        .engine
+        .event_history
+        .set_staged_effect_source_v1(enclosing);
+    Ok(value)
+}
+
 /// The private owning driver has already finished every replacement choice.
 /// It cannot submit a foreign root, owner, source or recipient packet.
 pub(crate) fn commit_crystal_prepared_batch(
@@ -7811,13 +8311,14 @@ pub(crate) fn commit_crystal_prepared_batch(
     survivors: Vec<ProposedEvent>,
     capture: &crate::effect::crystal_prevention_v1::BatchCaptureV2,
     owner: &crate::effect::crystal_prevention_v1::OwnerV1,
-) {
+) -> ChargeV1 {
+    crossed_v1(state)?;
     if !owner.permits_batch(state, capture, &survivors) {
         state.engine.halted = Some((
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             capture.ctx.source,
         ));
-        return;
+        return Ok(());
     }
     let authority_batch = crate::authority_of_the_consuls_v1::EntryBatchV1::capture(state);
     let context = EntryBatchCommitContextV1 {
@@ -7828,13 +8329,14 @@ pub(crate) fn commit_crystal_prepared_batch(
         token_input: None,
         token_requests: Vec::new(),
     };
-    commit_batch_survivors(state, survivors, authority_batch, context, None);
+    commit_batch_survivors(state, survivors, authority_batch, context, None)
 }
 pub(crate) fn commit_twinflame_prepared_combat(
     state: &mut GameState,
     survivors: Vec<ProposedEvent>,
     owner: &crate::twinflame_tyrant_v1::combat::OwnerV38,
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
+    crossed_v1(state)?;
     if !owner.permits(state, &survivors) {
         return Err("combat prepared commit lost private actual wave owner".into());
     }
@@ -7847,7 +8349,7 @@ pub(crate) fn commit_twinflame_prepared_combat(
         token_input: None,
         token_requests: Vec::new(),
     };
-    commit_batch_survivors(state, survivors, authority, context, None);
+    commit_batch_survivors(state, survivors, authority, context, None)?;
     if state.engine.halted.is_some() {
         return Err("actual combat prepared commit halted".into());
     }
@@ -7873,7 +8375,7 @@ fn commit_batch_survivors(
     authority_batch: Option<crate::authority_of_the_consuls_v1::EntryBatchV1>,
     context: EntryBatchCommitContextV1,
     prepared_zone_plan: Option<FinalZonePtPlanV1>,
-) {
+) -> ChargeV1 {
     pre_apply_batch_zone_replacements_v1(state, &mut survivors);
     #[cfg(feature = "eternal-fixtures")]
     let enclosing = crate::eternal_premodern_p3d_v1::begin_departure_batch(state, &survivors);
@@ -7883,9 +8385,10 @@ fn commit_batch_survivors(
         authority_batch,
         context,
         prepared_zone_plan,
-    );
+    )?;
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_premodern_p3d_v1::end_departure_batch(state, enclosing);
+    Ok(())
 }
 
 fn commit_batch_survivors_ordered(
@@ -7894,7 +8397,7 @@ fn commit_batch_survivors_ordered(
     authority_batch: Option<crate::authority_of_the_consuls_v1::EntryBatchV1>,
     context: EntryBatchCommitContextV1,
     prepared_zone_plan: Option<FinalZonePtPlanV1>,
-) {
+) -> ChargeV1 {
     use crate::graveyard_order_v1 as graveyard_order;
     let ordered_scene = if graveyard_order::needs_ordered_entry_scene(state, &survivors) {
         match graveyard_order::PreparedBatchV1::capture(
@@ -7905,29 +8408,31 @@ fn commit_batch_survivors_ordered(
             Ok(Some(batch)) => {
                 let Ok(mut quote) = graveyard_order::quote_scene(state) else {
                     graveyard_order::halt(state);
-                    return;
+                    return Ok(());
                 };
-                commit_batch_survivors_native(
-                    &mut quote,
-                    survivors.clone(),
-                    authority_batch.clone(),
-                    context.clone(),
-                    prepared_zone_plan.clone(),
-                    None,
-                );
+                run_batch_quote(state, &mut quote, |quote| {
+                    commit_batch_survivors_native(
+                        quote,
+                        survivors.clone(),
+                        authority_batch.clone(),
+                        context.clone(),
+                        prepared_zone_plan.clone(),
+                        None,
+                    )
+                })?;
                 match batch.prepare_ordered_entry(state, quote) {
                     Ok(Some(scene)) => Some(scene),
-                    Ok(None) => return,
+                    Ok(None) => return Ok(()),
                     Err(_) => {
                         graveyard_order::halt(state);
-                        return;
+                        return Ok(());
                     }
                 }
             }
             Ok(None) => None,
             Err(_) => {
                 graveyard_order::halt(state);
-                return;
+                return Ok(());
             }
         }
     } else {
@@ -7940,7 +8445,7 @@ fn commit_batch_survivors_ordered(
         context,
         prepared_zone_plan,
         ordered_scene,
-    );
+    )
 }
 
 fn commit_batch_survivors_native(
@@ -7950,9 +8455,9 @@ fn commit_batch_survivors_native(
     context: EntryBatchCommitContextV1,
     prepared_zone_plan: Option<FinalZonePtPlanV1>,
     ordered_scene: Option<crate::graveyard_order_v1::OrderedEntrySceneV1>,
-) {
+) -> ChargeV1 {
     if !preflight_wide_batch_v59(state, &survivors) {
-        return;
+        return Ok(());
     }
     if crate::doubling_season_v48::preflight_token_initialization(state, &survivors).is_err()
         || crate::doubling_season_v48::preflight_entry_roster(state, &survivors).is_err()
@@ -7961,18 +8466,20 @@ fn commit_batch_survivors_native(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ObjectId(0),
         ));
-        return;
+        return Ok(());
     }
     if prepared_zone_plan.is_none() {
-        match crate::linked_aura_operation_v1::prepare_entry_colors(state, &survivors) {
+        let colors = crate::linked_aura_operation_v1::prepare_entry_colors(state, &survivors);
+        crossed_v1(state)?;
+        match colors {
             Ok(true) => {}
-            Ok(false) => return,
+            Ok(false) => return Ok(()),
             Err(_) => {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ObjectId(0),
                 ));
-                return;
+                return Ok(());
             }
         }
     }
@@ -7983,7 +8490,7 @@ fn commit_batch_survivors_native(
     let zone_plan = if let Some(plan) = prepared_zone_plan {
         Some(plan)
     } else if needs_final_zone_pt_plan_v1(state, &survivors) {
-        match FinalZonePtPlanV1::capture(
+        let previewed = FinalZonePtPlanV1::capture(
             state,
             &survivors,
             authority_batch
@@ -7993,11 +8500,18 @@ fn commit_batch_survivors_native(
             &planned_counter_inputs,
             &context.attachments,
             &[],
-        ) {
+        );
+        // The discarded preview's work counts; a crossing there ends the batch.
+        state
+            .engine
+            .event_history
+            .set_step_budget_v1(previewed.meter);
+        crossed_v1(state)?;
+        match previewed.plan {
             Ok(plan) => Some(plan),
             Err(source) => {
                 halt_zone_pt_v1(state, source);
-                return;
+                return Ok(());
             }
         }
     } else {
@@ -8012,8 +8526,9 @@ fn commit_batch_survivors_native(
         token_input,
         token_requests,
     } = context;
-    let token_input_index =
-        token_input.map(|input| crate::doubling_season_v48::record_token_input(state, input));
+    let token_input_index = token_input
+        .map(|input| crate::doubling_season_v48::record_token_input(state, input))
+        .transpose()?;
     let token_history_start = state.engine.event_history.len();
     #[cfg(feature = "standard-magezero-fixtures")]
     for event in &survivors {
@@ -8023,11 +8538,11 @@ fn commit_batch_survivors_native(
             }
         }
     }
-    crate::gorehorn_damage_v1::before_batch_departures(state, &survivors);
-    crate::drakuseth_damage_source_v76::before_batch_departures(state, &survivors);
-    crate::equipment_damage_source_v4::before_batch_departures(state, &survivors);
-    crate::source_power_activation_v1::bombardment::before_batch_departures(state, &survivors);
-    crate::ashroot_animist_v1::before_batch_departures(state, &survivors);
+    crate::gorehorn_damage_v1::before_batch_departures(state, &survivors)?;
+    crate::drakuseth_damage_source_v76::before_batch_departures(state, &survivors)?;
+    crate::equipment_damage_source_v4::before_batch_departures(state, &survivors)?;
+    crate::source_power_activation_v1::bombardment::before_batch_departures(state, &survivors)?;
+    crate::ashroot_animist_v1::before_batch_departures(state, &survivors)?;
     #[cfg(feature = "eternal-fixtures")]
     {
         crate::eternal_cube_c6a_v1::before_batch_departures(state, &survivors);
@@ -8040,7 +8555,7 @@ fn commit_batch_survivors_native(
     // CR 119.9: one source damaging several recipients simultaneously is
     // one life-gain event. Distinct sources remain distinct, in first-event
     // order, even when they share a controller.
-    let mut lifelink_gains: Vec<(ObjectId, PlayerId, i32)> = Vec::new();
+    let mut lifelink_gains: Vec<(ObjectId, PlayerId, i32, bool)> = Vec::new();
     for event in &survivors {
         let Some((player, amount)) = lifelink_gain_for(state, event) else {
             continue;
@@ -8048,20 +8563,21 @@ fn commit_batch_survivors_native(
         let ProposedEvent::Damage(damage) = event else {
             unreachable!("only damage causes lifelink");
         };
-        if let Some((_, _, total)) = lifelink_gains
+        if let Some((_, _, total, is_combat)) = lifelink_gains
             .iter_mut()
-            .find(|(source, controller, _)| *source == damage.source && *controller == player)
+            .find(|(source, controller, _, _)| *source == damage.source && *controller == player)
         {
             let Some(next) = total.checked_add(amount) else {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     damage.source,
                 ));
-                return;
+                return Ok(());
             };
             *total = next;
+            *is_combat |= damage.is_combat;
         } else {
-            lifelink_gains.push((damage.source, player, amount));
+            lifelink_gains.push((damage.source, player, amount, damage.is_combat));
         }
     }
     let source_colors = crate::controlled_creature_grants_v1::enabled().then(|| {
@@ -8084,7 +8600,7 @@ fn commit_batch_survivors_native(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ObjectId(0),
                 ));
-                return;
+                return Ok(());
             }
         }
     } else {
@@ -8098,7 +8614,7 @@ fn commit_batch_survivors_native(
                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                 ObjectId(0),
             ));
-            return;
+            return Ok(());
         }
     };
     let greatwurm_history_start = state.engine.event_history.len();
@@ -8114,7 +8630,7 @@ fn commit_batch_survivors_native(
         Ok(batch) => batch,
         Err(_) => {
             crate::graveyard_order_v1::halt(state);
-            return;
+            return Ok(());
         }
     };
     if graveyard_batch
@@ -8122,7 +8638,7 @@ fn commit_batch_survivors_native(
         .is_some_and(|batch| batch.begin(state, ordered_scene.as_ref()).is_err())
     {
         crate::graveyard_order_v1::halt(state);
-        return;
+        return Ok(());
     }
     crate::linked_aura_operation_v1::begin_batch(state);
     #[cfg(feature = "eternal-fixtures")]
@@ -8170,6 +8686,7 @@ fn commit_batch_survivors_native(
                 Some(&mut progenitus_completions),
                 Some(&mut blightsteel_shuffles),
             );
+            crossed_v1(state)?;
         }
     } else {
         let blightsteel_removed = if cfg!(feature = "eternal-fixtures") {
@@ -8230,127 +8747,141 @@ fn commit_batch_survivors_native(
                 Some(&mut progenitus_completions),
                 Some(&mut blightsteel_shuffles),
             );
+            crossed_v1(state)?;
         }
     }
 
     #[cfg(feature = "eternal-fixtures")]
     exile_batch.finish(state);
     if state.engine.halted.is_none() {
-        if let Err(source) = crate::progenitus_v1::finish_batch(state, progenitus_completions) {
-            halt_zone_pt_v1(state, source);
-            return;
+        if let Err(error) = crate::progenitus_v1::finish_batch(state, progenitus_completions) {
+            return finish_progenitus_error(state, error);
         }
         if !blightsteel_shuffles.is_empty() {
-            if let Err(source) =
-                crate::eternal_cube_c9a_v1::finish_blightsteel_shuffles(state, blightsteel_shuffles)
-            {
+            let result = crate::eternal_cube_c9a_v1::finish_blightsteel_shuffles(
+                state,
+                blightsteel_shuffles,
+            );
+            crossed_v1(state)?;
+            if let Err(source) = result {
                 halt_zone_pt_v1(state, source);
-                return;
+                return Ok(());
             }
         }
     }
     if graveyard_batch.is_some() {
-        finish_graveyard_order_batch(state, graveyard_batch, ordered_scene);
+        finish_graveyard_order_batch(state, graveyard_batch, ordered_scene)?;
         if state.engine.halted.is_some() || crate::graveyard_order_v1::paused(state) {
-            crate::linked_aura_operation_v1::end_batch(state);
-            return;
+            return crate::linked_aura_operation_v1::end_batch(state);
         }
     }
-    if greatwurm_wave
-        .finish(state, greatwurm_history_start)
-        .is_err()
-    {
+    if let Err(stop) = greatwurm_wave.finish(state, greatwurm_history_start) {
+        stop.into_crossing_v1()?;
         state.engine.halted = Some((
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ObjectId(0),
         ));
-        return;
+        return Ok(());
     }
-    if kaito_wave.finish(state, greatwurm_history_start).is_err() {
+    if let Err(stop) = kaito_wave.finish(state, greatwurm_history_start) {
+        stop.into_crossing_v1()?;
         state.engine.halted = Some((
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ObjectId(0),
         ));
-        return;
+        return Ok(());
     }
     for (aura, host) in attachments {
         if state.objects.get(aura.object).zone == Zone::Battlefield {
             let generation = state.objects.get(aura.object).zone_change_count;
-            if state
-                .attach_object_exact(
-                    aura.object,
-                    generation,
-                    host.object,
-                    host.expected_zone_change_count,
-                )
-                .is_err()
-            {
+            let attached = state.attach_object_exact(
+                aura.object,
+                generation,
+                host.object,
+                host.expected_zone_change_count,
+            );
+            crossed_v1(state)?;
+            if attached.is_err() {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     aura.object,
                 ));
-                return;
+                return Ok(());
             }
         }
     }
     if state.engine.halted.is_none() {
         for marker in donated_entries {
-            if crate::full_text_v1::record_batch_entry_trigger(state, marker).is_err() {
+            let recorded = crate::full_text_v1::record_batch_entry_trigger(state, marker);
+            crossed_v1(state)?;
+            if recorded.is_err() {
                 crate::graveyard_order_v1::halt(state);
-                crate::linked_aura_operation_v1::end_batch(state);
-                return;
+                return crate::linked_aura_operation_v1::end_batch(state);
             }
         }
     }
     if let Some(batch) = authority_batch {
-        batch.finish(state);
+        batch.finish(state)?;
     }
     if let Some(batch) = garruk_batch {
-        batch.finish(state);
+        batch.finish(state)?;
     }
 
-    crate::raid_entry_custody_v1::capture_batch_entries(state, raid_history_start);
+    crate::raid_entry_custody_v1::capture_batch_entries(state, raid_history_start)?;
     crate::eternal_cube_c6c_v1::capture_batch_entries(state, raid_history_start);
     if let Some(batch) = arahbo_batch {
-        batch.finish(state);
+        batch.finish(state)?;
     }
-    for (_, player, amount) in lifelink_gains {
+    // A combat lifelink event has no source field in its committed receipt.
+    // Keep the source from its damage when settling. Other lifelink batches
+    // return their crossing to the resolving item.
+    for (source, player, amount, is_combat) in lifelink_gains {
         commit(state, ProposedEvent::life_gain(player, amount));
+        if let Err(crossed) = crossed_v1(state) {
+            if is_combat {
+                crossed.settle_at(state, source);
+                // The settled crossing stays latched for the caller.
+                return crossed_v1(state);
+            }
+            return Err(crossed);
+        }
     }
     if state.engine.halted.is_none() {
         if let Some(input) = token_input_index {
-            if crate::doubling_season_v48::record_token_creation(
+            let recorded = crate::doubling_season_v48::record_token_creation(
                 state,
                 token_history_start,
                 input,
                 token_requests,
-            )
-            .is_err()
-            {
+            );
+            if let Err(stop) = recorded {
+                stop.into_crossing_v1()?;
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ObjectId(0),
                 ));
-                return;
+                return Ok(());
             }
         }
     }
     if let Some(batch) = conqueror_batch {
-        batch.finish(state);
+        batch.try_finish(state)?;
     }
-    crate::linked_aura_operation_v1::end_batch(state);
+    crate::linked_aura_operation_v1::end_batch(state)
 }
 
 fn finish_graveyard_order_batch(
     state: &mut GameState,
     batch: Option<crate::graveyard_order_v1::PreparedBatchV1>,
     ordered_scene: Option<crate::graveyard_order_v1::OrderedEntrySceneV1>,
-) {
+) -> ChargeV1 {
     if let Some(batch) = batch {
-        if batch.finish(state, ordered_scene).is_err() {
+        if let Err(stop) = batch.finish(state, ordered_scene) {
+            stop.into_crossing_v1()?;
             crate::graveyard_order_v1::halt(state);
         }
     }
+    Ok(())
 }
 
 /// The payment caller has already validated one complete sacrifice group.
@@ -8362,7 +8893,11 @@ pub(crate) fn commit_sacrifice_death_group_v1(state: &mut GameState, chosen: &[O
         .copied()
         .map(|id| ProposedEvent::zone_change(id, Zone::Graveyard))
         .collect::<Vec<_>>();
-    let zone_plan = match direct_zone_pt_plan_v1(state, &planned_events, &[]) {
+    let zone_plan = direct_zone_pt_plan_v1(state, &planned_events, &[]);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
+    let zone_plan = match zone_plan {
         Ok(plan) => plan,
         Err(source) => {
             halt_zone_pt_v1(state, source);
@@ -8394,30 +8929,19 @@ pub(crate) fn commit_sacrifice_death_group_v1(state: &mut GameState, chosen: &[O
             )
         })
         .collect::<std::collections::BTreeMap<_, _>>();
-    crate::gorehorn_damage_v1::before_batch_departures(
-        state,
-        &chosen
-            .iter()
-            .map(|id| ProposedEvent::zone_change(*id, Zone::Graveyard))
-            .collect::<Vec<_>>(),
-    );
-    crate::drakuseth_damage_source_v76::before_batch_departures(
-        state,
-        &chosen
-            .iter()
-            .map(|id| ProposedEvent::zone_change(*id, Zone::Graveyard))
-            .collect::<Vec<_>>(),
-    );
-
-    crate::equipment_damage_source_v4::before_batch_departures(
-        state,
-        &chosen
-            .iter()
-            .map(|id| ProposedEvent::zone_change(*id, Zone::Graveyard))
-            .collect::<Vec<_>>(),
-    );
+    if crate::gorehorn_damage_v1::before_batch_departures(state, &planned_events).is_err()
+        || crate::drakuseth_damage_source_v76::before_batch_departures(state, &planned_events)
+            .is_err()
+        || crate::equipment_damage_source_v4::before_batch_departures(state, &planned_events)
+            .is_err()
+    {
+        return;
+    }
     for &object in chosen {
-        crate::source_power_activation_v1::bombardment::before_departure(state, object);
+        if crate::source_power_activation_v1::bombardment::before_departure(state, object).is_err()
+        {
+            return;
+        }
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_cube_c9a_v1::before_departure(state, object, Zone::Graveyard, false);
     }
@@ -8471,10 +8995,16 @@ pub(crate) fn commit_sacrifice_death_group_v1(state: &mut GameState, chosen: &[O
         return;
     }
     for (&id, captures) in chosen.iter().zip(captures) {
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return;
+        }
         let frozen_color = source_colors.as_mut().and_then(Iterator::next).flatten();
         #[cfg(feature = "eternal-fixtures")]
         let replacement = batch_replacements.next().flatten();
-        log_sacrifice(state, id);
+        // A crossing marker moves nothing more of the group.
+        if log_sacrifice_owned(state, id, None).is_err() {
+            return;
+        }
         if let Some(event) =
             apply_replacements(state, ProposedEvent::zone_change(id, Zone::Graveyard))
         {
@@ -8501,9 +9031,14 @@ pub(crate) fn commit_sacrifice_death_group_v1(state: &mut GameState, chosen: &[O
             );
         }
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if state.engine.halted.is_none() {
-        if let Err(source) = crate::progenitus_v1::finish_batch(state, progenitus_completions) {
-            halt_zone_pt_v1(state, source);
+        if let Err(error) = crate::progenitus_v1::finish_batch(state, progenitus_completions) {
+            if finish_progenitus_error(state, error).is_err() {
+                return;
+            }
         } else if !blightsteel_shuffles.is_empty() {
             if let Err(source) =
                 crate::eternal_cube_c9a_v1::finish_blightsteel_shuffles(state, blightsteel_shuffles)
@@ -8512,7 +9047,7 @@ pub(crate) fn commit_sacrifice_death_group_v1(state: &mut GameState, chosen: &[O
             }
         }
     }
-    finish_graveyard_order_batch(state, graveyard_batch, None);
+    finish_graveyard_order_batch(state, graveyard_batch, None).defer_crossing_v1();
 }
 /// One simultaneous SBA death group. Preserve the existing direct-commit
 /// semantics while freezing death observers before any member leaves.
@@ -8534,7 +9069,11 @@ pub(crate) fn commit_sba_death_batch_v1(
         .map(|event| batch_graveyard_replacement_v1(state, event))
         .collect::<Vec<_>>()
         .into_iter();
-    let zone_plan = match direct_zone_pt_plan_v1(state, &planned_events, checkpoint_triggers) {
+    let zone_plan = direct_zone_pt_plan_v1(state, &planned_events, checkpoint_triggers);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
+    let zone_plan = match zone_plan {
         Ok(plan) => plan,
         Err(source) => {
             halt_zone_pt_v1(state, source);
@@ -8577,30 +9116,19 @@ pub(crate) fn commit_sba_death_batch_v1(
             )
         })
         .collect::<std::collections::BTreeMap<_, _>>();
-    crate::gorehorn_damage_v1::before_batch_departures(
-        state,
-        &dying
-            .iter()
-            .map(|id| ProposedEvent::zone_change(*id, Zone::Graveyard))
-            .collect::<Vec<_>>(),
-    );
-    crate::drakuseth_damage_source_v76::before_batch_departures(
-        state,
-        &dying
-            .iter()
-            .map(|id| ProposedEvent::zone_change(*id, Zone::Graveyard))
-            .collect::<Vec<_>>(),
-    );
-
-    crate::equipment_damage_source_v4::before_batch_departures(
-        state,
-        &dying
-            .iter()
-            .map(|id| ProposedEvent::zone_change(*id, Zone::Graveyard))
-            .collect::<Vec<_>>(),
-    );
+    if crate::gorehorn_damage_v1::before_batch_departures(state, &planned_events).is_err()
+        || crate::drakuseth_damage_source_v76::before_batch_departures(state, &planned_events)
+            .is_err()
+        || crate::equipment_damage_source_v4::before_batch_departures(state, &planned_events)
+            .is_err()
+    {
+        return;
+    }
     for &object in &dying {
-        crate::source_power_activation_v1::bombardment::before_departure(state, object);
+        if crate::source_power_activation_v1::bombardment::before_departure(state, object).is_err()
+        {
+            return;
+        }
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_cube_c9a_v1::before_departure(state, object, Zone::Graveyard, false);
     }
@@ -8618,6 +9146,9 @@ pub(crate) fn commit_sba_death_batch_v1(
     });
     if !crate::creature_death_capture_v1::enabled() {
         for id in dying {
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return;
+            }
             let frozen_color = source_colors.as_mut().and_then(Iterator::next).flatten();
             let event = ProposedEvent::zone_change(id, Zone::Graveyard);
             #[cfg(feature = "eternal-fixtures")]
@@ -8645,9 +9176,14 @@ pub(crate) fn commit_sba_death_batch_v1(
                 commit(state, event);
             }
         }
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return;
+        }
         if state.engine.halted.is_none() {
-            if let Err(source) = crate::progenitus_v1::finish_batch(state, progenitus_completions) {
-                halt_zone_pt_v1(state, source);
+            if let Err(error) = crate::progenitus_v1::finish_batch(state, progenitus_completions) {
+                if finish_progenitus_error(state, error).is_err() {
+                    return;
+                }
             } else if !blightsteel_shuffles.is_empty() {
                 if let Err(source) = crate::eternal_cube_c9a_v1::finish_blightsteel_shuffles(
                     state,
@@ -8657,8 +9193,11 @@ pub(crate) fn commit_sba_death_batch_v1(
                 }
             }
         }
-        crate::linked_aura_operation_v1::end_batch(state);
-        finish_graveyard_order_batch(state, graveyard_batch, None);
+        if crate::linked_aura_operation_v1::end_batch(state).is_err()
+            || finish_graveyard_order_batch(state, graveyard_batch, None).is_err()
+        {
+            return;
+        }
         let _ = crate::full_text_v1::donor_refusal_at(
             state,
             crate::full_text_v1::DonorCheckSiteV1::SbaBatch,
@@ -8692,6 +9231,9 @@ pub(crate) fn commit_sba_death_batch_v1(
         }
     };
     for (event, captures) in events.into_iter().zip(captures) {
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return;
+        }
         let frozen_color = source_colors.as_mut().and_then(Iterator::next).flatten();
         let progenitus_ability_removed = match &event {
             ProposedEvent::ZoneChange(z) => progenitus_removed.get(&z.object).copied(),
@@ -8709,9 +9251,14 @@ pub(crate) fn commit_sba_death_batch_v1(
             Some(&mut blightsteel_shuffles),
         );
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if state.engine.halted.is_none() {
-        if let Err(source) = crate::progenitus_v1::finish_batch(state, progenitus_completions) {
-            halt_zone_pt_v1(state, source);
+        if let Err(error) = crate::progenitus_v1::finish_batch(state, progenitus_completions) {
+            if finish_progenitus_error(state, error).is_err() {
+                return;
+            }
         } else if !blightsteel_shuffles.is_empty() {
             if let Err(source) =
                 crate::eternal_cube_c9a_v1::finish_blightsteel_shuffles(state, blightsteel_shuffles)
@@ -8720,8 +9267,11 @@ pub(crate) fn commit_sba_death_batch_v1(
             }
         }
     }
-    crate::linked_aura_operation_v1::end_batch(state);
-    finish_graveyard_order_batch(state, graveyard_batch, None);
+    if crate::linked_aura_operation_v1::end_batch(state).is_err()
+        || finish_graveyard_order_batch(state, graveyard_batch, None).is_err()
+    {
+        return;
+    }
     let _ = crate::full_text_v1::donor_refusal_at(
         state,
         crate::full_text_v1::DonorCheckSiteV1::SbaBatch,
@@ -8745,6 +9295,9 @@ pub(crate) fn log_spell_cast_with_targets(
     controller: PlayerId,
     storm_targets: Option<crate::effect::thousand_year_storm_v1::targets::CastTargetsV1>,
 ) {
+    if crossed_v1(state).is_err() {
+        return;
+    }
     let committed = CommittedEvent::SpellCast { spell, controller };
     let mask = state
         .objects
@@ -8756,42 +9309,65 @@ pub(crate) fn log_spell_cast_with_targets(
         .observation_journal
         .record_visibility_v2(state.engine.event_history.len(), spell, mask);
     state.engine.event_log.push(committed.clone());
-    state.engine.event_history.push(committed);
+    // The cast receipt may be the crossing: no Storm or Kaito receipt, and
+    // the caller stops at the same latch.
+    if state.engine.event_history.push(committed).is_err() {
+        return;
+    }
     let kaito_cast = state.engine.event_history.len() - 1;
     if crate::effect::thousand_year_storm_v1::record_cast(state, spell, storm_targets).is_err() {
-        state.engine.halted = Some((
-            crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-            spell,
-        ));
+        crate::step_bound_v1::establish_halt_v1(
+            state,
+            (
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                spell,
+            ),
+        );
     }
-    if crate::effect::kaito_cunning_v75::record_cast(state, kaito_cast).is_err() {
-        state.engine.halted = Some((
-            crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-            spell,
-        ));
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
+    let kaito = crate::effect::kaito_cunning_v75::record_cast(state, kaito_cast);
+    if crossed_v1(state).is_err() {
+        return;
+    }
+    if kaito.is_err() {
+        crate::step_bound_v1::establish_halt_v1(
+            state,
+            (
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                spell,
+            ),
+        );
     }
 }
 
-/// Logs a crime committed by one completed targeting action.
+/// Logs a crime committed by one completed targeting action. Returns the
+/// marker's crossing signal.
 #[cfg(feature = "standard-magezero-fixtures")]
-pub fn log_crime(state: &mut GameState, player: PlayerId, targeting_stack_item: StackItemId) {
+pub fn log_crime(
+    state: &mut GameState,
+    player: PlayerId,
+    targeting_stack_item: StackItemId,
+) -> crate::step_bound_v1::ChargeV1 {
     let committed = CommittedEvent::CrimeCommitted {
         player,
         targeting_stack_item,
     };
     state.engine.event_log.push(committed.clone());
-    state.engine.event_history.push(committed);
+    state.engine.event_history.push(committed)
 }
 
 /// Logs one final targeting marker after the enclosing spell or ability has
-/// completed announcement. Failed casts never reach this point.
+/// completed announcement. Failed casts never reach this point. Returns the
+/// marker's crossing signal.
 pub fn log_targeted(
     state: &mut GameState,
     target: ObjectId,
     target_zone_change_count: u32,
     targeting_stack_item: StackItemId,
     targeting_controller: PlayerId,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
     let committed = CommittedEvent::Targeted {
         target,
         target_zone_change_count,
@@ -8799,21 +9375,26 @@ pub fn log_targeted(
         targeting_controller,
     };
     state.engine.event_log.push(committed.clone());
-    state.engine.event_history.push(committed);
+    state.engine.event_history.push(committed)
 }
 
 /// Records the rules action separately from its ensuing replaceable zone
 /// change. Sacrifice triggers consume this marker instead of guessing from
 /// an ordinary battlefield-to-graveyard move.
 pub fn log_sacrifice(state: &mut GameState, object: ObjectId) {
-    log_sacrifice_owned(state, object, None);
+    log_sacrifice_owned(state, object, None).defer_crossing_v1();
 }
 
+/// [`log_sacrifice`] with the crossing signal of its marker: a crossing
+/// there records no further sacrifice observation. An interval that already
+/// crossed logs no marker, so a later marker of a sacrifice loop neither
+/// reads the permanent nor appends.
 pub(crate) fn log_sacrifice_owned(
     state: &mut GameState,
     object: ObjectId,
     fiend_input: Option<u32>,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     let live = state.objects.get(object);
     let committed = CommittedEvent::Sacrificed {
         object,
@@ -8821,10 +9402,11 @@ pub(crate) fn log_sacrifice_owned(
         effective_subtype_ids_before: crate::engine::effective_subtype_ids(state, object),
     };
     state.engine.event_log.push(committed.clone());
-    state.engine.event_history.push(committed);
+    state.engine.event_history.push(committed)?;
     if let Some(input) = fiend_input {
         crate::fiend_artisan_receipts_v1::observe_sacrifice_face(state, input, object);
     }
+    Ok(())
 }
 
 /// Records that one exact permanent incarnation dealt combat damage to a
@@ -8845,12 +9427,20 @@ pub fn log_combat_damage_to_player(
         amount,
     };
     state.engine.event_log.push(committed.clone());
-    state.engine.event_history.push(committed);
+    state
+        .engine
+        .event_history
+        .push(committed)
+        .defer_crossing_v1();
 }
 
 /// Logs the nonreplaceable chapter marker immediately after a lore counter
-/// is placed by the Saga rules action.
-pub fn log_saga_chapter(state: &mut GameState, source: ObjectId, chapter: u8) {
+/// is placed by the Saga rules action. Returns the marker's crossing signal.
+pub fn log_saga_chapter(
+    state: &mut GameState,
+    source: ObjectId,
+    chapter: u8,
+) -> crate::step_bound_v1::ChargeV1 {
     let object = state.objects.get(source);
     let committed = CommittedEvent::SagaChapter {
         source,
@@ -8859,7 +9449,7 @@ pub fn log_saga_chapter(state: &mut GameState, source: ObjectId, chapter: u8) {
         chapter,
     };
     state.engine.event_log.push(committed.clone());
-    state.engine.event_history.push(committed);
+    state.engine.event_history.push(committed)
 }
 
 /// Logs the nonreplaceable marker for the beginning of `player`'s own
@@ -8870,7 +9460,11 @@ pub fn log_saga_chapter(state: &mut GameState, source: ObjectId, chapter: u8) {
 pub fn log_upkeep_began(state: &mut GameState, player: PlayerId) {
     let committed = CommittedEvent::UpkeepBegan { player };
     state.engine.event_log.push(committed.clone());
-    state.engine.event_history.push(committed);
+    state
+        .engine
+        .event_history
+        .push(committed)
+        .defer_crossing_v1();
 }
 
 pub fn log_initiative_trigger(
@@ -8913,7 +9507,11 @@ pub fn log_initiative_trigger(
     };
     let committed = CommittedEvent::InitiativeTrigger { binding };
     state.engine.event_log.push(committed.clone());
-    state.engine.event_history.push(committed);
+    state
+        .engine
+        .event_history
+        .push(committed)
+        .defer_crossing_v1();
     Ok(binding)
 }
 
@@ -8961,7 +9559,12 @@ pub fn log_monarch_trigger(
     };
     let committed = CommittedEvent::MonarchTrigger { binding };
     state.engine.event_log.push(committed.clone());
-    state.engine.event_history.push(committed);
+    // A crossing marker stays latched: the end step's caller stops there.
+    state
+        .engine
+        .event_history
+        .push(committed)
+        .defer_crossing_v1();
     Ok(binding)
 }
 
@@ -9830,6 +10433,14 @@ fn refresh_alesha_raid_power_lki(
 /// its leaves-the-battlefield return still resolves from the row by source
 /// contract.
 pub fn cease_to_exist(state: &mut GameState, id: ObjectId) -> bool {
+    try_cease_to_exist(state, id).unwrap_or(false)
+}
+
+pub(crate) fn try_cease_to_exist(
+    state: &mut GameState,
+    id: ObjectId,
+) -> Result<bool, crate::step_bound_v1::BoundCrossedV1> {
+    crate::step_bound_v1::crossed_v1(state)?;
     let temporal_copy = state
         .stack
         .iter()
@@ -9865,9 +10476,12 @@ pub fn cease_to_exist(state: &mut GameState, id: ObjectId) -> bool {
                 .push(CommittedEvent::ExtraTurnVirtualCeasedV1 {
                     source,
                     stack_item_id,
-                });
+                })?;
         }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "virtual object relations");
         crate::banishing_light_v1::record_recipient_ceased(state, &banishing_records);
+        crate::step_bound_v1::crossed_v1(state)?;
         state.forget_hand_object(id);
         state.clear_object_relations(id);
         state
@@ -9875,7 +10489,7 @@ pub fn cease_to_exist(state: &mut GameState, id: ObjectId) -> bool {
             .linked_exile_records
             .retain(|record| record.exiled != id);
     }
-    removed
+    Ok(removed)
 }
 
 /// Returns whether `id` was actually present in `zone`'s list before being
@@ -9983,7 +10597,11 @@ fn add_lore_counters_with_origin(
         .map_or(0, |saga| saga.chapter_effects.len());
     state.objects.get_mut(source).counters.lore = after;
     for chapter in (before.max(0) + 1)..=after.min(i16::try_from(chapters).unwrap_or(i16::MAX)) {
-        log_saga_chapter(state, source, chapter as u8);
+        // A crossing chapter marker ends the markers; the caller stops at
+        // its latch.
+        if log_saga_chapter(state, source, chapter as u8).is_err() {
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -9995,6 +10613,164 @@ mod tests {
 
     fn fresh_state() -> GameState {
         GameState::new_from_libraries(&[1, 2, 3], &[4, 5, 6], |c| format!("card-{c}"), 1)
+    }
+
+    #[cfg(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    ))]
+    #[test]
+    fn batch_stops_before_moving_heartfire_immolator_when_its_power_receipt_crosses() {
+        use crate::policy_observation_v6::tests::put;
+        use crate::step_bound_v1::{late_charges_v1, steps_since_decision_v1, STEP_BOUND_V1};
+
+        let mut state = fresh_state();
+        let immolator = put(
+            &mut state,
+            PlayerId::P0,
+            "Heartfire Immolator",
+            Zone::Battlefield,
+        );
+        let forest = put(&mut state, PlayerId::P1, "Forest", Zone::Battlefield);
+        let apply = |world: &mut GameState| {
+            try_propose_and_commit_batch(
+                world,
+                vec![
+                    ProposedEvent::zone_change(immolator, Zone::Graveyard),
+                    ProposedEvent::zone_change(forest, Zone::Graveyard),
+                ],
+            )
+        };
+        let mut clear = state.clone();
+        apply(&mut clear).unwrap();
+        assert_eq!(clear.objects.get(immolator).zone, Zone::Graveyard);
+        assert_eq!(clear.objects.get(forest).zone, Zone::Graveyard);
+        for ordinal in 1..=steps_since_decision_v1(&clear) {
+            let mut branch = state.clone();
+            let mut budget = branch.engine.event_history.step_budget_v1();
+            budget.steps = STEP_BOUND_V1 + 1 - ordinal;
+            branch.engine.event_history.set_step_budget_v1(budget);
+            late_charges_v1::take();
+            let charge = apply(&mut branch);
+            let late = late_charges_v1::take();
+            if matches!(branch.engine.event_history.last(),
+                Some(CommittedEvent::SourceDamageBeforeLeavingV1 { damage_source })
+                if damage_source.source.source == immolator)
+            {
+                assert!(charge.is_err());
+                assert!(late.is_empty());
+                assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
+                assert_eq!(branch.objects.get(immolator).zone, Zone::Battlefield);
+                assert_eq!(branch.objects.get(forest).zone, Zone::Battlefield);
+                return;
+            }
+        }
+        panic!("the batch must stop at Heartfire Immolator's power receipt");
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn refused_native_batch_restores_the_enclosing_departure_scope() {
+        let mut state = fresh_state();
+        let context = EntryBatchCommitContextV1 {
+            garruk_batch: None,
+            arahbo_batch: None,
+            attachments: Vec::new(),
+            raid_history_start: state.engine.event_history.len(),
+            token_input: None,
+            token_requests: Vec::new(),
+        };
+        let charge = commit_batch_survivors(
+            &mut state,
+            vec![ProposedEvent::life_loss_wide_v59(PlayerId::P0, u32::MAX)],
+            None,
+            context,
+            None,
+        );
+        assert!(charge.is_ok());
+        assert_eq!(
+            state.engine.halted,
+            Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                ObjectId(0)
+            ))
+        );
+        assert_eq!(
+            crate::eternal_premodern_p3d_v1::departure_batch_sizes(&state),
+            None
+        );
+    }
+
+    /// R11 map row 44, refusal: a native batch refused inside the departure
+    /// scope it opened restores the non-empty enclosing scope it found. The
+    /// enclosing scope is opened by its only writer, `begin_departure_batch`,
+    /// in the resolution of a stack item taken from the production trigger
+    /// candidate with the driver's context (`resolution_exec_ctx_v1`), so
+    /// Karmic Justice watches it and the departing Mind Stone is recorded.
+    /// The refused batch's own scope records no departing permanent, so a
+    /// cleared scope and an unrestored one both fail. The public batch entry
+    /// runs the same wide-life preflight before any scope opens (:7811),
+    /// which is why this calls `commit_batch_survivors` directly.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn refused_native_batch_restores_a_non_empty_enclosing_departure_scope() {
+        use crate::eternal_premodern_p3d_v1::{
+            begin_departure_batch, departure_batch_sizes, enter_resolution,
+        };
+        use crate::policy_observation_v6::tests::put;
+
+        let mut state = fresh_state();
+        let welder = put(&mut state, PlayerId::P0, "Goblin Welder", Zone::Battlefield);
+        let rock = put(&mut state, PlayerId::P1, "Mind Stone", Zone::Battlefield);
+        put(
+            &mut state,
+            PlayerId::P1,
+            "Karmic Justice",
+            Zone::Battlefield,
+        );
+        let contract = crate::state::AbilitySourceContractV4::capture(&state, welder);
+        let trigger = crate::eternal_cards_v1::delayed_trigger(
+            contract,
+            PlayerId::P0,
+            crate::effect::EffectOp::Sequence(vec![]),
+        );
+        let mut item = crate::engine::pending_trigger_stack_candidate(&state, &trigger).unwrap();
+        item.kind = StackItemKind::ActivatedAbility;
+        let ctx = crate::engine::resolution_exec_ctx_v1(&state, &item, None, Vec::new());
+        assert!(ctx.stack_item_id.is_some());
+        enter_resolution(&mut state, &ctx);
+        let outer = begin_departure_batch(
+            &mut state,
+            &[ProposedEvent::zone_change(rock, Zone::Graveyard)],
+        );
+        assert!(outer.is_none());
+        assert_eq!(departure_batch_sizes(&state), Some((1, 1)));
+
+        let context = EntryBatchCommitContextV1 {
+            garruk_batch: None,
+            arahbo_batch: None,
+            attachments: Vec::new(),
+            raid_history_start: state.engine.event_history.len(),
+            token_input: None,
+            token_requests: Vec::new(),
+        };
+        let charge = commit_batch_survivors(
+            &mut state,
+            vec![ProposedEvent::life_loss_wide_v59(PlayerId::P0, u32::MAX)],
+            None,
+            context,
+            None,
+        );
+        assert!(charge.is_ok());
+        assert_eq!(
+            state.engine.halted,
+            Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                ObjectId(0)
+            ))
+        );
+        assert_eq!(departure_batch_sizes(&state), Some((1, 1)));
+        assert_eq!(state.objects.get(rock).zone, Zone::Battlefield);
     }
 
     #[cfg(feature = "standard-magezero-fixtures")]
@@ -10646,7 +11422,7 @@ mod authority_visibility_tests {
                     hidden_by: None,
                     hidden_by_source: None,
                 });
-                batch.finish(&mut state);
+                batch.finish(&mut state).unwrap();
                 crate::authority_public_capture_v1::validate_state(&state).unwrap();
                 if !disguised {
                     assert!(!crate::engine::object_has_type(
@@ -10732,9 +11508,11 @@ mod authority_visibility_tests {
                         )
                         .is_err());
                     }
-                    assert!(
-                        crate::engine::step(&mut restored, crate::engine::Action::Pass).is_err()
-                    );
+                    assert!(crate::engine::issue_and_step_for_test(
+                        &mut restored,
+                        crate::engine::Action::Pass
+                    )
+                    .is_err());
                     assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
                     let session =
                         crate::rl_session::FastActorSessionV1::from_authority_v17_fixture_state(
@@ -10804,7 +11582,7 @@ mod garruk_entry_tests {
                     // 4 power / 0 toughness. No fabricated trigger/root/history.
                     state.objects.get_mut(entrant).counters.minus0_minus1 = 4;
                 }
-                batch.finish(&mut state);
+                batch.finish(&mut state).unwrap();
                 let captures: Vec<_> = state
                     .engine
                     .event_history
@@ -10851,7 +11629,7 @@ mod garruk_entry_tests {
                     for _ in 0..40 {
                         match crate::engine::advance_until_decision(&mut state) {
                             crate::engine::Decision::OrderTriggers { pending, .. } => {
-                                crate::engine::step(
+                                crate::engine::issue_and_step_for_test(
                                     &mut state,
                                     crate::engine::Action::OrderTriggers(
                                         (0..pending.len()).collect(),
@@ -10865,8 +11643,11 @@ mod garruk_entry_tests {
                                 break
                             }
                             crate::engine::Decision::CastSpellOrPass { .. } => {
-                                crate::engine::step(&mut state, crate::engine::Action::Pass)
-                                    .unwrap()
+                                crate::engine::issue_and_step_for_test(
+                                    &mut state,
+                                    crate::engine::Action::Pass,
+                                )
+                                .unwrap()
                             }
                             other => panic!("genuine event-time draw traversal {other:?}"),
                         }
@@ -10939,7 +11720,7 @@ mod arahbo_entry_tests {
                 .v4
                 .effective_subtype_ids
                 .push(crate::card_def::Subtype::Cat.stable_id());
-            batch.finish(&mut state);
+            batch.finish(&mut state).unwrap();
             assert!(!engine::object_has_type(
                 &state,
                 equipment,
@@ -11378,7 +12159,8 @@ pub(crate) mod ravenous_amulet_paid_future_tests {
                 1 => branch
                     .engine
                     .event_history
-                    .push(branch.engine.event_history[completed_at].clone()),
+                    .push(branch.engine.event_history[completed_at].clone())
+                    .defer_crossing_v1(),
                 2 => {
                     branch.engine.event_history.remove(completed_at);
                 }
@@ -11550,7 +12332,11 @@ pub(crate) mod ravenous_amulet_paid_future_tests {
                 .unwrap();
             let original = branch.engine.event_history[index].clone();
             if case == 6 {
-                branch.engine.event_history.push(original);
+                branch
+                    .engine
+                    .event_history
+                    .push(original)
+                    .defer_crossing_v1();
             } else if case == 7 {
                 branch.engine.event_log.push(original);
             } else if case == 8 {
@@ -11625,7 +12411,9 @@ pub(crate) mod ravenous_amulet_paid_future_tests {
         for _ in 0..32 {
             match engine::advance_until_decision(state) {
                 Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 other => panic!("genuine Amulet resolution: {other:?}"),
             }
         }
@@ -11665,7 +12453,7 @@ pub(crate) mod ravenous_amulet_paid_future_tests {
             assert!(crate::rules_meaning_ravenous_amulet_v51::validate(&changed).is_err());
         }
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 2;
-        engine::step(&mut state, Action::CastSpell(amulet)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(amulet)).unwrap();
         finish(&mut state);
         assert_eq!(state.objects.get(amulet).zone, Zone::Battlefield);
         assert_eq!(
@@ -11684,14 +12472,15 @@ pub(crate) mod ravenous_amulet_paid_future_tests {
             let spare = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
             let hand = state.players[actor.index()].hand.len();
-            engine::step(&mut state, Action::ActivateAbility(amulet, 0)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(amulet, 0))
+                .unwrap();
             assert!(matches!(engine::advance_until_decision(&mut state),
                 Decision::ChooseCostTargets { ref candidates, remaining: 1, .. }
                     if candidates.contains(&chosen) && candidates.contains(&spare)));
             let mut restored: GameState =
                 serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
             for branch in [&mut state, &mut restored] {
-                engine::step(branch, Action::ChooseCostTarget(chosen)).unwrap();
+                engine::issue_and_step_for_test(branch, Action::ChooseCostTarget(chosen)).unwrap();
                 paid_priority(branch, actor);
                 assert_eq!(
                     branch.players[actor.index()].mana_pool[ManaColor::C.pool_index()],
@@ -11740,9 +12529,12 @@ pub(crate) mod ravenous_amulet_paid_future_tests {
             // claim a registered Zimone producer; it checks the resolution
             // boundary that its printed counter-doubling ability will require.
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-            engine::step(&mut state, Action::ActivateAbility(amulet, 0)).unwrap();
-            engine::step(&mut state, Action::ChooseCostTarget(spare)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(amulet, 0))
+                .unwrap();
+            // `spare` is the only creature left to sacrifice: the driver makes
+            // that forced pick itself and offers no cost choice.
             paid_priority(&mut state, actor);
+            assert_eq!(state.objects.get(spare).zone, Zone::Graveyard);
             let response_source = AbilitySourceContractV4::capture(&state, amulet);
             let mut response = crate::effect::ExecCtx::no_targets(amulet, actor);
             response.ability_source_contract = Some(response_source);
@@ -11759,7 +12551,8 @@ pub(crate) mod ravenous_amulet_paid_future_tests {
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 4;
             let original = AbilitySourceContractV4::capture(&state, amulet);
             let life = state.players.each_ref().map(|p| p.life);
-            engine::step(&mut state, Action::ActivateAbility(amulet, 1)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(amulet, 1))
+                .unwrap();
             paid_priority(&mut state, actor);
             assert_eq!(
                 state.players[actor.index()].mana_pool[ManaColor::C.pool_index()],
@@ -11823,24 +12616,32 @@ pub(crate) mod ravenous_amulet_paid_future_tests {
             for _ in 0..2 {
                 let swamp = put(&mut state, actor, "Swamp", Zone::Battlefield);
                 paid_priority(&mut state, actor);
-                engine::step(&mut state, Action::ActivateManaAbility(swamp)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(swamp))
+                    .unwrap();
             }
-            engine::step(&mut state, Action::CastSpell(fake)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(fake)).unwrap();
             assert!(matches!(engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { ref legal_targets, .. }
                     if legal_targets.contains(&Target::Object(creature))));
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(creature)),
+            )
+            .unwrap();
             finish(&mut state);
             assert_eq!(state.objects.get(fake).zone, Zone::Graveyard);
             assert_eq!(engine::effective_power(&state, creature), 3);
             let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
             paid_priority(&mut state, actor);
-            engine::step(&mut state, Action::ActivateManaAbility(forest)).unwrap();
-            engine::step(&mut state, Action::ActivateAbility(amulet, 0)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(forest))
+                .unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(amulet, 0))
+                .unwrap();
             assert!(matches!(engine::advance_until_decision(&mut state),
                 Decision::ChooseCostTargets { ref candidates, .. }
                     if candidates.contains(&creature) && candidates.contains(&spare)));
-            engine::step(&mut state, Action::ChooseCostTarget(creature)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(creature))
+                .unwrap();
             paid_priority(&mut state, actor);
             assert_eq!(state.objects.get(creature).zone, Zone::Graveyard);
             crate::ravenous_observation_v51::tests::assert_current(&state);
@@ -11890,12 +12691,14 @@ pub(crate) mod ravenous_amulet_paid_future_tests {
             let spare = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
             let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
             paid_priority(&mut state, actor);
-            engine::step(&mut state, Action::ActivateManaAbility(forest)).unwrap();
-            engine::step(&mut state, Action::ActivateAbility(amulet, 0)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(forest))
+                .unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(amulet, 0))
+                .unwrap();
             assert!(matches!(engine::advance_until_decision(&mut state),
                 Decision::ChooseCostTargets { ref candidates, .. }
                     if candidates.contains(&chosen) && candidates.contains(&spare)));
-            engine::step(&mut state, Action::ChooseCostTarget(chosen)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(chosen)).unwrap();
             paid_priority(&mut state, actor);
             let hand = state.players[actor.index()].hand.len();
             let mut restored: GameState =
@@ -11936,7 +12739,7 @@ pub(crate) mod ravenous_amulet_paid_future_tests {
             let spell = put(&mut state, actor, "Think Twice", Zone::Hand);
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 5;
             state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
-            engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
             paid_priority(&mut state, actor);
             assert_eq!(state.stack.len(), 1);
             assert_eq!(
@@ -11944,12 +12747,17 @@ pub(crate) mod ravenous_amulet_paid_future_tests {
                 4
             );
             let before = state.clone();
-            assert!(engine::step(&mut state, Action::ActivateAbility(amulet, 0)).is_err());
+            assert!(engine::issue_and_step_for_test(
+                &mut state,
+                Action::ActivateAbility(amulet, 0)
+            )
+            .is_err());
             assert_eq!(state, before);
             let original = AbilitySourceContractV4::capture(&state, amulet);
             let life = state.players.each_ref().map(|p| p.life);
             let hand = state.players[actor.index()].hand.len();
-            engine::step(&mut state, Action::ActivateAbility(amulet, 1)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(amulet, 1))
+                .unwrap();
             paid_priority(&mut state, actor);
             assert_eq!(state.stack.len(), 2);
             assert_eq!(
@@ -12181,6 +12989,7 @@ pub(crate) fn collect_tutelage_v1(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<crate::trigger::PendingTrigger>, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let mut result = Vec::new();
     let mut consumed = Vec::new();
     for event in events {
@@ -12225,7 +13034,8 @@ pub(crate) fn collect_tutelage_v1(
             .event_history
             .push(CommittedEvent::SphinxsTutelageCollectedV1 {
                 capture_history_index,
-            });
+            })
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     Ok(result)
 }
@@ -12282,7 +13092,8 @@ pub(crate) fn publish_tutelage_v1(
         .push(CommittedEvent::SphinxsTutelagePublishedV1 {
             capture_history_index,
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -12421,6 +13232,7 @@ pub(crate) fn collect_lathril_v1(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<crate::trigger::PendingTrigger>, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let mut captures = Vec::new();
     let mut result = Vec::new();
     for event in events {
@@ -12466,7 +13278,8 @@ pub(crate) fn collect_lathril_v1(
             .event_history
             .push(CommittedEvent::LathrilCombatCollectedV1 {
                 capture_history_index,
-            });
+            })
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     Ok(result)
 }
@@ -12557,7 +13370,8 @@ pub(crate) fn publish_lathril_v1(
         .push(CommittedEvent::LathrilCombatPublishedV1 {
             capture_history_index,
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -12621,6 +13435,7 @@ pub(crate) fn bind_lathril_combat_marker_v1(
     captures: &[CommittedEvent],
     marker_history_index: u64,
 ) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let index =
         usize::try_from(marker_history_index).map_err(|_| "Lathril marker index overflow")?;
     let Some(CommittedEvent::CombatDamageToPlayer {
@@ -12673,7 +13488,10 @@ pub(crate) fn bind_lathril_combat_marker_v1(
             .push(CommittedEvent::LathrilCombatObservedV1 {
                 capture_history_index,
                 marker_history_index,
-            });
+            })
+            .map_err(BoundCrossedV1::into_native_v1)?;
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Lathril combat validation");
         lathril_damage_v1(state, capture_history_index)?;
     }
     Ok(())
@@ -12682,6 +13500,8 @@ pub(crate) fn bind_lathril_combat_marker_v1(
 // Persistent copiable token abilities. These receipts are native-only; no old
 // observer is allowed to discard their ability multiplicity or history.
 fn record_copied_token_entry_v1(state: &mut GameState, creation: usize) {
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "copied-token entry dispatch");
     let Some(CommittedEvent::CreateToken { object, .. }) = state.engine.event_history.get(creation)
     else {
         return;
@@ -12699,7 +13519,8 @@ fn record_copied_token_entry_v1(state: &mut GameState, creation: usize) {
             source,
             creation_history_index: creation as u64,
             instances,
-        });
+        })
+        .defer_crossing_v1();
 }
 /// The positions of copied-token ability entries by entered object and
 /// incarnation. While a `borrow_memo_v1` scope holds the state, one pass
@@ -12794,6 +13615,7 @@ pub(crate) fn record_copied_token_end_step_v1(
     state: &mut GameState,
     end_step: usize,
 ) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if !matches!(
         state.engine.event_history.get(end_step),
         Some(CommittedEvent::BeginningEndStep { .. })
@@ -12829,7 +13651,11 @@ pub(crate) fn record_copied_token_end_step_v1(
             sources,
         };
         state.engine.event_log.push(receipt.clone());
-        state.engine.event_history.push(receipt);
+        state
+            .engine
+            .event_history
+            .push(receipt)
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     Ok(())
 }
@@ -12863,6 +13689,7 @@ pub(crate) fn collect_copied_token_end_step_v1(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<crate::trigger::PendingTrigger>, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let mut consumed = Vec::new();
     let mut pending = Vec::new();
     for event in events {
@@ -12917,7 +13744,8 @@ pub(crate) fn collect_copied_token_end_step_v1(
             .event_history
             .push(CommittedEvent::CopiedTokenEndStepCollectedV1 {
                 capture_history_index,
-            });
+            })
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     Ok(pending)
 }
@@ -13032,7 +13860,8 @@ pub(crate) fn publish_copied_token_trigger_v1(
             observer,
             ability,
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn copied_token_item_selected_v1(
@@ -13210,7 +14039,8 @@ pub(crate) fn commit_kykar_spirit_owned_v1(
         None,
         None,
         None,
-    );
+    )
+    .map_err(BoundCrossedV1::into_native_v1)?;
     if state.engine.halted.is_some() {
         return Err("Kykar Spirit batch halted".into());
     }
@@ -13238,7 +14068,8 @@ pub(crate) fn commit_spirit_copy_owned_v1(
         None,
         None,
         None,
-    );
+    )
+    .map_err(BoundCrossedV1::into_native_v1)?;
     if state.engine.halted.is_some() {
         return Err("Spirit copy batch halted".into());
     }
@@ -13266,7 +14097,8 @@ pub(crate) fn commit_liliana_zombie_owned_v1(
         Some(&permit),
         None,
         None,
-    );
+    )
+    .map_err(BoundCrossedV1::into_native_v1)?;
     if state.engine.halted.is_some() {
         return Err("Liliana Zombie native batch halted".into());
     }
@@ -13293,7 +14125,8 @@ pub(crate) fn commit_chandra_copy_v74(
         None,
         Some(&permit),
         None,
-    );
+    )
+    .map_err(BoundCrossedV1::into_native_v1)?;
     if state.engine.halted.is_some() {
         Err("Chandra copy batch halted".into())
     } else {
@@ -13322,7 +14155,8 @@ pub(crate) fn commit_kaito_ninja_v75(
         None,
         None,
         Some(&permit),
-    );
+    )
+    .map_err(BoundCrossedV1::into_native_v1)?;
     if state.engine.halted.is_some() {
         Err("Kaito Ninja batch halted".into())
     } else {

@@ -114,39 +114,57 @@ pub(super) fn hideaway(
     });
     Ok(true)
 }
+/// An unsuccessful exile transaction carries its staged work into the
+/// original world, including any crossing or earlier terminal.
+pub(super) fn stage_exile_v1<T>(
+    state: &mut GameState,
+    source: ObjectId,
+    run: impl FnOnce(&mut GameState) -> Result<T, StopV1>,
+) -> Result<T, StopV1> {
+    crossed_v1(state)?;
+    let mut staged = state.clone();
+    let result = with_resolving_source_v1(&mut staged, source, run);
+    if result.is_err() {
+        crate::step_bound_v1::carry_staged_work_v1(state, &mut staged);
+    }
+    let value = result?;
+    *state = staged;
+    Ok(value)
+}
+
 pub(super) fn finish_hideaway(
     state: &mut GameState,
     pending: &EffectContinuation,
     choice: &HideawayChoice,
     selected: &[EffectObjectBinding],
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     validate_hideaway(state, pending, choice)?;
     if selected.len() != 1 || !choice.prefix.contains(&selected[0]) {
         return Err("hideaway must choose one exact looked-at card".into());
     }
-    let mut staged = state.clone();
-    let card = selected[0];
-    event::propose_and_commit(
-        &mut staged,
-        event::ProposedEvent::zone_change(card.object, Zone::Exile),
-    );
-    if staged.objects.get(card.object).zone == Zone::Exile {
-        staged.objects.get_mut(card.object).v4.face_down_v1 = Some(FaceDownV1 {
-            disguised: false,
-            lookers: 1u8 << pending.ctx.controller.index(),
-            hidden_by: Some(source(pending)?),
-            hidden_by_source: pending.ctx.ability_source_contract,
-        });
-    }
-    let rest = choice
-        .prefix
-        .iter()
-        .filter(|b| **b != card)
-        .copied()
-        .collect::<Vec<_>>();
-    bottom(&mut staged, pending.ctx.controller, &rest)?;
-    *state = staged;
-    Ok(())
+    stage_exile_v1(state, pending.ctx.source, |staged| {
+        let card = selected[0];
+        event::try_propose_and_commit(
+            staged,
+            event::ProposedEvent::zone_change(card.object, Zone::Exile),
+        )?;
+        if staged.objects.get(card.object).zone == Zone::Exile {
+            staged.objects.get_mut(card.object).v4.face_down_v1 = Some(FaceDownV1 {
+                disguised: false,
+                lookers: 1u8 << pending.ctx.controller.index(),
+                hidden_by: Some(source(pending)?),
+                hidden_by_source: pending.ctx.ability_source_contract,
+            });
+        }
+        let rest = choice
+            .prefix
+            .iter()
+            .filter(|b| **b != card)
+            .copied()
+            .collect::<Vec<_>>();
+        bottom(staged, pending.ctx.controller, &rest)?;
+        Ok(())
+    })
 }
 fn qualifies(state: &GameState, card: ObjectId, limit: u16) -> bool {
     let def = &crate::card_def::CARD_DEFS[state.objects.get(card).card_def as usize];
@@ -157,51 +175,50 @@ pub(super) fn discover(
     pending: &mut EffectContinuation,
     limit: u16,
     path: Vec<u16>,
-) -> Result<bool, String> {
+) -> Result<bool, StopV1> {
     check_root(state, pending, &path, EffectOp::Discover { limit })?;
     let original_library = state.players[pending.ctx.controller.index()]
         .library
         .iter()
         .map(|id| bind(state, *id))
         .collect::<Vec<_>>();
-    let mut staged = state.clone();
-    let mut choice = ExilePlayChoice {
-        card: None,
-        limit: Some(limit),
-        rejected: vec![],
-        original_library,
-        path: path.clone(),
-        remaining: pending.frames.clone(),
-    };
-    for original in &choice.original_library {
-        event::propose_and_commit(
-            &mut staged,
-            event::ProposedEvent::zone_change(original.object, Zone::Exile),
-        );
-        let exiled = bind(&staged, original.object);
-        if exiled.expected_zone != Zone::Exile {
-            return Err("discover exile was replaced by unsupported destination".into());
+    stage_exile_v1(state, pending.ctx.source, |staged| {
+        let mut choice = ExilePlayChoice {
+            card: None,
+            limit: Some(limit),
+            rejected: vec![],
+            original_library,
+            path: path.clone(),
+            remaining: pending.frames.clone(),
+        };
+        for original in &choice.original_library {
+            event::try_propose_and_commit(
+                staged,
+                event::ProposedEvent::zone_change(original.object, Zone::Exile),
+            )?;
+            let exiled = bind(staged, original.object);
+            if exiled.expected_zone != Zone::Exile {
+                return Err("discover exile was replaced by unsupported destination".into());
+            }
+            if qualifies(staged, exiled.object, limit) {
+                choice.card = Some(exiled);
+                break;
+            }
+            choice.rejected.push(exiled);
         }
-        if qualifies(&staged, exiled.object, limit) {
-            choice.card = Some(exiled);
-            break;
+        if can_play(staged, pending.ctx.controller, &choice) {
+            pending.choice = Some(PendingEffectChoice::ChooseBoolean {
+                player: pending.ctx.controller,
+                path,
+                default: Some(false),
+                purpose: EffectBooleanChoicePurpose::ExilePlay { choice },
+            });
+            Ok(true)
+        } else {
+            finish_play(staged, pending, &choice, false)?;
+            Ok(false)
         }
-        choice.rejected.push(exiled);
-    }
-    if can_play(&staged, pending.ctx.controller, &choice) {
-        *state = staged;
-        pending.choice = Some(PendingEffectChoice::ChooseBoolean {
-            player: pending.ctx.controller,
-            path,
-            default: Some(false),
-            purpose: EffectBooleanChoicePurpose::ExilePlay { choice },
-        });
-        Ok(true)
-    } else {
-        finish_play(&mut staged, pending, &choice, false)?;
-        *state = staged;
-        Ok(false)
-    }
+    })
 }
 fn linked_card(
     state: &GameState,
@@ -380,7 +397,7 @@ pub(super) fn finish_play(
     pending: &mut EffectContinuation,
     choice: &ExilePlayChoice,
     play: bool,
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     validate_play(state, pending, choice, false)?;
     if play {
         if !can_play(state, pending.ctx.controller, choice) {
@@ -407,24 +424,25 @@ pub(super) fn finish_play(
             path: choice.path.clone(),
         });
     } else if choice.limit.is_some() {
-        let mut staged = state.clone();
-        if let Some(card) = choice.card {
-            event::propose_and_commit(
-                &mut staged,
-                event::ProposedEvent::zone_change(card.object, Zone::Hand),
-            );
-            let owner = staged.objects.get(card.object).owner;
-            if staged.objects.get(card.object).zone == Zone::Hand {
-                // spellbench-public-reveal: hand card revealed by the card rules.
-                for observer in [PlayerId::P0, PlayerId::P1] {
-                    staged
-                        .reveal_distinct_hand_card(observer, owner, card.object)
-                        .map_err(|e| e.to_string())?;
+        stage_exile_v1(state, pending.ctx.source, |staged| {
+            if let Some(card) = choice.card {
+                event::try_propose_and_commit(
+                    staged,
+                    event::ProposedEvent::zone_change(card.object, Zone::Hand),
+                )?;
+                let owner = staged.objects.get(card.object).owner;
+                if staged.objects.get(card.object).zone == Zone::Hand {
+                    // spellbench-public-reveal: hand card revealed by the card rules.
+                    for observer in [PlayerId::P0, PlayerId::P1] {
+                        staged
+                            .reveal_distinct_hand_card(observer, owner, card.object)
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
             }
-        }
-        bottom(&mut staged, pending.ctx.controller, &choice.rejected)?;
-        *state = staged;
+            bottom(staged, pending.ctx.controller, &choice.rejected)?;
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -432,33 +450,32 @@ pub(super) fn finish_remainder(
     state: &mut GameState,
     pending: &EffectContinuation,
     choice: &ExilePlayChoice,
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     if choice.limit.is_none() {
         return Err("hideaway cannot carry a discover remainder".into());
     }
     validate_play(state, pending, choice, true)?;
-    let mut staged = state.clone();
-    bottom(&mut staged, pending.ctx.controller, &choice.rejected)?;
-    *state = staged;
-    Ok(())
+    stage_exile_v1(state, pending.ctx.source, |staged| {
+        bottom(staged, pending.ctx.controller, &choice.rejected)
+    })
 }
 fn bottom(
     state: &mut GameState,
     player: PlayerId,
     cards: &[EffectObjectBinding],
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     for card in cards {
         validate_effect_object_binding(state, *card)?;
     }
     for card in cards {
-        event::propose_and_commit(
+        event::try_propose_and_commit(
             state,
             event::ProposedEvent::private_bottom_library_insert(card.object),
-        );
+        )?;
     }
     state
         .randomize_library_bottom_v1(player, cards.len())
-        .map_err(|e| e.to_string())
+        .map_err(|e| StopV1::Refused(e.to_string()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -580,7 +597,7 @@ pub(super) fn start_batch(
     predicate: ExileCastPredicateV1,
     return_rest_to_bottom: bool,
     path: Vec<u16>,
-) -> Result<bool, String> {
+) -> Result<bool, StopV1> {
     let top_only = batch_top_only(
         state,
         pending,
@@ -589,124 +606,125 @@ pub(super) fn start_batch(
         return_rest_to_bottom,
         &path,
     )?;
-    let mut staged = state.clone();
-    let mut scans = Vec::new();
-    if top_only {
-        let history_start = staged.engine.event_history.len();
-        for player in &players {
-            let player = pending.ctx.resolve_player(*player, &staged);
-            let original_library = staged.players[player.index()]
-                .library
-                .iter()
-                .map(|id| bind(&staged, *id))
-                .collect::<Vec<_>>();
-            scans.push(ExileScanV1 {
-                player,
-                original_library,
-                exiled: vec![],
-                hit: None,
-                history_start,
-                history_end: 0,
-            });
-        }
-        let tops = scans
-            .iter()
-            .filter_map(|scan| scan.original_library.first().copied())
-            .collect::<Vec<_>>();
-        // One native batch, not a succession of player-specific transitions.
-        if staged.etali_commit_receipts_v1 {
-            let id = pending.resolving_item.v4.stack_item_id;
-            crate::etali_primal_storm_receipts_v1::record_batch_started(
-                &mut staged,
-                id,
-                tops.len(),
-            )?;
-            for &top in &tops {
-                validate_effect_object_binding(&staged, top)?;
+    stage_exile_v1(state, pending.ctx.source, |staged| {
+        let mut scans = Vec::new();
+        if top_only {
+            let history_start = staged.engine.event_history.len();
+            for player in &players {
+                let player = pending.ctx.resolve_player(*player, staged);
+                let original_library = staged.players[player.index()]
+                    .library
+                    .iter()
+                    .map(|id| bind(staged, *id))
+                    .collect::<Vec<_>>();
+                scans.push(ExileScanV1 {
+                    player,
+                    original_library,
+                    exiled: vec![],
+                    hit: None,
+                    history_start,
+                    history_end: 0,
+                });
             }
-            event::propose_and_commit_batch(
-                &mut staged,
-                tops.iter()
-                    .map(|top| {
-                        crate::etali_primal_storm_receipts_v1::exile_proposal(top.object, id)
-                    })
-                    .collect(),
-            );
-            crate::etali_primal_storm_receipts_v1::record_batch_committed(
-                &mut staged,
-                id,
-                history_start,
-            )?;
+            let tops = scans
+                .iter()
+                .filter_map(|scan| scan.original_library.first().copied())
+                .collect::<Vec<_>>();
+            // One native batch, not a succession of player-specific transitions.
+            if staged.etali_commit_receipts_v1 {
+                let id = pending.resolving_item.v4.stack_item_id;
+                crate::etali_primal_storm_receipts_v1::record_batch_started(
+                    staged,
+                    id,
+                    tops.len(),
+                )?;
+                crossed_v1(staged)?;
+                for &top in &tops {
+                    validate_effect_object_binding(staged, top)?;
+                }
+                event::try_propose_and_commit_batch(
+                    staged,
+                    tops.iter()
+                        .map(|top| {
+                            crate::etali_primal_storm_receipts_v1::exile_proposal(top.object, id)
+                        })
+                        .collect(),
+                )?;
+                crate::etali_primal_storm_receipts_v1::record_batch_committed(
+                    staged,
+                    id,
+                    history_start,
+                )?;
+                crossed_v1(staged)?;
+            } else {
+                try_commit_zone_change_batch_v1(staged, &tops, Zone::Exile, false)?;
+            }
+            let history_end = staged.engine.event_history.len();
+            if staged.engine.halted.is_some() {
+                return Err("top-card exile batch halted".into());
+            }
+            for scan in &mut scans {
+                scan.history_end = history_end;
+                if let Some(original) = scan.original_library.first() {
+                    let card = bind(staged, original.object);
+                    if card.expected_zone != Zone::Exile {
+                        return Err("top-card exile encountered unsupported replacement".into());
+                    }
+                    scan.exiled.push(card);
+                    if batch_qualifies(staged, card.object, predicate) {
+                        scan.hit = Some(card);
+                    }
+                }
+            }
         } else {
-            commit_zone_change_batch(&mut staged, &tops, Zone::Exile, false)?;
-        }
-        let history_end = staged.engine.event_history.len();
-        if staged.engine.halted.is_some() {
-            return Err("top-card exile batch halted".into());
-        }
-        for scan in &mut scans {
-            scan.history_end = history_end;
-            if let Some(original) = scan.original_library.first() {
-                let card = bind(&staged, original.object);
-                if card.expected_zone != Zone::Exile {
-                    return Err("top-card exile encountered unsupported replacement".into());
+            for player in &players {
+                let player = pending.ctx.resolve_player(*player, staged);
+                if scans.iter().any(|scan: &ExileScanV1| scan.player == player) {
+                    return Err("exile scan repeats a player".into());
                 }
-                scan.exiled.push(card);
-                if batch_qualifies(&staged, card.object, predicate) {
-                    scan.hit = Some(card);
+                let original_library = staged.players[player.index()]
+                    .library
+                    .iter()
+                    .map(|id| bind(staged, *id))
+                    .collect::<Vec<_>>();
+                let mut scan = ExileScanV1 {
+                    player,
+                    original_library,
+                    exiled: vec![],
+                    hit: None,
+                    history_start: staged.engine.event_history.len(),
+                    history_end: 0,
+                };
+                for original in &scan.original_library {
+                    event::try_propose_and_commit(
+                        staged,
+                        event::ProposedEvent::zone_change(original.object, Zone::Exile),
+                    )?;
+                    let card = bind(staged, original.object);
+                    if card.expected_zone != Zone::Exile {
+                        return Err("exile-until encountered unsupported replacement".into());
+                    }
+                    scan.exiled.push(card);
+                    if batch_qualifies(staged, card.object, predicate) {
+                        scan.hit = Some(card);
+                        break;
+                    }
                 }
+                scan.history_end = staged.engine.event_history.len();
+                scans.push(scan);
             }
         }
-    } else {
-        for player in &players {
-            let player = pending.ctx.resolve_player(*player, &staged);
-            if scans.iter().any(|scan: &ExileScanV1| scan.player == player) {
-                return Err("exile scan repeats a player".into());
-            }
-            let original_library = staged.players[player.index()]
-                .library
-                .iter()
-                .map(|id| bind(&staged, *id))
-                .collect::<Vec<_>>();
-            let mut scan = ExileScanV1 {
-                player,
-                original_library,
-                exiled: vec![],
-                hit: None,
-                history_start: staged.engine.event_history.len(),
-                history_end: 0,
-            };
-            for original in &scan.original_library {
-                event::propose_and_commit(
-                    &mut staged,
-                    event::ProposedEvent::zone_change(original.object, Zone::Exile),
-                );
-                let card = bind(&staged, original.object);
-                if card.expected_zone != Zone::Exile {
-                    return Err("exile-until encountered unsupported replacement".into());
-                }
-                scan.exiled.push(card);
-                if batch_qualifies(&staged, card.object, predicate) {
-                    scan.hit = Some(card);
-                    break;
-                }
-            }
-            scan.history_end = staged.engine.event_history.len();
-            scans.push(scan);
-        }
-    }
-    let choice = ExileBatchChoice {
-        players,
-        predicate,
-        return_rest_to_bottom,
-        scans,
-        cast: vec![],
-        path,
-        remaining: pending.frames.clone(),
-    };
-    let suspended = offer_batch(&mut staged, pending, choice)?;
-    *state = staged;
-    Ok(suspended)
+        let choice = ExileBatchChoice {
+            players,
+            predicate,
+            return_rest_to_bottom,
+            scans,
+            cast: vec![],
+            path,
+            remaining: pending.frames.clone(),
+        };
+        offer_batch(staged, pending, choice)
+    })
 }
 pub(super) fn validate_batch(
     state: &GameState,
@@ -835,16 +853,17 @@ pub(super) fn offer_batch(
     state: &mut GameState,
     pending: &mut EffectContinuation,
     choice: ExileBatchChoice,
-) -> Result<bool, String> {
+) -> Result<bool, StopV1> {
     validate_batch(state, pending, &choice)?;
     let candidates = batch_candidates(state, pending, &choice);
     if candidates.is_empty() {
-        finish_batch(state, &choice)?;
+        finish_batch(state, pending.ctx.source, &choice)?;
         crate::etali_primal_storm_receipts_v1::record_finished(
             state,
             &pending.resolving_item,
             false,
         );
+        crossed_v1(state)?;
         return Ok(false);
     }
     pending.choice = Some(PendingEffectChoice::SelectTargets {
@@ -870,7 +889,7 @@ pub(super) fn finish_batch_selection(
     pending: &mut EffectContinuation,
     mut choice: ExileBatchChoice,
     selected: &[EffectObjectBinding],
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     validate_batch(state, pending, &choice)?;
     if selected.len() > 1
         || selected
@@ -893,31 +912,36 @@ pub(super) fn finish_batch_selection(
             path,
         });
     } else {
-        finish_batch(state, &choice)?;
+        finish_batch(state, pending.ctx.source, &choice)?;
         crate::etali_primal_storm_receipts_v1::record_finished(
             state,
             &pending.resolving_item,
             true,
         );
+        crossed_v1(state)?;
     }
     Ok(())
 }
-fn finish_batch(state: &mut GameState, choice: &ExileBatchChoice) -> Result<(), String> {
+fn finish_batch(
+    state: &mut GameState,
+    source: ObjectId,
+    choice: &ExileBatchChoice,
+) -> Result<(), StopV1> {
     if !choice.return_rest_to_bottom {
         return Ok(());
     }
-    let mut staged = state.clone();
-    for scan in &choice.scans {
-        let remaining = scan
-            .exiled
-            .iter()
-            .filter(|card| !choice.cast.contains(card))
-            .copied()
-            .collect::<Vec<_>>();
-        bottom(&mut staged, scan.player, &remaining)?;
-    }
-    *state = staged;
-    Ok(())
+    stage_exile_v1(state, source, |staged| {
+        for scan in &choice.scans {
+            let remaining = scan
+                .exiled
+                .iter()
+                .filter(|card| !choice.cast.contains(card))
+                .copied()
+                .collect::<Vec<_>>();
+            bottom(staged, scan.player, &remaining)?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(all(

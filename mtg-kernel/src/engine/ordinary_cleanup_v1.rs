@@ -2,6 +2,8 @@
 //! historical world or a disposed-stack outcome. The active player's hand is
 //! bound only while the actual discard decision is outstanding.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use std::hash::{Hash, Hasher};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,7 +80,8 @@ fn set_phase(state: &mut GameState, phase: PhaseV1) -> Result<(), String> {
     state
         .engine
         .event_history
-        .push(CommittedEvent::OrdinaryCleanupStageV1 { stage });
+        .push(CommittedEvent::OrdinaryCleanupStageV1 { stage })
+        .defer_crossing_v1();
     Ok(())
 }
 fn validate_stages(state: &GameState) -> Result<Option<(usize, &StageV1)>, String> {
@@ -404,10 +407,17 @@ pub(crate) fn begin(state: &mut GameState) -> Result<(), String> {
                     .map_err(|_| "ordinary cleanup completion exceeds u64")?,
                 phase: PhaseV1::EndCompleted,
             };
-            state
+            if state
                 .engine
                 .event_history
-                .push(CommittedEvent::OrdinaryCleanupStageV1 { stage });
+                .push(CommittedEvent::OrdinaryCleanupStageV1 { stage })
+                .is_err()
+            {
+                // The stage receipt is the crossing: no cleanup owner, hand
+                // capture or discard follows it; the advance loop's next
+                // pass settles it.
+                return Ok(());
+            }
             index
         }
         None => return Err("ordinary cleanup has no actual beginning End step".into()),
@@ -446,6 +456,7 @@ fn start_discard(state: &mut GameState) -> Result<(), String> {
             count,
             resume: DiscardResume::None,
         });
+        crate::engine::record_unbound_discard_owner_v1(state, None);
         set_phase(state, PhaseV1::Discard)
     } else {
         set_phase(state, PhaseV1::Expiration)
@@ -475,8 +486,16 @@ pub(crate) fn answer_discard(state: &mut GameState, chosen: Vec<ObjectId>) -> Re
         commit_discarded_cards(state, &chosen);
     } else {
         for id in chosen {
+            // A discard may be the crossing: no further discard follows.
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return Ok(());
+            }
             commit_discarded_card(state, id);
         }
+    }
+    // Nor any capture clear or stage receipt after it.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
     }
     state
         .engine
@@ -499,10 +518,21 @@ pub(crate) fn drive(state: &mut GameState) -> Result<bool, String> {
         return Ok(false);
     }
     validate(state)?;
+    // Each stage may carry the interval past the bound: settle and stop
+    // before the next expiration, collection or phase change.
+    if super::stop_at_crossing_v1(state) {
+        return Ok(true);
+    }
     expire_cleanup_effects_v1(state).map_err(|_| "ordinary cleanup expiration failed")?;
+    if super::stop_at_crossing_v1(state) {
+        return Ok(true);
+    }
     let waiting = state.engine.pending_triggers.clone();
     let (waiting, sba_changed, triggered) =
         trigger::collect_and_process_with_sba_result_v1(state, waiting);
+    if super::stop_at_crossing_v1(state) {
+        return Ok(true);
+    }
     state.engine.pending_triggers = waiting;
     if check_game_over(state).is_some() {
         set_phase(state, PhaseV1::GameOver)?;
@@ -512,9 +542,16 @@ pub(crate) fn drive(state: &mut GameState) -> Result<bool, String> {
         || !state.engine.pending_triggers.is_empty()
     {
         set_phase(state, PhaseV1::Priority)?;
+        // The stage receipt may be the crossing: nothing changes after it.
+        if super::stop_at_crossing_v1(state) {
+            return Ok(true);
+        }
         reset_priority(state);
     } else {
         set_phase(state, PhaseV1::Finished)?;
+        if super::stop_at_crossing_v1(state) {
+            return Ok(true);
+        }
         state.engine.ordinary_cleanup_v1 = StateV1::default();
     }
     Ok(true)
@@ -542,6 +579,10 @@ pub(super) fn replaced_by_time_stop(state: &mut GameState) -> Result<(), String>
         return Err("end-turn replaced an unfinished ordinary discard".into());
     }
     set_phase(state, PhaseV1::EndedByTimeStop)?;
+    // A crossing stage receipt leaves the owner as it stood; the caller stops.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     state.engine.ordinary_cleanup_v1 = StateV1::default();
     Ok(())
 }

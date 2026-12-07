@@ -1,4 +1,6 @@
 //! Exact Harvester payment, actual moves and token births from the native owner.
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     effect::{harvester_v1 as native, EffectObjectBinding},
     event::{CommittedEvent as E, ProposedEvent},
@@ -81,7 +83,8 @@ fn push(state: &mut GameState, journal: JournalV1) {
         .event_history
         .push(E::HarvesterCommitReceiptV1 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn selected(item: &StackItem) -> bool {

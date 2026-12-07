@@ -1,0 +1,462 @@
+use super::*;
+use crate::eternal_legacy_e8a_v1::{CloakExileV1, E8aOpV1};
+use crate::eternal_vintage_e7b_v1::E7bOpV1;
+
+#[test]
+fn exile_effects_stop_before_their_link_counter_or_life_gain() {
+    use E8aOpV1::*;
+    for (name, op, from) in [
+        ("Emperor of Bones", EmperorExileV1, Zone::Graveyard),
+        ("Flickerwisp", FlickerwispV1, Zone::Battlefield),
+        ("Lion Sash", LionSashExileV1, Zone::Graveyard),
+        ("Skyclave Apparition", SkyclaveExileV1, Zone::Battlefield),
+        ("Solitude", SolitudeV1, Zone::Battlefield),
+    ] {
+        let mut state = world();
+        // Emperor of Bones's exile is its beginning-of-combat trigger and Lion
+        // Sash's its activated ability, of a permanent already in play. The
+        // others are entry triggers of the creature cast from hand.
+        let cast = !matches!(op, EmperorExileV1 | LionSashExileV1);
+        let zone = if cast { Zone::Hand } else { Zone::Battlefield };
+        let source = put(&mut state, P0, name, zone);
+        let target = put(&mut state, P1, "Wild Mongrel", from);
+        let kind = if op == LionSashExileV1 {
+            state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
+            issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+            StackItemKind::ActivatedAbility
+        } else {
+            if cast {
+                // {1}{W}{W}, or Solitude's {3}{W}{W}.
+                let generic = if op == SolitudeV1 { 3 } else { 1 };
+                state.players[0].mana_pool[ManaColor::W.pool_index()] = 2;
+                state.players[0].mana_pool[ManaColor::C.pool_index()] = generic;
+                issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+            }
+            StackItemKind::TriggeredAbility
+        };
+        let context = stack_context(&mut state, source, kind, Some(Target::Object(target)), &[]);
+        let (fits, crossed) = boundary(
+            &state,
+            source,
+            |s| standard_cards_v1::execute(&standard(EternalOpV1::E8aV1(op.clone())), &context, s),
+            moved(target, from, Zone::Exile),
+        );
+        let tail = |s: &GameState| match op {
+            EmperorExileV1 => s
+                .eternal_v1
+                .as_ref()
+                .is_some_and(|e| !e.e8a.emperor_exiles.is_empty()),
+            FlickerwispV1 => s
+                .eternal_v1
+                .as_ref()
+                .is_some_and(|e| !e.e8a.end_step_returns.is_empty()),
+            LionSashExileV1 => s.objects.get(source).counters.plus1_plus1 == 1,
+            SkyclaveExileV1 => s
+                .eternal_v1
+                .as_ref()
+                .is_some_and(|e| !e.e8a.skyclave_exiles.is_empty()),
+            SolitudeV1 => s.players[1].life > state.players[1].life,
+            _ => unreachable!(),
+        };
+        assert!(tail(&fits), "{name}");
+        assert!(!tail(&crossed), "{name}");
+        assert_eq!(crossed.objects.get(target).zone, Zone::Exile);
+    }
+}
+
+#[test]
+fn cloak_departure_keeps_the_outer_flickerwisp_source_on_a_nested_return() {
+    for battlefield in [false, true] {
+        let mut state = world();
+        let source = put(&mut state, P0, "Flickerwisp", Zone::Hand);
+        let cloak = put(
+            &mut state,
+            P1,
+            "Cloak and Dagger, Entwined",
+            Zone::Battlefield,
+        );
+        let first = put(&mut state, P1, "Wild Mongrel", Zone::Exile);
+        let second = put(&mut state, P1, "Island", Zone::Exile);
+        // Flickerwisp is cast; its entry trigger targets the Cloak.
+        state.players[0].mana_pool[ManaColor::W.pool_index()] = 2;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+        issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+        let context = stack_context(
+            &mut state,
+            source,
+            StackItemKind::TriggeredAbility,
+            Some(Target::Object(cloak)),
+            &[],
+        );
+        // The cards the Cloak exiled, recorded once the trigger is on the
+        // stack.
+        for (id, to_battlefield) in [(first, battlefield), (second, false)] {
+            let record = CloakExileV1 {
+                source: link(&state, cloak),
+                card: link(&state, id),
+                to_battlefield,
+            };
+            state
+                .eternal_v1
+                .get_or_insert_with(Default::default)
+                .e8a
+                .cloak_exiles
+                .push(record);
+        }
+        let destination = if battlefield {
+            Zone::Battlefield
+        } else {
+            Zone::Hand
+        };
+        let (fits, crossed) = boundary(
+            &state,
+            source,
+            |s| {
+                standard_cards_v1::execute(
+                    &standard(EternalOpV1::E8aV1(E8aOpV1::FlickerwispV1)),
+                    &context,
+                    s,
+                )
+            },
+            moved(first, Zone::Exile, destination),
+        );
+        assert_eq!(fits.objects.get(second).zone, Zone::Hand);
+        assert_eq!(crossed.objects.get(second).zone, Zone::Exile);
+        assert!(crossed.eternal_v1.unwrap().e8a.end_step_returns.is_empty());
+    }
+}
+
+#[test]
+fn tamiyo_stops_in_exile_before_returning_transformed() {
+    let mut state = world();
+    let source = put(
+        &mut state,
+        P0,
+        "Tamiyo, Inquisitive Student",
+        Zone::Battlefield,
+    );
+    let context = ctx(&state, source, &[]);
+    let (fits, crossed) = boundary(
+        &state,
+        source,
+        |s| {
+            standard_cards_v1::execute(
+                &standard(EternalOpV1::ExileThenReturnTransformedV1),
+                &context,
+                s,
+            )
+        },
+        moved(source, Zone::Battlefield, Zone::Exile),
+    );
+    assert_eq!(fits.objects.get(source).v4.face_index, 1);
+    assert_eq!(fits.objects.get(source).zone, Zone::Battlefield);
+    assert_eq!(crossed.objects.get(source).zone, Zone::Exile);
+}
+
+#[test]
+fn emrakul_graveyard_batch_stops_before_the_second_move_and_shuffle() {
+    let mut state = world();
+    // Two library cards, so a shuffle consumes randomness.
+    for card in ["Plains", "Forest"] {
+        put(&mut state, P0, card, Zone::Library);
+    }
+    let source = put(&mut state, P0, "Emrakul, the Aeons Torn", Zone::Hand);
+    // Emrakul is put into the graveyard first, so its move is the batch's
+    // first.
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(source, Zone::Graveyard),
+    );
+    let second = put(&mut state, P0, "Island", Zone::Graveyard);
+    let context = stack_context(
+        &mut state,
+        source,
+        StackItemKind::TriggeredAbility,
+        None,
+        &[],
+    );
+    let (fits, crossed) = boundary(
+        &state,
+        source,
+        |s| {
+            standard_cards_v1::execute(
+                &standard(EternalOpV1::ShuffleGraveyardIntoLibrary),
+                &context,
+                s,
+            )
+        },
+        moved(source, Zone::Graveyard, Zone::Library),
+    );
+    assert_eq!(fits.objects.get(second).zone, Zone::Library);
+    assert_eq!(crossed.objects.get(second).zone, Zone::Graveyard);
+    // The completed run shuffles the library; the crossed run does not.
+    assert_ne!(fits.legacy_rng(), state.legacy_rng());
+    assert_eq!(crossed.legacy_rng(), state.legacy_rng());
+}
+
+#[test]
+fn ragavan_exiles_without_publishing_permission_on_crossing() {
+    let mut state = world();
+    let source = put(
+        &mut state,
+        P0,
+        "Ragavan, Nimble Pilferer",
+        Zone::Battlefield,
+    );
+    let top = state.players[1].library[0];
+    // Ragavan attacks; its combat damage trigger goes on the stack.
+    let context = stack_context(
+        &mut state,
+        source,
+        StackItemKind::TriggeredAbility,
+        None,
+        &[source],
+    );
+    let (fits, crossed) = boundary(
+        &state,
+        source,
+        |s| {
+            standard_cards_v1::execute(
+                &standard(EternalOpV1::E7bV1(E7bOpV1::RagavanV1)),
+                &context,
+                s,
+            )
+        },
+        moved(top, Zone::Library, Zone::Exile),
+    );
+    assert!(fits
+        .engine
+        .exile_play_permissions
+        .iter()
+        .any(|p| p.object == top));
+    assert!(crossed.engine.exile_play_permissions.is_empty());
+}
+
+#[test]
+fn cauldron_exile_stops_before_the_link_is_written() {
+    let mut state = world();
+    let source = put(&mut state, P0, "Agatha's Soul Cauldron", Zone::Battlefield);
+    let target = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
+    issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+    let context = stack_context(
+        &mut state,
+        source,
+        StackItemKind::ActivatedAbility,
+        Some(Target::Object(target)),
+        &[],
+    );
+    let (fits, crossed) = boundary(
+        &state,
+        source,
+        |s| standard_cards_v1::execute(&StandardOpV1::ExileTargetCardWithSource, &context, s),
+        moved(target, Zone::Graveyard, Zone::Exile),
+    );
+    assert_eq!(
+        fits.objects.get(target).v4.exiled_by,
+        Some(link(&state, source))
+    );
+    assert_eq!(crossed.objects.get(target).v4.exiled_by, None);
+}
+
+#[test]
+fn swift_reconfiguration_stops_before_attachment() {
+    let mut state = world();
+    let source = put(&mut state, P0, "Swift Reconfiguration", Zone::Hand);
+    let target = put(&mut state, P0, "Wild Mongrel", Zone::Battlefield);
+    state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
+    begin_cast(&mut state, P0, source);
+    apply_choose_target(&mut state, Target::Object(target)).unwrap();
+    finalize_cast(&mut state, Vec::new()).unwrap();
+    let (fits, crossed) = boundary(
+        &state,
+        source,
+        resolve_top_of_stack,
+        moved(source, Zone::Stack, Zone::Battlefield),
+    );
+    assert_eq!(
+        fits.objects.get(source).v4.attached_to,
+        Some(link(&state, target))
+    );
+    assert_eq!(crossed.objects.get(source).v4.attached_to, None);
+    assert!(crossed.objects.get(target).attachments.is_empty());
+}
+
+fn incubator_from_sunfall(state: &mut GameState) -> ObjectId {
+    put(state, P1, "Llanowar Elves", Zone::Battlefield);
+    let sunfall = put(state, P0, "Sunfall", Zone::Hand);
+    state.players[P0.index()].mana_pool[ManaColor::W.pool_index()] = 2;
+    state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 3;
+    issue_and_step_for_test(state, Action::CastSpell(sunfall)).unwrap();
+    drive_to_item(state, sunfall, StackItemKind::Spell, None, &[]);
+    assert_eq!(resolve_top_of_stack(state), ResolutionProgress::Complete);
+
+    let [incubator] = state.players[P0.index()].battlefield.as_slice() else {
+        panic!("Sunfall created one token");
+    };
+    let incubator = *incubator;
+    let token = state.objects.get(incubator);
+    assert_eq!(
+        token.card_def,
+        card_def::card_id_by_name("Incubator Token").unwrap()
+    );
+    assert_eq!(token.counters.plus1_plus1, 1);
+
+    state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+    issue_and_step_for_test(state, Action::ActivateAbility(incubator, 0)).unwrap();
+    drive_to_item(state, incubator, StackItemKind::ActivatedAbility, None, &[]);
+    assert_eq!(resolve_top_of_stack(state), ResolutionProgress::Complete);
+    assert_eq!(state.objects.get(incubator).v4.face_index, 1);
+    incubator
+}
+
+#[test]
+fn chariot_copy_stops_at_creation_and_at_the_copied_face() {
+    for (token, doubled, transformed) in [
+        ("Green Cat Token", false, false),
+        ("Green Cat Token", true, false),
+        ("Incubator Token", false, true),
+    ] {
+        let mut state = world();
+        let incubator = transformed.then(|| incubator_from_sunfall(&mut state));
+        let greaves = put(&mut state, P0, "Lightning Greaves", Zone::Battlefield);
+        let source = put(&mut state, P0, "Esika's Chariot", Zone::Hand);
+        state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 3;
+        issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+        drive_to_item(&mut state, source, StackItemKind::Spell, None, &[]);
+        assert_eq!(
+            resolve_top_of_stack(&mut state),
+            ResolutionProgress::Complete
+        );
+        drive_to_item(
+            &mut state,
+            source,
+            StackItemKind::TriggeredAbility,
+            None,
+            &[],
+        );
+        assert_eq!(
+            resolve_top_of_stack(&mut state),
+            ResolutionProgress::Complete
+        );
+
+        let cat_def = card_def::card_id_by_name("Green Cat Token").unwrap();
+        let cats: Vec<_> = state.players[0]
+            .battlefield
+            .iter()
+            .copied()
+            .filter(|id| state.objects.get(*id).card_def == cat_def)
+            .collect();
+        assert_eq!(cats.len(), 2);
+        let def = card_def::card_id_by_name(token).unwrap();
+        let original = incubator.unwrap_or(cats[0]);
+        if transformed {
+            put(
+                &mut state,
+                P0,
+                "Staff of the Storyteller",
+                Zone::Battlefield,
+            );
+        }
+        if doubled {
+            let elspeth = put(&mut state, P0, "Elspeth, Storm Slayer", Zone::Battlefield);
+            crate::planeswalker_v1::add_loyalty_counters(&mut state, elspeth, 5);
+        }
+
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        for cat in cats {
+            let target = Target::Object(cat);
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::ChooseEffectTargets { legal_targets, .. }
+                    if legal_targets.contains(&target)
+            ));
+            step(&mut state, Action::ChooseEffectTarget(target)).unwrap();
+        }
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseEffectTargets {
+                can_finish: true,
+                ..
+            }
+        ));
+        step(&mut state, Action::FinishEffectSelection).unwrap();
+        drive_to_item(
+            &mut state,
+            source,
+            StackItemKind::ActivatedAbility,
+            None,
+            &[],
+        );
+        assert_eq!(
+            resolve_top_of_stack(&mut state),
+            ResolutionProgress::Complete
+        );
+
+        // Equip the crewed Chariot so it can attack on the turn it enters.
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(greaves, 0)).unwrap();
+        drive_to_item(
+            &mut state,
+            greaves,
+            StackItemKind::ActivatedAbility,
+            Some(Target::Object(source)),
+            &[],
+        );
+        assert_eq!(
+            resolve_top_of_stack(&mut state),
+            ResolutionProgress::Complete
+        );
+        assert!(can_attack(&state, source));
+        drive_to_item(
+            &mut state,
+            source,
+            StackItemKind::TriggeredAbility,
+            Some(Target::Object(original)),
+            &[source],
+        );
+        assert_eq!(
+            state.stack.last().unwrap().targets,
+            [Target::Object(original)]
+        );
+        let (fits, crossed) = boundary(&state, source, resolve_top_of_stack, |e| {
+            if transformed {
+                matches!(e, CommittedEvent::Transformed { object, face_index: 1 } if *object != original)
+            } else {
+                matches!(e, CommittedEvent::CreateToken { token_def, .. } if *token_def == def)
+            }
+        });
+        assert!(fits.stack.is_empty());
+        assert!(crossed.stack.is_empty());
+        let copies = |s: &GameState| {
+            s.players[0]
+                .battlefield
+                .iter()
+                .filter(|&&id| id != original && s.objects.get(id).card_def == def)
+                .count()
+        };
+        let initial = copies(&state);
+        assert_eq!(copies(&fits) - initial, if doubled { 2 } else { 1 });
+        assert_eq!(copies(&crossed) - initial, 1);
+        if transformed {
+            assert!(
+                fits.eternal_v1
+                    .unwrap()
+                    .c3c
+                    .staff_tokens
+                    .last()
+                    .unwrap()
+                    .creature
+            );
+            assert!(
+                !crossed
+                    .eternal_v1
+                    .unwrap()
+                    .c3c
+                    .staff_tokens
+                    .last()
+                    .unwrap()
+                    .creature
+            );
+        }
+    }
+}

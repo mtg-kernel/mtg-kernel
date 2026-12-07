@@ -1,6 +1,8 @@
 //! The printed graveyard permission is separate from every granted permission.
 use super::*;
 use crate::effect::greatwurm_v1::{self as native, UnitV1};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -251,7 +253,8 @@ pub(super) fn record_input(state: &mut GameState, p: &PendingCast) -> Option<u64
         .event_history
         .push(CommittedEvent::GreatwurmCounterInputV1 {
             input: Box::new(paid),
-        });
+        })
+        .defer_crossing_v1();
     Some(index)
 }
 pub(super) fn record_paid(
@@ -293,7 +296,8 @@ pub(super) fn record_paid(
         .push(CommittedEvent::GreatwurmCounterPaymentV1 {
             paid,
             input_history_index,
-        });
+        })
+        .defer_crossing_v1();
     Ok(Some(index))
 }
 fn validated_paid(

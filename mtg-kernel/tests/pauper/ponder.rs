@@ -94,7 +94,7 @@ fn ready_ponder(library_names: &[&str]) -> (GameState, ObjectId, Vec<ObjectId>) 
 }
 
 fn cast_ponder(state: &mut GameState, ponder: ObjectId) {
-    engine::step(state, Action::CastSpell(ponder)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(ponder)).unwrap();
     assert_eq!(state.objects.get(ponder).zone, Zone::Stack);
     assert!(state.stack.iter().any(|item| item.source == ponder));
 }
@@ -109,7 +109,7 @@ fn next_ponder_choice(state: &mut GameState, ponder: ObjectId) -> Decision {
             {
                 return decision;
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision before Ponder choice: {other:?}"),
         }
     }
@@ -195,7 +195,7 @@ fn assert_boolean_decision(decision: &Decision, ponder: ObjectId) {
 }
 
 fn finish_boolean(state: &mut GameState, ponder: ObjectId, shuffle: bool) -> Decision {
-    engine::step(state, Action::ChooseEffectBoolean(shuffle)).unwrap();
+    crate::issue_v1::step(state, Action::ChooseEffectBoolean(shuffle)).unwrap();
     assert!(state
         .engine
         .pending_effect
@@ -225,7 +225,7 @@ fn choose_explicit_order(
                 ..
             } if actual == selected_count as u16
         ));
-        engine::step(state, Action::ChooseEffectTarget(Target::Object(object))).unwrap();
+        crate::issue_v1::step(state, Action::ChooseEffectTarget(Target::Object(object))).unwrap();
     }
     let boolean = if explicit_order.is_empty() {
         next_ponder_choice(state, ponder)
@@ -260,13 +260,13 @@ fn ponder_no_shuffle_golden_is_deepest_first_atomic_stable_and_restorable() {
     let reorder_snapshot = state.snapshot();
     let reorder_hash = state.state_hash();
 
-    engine::step(&mut state, Action::ChooseEffectTarget(Target::Object(*a))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectTarget(Target::Object(*a))).unwrap();
     let after_first = state.clone();
     assert!(engine::step(&mut state, Action::ChooseEffectTarget(Target::Object(*a))).is_err());
     assert_eq!(state, after_first, "a consumed reorder action is stale");
     let second = immediate_ponder_choice(&mut state, ponder);
     assert_reorder_decision(&second, ponder, 1, &[*b, *c]);
-    engine::step(&mut state, Action::ChooseEffectTarget(Target::Object(*c))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectTarget(Target::Object(*c))).unwrap();
     assert_eq!(
         state.players[0].library, library,
         "answering the final pick only records the continuation"
@@ -300,7 +300,7 @@ fn ponder_no_shuffle_golden_is_deepest_first_atomic_stable_and_restorable() {
     let boolean_hash = state.state_hash();
     let history_start = state.engine.event_history.len();
 
-    engine::step(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
     assert!(state.players[0].hand.is_empty());
     assert_eq!(state.players[0].library, vec![*b, *c, *a, *d]);
     let answered_boolean = state.clone();
@@ -552,7 +552,7 @@ fn ponder_private_reorder_redacts_nonowner_and_updates_preexisting_knowledge() {
         4,
         "a private look does not erase valid preexisting facts"
     );
-    engine::step(
+    crate::issue_v1::step(
         &mut informed,
         Action::ChooseEffectTarget(Target::Object(library[0])),
     )
@@ -602,7 +602,7 @@ fn ponder_private_reorder_redacts_nonowner_and_updates_preexisting_knowledge() {
             ..
         } if selected_targets.is_empty() && legal_targets.is_empty()
     ));
-    engine::step(
+    crate::issue_v1::step(
         &mut informed,
         Action::ChooseEffectTarget(Target::Object(library[2])),
     )
@@ -669,7 +669,7 @@ fn ponder_short_libraries_zero_one_two_three_and_deck_out_are_exact() {
                 } if actual == selected_count as u16
             ));
             let legal = reorder_actions(&state, &decision);
-            engine::step(
+            crate::issue_v1::step(
                 &mut state,
                 Action::ChooseEffectTarget(Target::Object(legal[0].0)),
             )
@@ -847,7 +847,7 @@ fn a_countered_ponder_does_not_look_reorder_shuffle_or_draw() {
                 ..
             } if !counter_announced => {
                 assert!(castable_spells.contains(&counterspell));
-                engine::step(&mut state, Action::CastSpell(counterspell)).unwrap();
+                crate::issue_v1::step(&mut state, Action::CastSpell(counterspell)).unwrap();
                 counter_announced = true;
             }
             Decision::ChooseTargets {
@@ -857,9 +857,12 @@ fn a_countered_ponder_does_not_look_reorder_shuffle_or_draw() {
                 ..
             } if spell == counterspell => {
                 assert!(legal_targets.contains(&Target::Object(ponder)));
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(ponder))).unwrap();
+                crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(ponder)))
+                    .unwrap();
             }
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected Counterspell decision: {other:?}"),
         }
     }
@@ -945,7 +948,8 @@ fn ponder_v2_boolean_boundary_is_exact_at_max_and_healthy_ordinals() {
     // answered Boolean frame survives a serde round-trip and replays
     // identically; the later frame consumes exactly one ordinal.
     let mut healthy = into_environment_v2(&staged, HEALTHY_V2_FRAGMENT);
-    engine::step(&mut healthy, Action::ChooseEffectBoolean(true)).expect("accepting is legal");
+    crate::issue_v1::step(&mut healthy, Action::ChooseEffectBoolean(true))
+        .expect("accepting is legal");
     assert_eq!(
         healthy
             .environment_randomization_v2()

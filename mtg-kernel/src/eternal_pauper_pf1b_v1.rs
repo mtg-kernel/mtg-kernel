@@ -501,7 +501,8 @@ fn finish_bugler(
         if !binding_live(state, *card) {
             return Err("a Militia Bugler card left the library".into());
         }
-        event::propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Hand));
+        event::try_propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Hand))
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
         if state.objects.get(card.object).zone == Zone::Hand {
             // spellbench-public-reveal: hand card revealed by the card rules.
             state.reveal_distinct_hand_card(player.opponent(), player, card.object)?;

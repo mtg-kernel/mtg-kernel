@@ -2,6 +2,8 @@
 //! named adversarial/control/permission operands are setup primitives.
 use super::*;
 use crate::policy_observation_v6::tests::put;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 const NAME: &str = "Tinybones, Bauble Burglar";
 fn id(name: &str) -> u16 {
     card_def::card_id_by_name(name).unwrap_or_else(|| panic!("registered fixture {name}"))
@@ -51,8 +53,8 @@ fn next(s: &mut GameState) -> Decision {
 }
 fn act(s: &mut GameState, a: Action) {
     let mut r = restore(s);
-    step(&mut r, a.clone()).unwrap();
-    step(s, a).unwrap();
+    issue_and_step_for_test(&mut r, a.clone()).unwrap();
+    issue_and_step_for_test(s, a).unwrap();
     assert_eq!(*s, r);
     assert_eq!(s.state_hash(), r.state_hash());
 }
@@ -257,7 +259,7 @@ fn exact_printing_paid_cast_sickness_sorcery_cost_and_opponent_choice_both_seats
         assert!(card_def::preflight_fully_supported_deck(&[490]).is_err());
         assert!(!available_activatable_abilities(p, &s).contains(&(tiny, 0)));
         let before = s.clone();
-        assert!(step(&mut s, Action::ActivateAbility(tiny, 0)).is_err());
+        assert!(issue_and_step_for_test(&mut s, Action::ActivateAbility(tiny, 0)).is_err());
         assert_eq!(s, before);
         turn(&mut s, p);
         stashed(&mut s, p, tiny, card);
@@ -470,7 +472,7 @@ fn foreign_stashed_land_keeps_owner_enters_under_grantee_and_uses_normal_quota_b
         assert_eq!(s.players[p.index()].lands_played_this_turn, 1);
         assert!(!land_drop_candidates(p, &s).contains(&second));
         let before = s.clone();
-        assert!(step(&mut s, Action::PlayLand(second)).is_err());
+        assert!(issue_and_step_for_test(&mut s, Action::PlayLand(second)).is_err());
         assert_eq!(s, before);
         validate_state(&restore(&s)).unwrap();
     }
@@ -516,7 +518,7 @@ fn native_trigger_restore_rejects_erased_duplicate_foreign_and_raw_context_input
         let index = publication(&s, &row).unwrap().unwrap();
         let assert_refusal = |mut bad: GameState| {
             let before = bad.clone();
-            assert!(step(&mut bad, Action::Pass).is_err());
+            assert!(issue_and_step_for_test(&mut bad, Action::Pass).is_err());
             assert_eq!(bad, before);
         };
         let mut erased = restore(&s);
@@ -537,7 +539,8 @@ fn native_trigger_restore_rejects_erased_duplicate_foreign_and_raw_context_input
         duplicate
             .engine
             .event_history
-            .push(duplicate.engine.event_history[index as usize].clone());
+            .push(duplicate.engine.event_history[index as usize].clone())
+            .defer_crossing_v1();
         assert_refusal(duplicate);
         let mut missing = restore(&s);
         missing.engine.event_history.retain(|e|!matches!(e,CommittedEvent::TinybonesV72{journal}if matches!(journal.as_ref(),JournalV72::Discarded(_))));
@@ -644,12 +647,12 @@ fn independent_prepaid_hidden_worlds_and_stash_counter_forgery_refusals_both_sea
             let mut changed = restore(&s);
             changed.objects.get_mut(card).counters.stash = 2;
             let before = changed.clone();
-            assert!(step(&mut changed, Action::Pass).is_err());
+            assert!(issue_and_step_for_test(&mut changed, Action::Pass).is_err());
             assert_eq!(changed, before);
             let mut negative = restore(&s);
             negative.objects.get_mut(card).counters.stash = -1;
             let before = negative.clone();
-            assert!(step(&mut negative, Action::Pass).is_err());
+            assert!(issue_and_step_for_test(&mut negative, Action::Pass).is_err());
             assert_eq!(negative, before);
         }
         assert_eq!(outputs[0], outputs[1]);
@@ -847,7 +850,7 @@ fn foreign_paid_adventure_retains_actual_caster_permission_after_stash_and_sourc
             .unwrap();
         receipt.controller = p.opponent();
         let unchanged = bad.clone();
-        assert!(step(&mut bad, Action::Pass).is_err());
+        assert!(issue_and_step_for_test(&mut bad, Action::Pass).is_err());
         assert_eq!(bad, unchanged);
         // Native illegal-announcement reversal is a labelled primitive, followed
         // by a genuine paid creature cast from its newly rebound exile generation.
@@ -952,12 +955,12 @@ fn paid_stash_independent_permission_native_abort_rebinds_restore_and_own_turn_r
             .unwrap();
         returned.expected_zone_change_count += 1;
         let unchanged = forged.clone();
-        assert!(step(&mut forged, Action::Pass).is_err());
+        assert!(issue_and_step_for_test(&mut forged, Action::Pass).is_err());
         assert_eq!(forged, unchanged);
         let mut missing = restore(&s);
         missing.engine.event_history.retain(|e| !matches!(e,CommittedEvent::TinybonesV72{journal}if matches!(journal.as_ref(),JournalV72::IndependentStashAborted{..})));
         let unchanged = missing.clone();
-        assert!(step(&mut missing, Action::Pass).is_err());
+        assert!(issue_and_step_for_test(&mut missing, Action::Pass).is_err());
         assert_eq!(missing, unchanged);
         let mut restored = restore(&s);
         turn(&mut s, p);

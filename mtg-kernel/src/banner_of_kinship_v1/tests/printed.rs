@@ -591,3 +591,173 @@ fn genuine_paid_replication_copies_banner_with_new_type_preentry_count_and_seaso
         }
     }
 }
+
+fn set_prior_steps(state: &mut GameState, steps: u64) {
+    let mut budget = state.engine.event_history.step_budget_v1();
+    budget.steps = steps;
+    state.engine.event_history.set_step_budget_v1(budget);
+}
+
+/// R4: a real Heraldic Banner resolution reaching its color menu, swept over
+/// every crossing position. No world is copied for a checkpoint after the
+/// crossing; in particular a crossing Banner capture append stops before
+/// the color checkpoint's copy.
+#[test]
+fn step_bound_banner_capture_crossing_copies_no_checkpoint_world_both_seats() {
+    use crate::linked_aura_operation_v1::take_bound_work_counts_v1;
+    use crate::step_bound_v1::{take_driver_counts_v1, STEP_BOUND_V1};
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready(actor);
+        announce(&mut state, actor, "Heraldic Banner");
+        let mut reached = None;
+        for _ in 0..16 {
+            let before = state.clone();
+            let decision = engine::advance_until_decision(&mut state);
+            if matches!(decision, Decision::ChooseEntryColorV36 { player, .. } if player == actor) {
+                reached = Some((before, decision));
+                break;
+            }
+            quiet(&mut state, decision);
+        }
+        let (before, color_menu) = reached.expect("real Heraldic color stage");
+        let carried = before.engine.event_history.step_budget_v1().steps;
+        let mut measured = before.clone();
+        take_driver_counts_v1();
+        take_bound_work_counts_v1();
+        assert_eq!(engine::advance_until_decision(&mut measured), color_menu);
+        let own = *take_driver_counts_v1().last().unwrap() - carried;
+        let counts = take_bound_work_counts_v1();
+        assert!(counts.snapshots >= 1);
+        assert_eq!(counts.crossed_snapshots, 0);
+        assert_eq!(measured, state);
+        assert!((1..STEP_BOUND_V1).contains(&own));
+        let captured = |state: &GameState| {
+            state
+                .engine
+                .event_history
+                .iter()
+                .any(|event| matches!(event, CommittedEvent::BannerEntryColorCapturedV1 { .. }))
+        };
+        let mut crossed_at_capture = false;
+        for prior_steps in (STEP_BOUND_V1 - own..=STEP_BOUND_V1).rev() {
+            let mut branch = before.clone();
+            set_prior_steps(&mut branch, prior_steps);
+            let decision = engine::advance_until_decision(&mut branch);
+            let count = *take_driver_counts_v1().last().unwrap();
+            let counts = take_bound_work_counts_v1();
+            if prior_steps + own == STEP_BOUND_V1 {
+                assert_eq!(decision, color_menu);
+                assert_eq!(count, STEP_BOUND_V1);
+                assert_eq!(branch, state);
+                continue;
+            }
+            assert!(
+                matches!(
+                    decision,
+                    Decision::Halted {
+                        mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                        ..
+                    }
+                ),
+                "prior {prior_steps}: {decision:?}"
+            );
+            assert_eq!(
+                counts.crossed_snapshots, 0,
+                "prior {prior_steps}: a crossed world was copied for a checkpoint"
+            );
+            if !crossed_at_capture && captured(&branch) {
+                crossed_at_capture = true;
+                assert_eq!(counts.snapshots, 0);
+            }
+        }
+        assert!(
+            crossed_at_capture,
+            "the sweep reaches the Banner capture append"
+        );
+    }
+}
+
+/// V1/V2: a mixed Kinship/Banner operation completes with two journals. A
+/// crossing at the Kinship completion stops before the Banner completion's
+/// sort and append: exactly 65,537, and that journal is absent.
+#[test]
+fn step_bound_mixed_completion_crossing_appends_no_later_journal_both_seats() {
+    use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready(actor);
+        paid(&mut state, actor, "Llanowar Elves");
+        let first = announce(&mut state, actor, "Banner of Kinship");
+        reach_type(&mut state, actor);
+        choose(&mut state, CreatureTypeV60::Elf);
+        settle(&mut state);
+        event::propose_and_commit(&mut state, ProposedEvent::zone_change(first, Zone::Hand));
+        let heraldic = put(&mut state, actor.opponent(), "Heraldic Banner", Zone::Hand);
+        event::propose_and_commit_batch(
+            &mut state,
+            vec![
+                ProposedEvent::zone_change(heraldic, Zone::Battlefield),
+                ProposedEvent::zone_change(first, Zone::Battlefield),
+            ],
+        );
+        reach_type(&mut state, actor);
+        choose(&mut state, CreatureTypeV60::Druid);
+        assert!(matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::ChooseEntryColorV36 { player, .. } if player == actor.opponent()
+        ));
+        let answer = Action::ChooseEffectOption(2);
+        let mut control = state.clone();
+        engine::step(&mut control, answer.clone()).unwrap();
+        let answer_steps = steps_since_decision_v1(&control);
+        assert!((2..STEP_BOUND_V1).contains(&answer_steps));
+        let history: Vec<CommittedEvent> = control.engine.event_history.iter().cloned().collect();
+        let kinship_completed = |event: &CommittedEvent| {
+            matches!(event, CommittedEvent::KinshipEntryV1 { journal }
+                if matches!(**journal, entry::JournalV1::Completed { .. }))
+        };
+        assert!(kinship_completed(&history[history.len() - 2]));
+        assert!(matches!(
+            history[history.len() - 1],
+            CommittedEvent::BannerEntryOperationCompletedV1 { .. }
+        ));
+
+        // 65,536 at the end: complete.
+        let mut fits = state.clone();
+        set_prior_steps(&mut fits, STEP_BOUND_V1 - answer_steps);
+        engine::step(&mut fits, answer.clone()).unwrap();
+        assert_eq!(steps_since_decision_v1(&fits), STEP_BOUND_V1);
+        assert_eq!(fits, control);
+
+        // The Banner completion is the crossing: 65,537, nothing after.
+        let mut last = state.clone();
+        set_prior_steps(&mut last, STEP_BOUND_V1 + 1 - answer_steps);
+        engine::step(&mut last, answer.clone()).unwrap();
+        assert_eq!(steps_since_decision_v1(&last), STEP_BOUND_V1 + 1);
+
+        // The Kinship completion is the crossing: 65,537, and the Banner
+        // completion is neither sorted nor appended.
+        let mut crossed = state.clone();
+        set_prior_steps(&mut crossed, STEP_BOUND_V1 + 2 - answer_steps);
+        engine::step(&mut crossed, answer.clone()).unwrap();
+        assert_eq!(steps_since_decision_v1(&crossed), STEP_BOUND_V1 + 1);
+        let crossed_history: Vec<CommittedEvent> =
+            crossed.engine.event_history.iter().cloned().collect();
+        assert_eq!(crossed_history.len(), history.len() - 1);
+        assert!(kinship_completed(crossed_history.last().unwrap()));
+        let source = crossed
+            .engine
+            .event_history
+            .step_budget_v1()
+            .halt_source
+            .expect("crossing records its halt");
+        assert_eq!(
+            engine::advance_until_decision(&mut crossed),
+            Decision::Halted {
+                mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                source,
+            }
+        );
+    }
+}

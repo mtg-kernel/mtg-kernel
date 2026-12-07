@@ -141,7 +141,12 @@ impl Packet {
     }
 
     /// Append surviving portions to a LIFO worklist, redirected point first.
-    pub fn apply(mut self, state: &mut GameState, effect: OrdinaryV1, work: &mut Vec<Self>) {
+    pub fn apply(
+        mut self,
+        state: &mut GameState,
+        effect: OrdinaryV1,
+        work: &mut Vec<Self>,
+    ) -> crate::step_bound_v1::ChargeV1 {
         use OrdinaryV1::*;
         match effect {
             Circle { position, shield } => {
@@ -151,7 +156,7 @@ impl Packet {
                         self.damage.source,
                     ));
                 }
-                return;
+                return Ok(());
             }
             Sphere(_) => {
                 self.used.push(effect);
@@ -176,10 +181,10 @@ impl Packet {
                         work.push(self);
                     }
                     work.push(redirected);
-                    return;
+                    return Ok(());
                 }
             }
-            PreventAll => return,
+            PreventAll => return Ok(()),
             SoulScar(mage) => {
                 if crate::eternal_cube_c7b_v1::noncombat_damage_replacement_source(
                     state,
@@ -192,7 +197,7 @@ impl Packet {
                         self.damage.source,
                     ));
                 }
-                return;
+                return Ok(());
             }
             Nishoba(_) => {
                 if crate::eternal_premodern_p2c_v1::statics::prevent_damage(
@@ -200,7 +205,7 @@ impl Packet {
                     &self.damage,
                     crate::eternal_prevention_order_v1::cannot_prevent_damage(state, &self.damage),
                 ) {
-                    return;
+                    return Ok(());
                 }
                 self.used.push(effect);
             }
@@ -211,17 +216,19 @@ impl Packet {
                     id,
                     &mut self.damage,
                 ) {
-                    return;
+                    return Ok(());
                 }
             }
             Registered(replacement) => {
                 self.damage.touched_by.push(replacement.id);
-                let Some(ProposedEvent::Damage(damage)) = event::replacement_apply(
+                let result = event::replacement_apply(
                     &replacement,
                     ProposedEvent::Damage(self.damage),
                     state,
-                ) else {
-                    return;
+                );
+                crate::step_bound_v1::crossed_v1(state)?;
+                let Some(ProposedEvent::Damage(damage)) = result else {
+                    return Ok(());
                 };
                 self.damage = damage;
             }
@@ -229,5 +236,6 @@ impl Packet {
         if self.damage.amount > 0 {
             work.push(self);
         }
+        Ok(())
     }
 }

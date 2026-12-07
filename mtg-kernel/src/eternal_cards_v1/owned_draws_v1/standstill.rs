@@ -165,6 +165,7 @@ pub(crate) fn capture(
     spell: ObjectId,
     caster: PlayerId,
 ) -> Result<Option<EffectOp>, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if !physical(state, source) {
         return Ok(None);
     }
@@ -182,6 +183,12 @@ pub(crate) fn capture(
             source,
         },
     );
+    if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+        crossed.settle_at(state, source.source);
+        return Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into());
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Standstill capture recipe");
     Ok(Some(op(triggered_at, caster)))
 }
 fn trigger(state: &GameState, triggered_at: usize) -> Option<(AbilitySourceContractV4, PlayerId)> {
@@ -274,6 +281,9 @@ pub(crate) fn validate_trigger(
     Ok(())
 }
 pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Standstill publication dispatch");
     let Some(item) = state.stack.iter().find(|row| row.v4.stack_item_id == id) else {
         return Err("Standstill lost its published row".into());
     };
@@ -292,7 +302,7 @@ pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), Stri
             stack_sha256,
         },
     );
-    Ok(())
+    crate::step_bound_v1::crossed_native_v1(state)
 }
 fn resolved(state: &GameState, triggered_at: usize) -> bool {
     rows(state).any(|(_, row)| matches!(row, JournalV1::SacrificeCompleted { triggered_at: original, .. } | JournalV1::Skipped { triggered_at: original, .. } if original == triggered_at))
@@ -409,13 +419,19 @@ pub(super) fn sacrifice_once(
     }
     let sacrifice_at = state.engine.event_history.len();
     event::log_sacrifice(state, source.source);
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Standstill sacrifice move");
     event::propose_and_commit(
         state,
         ProposedEvent::zone_change(source.source, Zone::Graveyard),
     );
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if state.engine.halted.is_some() {
         return Err("Standstill sacrifice was halted".into());
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Standstill departure scan");
     let live = state.objects.get(source.source);
     if live.zone == Zone::Battlefield
         || live.zone_change_count
@@ -447,6 +463,9 @@ pub(super) fn sacrifice_once(
             departed_generation,
         },
     );
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Standstill sacrifice proof");
     if !sacrifice_proof(state, item, triggered_at) {
         return Err("Standstill sacrifice lost its native event proof".into());
     }

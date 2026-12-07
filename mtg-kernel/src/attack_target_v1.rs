@@ -118,6 +118,17 @@ fn pending(state: &GameState) -> Result<&PendingAttackDeclarationV1, String> {
     Ok(pending)
 }
 
+pub(crate) fn pending_decision_source_v1(state: &GameState) -> Option<ObjectId> {
+    let pending = state
+        .engine
+        .combat
+        .attack_targets_v1
+        .as_ref()?
+        .pending
+        .as_ref()?;
+    pending.attackers.get(pending.chosen.len()).copied()
+}
+
 pub(crate) fn decision(state: &GameState) -> Option<Decision> {
     let pending = pending(state).ok()?;
     Some(Decision::ChooseAttackTarget {

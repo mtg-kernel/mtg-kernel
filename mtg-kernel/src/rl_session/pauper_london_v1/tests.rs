@@ -399,12 +399,16 @@ fn pauper_london_stale_and_invalid_actions_are_rejected_without_mutation() {
     // The engine refuses an action that does not answer the current London
     // decision, before any mutation.
     let mut state = session.state.clone();
-    assert!(
-        crate::engine::step(&mut state, Action::ChooseLondonMulligan { mulligan: false }).is_err()
-    );
-    assert!(
-        crate::engine::step(&mut state, Action::ChooseLondonBottom(ObjectId(u32::MAX))).is_err()
-    );
+    assert!(crate::engine::issue_and_step_for_test(
+        &mut state,
+        Action::ChooseLondonMulligan { mulligan: false }
+    )
+    .is_err());
+    assert!(crate::engine::issue_and_step_for_test(
+        &mut state,
+        Action::ChooseLondonBottom(ObjectId(u32::MAX))
+    )
+    .is_err());
     assert_eq!(serde_json::to_vec(&state).unwrap(), before);
 }
 

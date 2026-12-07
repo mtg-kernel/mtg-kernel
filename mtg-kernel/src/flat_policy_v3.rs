@@ -542,7 +542,7 @@ mod tests {
         let mut states = Vec::new();
         for (prefix, pick) in picks.iter().enumerate() {
             states.push((format!("escape-prefix-{prefix}"), state.clone()));
-            engine::step(&mut state, Action::ChooseCostTarget(*pick)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(*pick)).unwrap();
         }
         states.push((format!("escape-prefix-{}", picks.len()), state));
         states
@@ -558,9 +558,12 @@ mod tests {
         );
         for _ in 0..64 {
             match engine::advance_until_decision(&mut state) {
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 Decision::OrderTriggers { pending, .. } if pending.len() == 1 => {
-                    engine::step(&mut state, Action::OrderTriggers(vec![0])).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::OrderTriggers(vec![0]))
+                        .unwrap();
                 }
                 Decision::ChooseEffectTargets { .. } | Decision::ChooseEffectOption { .. } => {
                     return state
@@ -591,13 +594,18 @@ mod tests {
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
         state.players[1].mana_pool[ManaColor::B.pool_index()] = 4;
         let macabre = detached.then(|| put(&mut state, PlayerId::P0, "Faerie Macabre", Zone::Hand));
-        engine::step(&mut state, Action::ActivateAbility(fountain, 0)).unwrap();
-        engine::step(
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(fountain, 0)).unwrap();
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseEffectTarget(Target::Object(creature)),
         )
         .unwrap();
-        engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+        // A complete selection is finished by the driver itself; it is
+        // answered only when the driver asks for it.
+        let decision = engine::advance_until_decision(&mut state);
+        if engine::decision_offers_v1(&state, &decision, &Action::FinishEffectSelection) {
+            engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+        }
         assert!(state.stack.iter().any(|item| item.source == fountain));
         assert!(matches!(
             engine::advance_until_decision(&mut state),
@@ -606,17 +614,18 @@ mod tests {
                 ..
             }
         ));
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         if let Some(macabre) = macabre {
             // A real response exiles the chosen card while Fountain's captured
             // Graveyard target stays on the stack in its original incarnation.
-            engine::step(&mut state, Action::ActivateAbility(macabre, 0)).unwrap();
-            engine::step(
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(macabre, 0))
+                .unwrap();
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseEffectTarget(Target::Object(creature)),
             )
             .unwrap();
-            engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
             for _ in 0..32 {
                 let decision = engine::advance_until_decision(&mut state);
                 if state.objects.get(creature).zone == Zone::Exile
@@ -626,7 +635,7 @@ mod tests {
                 }
                 match decision {
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
                     other => panic!("Blood Fountain response fixture: {other:?}"),
                 }
@@ -1099,7 +1108,8 @@ mod tests {
         let base = monstrous_emergence_zone_fixture_v3();
         for option in [0, 1] {
             let mut state = base.clone();
-            engine::step(&mut state, Action::ChooseEffectOption(option)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(option))
+                .unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseCostTargets { .. }

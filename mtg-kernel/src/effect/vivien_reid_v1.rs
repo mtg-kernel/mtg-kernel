@@ -1,6 +1,8 @@
 //! Native Vivien loyalty and persistent timestamped emblem. Original committed
 //! payment/publication inputs are provenance, not a whole-history attestation.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{card_def, event::CommittedEvent as E, ids::StackItemId, state::StackItemKind};
 use serde::{Deserialize, Serialize};
 
@@ -279,9 +281,13 @@ fn rows(state: &GameState) -> impl DoubleEndedIterator<Item = (usize, &JournalV1
         })
 }
 fn append(state: &mut GameState, journal: JournalV1) {
-    state.engine.event_history.push(E::VivienReidV1 {
-        journal: Box::new(journal),
-    });
+    state
+        .engine
+        .event_history
+        .push(E::VivienReidV1 {
+            journal: Box::new(journal),
+        })
+        .defer_crossing_v1();
 }
 fn at(state: &GameState, index: u64) -> Result<&JournalV1, String> {
     match usize::try_from(index)
@@ -652,35 +658,38 @@ pub(super) fn install(
     {
         return Err("Vivien emblem already created by this occurrence".into());
     }
-    let mut staged = state.clone();
-    let timestamp = staged.engine.next_effect_timestamp;
-    staged.engine.next_effect_timestamp = timestamp
-        .checked_add(1)
-        .ok_or("Vivien timestamp exhausted")?;
-    let input = staged.engine.event_history.len() as u64;
-    append(
-        &mut staged,
-        JournalV1::EmblemInput {
-            publication: pub_at,
-            item: Box::new(owner.item.clone()),
-            controller: ctx.controller,
-            timestamp,
-        },
-    );
-    append(
-        &mut staged,
-        JournalV1::EmblemCreated {
-            input,
-            publication: pub_at,
-            controller: ctx.controller,
-            timestamp,
-        },
-    );
-    validate_state(&staged)?;
-    crate::engine::validate_battlefield_pt(&staged)
-        .map_err(|_| "Vivien emblem exceeds native PT envelope")?;
-    *state = staged;
-    Ok(())
+    // The emblem's two rows commit together; every exit carries the staged
+    // work back, and a crossing is then latched in `state` (round 21, A1).
+    crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+        let timestamp = staged.engine.next_effect_timestamp;
+        staged.engine.next_effect_timestamp = timestamp
+            .checked_add(1)
+            .ok_or("Vivien timestamp exhausted")?;
+        let input = staged.engine.event_history.len() as u64;
+        append(
+            staged,
+            JournalV1::EmblemInput {
+                publication: pub_at,
+                item: Box::new(owner.item.clone()),
+                controller: ctx.controller,
+                timestamp,
+            },
+        );
+        append(
+            staged,
+            JournalV1::EmblemCreated {
+                input,
+                publication: pub_at,
+                controller: ctx.controller,
+                timestamp,
+            },
+        );
+        validate_state(staged)?;
+        crate::engine::validate_battlefield_pt(staged)
+            .map_err(|_| "Vivien emblem exceeds native PT envelope")?;
+        Ok(())
+    })
+    .map_err(crate::step_bound_v1::StopV1::into_native_v1)
 }
 fn emblems(state: &GameState) -> impl Iterator<Item = (PlayerId, u64)> + '_ {
     rows(state).filter_map(|(_, j)| match j {

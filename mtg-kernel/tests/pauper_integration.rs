@@ -1,5 +1,8 @@
 //! Consolidated integration tests; CI runs each module in its own process.
 
+#[path = "common/issue_v1.rs"]
+mod issue_v1;
+
 #[path = "pauper/affinity_wildfire_value.rs"]
 mod affinity_wildfire_value;
 #[path = "pauper/artifact_control.rs"]
@@ -50,6 +53,8 @@ mod final_pool_initiative_v1;
 mod flat_policy_v1;
 #[path = "pauper/gut_shot_ichor_wellspring.rs"]
 mod gut_shot_ichor_wellspring;
+#[path = "pauper/issue_helper_v1.rs"]
+mod issue_helper_v1;
 #[path = "pauper/journey_token_exile_v1.rs"]
 mod journey_token_exile_v1;
 #[path = "pauper/kshadow_combat_departure.rs"]
@@ -174,6 +179,7 @@ fn publish_fixture_cast(state: &mut mtg_kernel::state::GameState) {
     state
         .engine
         .event_history
-        .push(CommittedEvent::PublishedCastIdentityV1 { receipt });
-    state.engine.event_history.push(cast);
+        .push(CommittedEvent::PublishedCastIdentityV1 { receipt })
+        .unwrap();
+    state.engine.event_history.push(cast).unwrap();
 }

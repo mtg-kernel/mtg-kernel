@@ -3,6 +3,8 @@
 //! receipt precedes it so Storm's existing SpellCast-to-journal adjacency is
 //! unchanged. A concealed cast never stores its private card definition here.
 
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     event::CommittedEvent,
     ids::{ObjectId, PlayerId, StackItemId},
@@ -59,13 +61,15 @@ impl Hash for ReceiptV1 {
 
 /// Called only after successful 601.2 finalization, directly before the
 /// existing native SpellCast marker. It does not enter the trigger event log.
+/// Returns the receipt's crossing signal: a crossing there logs no
+/// SpellCast marker.
 pub(crate) fn publish(
     state: &mut GameState,
     source: StackSourceContractV4,
     stack_item_id: StackItemId,
     future_sight_overload: Option<crate::eternal_e5a_v1::FutureSightOverloadV1>,
     life_x_paid_v1: Option<u16>,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
     let origin = source
         .spell_cast_origin
         .expect("finalized physical cast retains its original incarnation");
@@ -99,7 +103,7 @@ pub(crate) fn publish(
     state
         .engine
         .event_history
-        .push(CommittedEvent::PublishedCastIdentityV1 { receipt });
+        .push(CommittedEvent::PublishedCastIdentityV1 { receipt })
 }
 
 /// Give a synthetic stack fixture the history of a finalized cast without
@@ -110,11 +114,15 @@ pub(crate) fn publish_fixture_cast(
     source: StackSourceContractV4,
     stack_item_id: StackItemId,
 ) {
-    publish(state, source, stack_item_id, None, None);
-    state.engine.event_history.push(CommittedEvent::SpellCast {
-        spell: source.source,
-        controller: source.controller,
-    });
+    publish(state, source, stack_item_id, None, None).unwrap();
+    state
+        .engine
+        .event_history
+        .push(CommittedEvent::SpellCast {
+            spell: source.source,
+            controller: source.controller,
+        })
+        .unwrap();
 }
 
 /// Original public casting identity of a stale link's current battlefield object.
@@ -435,7 +443,8 @@ mod tests {
             suffix
                 .engine
                 .event_history
-                .push(CommittedEvent::PublishedCastIdentityV1 { receipt });
+                .push(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                .defer_crossing_v1();
             let mut log_forgery = original.clone();
             log_forgery
                 .engine

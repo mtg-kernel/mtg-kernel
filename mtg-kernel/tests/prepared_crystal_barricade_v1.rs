@@ -1062,7 +1062,7 @@ fn answered_real_bolt_cannot_forge_closed_boundary_without_owned_execution() {
         closed.history_index = u32::try_from(bad.engine.event_history.len()).unwrap();
         closed.answer = None;
         closed.pending = None;
-        bad.engine.event_history.push(
+        let _ = bad.engine.event_history.push(
             mtg_kernel::event::CommittedEvent::CrystalPreventionBoundaryV1 {
                 boundary: Box::new(closed),
             },
@@ -1976,7 +1976,7 @@ fn real_incinerating_private_capture_and_independent_discard_operation_forgeries
         boundary.answer = None;
         fake_closed.stack.retain(|item| item.v4.stack_item_id != id);
         fake_closed.engine.pending_effect = None;
-        fake_closed
+        let _ = fake_closed
             .engine
             .event_history
             .push(CommittedEvent::CrystalPreventionBoundaryV1 { boundary });
@@ -2155,12 +2155,14 @@ fn real_fixed_and_chosen_power_damage_require_independent_positive_or_prevented_
                 closed.history_index = execution.history_index + 1;
                 bad.stack.retain(|item| item.source != spell);
                 bad.engine.pending_effect = None;
-                bad.engine
+                let _ = bad
+                    .engine
                     .event_history
                     .push(CommittedEvent::CrystalExecutionV1 {
                         execution: Box::new(execution),
                     });
-                bad.engine
+                let _ = bad
+                    .engine
                     .event_history
                     .push(CommittedEvent::CrystalPreventionBoundaryV1 { boundary: closed });
                 let bytes = serde_json::to_vec(&bad).unwrap();
@@ -2716,12 +2718,14 @@ fn real_fight_without_menu_commits_both_powers_lifelink_and_requires_preparation
             closed.answer = None;
             bad.stack.retain(|item| item.source != spell);
             bad.engine.pending_effect = None;
-            bad.engine
+            let _ = bad
+                .engine
                 .event_history
                 .push(CommittedEvent::CrystalExecutionV1 {
                     execution: Box::new(execution),
                 });
-            bad.engine
+            let _ = bad
+                .engine
                 .event_history
                 .push(CommittedEvent::CrystalPreventionBoundaryV1 { boundary: closed });
             let bytes = serde_json::to_vec(&bad).unwrap();
@@ -3113,7 +3117,8 @@ fn real_indrik_program_answer_and_owner_erasure_forgeries_refuse_readonly() {
                             _ => None,
                         })
                         .unwrap();
-                    bad.engine
+                    let _ = bad
+                        .engine
                         .event_history
                         .push(CommittedEvent::CrystalProgramChoiceV3 { operation });
                 }
@@ -3519,7 +3524,7 @@ fn real_firebrand_source_payment_guard_receipt_and_historical_proposal_forgeries
                         .find(|e| matches!(e, E::FixedDamageRemovedV3 { .. }))
                         .unwrap()
                         .clone();
-                    bad.engine.event_history.push(e);
+                    let _ = bad.engine.event_history.push(e);
                 }
                 _ => {
                     let paid = bad
@@ -3852,7 +3857,7 @@ fn real_heartfire_shield_then_crystal_resumes_twice_and_retains_exact_completion
             let mut bad = restore(&state);
             if duplicate {
                 let receipt=bad.engine.event_history.iter().find(|e|matches!(e,E::SourcePowerActivationFinishedV1{stack_item_id} if *stack_item_id==id)).unwrap().clone();
-                bad.engine.event_history.push(receipt);
+                let _ = bad.engine.event_history.push(receipt);
             } else {
                 bad.engine.event_history.retain(|e|!matches!(e,E::SourcePowerActivationFinishedV1{stack_item_id} if *stack_item_id==id));
             }
@@ -4492,7 +4497,7 @@ fn actual_equipment_grant_publication_and_closed_receipt_erasures_refuse_readonl
                     })
                     .unwrap()
                     .clone();
-                bad.engine.event_history.push(closed);
+                let _ = bad.engine.event_history.push(closed);
             }
             let bytes = serde_json::to_vec(&bad).unwrap();
             assert!(engine::step(&mut bad, Action::Pass).is_err());

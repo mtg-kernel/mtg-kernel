@@ -6,6 +6,8 @@ use crate::ids::ObjectId;
 use crate::state::{
     AbilitySourceContractV4, GameObject, GameState, StackItem, StackItemKind, Target, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 
@@ -81,6 +83,9 @@ pub(crate) fn source_at(
     feature = "standard-magezero-fixtures"
 ))]
 pub(crate) fn emit_captures(state: &mut GameState, observers_at: usize) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let Some(CommittedEvent::StromkirkEndStepObserversV1 { observers, .. }) =
         state.engine.event_history.get(observers_at)
     else {
@@ -92,8 +97,10 @@ pub(crate) fn emit_captures(state: &mut GameState, observers_at: usize) {
             observers_history_index: observers_at as u64,
             observer_index: observer as u32,
         };
-        state.engine.event_history.push(event.clone());
-        state.engine.event_log.push(event);
+        state.engine.event_log.push(event.clone());
+        if state.engine.event_history.push(event).is_err() {
+            return;
+        }
     }
 }
 fn capture_indices(state: &GameState) -> Vec<u64> {
@@ -151,6 +158,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     validate_journals(state).map_err(|_| ObjectId(0))?;
     let captures = capture_indices(state);
     let mut used = Vec::new();
@@ -198,12 +208,16 @@ pub(crate) fn collect(
         }
     }
     for capture in used {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::StromkirkCollectedV2 {
                 capture_history_index: capture,
-            });
+            })
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
     }
     Ok(pending)
 }
@@ -313,7 +327,8 @@ pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), Str
         .push(CommittedEvent::StromkirkPublishedV2 {
             capture_history_index: capture,
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 fn complete(state: &mut GameState, capture: u64, operation: usize) {
@@ -323,7 +338,8 @@ fn complete(state: &mut GameState, capture: u64, operation: usize) {
         .push(CommittedEvent::StromkirkCompletedV2 {
             capture_history_index: capture,
             operation_history_index: operation as u64,
-        });
+        })
+        .defer_crossing_v1();
 }
 pub(crate) fn unavailable(state: &mut GameState, pending: &PendingTrigger) -> Result<(), String> {
     let Some(capture) = capture_of(&pending.effect) else {
@@ -332,23 +348,32 @@ pub(crate) fn unavailable(state: &mut GameState, pending: &PendingTrigger) -> Re
     if crate::engine::pending_trigger_targets_can_complete(pending, state) {
         return Err("Stromkirk legal target cannot be silently removed".into());
     }
+    // Each row may be the crossing: no later row follows it.
     let at = state.engine.event_history.len();
-    state
+    if state
         .engine
         .event_history
         .push(CommittedEvent::StromkirkPlacementRemovedV2 {
             capture_history_index: capture,
             pending: Box::new(pending.clone()),
-        });
+        })
+        .is_err()
+    {
+        return Ok(());
+    }
     let operation = state.engine.event_history.len();
-    state
+    if state
         .engine
         .event_history
         .push(CommittedEvent::StromkirkOperationV2 {
             capture_history_index: capture,
             removal_history_index: at as u64,
             outcome: OutcomeV2::NoTargets,
-        });
+        })
+        .is_err()
+    {
+        return Ok(());
+    }
     complete(state, capture, operation);
     Ok(())
 }
@@ -451,7 +476,8 @@ pub(crate) fn resolve_owned(state: &mut GameState, owner: &RemovedOwnerV2) -> Re
             capture_history_index: owner.capture,
             item: Box::new(owner.item.clone()),
             input: Box::new(input.clone()),
-        });
+        })
+        .defer_crossing_v1();
     let counter_event_index =
         if input.target_legal && input.loss_flags[owner.item.controller.opponent().index()] {
             let Target::Object(target) = owner.item.targets[0] else {
@@ -473,7 +499,8 @@ pub(crate) fn resolve_owned(state: &mut GameState, owner: &RemovedOwnerV2) -> Re
             outcome: OutcomeV2::Resolved {
                 counter_event_index,
             },
-        });
+        })
+        .defer_crossing_v1();
     complete(state, owner.capture, operation);
     Ok(())
 }
@@ -500,7 +527,8 @@ pub(crate) fn counter_removed(
         .push(CommittedEvent::StromkirkCounterRemovedV2 {
             capture_history_index: owner.capture,
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     let operation = state.engine.event_history.len();
     state
         .engine
@@ -509,7 +537,8 @@ pub(crate) fn counter_removed(
             capture_history_index: owner.capture,
             removal_history_index: removal as u64,
             outcome: OutcomeV2::Countered,
-        });
+        })
+        .defer_crossing_v1();
     complete(state, owner.capture, operation);
     Ok(())
 }
@@ -823,7 +852,7 @@ mod future_printed_tests {
                 matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, castable_spells, .. }
                 if player == actor && castable_spells.contains(&source))
             );
-            engine::step(&mut state, Action::CastSpell(source)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
             for _ in 0..30 {
                 assert!(matches!(
                     engine::advance_until_decision(&mut state),
@@ -832,7 +861,7 @@ mod future_printed_tests {
                 if state.objects.get(source).zone == Zone::Battlefield && state.stack.is_empty() {
                     break;
                 }
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
             crate::event::propose_and_commit(
@@ -843,12 +872,15 @@ mod future_printed_tests {
                 match engine::advance_until_decision(&mut state) {
                     Decision::ChooseTargets { legal_targets, .. } => {
                         assert!(legal_targets.contains(&Target::Object(source)));
-                        engine::step(&mut state, Action::ChooseTarget(Target::Object(source)))
-                            .unwrap();
+                        engine::issue_and_step_for_test(
+                            &mut state,
+                            Action::ChooseTarget(Target::Object(source)),
+                        )
+                        .unwrap();
                         break;
                     }
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
                     other => panic!("actual end-step placement {other:?}"),
                 }
@@ -878,7 +910,7 @@ mod future_printed_tests {
                         .retain(|e| !matches!(e, CommittedEvent::StromkirkOperationV2 { .. })),
                 }
                 let before = serde_json::to_vec(&bad).unwrap();
-                assert!(engine::step(&mut bad, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&bad).unwrap(), before);
             }
         }

@@ -269,7 +269,7 @@ fn own_targeting_has_no_payment_and_exact_life_payment_is_legal() {
     let mut restored: GameState =
         serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
     for current in [&mut state, &mut restored] {
-        engine::step(current, Action::ChooseEffectBoolean(true)).unwrap();
+        crate::issue_v1::step(current, Action::ChooseEffectBoolean(true)).unwrap();
         assert_eq!(current.players[1].life, 7);
         let answered_bytes = serde_json::to_vec(current).unwrap();
         *current = serde_json::from_slice(&answered_bytes).unwrap();
@@ -349,8 +349,8 @@ fn typed_public_life_ward_keeps_two_targeters_distinct() {
     let spells = ["Snap", "Snap"].map(|name| put(&mut state, PlayerId::P0, name, Zone::Hand));
     state.players[0].mana_pool[ManaColor::U.pool_index()] = 4;
     for spell in spells {
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(sire))).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(spell)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(sire))).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -400,7 +400,7 @@ fn typed_public_life_ward_keeps_two_targeters_distinct() {
         .unwrap()
         .source;
     let other = *spells.iter().find(|&&spell| spell != exact).unwrap();
-    engine::step(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
     assert!(!matches!(
         engine::advance_until_decision(&mut state),
         Decision::Halted { .. }

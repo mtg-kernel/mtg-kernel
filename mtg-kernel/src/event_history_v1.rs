@@ -1145,6 +1145,55 @@ impl Clone for PrefixSlotV1 {
     }
 }
 
+/// One copy's own metered checked prefix (Drake custody, round-10 decisions
+/// item 1): the history position before which every enclosing journal row
+/// passed its replay in a complete, uncrossed metered validation of this
+/// copy, and the position its collection may start from. Each game state
+/// carries its own: a clone copies a snapshot at the fork, and after the fork
+/// each copy advances only its own. A world restored from bytes and a
+/// historical prefix start cold. Transient like the step budget: never
+/// serialized, hashed, compared or printed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MeteredPrefixV1 {
+    /// Enclosing rows before this history position need no replay.
+    pub(crate) covered: usize,
+    /// Every capture before this position already has its collection.
+    pub(crate) collection_from: usize,
+}
+
+#[derive(Default)]
+struct MeteredPrefixSlotV1(Mutex<MeteredPrefixV1>);
+
+impl MeteredPrefixSlotV1 {
+    fn get(&self) -> MeteredPrefixV1 {
+        *self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn set(&self, prefix: MeteredPrefixV1) {
+        *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) = prefix;
+    }
+
+    /// An edit at history position `at`: an edit to covered history keeps
+    /// the proof only for rows strictly before `at`, and collection starts
+    /// at zero until the next publication.
+    fn edit_at(&mut self, at: usize) {
+        let prefix = self
+            .0
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if at < prefix.covered {
+            prefix.covered = at;
+            prefix.collection_from = 0;
+        }
+    }
+}
+
+impl Clone for MeteredPrefixSlotV1 {
+    fn clone(&self) -> Self {
+        Self(Mutex::new(self.get()))
+    }
+}
+
 thread_local! {
     /// The address of the one history that serializes as `[]`, while the v2
     /// origin digest writes the rest of its state.
@@ -1161,10 +1210,18 @@ pub struct EventHistoryV1 {
     stale: bool,
     chain: ChainV2,
     prefix: PrefixSlotV1,
+    /// This copy's own metered checked prefix (Drake custody).
+    metered_prefix: MeteredPrefixSlotV1,
     /// The current decision-driver call's work budget (`step_bound_v1`). Not
     /// serialized, hashed, compared or printed; copied by a clone, empty after
     /// deserialization.
     step_budget_v1: StepBudgetV1,
+    /// The decision the driver last issued for this world and that no answer
+    /// has consumed yet, with its issuer (`step_bound_v1`). Transient exactly
+    /// like the budget: not serialized, hashed, compared or printed; a clone
+    /// copies it, deserialization marks the world restored (a legacy
+    /// checkpoint without evidence) and a historical prefix has none.
+    issuance_v1: crate::step_bound_v1::IssuanceV1,
 }
 
 /// Transient work budget of one decision-driver call (`step_bound_v1`).
@@ -1177,6 +1234,26 @@ pub(crate) struct StepBudgetV1 {
     /// stands for the rest of the call even if a later error path records
     /// another halt reason.
     pub(crate) halt_source: Option<crate::ids::ObjectId>,
+    /// Resolving source while a staged effect holds its continuation.
+    /// Nested previews inherit it. Published choices take the caller's meter.
+    pub(crate) staged_effect_source: Option<crate::ids::ObjectId>,
+    /// An already established engine halt observed before a metered pass
+    /// crossed the limit. History appends cannot establish an engine halt.
+    pub(crate) halt_before_overrun:
+        Option<(crate::engine::UnsupportedMechanic, crate::ids::ObjectId)>,
+    /// The source of an explicitly scoped operation, such as a mana ability.
+    pub(crate) processing_source: Option<ProcessingSourceV1>,
+    /// The source selected by an active resolution or resume. It stays valid
+    /// until that operation returns, including after removal of its stack row.
+    pub(crate) resolving_source: Option<crate::ids::ObjectId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcessingSourceV1 {
+    Known(crate::ids::ObjectId),
+    /// Arena slot zero can hold a real card, but T17 reserves that value for
+    /// an unknown source. Its operation still takes precedence over an outer one.
+    Unknown,
 }
 
 fn event_kind_index_v2(event: &CommittedEvent) -> usize {
@@ -1314,7 +1391,7 @@ impl EventHistoryIndexV2 for usize {
         history.events.get(self)
     }
     fn get_mut(self, history: &mut EventHistoryV1) -> Option<&mut Self::Output> {
-        history.deref_mut().get_mut(self)
+        history.edit_from_v1(self).get_mut(self)
     }
 }
 
@@ -1326,7 +1403,12 @@ macro_rules! contiguous_history_index_v2 {
                 history.events.as_vec().get(self)
             }
             fn get_mut(self, history: &mut EventHistoryV1) -> Option<&mut Self::Output> {
-                history.deref_mut().get_mut(self)
+                let from = match std::ops::RangeBounds::<usize>::start_bound(&self) {
+                    Bound::Included(&start) => start,
+                    Bound::Excluded(&start) => start.saturating_add(1),
+                    Bound::Unbounded => 0,
+                };
+                history.edit_from_v1(from).get_mut(self)
             }
         }
     )*};
@@ -1363,7 +1445,9 @@ impl EventHistoryV1 {
             stale: false,
             chain: ChainV2::default(),
             prefix: PrefixSlotV1::default(),
+            metered_prefix: MeteredPrefixSlotV1::default(),
             step_budget_v1: StepBudgetV1::default(),
+            issuance_v1: crate::step_bound_v1::IssuanceV1::Unissued,
         }
     }
 
@@ -1391,6 +1475,26 @@ impl EventHistoryV1 {
     }
     pub fn get_mut<I: EventHistoryIndexV2>(&mut self, index: I) -> Option<&mut I::Output> {
         index.get_mut(self)
+    }
+    /// The first event for editing: no metered proof precedes it.
+    pub fn first_mut(&mut self) -> Option<&mut CommittedEvent> {
+        self.get_mut(0)
+    }
+    /// The last event for editing, exactly as `get_mut(len - 1)`: the
+    /// metered proof is kept for every earlier row.
+    pub fn last_mut(&mut self) -> Option<&mut CommittedEvent> {
+        let last = self.len().checked_sub(1)?;
+        self.get_mut(last)
+    }
+    /// Swaps two events: the metered proof is kept before the earlier one.
+    pub fn swap(&mut self, a: usize, b: usize) {
+        self.edit_from_v1(a.min(b)).swap(a, b);
+    }
+    /// Every event for editing. The rows an iteration will change are not
+    /// known in advance, so no metered proof is kept (the first edited row
+    /// may be the first row).
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, CommittedEvent> {
+        self.edit_from_v1(0).iter_mut()
     }
     pub fn first(&self) -> Option<&CommittedEvent> {
         self.events.get(0)
@@ -1480,34 +1584,69 @@ impl EventHistoryV1 {
             .of_kinds(kinds.iter().map(|&kind| kind as usize))
     }
 
-    pub fn push(&mut self, event: CommittedEvent) {
+    /// Commits one event: a metered charge (`step_bound_v1`). The result is
+    /// the crossing signal of the interval after this charge, which the
+    /// caller propagates to its boundary or explicitly defers.
+    #[cfg_attr(test, track_caller)]
+    pub fn push(&mut self, event: CommittedEvent) -> crate::step_bound_v1::ChargeV1 {
         #[cfg(any(test, feature = "event-sample-harvest-v1"))]
         sample_harvest_v1::note(&event);
         self.settle();
         self.counts[event.kind_v1() as usize] += 1;
         self.events.push(event);
-        self.note_step_v1();
+        let charge = self.note_step_v1();
+        #[cfg(all(test, feature = "eternal-fixtures"))]
+        crate::step_bound_v1::receipt_tests_v1::observe_move(self, &charge);
+        charge
     }
 
-    pub fn insert(&mut self, index: usize, event: CommittedEvent) {
+    /// Inserts one committed event: a metered charge, like [`Self::push`].
+    #[cfg_attr(test, track_caller)]
+    pub fn insert(
+        &mut self,
+        index: usize,
+        event: CommittedEvent,
+    ) -> crate::step_bound_v1::ChargeV1 {
         #[cfg(any(test, feature = "event-sample-harvest-v1"))]
         sample_harvest_v1::note(&event);
         self.settle();
         self.chain.keep(index);
         self.prefix.keep(index);
+        self.metered_prefix.edit_at(index);
         let kind = event.kind_v1();
         self.events.as_mut_vec().insert(index, event);
         self.events.repack();
         self.counts[kind as usize] += 1;
-        self.note_step_v1();
+        self.note_step_v1()
     }
 
-    /// Counts one internal engine step and returns the steps so far in the
-    /// current driver call (`step_bound_v1`).
+    /// Commits `events` in order, one charge each, and stops at the first
+    /// charge past the bound: the remaining events are not committed and the
+    /// crossing is returned. Metered paths use this; the history has no
+    /// infallible `Extend`.
+    #[cfg_attr(test, track_caller)]
+    pub(crate) fn try_extend(
+        &mut self,
+        events: impl IntoIterator<Item = CommittedEvent>,
+    ) -> crate::step_bound_v1::ChargeV1 {
+        for event in events {
+            self.push(event)?;
+        }
+        Ok(())
+    }
+
+    /// Counts one internal engine step (`step_bound_v1`) and returns the
+    /// interval's crossing signal after it.
     #[inline]
-    pub(crate) fn note_step_v1(&mut self) -> u64 {
+    #[cfg_attr(test, track_caller)]
+    pub(crate) fn note_step_v1(&mut self) -> crate::step_bound_v1::ChargeV1 {
         self.step_budget_v1.steps = self.step_budget_v1.steps.saturating_add(1);
-        self.step_budget_v1.steps
+        #[cfg(test)]
+        crate::step_bound_v1::late_charges_v1::note(
+            self.step_budget_v1.steps,
+            std::panic::Location::caller(),
+        );
+        crate::step_bound_v1::charge_signal_v1(self.step_budget_v1)
     }
 
     #[inline]
@@ -1515,9 +1654,19 @@ impl EventHistoryV1 {
         self.step_budget_v1
     }
 
+    pub(crate) fn set_staged_effect_source_v1(&mut self, source: Option<crate::ids::ObjectId>) {
+        self.step_budget_v1.staged_effect_source = source;
+    }
+
     #[inline]
     pub(crate) fn record_step_bound_halt_v1(&mut self, source: crate::ids::ObjectId) {
         self.step_budget_v1.halt_source = Some(source);
+    }
+
+    /// Transfer the caller's transient budget into a staged replay.
+    #[inline]
+    pub(crate) fn set_step_budget_v1(&mut self, budget: StepBudgetV1) {
+        self.step_budget_v1 = budget;
     }
 
     /// Returns the budget and starts a new one at zero.
@@ -1526,10 +1675,58 @@ impl EventHistoryV1 {
         std::mem::take(&mut self.step_budget_v1)
     }
 
+    /// The issuance evidence of this world (`step_bound_v1`).
+    #[inline]
+    pub(crate) fn issuance_v1(&self) -> &crate::step_bound_v1::IssuanceV1 {
+        &self.issuance_v1
+    }
+
+    #[inline]
+    pub(crate) fn set_issuance_v1(&mut self, issuance: crate::step_bound_v1::IssuanceV1) {
+        self.issuance_v1 = issuance;
+    }
+
+    /// This copy's own metered checked prefix (Drake custody).
+    #[inline]
+    pub(crate) fn metered_prefix_v1(&self) -> MeteredPrefixV1 {
+        self.metered_prefix.get()
+    }
+
+    /// Drops the validators' prefix memo and proofs only, keeping the events
+    /// and this copy's metered prefix (tests only).
+    #[cfg(test)]
+    #[allow(dead_code)] // Its users are feature-gated tests.
+    pub(crate) fn forget_prefix_memo_for_test(&mut self) {
+        self.prefix.forget();
+    }
+
+    /// Publishes this copy's metered prefix through the current end, after a
+    /// complete, uncrossed metered validation of these exact events.
+    pub(crate) fn publish_metered_prefix_v1(&self) {
+        let len = self.events.len();
+        self.metered_prefix.set(MeteredPrefixV1 {
+            covered: len,
+            collection_from: len,
+        });
+    }
+
+    /// Unrestricted mutable access to the events from position `from` on
+    /// (every position when unknown): the counts go stale, the chain and the
+    /// prefix memo are dropped, and the metered proof is kept only before
+    /// `from`.
+    fn edit_from_v1(&mut self, from: usize) -> &mut Vec<CommittedEvent> {
+        self.stale = true;
+        self.chain.forget();
+        self.prefix.forget();
+        self.metered_prefix.edit_at(from);
+        self.events.as_mut_vec()
+    }
+
     pub fn remove(&mut self, index: usize) -> CommittedEvent {
         self.settle();
         self.chain.keep(index);
         self.prefix.keep(index);
+        self.metered_prefix.edit_at(index);
         let event = self.events.as_mut_vec().remove(index);
         self.events.repack();
         self.counts[event.kind_v1() as usize] -= 1;
@@ -1543,6 +1740,7 @@ impl EventHistoryV1 {
         self.events.truncate(len);
         self.chain.keep(self.events.len());
         self.prefix.keep(self.events.len());
+        self.metered_prefix.edit_at(len);
         self.counts[event.kind_v1() as usize] -= 1;
         Some(event)
     }
@@ -1552,26 +1750,36 @@ impl EventHistoryV1 {
         self.chain.forget();
         self.prefix.forget();
         let Self { events, counts, .. } = self;
+        let mut position = 0;
+        let mut first_removed = None;
         events.as_mut_vec().retain(|event| {
             let kept = keep(event);
             if !kept {
                 counts[event.kind_v1() as usize] -= 1;
+                first_removed.get_or_insert(position);
             }
+            position += 1;
             kept
         });
         events.repack();
+        if let Some(first) = first_removed {
+            self.metered_prefix.edit_at(first);
+        }
     }
 
     pub fn truncate(&mut self, len: usize) {
         self.settle();
         self.chain.keep(len);
         self.prefix.keep(len);
+        self.metered_prefix.edit_at(len);
         self.events.truncate(len);
         self.counts = self.events.counts();
     }
 
     /// A copy of the first `len` events (all of them if `len` is longer),
-    /// keeping the chained prefixes and the prefix memo it contains.
+    /// keeping the chained prefixes and the prefix memo it contains. A
+    /// historical prefix is an independent proof input and carries no live
+    /// decision budget. A whole-state clone keeps that budget.
     pub(crate) fn prefix_v1(&self, len: usize) -> Self {
         let len = len.min(self.events.len());
         let events = self.events.prefix(len);
@@ -1581,7 +1789,10 @@ impl EventHistoryV1 {
             stale: false,
             chain: self.chain.clone(),
             prefix: self.prefix.clone(),
-            step_budget_v1: self.step_budget_v1,
+            // A historical prefix is an independent proof input: cold.
+            metered_prefix: MeteredPrefixSlotV1::default(),
+            step_budget_v1: StepBudgetV1::default(),
+            issuance_v1: crate::step_bound_v1::IssuanceV1::Unissued,
         };
         prefix.chain.keep(len);
         prefix.prefix.keep(len);
@@ -1688,6 +1899,7 @@ impl EventHistoryV1 {
         self.stale = false;
         self.chain.forget();
         self.prefix.forget();
+        self.metered_prefix.edit_at(0);
     }
 
     /// The v2 hash chain over every event: SHA-256 of a domain tag, then of
@@ -1770,15 +1982,9 @@ impl From<Vec<CommittedEvent>> for EventHistoryV1 {
             stale: false,
             chain: ChainV2::default(),
             prefix: PrefixSlotV1::default(),
+            metered_prefix: MeteredPrefixSlotV1::default(),
             step_budget_v1: StepBudgetV1::default(),
-        }
-    }
-}
-
-impl Extend<CommittedEvent> for EventHistoryV1 {
-    fn extend<I: IntoIterator<Item = CommittedEvent>>(&mut self, events: I) {
-        for event in events {
-            self.push(event);
+            issuance_v1: crate::step_bound_v1::IssuanceV1::Unissued,
         }
     }
 }
@@ -1795,10 +2001,8 @@ impl Deref for EventHistoryV1 {
 /// the v2 chain and the prefix memo.
 impl DerefMut for EventHistoryV1 {
     fn deref_mut(&mut self) -> &mut Vec<CommittedEvent> {
-        self.stale = true;
-        self.chain.forget();
-        self.prefix.forget();
-        self.events.as_mut_vec()
+        // The edited position is unknown: no metered proof is kept.
+        self.edit_from_v1(0)
     }
 }
 
@@ -1880,7 +2084,12 @@ impl Serialize for EventHistoryV1 {
 
 impl<'de> Deserialize<'de> for EventHistoryV1 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Vec::<CommittedEvent>::deserialize(deserializer).map(Self::from)
+        Vec::<CommittedEvent>::deserialize(deserializer).map(|events| {
+            let mut history = Self::from(events);
+            // Bytes carry no issuance evidence: a legacy checkpoint.
+            history.issuance_v1 = crate::step_bound_v1::IssuanceV1::Restored;
+            history
+        })
     }
 }
 

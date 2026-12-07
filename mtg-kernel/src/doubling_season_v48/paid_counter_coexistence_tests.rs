@@ -49,7 +49,7 @@ fn priority(state: &mut GameState, actor: PlayerId) {
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("actual actor priority absent");
 }
@@ -59,7 +59,11 @@ fn finish(state: &mut GameState) {
         let decision = engine::advance_until_decision(state);
         match decision {
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap();
+                engine::issue_and_step_for_test(
+                    state,
+                    Action::OrderTriggers((0..pending.len()).collect()),
+                )
+                .unwrap();
             }
             Decision::CastSpellOrPass { .. }
                 if state.stack.is_empty()
@@ -71,7 +75,9 @@ fn finish(state: &mut GameState) {
                 validate(state);
                 return;
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+            }
             other => panic!("actual paid coexistence work: {other:?}"),
         }
     }
@@ -90,7 +96,7 @@ fn mana(state: &mut GameState, actor: PlayerId, colors: &[ManaColor]) {
         };
         let land = put(state, actor, name, Zone::Battlefield);
         priority(state, actor);
-        engine::step(state, Action::ActivateManaAbility(land)).unwrap();
+        engine::issue_and_step_for_test(state, Action::ActivateManaAbility(land)).unwrap();
         assert!(state.objects.get(land).tapped);
     }
 }
@@ -116,7 +122,7 @@ fn cast(state: &mut GameState, actor: PlayerId, name: &str) -> ObjectId {
     assert_eq!(pool(state, actor), 0);
     mana(state, actor, &colors);
     assert_eq!(pool(state, actor), colors.len() as u32);
-    engine::step(state, Action::CastSpell(object)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(object)).unwrap();
     let decision = engine::advance_until_decision(state);
     assert!(
         matches!(decision, Decision::CastSpellOrPass { .. }),
@@ -146,7 +152,7 @@ fn paid_activation(
     slot: u8,
 ) -> StackItemId {
     priority(state, actor);
-    engine::step(state, Action::ActivateAbility(source, slot)).unwrap();
+    engine::issue_and_step_for_test(state, Action::ActivateAbility(source, slot)).unwrap();
     finalize_activation(state, actor, source, slot)
 }
 
@@ -215,17 +221,24 @@ fn genuine_paid_season_and_hatcher_double_real_combat_incubation_pay_three_and_r
                 break;
             }
             match decision {
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 Decision::DeclareAttackers { player, .. } => {
                     assert_eq!(player, actor);
-                    engine::step(&mut state, Action::DeclareAttackers(vec![hatcher])).unwrap();
+                    engine::issue_and_step_for_test(
+                        &mut state,
+                        Action::DeclareAttackers(vec![hatcher]),
+                    )
+                    .unwrap();
                     attacked = true;
                 }
                 Decision::DeclareBlockers { .. } => {
-                    engine::step(&mut state, Action::DeclareBlockers(vec![])).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::DeclareBlockers(vec![]))
+                        .unwrap();
                 }
                 Decision::OrderTriggers { pending, .. } => {
-                    engine::step(
+                    engine::issue_and_step_for_test(
                         &mut state,
                         Action::OrderTriggers((0..pending.len()).collect()),
                     )
@@ -298,14 +311,14 @@ fn genuine_paid_season_and_amulet_sacrifice_draw_two_soul_then_original_loss_res
         let hand = state.players[actor.index()].hand.len();
         let library = state.players[actor.index()].library.len();
         let generation = state.objects.get(amulet).zone_change_count;
-        engine::step(&mut state, Action::ActivateAbility(amulet, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(amulet, 0)).unwrap();
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::ChooseCostTargets { ref candidates, remaining: 1, .. }
                 if candidates.len() == 2 && candidates.contains(&chosen) && candidates.contains(&spare)));
         let mut replay = restored(&state);
         let mut countered_outputs = Vec::new();
         for branch in [&mut state, &mut replay] {
-            engine::step(branch, Action::ChooseCostTarget(chosen)).unwrap();
+            engine::issue_and_step_for_test(branch, Action::ChooseCostTarget(chosen)).unwrap();
             let id = finalize_activation(branch, actor, amulet, 0);
             assert_eq!(pool(branch, actor), 0);
             assert!(branch.objects.get(amulet).tapped);

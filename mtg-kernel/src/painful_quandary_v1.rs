@@ -22,7 +22,7 @@ fn priority(state: &mut GameState, actor: PlayerId) {
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("player did not receive priority");
 }
@@ -40,7 +40,7 @@ fn drain(state: &mut GameState) {
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("paid stack did not resolve");
 }
@@ -57,14 +57,14 @@ fn paid_quandary(actor: PlayerId) -> (GameState, ObjectId) {
     for _ in 0..5 {
         let land = put(&mut state, actor, "Swamp", Zone::Battlefield);
         priority(&mut state, actor);
-        engine::step(&mut state, Action::ActivateManaAbility(land)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land)).unwrap();
         assert!(state.objects.get(land).tapped);
     }
     assert_eq!(
         state.players[actor.index()].mana_pool[crate::mana::ManaColor::B.pool_index()],
         5
     );
-    engine::step(&mut state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
     assert!(
         matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
     );
@@ -91,9 +91,9 @@ fn cast_think_twice(state: &mut GameState, caster: PlayerId) -> ObjectId {
     for _ in 0..2 {
         let land = put(state, caster, "Island", Zone::Battlefield);
         priority(state, caster);
-        engine::step(state, Action::ActivateManaAbility(land)).unwrap();
+        engine::issue_and_step_for_test(state, Action::ActivateManaAbility(land)).unwrap();
     }
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
     engine::advance_until_decision(state);
     assert!(state.engine.event_history.iter().any(|event| matches!(event, CommittedEvent::SpellCast { spell: actual, controller } if *actual == spell && *controller == caster)));
     spell
@@ -111,7 +111,7 @@ fn payment(state: &mut GameState, payer: PlayerId) {
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("opponent did not receive optional discard");
 }
@@ -138,9 +138,13 @@ fn actual_3bb_printing_opponent_may_pay_or_decline_with_card_and_restore_after_s
             for game in [&mut state, &mut restored] {
                 effect::validate_pending_effect_choice(game).unwrap();
                 if pay {
-                    engine::step(game, Action::ChooseEffectTarget(Target::Object(card))).unwrap();
+                    engine::issue_and_step_for_test(
+                        game,
+                        Action::ChooseEffectTarget(Target::Object(card)),
+                    )
+                    .unwrap();
                 } else {
-                    engine::step(game, Action::FinishEffectSelection).unwrap();
+                    engine::issue_and_step_for_test(game, Action::FinishEffectSelection).unwrap();
                 }
                 drain(game);
                 assert_eq!(game.players[payer.index()].life, if pay { 20 } else { 15 });
@@ -336,13 +340,17 @@ fn direct_resume_validates_genuine_discard_prompt_and_answer_before_mutation_bot
                 let mut checkpoint: GameState = serde_json::from_slice(&prompt).unwrap();
                 if answered {
                     if pay {
-                        engine::step(
+                        engine::issue_and_step_for_test(
                             &mut checkpoint,
                             Action::ChooseEffectTarget(Target::Object(card)),
                         )
                         .unwrap();
                     } else {
-                        engine::step(&mut checkpoint, Action::FinishEffectSelection).unwrap();
+                        engine::issue_and_step_for_test(
+                            &mut checkpoint,
+                            Action::FinishEffectSelection,
+                        )
+                        .unwrap();
                     }
                 }
                 let bytes = serde_json::to_vec(&checkpoint).unwrap();
@@ -466,10 +474,14 @@ fn v55_paid_private_payment_and_answer_facts_restore_and_refuse_tampered_dto_bot
                 opponent_views.push(public);
                 for game in [&mut state, &mut replay] {
                     if pay {
-                        engine::step(game, Action::ChooseEffectTarget(Target::Object(card)))
-                            .unwrap();
+                        engine::issue_and_step_for_test(
+                            game,
+                            Action::ChooseEffectTarget(Target::Object(card)),
+                        )
+                        .unwrap();
                     } else {
-                        engine::step(game, Action::FinishEffectSelection).unwrap();
+                        engine::issue_and_step_for_test(game, Action::FinishEffectSelection)
+                            .unwrap();
                     }
                     let other = crate::quandary_public_v55::capture(game, actor).unwrap();
                     let own = crate::quandary_public_v55::capture(game, payer).unwrap();
@@ -576,7 +588,7 @@ fn v55_actual_live_discard_prompt_requires_empty_selected_and_exact_bound_hand_b
                     Action::FinishEffectSelection,
                 ] {
                     let mut attempted: GameState = serde_json::from_slice(&bytes).unwrap();
-                    assert!(engine::step(&mut attempted, action).is_err());
+                    assert!(engine::issue_and_step_for_test(&mut attempted, action).is_err());
                     assert_eq!(serde_json::to_vec(&attempted).unwrap(), bytes);
                 }
                 assert!(effect::resume_resumable_resolution(&mut forged).is_err());
@@ -586,9 +598,13 @@ fn v55_actual_live_discard_prompt_requires_empty_selected_and_exact_bound_hand_b
             let mut replay: GameState = serde_json::from_slice(&original).unwrap();
             for game in [&mut state, &mut replay] {
                 if pay {
-                    engine::step(game, Action::ChooseEffectTarget(Target::Object(first))).unwrap();
+                    engine::issue_and_step_for_test(
+                        game,
+                        Action::ChooseEffectTarget(Target::Object(first)),
+                    )
+                    .unwrap();
                 } else {
-                    engine::step(game, Action::FinishEffectSelection).unwrap();
+                    engine::issue_and_step_for_test(game, Action::FinishEffectSelection).unwrap();
                 }
                 assert!(game
                     .engine

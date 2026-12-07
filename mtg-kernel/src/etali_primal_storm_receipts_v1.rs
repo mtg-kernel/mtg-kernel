@@ -1,4 +1,6 @@
 //! Native Etali attack, original top-exile batch, and actual resolution casts.
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     cast_identity_v1::PublicIdentityV1,
     effect::{EffectObjectBinding, EffectOp},
@@ -75,7 +77,8 @@ fn push(state: &mut GameState, journal: JournalV1) {
         .event_history
         .push(E::EtaliPrimalStormReceiptV1 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn selected(item: &StackItem) -> bool {

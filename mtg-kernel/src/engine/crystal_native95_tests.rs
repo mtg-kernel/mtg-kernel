@@ -20,7 +20,7 @@ fn resolve_cast(state: &mut GameState, source: ObjectId) {
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        step(state, Action::Pass).unwrap();
+        issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("actual cast did not finish");
 }
@@ -31,7 +31,7 @@ fn paid(actor: PlayerId, name: &str) -> GameState {
     state.players[actor.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] = 1;
     state.players[actor.index()].mana_pool[crate::mana::ManaColor::C.pool_index()] =
         u8::from(name == "Heartfire Immolator");
-    step(&mut state, Action::CastSpell(source)).unwrap();
+    issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
     resolve_cast(&mut state, source);
     let target = put(
         &mut state,
@@ -40,9 +40,9 @@ fn paid(actor: PlayerId, name: &str) -> GameState {
         Zone::Battlefield,
     );
     state.players[actor.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] = 1;
-    step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+    issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-    step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
     assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
     assert!(state.engine.pending_activation.is_none());
     assert!(state.stack.iter().any(|row| row.source == source));
@@ -116,22 +116,28 @@ fn coherent_phase_entry_false_raid_completes_crystal_without_preparation_both_se
         let attacker = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
         state.objects.get_mut(attacker).summoning_sick = false;
         state.step = Step::DeclareAttackers;
-        step(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
+        issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
         assert!(state.player_attacked_this_turn_v1(actor));
         state.step = Step::Main2;
         let source = put(&mut state, actor, "Gorehorn Raider", Zone::Hand);
         state.players[actor.index()].mana_pool[crate::mana::ManaColor::C.pool_index()] = 4;
         state.players[actor.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(source)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         for _ in 0..32 {
             match next(&mut state) {
                 Decision::ChooseTargets { legal_targets, .. } => {
                     assert!(legal_targets.contains(&Target::Object(target)));
-                    step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+                    issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseTarget(Target::Object(target)),
+                    )
+                    .unwrap();
                     assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
                     break;
                 }
-                Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("actual Raid placement: {other:?}"),
             }
         }
@@ -159,7 +165,7 @@ fn coherent_phase_entry_false_raid_completes_crystal_without_preparation_both_se
                     break;
                 }
                 assert!(matches!(next(current), Decision::CastSpellOrPass { .. }));
-                step(current, Action::Pass).unwrap();
+                issue_and_step_for_test(current, Action::Pass).unwrap();
             }
             assert!(current.stack.is_empty());
             assert_eq!(current.objects.get(target).damage, 0);

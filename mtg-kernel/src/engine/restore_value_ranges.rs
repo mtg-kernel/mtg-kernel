@@ -516,6 +516,9 @@ impl CheckRanges for DiscardResume {
                 controller.check(ranges, "discarding caster")?;
                 source_contract.check(ranges, "discarding spell")
             }
+            Self::FinishResumedSpellDiscard { source } => {
+                source.check(ranges, "discard's resumed spell")
+            }
             Self::FinishActivation {
                 source, controller, ..
             }

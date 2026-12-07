@@ -527,7 +527,11 @@ fn lockdown_exile(ctx: &ExecCtx, state: &mut GameState) {
         }
         let owner = state.objects.get(victim).owner;
         let is_token = state.objects.get(victim).v4.is_token;
-        event::propose_and_commit(state, ProposedEvent::zone_change(victim, Zone::Exile));
+        if event::try_propose_and_commit(state, ProposedEvent::zone_change(victim, Zone::Exile))
+            .is_err()
+        {
+            return;
+        }
         let after = state.objects.get(victim);
         if after.zone != Zone::Exile || is_token {
             continue;
@@ -1092,6 +1096,9 @@ pub(crate) fn extirpate_on_stack(state: &GameState) -> bool {
 
 /// Records a discard by `card`'s owner while a Tourach faces them.
 pub(crate) fn note_discard(state: &mut GameState, card: ObjectId) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let Some(live) = state.objects.try_get(card) else {
         return;
     };
@@ -1198,14 +1205,19 @@ fn run_explosives_enter(ctx: &ExecCtx, state: &mut GameState) {
     // Sunburst counts the colors spent on the spell, recorded while it is on
     // the stack.
     let colors = crate::eternal_lurrus_v1::colors_spent_on(state, ctx.source);
-    crate::effect::execute(
+    // A crossing in the entry ends the program: no sunburst record follows.
+    if crate::effect::try_execute_v1(
         &EffectOp::MoveObject {
             object: ObjectRef::ThisSource,
             to_zone: Zone::Battlefield,
         },
         ctx,
         state,
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     let Some(live) = state.objects.try_get(ctx.source) else {
         return;
     };

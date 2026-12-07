@@ -32,7 +32,9 @@ fn priority(s: &mut GameState, actor: PlayerId) {
     for _ in 0..12 {
         match engine::advance_until_decision(s) {
             Decision::CastSpellOrPass { player, .. } if player == actor => return,
-            Decision::CastSpellOrPass { .. } => engine::step(s, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(s, Action::Pass).unwrap()
+            }
             d => panic!("native priority: {d:?}"),
         }
     }
@@ -67,7 +69,7 @@ fn finish(s: &mut GameState) {
             ),
             d => panic!("genuine native resolution: {d:?}"),
         };
-        engine::step(s, action).unwrap();
+        engine::issue_and_step_for_test(s, action).unwrap();
     }
     panic!("native resolution did not finish")
 }
@@ -76,13 +78,13 @@ fn choose(s: &mut GameState, actor: PlayerId, chosen: CreatureTypeV60) {
         matches!(engine::advance_until_decision(s), Decision::ChooseEntryCreatureTypeV1 { player, ref types, .. }
         if player == actor && types.as_slice() == CreatureTypeV60::ALL)
     );
-    engine::step(s, Action::ChooseEffectOption(chosen.choice_index())).unwrap();
+    engine::issue_and_step_for_test(s, Action::ChooseEffectOption(chosen.choice_index())).unwrap();
     priority(s, actor);
 }
 fn announce_land(s: &mut GameState, actor: PlayerId) -> ObjectId {
     priority(s, actor);
     let source = put(s, actor, "Secluded Courtyard", Zone::Hand);
-    engine::step(s, Action::PlayLand(source)).unwrap();
+    engine::issue_and_step_for_test(s, Action::PlayLand(source)).unwrap();
     assert!(
         matches!(engine::advance_until_decision(s), Decision::ChooseEntryCreatureTypeV1 { player, ref types, .. }
         if player == actor && types.len() == 324 && types.as_slice() == CreatureTypeV60::ALL)
@@ -102,7 +104,7 @@ fn cast(s: &mut GameState, actor: PlayerId, name: &str, target: Option<ObjectId>
     assert!(
         matches!(engine::advance_until_decision(s), Decision::CastSpellOrPass { ref castable_spells, .. } if castable_spells.contains(&source))
     );
-    engine::step(s, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(source)).unwrap();
     for _ in 0..12 {
         match engine::advance_until_decision(s) {
             Decision::ChooseTargets { legal_targets, .. } => {
@@ -119,7 +121,7 @@ fn cast(s: &mut GameState, actor: PlayerId, name: &str, target: Option<ObjectId>
                     })
                     .copied()
                     .expect("original native target");
-                engine::step(s, Action::ChooseTarget(candidate)).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseTarget(candidate)).unwrap();
             }
             Decision::CastSpellOrPass { player, .. } => {
                 assert_eq!(player, actor);
@@ -150,7 +152,7 @@ fn genuine_land_play_all_324_types_bounds_and_original_checkpoint_restore_both_s
         ] {
             let mut bad = restore(&pending);
             let before = bad.clone();
-            assert!(engine::step(&mut bad, action).is_err());
+            assert!(engine::issue_and_step_for_test(&mut bad, action).is_err());
             assert_eq!(bad, before);
         }
         for &chosen in CreatureTypeV60::ALL {
@@ -176,7 +178,7 @@ fn genuine_colorless_and_automatic_chosen_creature_payment_counter_response_rest
     for actor in [PlayerId::P0, PlayerId::P1] {
         let mut s = ready(actor);
         let source = land(&mut s, actor, CreatureTypeV60::Elf);
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut s,
             Action::ActivateManaAbilityChoice(source, ManaColor::C),
         )
@@ -264,7 +266,7 @@ fn genuine_graveyard_creature_activation_uses_original_float_after_land_reentry_
         let mut s = ready(actor);
         let source = land(&mut s, actor, CreatureTypeV60::Skeleton);
         let generation = s.objects.get(source).zone_change_count;
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut s,
             Action::ActivateManaAbilityChoice(source, ManaColor::B),
         )
@@ -309,7 +311,7 @@ fn genuine_graveyard_creature_activation_uses_original_float_after_land_reentry_
         let generic = put(&mut s, actor, "Soulstone Sanctuary", Zone::Battlefield);
         // Keep the reentered land unavailable. Its new Elf choice must not
         // authenticate or replace the old Skeleton-restricted floating unit.
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut s,
             Action::ActivateManaAbilityChoice(source, ManaColor::C),
         )
@@ -330,12 +332,16 @@ fn genuine_graveyard_creature_activation_uses_original_float_after_land_reentry_
                 _ => forged.source_card_def = id("Forest"),
             }
             let before = bad.clone();
-            assert!(engine::step(&mut bad, Action::ActivateAbility(skeleton, 0)).is_err());
+            assert!(engine::issue_and_step_for_test(
+                &mut bad,
+                Action::ActivateAbility(skeleton, 0)
+            )
+            .is_err());
             assert_eq!(bad, before);
         }
         let mut replay = restore(&s);
         for branch in [&mut s, &mut replay] {
-            engine::step(branch, Action::ActivateAbility(skeleton, 0)).unwrap();
+            engine::issue_and_step_for_test(branch, Action::ActivateAbility(skeleton, 0)).unwrap();
             assert!(
                 matches!(engine::advance_until_decision(branch), Decision::CastSpellOrPass { player, .. } if player == actor)
             );
@@ -360,7 +366,7 @@ fn genuine_hand_creature_card_activation_uses_float_after_native_control_change_
     for actor in [PlayerId::P0, PlayerId::P1] {
         let mut s = ready(actor);
         let source = land(&mut s, actor, CreatureTypeV60::Troll);
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut s,
             Action::ActivateManaAbilityChoice(source, ManaColor::U),
         )
@@ -381,7 +387,7 @@ fn genuine_hand_creature_card_activation_uses_float_after_native_control_change_
         let mut replay = restore(&s);
         for branch in [&mut s, &mut replay] {
             // Genuine Swampcycling {1}: creature CARD activation from hand.
-            engine::step(branch, Action::ActivateAbility(troll, 0)).unwrap();
+            engine::issue_and_step_for_test(branch, Action::ActivateAbility(troll, 0)).unwrap();
             priority(branch, actor);
             assert_eq!(branch.objects.get(troll).zone, Zone::Graveyard);
             assert!(branch.players[actor.index()]
@@ -454,7 +460,7 @@ fn genuine_automatic_creature_card_activation_pays_both_pips_and_preserves_nativ
         let skeleton = put(&mut s, actor, "Reassembling Skeleton", Zone::Graveyard);
         let mut replay = restore(&s);
         for branch in [&mut s, &mut replay] {
-            engine::step(branch, Action::ActivateAbility(skeleton, 0)).unwrap();
+            engine::issue_and_step_for_test(branch, Action::ActivateAbility(skeleton, 0)).unwrap();
             priority(branch, actor);
             assert!(branch.objects.get(source).tapped);
             assert!(branch.objects.get(generic).tapped);
@@ -475,5 +481,67 @@ fn genuine_automatic_creature_card_activation_pays_both_pips_and_preserves_nativ
         assert_eq!(s, published);
         assert_eq!(s.objects.get(skeleton).zone, Zone::Battlefield);
         assert!(s.objects.get(skeleton).tapped);
+    }
+}
+
+/// T17: the Courtyard's restricted mana. A crossing at its tap or at its
+/// mana stops the activation there, before either pool is touched: no debit
+/// without its credit, no restricted unit without its debit and no later
+/// charge (a crossing mana commit leaves its unit where the commit put it).
+/// Every charge of the activation's interval, made the crossing, ends the
+/// interval at that charge.
+#[test]
+fn step_bound_every_charge_of_a_restricted_mana_activation_ends_at_the_crossing_both_seats() {
+    use crate::step_bound_v1::{take_driver_counts_v1, with_bound_v1};
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut s = ready(actor);
+        let source = land(&mut s, actor, CreatureTypeV60::ALL[0]);
+        let action = Action::ActivateManaAbilityChoice(source, ManaColor::W);
+        let mut answered = s.clone();
+        take_driver_counts_v1();
+        engine::step(&mut answered, action.clone()).unwrap();
+        engine::advance_until_decision(&mut answered);
+        let cost = take_driver_counts_v1().into_iter().sum::<u64>();
+        assert!(cost >= 2, "{cost}");
+        assert_eq!(
+            answered.players[actor.index()].restricted_mana_pool.0.len(),
+            1
+        );
+        let mut late = Vec::new();
+        for k in 1..=cost {
+            let mut branch = s.clone();
+            with_bound_v1(k - 1, || {
+                take_driver_counts_v1();
+                let _ = engine::step(&mut branch, action.clone());
+                engine::advance_until_decision(&mut branch);
+                let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
+                let seat = &branch.players[actor.index()];
+                let before = s.players[actor.index()].mana_pool;
+                let white = ManaColor::W.pool_index();
+                // At most the one white unit exists, in one of the pools,
+                // and no other color moved.
+                let credited = seat.mana_pool[white].checked_sub(before[white]);
+                let consistent = (0..6).all(|i| i == white || seat.mana_pool[i] == before[i])
+                    && credited.is_some_and(|credited| {
+                        usize::from(credited) + seat.restricted_mana_pool.0.len() <= 1
+                    });
+                if ended_at != k || !consistent {
+                    late.push((
+                        k,
+                        ended_at,
+                        seat.mana_pool,
+                        seat.restricted_mana_pool.0.len(),
+                    ));
+                }
+            });
+        }
+        println!(
+            "deferred_sites_v1 {}",
+            crate::step_bound_v1::deferred_sites_v1::take().join(" ")
+        );
+        assert!(
+            late.is_empty(),
+            "(crossing, ended at, pool, restricted units): {late:?}"
+        );
     }
 }

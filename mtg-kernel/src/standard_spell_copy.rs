@@ -465,13 +465,17 @@ pub(crate) fn copy_snapshot_prefix_can_complete(
     Ok(false)
 }
 
+/// Puts a copy of `spell` on the stack with the chosen final targets. A
+/// refusal leaves the world unchanged; its work, and a crossing with its
+/// halt, is carried to `state` (`staged_transaction_v1`), so a crossing
+/// returns typed, latched in `state`'s meter.
 pub(crate) fn materialize_copy_snapshot(
     state: &mut GameState,
     spell: &StackItem,
     controller: PlayerId,
     targets: Vec<Target>,
     contracts: Vec<StackTargetContractV4>,
-) -> Result<(), String> {
+) -> Result<(), crate::step_bound_v1::StopV1> {
     materialize_copy_snapshot_owned(state, spell, controller, targets, contracts, None)
 }
 
@@ -482,7 +486,7 @@ pub(crate) fn materialize_storm_copy_snapshot(
     targets: Vec<Target>,
     contracts: Vec<StackTargetContractV4>,
     owner: effect::thousand_year_storm_v1::targets::CopyOwnerV1,
-) -> Result<(), String> {
+) -> Result<(), crate::step_bound_v1::StopV1> {
     materialize_copy_snapshot_owned(state, spell, controller, targets, contracts, Some(owner))
 }
 
@@ -493,7 +497,7 @@ fn materialize_copy_snapshot_owned(
     targets: Vec<Target>,
     contracts: Vec<StackTargetContractV4>,
     owner: Option<effect::thousand_year_storm_v1::targets::CopyOwnerV1>,
-) -> Result<(), String> {
+) -> Result<(), crate::step_bound_v1::StopV1> {
     validate_copy_snapshot(state, spell)?;
     if targets.len() != spell.targets.len()
         || contracts.len() != targets.len()
@@ -509,11 +513,11 @@ fn materialize_copy_snapshot_owned(
     }
     // Final validation needs the new object and stack membership. Build both
     // privately so any source, target, or stack-ID rejection leaves the arena,
-    // ID allocator, stack, and targeting event log unchanged.
-    let mut staged = state.clone();
-    materialize_validated_copy_snapshot(&mut staged, spell, controller, targets, contracts, owner)?;
-    *state = staged;
-    Ok(())
+    // ID allocator, stack, and targeting event log unchanged. The staged work
+    // is carried back on every exit (round 21, A1).
+    crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+        materialize_validated_copy_snapshot(staged, spell, controller, targets, contracts, owner)
+    })
 }
 
 fn materialize_validated_copy_snapshot(
@@ -523,7 +527,7 @@ fn materialize_validated_copy_snapshot(
     targets: Vec<Target>,
     contracts: Vec<StackTargetContractV4>,
     owner: Option<effect::thousand_year_storm_v1::targets::CopyOwnerV1>,
-) -> Result<(), String> {
+) -> Result<(), crate::step_bound_v1::StopV1> {
     if crate::text_color_change_v1::refuse_copied_capture(
         state,
         spell.v4.stack_item_id,
@@ -582,7 +586,9 @@ fn materialize_validated_copy_snapshot(
     copy.v4.optional_additional_cost_paid = None;
     // Additional costs are not paid again; their choices and X are copied.
     let id = copy.v4.stack_item_id;
-    record_spell_copy_creation_v1(state, source, id);
+    // A crossing here returns typed; the transaction carries it to the live
+    // meter with the copy's work.
+    record_spell_copy_creation_v1(state, source, id)?;
     // The object and source contract exist now; stack membership does not
     // exist until the insertion below. The targeting logger then checks the
     // complete stack contract, including that unique membership.
@@ -592,7 +598,9 @@ fn materialize_validated_copy_snapshot(
     validate_spell_source_contract_fields(state, &copy)?;
     state.stack.push(copy);
     log_final_targeting_events(state, id)?;
-    crate::extra_turn_v1::record_publication(state, id);
+    if let Err(crossed) = crate::extra_turn_v1::record_publication(state, id) {
+        crossed.settle_at(state, source);
+    }
     Ok(())
 }
 
@@ -631,12 +639,12 @@ mod tests {
         state.players[0].hand.push(source);
         state.players[0].mana_pool[mana::ManaColor::R.pool_index()] = 1;
         state.players[0].mana_pool[5] = 1;
-        step(&mut state, Action::CastSpell(source)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -718,12 +726,12 @@ mod tests {
         let mut restored: GameState =
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
         for state in [&mut state, &mut restored] {
-            step(state, Action::Pass).unwrap();
+            issue_and_step_for_test(state, Action::Pass).unwrap();
             assert!(matches!(
                 advance_until_decision(state),
                 Decision::CastSpellOrPass { .. }
             ));
-            step(state, Action::Pass).unwrap();
+            issue_and_step_for_test(state, Action::Pass).unwrap();
             assert!(matches!(
                 advance_until_decision(state),
                 Decision::CastSpellOrPass { .. }

@@ -22,7 +22,8 @@ fn next(state: &mut GameState) -> Decision {
 }
 
 fn act(state: &mut GameState, action: Action) {
-    engine::step(state, action.clone()).unwrap_or_else(|error| panic!("{action:?}: {error}"));
+    engine::issue_and_step_for_test(state, action.clone())
+        .unwrap_or_else(|error| panic!("{action:?}: {error}"));
 }
 
 fn pool(state: &mut GameState, player: PlayerId, colors: &[ManaColor], generic: u8) {

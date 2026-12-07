@@ -46,6 +46,7 @@ use crate::ids::{ObjectId, PlayerId};
 use crate::mana::{ManaColor, RestrictedManaUnitV1};
 use crate::standard_cards_v1::StandardOpV1;
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Zone};
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
@@ -650,9 +651,16 @@ fn converter_candidates(
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C3cOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+pub(crate) fn try_execute(op: &C3cOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
         // Both ask a player, so they only run in `drive`.
-        C3cOpV1::ConverterMayExileV1 { .. } | C3cOpV1::ConverterReleaseV1 => {}
+        C3cOpV1::ConverterMayExileV1 { .. } | C3cOpV1::ConverterReleaseV1 => Ok(()),
         C3cOpV1::ConverterExileV1 {
             card,
             zone_change_count,
@@ -671,19 +679,24 @@ pub(crate) fn execute(op: &C3cOpV1, ctx: &ExecCtx, state: &mut GameState) {
 /// that incarnation already on the stack still finds the card. A link of a
 /// gone incarnation is never read again by a new object, since each new
 /// incarnation has its own zone change count.
-fn run_converter_exile(ctx: &ExecCtx, state: &mut GameState, card: ObjectId, count: u32) {
+fn run_converter_exile(
+    ctx: &ExecCtx,
+    state: &mut GameState,
+    card: ObjectId,
+    count: u32,
+) -> ChargeV1 {
     if !in_graveyard(state, card, count) {
-        return;
+        return Ok(());
     }
-    event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))?;
     let Some(contract) = ctx.ability_source_contract else {
-        return;
+        return Ok(());
     };
     let Some(moved) = state.objects.try_get(card) else {
-        return;
+        return Ok(());
     };
     if moved.zone != Zone::Exile {
-        return;
+        return Ok(());
     }
     let card_zone_change_count = moved.zone_change_count;
     c3c_state(state).converter_exiled.push(LinkedExileV1 {
@@ -692,22 +705,24 @@ fn run_converter_exile(ctx: &ExecCtx, state: &mut GameState, card: ObjectId, cou
         card,
         card_zone_change_count,
     });
+    Ok(())
 }
 
 /// Currency Converter: "Put a card exiled with this artifact into its
 /// owner's graveyard. If it's a land card, create a Treasure token. If it's a
 /// nonland card, create a 2/2 black Rogue creature token."
-fn run_converter_put(ctx: &ExecCtx, state: &mut GameState, card: ObjectId, count: u32) {
+fn run_converter_put(ctx: &ExecCtx, state: &mut GameState, card: ObjectId, count: u32) -> ChargeV1 {
     if !in_exile(state, card, count) {
-        return;
+        return Ok(());
     }
     let is_land = CARD_DEFS[state.objects.get(card).card_def as usize].is_land;
     c3c_state(state)
         .converter_exiled
         .retain(|link| link.card != card);
-    event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Graveyard));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Graveyard))?;
     let token = create_token(if is_land { TREASURE_TOKEN } else { ROGUE_TOKEN });
     crate::effect::execute(&token, ctx, state);
+    crossed_v1(state)
 }
 
 /// Runs one of this module's leaves in the resumable interpreter.
@@ -717,6 +732,19 @@ pub(crate) fn drive(
     op: &C3cOpV1,
     path: Vec<u16>,
 ) -> Result<bool, String> {
+    try_drive(state, continuation, op, path).map_err(|crossed| {
+        crossed.settle_at(state, continuation.ctx.source);
+        crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+    })
+}
+
+pub(crate) fn try_drive(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    op: &C3cOpV1,
+    path: Vec<u16>,
+) -> Result<bool, BoundCrossedV1> {
+    crossed_v1(state)?;
     match op {
         C3cOpV1::ConverterMayExileV1 {
             card,
@@ -748,7 +776,7 @@ pub(crate) fn drive(
                 converter_candidates(state, contract.source, contract.zone_change_count);
             match candidates.as_slice() {
                 [] => {}
-                [(card, count)] => run_converter_put(&continuation.ctx, state, *card, *count),
+                [(card, count)] => run_converter_put(&continuation.ctx, state, *card, *count)?,
                 _ => continuation.frames.push(EffectFrame::Program {
                     op: EffectOp::Choice {
                         controller: PlayerRef::Controller,
@@ -771,14 +799,14 @@ pub(crate) fn drive(
             card,
             zone_change_count,
         } => {
-            run_converter_exile(&continuation.ctx, state, *card, *zone_change_count);
+            run_converter_exile(&continuation.ctx, state, *card, *zone_change_count)?;
             Ok(false)
         }
         C3cOpV1::ConverterPutV1 {
             card,
             zone_change_count,
         } => {
-            run_converter_put(&continuation.ctx, state, *card, *zone_change_count);
+            run_converter_put(&continuation.ctx, state, *card, *zone_change_count)?;
             Ok(false)
         }
     }

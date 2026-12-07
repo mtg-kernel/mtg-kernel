@@ -176,8 +176,9 @@ fn ward_state(actor: PlayerId) -> GameState {
         ["Lightning Bolt", "Lightning Bolt"].map(|name| put(&mut state, actor, name, Zone::Hand));
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 8;
     for spell in spells {
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(terror))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(terror)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -339,7 +340,7 @@ mod future_printed {
                 } => Action::ChooseEffectOption(3), // Prismatic Strands: red
                 other => panic!("unexpected Fiery Annihilation decision: {other:?}"),
             };
-            engine::step(state, action).unwrap();
+            engine::issue_and_step_for_test(state, action).unwrap();
         }
         panic!("Fiery Annihilation resolution did not settle");
     }
@@ -369,11 +370,12 @@ mod future_printed {
         }
         let equipment = put(&mut state, caster, "Viridian Longbow", Zone::Battlefield);
         state.players[caster.index()].mana_pool[ManaColor::C.pool_index()] = 3;
-        engine::step(&mut state, Action::ActivateAbility(equipment, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(equipment, 0)).unwrap();
         assert!(
             matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(creature)))
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(creature)))
+            .unwrap();
         settle(&mut state);
         assert_eq!(
             state.objects.get(equipment).v4.attached_to.unwrap().object,
@@ -389,7 +391,7 @@ mod future_printed {
         assert!(
             matches!(next(state), Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&spell))
         );
-        engine::step(state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
         assert!(
             matches!(next(state), Decision::ChooseTargets { can_finish: false, legal_targets, .. } if legal_targets.contains(&Target::Object(creature)))
         );
@@ -403,7 +405,8 @@ mod future_printed {
         equipment: Option<ObjectId>,
     ) -> ObjectId {
         let spell = begin(state, caster, creature);
-        engine::step(state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(creature)))
+            .unwrap();
         assert!(matches!(
             next(state),
             Decision::ChooseTargets {
@@ -411,7 +414,7 @@ mod future_printed {
                 ..
             }
         ));
-        engine::step(
+        engine::issue_and_step_for_test(
             state,
             equipment
                 .map(|equipment| Action::ChooseTarget(Target::Object(equipment)))
@@ -645,13 +648,15 @@ mod future_printed {
                     }
                     match next(branch) {
                         Decision::CastSpellOrPass { .. } => {
-                            engine::step(branch, Action::Pass).unwrap()
+                            engine::issue_and_step_for_test(branch, Action::Pass).unwrap()
                         }
-                        Decision::Discard { count, choices, .. } => engine::step(
-                            branch,
-                            Action::Discard(choices.into_iter().take(count as usize).collect()),
-                        )
-                        .unwrap(),
+                        Decision::Discard { count, choices, .. } => {
+                            engine::issue_and_step_for_test(
+                                branch,
+                                Action::Discard(choices.into_iter().take(count as usize).collect()),
+                            )
+                            .unwrap()
+                        }
                         other => panic!("real Cleanup {other:?}"),
                     }
                 }

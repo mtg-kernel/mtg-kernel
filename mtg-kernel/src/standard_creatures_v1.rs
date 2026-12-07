@@ -664,13 +664,19 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
             return;
         }
         let permanent = ability.v4.ability_source_contract;
-        if crate::engine::counter_stack_item_by_id(state, target).is_err() {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ctx.source,
-            ));
-            return;
+        match crate::engine::counter_stack_item_by_id(state, target) {
+            Err(crate::step_bound_v1::StopV1::Crossed(_)) => return,
+            Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+                state.engine.halted = Some((
+                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    ctx.source,
+                ));
+                return;
+            }
+            Ok(_) => {}
         }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Tidebinder stack scan");
         if state
             .stack
             .iter()
@@ -732,15 +738,13 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
             return;
         }
         let snapshot = counter_transfer_snapshot(state, source);
-        let mut staged = state.clone();
-        if apply_counter_transfer(&mut staged, target, ctx.controller, snapshot).is_none() {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ctx.source,
-            ));
-            return;
-        }
-        *state = staged;
+        // Round 21 (A1): every exit carries the staged work back.
+        let transferred = crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+            apply_counter_transfer(staged, target, ctx.controller, snapshot)
+                .map(|_| ())
+                .ok_or_else(|| "counter transfer refused".into())
+        });
+        halt_unless_transferred_v1(state, ctx, transferred);
         return;
     }
     if matches!(
@@ -810,35 +814,34 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
         {
             objects.push(ctx.source);
         }
-        let mut staged = state.clone();
         let mut owners: Vec<_> = objects
             .iter()
-            .map(|id| staged.objects.get(*id).owner)
+            .map(|id| state.objects.get(*id).owner)
             .collect();
         owners.sort_by_key(|owner| owner.index());
         owners.dedup();
-        crate::event::propose_and_commit_batch(
-            &mut staged,
-            objects
-                .iter()
-                .map(|&id| {
-                    crate::event::ProposedEvent::public_library_insert(
-                        id,
-                        crate::event::LibraryPlacement::Top,
-                    )
-                })
-                .collect(),
-        );
-        for owner in owners {
-            if staged.shuffle_library(owner).is_err() {
-                state.engine.halted = Some((
-                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                    ctx.source,
-                ));
-                return;
+        // Round 21 (A1): every exit carries the staged work back.
+        let shuffled = crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+            crate::event::propose_and_commit_batch(
+                staged,
+                objects
+                    .iter()
+                    .map(|&id| {
+                        crate::event::ProposedEvent::public_library_insert(
+                            id,
+                            crate::event::LibraryPlacement::Top,
+                        )
+                    })
+                    .collect(),
+            );
+            for owner in owners {
+                if staged.shuffle_library(owner).is_err() {
+                    return Err("library shuffle refused".into());
+                }
             }
-        }
-        *state = staged;
+            Ok(())
+        });
+        halt_unless_transferred_v1(state, ctx, shuffled);
         return;
     }
     if effect == CreatureEffectV1::MosswoodGraveyardAdventure {
@@ -1083,6 +1086,29 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
     }
 }
 
+/// Round 21 (A1): the end of a unit-returning effect's staged transaction.
+/// A crossing was carried to `state` with the staged work and stays latched
+/// for the enclosing boundary; a refusal fails closed at the effect's source.
+fn halt_unless_transferred_v1(
+    state: &mut GameState,
+    ctx: &crate::effect::ExecCtx,
+    result: Result<(), crate::step_bound_v1::StopV1>,
+) {
+    match result {
+        Ok(()) => {}
+        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
+            let charge: crate::step_bound_v1::ChargeV1 = Err(crossed);
+            crate::step_bound_v1::DeferCrossingV1::defer_crossing_v1(charge);
+        }
+        Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+            state.engine.halted = Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                ctx.source,
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod fdn_kellan_subtype_boundary_tests {
     use super::*;
@@ -1245,7 +1271,11 @@ mod doubling_season_transfer_tests_v48 {
             let mut zeroed = state.clone();
             zeroed.objects.get_mut(other).counters.bait = 0;
             let before = zeroed.clone();
-            assert!(crate::engine::step(&mut zeroed, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut zeroed,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(zeroed, before);
             crate::doubling_season_v48::validate_token_journals(&state).unwrap();
             crate::fishing_pole_v39::lifecycle::validate_state(&state).unwrap();
@@ -1263,12 +1293,20 @@ mod doubling_season_transfer_tests_v48 {
                 .unwrap();
             changed.engine.event_history[at] = event::CommittedEvent::Tap { object: recipient };
             let before = changed.clone();
-            assert!(crate::engine::step(&mut changed, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut changed,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(changed, before);
             let mut changed = state.clone();
             changed.objects.get_mut(recipient).counters.bait = 0;
             let before = changed.clone();
-            assert!(crate::engine::step(&mut changed, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut changed,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(changed, before);
             let mut changed = state.clone();
             for event in &mut changed.engine.event_history {
@@ -1278,7 +1316,11 @@ mod doubling_season_transfer_tests_v48 {
                 }
             }
             let before = changed.clone();
-            assert!(crate::engine::step(&mut changed, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut changed,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(changed, before);
         }
     }

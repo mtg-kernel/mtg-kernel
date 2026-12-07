@@ -361,12 +361,13 @@ pub(crate) mod tests {
             let snap = put(&mut state, actor, "Snap", Zone::Hand);
             assert!(matches!(engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { player, .. } if player == actor));
-            engine::step(&mut state, Action::CastSpell(snap)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(snap)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { .. }
             ));
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(sire))).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(sire)))
+                .unwrap();
         }
         if pending {
             for _ in 0..32 {
@@ -376,9 +377,9 @@ pub(crate) mod tests {
                         ..
                     } => return state,
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
-                    Decision::OrderTriggers { pending, .. } => engine::step(
+                    Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                         &mut state,
                         Action::OrderTriggers((0..pending.len()).collect()),
                     )

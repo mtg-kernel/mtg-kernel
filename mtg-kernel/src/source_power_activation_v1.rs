@@ -7,6 +7,8 @@ use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, StackItemId};
 use crate::standard_cards_v1::StandardOpV1;
 use crate::state::{GameState, StackItem, StackItemKind, Target, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub(crate) mod bombardment;
 
@@ -54,23 +56,20 @@ pub(crate) fn capture_damage_source(
     }
 }
 
-pub(crate) fn before_departure(state: &mut GameState, source: ObjectId) {
-    before_departure_with_pt(state, source, None);
-}
 pub(crate) fn before_departure_with_pt(
     state: &mut GameState,
     source: ObjectId,
     frozen: Option<(i32, i32)>,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
     if !needs_stats(state, source) {
-        return;
+        return Ok(());
     }
     crate::creature_stats_lki_v1::record_creature_stats_lki_with_pt(state, source, frozen);
     let damage_source = capture_damage_source(state, source);
     state
         .engine
         .event_history
-        .push(CommittedEvent::SourceDamageBeforeLeavingV1 { damage_source });
+        .push(CommittedEvent::SourceDamageBeforeLeavingV1 { damage_source })
 }
 
 /// Runs in the atomic payment/publication action. The existing departure
@@ -119,7 +118,8 @@ pub(crate) fn record_paid(state: &mut GameState, id: StackItemId) {
             power,
             toughness,
             damage_source,
-        });
+        })
+        .defer_crossing_v1();
 }
 
 /// The captured printed definition still selects this mandatory authority even
@@ -272,7 +272,8 @@ pub(crate) fn finish(state: &mut GameState, item: &StackItem) {
             .event_history
             .push(CommittedEvent::SourcePowerActivationFinishedV1 {
                 stack_item_id: item.v4.stack_item_id,
-            });
+            })
+            .defer_crossing_v1();
     }
 }
 

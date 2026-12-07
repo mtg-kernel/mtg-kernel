@@ -124,7 +124,7 @@ const ATTACK_RECORD_CARD_CODE_READERS_V1: [&str; 2] =
 mod tests {
     use super::*;
     use crate::card_def::{DynamicCountDef, GenericCostReductionDef, CARD_DEFS};
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, Action, Decision};
     use crate::flat_policy_v2::{
         encode_observation_owned_tables_for_fixture_v3, FlatDecisionErrorV2,
         FlatScoringOwnedBuffersV2,
@@ -152,7 +152,11 @@ mod tests {
             advance_until_decision(&mut state),
             Decision::DeclareAttackers { player, .. } if player == attacker
         ));
-        step(&mut state, Action::DeclareAttackers(vec![creature])).unwrap();
+        crate::engine::issue_and_step_for_test(
+            &mut state,
+            Action::DeclareAttackers(vec![creature]),
+        )
+        .unwrap();
         let recorded = u32::from(cfg!(feature = "standard-magezero-fixtures"));
         assert_eq!(state.creatures_attacked_this_turn_v1(), recorded);
         (state, creature)

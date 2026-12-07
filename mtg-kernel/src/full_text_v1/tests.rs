@@ -3,6 +3,8 @@ use crate::card_def::{card_id_by_name, CardCapability};
 use crate::event::{self, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{FaceDownV1, GameObject, ObjectStateV4};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[path = "registered.rs"]
 mod registered;
@@ -253,7 +255,8 @@ fn deferred_entry_capture_keeps_its_entry_row_and_selected_arrival() {
                 zone_change_count: 1,
             },
             text_definition: id("Palinchron"),
-        });
+        })
+        .defer_crossing_v1();
     event::propose_and_commit_batch(
         &mut state,
         vec![
@@ -265,7 +268,7 @@ fn deferred_entry_capture_keeps_its_entry_row_and_selected_arrival() {
         engine::advance_until_decision(&mut state),
         Decision::ChooseEffectTargets { .. }
     ));
-    engine::step(
+    engine::issue_and_step_for_test(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(other)),
     )
@@ -285,7 +288,8 @@ fn deferred_entry_capture_keeps_its_entry_row_and_selected_arrival() {
         .event_history
         .push(CommittedEvent::FullTextTriggerCapturedV1 {
             capture: Box::new(capture),
-        });
+        })
+        .defer_crossing_v1();
     assert_eq!(
         trigger_record(&state, capture_at)
             .unwrap()
@@ -407,11 +411,12 @@ fn donated_guide_echo_tracks_native_control_and_keeps_its_cost_after_donor_depar
                     engine::advance_until_decision(&mut branch),
                     Decision::CastSpellOrPass { .. }
                 ));
-                engine::step(&mut branch, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut branch, Action::Pass).unwrap();
             }
             assert!(matches!(engine::advance_until_decision(&mut branch),
                 Decision::ChooseEffectOption { player: chooser, .. } if chooser == player));
-            engine::step(&mut branch, Action::ChooseEffectOption(option)).unwrap();
+            engine::issue_and_step_for_test(&mut branch, Action::ChooseEffectOption(option))
+                .unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut branch),
                 Decision::CastSpellOrPass { .. }
@@ -1047,10 +1052,13 @@ fn full_text_native_stack_resolves_retained_discard_after_both_sources_leave() {
     );
     for _ in 0..4 {
         match engine::advance_until_decision(&mut state) {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             Decision::Discard { player, .. } => {
                 assert_eq!(player, PlayerId::P0);
-                engine::step(&mut state, Action::Discard(vec![discarded])).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Discard(vec![discarded]))
+                    .unwrap();
                 assert_eq!(state.objects.get(discarded).zone, Zone::Graveyard);
                 assert!(state.stack.is_empty());
                 return;
@@ -1091,7 +1099,7 @@ fn full_text_retained_activation_requires_mana_but_not_hand_or_supported_donor()
                     assert!(state.players[0].hand.is_empty());
                     return;
                 }
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             other => panic!("unexpected empty-hand resolution: {other:?}"),
         }
@@ -1161,7 +1169,7 @@ fn donated_triskelion_spends_the_hosts_counter_and_keeps_the_original_program() 
     assert!(matches!(engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { spell, legal_targets, .. }
         if spell == host.source && legal_targets.contains(&target)));
-    engine::step(&mut state, Action::ChooseTarget(target)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(target)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -1182,7 +1190,7 @@ fn donated_triskelion_spends_the_hosts_counter_and_keeps_the_original_program() 
         ProposedEvent::zone_change(cauldron, Zone::Graveyard),
     );
     for _ in 0..2 {
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -1222,7 +1230,7 @@ fn donated_hermit_druid_pays_the_host_and_uses_the_selected_graveyard_top() {
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player: chooser, .. } if chooser == player
         ));
-        engine::step(&mut state, Action::ActivateManaAbility(forest)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(forest)).unwrap();
         let text = top_creature_text(&state, host).unwrap();
         assert_eq!(text.definition().name, "Hermit Druid");
         engine::stage_full_text_activation(&mut state, text, FullTextAbilityV1::Printed(0))
@@ -1285,7 +1293,7 @@ fn donated_hermit_druid_pays_the_host_and_uses_the_selected_graveyard_top() {
 
         let mut ordering = false;
         for _ in 0..2 {
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             match engine::advance_until_decision(&mut state) {
                 Decision::ChooseEffectTargets {
                     player: chooser,
@@ -1418,7 +1426,7 @@ fn donated_devourer_uses_the_exiled_cost_value_after_the_graveyard_top_changes()
     assert!(top_creature_text(&state, host).is_none());
 
     for _ in 0..2 {
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -1457,7 +1465,7 @@ fn donated_psychatog_can_discard_above_or_exile_its_own_donor() {
                 Decision::Discard { count: 1, choices, .. }
                     if choices.contains(&discard) && choices.contains(&kept)
             ));
-            engine::step(&mut state, Action::Discard(vec![discard])).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Discard(vec![discard])).unwrap();
             assert_eq!(state.objects.get(discard).zone, Zone::Graveyard);
             assert_eq!(state.objects.get(kept).zone, Zone::Hand);
         } else {
@@ -1465,7 +1473,8 @@ fn donated_psychatog_can_discard_above_or_exile_its_own_donor() {
                 assert!(matches!(engine::advance_until_decision(&mut state),
                     Decision::ChooseCostTargets { cost_kind: CostKind::ExileFromGraveyard, candidates, .. }
                         if candidates.contains(&cost)));
-                engine::step(&mut state, Action::ChooseCostTarget(cost)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(cost))
+                    .unwrap();
             }
         }
         assert!(matches!(
@@ -1499,7 +1508,7 @@ fn donated_psychatog_can_discard_above_or_exile_its_own_donor() {
                 .any(|paid| paid.object == donor));
         }
         for _ in 0..2 {
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
@@ -1538,7 +1547,7 @@ fn donated_scrounger_requires_threshold_and_counts_the_original_donors_uses() {
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::ChooseCostTargets { cost_kind: CostKind::ExileFromGraveyard, candidates, .. }
                 if candidates.contains(&cost)));
-        engine::step(&mut state, Action::ChooseCostTarget(cost)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(cost)).unwrap();
     }
     assert!(matches!(
         engine::advance_until_decision(&mut state),
@@ -1678,7 +1687,7 @@ fn full_text_batch_keywords_follow_paid_host_donor_and_layer_six_both_seats() {
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&source))
         );
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         for _ in 0..8 {
             let decision = engine::advance_until_decision(&mut state);
             assert!(
@@ -1688,7 +1697,7 @@ fn full_text_batch_keywords_follow_paid_host_donor_and_layer_six_both_seats() {
             if state.stack.is_empty() {
                 break;
             }
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(state.stack.is_empty());
         assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
@@ -1774,13 +1783,14 @@ fn donated_echo_retains_ghitu_slinger_cost_and_public_program_after_donor_depart
                     engine::advance_until_decision(&mut branch),
                     Decision::CastSpellOrPass { .. }
                 ));
-                engine::step(&mut branch, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut branch, Action::Pass).unwrap();
             }
             assert!(matches!(
                 engine::advance_until_decision(&mut branch),
                 Decision::ChooseEffectOption { player: chooser, .. } if chooser == player
             ));
-            engine::step(&mut branch, Action::ChooseEffectOption(option)).unwrap();
+            engine::issue_and_step_for_test(&mut branch, Action::ChooseEffectOption(option))
+                .unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut branch),
                 Decision::CastSpellOrPass { .. }
@@ -1820,7 +1830,8 @@ fn xantid_swarm_donated_attack_trigger_requires_abilities_active_and_checks_atta
             source,
             source_zone_change_count: state.objects.get(source).zone_change_count,
             controller: PlayerId::P0,
-        });
+        })
+        .defer_crossing_v1();
     record_attack_trigger(&mut state, declaration).unwrap();
     let capture_index = declaration as u64 + 1;
     let record = trigger_record(&state, capture_index).unwrap();
@@ -1840,7 +1851,11 @@ fn xantid_swarm_donated_attack_trigger_requires_abilities_active_and_checks_atta
 
     let mut duplicated = state.clone();
     let copy = duplicated.engine.event_history[capture_index as usize].clone();
-    duplicated.engine.event_history.push(copy);
+    duplicated
+        .engine
+        .event_history
+        .push(copy)
+        .defer_crossing_v1();
     assert!(trigger_record(&duplicated, capture_index).is_err());
 
     let dress = put(&mut state, PlayerId::P1, "Dress Down", Zone::Hand);

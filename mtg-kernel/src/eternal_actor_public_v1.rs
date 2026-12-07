@@ -697,7 +697,11 @@ mod tests {
 
             state.players[player.index()].mana_pool = [5, 5, 5, 5, 5, 5];
             let _ = crate::engine::advance_until_decision(&mut state);
-            crate::engine::step(&mut state, crate::engine::Action::CastSpell(copy)).unwrap();
+            crate::engine::issue_and_step_for_test(
+                &mut state,
+                crate::engine::Action::CastSpell(copy),
+            )
+            .unwrap();
             assert_eq!(
                 state.engine.pending_cast.as_ref().map(|p| p.spell),
                 Some(copy)
@@ -725,8 +729,12 @@ mod tests {
             state.players[player.index()].mana_pool = [5, 5, 5, 5, 5, 5];
 
             let _ = crate::engine::advance_until_decision(&mut state);
-            crate::engine::step(&mut state, crate::engine::Action::CastSpell(aura)).unwrap();
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
+                &mut state,
+                crate::engine::Action::CastSpell(aura),
+            )
+            .unwrap();
+            crate::engine::issue_and_step_for_test(
                 &mut state,
                 crate::engine::Action::ChooseTarget(crate::state::Target::Object(creature)),
             )
@@ -736,7 +744,8 @@ mod tests {
                     break;
                 }
                 let _ = crate::engine::advance_until_decision(&mut state);
-                crate::engine::step(&mut state, crate::engine::Action::Pass).unwrap();
+                crate::engine::issue_and_step_for_test(&mut state, crate::engine::Action::Pass)
+                    .unwrap();
             }
             assert_eq!(state.objects.get(aura).zone, Zone::Battlefield);
             assert_eq!(state.objects.get(creature).zone, Zone::Battlefield);

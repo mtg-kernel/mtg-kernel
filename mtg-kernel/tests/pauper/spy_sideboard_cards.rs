@@ -94,7 +94,7 @@ fn pass_until_idle(state: &mut GameState) -> Decision {
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::Halted { .. } | Decision::GameOver { .. } => return decision,
             other => panic!("unexpected decision while resolving to idle: {other:?}"),
         }
@@ -109,7 +109,7 @@ fn pass_until_effect_targets(state: &mut GameState, source: ObjectId) -> Decisio
             Decision::ChooseEffectTargets { source: actual, .. } if actual == source => {
                 return decision
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision before effect target choice: {other:?}"),
         }
     }
@@ -133,7 +133,7 @@ fn choose_fiend_trigger_target(state: &mut GameState, fiend: ObjectId) {
     assert_eq!(remaining, 1);
     assert_eq!(legal_targets, vec![Target::Player(PlayerId::P1)]);
     assert!(!can_finish);
-    engine::step(state, Action::ChooseTarget(Target::Player(PlayerId::P1))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(Target::Player(PlayerId::P1))).unwrap();
 }
 
 fn assert_historical_exile_relation(
@@ -267,7 +267,7 @@ fn faerie_macabre_discards_from_hand_and_exiles_zero_one_or_two_exact_targets() 
     let opposing = put_object(&mut state, PlayerId::P1, "Fume Spitter", Zone::Graveyard);
     let opposing_other = put_object(&mut state, PlayerId::P1, "Forest", Zone::Graveyard);
 
-    engine::step(&mut state, Action::ActivateAbility(macabre, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(macabre, 0)).unwrap();
     let first = engine::advance_until_decision(&mut state);
     let Decision::ChooseEffectTargets {
         legal_targets,
@@ -312,7 +312,7 @@ fn faerie_macabre_discards_from_hand_and_exiles_zero_one_or_two_exact_targets() 
         }
     )));
 
-    engine::step(&mut state, Action::ChooseEffectTarget(Target::Object(own))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectTarget(Target::Object(own))).unwrap();
     let second = engine::advance_until_decision(&mut state);
     let Decision::ChooseEffectTargets { legal_targets, .. } = second else {
         panic!("expected second optional graveyard target")
@@ -321,7 +321,7 @@ fn faerie_macabre_discards_from_hand_and_exiles_zero_one_or_two_exact_targets() 
         legal_targets,
         vec![Target::Object(opposing), Target::Object(opposing_other)]
     );
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(opposing)),
     )
@@ -358,13 +358,13 @@ fn faerie_macabre_discards_from_hand_and_exiles_zero_one_or_two_exact_targets() 
         "Fume Spitter",
         Zone::Graveyard,
     );
-    engine::step(&mut one_stale, Action::ActivateAbility(macabre, 0)).unwrap();
-    engine::step(
+    crate::issue_v1::step(&mut one_stale, Action::ActivateAbility(macabre, 0)).unwrap();
+    crate::issue_v1::step(
         &mut one_stale,
         Action::ChooseEffectTarget(Target::Object(first)),
     )
     .unwrap();
-    engine::step(
+    crate::issue_v1::step(
         &mut one_stale,
         Action::ChooseEffectTarget(Target::Object(stale)),
     )
@@ -383,7 +383,7 @@ fn faerie_macabre_discards_from_hand_and_exiles_zero_one_or_two_exact_targets() 
 
     let mut zero = ready_main(0x4641_4552_4945_0003);
     let macabre = put_object(&mut zero, PlayerId::P0, "Faerie Macabre", Zone::Hand);
-    engine::step(&mut zero, Action::ActivateAbility(macabre, 0)).unwrap();
+    crate::issue_v1::step(&mut zero, Action::ActivateAbility(macabre, 0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut zero),
         Decision::CastSpellOrPass { .. }
@@ -398,7 +398,7 @@ fn flaring_pain_disables_prevention_without_consuming_shields_and_flashbacks() {
     let mut state = ready_main(0x464c_4152_494e_0001);
     let flaring = put_object(&mut state, PlayerId::P0, "Flaring Pain", Zone::Hand);
     add_mana(&mut state, ManaColor::R, 2);
-    engine::step(&mut state, Action::CastSpell(flaring)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(flaring)).unwrap();
     assert_eq!(
         state.stack.last().unwrap().v4.cast_method,
         Some(CastMethodV4::Normal)
@@ -455,7 +455,7 @@ fn flaring_pain_disables_prevention_without_consuming_shields_and_flashbacks() {
         Zone::Graveyard,
     );
     add_mana(&mut flashback, ManaColor::R, 1);
-    engine::step(&mut flashback, Action::CastSpell(flaring)).unwrap();
+    crate::issue_v1::step(&mut flashback, Action::CastSpell(flaring)).unwrap();
     let item = flashback.stack.last().unwrap();
     assert!(item.is_flashback);
     assert_eq!(item.v4.cast_method, Some(CastMethodV4::Flashback));
@@ -472,13 +472,13 @@ fn fume_spitter_sacrifices_before_resolution_and_binds_target_and_source_incarna
     let mut state = ready_main(0x4655_4d45_0000_0001);
     let spitter = put_object(&mut state, PlayerId::P0, "Fume Spitter", Zone::Battlefield);
     let target = put_object(&mut state, PlayerId::P1, "Myr Enforcer", Zone::Battlefield);
-    engine::step(&mut state, Action::ActivateAbility(spitter, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(spitter, 0)).unwrap();
     let Decision::ChooseTargets { legal_targets, .. } = engine::advance_until_decision(&mut state)
     else {
         panic!("expected Fume Spitter target")
     };
     assert!(legal_targets.contains(&Target::Object(target)));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -501,8 +501,8 @@ fn fume_spitter_sacrifices_before_resolution_and_binds_target_and_source_incarna
     let mut stale = ready_main(0x4655_4d45_0000_0002);
     let spitter = put_object(&mut stale, PlayerId::P0, "Fume Spitter", Zone::Battlefield);
     let target = put_object(&mut stale, PlayerId::P1, "Myr Enforcer", Zone::Battlefield);
-    engine::step(&mut stale, Action::ActivateAbility(spitter, 0)).unwrap();
-    engine::step(&mut stale, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut stale, Action::ActivateAbility(spitter, 0)).unwrap();
+    crate::issue_v1::step(&mut stale, Action::ChooseTarget(Target::Object(target))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut stale),
         Decision::CastSpellOrPass { .. }
@@ -528,8 +528,8 @@ fn fume_spitter_sacrifices_before_resolution_and_binds_target_and_source_incarna
         "Myr Enforcer",
         Zone::Battlefield,
     );
-    engine::step(&mut tampered, Action::ActivateAbility(spitter, 0)).unwrap();
-    engine::step(&mut tampered, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut tampered, Action::ActivateAbility(spitter, 0)).unwrap();
+    crate::issue_v1::step(&mut tampered, Action::ChooseTarget(Target::Object(target))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut tampered),
         Decision::CastSpellOrPass { .. }
@@ -637,7 +637,7 @@ fn mesmeric_fiend_reveals_publicly_exiles_nonland_and_returns_exact_linked_card(
         2
     );
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(chosen)),
     )
@@ -732,7 +732,7 @@ fn repeated_linked_enters_return_each_matching_card_from_one_incarnation() {
                         Decision::CastSpellOrPass { .. } => Action::Pass,
                         other => panic!("{name} failed to exile card {index}: {other:?}"),
                     };
-                    engine::step(&mut state, action).unwrap();
+                    crate::issue_v1::step(&mut state, action).unwrap();
                 }
                 assert_eq!(state.objects.get(target).zone, Zone::Exile);
                 assert_eq!(state.engine.linked_exile_records.len(), index + 1);

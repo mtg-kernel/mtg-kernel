@@ -486,6 +486,12 @@ fn discard_selected(
         state,
         &cards.iter().map(|card| card.object).collect::<Vec<_>>(),
     );
+    // E3 settles a crossing with the resolving source on both discard paths.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "C6b discard follow-up");
     let count = u16::try_from(
         nonlands
             .iter()
@@ -591,11 +597,23 @@ pub(crate) fn execute(op: &C6bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 })
                 .unwrap_or(0);
             for _ in 0..count {
-                crate::effect::execute(&elemental(), ctx, state);
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "Seasoned Pyromancer Elemental loop",
+                );
+                if crate::effect::try_execute_v1(&elemental(), ctx, state).is_err() {
+                    return;
+                }
             }
         }
         C6bOpV1::CryomancerStunV1 { count } => {
             for index in 0..usize::from(*count).min(ctx.targets.len()) {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "Seasoned Cryomancer target scan",
+                );
                 let Some(Target::Object(object)) = ctx.targets.get(index).copied() else {
                     continue;
                 };
@@ -615,14 +633,23 @@ pub(crate) fn execute(op: &C6bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     continue;
                 }
                 let target_index = u8::try_from(index).unwrap_or(0);
-                crate::effect::execute(
+                if crate::effect::try_execute_v1(
                     &EffectOp::TapObject {
                         object: ObjectRef::Target(target_index),
                     },
                     ctx,
                     state,
+                )
+                .is_err()
+                {
+                    return;
+                }
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "Seasoned Cryomancer counter setup",
                 );
-                crate::effect::execute(
+                if crate::effect::try_execute_v1(
                     &EffectOp::AddCountersToTarget {
                         target_index,
                         optional: true,
@@ -632,7 +659,11 @@ pub(crate) fn execute(op: &C6bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     },
                     ctx,
                     state,
-                );
+                )
+                .is_err()
+                {
+                    return;
+                }
             }
         }
         // Choice leaves are dispatched to drive by contains_player_choice.

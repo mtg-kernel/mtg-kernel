@@ -1,6 +1,8 @@
 use super::*;
 use crate::event::{self, ProposedEvent};
 use crate::policy_observation_v6::tests::put;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[test]
 fn registered_counter_recipient_primitive_binds_incarnation_and_keeps_original_controller_after_restore(
@@ -62,7 +64,11 @@ fn registered_absence_has_no_new_capture_or_consumer_mutation_and_retains_state_
             source_zone_change_count: state.objects.get(source).zone_change_count,
             controller: actor,
         };
-        state.engine.event_history.push(declared.clone());
+        state
+            .engine
+            .event_history
+            .push(declared.clone())
+            .defer_crossing_v1();
         state.engine.event_log.push(declared);
         let before = serde_json::to_vec(&state).unwrap();
         let hash = state.state_hash();

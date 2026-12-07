@@ -1,6 +1,8 @@
 //! FDN161: optional exact-source Hand-only base-cost alternative.
 //! Source history remains native mutable-world structure, not caller authority.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -88,7 +90,12 @@ pub(super) fn offered_free(state: &GameState, spell: ObjectId, player: PlayerId)
     let mut scene = state.clone();
     // The exact native announcement, with a freshly checked static source,
     // supplies the real pending spell forms/targets/costs on this projection.
-    materialize_begin_cast_with_omniscience_quote_v1(&mut scene, player, spell, quote);
+    // A read-only menu check: the projection runs on a detached meter, so
+    // its work is uncharged and its result never depends on how much of the
+    // live interval is spent (round 21, A1; round 12's detached previews).
+    crate::step_bound_v1::PreviewMeterV1::detached().run(&mut scene, |scene| {
+        materialize_begin_cast_with_omniscience_quote_v1(scene, player, spell, quote)
+    });
     let Some(pending) = scene.engine.pending_cast.as_ref() else {
         return false;
     };
@@ -118,7 +125,8 @@ fn append_options(
     state
         .engine
         .event_history
-        .push(CommittedEvent::OmniscienceCastOptionsV1 { options });
+        .push(CommittedEvent::OmniscienceCastOptionsV1 { options })
+        .defer_crossing_v1();
     ChoiceV1 {
         options_history_index: index,
         free: if paid { None } else { Some(true) },
@@ -341,7 +349,8 @@ pub(super) fn record_finalized(
             choice,
             source: p.source_contract,
             stack_item_id,
-        });
+        })
+        .defer_crossing_v1();
     Ok(Some(index))
 }
 /// The native paid receipt also outlives a physical spell for its Storm

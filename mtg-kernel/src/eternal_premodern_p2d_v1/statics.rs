@@ -169,7 +169,7 @@ pub fn triumph_type_options(state: &GameState, player: PlayerId) -> Vec<Subtype>
 }
 
 /// The Shared Triumph that just entered and has not chosen a type.
-fn triumph_needing_type(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn triumph_needing_type(state: &GameState) -> Option<ObjectId> {
     battlefield(state).find(|&object| {
         state.objects.get(object).v4.face_index == 0
             && definition_name(state, object) == Some(SHARED_TRIUMPH)

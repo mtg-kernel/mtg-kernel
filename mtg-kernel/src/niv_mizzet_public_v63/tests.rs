@@ -1,4 +1,6 @@
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     effect::EffectOp,
     engine::{self, Action, Decision},
@@ -13,13 +15,15 @@ use crate::{
 fn finish(state: &mut GameState) {
     for _ in 0..96 {
         match engine::advance_until_decision(state) {
-            Decision::OrderTriggers { pending, .. } => engine::step(
+            Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                 state,
                 Action::OrderTriggers((0..pending.len()).rev().collect()),
             )
             .unwrap(),
             Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+            }
             other => panic!("Niv fixture unexpected decision while finishing: {other:?}"),
         }
     }
@@ -64,7 +68,7 @@ fn cast_niv_with_top(
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
     state.players[responder.index()].mana_pool[ManaColor::C.pool_index()] = 1;
     state.players[responder.index()].mana_pool[ManaColor::B.pool_index()] = 2;
-    engine::step(&mut state, Action::CastSpell(niv)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(niv)).unwrap();
     finish(&mut state);
     assert_eq!(state.objects.get(niv).zone, Zone::Battlefield);
     assert_eq!(state.objects.get(niv).controller, actor);
@@ -98,12 +102,12 @@ fn top_niv_damage_amount(state: &GameState) -> Option<i32> {
 fn cast_bolt(actor: PlayerId, state: &mut GameState) {
     let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-    engine::step(state, Action::CastSpell(bolt)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(bolt)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::ChooseTargets { spell, .. } if spell == bolt
     ));
-    engine::step(
+    engine::issue_and_step_for_test(
         state,
         Action::ChooseTarget(Target::Player(actor.opponent())),
     )
@@ -117,12 +121,12 @@ fn archer_trigger_on_stack(
 ) -> crate::state::StackItem {
     let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-    engine::step(state, Action::CastSpell(bolt)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(bolt)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::ChooseTargets { spell, .. } if spell == bolt
     ));
-    engine::step(
+    engine::issue_and_step_for_test(
         state,
         Action::ChooseTarget(Target::Player(actor.opponent())),
     )
@@ -137,7 +141,7 @@ fn archer_trigger_on_stack(
                 .filter(|index| *index != archer_index)
                 .collect();
             order.push(archer_index);
-            engine::step(state, Action::OrderTriggers(order)).unwrap();
+            engine::issue_and_step_for_test(state, Action::OrderTriggers(order)).unwrap();
         }
         // Native APNAP publication places a singleton without an order choice.
         Decision::CastSpellOrPass { player, .. } if player == actor => {}
@@ -169,8 +173,10 @@ fn pass_until_archer_trigger_returns(
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
-            Decision::OrderTriggers { pending, .. } => engine::step(
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+            }
+            Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                 state,
                 Action::OrderTriggers((0..pending.len()).rev().collect()),
             )
@@ -188,18 +194,18 @@ fn remove_archer_before_its_trigger_damage(
 ) {
     let responder = actor.opponent();
     let archer_trigger = archer_trigger_on_stack(actor, archer, state);
-    engine::step(state, Action::Pass).unwrap();
+    engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::CastSpellOrPass { player, .. } if player == responder
     ));
     let removal = put(state, responder, "Hero's Downfall", Zone::Hand);
-    engine::step(state, Action::CastSpell(removal)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(removal)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::ChooseTargets { spell, .. } if spell == removal
     ));
-    engine::step(state, Action::ChooseTarget(Target::Object(archer))).unwrap();
+    engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(archer))).unwrap();
     pass_until_archer_trigger_returns(state, &archer_trigger);
     assert_eq!(state.objects.get(archer).zone, Zone::Graveyard);
     let departure = state
@@ -263,7 +269,7 @@ fn advance_to_archer_damage_trigger(actor: PlayerId, archer: ObjectId, state: &m
                     .filter(|index| *index != archer_index)
                     .collect();
                 order.push(archer_index);
-                engine::step(state, Action::OrderTriggers(order)).unwrap();
+                engine::issue_and_step_for_test(state, Action::OrderTriggers(order)).unwrap();
             }
             Decision::CastSpellOrPass { player, .. }
                 if player == actor && top_niv_damage_amount(state) == Some(1) =>
@@ -271,7 +277,7 @@ fn advance_to_archer_damage_trigger(actor: PlayerId, archer: ObjectId, state: &m
                 return;
             }
             Decision::CastSpellOrPass { .. } => {
-                engine::step(state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(state, Action::Pass).unwrap();
             }
             other => {
                 panic!("Niv fixture unexpected decision before Archer damage trigger: {other:?}")
@@ -287,7 +293,7 @@ fn cast_flash_employment_and_finish(actor: PlayerId, target: ObjectId, state: &m
         engine::advance_until_decision(state),
         Decision::CastSpellOrPass { player, .. } if player == actor
     ));
-    engine::step(state, Action::Pass).unwrap();
+    engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::CastSpellOrPass { player, .. } if player == responder
@@ -295,12 +301,12 @@ fn cast_flash_employment_and_finish(actor: PlayerId, target: ObjectId, state: &m
     let employment = put(state, responder, "Involuntary Employment", Zone::Hand);
     state.players[responder.index()].mana_pool[ManaColor::C.pool_index()] = 3;
     state.players[responder.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-    engine::step(state, Action::CastSpell(employment)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(employment)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::ChooseTargets { spell, .. } if spell == employment
     ));
-    engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target))).unwrap();
     finish(state);
     assert_eq!(state.objects.get(target).controller, responder);
 }
@@ -355,7 +361,7 @@ fn paid_draw_counts_only_committed_cards_including_short_and_empty_libraries() {
                     break;
                 }
                 assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             let outcome = DrawOutcomeV1::Resolved { cards_drawn };
             let facts = capture_for_consumer(&state, actor.opponent()).unwrap();
@@ -491,7 +497,7 @@ fn genuine_paid_cast_and_native_publication_roundtrip_both_seats() {
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 4;
         state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(niv)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(niv)).unwrap();
         let waiting = capture(&state, actor).unwrap();
         assert_eq!(waiting.casts.len(), 1);
         assert!(waiting.casts[0].payment_pending);
@@ -616,7 +622,7 @@ fn genuine_published_draw_rejects_changed_receipts_rows_and_facts_readonly_both_
                 }
                 1 => {
                     let row = forged.engine.event_history[marker].clone();
-                    forged.engine.event_history.push(row);
+                    forged.engine.event_history.push(row).defer_crossing_v1();
                 }
                 2 => {
                     forged.engine.event_history[marker] = E::Tap {
@@ -847,7 +853,7 @@ fn independent_unknown_hand_library_and_facedown_underlying_worlds_keep_public_f
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 4;
             state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
             state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-            engine::step(&mut state, Action::CastSpell(niv)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(niv)).unwrap();
             finish(&mut state);
             assert_eq!(state.objects.get(niv).zone, Zone::Battlefield);
             assert!(state.players[actor.index()]

@@ -6,6 +6,8 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::event_history_v1::{EventKindV1, ProvedV1};
 use crate::ids::ObjectId;
 use crate::state::{AbilitySourceContractV4, GameObject, GameState, StackItem, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 
@@ -120,7 +122,7 @@ impl EntryBatchV1 {
             });
         }
     }
-    pub(crate) fn finish(self, state: &mut GameState) {
+    pub(crate) fn finish(self, state: &mut GameState) -> crate::step_bound_v1::ChargeV1 {
         for mut entry in self.entries {
             let live = state.objects.get(entry.object);
             if live.zone == Zone::Battlefield
@@ -132,8 +134,9 @@ impl EntryBatchV1 {
                 entry.snapshot.controller = original_controller;
                 entry.snapshot.v4.is_token |= original_token;
             }
-            record_entry(state, entry);
+            record_entry(state, entry)?;
         }
+        Ok(())
     }
 }
 pub(crate) fn enabled() -> bool {
@@ -150,13 +153,13 @@ pub(crate) fn record_single_entry(state: &mut GameState, index: usize) {
         return;
     };
     batch.record(state, index);
-    batch.finish(state);
+    batch.finish(state).defer_crossing_v1();
 }
-fn record_entry(state: &mut GameState, entry: EntryV1) {
+fn record_entry(state: &mut GameState, entry: EntryV1) -> crate::step_bound_v1::ChargeV1 {
     let live = state.objects.get(entry.object);
     if live.zone != Zone::Battlefield || live.zone_change_count != entry.snapshot.zone_change_count
     {
-        return;
+        return Ok(());
     }
     let cat = crate::card_def::Subtype::Cat
         .is_in_subtype_ids(&crate::engine::effective_subtype_ids(state, entry.object));
@@ -193,7 +196,7 @@ fn record_entry(state: &mut GameState, entry: EntryV1) {
             effective_cat: cat,
             was_token: token,
             sources: sources.clone(),
-        });
+        })?;
     for (source, root) in sources {
         let capture = CaptureV1 {
             history_index: state.engine.event_history.len() as u64,
@@ -202,9 +205,10 @@ fn record_entry(state: &mut GameState, entry: EntryV1) {
             root,
         };
         let marker = CommittedEvent::ArahboTokenCaptureV1 { capture };
-        state.engine.event_history.push(marker.clone());
+        state.engine.event_history.push(marker.clone())?;
         state.engine.event_log.push(marker);
     }
+    Ok(())
 }
 pub(crate) fn capture_at(state: &GameState, index: u64) -> Result<&CaptureV1, String> {
     let at = usize::try_from(index).map_err(|_| "Arahbo capture index overflow")?;
@@ -297,6 +301,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     let mut pending = Vec::new();
     let mut used = std::collections::BTreeSet::new();
     for event in events {
@@ -341,12 +348,16 @@ pub(crate) fn collect(
         }
     }
     for capture_history_index in used {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::ArahboTokenCollectedV1 {
                 capture_history_index,
-            });
+            })
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
     }
     Ok(pending)
 }
@@ -507,7 +518,8 @@ pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), Str
         .push(CommittedEvent::ArahboTokenPublishedV1 {
             capture_history_index: index,
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -552,22 +564,26 @@ fn record_removal(
     state: &mut GameState,
     owner: &RemovalOwnerV1,
     kind: RemovalKindV1,
-) -> Result<usize, String> {
+) -> Result<Option<usize>, String> {
     if state.stack.iter().any(|item|item.v4.stack_item_id==owner.item.v4.stack_item_id)
         || state.engine.event_history.of_kinds_v2(&[EventKindV1::ArahboTokenRemovedV1]).any(|(_, event)|matches!(event,
             CommittedEvent::ArahboTokenRemovedV1 {capture_history_index,..} if *capture_history_index==owner.index)) {
         return Err("Arahbo private removed owner still exists or was consumed".into())
     }
     let at = state.engine.event_history.len();
-    state
+    if let Err(crossed) = state
         .engine
         .event_history
         .push(CommittedEvent::ArahboTokenRemovedV1 {
             capture_history_index: owner.index,
             item: Box::new(owner.item.clone()),
             kind,
-        });
-    Ok(at)
+        })
+    {
+        crossed.settle_at(state, owner.item.source);
+        return Ok(None);
+    }
+    Ok(Some(at))
 }
 pub(crate) fn record_counter_input(
     state: &mut GameState,
@@ -586,11 +602,14 @@ pub(crate) fn record_counter_input(
         .push(CommittedEvent::ArahboCounterInputV1 {
             capture_history_index: owner.index,
             item: Box::new(owner.item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn counter_removed(state: &mut GameState, owner: RemovalOwnerV1) -> Result<(), String> {
-    let removal = record_removal(state, &owner, RemovalKindV1::Countered)?;
+    let Some(removal) = record_removal(state, &owner, RemovalKindV1::Countered)? else {
+        return Ok(());
+    };
     state
         .engine
         .event_history
@@ -598,7 +617,8 @@ pub(crate) fn counter_removed(state: &mut GameState, owner: RemovalOwnerV1) -> R
             capture_history_index: owner.index,
             removal_history_index: removal as u64,
             token_history_index: None,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn resolve_removed(
@@ -616,12 +636,17 @@ pub(crate) fn resolve_removed(
         return Err("Arahbo resolution changed the genuine removed row".into());
     }
     let token_def = cat_token_definition()?;
-    let removal = record_removal(state, &owner, RemovalKindV1::Resolving)?;
+    let Some(removal) = record_removal(state, &owner, RemovalKindV1::Resolving)? else {
+        return Ok(());
+    };
     let start = state.engine.event_history.len();
-    crate::event::propose_and_commit(
+    if let Err(crossed) = crate::event::try_propose_and_commit(
         state,
         ProposedEvent::create_token(token_def, ctx.controller),
-    );
+    ) {
+        crossed.settle_at(state, ctx.source);
+        return Ok(());
+    }
     let expected = crate::doubling_season_v48::expected_tokens(
         state,
         start,
@@ -644,7 +669,8 @@ pub(crate) fn resolve_removed(
             capture_history_index: owner.index,
             removal_history_index: removal as u64,
             token_history_index: token,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 

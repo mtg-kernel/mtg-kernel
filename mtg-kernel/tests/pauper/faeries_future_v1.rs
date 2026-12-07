@@ -141,7 +141,7 @@ fn cast_targeted_spell(
 ) -> ObjectId {
     state.players[player.index()].mana_pool[ManaColor::U.pool_index()] = blue_mana;
     let spell = put_object(state, player, player, name, Zone::Hand);
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
     let decision = engine::advance_until_decision(state);
     assert!(matches!(
         decision,
@@ -152,7 +152,7 @@ fn cast_targeted_spell(
             ..
         } if chooser == player && source == spell && legal_targets.contains(&Target::Object(target))
     ));
-    engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
     spell
 }
 
@@ -171,7 +171,7 @@ fn resolve_one_item_until_choice(state: &mut GameState) -> Decision {
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => return other,
         }
     }
@@ -405,7 +405,7 @@ fn flash_and_targeted_etb_triggers_use_controller_aware_legal_targets() {
     let restored: GameState =
         serde_json::from_str(&serde_json::to_string(&harrier_state).unwrap()).unwrap();
     assert_eq!(restored, harrier_state);
-    engine::step(
+    crate::issue_v1::step(
         &mut harrier_state,
         Action::ChooseTarget(Target::Object(land)),
     )
@@ -452,7 +452,7 @@ fn flash_and_targeted_etb_triggers_use_controller_aware_legal_targets() {
     assert_eq!(legal_targets, vec![Target::Object(enemy)]);
     assert!(!legal_targets.contains(&Target::Object(own)));
     assert!(!legal_targets.contains(&Target::Object(protected)));
-    engine::step(
+    crate::issue_v1::step(
         &mut humbling_state,
         Action::ChooseTarget(Target::Object(enemy)),
     )
@@ -481,7 +481,7 @@ fn flash_and_targeted_etb_triggers_use_controller_aware_legal_targets() {
     };
     assert!(legal_targets.contains(&Target::Object(ally)));
     assert!(legal_targets.contains(&Target::Object(saiba)));
-    engine::step(&mut saiba_state, Action::ChooseTarget(Target::Object(ally))).unwrap();
+    crate::issue_v1::step(&mut saiba_state, Action::ChooseTarget(Target::Object(ally))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut saiba_state),
         Decision::CastSpellOrPass { .. }
@@ -510,7 +510,7 @@ fn an_old_etb_trigger_and_a_recast_spell_can_share_one_physical_source() {
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(ally))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(ally))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -525,7 +525,7 @@ fn an_old_etb_trigger_and_a_recast_spell_can_share_one_physical_source() {
 
     event::propose_and_commit(&mut state, ProposedEvent::zone_change(saiba, Zone::Hand));
     state.players[0].mana_pool[ManaColor::U.pool_index()] = 2;
-    engine::step(&mut state, Action::CastSpell(saiba)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(saiba)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -562,7 +562,7 @@ fn an_old_etb_trigger_and_a_recast_spell_can_share_one_physical_source() {
     assert!(matches!(new_etb_decision, Decision::ChooseTargets { .. }));
     assert!(stack_contains(&state, old_trigger_id));
     assert_eq!(state.objects.get(saiba).zone, Zone::Battlefield);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(ally))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(ally))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -603,7 +603,7 @@ fn spellstutter_counts_both_faerie_subtypes_and_rechecks_at_resolution() {
         legal_targets,
         vec![Target::Object(one), Target::Object(two)]
     );
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(two))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(two))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -626,7 +626,7 @@ fn spellstutter_counts_both_faerie_subtypes_and_rechecks_at_resolution() {
         engine::advance_until_decision(&mut shrinks),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(&mut shrinks, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut shrinks, Action::ChooseTarget(Target::Object(target))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut shrinks),
         Decision::CastSpellOrPass { .. }
@@ -695,7 +695,7 @@ fn ninjutsu_is_post_blockers_only_pays_an_exact_attacker_and_enters_attacking() 
         panic!("priority decision")
     };
     assert!(activatable_abilities.contains(&(ninja, 0)));
-    engine::step(&mut state, Action::ActivateAbility(ninja, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(ninja, 0)).unwrap();
     let Decision::ChooseCostTargets {
         player,
         source,
@@ -711,7 +711,7 @@ fn ninjutsu_is_post_blockers_only_pays_an_exact_attacker_and_enters_attacking() 
         (PlayerId::P0, ninja, CostKind::ReturnPermanentsToHand, 1)
     );
     assert_eq!(candidates, vec![first, second]);
-    engine::step(&mut state, Action::ChooseCostTarget(first)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseCostTarget(first)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -802,7 +802,7 @@ fn moon_circuit_hacker_freezes_entered_this_turn_before_source_leaves() {
             option_count: 2,
         } if source == moon
     ));
-    engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -839,7 +839,7 @@ fn moon_circuit_hacker_freezes_entered_this_turn_before_source_leaves() {
         resolve_one_item_until_choice(&mut old),
         Decision::ChooseEffectOption { .. }
     ));
-    engine::step(&mut old, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut old, Action::ChooseEffectOption(1)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut old),
         Decision::Discard {
@@ -960,7 +960,7 @@ fn snap_bounces_first_then_selects_only_tapped_lands_without_a_controller_filter
         } if source == snap
     ));
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(first)),
     )
@@ -973,7 +973,7 @@ fn snap_bounces_first_then_selects_only_tapped_lands_without_a_controller_filter
             ..
         }
     ));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(opponent_land)),
     )

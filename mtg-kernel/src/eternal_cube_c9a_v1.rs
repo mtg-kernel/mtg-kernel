@@ -70,6 +70,7 @@ use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, SpellCastRouteV4, Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 use targets::C9aTargetV1;
@@ -1302,74 +1303,85 @@ fn prune(state: &mut GameState) {
 
 // ---- Execution ----------------------------------------------------------------------
 
+fn resolve_airbend(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
+    let Some(Target::Object(target)) = ctx.targets.first().copied() else {
+        return Ok(());
+    };
+    if !ctx.target_incarnation_matches(0, state)
+        || !ctx.ability_source_contract.is_some_and(|source| {
+            crate::engine::effect_target_is_legal_from_ability_source(
+                state,
+                source,
+                ctx.controller,
+                AANG_ETB_TARGET,
+                &ctx.targets,
+                0,
+            )
+        })
+    {
+        return Ok(());
+    }
+    let Some(live) = state.objects.try_get(target) else {
+        return Ok(());
+    };
+    match live.zone {
+        Zone::Stack => {
+            let departed =
+                crate::engine::apply_live_stack_spell_departure(state, target, Zone::Exile);
+            // Round 23 (audit finding 17): the departure's message is checked
+            // against the live world before the meter branch.
+            if let Err(refusal) = &departed {
+                let _ = crate::step_bound_v1::crossing_from_error_v1(refusal, state);
+            }
+            crossed_v1(state)?;
+            if departed.is_err() {
+                halt(state, ctx.source);
+                return Ok(());
+            }
+        }
+        Zone::Battlefield => {
+            event::try_propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Exile))?;
+        }
+        _ => return Ok(()),
+    }
+    let Some(after) = state.objects.try_get(target) else {
+        return Ok(());
+    };
+    if after.zone != Zone::Exile || !state.exile.contains(&target) || after.v4.is_token {
+        return Ok(());
+    }
+    let def = &CARD_DEFS[usize::from(after.card_def)];
+    if def.is_land || def.is_playable_land() || !def.is_castable() {
+        return Ok(());
+    }
+    let owner = after.owner;
+    let exile_link = ObjectLinkV4 {
+        object: target,
+        zone_change_count: after.zone_change_count,
+    };
+    state.engine.exile_play_permissions.push(PlayPermission {
+        without_mana_cost: FreeCastV1(false),
+        any_mana_type: AnyManaTypeV1(false),
+        object: target,
+        holder: owner,
+        zone_change_generation: exile_link.zone_change_count,
+        play_or_cast: PlayOrCast::Cast,
+        expiry: PlayPermissionExpiry::AsLongAsExiled,
+    });
+    let list = &mut c9a_state(state).airbent_exiled;
+    if !list.contains(&exile_link) {
+        list.push(exile_link);
+    }
+    Ok(())
+}
+
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C9aOpV1, ctx: &ExecCtx, state: &mut GameState) {
     match op {
         C9aOpV1::AangAirbendV1 => {
-            let Some(Target::Object(target)) = ctx.targets.first().copied() else {
-                return;
-            };
-            if !ctx.target_incarnation_matches(0, state)
-                || !ctx.ability_source_contract.is_some_and(|source| {
-                    crate::engine::effect_target_is_legal_from_ability_source(
-                        state,
-                        source,
-                        ctx.controller,
-                        AANG_ETB_TARGET,
-                        &ctx.targets,
-                        0,
-                    )
-                })
-            {
-                return;
-            }
-            let Some(live) = state.objects.try_get(target) else {
-                return;
-            };
-            match live.zone {
-                Zone::Stack => {
-                    if crate::engine::apply_live_stack_spell_departure(state, target, Zone::Exile)
-                        .is_err()
-                    {
-                        halt(state, ctx.source);
-                        return;
-                    }
-                }
-                Zone::Battlefield => {
-                    event::propose_and_commit(
-                        state,
-                        ProposedEvent::zone_change(target, Zone::Exile),
-                    );
-                }
-                _ => return,
-            }
-            let Some(after) = state.objects.try_get(target) else {
-                return;
-            };
-            if after.zone != Zone::Exile || !state.exile.contains(&target) || after.v4.is_token {
-                return;
-            }
-            let def = &CARD_DEFS[usize::from(after.card_def)];
-            if def.is_land || def.is_playable_land() || !def.is_castable() {
-                return;
-            }
-            let owner = after.owner;
-            let exile_link = ObjectLinkV4 {
-                object: target,
-                zone_change_count: after.zone_change_count,
-            };
-            state.engine.exile_play_permissions.push(PlayPermission {
-                without_mana_cost: FreeCastV1(false),
-                any_mana_type: AnyManaTypeV1(false),
-                object: target,
-                holder: owner,
-                zone_change_generation: exile_link.zone_change_count,
-                play_or_cast: PlayOrCast::Cast,
-                expiry: PlayPermissionExpiry::AsLongAsExiled,
-            });
-            let list = &mut c9a_state(state).airbent_exiled;
-            if !list.contains(&exile_link) {
-                list.push(exile_link);
+            if let Err(crossed) = resolve_airbend(ctx, state) {
+                crossed.settle_at(state, ctx.source);
             }
         }
         C9aOpV1::AangBackAttackV1 => {
@@ -1386,8 +1398,14 @@ pub(crate) fn execute(op: &C9aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 })
                 .collect();
             for creature in creatures {
-                if event::add_plus_one_counters(state, creature, ctx.controller, 1).is_err() {
-                    halt(state, ctx.source);
+                if let Err(stop) =
+                    event::try_add_plus_one_counters(state, creature, ctx.controller, 1)
+                {
+                    if let Err(crossed) = stop.into_crossing_v1() {
+                        crossed.settle_at(state, ctx.source);
+                    } else {
+                        halt(state, ctx.source);
+                    }
                     return;
                 }
             }
@@ -1582,6 +1600,22 @@ pub(crate) fn drive(
     op: &C9aOpV1,
     path: Vec<u16>,
 ) -> Result<bool, String> {
+    try_drive(state, continuation, op, path).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, continuation.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+fn try_drive(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    op: &C9aOpV1,
+    path: Vec<u16>,
+) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     match op {
         C9aOpV1::CrabominationEtbV1 => {
             let Some(Target::Player(opponent)) = continuation.ctx.targets.first().copied() else {
@@ -1627,7 +1661,12 @@ pub(crate) fn drive(
                 .iter()
                 .map(|&card| ProposedEvent::zone_change(card, Zone::Exile))
                 .collect();
-            event::propose_and_commit_batch(state, events);
+            event::try_propose_and_commit_batch(state, events)?;
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Crabomination castable roster",
+            );
             let castable: Vec<EffectObjectBinding> = to_exile
                 .into_iter()
                 .filter(|&card| {
@@ -1657,6 +1696,10 @@ pub(crate) fn drive(
                 path,
             );
             Ok(true)
+        }
+        C9aOpV1::AangAirbendV1 => {
+            resolve_airbend(&continuation.ctx, state)?;
+            Ok(false)
         }
         _ => {
             execute(op, &continuation.ctx, state);

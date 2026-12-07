@@ -90,7 +90,7 @@ fn resolve_permanent(state: &mut GameState, permanent: ObjectId) {
             return;
         }
         match engine::advance_until_decision(state) {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving permanent: {other:?}"),
         }
     }
@@ -161,7 +161,7 @@ fn deep_shadow_taps_for_black_and_deals_controller_damage() {
         false,
     );
     cast_state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
-    engine::step(&mut cast_state, Action::CastSpell(deep)).unwrap();
+    crate::issue_v1::step(&mut cast_state, Action::CastSpell(deep)).unwrap();
     resolve_permanent(&mut cast_state, deep);
     assert!(cast_state.objects.get(deep).summoning_sick);
     assert!(mana_candidates(&cast_state, deep).is_empty());
@@ -170,7 +170,7 @@ fn deep_shadow_taps_for_black_and_deals_controller_damage() {
     cast_state.priority_player = PlayerId::P0;
     cast_state.engine.priority_passes = [false, false];
     let before_life = cast_state.players[0].life;
-    engine::step(&mut cast_state, Action::ActivateManaAbility(deep)).unwrap();
+    crate::issue_v1::step(&mut cast_state, Action::ActivateManaAbility(deep)).unwrap();
     assert!(cast_state.objects.get(deep).tapped);
     assert_eq!(
         cast_state.players[0].mana_pool[ManaColor::B.pool_index()],
@@ -196,7 +196,7 @@ fn deep_shadow_taps_for_black_and_deals_controller_damage() {
         false,
     );
     lethal.players[0].life = 1;
-    engine::step(&mut lethal, Action::ActivateManaAbility(deep)).unwrap();
+    crate::issue_v1::step(&mut lethal, Action::ActivateManaAbility(deep)).unwrap();
     assert!(lethal.players[0].has_lost);
     assert_eq!(lethal.players[0].mana_pool[ManaColor::B.pool_index()], 1);
 }
@@ -231,7 +231,7 @@ fn lotus_petal_sacrifices_from_tapped_state_for_any_color_except_colorless() {
         5
     );
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ActivateManaAbilityChoice(petal, ManaColor::R),
     )
@@ -278,7 +278,7 @@ fn battlement_counts_only_controlled_defender_creatures_and_obeys_tap_rules() {
     assert!(mana::gather_sources(PlayerId::P0, &state)
         .iter()
         .all(|source| source.id != battlement));
-    engine::step(&mut state, Action::ActivateManaAbility(battlement)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(battlement)).unwrap();
     assert!(state.objects.get(battlement).tapped);
     assert_eq!(state.players[0].mana_pool[ManaColor::G.pool_index()], 3);
 }
@@ -338,7 +338,7 @@ fn caretaker_exposes_every_color_and_exact_other_creature_cost_choice() {
     )
     .is_err());
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ActivateManaAbilityWithCostTarget(caretaker, ManaColor::U, sick_creature),
     )
@@ -355,7 +355,7 @@ fn wall_of_roots_ignores_tap_and_sickness_but_is_limited_once_each_turn() {
     let wall = put_object(&mut state, "Wall of Roots", Zone::Battlefield, true, true);
     let before = state.diagnostic_state_hash();
     assert_eq!(mana_candidates(&state, wall).len(), 1);
-    engine::step(&mut state, Action::ActivateManaAbility(wall)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(wall)).unwrap();
     assert!(
         state.objects.get(wall).tapped,
         "ability does not untap its source"
@@ -381,7 +381,7 @@ fn wall_of_roots_ignores_tap_and_sickness_but_is_limited_once_each_turn() {
     assert_eq!(mana_candidates(&state, wall).len(), 1);
 
     state.objects.get_mut(wall).counters.minus0_minus1 = 4;
-    engine::step(&mut state, Action::ActivateManaAbility(wall)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(wall)).unwrap();
     assert_eq!(state.players[0].mana_pool[ManaColor::G.pool_index()], 1);
     assert_eq!(state.objects.get(wall).zone, Zone::Graveyard);
 }
@@ -467,7 +467,7 @@ fn tinder_wall_damage_ability_only_targets_a_creature_it_is_blocking() {
         panic!("expected combat priority");
     };
     assert!(activatable_abilities.contains(&(tinder, 0)));
-    engine::step(&mut state, Action::ActivateAbility(tinder, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(tinder, 0)).unwrap();
     let Decision::ChooseTargets { legal_targets, .. } = engine::advance_until_decision(&mut state)
     else {
         panic!("expected Tinder Wall target choice");
@@ -481,7 +481,7 @@ fn tinder_wall_damage_ability_only_targets_a_creature_it_is_blocking() {
         Action::ChooseTarget(mtg_kernel::state::Target::Object(bystander))
     )
     .is_err());
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(mtg_kernel::state::Target::Object(attacker)),
     )
@@ -495,7 +495,9 @@ fn tinder_wall_damage_ability_only_targets_a_creature_it_is_blocking() {
             break;
         }
         match engine::advance_until_decision(&mut state) {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected decision resolving Tinder Wall: {other:?}"),
         }
     }
@@ -551,9 +553,9 @@ fn tinder_wall_rechecks_its_combat_target_restriction_on_resolution() {
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
 
     let _ = engine::advance_until_decision(&mut state);
-    engine::step(&mut state, Action::ActivateAbility(tinder, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(tinder, 0)).unwrap();
     let _ = engine::advance_until_decision(&mut state);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(mtg_kernel::state::Target::Object(attacker)),
     )
@@ -572,7 +574,9 @@ fn tinder_wall_rechecks_its_combat_target_restriction_on_resolution() {
             break;
         }
         match engine::advance_until_decision(&mut state) {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected decision resolving Tinder Wall: {other:?}"),
         }
     }
@@ -593,7 +597,7 @@ fn tinder_wall_mana_ability_sacrifices_for_exactly_two_red() {
     let mut state = ready_main1();
     let tinder = put_object(&mut state, "Tinder Wall", Zone::Battlefield, true, true);
     assert_eq!(mana_candidates(&state, tinder).len(), 1);
-    engine::step(&mut state, Action::ActivateManaAbility(tinder)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(tinder)).unwrap();
     assert_eq!(state.objects.get(tinder).zone, Zone::Graveyard);
     assert_eq!(state.players[0].mana_pool[ManaColor::R.pool_index()], 2);
 }

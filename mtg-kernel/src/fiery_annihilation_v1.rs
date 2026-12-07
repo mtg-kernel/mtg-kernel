@@ -7,6 +7,8 @@ use crate::ids::{ObjectId, PlayerId};
 use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, StackTargetContractV4, Target, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 /// Predecessor consumers lack the dependent target relation and replacement
 /// lifetime, including the original history after active expiry.
@@ -576,7 +578,7 @@ mod tests {
                 if state.step != crate::state::Step::End {
                     break;
                 }
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert!(!state
                 .engine
@@ -646,14 +648,16 @@ mod tests {
             let replacement = early.engine.active_replacements.pop().unwrap();
             let installation = early.engine.event_history.iter().position(|e| matches!(e,
                 event::CommittedEvent::ExileIfDiesReplacementInstalledV1 { replacement: r } if r == &replacement)).unwrap();
-            early.engine.event_history.push(
-                event::CommittedEvent::ExileIfDiesReplacementExpiredV1 {
+            early
+                .engine
+                .event_history
+                .push(event::CommittedEvent::ExileIfDiesReplacementExpiredV1 {
                     replacement,
                     turn: early.turn_key_v1(),
                     active_player: actor,
                     cleanup_index: installation.try_into().unwrap(),
-                },
-            );
+                })
+                .defer_crossing_v1();
             let bytes = serde_json::to_vec(&early).unwrap();
             let mut early: GameState = serde_json::from_slice(&bytes).unwrap();
             assert!(engine::step(&mut early, Action::Pass).is_err());
@@ -721,7 +725,7 @@ mod tests {
             for _ in 0..12 {
                 match engine::advance_until_decision(&mut state) {
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
                     Decision::Discard {
                         player,
@@ -734,7 +738,7 @@ mod tests {
                         assert!(state.engine.active_replacements.contains(&installed));
                         assert!(state.engine.active_replacements.contains(&second));
                         assert_predecessor_observation_refuses(&state, actor);
-                        engine::step(
+                        engine::issue_and_step_for_test(
                             &mut state,
                             Action::Discard(choices.into_iter().take(count as usize).collect()),
                         )
@@ -786,7 +790,7 @@ mod tests {
                             })
                             .unwrap()
                             .clone();
-                        bad.engine.event_history.push(row);
+                        bad.engine.event_history.push(row).defer_crossing_v1();
                     }
                     _ => {
                         for row in &mut bad.engine.event_history {
@@ -839,7 +843,7 @@ mod tests {
                 .copied()
                 .find(|id| state.objects.get(*id).card_def == forest)
                 .unwrap();
-            engine::step(&mut state, Action::PlayLand(land)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::PlayLand(land)).unwrap();
             cast(&mut state, actor);
             resolve(&mut state);
             cast(&mut state, actor);
@@ -853,7 +857,7 @@ mod tests {
                 .copied()
                 .find(|id| state.objects.get(*id).card_def == forest)
                 .unwrap();
-            engine::step(&mut state, Action::PlayLand(land)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::PlayLand(land)).unwrap();
             let mut ctx = ExecCtx::no_targets(source, actor);
             ctx.targets = vec![Target::Object(creature)];
             ctx.target_contracts = vec![StackTargetContractV4::capture(&state, ctx.targets[0])];
@@ -881,7 +885,7 @@ mod tests {
                 }
             }
             let bytes = serde_json::to_vec(&corrupt).unwrap();
-            assert!(engine::step(&mut corrupt, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut corrupt, Action::Pass).is_err());
             assert_eq!(serde_json::to_vec(&corrupt).unwrap(), bytes);
             next_turn(&mut state);
             assert_eq!(state.active_player, actor);
@@ -896,7 +900,7 @@ mod tests {
                 serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
             resurrected.engine.active_replacements.push(installed);
             let bytes = serde_json::to_vec(&resurrected).unwrap();
-            assert!(engine::step(&mut resurrected, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut resurrected, Action::Pass).is_err());
             assert_eq!(serde_json::to_vec(&resurrected).unwrap(), bytes);
         }
     }

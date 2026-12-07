@@ -103,7 +103,7 @@ fn resolve_until_idle(state: &mut GameState) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving: {other:?}"),
         }
     }
@@ -130,9 +130,9 @@ fn advance_to_step_decision(
             Decision::Halted { mechanic, source } => {
                 panic!("engine halted at {source:?}: {mechanic:?}")
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::DeclareAttackers { .. } => {
-                engine::step(state, Action::DeclareAttackers(Vec::new())).unwrap()
+                crate::issue_v1::step(state, Action::DeclareAttackers(Vec::new())).unwrap()
             }
             other => panic!("unexpected decision while advancing to {step:?}: {other:?}"),
         }
@@ -186,7 +186,7 @@ fn forktail_sweep_is_cast_from_hand_then_the_dragon_is_cast_from_exile() {
         other => panic!("expected CastSpellOrPass, got {other:?}"),
     }
 
-    engine::step(&mut state, Action::CastSpell(fang_dragon)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(fang_dragon)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -245,7 +245,7 @@ fn forktail_sweep_is_cast_from_hand_then_the_dragon_is_cast_from_exile() {
         ),
         other => panic!("expected CastSpellOrPass, got {other:?}"),
     }
-    engine::step(&mut state, Action::CastSpell(fang_dragon)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(fang_dragon)).unwrap();
     assert!(
         state.stack.iter().any(|item| item.source == fang_dragon),
         "Fang Dragon spell on stack"
@@ -301,7 +301,7 @@ fn fang_dragon_can_be_cast_directly_from_hand() {
         } => assert!(castable_spells.contains(&fang_dragon)),
         other => panic!("expected CastSpellOrPass, got {other:?}"),
     }
-    engine::step(&mut state, Action::CastSpell(fang_dragon)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(fang_dragon)).unwrap();
     match engine::advance_until_decision(&mut state) {
         Decision::ChooseSpellMode {
             spell,
@@ -315,7 +315,7 @@ fn fang_dragon_can_be_cast_directly_from_hand() {
         }
         other => panic!("expected ChooseSpellMode, got {other:?}"),
     }
-    engine::step(&mut state, Action::ChooseSpellMode(0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseSpellMode(0)).unwrap();
     resolve_until_idle(&mut state);
 
     assert_eq!(state.objects.get(fang_dragon).zone, Zone::Battlefield);
@@ -361,7 +361,7 @@ fn azure_fleet_admiral_makes_its_controller_the_monarch_who_draws_at_end_step() 
     state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 3;
 
-    engine::step(&mut state, Action::CastSpell(admiral)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(admiral)).unwrap();
     resolve_until_idle(&mut state);
 
     assert_eq!(state.objects.get(admiral).zone, Zone::Battlefield);
@@ -427,14 +427,16 @@ fn combat_damage_to_the_monarch_moves_the_crown() {
         }
         other => panic!("expected DeclareAttackers, got {other:?}"),
     }
-    engine::step(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
+    crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
 
     loop {
         match engine::advance_until_decision(&mut state) {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             Decision::DeclareBlockers { player, .. } => {
                 assert_eq!(player, PlayerId::P0);
-                engine::step(&mut state, Action::DeclareBlockers(Vec::new())).unwrap();
+                crate::issue_v1::step(&mut state, Action::DeclareBlockers(Vec::new())).unwrap();
                 break;
             }
             other => panic!("unexpected path to blockers: {other:?}"),
@@ -484,11 +486,11 @@ fn admiral_cannot_be_blocked_by_the_monarchs_creatures() {
     blocked_out.active_player = PlayerId::P0;
     blocked_out.priority_player = PlayerId::P0;
 
-    engine::step(&mut blocked_out, Action::DeclareAttackers(vec![admiral])).unwrap();
+    crate::issue_v1::step(&mut blocked_out, Action::DeclareAttackers(vec![admiral])).unwrap();
     loop {
         match engine::advance_until_decision(&mut blocked_out) {
             Decision::CastSpellOrPass { .. } => {
-                engine::step(&mut blocked_out, Action::Pass).unwrap()
+                crate::issue_v1::step(&mut blocked_out, Action::Pass).unwrap()
             }
             Decision::DeclareBlockers { legal_blockers, .. } => {
                 let (_, blockers) = legal_blockers
@@ -526,10 +528,12 @@ fn admiral_cannot_be_blocked_by_the_monarchs_creatures() {
     blockable.active_player = PlayerId::P0;
     blockable.priority_player = PlayerId::P0;
 
-    engine::step(&mut blockable, Action::DeclareAttackers(vec![admiral])).unwrap();
+    crate::issue_v1::step(&mut blockable, Action::DeclareAttackers(vec![admiral])).unwrap();
     loop {
         match engine::advance_until_decision(&mut blockable) {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut blockable, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut blockable, Action::Pass).unwrap()
+            }
             Decision::DeclareBlockers { legal_blockers, .. } => {
                 let (_, blockers) = legal_blockers
                     .iter()
@@ -576,7 +580,7 @@ fn forktail_sweep_still_triggers_cast_instant_or_sorcery_abilities() {
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
 
-    engine::step(&mut state, Action::CastSpell(fang_dragon)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(fang_dragon)).unwrap();
     resolve_until_idle(&mut state);
 
     assert_eq!(
@@ -608,12 +612,12 @@ fn fang_dragon_cast_as_a_creature_does_not_trigger_cast_instant_or_sorcery_abili
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 2;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 5;
 
-    engine::step(&mut state, Action::CastSpell(fang_dragon)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(fang_dragon)).unwrap();
     match engine::advance_until_decision(&mut state) {
         Decision::ChooseSpellMode { mode_count: 2, .. } => {}
         other => panic!("expected ChooseSpellMode, got {other:?}"),
     }
-    engine::step(&mut state, Action::ChooseSpellMode(0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseSpellMode(0)).unwrap();
     resolve_until_idle(&mut state);
 
     assert_eq!(state.objects.get(fang_dragon).zone, Zone::Battlefield);

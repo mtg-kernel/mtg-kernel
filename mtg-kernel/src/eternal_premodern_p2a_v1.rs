@@ -869,7 +869,9 @@ pub(crate) fn execute(op: &P2aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 })
                 .collect::<Vec<_>>();
             for land in lands {
-                event::propose_and_commit(state, ProposedEvent::tap(land));
+                if event::try_propose_and_commit(state, ProposedEvent::tap(land)).is_err() {
+                    return;
+                }
             }
             let seat = &mut state.players[player.index()];
             seat.mana_pool = [0; 6];
@@ -1261,6 +1263,9 @@ pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Vec<PendingTrigger> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
     if !cfg!(feature = "eternal-fixtures") {
         return Vec::new();
     }

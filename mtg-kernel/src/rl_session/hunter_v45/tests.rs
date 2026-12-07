@@ -109,7 +109,7 @@ fn actual_paid_cast_attack_decline_sacrifice_death_draw_and_restored_complete_pu
                 crate::card_def::Keywords::HASTE,
             );
             session.state.step = crate::state::Step::DeclareAttackers;
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut session.state,
                 crate::engine::Action::DeclareAttackers(vec![hunter]),
             )
@@ -280,7 +280,7 @@ fn genuine_held_and_resolving_typed_copy_keep_original_controller_source_identit
             let other = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
             put(&mut state, actor, "Forest", Zone::Hand);
             state.step = crate::state::Step::DeclareAttackers;
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut state,
                 crate::engine::Action::DeclareAttackers(vec![hunter]),
             )
@@ -313,7 +313,8 @@ fn genuine_held_and_resolving_typed_copy_keep_original_controller_source_identit
                         matches!(decision, crate::engine::Decision::CastSpellOrPass { .. }),
                         "{decision:?}"
                     );
-                    crate::engine::step(&mut state, crate::engine::Action::Pass).unwrap();
+                    crate::engine::issue_and_step_for_test(&mut state, crate::engine::Action::Pass)
+                        .unwrap();
                 }
                 assert!(state
                     .engine

@@ -411,12 +411,22 @@ impl FastActorSessionV1 {
             return Ok(());
         }
         loop {
-            match london_mulligan_v1::drain_or_decide(&mut self.state)? {
+            let pregame = london_mulligan_v1::drain_or_decide(&mut self.state)?;
+            match pregame.clone() {
                 Some(Decision::ChooseLondonMulligan { player, .. }) => {
                     match london.modes[player.index()] {
                         PauperMulliganModeV1::KeepSeven => {
                             // Automatic progression: no counter, revision or
-                            // random draw, applied through the engine.
+                            // random draw, applied through the engine. This
+                            // boundary is the driver here: the decision it
+                            // just drew is the offer the keep answers.
+                            if let Some(issued) = pregame {
+                                crate::step_bound_v1::record_issued_v1(
+                                    &mut self.state,
+                                    issued,
+                                    crate::step_bound_v1::IssuerV1::Engine,
+                                );
+                            }
                             crate::engine::step(
                                 &mut self.state,
                                 Action::ChooseLondonMulligan { mulligan: false },

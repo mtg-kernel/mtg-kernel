@@ -419,14 +419,19 @@ fn run_prism_enter(ctx: &ExecCtx, state: &mut GameState) {
         return;
     }
     let colors = crate::eternal_lurrus_v1::colors_spent_on(state, ctx.source);
-    crate::effect::execute(
+    // A crossing in the entry ends the program: no charge counters follow.
+    if crate::effect::try_execute_v1(
         &EffectOp::MoveObject {
             object: ObjectRef::ThisSource,
             to_zone: Zone::Battlefield,
         },
         ctx,
         state,
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     if state
         .objects
         .try_get(ctx.source)

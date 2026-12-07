@@ -221,8 +221,15 @@ pub(crate) fn untap_one_land(
         _ => {
             let lands = lands.into_iter().map(|land| link(state, land)).collect();
             p3e_state(state).orb_untap = Some(OrbUntapV1 { player, orb, lands });
+            #[cfg(feature = "eternal-fixtures")]
+            crate::engine::stage_eternal_entry_owner_v1(state);
         }
     }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn pending_entry_source_v1(state: &GameState) -> Option<ObjectId> {
+    Some(read_state(state)?.orb_untap.as_ref()?.orb)
 }
 
 /// Winter Orb's pending untap choice, as a decision for the active player:

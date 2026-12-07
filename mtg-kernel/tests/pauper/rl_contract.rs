@@ -1505,7 +1505,7 @@ fn rl_contract_spell_copy_state_and_binary_actions_are_explicit() {
         }
     ));
 
-    engine::step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
     let copy_choice = observe_for_test(&state, PlayerId::P1, 5);
     let context = &copy_choice.projection.engine_context;
     assert!(context.pending_spell_copy.is_none());
@@ -1534,7 +1534,7 @@ fn rl_contract_spell_copy_state_and_binary_actions_are_explicit() {
             } if source.arena_id == parent.0 && usize::from(*option_index) == index
         ));
     }
-    engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
     let copy = state
         .engine
         .pending_spell_copy
@@ -1576,7 +1576,7 @@ fn rl_contract_spell_copy_state_and_binary_actions_are_explicit() {
         }
     ));
 
-    engine::step(&mut state, Action::ChooseSpellCopyRetarget(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseSpellCopyRetarget(true)).unwrap();
     let target_obs = observe_for_test(&state, PlayerId::P1, 6);
     assert_eq!(
         target_obs
@@ -1672,8 +1672,8 @@ fn rl_contract_chain_copy_keeps_historical_target_through_same_generation_contro
     ));
     assert_eq!(state.objects.get(target).controller, PlayerId::P0);
 
-    engine::step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
-    engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
     let retarget = observe_for_test(&state, PlayerId::P0, 1);
     assert_eq!(retarget.projection.stack.len(), 2);
     assert_eq!(
@@ -1970,7 +1970,7 @@ fn rl_contract_mana_activity_context_is_priority_boundary_scoped() {
         None
     );
 
-    engine::step(&mut state, Action::ActivateManaAbility(mountain)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(mountain)).unwrap();
     let after_mana = observe_for_test(&state, PlayerId::P0, 2);
     assert!(
         after_mana
@@ -1986,8 +1986,8 @@ fn rl_contract_mana_activity_context_is_priority_boundary_scoped() {
         Some(PlayerSeatV1::P0)
     );
 
-    engine::step(&mut state, Action::Pass).unwrap();
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     let _ = engine::advance_until_decision(&mut state);
     assert_eq!(state.engine.mana_ability_activations, 1);
     assert_eq!(state.engine.mana_ability_count_at_round_open, 1);
@@ -2304,7 +2304,7 @@ fn rl_contract_mana_choice_generic_costs_and_effect_durations_are_reserved() {
     let SurfaceAction::Action(activation) = actions[0].surface_action.clone() else {
         panic!("mana semantic must map to an engine action");
     };
-    engine::step(&mut state, activation).unwrap();
+    crate::issue_v1::step(&mut state, activation).unwrap();
     let observed = observe_for_test(&state, PlayerId::P0, 1);
     let island = first_battlefield_card(&observed, PlayerSeatV1::P0, "Island");
     assert_eq!(island.ability_uses_this_turn.len(), 1);
@@ -2521,7 +2521,7 @@ fn rl_contract_live_generic_option_choice_projects_and_keeps_exact_action_ids() 
     let SurfaceAction::Action(action) = candidates[0].surface_action.clone() else {
         panic!("generic option must map to an engine action");
     };
-    engine::step(&mut state, action).unwrap();
+    crate::issue_v1::step(&mut state, action).unwrap();
     engine::advance_until_decision(&mut state);
     assert_eq!(state.players[0].life, 20);
     assert!(state.engine.pending_effect.is_none());

@@ -6,6 +6,8 @@ use crate::ids::{ObjectId, PlayerId};
 use crate::state::{
     FaceDownV1, GameState, PaidCostRefV4, StackItem, StackItemKind, StackStateV4, Target, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 fn fixture(reverse_ids: bool) -> (GameState, [Vec<u16>; 2]) {
     let cards = ["Fiery Temper", "Island", "Mountain", "Island"].map(super::fixtures::id);
@@ -260,18 +262,18 @@ fn v3_damage_refusal_recovers_when_the_public_operation_finishes() {
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
             ));
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player, .. } if player == viewer
         ));
-        engine::step(&mut state, Action::CastSpell(public)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(public)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(viewer.opponent())),
         )
@@ -305,7 +307,7 @@ fn v3_damage_refusal_recovers_when_the_public_operation_finishes() {
             if state.stack.is_empty() {
                 break;
             }
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(state.stack.is_empty());
         assert_eq!(
@@ -340,11 +342,15 @@ fn v3_damage_retains_current_and_historical_public_identity() {
             ProposedEvent::zone_change(public, Zone::Graveyard),
         );
         let damage = state.engine.event_history.len();
-        state.engine.event_history.push(CommittedEvent::Damage {
-            source: public,
-            target: Target::Player(viewer),
-            amount: 1,
-        });
+        state
+            .engine
+            .event_history
+            .push(CommittedEvent::Damage {
+                source: public,
+                target: Target::Player(viewer),
+                amount: 1,
+            })
+            .defer_crossing_v1();
         let current = export_v3(&input(&state, &lists, viewer)).unwrap();
         let CommittedEvent::Damage { source, .. } = current.state.engine.event_history[damage]
         else {
@@ -419,11 +425,15 @@ fn v3_damage_pool_boundary_is_public_and_does_not_limit_ordinary_exports() {
         );
         assert_eq!(export_v2(&source).unwrap().bytes, before[1]);
         for card in state.players[viewer.opponent().index()].library.clone() {
-            state.engine.event_history.push(CommittedEvent::Damage {
-                source: card,
-                target: Target::Player(viewer),
-                amount: 1,
-            });
+            state
+                .engine
+                .event_history
+                .push(CommittedEvent::Damage {
+                    source: card,
+                    target: Target::Player(viewer),
+                    amount: 1,
+                })
+                .defer_crossing_v1();
             assert!(matches!(
                 export_v3(&input(&state, &lists, viewer)),
                 Err(ExportErrorV1::Refused {

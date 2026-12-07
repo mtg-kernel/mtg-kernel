@@ -3,6 +3,8 @@
 //! actual last battlefield departure. Counters and continuous grants are absent.
 use super::*;
 use crate::state::{AbilitySourceContractV4, StackItemKind};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,7 +204,8 @@ pub(crate) fn record_departure(
         .event_history
         .push(event::CommittedEvent::SourceCopyDepartureV1 {
             departure: Box::new(input),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn validate_root(

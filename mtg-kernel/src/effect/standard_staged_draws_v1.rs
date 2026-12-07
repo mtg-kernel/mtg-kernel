@@ -84,8 +84,8 @@ fn follow_up(leaf: &EffectOp, path: &[u16]) -> Vec<EffectFrame> {
 }
 
 /// Records the fixed drawer and count, then stages the draw above the leaf's
-/// follow-up. `false` when no replacement or Miracle choice can arise; the
-/// caller then draws atomically.
+/// follow-up. The caller draws atomically on `Ok(false)` when a replacement
+/// or Miracle choice cannot arise.
 fn stage(
     state: &mut GameState,
     continuation: &mut EffectContinuation,
@@ -93,11 +93,11 @@ fn stage(
     path: &[u16],
     drawer: PlayerId,
     count: u32,
-) -> bool {
+) -> Result<bool, String> {
     if count == 0 || !stages(state, drawer) {
-        return false;
+        return Ok(false);
     }
-    owned_draws_v1::record(
+    owned_draws_v1::try_record(
         state,
         JournalV1::StandardStagedDrawV1 {
             item: continuation.resolving_item.v4.stack_item_id,
@@ -105,8 +105,17 @@ fn stage(
             drawer,
             count,
         },
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(
+        state,
+        "generated draw replacement lookup",
     );
     owned_draws_v1::staged::enter_generated(state, continuation, path, drawer);
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "standard draw follow-up frames");
     continuation.frames.extend(follow_up(leaf, path));
     continuation.frames.push(EffectFrame::Program {
         op: EffectOp::DrawCards {
@@ -115,7 +124,7 @@ fn stage(
         },
         path: path.to_vec(),
     });
-    true
+    Ok(true)
 }
 
 /// Runs one of these leaves in the resumable interpreter when its draw may
@@ -133,7 +142,7 @@ pub(super) fn drive(
     match leaf {
         EffectOp::StandardV1(StandardOpV1::DrawIfOpponentLostLifeThisTurn) => Ok(
             crate::standard_cards_v1::opponent_lost_life_this_turn(state, &ctx)
-                && stage(state, continuation, leaf, path, ctx.controller, 1),
+                && stage(state, continuation, leaf, path, ctx.controller, 1)?,
         ),
         EffectOp::StandardV1(StandardOpV1::DrawPerArtifactThenSourceThirdFromTop) => {
             if receipt(state, &ctx, path, state.engine.event_history.len()).is_some() {
@@ -142,14 +151,7 @@ pub(super) fn drive(
                 return Ok(true);
             }
             let count = crate::standard_cards_v1::controlled_artifact_count(state, ctx.controller);
-            Ok(stage(
-                state,
-                continuation,
-                leaf,
-                path,
-                ctx.controller,
-                count,
-            ))
+            stage(state, continuation, leaf, path, ctx.controller, count)
         }
         EffectOp::StandardLegendV1(LegendEffectV1::CounterStackTargetAndDraw) => {
             if !legends::counter_target_controller(&ctx, state)
@@ -158,9 +160,11 @@ pub(super) fn drive(
                 return Ok(false);
             }
             // The drawer was saved before the target left the stack.
-            if let Some(drawer) = legends::counter_stack_target(&ctx, state) {
+            if let Some(drawer) = legends::counter_stack_target(&ctx, state)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?
+            {
                 if state.engine.halted.is_none()
-                    && !stage(state, continuation, leaf, path, drawer, 1)
+                    && !stage(state, continuation, leaf, path, drawer, 1)?
                 {
                     event::propose_and_commit(state, event::ProposedEvent::draw(drawer));
                 }
@@ -174,9 +178,11 @@ pub(super) fn drive(
                 return Ok(false);
             }
             // The drawer was saved before the target was destroyed.
-            if let Some(drawer) = legends::destroy_target(&ctx, state) {
+            if let Some(drawer) = legends::destroy_target(&ctx, state)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?
+            {
                 if state.engine.halted.is_none()
-                    && !stage(state, continuation, leaf, path, drawer, 1)
+                    && !stage(state, continuation, leaf, path, drawer, 1)?
                 {
                     event::propose_and_commit(state, event::ProposedEvent::draw(drawer));
                 }
@@ -187,14 +193,14 @@ pub(super) fn drive(
     }
 }
 
-/// Shanna's draw after its payment completed. `false` when the caller draws
+/// Shanna's draw after its payment completed. `Ok(false)` when the caller draws
 /// atomically.
 pub(super) fn stage_paid_draw(
     state: &mut GameState,
     continuation: &mut EffectContinuation,
     amount: u16,
     path: &[u16],
-) -> bool {
+) -> Result<bool, String> {
     let leaf = EffectOp::StandardLegendV1(LegendEffectV1::ShannaPayAndDraw);
     let drawer = continuation.ctx.controller;
     stage(state, continuation, &leaf, path, drawer, u32::from(amount))

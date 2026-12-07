@@ -113,30 +113,34 @@ pub(super) fn stage(
     if choice.targets.len() == choice.spell.targets.len() {
         if thousand_year_storm_v1::selected(state, &pending.resolving_item) {
             // New progress validation and child publication commit together.
-            let mut staged = state.clone();
-            let before = staged.stack.len();
-            if staged.thousand_year_storm_consumer_v1 {
-                let owner =
-                    thousand_year_storm_v1::targets::copy_owner(&staged, pending, &choice.path)?;
-                crate::engine::materialize_storm_copy_snapshot(
-                    &mut staged,
-                    &choice.spell,
-                    pending.ctx.controller,
-                    choice.targets,
-                    choice.contracts,
-                    owner,
-                )?;
-            } else {
-                crate::engine::materialize_copy_snapshot(
-                    &mut staged,
-                    &choice.spell,
-                    pending.ctx.controller,
-                    choice.targets,
-                    choice.contracts,
-                )?;
-                thousand_year_storm_v1::note_copy(&mut staged, pending, &choice.path, before)?;
-            }
-            *state = staged;
+            // Every exit carries the staged work back, and a crossing is then
+            // latched in `state` (round 21, A1).
+            crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+                let before = staged.stack.len();
+                if staged.thousand_year_storm_consumer_v1 {
+                    let owner =
+                        thousand_year_storm_v1::targets::copy_owner(staged, pending, &choice.path)?;
+                    crate::engine::materialize_storm_copy_snapshot(
+                        staged,
+                        &choice.spell,
+                        pending.ctx.controller,
+                        choice.targets,
+                        choice.contracts,
+                        owner,
+                    )?;
+                } else {
+                    crate::engine::materialize_copy_snapshot(
+                        staged,
+                        &choice.spell,
+                        pending.ctx.controller,
+                        choice.targets,
+                        choice.contracts,
+                    )?;
+                    thousand_year_storm_v1::note_copy(staged, pending, &choice.path, before)?;
+                }
+                Ok(())
+            })
+            .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
         } else {
             crate::engine::materialize_copy_snapshot(
                 state,
@@ -144,7 +148,8 @@ pub(super) fn stage(
                 pending.ctx.controller,
                 choice.targets,
                 choice.contracts,
-            )?;
+            )
+            .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
         }
         return Ok(false);
     }

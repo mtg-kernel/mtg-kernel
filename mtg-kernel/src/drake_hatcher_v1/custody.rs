@@ -1,6 +1,8 @@
 //! Private ownership for genuine combat captures and paid Drake activations.
 //! Whole enclosing operations are replayed, including all prior family history.
 use super::SourceCounterKindV1;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{CostComponent, TargetSpec, CARD_DEFS},
     effect::{EffectOp, ExecCtx},
@@ -533,7 +535,7 @@ pub(super) fn replay_prefix_probe_for_test(
     feature = "limited-fdn-fixtures",
     not(feature = "standard-magezero-fixtures")
 ))]
-pub(super) fn clear_replay_prefix_for_test() {
+pub(crate) fn clear_replay_prefix_for_test() {
     drop(REPLAY_PREFIX.with(|cache| cache.take()));
 }
 
@@ -587,7 +589,7 @@ thread_local! {
     feature = "limited-fdn-fixtures",
     not(feature = "standard-magezero-fixtures")
 ))]
-pub(super) fn reset_replay_memo_for_test() {
+pub(crate) fn reset_replay_memo_for_test() {
     REPLAY_MEMO.with(|cache| *cache.borrow_mut() = ReplayMemo::default());
     REPLAY_MEMO_STATS.with(|stats| stats.set(ReplayMemoStats::default()));
 }
@@ -625,6 +627,71 @@ impl Drop for VerifyGuard {
         VERIFYING.with(|cell| cell.set(self.0));
     }
 }
+/// What metered validations did, on this thread (tests only): the history
+/// positions of the enclosing rows they replayed, the nested-receipt scans
+/// they ran, and where collection started.
+#[cfg(test)]
+pub(crate) mod metered_probes_v1 {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct ProbesV1 {
+        pub(crate) replayed: Vec<u64>,
+        /// Each executed replay attempt's charge, with its row's position.
+        pub(crate) replay_charges: Vec<(u64, u64)>,
+        pub(crate) nested_scans: u64,
+        pub(crate) collection_starts: Vec<usize>,
+        /// Restores and comparisons a replay ran after its interval crossed.
+        pub(crate) late_replay_work: u64,
+        /// Each metered replay's interval steps before and after it, and
+        /// whether Time Stop's journal replay of a disposal ran it (round 21).
+        pub(crate) replay_windows: Vec<(u64, u64, bool)>,
+    }
+
+    thread_local! {
+        static PROBES: RefCell<ProbesV1> = RefCell::new(ProbesV1::default());
+    }
+
+    pub(super) fn note_replay(index: u64) {
+        PROBES.with(|probes| probes.borrow_mut().replayed.push(index));
+    }
+
+    pub(super) fn note_nested_scan() {
+        PROBES.with(|probes| probes.borrow_mut().nested_scans += 1);
+    }
+
+    pub(super) fn note_replay_charge(index: u64, charge: u64) {
+        PROBES.with(|probes| probes.borrow_mut().replay_charges.push((index, charge)));
+    }
+
+    pub(super) fn note_replay_window(start: u64, end: u64) {
+        let journal = crate::engine::time_stop_v1::journal_replay_active_v1();
+        PROBES.with(|probes| {
+            probes
+                .borrow_mut()
+                .replay_windows
+                .push((start, end, journal))
+        });
+    }
+
+    /// Notes a restore or comparison when `state`'s metered frame crossed.
+    pub(super) fn note_if_late(state: &crate::state::GameState) {
+        if crate::step_bound_v1::validation_frame_crossed_v1(state) {
+            PROBES.with(|probes| probes.borrow_mut().late_replay_work += 1);
+        }
+    }
+
+    pub(super) fn note_collection_start(start: usize) {
+        PROBES.with(|probes| probes.borrow_mut().collection_starts.push(start));
+    }
+
+    /// What was noted since the last take, and clears it.
+    #[allow(dead_code)] // Its users are feature-gated tests.
+    pub(crate) fn take() -> ProbesV1 {
+        PROBES.with(|probes| std::mem::take(&mut *probes.borrow_mut()))
+    }
+}
+
 fn verification<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let old = VERIFYING.with(|cell| cell.replace(true));
     let _guard = VerifyGuard(old);
@@ -632,6 +699,18 @@ fn verification<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, String>
 }
 pub(crate) fn enclosing_replay_active_v1() -> bool {
     VERIFYING.with(Cell::get)
+}
+
+/// Runs `run` as an enclosing replay's own validations run (tests only).
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+pub(crate) fn while_verifying_for_test<T>(run: impl FnOnce() -> T) -> T {
+    let old = VERIFYING.with(|cell| cell.replace(true));
+    let _guard = VerifyGuard(old);
+    run()
 }
 
 #[cfg(all(
@@ -648,7 +727,7 @@ pub(crate) fn compare_owned_pending_replay_for_test(state: &GameState) {
         .unwrap();
     let restored = Cell::new(0);
     verification(|| {
-        crate::linked_aura_operation_v1::as_recorded(|| {
+        crate::linked_aura_operation_v1::as_recorded_in_frame(state, || {
             let factory = || {
                 restored.set(restored.get() + 1);
                 Ok((*pending.original).clone())
@@ -792,13 +871,15 @@ pub(crate) fn check_logical_world_prefix_for_test(state: &GameState) {
     // A later suffix must neither enter the restored original nor prevent a
     // valid bounded restore. Exact bytes cover all other retained checkpoints.
     let mut extended = history.clone();
-    extended.push(
-        history
-            .iter()
-            .find(|e| journal(e).is_none())
-            .unwrap()
-            .clone(),
-    );
+    extended
+        .push(
+            history
+                .iter()
+                .find(|e| journal(e).is_none())
+                .unwrap()
+                .clone(),
+        )
+        .defer_crossing_v1();
     let bounded = restore_world(&saved, &extended, history.len()).unwrap();
     assert_eq!(bounded, state);
     assert_eq!(
@@ -903,7 +984,11 @@ fn check_checkpoint_serde_for_test(state: &GameState, first: usize) {
             },
         }),
     };
-    unproved.engine.event_history.push(row.clone());
+    unproved
+        .engine
+        .event_history
+        .push(row.clone())
+        .defer_crossing_v1();
     let shared_history = unproved.engine.event_history.clone();
     *inner_history(&mut unproved) = shared_history;
     let compacted = world_serde_v1::checkpoint_value(&unproved).unwrap();
@@ -949,7 +1034,7 @@ pub(super) fn compare_owned_enclosing_replays_for_test(state: &GameState) -> usi
             continue;
         };
         verification(|| {
-            crate::linked_aura_operation_v1::as_recorded(|| {
+            crate::linked_aura_operation_v1::as_recorded_in_frame(state, || {
                 let restore =
                     || restore_world(original, &state.engine.event_history, *start as usize);
                 let input = restore()?;
@@ -1002,6 +1087,31 @@ fn at(state: &GameState, index: u64) -> Result<&RecordV1, String> {
     Ok(row)
 }
 fn emit(state: &mut GameState, value: JournalV1) -> Result<u64, String> {
+    emit_with(state, value, |_| {})
+}
+
+/// Appends one journal row as the last write of its commit: after every
+/// refusal check, `record` writes the state the row records and the row is
+/// counted, then the row is pushed. A row that is the crossing charge stays
+/// appended and counted with the state it records, and nothing is written
+/// after it: the operation stops (no later row, capture or replay work), and
+/// the boundary settles the bound halt (over any refusal a caller records
+/// after the crossing), live or in a replay (`step_bound_v1`).
+/// The journal's issued count, written as part of a commit before its row.
+/// Tests note the write if it follows a crossing, wherever it is made.
+fn set_issued_v1(state: &mut GameState, next: u64) {
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "drake journal count");
+    state.engine.drake_ledger_v1.issued = next;
+}
+fn emit_with(
+    state: &mut GameState,
+    value: JournalV1,
+    record: impl FnOnce(&mut GameState),
+) -> Result<u64, String> {
+    // An interval that already crossed appends no further row; the
+    // operation stops here (`step_bound_v1`).
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if !crate::linked_aura_operation_v1::locally_owned(state) {
         return Err("Drake record lacks actual enclosing operation owner".into());
     }
@@ -1013,13 +1123,15 @@ fn emit(state: &mut GameState, value: JournalV1) -> Result<u64, String> {
         .ok_or("Drake journal count overflow")?;
     let index =
         u64::try_from(state.engine.event_history.len()).map_err(|_| "Drake history overflow")?;
+    record(state);
+    set_issued_v1(state, next);
     state
         .engine
         .event_history
         .push(CommittedEvent::DrakeJournalV1 {
             record: Arc::new(RecordV1 { index, value }),
-        });
-    state.engine.drake_ledger_v1.issued = next;
+        })
+        .map_err(|_crossed| crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string())?;
     Ok(index)
 }
 // Caller and serde spans are diagnostic children of the existing inclusive
@@ -1297,6 +1409,7 @@ fn restore_world_full(
     // The prefix keeps the actual history's chained prefixes, so the replay's
     // origin digest resumes at `start` instead of rehashing every event.
     input.engine.event_history = history.prefix_v1(start);
+    crate::engine::rebuild_pending_decision_owners_v1(&mut input);
     Ok(input)
 }
 
@@ -1347,6 +1460,7 @@ fn restore_world(
         // The prefix keeps the actual history's chained prefixes, so the replay's
         // origin digest resumes at `start` instead of rehashing every event.
         direct.engine.event_history = history.prefix_v1(start);
+        crate::engine::rebuild_pending_decision_owners_v1(&mut direct);
         direct
     };
     #[cfg(test)]
@@ -1626,10 +1740,17 @@ pub(super) fn captures_for_collection(
     events: &[CommittedEvent],
 ) -> Result<Vec<u64>, String> {
     let history = &state.engine.event_history;
-    // A checked prefix was accepted outside an operation, so every capture
-    // in it already has its collection. A prefix collection can only name
-    // an earlier capture. Only the unvalidated tail can supply new work.
-    let covered = own_checked_prefix(history).map_or(0, |prefix| prefix.covered);
+    // This copy's own metered prefix was published by a complete validation
+    // outside an operation, so every capture before its collection start
+    // already has its collection (a covered edit restarts collection at
+    // zero until the next publication). A prefix collection can only name an
+    // earlier capture. Only the tail can supply new work. No other copy's
+    // proof and no process memo is read.
+    let covered = if prefix_memo_applies() {
+        history.metered_prefix_v1().collection_from
+    } else {
+        0
+    };
     // Preserve full-scan behavior if a malformed appended capture claims a
     // prefix index. Its suppressing collection may be outside the tail.
     let covered = if covered != 0
@@ -1644,6 +1765,8 @@ pub(super) fn captures_for_collection(
     } else {
         covered
     };
+    #[cfg(test)]
+    metered_probes_v1::note_collection_start(covered);
     let tail = history.range_v2(covered..);
     let mut ready = Vec::new();
     // One pass for the collected captures, not one per capture.
@@ -1781,7 +1904,9 @@ pub(crate) fn debit(
         return Err("Drake typed counter cost arithmetic changed".into());
     }
     let source = AbilitySourceContractV4::capture(state, object);
-    emit(
+    // The counter change and its debit row are one commit, the row last: a
+    // row that is the crossing charge stands with the change it records.
+    emit_with(
         state,
         JournalV1::Debit {
             source,
@@ -1789,6 +1914,15 @@ pub(crate) fn debit(
             count,
             before,
             after,
+        },
+        |state| {
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "drake debit counter");
+            match kind {
+                SourceCounterKindV1::Incubation => {
+                    state.objects.get_mut(object).counters.incubation = after;
+                }
+            }
         },
     )?;
     Ok(())
@@ -2062,7 +2196,8 @@ pub(crate) fn enclose(
         .event_history
         .push(CommittedEvent::DrakeJournalV1 {
             record: Arc::new(record),
-        });
+        })
+        .defer_crossing_v1();
     output.engine.drake_ledger_v1.issued = count;
     Ok(())
 }
@@ -2513,7 +2648,24 @@ mod reference_v0;
 
 fn validate_checked(state: &GameState) -> Result<(), String> {
     let history = &state.engine.event_history;
-    let memo = checked_prefix(history);
+    // A metered validation (`step_bound_v1::validation_metered_v1`) charges
+    // each enclosing replay to its interval, so what it replays cannot
+    // depend on what this process remembered: it reads neither the checked
+    // prefix (nor any prefix another copy accepted) nor the replay memo. It
+    // reads only this copy's own metered prefix: an enclosing row before it
+    // passed its replay in a complete metered validation of this copy and is
+    // not replayed again. Every other check runs on every row.
+    let metered = crate::step_bound_v1::validation_metered_v1(state);
+    let memo = if metered {
+        None
+    } else {
+        checked_prefix(history)
+    };
+    let proved = if metered && prefix_memo_applies() {
+        history.metered_prefix_v1().covered
+    } else {
+        0
+    };
     let checked = memo.as_ref().map_or(0, |(memo, _)| memo.covered);
     // Shared persistent chunks with the memo until new rows append into the tail leaf.
     let mut rows = memo.as_ref().map_or_else(
@@ -2563,10 +2715,17 @@ fn validate_checked(state: &GameState) -> Result<(), String> {
     if rows.len() as u64 != state.engine.drake_ledger_v1.issued {
         return Err("Drake original journal was erased/replayed".into());
     }
-    if !rows.is_empty() && !world_checked_in_frame(state) {
+    // A metered validation always scans the nested receipts: whether the
+    // scan runs depends only on this game's own state, never on the address
+    // of an observation frame.
+    if !rows.is_empty() && (metered || !world_checked_in_frame(state)) {
         // Compression must prove every discarded nested original equals the
         // whole actual indexed record before any caller can normalize it.
         // Only a success on the frame's own immutable state is remembered.
+        #[cfg(test)]
+        if metered {
+            metered_probes_v1::note_nested_scan();
+        }
         time_serde_phase!(DrakeWorldValidate, validate_nested_receipts(state))?;
         remember_world_checked_in_frame(state);
     }
@@ -2597,7 +2756,7 @@ fn validate_checked(state: &GameState) -> Result<(), String> {
     // Only rows outside the checked prefix replay, and a validation with a
     // checked prefix replays them without the replay memo: keys are computed
     // (and the replay memo fed) only when nothing is checked yet.
-    let keys = if verifying || checked > 0 || last_closed.is_none() {
+    let keys = if verifying || checked > 0 || last_closed.is_none() || metered {
         ReplayKeys::default()
     } else {
         replay_keys(history)
@@ -2632,7 +2791,15 @@ fn validate_checked(state: &GameState) -> Result<(), String> {
             return Err("Drake record lost its unique original enclosing operation".into());
         }
         if position >= unchecked {
-            check_row(state, row, &compact, verifying, &keys, &mut verified_keys)?;
+            check_row(
+                state,
+                row,
+                &compact,
+                verifying,
+                proved,
+                &keys,
+                &mut verified_keys,
+            )?;
         }
         relate_row(state, row, &compact, position, &relations, local)?;
         if let JournalV1::Published { item, .. } | JournalV1::Paid { item, .. } = &row.value {
@@ -2671,8 +2838,13 @@ fn validate_checked(state: &GameState) -> Result<(), String> {
         remember_replay(key);
     }
     // Only a validation that replayed every unchecked enclosing row, outside
-    // any operation, leaves its rows for later validations.
+    // any operation, leaves its rows for later validations. A complete,
+    // uncrossed metered validation also publishes this copy's own metered
+    // prefix through the current end; an unmetered one never writes it.
     if !verifying && !local && !rows.is_empty() && prefix_memo_applies() {
+        if metered && !crate::step_bound_v1::validation_frame_crossed_v1(state) {
+            history.publish_metered_prefix_v1();
+        }
         let covered = history.len();
         match memo {
             // Nothing new; a prefix adopted from another copy is kept.
@@ -2750,6 +2922,7 @@ fn check_row(
     row: &RecordV1,
     compact: &RowV1,
     verifying: bool,
+    proved: usize,
     keys: &ReplayKeys,
     verified_keys: &mut Vec<ReplayKey>,
 ) -> Result<(), String> {
@@ -2943,9 +3116,20 @@ fn check_row(
             if original.engine.drake_ledger_v1.issued != before as u64 {
                 return Err("Drake operation original ledger changed".into());
             }
-            if !verifying {
-                let key = keys.get(&row.index);
+            // A row before this copy's own metered prefix passed its replay in
+            // a complete metered validation of this copy (`validate_checked`).
+            if !verifying && row.index >= proved as u64 {
+                // A metered validation (`step_bound_v1::validation_metered_v1`)
+                // charges every replay to its interval, so what it replays
+                // depends on nothing this process remembers: the replay memo
+                // is not consulted (nor is the checked prefix).
+                let metered = crate::step_bound_v1::validation_metered_v1(state);
+                let key = keys.get(&row.index).filter(|_| !metered);
                 let hit = key.is_some_and(replay_cached);
+                #[cfg(test)]
+                if metered {
+                    metered_probes_v1::note_replay(row.index);
+                }
                 #[cfg(all(
                     test,
                     feature = "limited-fdn-fixtures",
@@ -2954,11 +3138,15 @@ fn check_row(
                 count_replay(hit, key.is_some());
                 if !hit {
                     verification(|| {
-                        crate::linked_aura_operation_v1::as_recorded(|| {
+                        crate::linked_aura_operation_v1::as_recorded_in_frame(state, || {
                             // Each version attempt gets its own owned input.
                             // A suspended replay may call the same factory to
                             // retain the original in its pending checkpoint.
                             let restore = || {
+                                #[cfg(test)]
+                                metered_probes_v1::note_if_late(state);
+                                // A crossed frame restores nothing.
+                                crate::step_bound_v1::frame_crossed_native_v1(state)?;
                                 restore_world(
                                     original,
                                     &state.engine.event_history,
@@ -2966,19 +3154,63 @@ fn check_row(
                                 )
                             };
                             let input = restore()?;
-                            let replay = {
+                            // The replay starts from the interval's meter and
+                            // reports to it on every outcome; a crossing ends
+                            // the validation before any comparison.
+                            let (rebuild, mut meter) =
+                                crate::step_bound_v1::reconstruction_meter_v1(state)?;
+                            #[cfg(test)]
+                            let charged_before = meter.map_or(0, |meter| meter.steps);
+                            let replayed = {
                                 #[cfg(test)]
                                 let _timing = crate::rl_session::test_timing_v1::span(
                                     crate::rl_session::test_timing_v1::Phase::DrakeActualEnclosingReplay,
                                 );
-                                crate::linked_aura_operation_v1::replay_drake_enclosing_owned_v1(
+                                crate::linked_aura_operation_v1::replay_drake_enclosing_metered_v1(
                                     input,
                                     operation,
                                     answers,
                                     *used_banner,
                                     &restore,
-                                )?
+                                    meter.as_mut(),
+                                )
                             };
+                            #[cfg(test)]
+                            if let Some(meter) = meter {
+                                metered_probes_v1::note_replay_charge(
+                                    row.index,
+                                    meter.steps - charged_before,
+                                );
+                                metered_probes_v1::note_replay_window(charged_before, meter.steps);
+                            }
+                            let replay = match replayed {
+                                Ok((replay, _decision)) => {
+                                    if rebuild.metered() {
+                                        rebuild.finish_meter(
+                                            state,
+                                            meter.unwrap_or_default(),
+                                            Some(&replay),
+                                        )?;
+                                    } else {
+                                        // Unmetered: a replay that crossed its
+                                        // own budget is refused like any other.
+                                        crate::step_bound_v1::crossed_native_v1(&replay)?;
+                                    }
+                                    replay
+                                }
+                                Err(stop) => {
+                                    if rebuild.metered() {
+                                        rebuild.finish_meter(
+                                            state,
+                                            meter.unwrap_or_default(),
+                                            None,
+                                        )?;
+                                    }
+                                    return Err(stop.into_refusal());
+                                }
+                            };
+                            #[cfg(test)]
+                            metered_probes_v1::note_if_late(state);
                             if replay.engine.event_history.get_range_v2(*start as usize..)
                                 != state
                                     .engine

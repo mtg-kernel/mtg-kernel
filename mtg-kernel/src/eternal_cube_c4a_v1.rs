@@ -47,6 +47,7 @@ use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1, StandardTriggerV1
 use crate::state::{
     GameState, ObjectLinkV4, StackItem, StackItemKind, StackTargetContractV4, Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 use targets::C4aTargetV1;
@@ -317,17 +318,17 @@ pub fn lutri_copy() -> EffectOp {
 
 /// Exile `object`, then return the card to the battlefield under its owner's
 /// control. A token ceases to exist in exile (Ephemerate's flicker).
-fn flicker(state: &mut GameState, object: ObjectId) {
-    event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
+fn flicker(state: &mut GameState, object: ObjectId) -> ChargeV1 {
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile))?;
     let live = state.objects.get(object);
     if live.zone != Zone::Exile || live.v4.is_token {
-        return;
+        return Ok(());
     }
     let owner = live.owner;
-    event::propose_and_commit(
+    event::try_propose_and_commit(
         state,
         ProposedEvent::zone_change_to_battlefield_under_controller(object, owner),
-    );
+    )
 }
 
 /// The top card of `player`'s library goes to their hand, revealed to both
@@ -337,10 +338,12 @@ fn reveal_top_card_to_hand(
     state: &mut GameState,
     player: PlayerId,
     source: ObjectId,
-) -> Option<u16> {
-    let &top = state.players[player.index()].library.first()?;
+) -> Result<Option<u16>, BoundCrossedV1> {
+    let Some(&top) = state.players[player.index()].library.first() else {
+        return Ok(None);
+    };
     let mana_value = CARD_DEFS[state.objects.get(top).card_def as usize].mana_value;
-    event::propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Hand));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Hand))?;
     if state.objects.get(top).zone == Zone::Hand {
         // spellbench-public-reveal: hand card revealed by the card rules.
         for observer in [PlayerId::P0, PlayerId::P1] {
@@ -349,11 +352,11 @@ fn reveal_top_card_to_hand(
                 .is_err()
             {
                 halt(state, source);
-                return None;
+                return Ok(None);
             }
         }
     }
-    Some(mana_value)
+    Ok(Some(mana_value))
 }
 
 /// Whether the Mount incarnation `link` is saddled this turn, as the ability
@@ -594,6 +597,13 @@ pub(crate) fn trigger_matches(
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C4aOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+pub(crate) fn try_execute(op: &C4aOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
         C4aOpV1::KittenFlickerV1 => {
             // "Up to one": with no target chosen, nothing happens.
@@ -601,15 +611,15 @@ pub(crate) fn execute(op: &C4aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 C4aTargetV1::UpToOneControlledNonlandPermanentV1,
             ));
             if let Some(object) = legal_target(ctx, state, spec, 0, Zone::Battlefield) {
-                flicker(state, object);
+                flicker(state, object)?;
             }
         }
         C4aOpV1::RabbitEntersV1 => {
-            crate::effect::execute(
+            crate::effect::try_execute_v1(
                 &EffectOp::PutSourceOntoBattlefieldWithXPlusOneCounters,
                 ctx,
                 state,
-            );
+            )?;
             if ctx.x_value >= 5
                 && state.engine.halted.is_none()
                 && state.objects.get(ctx.source).zone == Zone::Battlefield
@@ -623,7 +633,7 @@ pub(crate) fn execute(op: &C4aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         C4aOpV1::RabbitTokensV1 => {
             let Some(contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let binding = EffectObjectBinding {
                 object: contract.source,
@@ -664,15 +674,18 @@ pub(crate) fn execute(op: &C4aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 if state.objects.get(object).zone != Zone::Battlefield {
                     continue;
                 }
-                if event::add_plus_one_counters(state, object, ctx.controller, counters).is_err() {
+                if let Err(stop) =
+                    event::try_add_plus_one_counters(state, object, ctx.controller, counters)
+                {
+                    stop.into_crossing_v1()?;
                     halt(state, ctx.source);
-                    return;
+                    return Ok(());
                 }
             }
         }
         C4aOpV1::SaddleV1 => {
             let Some(mount) = live_ability_source(ctx, state) else {
-                return;
+                return Ok(());
             };
             let link = live_link(state, mount);
             let turn = crate::eternal_legacy_e9a_v1::TurnV1::now(state);
@@ -684,7 +697,7 @@ pub(crate) fn execute(op: &C4aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         C4aOpV1::BroncoRevealV1 => {
             let Some(contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let saddled = saddled_this_turn(
                 state,
@@ -693,9 +706,9 @@ pub(crate) fn execute(op: &C4aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     zone_change_count: contract.zone_change_count,
                 },
             );
-            let Some(mana_value) = reveal_top_card_to_hand(state, ctx.controller, ctx.source)
+            let Some(mana_value) = reveal_top_card_to_hand(state, ctx.controller, ctx.source)?
             else {
-                return;
+                return Ok(());
             };
             if mana_value > 0 {
                 let loser = if saddled {
@@ -703,15 +716,16 @@ pub(crate) fn execute(op: &C4aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 } else {
                     ctx.controller
                 };
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     ProposedEvent::life_loss(loser, i32::from(mana_value)),
-                );
+                )?;
             }
         }
         // Lutri's copy runs in `drive`.
         C4aOpV1::LutriCopyV1 | C4aOpV1::LutriCopyStepV1 { .. } => halt(state, ctx.source),
     }
+    crossed_v1(state)
 }
 
 /// Whether the copy slots `targets` (with their `contracts`) can still be
@@ -773,13 +787,22 @@ pub(crate) fn drive(
             if slot >= spell.targets.len() {
                 // Every slot is decided: the copy goes on the stack. A copy
                 // that cannot be made (a target gone for good) is not made.
-                let _ = crate::engine::materialize_copy_snapshot(
-                    state,
-                    spell,
-                    controller,
-                    targets.clone(),
-                    contracts.clone(),
-                );
+                // A crossing, carried to this world's meter by the copy's
+                // transaction, stops here (round 21, A1).
+                if let Err(crate::step_bound_v1::StopV1::Crossed(crossed)) =
+                    crate::engine::materialize_copy_snapshot(
+                        state,
+                        spell,
+                        controller,
+                        targets.clone(),
+                        contracts.clone(),
+                    )
+                {
+                    return Err(crossed.into_native_v1());
+                }
+                // A crossing the copy's final records latched after it was
+                // made stops here too.
+                crate::step_bound_v1::crossed_native_v1(state)?;
                 return Ok(false);
             }
             let step = |target: Target, contract: StackTargetContractV4| {
@@ -837,7 +860,10 @@ pub(crate) fn drive(
             Ok(false)
         }
         other => {
-            execute(other, &continuation.ctx, state);
+            try_execute(other, &continuation.ctx, state).map_err(|crossed| {
+                crossed.settle_at(state, continuation.ctx.source);
+                crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+            })?;
             Ok(false)
         }
     }

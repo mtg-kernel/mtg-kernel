@@ -69,7 +69,7 @@ fn pass(state: &mut GameState, decision: Decision) {
         }
         other => panic!("unexpected decision {other:?}"),
     };
-    engine::step(state, action).unwrap();
+    crate::issue_v1::step(state, action).unwrap();
 }
 
 fn target(state: &mut GameState, wanted: ObjectId) {
@@ -84,7 +84,7 @@ fn target(state: &mut GameState, wanted: ObjectId) {
         {
             assert!(legal_targets.contains(&Target::Object(wanted)));
             assert_eq!((remaining, can_finish), (1, false));
-            engine::step(state, Action::ChooseTarget(Target::Object(wanted))).unwrap();
+            crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(wanted))).unwrap();
             assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
             assert!(state.engine.pending_triggers.is_empty());
             assert_eq!(state.stack.len(), 1);
@@ -192,7 +192,7 @@ fn attack_and_draw_creatures_have_exact_metadata_and_payment() {
             for color in &colored {
                 state.players[player.index()].mana_pool[color.pool_index()] += 1;
             }
-            engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+            crate::issue_v1::step(&mut state, Action::CastSpell(spell)).unwrap();
             settle(&mut state);
             assert_eq!(state.objects.get(spell).zone, Zone::Battlefield);
             assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
@@ -213,7 +213,7 @@ fn berserker_triggers_once_for_multiple_other_attackers_and_replays_boost_and_cl
         let a = put(&mut state, player, "Faerie Miscreant", Zone::Battlefield);
         let b = put(&mut state, player, "Tolarian Terror", Zone::Battlefield);
         state.step = Step::DeclareAttackers;
-        engine::step(&mut state, Action::DeclareAttackers(vec![a, b])).unwrap();
+        crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![a, b])).unwrap();
         assert_eq!(state.engine.pending_triggers.len(), 1);
         assert!(!state.objects.get(source).tapped);
         target(&mut state, source);
@@ -262,7 +262,7 @@ fn berserker_has_no_empty_attack_trigger_and_target_reentry_does_not_inherit_eit
             Zone::Battlefield,
         );
         state.step = Step::DeclareAttackers;
-        engine::step(
+        crate::issue_v1::step(
             &mut state,
             Action::DeclareAttackers(if attack { vec![wanted] } else { vec![] }),
         )

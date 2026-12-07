@@ -1,6 +1,8 @@
 //! Privileged original-world records for the appended soul-counter primitive.
 //! These establish placement replay consistency, not printed-ability ownership.
 use crate::event_history_v1::EventKindV1;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     doubling_season_v48::ReplacementInputV48,
     event::CommittedEvent,
@@ -245,7 +247,8 @@ mod tests {
                                 .world
                                 .engine
                                 .event_history
-                                .push(state.engine.event_history[event_at].clone()),
+                                .push(state.engine.event_history[event_at].clone())
+                                .defer_crossing_v1(),
                         }
                     }
                     10 => {

@@ -1,0 +1,244 @@
+use super::*;
+
+#[test]
+fn activation_stops_on_the_first_of_two_tap_payments() {
+    for (name, index) in [("Aang, Swift Savior", 2), ("Esika's Chariot", 0)] {
+        let mut state = world();
+        let source = put(&mut state, P0, name, Zone::Battlefield);
+        let first = put(&mut state, P0, "Wild Mongrel", Zone::Battlefield);
+        let second = put(&mut state, P0, "Wild Mongrel", Zone::Battlefield);
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 6;
+        begin_activation(&mut state, P0, source, index);
+        if name == "Esika's Chariot" {
+            choose_crew_member(&mut state, Target::Object(first)).unwrap();
+            choose_crew_member(&mut state, Target::Object(second)).unwrap();
+            finish_crew(&mut state).unwrap();
+        } else {
+            apply_choose_cost_target(&mut state, first).unwrap();
+            apply_choose_cost_target(&mut state, second).unwrap();
+        }
+        let (fits, crossed) = boundary(
+            &state,
+            source,
+            finalize_activation,
+            |e| matches!(e, CommittedEvent::Tap { object } if *object == first),
+        );
+        assert!(fits.objects.get(second).tapped);
+        assert_eq!(fits.stack.last().unwrap().source, source);
+        assert!(crossed.objects.get(first).tapped);
+        assert!(!crossed.objects.get(second).tapped);
+        assert!(crossed.stack.is_empty());
+    }
+}
+
+#[test]
+fn cycling_discard_stops_before_ability_publication() {
+    let mut state = world();
+    let lorien = put(&mut state, P0, "Lorien Revealed", Zone::Hand);
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+    begin_activation(&mut state, P0, lorien, 0);
+    let (fits, crossed) = boundary(
+        &state,
+        lorien,
+        finalize_activation,
+        moved(lorien, Zone::Hand, Zone::Graveyard),
+    );
+    assert_eq!(fits.stack.last().unwrap().source, lorien);
+    assert_eq!(crossed.objects.get(lorien).zone, Zone::Graveyard);
+    assert!(crossed.stack.is_empty());
+}
+
+#[test]
+fn printed_alternative_costs_stop_at_the_chosen_move() {
+    for name in ["Daze", "Force of Will", "Gush"] {
+        let mut state = world();
+        let spell = put(&mut state, P0, name, Zone::Hand);
+        let (zone, destination, card) = if name == "Force of Will" {
+            (Zone::Hand, Zone::Exile, "Brainstorm")
+        } else {
+            (Zone::Battlefield, Zone::Hand, "Island")
+        };
+        let first = put(&mut state, P0, card, zone);
+        let mut picks = vec![first];
+        if name == "Gush" {
+            picks.push(put(&mut state, P0, card, zone));
+        }
+        let components = card_def::CARD_DEFS[state.objects.get(spell).card_def as usize]
+            .alt_cost
+            .unwrap()
+            .components;
+        let (fits, crossed) = boundary(
+            &state,
+            spell,
+            |s| commit_cost_components_from_plan_v1(s, P0, spell, components, &picks, None),
+            moved(first, zone, destination),
+        );
+        assert!(picks
+            .iter()
+            .all(|&id| fits.objects.get(id).zone == destination));
+        assert_eq!(crossed.objects.get(first).zone, destination);
+        if let Some(&later) = picks.get(1) {
+            assert_eq!(crossed.objects.get(later).zone, zone);
+        }
+    }
+}
+
+#[test]
+fn ninjutsu_stops_at_the_returned_attacker_and_at_entry() {
+    let mut state = world();
+    let attacker = put(&mut state, P0, "Wild Mongrel", Zone::Battlefield);
+    state.step = Step::DeclareAttackers;
+    apply_declare_attackers(&mut state, vec![attacker]).unwrap();
+    state.step = Step::DeclareBlockers;
+    apply_declare_blockers(&mut state, Vec::new()).unwrap();
+    let shinobi = put(&mut state, P0, "Fallen Shinobi", Zone::Hand);
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
+    state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
+    begin_activation(&mut state, P0, shinobi, 0);
+    apply_choose_cost_target(&mut state, attacker).unwrap();
+    let (paid, crossed) = boundary(
+        &state,
+        shinobi,
+        finalize_activation,
+        moved(attacker, Zone::Battlefield, Zone::Hand),
+    );
+    assert!(crossed.stack.is_empty());
+    assert_eq!(paid.stack.last().unwrap().source, shinobi);
+    let (fits, crossed) = boundary(
+        &paid,
+        shinobi,
+        resolve_top_of_stack,
+        moved(shinobi, Zone::Hand, Zone::Battlefield),
+    );
+    assert!(fits.engine.combat.attackers.contains(&shinobi));
+    assert!(fits.objects.get(shinobi).tapped);
+    assert!(!crossed.engine.combat.attackers.contains(&shinobi));
+    assert!(!crossed.objects.get(shinobi).tapped);
+}
+
+#[test]
+fn deluge_life_loss_stops_before_the_life_x_receipt() {
+    let mut state = world();
+    let spell = put(&mut state, P0, "Toxic Deluge", Zone::Hand);
+    state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
+    begin_cast(&mut state, P0, spell);
+    apply_pending_cast_effect_option(&mut state, 2).unwrap();
+    let (fits, crossed) = boundary(
+        &state,
+        spell,
+        |s| finalize_cast(s, Vec::new()),
+        |event| {
+            matches!(
+                event,
+                CommittedEvent::LifeLoss {
+                    player: P0,
+                    amount: 2
+                }
+            )
+        },
+    );
+    assert!(fits.objects.get(spell).v4.finalized_cast_binding.is_some());
+    assert!(crossed
+        .objects
+        .get(spell)
+        .v4
+        .finalized_cast_binding
+        .is_none());
+    assert!(!crossed.engine.event_history.iter().any(
+        |event| matches!(event, CommittedEvent::CastLifeXPaidV1 { spell: id, .. } if *id == spell)
+    ));
+}
+
+#[test]
+fn land_entries_stop_before_spending_the_land_play() {
+    for back in [false, true] {
+        let mut state = world();
+        let land = if back {
+            put(&mut state, P0, "Sink into Stupor", Zone::Hand)
+        } else {
+            let shinobi = put(&mut state, P0, "Fallen Shinobi", Zone::Battlefield);
+            let land = put(&mut state, P1, "Island", Zone::Library);
+            let context = ctx(&state, shinobi, &[]);
+            standard_cards_v1::execute(
+                &standard(EternalOpV1::C6aV1(
+                    crate::eternal_cube_c6a_v1::C6aOpV1::FallenShinobiHitV1,
+                )),
+                &context,
+                &mut state,
+            );
+            assert_eq!(state.objects.get(land).zone, Zone::Exile);
+            land
+        };
+        let from = state.objects.get(land).zone;
+        let (fits, crossed) = boundary(
+            &state,
+            land,
+            |s| step_without_linked_aura_v1(s, Action::PlayLand(land)),
+            moved(land, from, Zone::Battlefield),
+        );
+        assert_eq!(fits.players[0].lands_played_this_turn, 1);
+        assert_eq!(crossed.players[0].lands_played_this_turn, 0);
+        if back {
+            assert!(crossed
+                .eternal_v1
+                .as_ref()
+                .and_then(|e| e.e3.as_ref())
+                .is_none_or(|e3| e3.springs_entering.is_empty()));
+            assert_eq!(fits.objects.get(land).v4.face_index, 1);
+        } else {
+            assert_eq!(fits.objects.get(land).controller, P0);
+        }
+    }
+}
+
+#[test]
+fn cauldron_mana_stops_on_tap_or_mana_before_recording_the_activation() {
+    let mut state = world();
+    let cauldron = put(&mut state, P0, "Agatha's Soul Cauldron", Zone::Battlefield);
+    let host = put(&mut state, P0, "Tolarian Terror", Zone::Battlefield);
+    let elf = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
+    issue_and_step_for_test(&mut state, Action::ActivateAbility(cauldron, 0)).unwrap();
+    let context = stack_context(
+        &mut state,
+        cauldron,
+        StackItemKind::ActivatedAbility,
+        Some(Target::Object(elf)),
+        &[],
+    );
+    standard_cards_v1::execute(
+        &StandardOpV1::ExileTargetCardWithSource,
+        &context,
+        &mut state,
+    );
+    state.objects.get_mut(host).counters.plus1_plus1 = 1;
+    let index = standard_cards_v1::cauldron_granted_abilities(&state, host)
+        .into_iter()
+        .find(|(_, card, _, _)| *card == elf)
+        .unwrap()
+        .0;
+    let green = ManaColor::G.pool_index();
+    for on_mana in [false, true] {
+        let (fits, crossed) = boundary(
+            &state,
+            host,
+            |s| step_without_linked_aura_v1(s, Action::ActivateAbility(host, index)),
+            |e| {
+                if on_mana {
+                    matches!(e, CommittedEvent::ManaAdded { player: P0, .. })
+                } else {
+                    matches!(e, CommittedEvent::Tap { object } if *object == host)
+                }
+            },
+        );
+        assert_eq!(fits.players[0].mana_pool[green], 1);
+        assert_eq!(fits.engine.mana_ability_activations, 1);
+        assert_ne!(fits.standard_v1, state.standard_v1);
+        assert_eq!(crossed.standard_v1, state.standard_v1);
+        assert!(crossed.objects.get(host).tapped);
+        assert_eq!(crossed.players[0].mana_pool[green], u8::from(on_mana));
+        assert_eq!(crossed.engine.mana_ability_activations, 0);
+        assert_eq!(crossed.engine.last_mana_ability_activator, None);
+    }
+}

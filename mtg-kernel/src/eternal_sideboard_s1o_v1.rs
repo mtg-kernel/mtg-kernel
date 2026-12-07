@@ -527,7 +527,7 @@ fn resolve_eowyn(ctx: &ExecCtx, state: &mut GameState) {
     }
     let colors = crate::engine::object_color_mask(state, target);
     event::propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Exile));
-    if state.engine.halted.is_some() {
+    if crate::step_bound_v1::crossed_v1(state).is_err() || state.engine.halted.is_some() {
         return;
     }
     let colors = crate::eternal_legacy_e9a_v1::statics::COLORS
@@ -594,7 +594,7 @@ fn resolve_hearse(ctx: &ExecCtx, state: &mut GameState) {
             .map(|&card| ProposedEvent::zone_change(card, Zone::Exile))
             .collect(),
     );
-    if state.engine.halted.is_some() {
+    if crate::step_bound_v1::crossed_v1(state).is_err() || state.engine.halted.is_some() {
         return;
     }
     let hearse = ObjectLinkV4 {
