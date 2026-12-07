@@ -7812,6 +7812,14 @@ fn check_restored_cast_receipts_v1(state: &GameState) -> Result<(), (ObjectId, S
 pub(crate) fn validate_cached_cast_receipts_v1(
     state: &mut GameState,
 ) -> Result<(), (ObjectId, String)> {
+    check_cached_cast_receipts_v1(state)?;
+    state.restored_cast_receipts_v1.0 = false;
+    Ok(())
+}
+
+/// The checks of [`validate_cached_cast_receipts_v1`] on a world that is
+/// only read, without recording that they passed.
+pub(crate) fn check_cached_cast_receipts_v1(state: &GameState) -> Result<(), (ObjectId, String)> {
     if crate::graveyard_order_v1::pending_original(state).is_some()
         || crate::linked_aura_operation_v1::has_pending(state)
     {
@@ -7820,7 +7828,7 @@ pub(crate) fn validate_cached_cast_receipts_v1(
             "a replay-owned checkpoint cannot answer a cached surface choice".into(),
         ));
     }
-    validate_restored_cast_receipts_v1(state)
+    check_restored_world_v1(state)
 }
 
 fn validate_spell_stack_source_inner(
