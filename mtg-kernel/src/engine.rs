@@ -5894,6 +5894,63 @@ pub(crate) fn authenticate_resolved_permanent_copy(
     Ok(())
 }
 
+/// The parts of [`authenticate_resolved_permanent_copy`] that read no cast
+/// receipt, for a recorded copy outside the stack whose physical parent the
+/// history shows cast with no receipt naming it (#1134). Only a copy of a
+/// permanent spell leaves the stack other than by ceasing, and it is a token
+/// (707.10f). It names a stack incarnation its parent has reached. Its first
+/// move is its entry from the stack to the battlefield, after its creation
+/// record, and as a token it never enters the battlefield again (704.5d,
+/// 111.8).
+fn validate_receipt_free_resolved_copy_v1(
+    state: &GameState,
+    object: ObjectId,
+    live: &crate::state::GameObject,
+    origin: SpellCopyOriginV4,
+    created_at: usize,
+) -> Result<(), String> {
+    let invalid = || "resolved permanent spell copy lost its exact ancestry".to_string();
+    if !live.v4.is_token {
+        return Err("a spell copy that is not a token left the stack".into());
+    }
+    if live.v4.spell_cast_origin.is_some()
+        || state
+            .stack
+            .iter()
+            .any(|item| item.kind == StackItemKind::Spell && item.source == object)
+    {
+        return Err(invalid());
+    }
+    if state
+        .objects
+        .try_get(origin.parent)
+        .is_none_or(|parent| origin.parent_stack_zone_change_count > parent.zone_change_count)
+    {
+        return Err("spell copy names a parent incarnation its parent never reached".into());
+    }
+    let mut changes = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[crate::event_history_v1::EventKindV1::ZoneChange])
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::ZoneChange {
+                object: moved,
+                from,
+                to,
+                ..
+            } if *moved == object => Some((at, *from, *to)),
+            _ => None,
+        });
+    match changes.next() {
+        Some((entry_at, Zone::Stack, Zone::Battlefield)) if created_at < entry_at => {}
+        _ => return Err("spell copy did not enter the battlefield from the stack".into()),
+    }
+    if changes.any(|(_, _, to)| to == Zone::Battlefield) {
+        return Err("a token spell copy entered the battlefield again".into());
+    }
+    Ok(())
+}
+
 /// Every resolved permanent spell copy on the battlefield (707.10f, Sage of
 /// the Skies' token) passes the check the engine applies when it is a target
 /// or an ability source. An infoset export refuses a state where one would
@@ -7731,7 +7788,9 @@ fn check_restored_cast_receipts_v1(state: &GameState) -> Result<(), (ObjectId, S
             }
             None => match spell_copy_parent_cast_v1(state, origin) {
                 Ok(None) if parent_cast_without_receipt_v1(state, object, origin, created_at) => {
-                    Ok(())
+                    validate_receipt_free_resolved_copy_v1(
+                        state, object, source, origin, created_at,
+                    )
                 }
                 Ok(_) => authenticate_resolved_permanent_copy(state, object, origin),
                 Err(error) => Err(error),
@@ -52378,6 +52437,139 @@ mod tests {
         receipt.stack_zone_change_count = 0;
         state.engine.event_history[at] = CommittedEvent::PublishedCastIdentityV1 { receipt };
         assert_restores(&state);
+    }
+
+    /// #1134: a resolved Sage of the Skies copy whose parent's receipt an
+    /// infoset export replaced with a template. The receipt-free parts of
+    /// the resolved-copy check still run: a copy outside the stack is a
+    /// token, names a parent incarnation its parent reached, first moved from
+    /// the stack to the battlefield after its creation record, and never
+    /// entered the battlefield again. Each altered save is refused, and the
+    /// genuine one restores.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn resolved_sage_copy_with_a_template_parent_receipt_keeps_its_receipt_free_checks() {
+        let mut state = ready_game_in_main1(0);
+        let (_, sage, token) = fence_sage_and_token(&mut state);
+        let (at, mut receipt) = state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .find_map(|(at, event)| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == sage => {
+                    Some((at, *receipt))
+                }
+                _ => None,
+            })
+            .unwrap();
+        receipt.spell = push_history_template(&mut state, receipt.owner);
+        receipt.origin_zone_change_count = 0;
+        receipt.stack_zone_change_count = 0;
+        state.engine.event_history[at] = CommittedEvent::PublishedCastIdentityV1 { receipt };
+        assert_eq!(
+            spell_copy_parent_cast_v1(&state, state.objects.get(token).spell_copy_origin.unwrap()),
+            Ok(None)
+        );
+        assert!(validate_restored_cast_receipts_v1(&mut serde_round_trip(&state)).is_ok());
+
+        let (created_at, _, _) = spell_copy_creation_v1(&state, token).unwrap().unwrap();
+        let entry_at = (0..state.engine.event_history.len())
+            .find(|&at| {
+                matches!(state.engine.event_history.get(at),
+                    Some(CommittedEvent::ZoneChange { object, from: Zone::Stack, to: Zone::Battlefield, .. })
+                        if *object == token)
+            })
+            .expect("the token entered from the stack");
+        assert!(created_at < entry_at);
+        let mut cases: Vec<(&str, GameState, &str)> = Vec::new();
+
+        let mut not_a_token = state.clone();
+        not_a_token.objects.get_mut(token).v4.is_token = false;
+        cases.push((
+            "a nontoken copy outside the stack",
+            not_a_token,
+            "a spell copy that is not a token left the stack",
+        ));
+
+        let mut unreached = state.clone();
+        let parent_generation = unreached.objects.get(sage).zone_change_count;
+        let mut origin = unreached.objects.get(token).spell_copy_origin.unwrap();
+        origin.parent_stack_zone_change_count = parent_generation + 1;
+        unreached.objects.get_mut(token).spell_copy_origin = Some(origin);
+        let CommittedEvent::SpellCopyCreatedV1 {
+            origin: recorded, ..
+        } = &mut unreached.engine.event_history[created_at]
+        else {
+            panic!("the creation record");
+        };
+        *recorded = origin;
+        cases.push((
+            "a parent incarnation the parent never reached",
+            unreached,
+            "spell copy names a parent incarnation its parent never reached",
+        ));
+
+        // The two records trade places; nothing else in the history moves.
+        let mut entered_first = state.clone();
+        let creation = entered_first.engine.event_history[created_at].clone();
+        let entry = entered_first.engine.event_history[entry_at].clone();
+        entered_first.engine.event_history[created_at] = entry;
+        entered_first.engine.event_history[entry_at] = creation;
+        cases.push((
+            "an entry before the creation record",
+            entered_first,
+            "spell copy did not enter the battlefield from the stack",
+        ));
+
+        let mut entered_from_hand = state.clone();
+        let CommittedEvent::ZoneChange { from, .. } =
+            &mut entered_from_hand.engine.event_history[entry_at]
+        else {
+            panic!("the entry");
+        };
+        *from = Zone::Hand;
+        cases.push((
+            "an entry from the hand",
+            entered_from_hand,
+            "spell copy did not enter the battlefield from the stack",
+        ));
+
+        let mut entered_again = state.clone();
+        for (from, to) in [
+            (Zone::Battlefield, Zone::Graveyard),
+            (Zone::Graveyard, Zone::Battlefield),
+        ] {
+            entered_again
+                .engine
+                .event_history
+                .push(CommittedEvent::ZoneChange {
+                    object: token,
+                    from,
+                    to,
+                    controller_before: PlayerId::P0,
+                })
+                .unwrap();
+        }
+        cases.push((
+            "a second entry",
+            entered_again,
+            "a token spell copy entered the battlefield again",
+        ));
+
+        let outcomes: Vec<String> = cases
+            .iter()
+            .map(|(case, altered, _)| {
+                let outcome = validate_restored_cast_receipts_v1(&mut serde_round_trip(altered));
+                format!("{case}: {outcome:?}")
+            })
+            .collect();
+        for ((_, altered, reason), outcome) in cases.iter().zip(&outcomes) {
+            assert_eq!(
+                validate_restored_cast_receipts_v1(&mut serde_round_trip(altered)),
+                Err((token, (*reason).to_string())),
+                "{outcomes:#?}\n{outcome}"
+            );
+        }
     }
 
     fn push_history_template(state: &mut GameState, owner: PlayerId) -> ObjectId {
