@@ -1910,15 +1910,15 @@ fn void_key(record: &StopRecord, update: u64) -> Result<(u64, u32), TrainingDriv
         .ok_or_else(|| invalid("void execution missing expired game"))
 }
 
+/// The expired game a void record names, and the record's checked bytes.
+type VoidExecution = ((u64, u32), Vec<u8>);
+
 /// #1161 finding 6: the execution-0 void record of `update` that an L3 replay
 /// reuses, read once. The bytes must be exactly the canonical writer's output
 /// for the record they parse as (a record that lost only its final newline
 /// still parses, but would change `void_execution_sha256` and the replay
 /// copy), and this one checked buffer is what the replay hashes and copies.
-fn void_execution(
-    root: &Path,
-    update: u64,
-) -> Result<Option<((u64, u32), Vec<u8>)>, TrainingDriverError> {
+fn void_execution(root: &Path, update: u64) -> Result<Option<VoidExecution>, TrainingDriverError> {
     let bytes = match fs::read(watchdog_path(root, update)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
