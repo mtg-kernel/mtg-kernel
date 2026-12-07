@@ -1,8 +1,8 @@
 use super::{
     as_external, check_sampled_commit, check_stop_ledger, create_directory_durably, damaged,
-    external_io, index_from_update_path, invalid, json_bytes, proof_mismatch, proof_unneeded,
-    publish_bytes, publish_fresh_bytes, published_update_indices, read_commit, read_json,
-    record_process_death, replace_bytes, run_samples_pilot_path, sha256_hex, stop_paths,
+    external_io, index_from_update_path, invalid, json_bytes, plan_recovery, proof_mismatch,
+    proof_unneeded, publish_bytes, publish_fresh_bytes, published_update_indices, read_commit,
+    read_json, record_process_death, replace_bytes, run_samples_pilot_path, sha256_hex, stop_paths,
     sync_directory, update_directories, update_name, HostLossPolicy, RunConfig, StopRecord,
     TrainingDriverError,
 };
@@ -330,6 +330,9 @@ pub(super) fn check_resume(
     for commit in &pending_commits {
         check_sampled_commit(sampled, commit)?;
     }
+    // #1161 finding 2: recovery is planned against its destinations before the
+    // receipt is published or the interrupted batch is deleted.
+    plan_recovery(config, next)?;
     if receipt_path(root, proof.entry_seq).try_exists()? {
         return Err(proof_mismatch("resume entry was already used"));
     }

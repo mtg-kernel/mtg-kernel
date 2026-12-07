@@ -2333,9 +2333,21 @@ fn write_league_snapshot(
 }
 
 fn restore_update_league_snapshot(root: &Path, update: &Path) -> Result<(), TrainingDriverError> {
+    match staged_league_snapshot(root, update)? {
+        Some((destination, bytes)) => publish_bytes(&destination, &bytes),
+        None => Ok(()),
+    }
+}
+
+/// The league mirror a batch directory's staged `league.json` restores, with
+/// its bytes, checked as the restore checks them; nothing is written.
+fn staged_league_snapshot(
+    root: &Path,
+    update: &Path,
+) -> Result<Option<(PathBuf, Vec<u8>)>, TrainingDriverError> {
     let snapshot = update.join("league.json");
     if !snapshot.try_exists()? {
-        return Ok(());
+        return Ok(None);
     }
     let bytes = fs::read(snapshot)?;
     let commit: CommitManifest = read_json(&update.join("commit.json"))?;
@@ -2354,7 +2366,102 @@ fn restore_update_league_snapshot(root: &Path, update: &Path) -> Result<(), Trai
         ));
     }
     let entry = league_entry(root, &checkpoint)?;
-    publish_bytes(&root.join(entry.path), &bytes)
+    Ok(Some((root.join(entry.path), bytes)))
+}
+
+/// The league snapshot `bytes` of `entry`, checked as a run loads it before a
+/// batch: strict, valid, and matching the entry's pin and head counts and the
+/// run's parameter layout.
+fn league_snapshot_for(
+    entry: &LeagueEntry,
+    layout: &str,
+    bytes: &[u8],
+) -> Result<Checkpoint, TrainingDriverError> {
+    let checkpoint: Checkpoint = m5::strict_from_slice(bytes).map_err(as_damage)?;
+    checkpoint.validate()?;
+    if checkpoint.state_sha256 != entry.pin
+        || checkpoint.parameter_layout_sha256 != layout
+        || checkpoint.head_updates != entry.head_updates
+    {
+        return Err(invalid("league snapshot differs from its pin"));
+    }
+    Ok(checkpoint)
+}
+
+/// #1161 finding 2: recovery planned read-only against the destinations it
+/// writes and the state a resumed run reads first, so a resume that would fail
+/// there is refused before its receipt is published or any pending state is
+/// deleted, and the same entry can be retried once the store is repaired:
+/// - every league mirror recovery restores is absent or holds exactly its
+///   committed snapshot;
+/// - every league snapshot the head checkpoint names (the active snapshots a
+///   batch loads) exists, or recovery restores it, and matches its pin;
+/// - under L3, the void watchdog record of the batch to replay is canonical.
+fn plan_recovery(config: &RunConfig, next: u64) -> Result<(), TrainingDriverError> {
+    let root = &config.root;
+    let host = config.runtime_host.as_deref();
+    // The batch directories recovery keeps or publishes, by batch number. A
+    // published copy wins: recovery removes a pending copy whose commit equals
+    // it, and check_resume has already refused one whose commit differs.
+    let mut batches = BTreeMap::new();
+    for path in update_directories(&root.join("updates"))? {
+        batches.insert(index_from_update_path(&path)?, path);
+    }
+    for path in update_directories(&root.join("pending"))? {
+        let batch = index_from_update_path(&path)?;
+        if !batches.contains_key(&batch) && read_commit(&path, batch, false, host)?.is_some() {
+            batches.insert(batch, path);
+        }
+    }
+    let mut staged = BTreeMap::new();
+    for directory in batches.values() {
+        if let Some((destination, bytes)) = staged_league_snapshot(root, directory)? {
+            match fs::read(&destination) {
+                Ok(existing) if existing != bytes => {
+                    return Err(damaged(
+                        "a league mirror differs from its committed snapshot",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            staged.insert(destination, bytes);
+        }
+    }
+    let head = match batches.values().next_back() {
+        Some(directory) => directory.join("checkpoint.json"),
+        None => root.join("initial").join("checkpoint.json"),
+    };
+    let head = match fs::read(&head) {
+        Ok(bytes) => Some(m5::strict_from_slice::<Checkpoint>(&bytes).map_err(as_damage)?),
+        // A builder that never wrote its initial checkpoint writes it at open.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    // A head or active snapshot that fails these checks is store damage.
+    if let Some(head) = head {
+        head.validate().map_err(as_damage)?;
+        for entry in &head.league {
+            let path = root.join(&entry.path);
+            let bytes = match staged.get(&path) {
+                Some(bytes) => bytes.clone(),
+                None => match fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(damaged("an active league snapshot is missing"));
+                    }
+                    Err(error) => return Err(error.into()),
+                },
+            };
+            league_snapshot_for(entry, &config.metadata.parameter_layout_sha256, &bytes)
+                .map_err(as_damage)?;
+        }
+    }
+    if config.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch {
+        void_execution(root, next)?;
+    }
+    Ok(())
 }
 
 pub fn prune_checkpoint(path: &Path) -> Result<(), TrainingDriverError> {
@@ -3863,15 +3970,11 @@ impl TrainingDriver {
             if self.snapshots.contains_key(&entry.pin) {
                 continue;
             }
-            let checkpoint: Checkpoint = read_json(&self.config.root.join(&entry.path))?;
-            checkpoint.validate()?;
-            if checkpoint.state_sha256 != entry.pin
-                || checkpoint.parameter_layout_sha256
-                    != self.config.metadata.parameter_layout_sha256
-                || checkpoint.head_updates != entry.head_updates
-            {
-                return Err(invalid("league snapshot differs from its pin"));
-            }
+            let checkpoint = league_snapshot_for(
+                entry,
+                &self.config.metadata.parameter_layout_sha256,
+                &fs::read(self.config.root.join(&entry.path))?,
+            )?;
             let (model, _) = checkpoint
                 .model
                 .restore(self.model.model.as_ref().clone(), checkpoint.head_updates)
