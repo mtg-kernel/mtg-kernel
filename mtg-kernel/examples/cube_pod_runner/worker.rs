@@ -9,11 +9,12 @@ use mtg_kernel::cube_worker_liveness_v1::{
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::Fallible;
@@ -68,26 +69,37 @@ impl Reply {
     }
 }
 
-fn worker_loop(progress_path: &Path, interval: Duration, typed: bool) -> Fallible<()> {
-    let pilot: &dyn GamePilot = if typed {
-        &TypedUniformPilot
-    } else {
-        &UniformPilot
-    };
+/// The worker side's request lines. The supervisor owns the other end of
+/// stdin: its exit must also stop a child whose game driver is stuck in an
+/// engine call, so end of input exits this process. A failed thread spawn is
+/// an error, not a panic.
+pub(super) fn stdin_lines() -> Fallible<Receiver<io::Result<String>>> {
     let (input, requests) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        for line in io::stdin().lock().lines() {
-            if input.send(line).is_err() {
-                return;
+    std::thread::Builder::new()
+        .name("attempt-worker-stdin".to_owned())
+        .spawn(move || {
+            for line in io::stdin().lock().lines() {
+                if input.send(line).is_err() {
+                    return;
+                }
             }
-        }
-        // The supervisor owns the other end of stdin. Its exit must also
-        // stop a child whose game driver is stuck in an engine call.
-        std::process::exit(0);
-    });
+            std::process::exit(0);
+        })
+        .map_err(|error| format!("starting the worker's input thread failed: {error}"))?;
+    Ok(requests)
+}
+
+/// Plays each attempt request in `requests` with `pilot`, answering with one
+/// JSON reply line on `output`, and keeps the heartbeat file live.
+pub(super) fn serve(
+    progress_path: &Path,
+    interval: Duration,
+    pilot: &dyn GamePilot,
+    requests: Receiver<io::Result<String>>,
+    output: &mut dyn Write,
+) -> Fallible<()> {
     let progress = WorkerProgress::new(0);
     with_heartbeat(progress_path, &progress, interval, || {
-        let mut stdout = io::stdout().lock();
         for line in requests {
             let line = line.map_err(|error| error.to_string())?;
             let request: Request =
@@ -117,34 +129,142 @@ fn worker_loop(progress_path: &Path, interval: Duration, typed: bool) -> Fallibl
                 last_acting_seat: outcome.last_acting_seat,
                 pilot_sample: outcome.pilot_sample,
             };
-            serde_json::to_writer(&mut stdout, &reply).map_err(|error| error.to_string())?;
-            writeln!(stdout).map_err(|error| error.to_string())?;
-            stdout.flush().map_err(|error| error.to_string())?;
+            write_line(output, &reply)?;
         }
         Ok(())
     })
 }
 
-pub(super) fn run_worker(path: PathBuf, interval: Duration, typed: bool) -> Fallible<()> {
+/// Writes one JSON line and flushes it.
+pub(super) fn write_line(output: &mut dyn Write, value: &impl Serialize) -> Fallible<()> {
+    let mut line = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    line.push(b'\n');
+    output
+        .write_all(&line)
+        .and_then(|()| output.flush())
+        .map_err(|error| error.to_string())
+}
+
+/// Runs a worker body on a thread with the engine's stack.
+pub(super) fn on_worker_stack(
+    body: impl FnOnce() -> Fallible<()> + Send + 'static,
+) -> Fallible<()> {
     std::thread::Builder::new()
         .stack_size(STACK_BYTES)
-        .spawn(move || worker_loop(&path, interval, typed))
+        .spawn(body)
         .map_err(|error| error.to_string())?
         .join()
         .map_err(|_| "attempt worker panicked".to_owned())?
 }
 
-struct AttemptWorker {
-    child: Child,
-    input: ChildStdin,
-    replies: Receiver<Fallible<Reply>>,
+pub(super) fn run_worker(path: PathBuf, interval: Duration, typed: bool) -> Fallible<()> {
+    on_worker_stack(move || {
+        let pilot: &dyn GamePilot = if typed {
+            &TypedUniformPilot
+        } else {
+            &UniformPilot
+        };
+        serve(
+            &path,
+            interval,
+            pilot,
+            stdin_lines()?,
+            &mut io::stdout().lock(),
+        )
+    })
+}
+
+/// Forwards each newline-terminated line of a worker's output, without its
+/// terminator. Lines are read as bytes and checked for their terminator before
+/// they are decoded. Output that ends partway through a line, inside a UTF-8
+/// character included, means the worker died mid-reply: that fragment is never
+/// passed on, even when it parses, but as end of output. A failed read is end
+/// of output too. The supervisor classifies either, and an undecodable line,
+/// by whether the worker exits (`worker_failed_by`). The reader stops at its
+/// first error. It runs on its own thread, which the supervisor never joins:
+/// a read that a descendant's copy of the output keeps blocked is abandoned.
+fn forward_frames(output: impl io::Read, send: Sender<io::Result<String>>) {
+    let mut reader = BufReader::new(output);
+    loop {
+        let mut line = Vec::new();
+        let frame = match reader.read_until(b'\n', &mut line) {
+            Ok(0) => return,
+            Ok(_) if line.last() != Some(&b'\n') => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the attempt worker's output ended partway through a reply",
+            )),
+            Ok(_) => {
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                String::from_utf8(line).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the attempt worker wrote a line that is not UTF-8",
+                    )
+                })
+            }
+            Err(error) => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("reading the attempt worker's output failed: {error}"),
+            )),
+        };
+        let failed = frame.is_err();
+        if send.send(frame).is_err() || failed {
+            return;
+        }
+    }
+}
+
+/// Writes each queued line to a worker's input and reports each result, in
+/// order. It runs on its own thread, which the supervisor never joins: a write
+/// that never completes (the worker, or a descendant holding a copy of its
+/// input, never reads) is abandoned at its deadline, and the thread ends when
+/// the pipe does. It stops at its first error.
+fn forward_lines(mut input: impl Write, lines: Receiver<Vec<u8>>, written: Sender<io::Result<()>>) {
+    for line in lines {
+        let result = input.write_all(&line).and_then(|()| input.flush());
+        let failed = result.is_err();
+        if written.send(result).is_err() || failed {
+            return;
+        }
+    }
+}
+
+/// A supervised attempt subprocess and its line protocol. Its input and its
+/// output each have a thread of their own, and the supervisor waits only on
+/// their channels, always with a deadline, so no blocked pipe can hold it.
+pub(super) struct AttemptWorker {
+    /// The worker's process; the destructor hands it to the sweeper.
+    child: Option<Child>,
+    /// Lines for the writer thread (`forward_lines`), which owns the input.
+    lines: Sender<Vec<u8>>,
+    /// The writer thread's result for each line.
+    written: Receiver<io::Result<()>>,
+    /// Newline-terminated reply lines (`forward_frames`); the reader stops at
+    /// the first read error or unterminated line.
+    pub(super) replies: Receiver<io::Result<String>>,
     directory: PathBuf,
     next_id: u64,
-    typed: bool,
+    /// Set once the process is retired, so the destructor does not kill it
+    /// again.
+    retired: bool,
+    /// Where the destructor sends the process to reap and the directory to
+    /// remove: the detached sweeper's queue (`run_sweeper`).
+    sweep: Sender<Leftover>,
 }
 
 impl AttemptWorker {
-    fn launch(limit: Duration, mut command: Command, typed: bool) -> io::Result<Self> {
+    pub(super) fn launch(limit: Duration, mut command: Command, flag: &str) -> io::Result<Self> {
+        // No worker starts without a running sweeper, and its root is created
+        // only after the sweeper has started (Astra on 3b759696a).
+        let sweep = sweeper().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("starting the attempt worker sweeper failed: {error}"),
+            )
+        })?;
         let directory = loop {
             let index = NEXT_WORKER.fetch_add(1, Ordering::Relaxed);
             let candidate =
@@ -157,7 +277,7 @@ impl AttemptWorker {
         };
         let interval = (limit / 4).clamp(Duration::from_millis(1), HEARTBEAT_INTERVAL);
         command
-            .arg(if typed { TYPED_FLAG } else { FLAG })
+            .arg(flag)
             .arg(directory.join("progress"))
             .arg(interval.as_millis().to_string())
             .stdin(Stdio::piped())
@@ -168,34 +288,107 @@ impl AttemptWorker {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
+        // Launch runs inside a startup or game deadline, so a failed launch
+        // leaves its directory, and any process to reap, to the sweeper (lead
+        // rulings, 12-06 14:55Z and 15:06Z).
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                let _ = std::fs::remove_dir(&directory);
+                sweep_later(
+                    &sweep,
+                    Leftover {
+                        child: None,
+                        directory,
+                    },
+                );
                 return Err(error);
             }
         };
         let input = child.stdin.take().expect("piped attempt input");
         let output = child.stdout.take().expect("piped attempt output");
         let (send, replies) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(output).lines() {
-                let reply = line.map_err(|error| error.to_string()).and_then(|line| {
-                    serde_json::from_str(&line).map_err(|error| error.to_string())
-                });
-                if send.send(reply).is_err() {
-                    break;
-                }
-            }
-        });
+        let (lines, queued) = mpsc::channel();
+        let (done, written) = mpsc::channel();
+        // A failed thread spawn is a typed launch failure, not a panic.
+        let started = std::thread::Builder::new()
+            .name("attempt-worker-output".to_owned())
+            .spawn(move || forward_frames(output, send))
+            .and_then(|_| {
+                std::thread::Builder::new()
+                    .name("attempt-worker-input".to_owned())
+                    .spawn(move || forward_lines(input, queued, done))
+            });
+        if let Err(error) = started {
+            let retired = retire_process(&mut child);
+            sweep_later(
+                &sweep,
+                Leftover {
+                    child: Some(child),
+                    directory,
+                },
+            );
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "starting the attempt worker's pipe threads failed: {error}; {}",
+                    retired.describe()
+                ),
+            ));
+        }
         Ok(Self {
-            child,
-            input,
+            child: Some(child),
+            lines,
+            written,
             replies,
             directory,
             next_id: 0,
-            typed,
+            retired: false,
+            sweep,
         })
+    }
+
+    /// The worker's process, which it keeps until it is dropped.
+    fn process(&mut self) -> &mut Child {
+        self.child
+            .as_mut()
+            .expect("a worker keeps its process until it is dropped")
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.child.as_ref().map_or(0, Child::id)
+    }
+
+    /// Sends one JSON line and waits, until `deadline` at most, for the writer
+    /// thread to have written it ([`receive_by`]: an acknowledgement received
+    /// at or after the deadline is a timeout). A write still blocked then is
+    /// abandoned with its thread, and the caller retires the worker.
+    pub(super) fn send_by(&mut self, value: &impl Serialize, deadline: Instant) -> io::Result<()> {
+        let mut line = serde_json::to_vec(value)?;
+        line.push(b'\n');
+        let stopped = || {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the attempt worker's input writer has stopped",
+            )
+        };
+        self.lines.send(line).map_err(|_| stopped())?;
+        match receive_by(&self.written, deadline) {
+            Ok(written) => written,
+            Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the attempt worker did not take its input line by its deadline",
+            )),
+            Err(RecvTimeoutError::Disconnected) => Err(stopped()),
+        }
+    }
+
+    /// Retires the process: an exit observed first is kept, and a live process
+    /// is killed. It never waits: the destructor hands the killed process to
+    /// the sweeper to reap (lead ruling, 12-06 15:06Z). A failed kill is
+    /// typed.
+    pub(super) fn retire(&mut self) -> Retired {
+        self.retired = true;
+        retire_process(self.process())
     }
 
     fn play(
@@ -207,64 +400,76 @@ impl AttemptWorker {
     ) -> io::Result<AttemptOutcome> {
         let id = self.next_id;
         self.next_id += 1;
-        let request = Request {
-            id,
-            cards: spec.decks.map(|deck| deck.card_ids()),
-            seats: spec.seats,
-            episode: spec.episode,
-            env_seed: spec.env_seed,
-            action_seed: spec.action_seed,
-            caps: *caps,
-            sample_pilot_path,
-        };
-        serde_json::to_writer(&mut self.input, &request)?;
-        writeln!(self.input)?;
-        self.input.flush()?;
+        // A worker that does not take its request within one watchdog period
+        // fails the attempt (`worker_failed_by`).
+        self.send_by(
+            &Request {
+                id,
+                cards: spec.decks.map(|deck| deck.card_ids()),
+                seats: spec.seats,
+                episode: spec.episode,
+                env_seed: spec.env_seed,
+                action_seed: spec.action_seed,
+                caps: *caps,
+                sample_pilot_path,
+            },
+            Instant::now() + limit,
+        )?;
         let counter = game_decision_counter();
         let mut last_count = 0;
         let mut seen_at = Instant::now();
         let live = self.directory.join("progress.live");
-        loop {
-            match self.replies.recv_timeout(POLL.min(limit / 4)) {
-                Ok(reply) => {
-                    let reply = reply.map_err(io::Error::other)?;
-                    if reply.id != id {
-                        return Err(io::Error::other(format!(
-                            "unexpected attempt worker reply id {}",
-                            reply.id
-                        )));
-                    }
-                    counter.store(reply.decisions, Ordering::Relaxed);
-                    return Ok(reply.into_outcome());
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "attempt process closed its output",
-                    ))
-                }
-                Err(RecvTimeoutError::Timeout) => {}
+        let accept = |line: io::Result<String>| -> io::Result<AttemptOutcome> {
+            let reply: Reply = serde_json::from_str(&line?).map_err(io::Error::other)?;
+            if reply.id != id {
+                return Err(io::Error::other(format!(
+                    "unexpected attempt worker reply id {}",
+                    reply.id
+                )));
             }
-            let count = std::fs::read_to_string(&live)
-                .ok()
-                .and_then(|sample| {
-                    let (attempt, count) = sample.split_once(' ')?;
-                    (attempt.parse::<u64>().ok()? == id).then(|| count.parse::<u64>().ok())?
-                })
-                .unwrap_or(last_count);
-            let Some(next_seen_at) =
-                check_watchdog(&last_count, &count, seen_at, Instant::now(), limit)
-            else {
-                return Ok(AttemptOutcome {
-                    decisions: last_count,
-                    physical_decisions: None,
-                    policy_steps: None,
-                    end: watchdog_game_end(),
-                    last_action_source: None,
-                    first_player_seat: None,
-                    last_acting_seat: None,
-                    pilot_sample: None,
-                });
+            counter.store(reply.decisions, Ordering::Relaxed);
+            Ok(reply.into_outcome())
+        };
+        let stalled = |decisions| AttemptOutcome {
+            decisions,
+            physical_decisions: None,
+            policy_steps: None,
+            end: watchdog_game_end(),
+            last_action_source: None,
+            first_player_seat: None,
+            last_acting_seat: None,
+            pilot_sample: None,
+        };
+        loop {
+            // The watchdog's deadline is one period after the last progress
+            // seen. Each reply wait is clamped to the time left, and none
+            // starts once it has passed (lead ruling, 12-06 14:37Z). A reply
+            // received at or after the deadline is never success: it is the
+            // watchdog's expiry, which `play_on_worker` classifies like any
+            // other (lead ruling, 12-06 14:55Z).
+            let deadline = seen_at + limit;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if !left.is_zero() {
+                match self.replies.recv_timeout(POLL.min(limit / 4).min(left)) {
+                    Ok(line) if Instant::now() < deadline => return accept(line),
+                    Ok(_) => return Ok(stalled(last_count)),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "attempt process closed its output",
+                        ))
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+            let Some((count, next_seen_at)) = renew(
+                last_count,
+                read_progress(&live, id),
+                seen_at,
+                Instant::now(),
+                limit,
+            ) else {
+                return Ok(stalled(last_count));
             };
             seen_at = next_seen_at;
             last_count = count;
@@ -274,15 +479,501 @@ impl AttemptWorker {
 }
 
 impl Drop for AttemptWorker {
+    /// No I/O and no wait (lead rulings, 12-06 14:37Z and 15:06Z). A worker
+    /// nobody retired, such as an idle one at thread exit or a cached one of
+    /// another binding, gets a silent best-effort kill. Its process, to reap,
+    /// and its directory, to remove, go to the detached sweeper, so a drop
+    /// inside a startup or game deadline does no cleanup there. Failures are
+    /// typed only on the explicit retire paths.
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.directory);
+        let mut child = self.child.take();
+        if let Some(child) = child.as_mut().filter(|_| !self.retired) {
+            let _ = retire_process(child);
+        }
+        let directory = std::mem::take(&mut self.directory);
+        sweep_later(&self.sweep, Leftover { child, directory });
     }
 }
 
+/// The watchdog's check of a heartbeat `sample` at `now`. Only a count above
+/// `last_count` renews it, so a count that falls back or repeats is no
+/// progress (lead ruling, 12-06 14:55Z). Gives the count and the time of the
+/// last renewal, or `None` once one period has passed since `seen_at`
+/// without one.
+fn renew(
+    last_count: u64,
+    sample: Option<u64>,
+    seen_at: Instant,
+    now: Instant,
+    limit: Duration,
+) -> Option<(u64, Instant)> {
+    let count = sample
+        .filter(|count| *count > last_count)
+        .unwrap_or(last_count);
+    check_watchdog(&last_count, &count, seen_at, now, limit).map(|seen_at| (count, seen_at))
+}
+
+/// Receives from `receiver` until `deadline`. A message counts only if it was
+/// received before the deadline: one received at or after it, even one that
+/// was already queued, is a timeout, never success (lead ruling, 12-06
+/// 14:55Z). The caller routes a timeout through exit classification
+/// (`worker_failed_by`).
+pub(super) fn receive_by<T>(
+    receiver: &Receiver<T>,
+    deadline: Instant,
+) -> Result<T, RecvTimeoutError> {
+    match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(_) if Instant::now() >= deadline => Err(RecvTimeoutError::Timeout),
+        received => received,
+    }
+}
+
+/// What a dropped worker or a failed launch leaves for the sweeper: its
+/// process to reap, if one was started (already killed unless it had
+/// exited), and its directory to remove.
+struct Leftover {
+    child: Option<Child>,
+    directory: PathBuf,
+}
+
+/// The detached sweeper's queue (`run_sweeper`). It reaps the processes and
+/// removes the directories of dropped workers and failed launches, so no
+/// cleanup, reaping included, runs inside a startup or game deadline (lead
+/// rulings, 12-06 14:55Z and 15:06Z). The first launch starts it. A start
+/// that fails is not cached: that launch fails, and the next one tries again
+/// (Astra on 3b759696a).
+static SWEEPER: Mutex<Option<Sender<Leftover>>> = Mutex::new(None);
+
+/// How long after a try the sweeper retries a leftover it could not finish (a
+/// killed process still exiting, or a file it still holds), and how long it
+/// keeps trying to remove a directory. A process is kept until its exit is
+/// confirmed, however long that takes.
+const SWEEP_RETRY: Duration = Duration::from_secs(1);
+const SWEEP_PATIENCE: Duration = Duration::from_secs(300);
+
+/// The sweeper's queue, starting the sweeper if it is not running.
+fn sweeper() -> io::Result<Sender<Leftover>> {
+    let mut running = SWEEPER.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(queue) = running.as_ref() {
+        return Ok(queue.clone());
+    }
+    let (queue, leftovers) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("attempt-worker-sweeper".to_owned())
+        .spawn(move || run_sweeper(leftovers))?;
+    *running = Some(queue.clone());
+    Ok(queue)
+}
+
+/// Queues `leftover` for the sweeper; no I/O and no wait.
+fn sweep_later(sweep: &Sender<Leftover>, leftover: Leftover) {
+    let _ = sweep.send(leftover);
+}
+
+/// A queued leftover and its schedule.
+struct Pending {
+    leftover: Leftover,
+    queued_at: Instant,
+    /// When it is next tried. Each leftover keeps its own schedule, so a
+    /// burst of new arrivals never counts as tries of the others.
+    due: Instant,
+}
+
+/// The sweeper thread. It tries each queued leftover when it arrives and
+/// then every `SWEEP_RETRY` until it is finished, and blocks only while
+/// nothing is pending.
+fn run_sweeper(leftovers: Receiver<Leftover>) {
+    let mut pending: Vec<Pending> = Vec::new();
+    loop {
+        let next = match pending.iter().map(|item| item.due).min() {
+            None => leftovers.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(due) => leftovers.recv_timeout(due.saturating_duration_since(Instant::now())),
+        };
+        let now = Instant::now();
+        match next {
+            Ok(leftover) => pending.push(Pending {
+                leftover,
+                queued_at: now,
+                due: now,
+            }),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        sweep_due(&mut pending, now);
+    }
+}
+
+/// Tries each leftover that is due at `now` and reschedules any it could not
+/// finish, `SWEEP_RETRY` later. A leftover that is not yet due is left alone.
+/// A process is never given up before its exit is confirmed. A directory that
+/// still cannot be removed `SWEEP_PATIENCE` after it was queued is given up.
+fn sweep_due(pending: &mut Vec<Pending>, now: Instant) {
+    pending.retain_mut(|item| {
+        if item.due > now {
+            return true;
+        }
+        if sweep_one(&mut item.leftover) {
+            return false;
+        }
+        if item.leftover.child.is_none() && now >= item.queued_at + SWEEP_PATIENCE {
+            return false;
+        }
+        item.due = now + SWEEP_RETRY;
+        true
+    });
+}
+
+/// Reaps the leftover's process, then removes its directory: true once both
+/// are done. The process handle is kept until its exit is confirmed: a
+/// process still running, or one whose status cannot be read, is tried
+/// again. The directory is done once it is removed or confirmed missing; a
+/// removal or an inspection that fails otherwise is tried again. Removal
+/// deletes entries without reading or writing any of them, so a FIFO among
+/// them cannot block it, and it never follows a symlink.
+fn sweep_one(leftover: &mut Leftover) -> bool {
+    if let Some(child) = leftover.child.as_mut() {
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            return false;
+        }
+        leftover.child = None;
+    }
+    let missing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    match std::fs::remove_dir_all(&leftover.directory) {
+        Ok(()) => true,
+        Err(error) if missing(&error) => true,
+        Err(_) => matches!(
+            std::fs::symlink_metadata(&leftover.directory),
+            Err(error) if missing(&error)
+        ),
+    }
+}
+
+/// The largest heartbeat file read, in bytes. The longest valid sample, two
+/// 20-digit counts and a space, is 41 bytes.
+const HEARTBEAT_BYTES: usize = 64;
+
+/// `O_NONBLOCK` where its value is known without a libc binding; elsewhere
+/// the regular-file checks in [`read_progress`] are the guard.
+#[cfg(unix)]
+const O_NONBLOCK: Option<i32> = if cfg!(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)) {
+    Some(0o4000)
+} else if cfg!(target_os = "macos") {
+    Some(0x0004)
+} else {
+    None
+};
+
+/// The decision count in a worker's heartbeat file for attempt `id`, if it
+/// holds one. The supervisor never blocks on this file (lead ruling, 12-06
+/// 14:37Z): anything but a regular file (a FIFO, a device, a directory, a
+/// symlink) is refused before it is opened. The open is non-blocking where
+/// the platform allows, and the opened file must still be a regular file. The
+/// content must parse exactly ([`parse_heartbeat`]). A refused or unreadable
+/// file counts as no progress, so the game's watchdog still bounds it.
+fn read_progress(path: &Path, id: u64) -> Option<u64> {
+    if !std::fs::symlink_metadata(path).ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    if let Some(flag) = O_NONBLOCK {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(flag);
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    // One byte past the limit shows a longer file, which is refused.
+    let mut sample = Vec::new();
+    file.take(HEARTBEAT_BYTES as u64 + 1)
+        .read_to_end(&mut sample)
+        .ok()?;
+    parse_heartbeat(&sample, id)
+}
+
+/// The count in a heartbeat sample for attempt `id`. The whole sample must
+/// read exactly "<attempt> <count>" in decimal digits, as `with_heartbeat`
+/// writes it, within [`HEARTBEAT_BYTES`]. A valid prefix followed by more
+/// bytes is refused (lead ruling, 12-06 14:55Z).
+fn parse_heartbeat(sample: &[u8], id: u64) -> Option<u64> {
+    if sample.len() > HEARTBEAT_BYTES {
+        return None;
+    }
+    let (attempt, count) = std::str::from_utf8(sample).ok()?.split_once(' ')?;
+    let digits = |field: &str| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits(attempt) || !digits(count) {
+        return None;
+    }
+    (attempt.parse::<u64>().ok()? == id).then(|| count.parse::<u64>().ok())?
+}
+
+/// Plays one attempt on the calling thread's worker in `slot`, launching one
+/// first; a failed launch is an I/O failure. See [`play_on_worker`].
+pub(super) fn play_in_slot(
+    slot: &mut Option<AttemptWorker>,
+    launch: impl FnOnce() -> io::Result<AttemptWorker>,
+    spec: &AttemptSpec<'_>,
+    caps: &GameCaps,
+    limit: Duration,
+    sample_pilot_path: bool,
+) -> AttemptOutcome {
+    if slot.is_none() {
+        match launch() {
+            Ok(worker) => *slot = Some(worker),
+            Err(error) => {
+                return worker_failure(
+                    mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
+                    error.to_string(),
+                )
+            }
+        }
+    }
+    play_on_worker(slot, spec, caps, limit, sample_pilot_path)
+}
+
+/// Plays one attempt on the started worker in `slot`. A watchdog end or any
+/// worker failure retires the worker. A failure is typed by
+/// [`worker_failed_by`], which waits at most `EXIT_GRACE` (or the watchdog
+/// period, if shorter) for the worker to exit. A watchdog end stands only
+/// when its worker is killed: an exit observed first is a process death, and
+/// a failed kill is worker I/O. No path waits after a kill; the sweeper reaps.
+pub(super) fn play_on_worker(
+    slot: &mut Option<AttemptWorker>,
+    spec: &AttemptSpec<'_>,
+    caps: &GameCaps,
+    limit: Duration,
+    sample_pilot_path: bool,
+) -> AttemptOutcome {
+    let result =
+        slot.as_mut()
+            .expect("started attempt worker")
+            .play(spec, caps, limit, sample_pilot_path);
+    match result {
+        Ok(outcome) if mtg_kernel::cube_pod_runner_v1::is_watchdog_end(&outcome.end) => {
+            let mut worker = slot.take().expect("started attempt worker");
+            let pid = worker.pid();
+            match worker.retire() {
+                Retired::Killed => outcome,
+                Retired::Exited(status) => {
+                    process_death(pid, status, "it exited while its game was stalled")
+                }
+                retired => worker_failure(
+                    mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
+                    format!("pid {pid}: its game stalled; {}", retired.describe()),
+                ),
+            }
+        }
+        Ok(outcome) => outcome,
+        Err(error) => worker_failed_by(
+            slot.take().expect("started attempt worker"),
+            error,
+            Instant::now() + limit.min(EXIT_GRACE),
+        ),
+    }
+}
+
+/// How long a worker whose output has ended may take to exit in a game.
+const EXIT_GRACE: Duration = Duration::from_secs(30);
+const EXIT_POLL: Duration = Duration::from_millis(20);
+
+/// The typed failure of a worker whose protocol failed with `error`. It takes
+/// at most until `deadline`, and never waits after its kill:
+/// - an exit observed before any kill is a process death, with its status;
+/// - after end of output (a reply cut off mid-line or mid-character, or a
+///   failed read), a broken pipe or an undecodable line, the worker has until
+///   `deadline` to exit, since the end can arrive just before the exit can be
+///   observed. This wait is the exit classification itself, bounded by the
+///   same deadline;
+/// - any other worker, and one still alive at `deadline`, is killed, an I/O
+///   failure that names a kill that failed. The sweeper reaps it once the
+///   worker is dropped.
+pub(super) fn worker_failed_by(
+    mut worker: AttemptWorker,
+    error: io::Error,
+    deadline: Instant,
+) -> AttemptOutcome {
+    let pid = worker.pid();
+    let ended = matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::InvalidData
+    );
+    let exited = if ended {
+        wait_until(worker.process(), deadline).ok().flatten()
+    } else {
+        None
+    };
+    if let Some(status) = exited {
+        worker.retired = true;
+        return process_death(pid, status, &error);
+    }
+    match worker.retire() {
+        Retired::Exited(status) => process_death(pid, status, &error),
+        retired => {
+            let late = if ended {
+                "it did not exit by its deadline; "
+            } else {
+                ""
+            };
+            worker_failure(
+                mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
+                format!("pid {pid}: {error}; {late}{}", retired.describe()),
+            )
+        }
+    }
+}
+
+fn process_death(pid: u32, status: ExitStatus, cause: impl std::fmt::Display) -> AttemptOutcome {
+    worker_failure(
+        mtg_kernel::cube_pod_runner_v1::ATTEMPT_PROCESS_DEATH,
+        format!("pid {pid}, {status}, {cause}"),
+    )
+}
+
+/// The process calls retirement makes. Tests stand in a process whose kill
+/// fails or that never exits, which no real child can be made to be.
+trait WorkerProcess {
+    fn kill(&mut self) -> io::Result<()>;
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
+}
+
+impl WorkerProcess for Child {
+    fn kill(&mut self) -> io::Result<()> {
+        Child::kill(self)
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        Child::try_wait(self)
+    }
+}
+
+/// How retiring a worker process ended.
+#[derive(Debug)]
+pub(super) enum Retired {
+    /// It had already exited: its status was observed before any kill.
+    Exited(ExitStatus),
+    /// It was killed; the sweeper reaps it.
+    Killed,
+    /// The kill failed.
+    KillFailed(io::Error),
+}
+
+impl Retired {
+    pub(super) fn describe(&self) -> String {
+        match self {
+            Retired::Exited(status) => format!("it had exited ({status})"),
+            Retired::Killed => "it was killed".to_owned(),
+            Retired::KillFailed(error) => format!("killing it failed: {error}"),
+        }
+    }
+}
+
+/// One look for an exit, then a kill. It never waits: reaping a killed
+/// process is the sweeper's (lead ruling, 12-06 15:06Z), and a failed kill
+/// is returned at once.
+fn retire_process(process: &mut impl WorkerProcess) -> Retired {
+    if let Ok(Some(status)) = process.try_wait() {
+        return Retired::Exited(status);
+    }
+    match process.kill() {
+        Ok(()) => Retired::Killed,
+        Err(error) => Retired::KillFailed(error),
+    }
+}
+
+/// Polls `process` until it exits or `deadline` passes. Each sleep is clamped
+/// to the time left, so the last look is at the deadline, never a poll
+/// interval past it.
+fn wait_until(
+    process: &mut impl WorkerProcess,
+    deadline: Instant,
+) -> io::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = process.try_wait()? {
+            return Ok(Some(status));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(EXIT_POLL.min(left));
+    }
+}
+
+/// Tests: the scheduling allowance on top of a supervision deadline when a
+/// test asserts it, launch included. No path waits after its kill, so the
+/// deadline itself is the bound.
+#[cfg(test)]
+pub(super) const BOUND_SLACK: Duration = Duration::from_secs(2);
+
+/// Tests: whether process `pid` is gone within `limit`. A killed worker exits
+/// on its own time, since no path waits for it.
+#[cfg(test)]
+pub(super) fn gone_within(pid: u32, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    while process_alive(pid) {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// Tests: whether process `pid` still exists.
+#[cfg(test)]
+pub(super) fn process_alive(pid: u32) -> bool {
+    if cfg!(windows) {
+        let listing = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .expect("tasklist runs");
+        String::from_utf8_lossy(&listing.stdout)
+            .split_whitespace()
+            .any(|token| token == pid.to_string())
+    } else {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+}
+
+/// Tests: the worker pid a supervision failure message names (`pid <n>`).
+#[cfg(test)]
+pub(super) fn failure_pid(message: &str) -> u32 {
+    message
+        .split_once("pid ")
+        .and_then(|(_, rest)| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("no pid in {message:?}"))
+}
+
+/// Tests: the exit code a process-death message reports, even inside a longer
+/// error. The death reads "pid {pid}, {status}, {cause}", and the status field
+/// reads "exit code: N" on Windows and "exit status: N" on Unix, so a code is
+/// never confused with digits of the pid.
+#[cfg(test)]
+pub(super) fn failure_exit_code(message: &str) -> Option<i64> {
+    let (_, death) = message.split_once("pid ")?;
+    let status = death.split(", ").nth(1)?;
+    let code = status
+        .strip_prefix("exit code: ")
+        .or_else(|| status.strip_prefix("exit status: "))?;
+    code.parse().ok()
+}
+
 thread_local! {
-    static WORKER: RefCell<Option<AttemptWorker>> = const { RefCell::new(None) };
+    static WORKER: RefCell<Option<(bool, AttemptWorker)>> = const { RefCell::new(None) };
 }
 
 pub(super) struct SupervisedUniformPilot {
@@ -303,90 +994,35 @@ impl SupervisedUniformPilot {
     }
 
     fn launch(&self) -> io::Result<AttemptWorker> {
+        let flag = if self.typed { TYPED_FLAG } else { FLAG };
         #[cfg(test)]
         if let Some(command) = self.worker_command {
-            return AttemptWorker::launch(self.limit, command(), self.typed);
+            return AttemptWorker::launch(self.limit, command(), flag);
         }
-        AttemptWorker::launch(
-            self.limit,
-            Command::new(std::env::current_exe()?),
-            self.typed,
-        )
+        AttemptWorker::launch(self.limit, Command::new(std::env::current_exe()?), flag)
     }
-}
 
-impl SupervisedUniformPilot {
     fn play_inner(
         &self,
         spec: &AttemptSpec<'_>,
         caps: &GameCaps,
         sample_pilot_path: bool,
     ) -> AttemptOutcome {
-        WORKER.with_borrow_mut(|slot| {
-            if slot
-                .as_ref()
-                .is_some_and(|worker| worker.typed != self.typed)
-            {
-                *slot = None;
-            }
-            if slot.is_none() {
-                match self.launch() {
-                    Ok(worker) => *slot = Some(worker),
-                    Err(error) => {
-                        return worker_failure(
-                            mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
-                            error.to_string(),
-                        )
-                    }
-                }
-            }
-            let result = slot.as_mut().expect("started attempt worker").play(
+        WORKER.with_borrow_mut(|held| {
+            let mut slot = held
+                .take()
+                .filter(|(typed, _)| *typed == self.typed)
+                .map(|(_, worker)| worker);
+            let outcome = play_in_slot(
+                &mut slot,
+                || self.launch(),
                 spec,
                 caps,
                 self.limit,
                 sample_pilot_path,
             );
-            match result {
-                Ok(outcome) => {
-                    if mtg_kernel::cube_pod_runner_v1::is_watchdog_end(&outcome.end) {
-                        *slot = None;
-                    }
-                    outcome
-                }
-                Err(error) => {
-                    let mut worker = slot.take().expect("started attempt worker");
-                    // EOF and broken pipes can arrive just before the child becomes
-                    // waitable. Reap it and retain its OS exit code or signal.
-                    let pid = worker.child.id();
-                    // The attempt worker holds its pipes for its lifetime. A protocol
-                    // error from a live worker is an I/O failure, not evidence of death.
-                    let status = match worker.child.try_wait() {
-                        Ok(None)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
-                            ) =>
-                        {
-                            worker.child.wait().map(Some)
-                        }
-                        status => status,
-                    };
-                    match status {
-                        Ok(Some(status)) => worker_failure(
-                            mtg_kernel::cube_pod_runner_v1::ATTEMPT_PROCESS_DEATH,
-                            format!("pid {pid}, {status}, {error}"),
-                        ),
-                        Ok(None) => worker_failure(
-                            mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
-                            format!("pid {pid}: {error}"),
-                        ),
-                        Err(wait) => worker_failure(
-                            mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
-                            format!("pid {pid}: {error}, wait failed: {wait}"),
-                        ),
-                    }
-                }
-            }
+            *held = slot.map(|worker| (self.typed, worker));
+            outcome
         })
     }
 }
@@ -401,7 +1037,7 @@ impl GamePilot for SupervisedUniformPilot {
     }
 }
 
-fn worker_failure(code: &str, message: String) -> AttemptOutcome {
+pub(super) fn worker_failure(code: &str, message: String) -> AttemptOutcome {
     AttemptOutcome {
         decisions: 0,
         physical_decisions: None,
@@ -519,5 +1155,612 @@ for line in sys.stdin:
         assert_eq!(record.games[2].scores, None);
         assert_eq!(record.halts.len(), 1);
         assert_eq!(record.halts[0].game, 2);
+    }
+
+    fn python() -> Command {
+        Command::new(if cfg!(windows) { "python" } else { "python3" })
+    }
+
+    /// A worker that writes `payload` with no line terminator, closes its
+    /// output, and exits 43 a second later, so its exit status is not yet
+    /// available when the supervisor reads the end of its output.
+    fn dies_mid_reply(payload: &[u8]) -> Command {
+        let hex: String = payload.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut command = python();
+        command.args([
+            "-u",
+            "-c",
+            "import os, sys, time\nsys.stdin.readline()\nos.write(1, bytes.fromhex(sys.argv[1]))\nos.close(1)\ntime.sleep(1)\nos._exit(43)\n",
+            &hex,
+        ]);
+        command
+    }
+
+    const REPLY: &[u8] = br#"{"id": 0, "decisions": 4, "physical_decisions": null, "policy_steps": null, "end": {"kind": "natural", "winner_seat": 0, "reason": "fixture"}, "last_action_source": null}"#;
+
+    fn cut_off_reply() -> Command {
+        dies_mid_reply(&REPLY[..30])
+    }
+
+    fn unterminated_reply() -> Command {
+        dies_mid_reply(REPLY)
+    }
+
+    /// The output ends inside a two-byte UTF-8 character.
+    fn cut_mid_character() -> Command {
+        let mut payload = REPLY[..REPLY.len() - 25].to_vec();
+        payload.extend_from_slice("caf\u{e9}".as_bytes());
+        payload.pop();
+        dies_mid_reply(&payload)
+    }
+
+    /// Astra on PR3 (class A): a worker that dies during a reply is a process
+    /// death, never an I/O failure or a reply, even while its exit status is
+    /// still pending. A cut-off reply, a complete reply that lacks its line
+    /// terminator and a reply cut inside a UTF-8 character are all unterminated
+    /// frames.
+    #[test]
+    fn a_worker_that_dies_mid_reply_is_a_process_death() {
+        let deck = canonical_deck(&[0; 40]);
+        let spec = AttemptSpec {
+            decks: [&deck, &deck],
+            seats: [0, 1],
+            episode: 0,
+            env_seed: 1,
+            action_seed: 2,
+        };
+        for script in [
+            cut_off_reply as fn() -> Command,
+            unterminated_reply,
+            cut_mid_character,
+        ] {
+            let pilot = SupervisedUniformPilot {
+                typed: false,
+                limit: Duration::from_secs(30),
+                worker_command: Some(script),
+            };
+            let outcome = pilot.play(&spec, &GameCaps::default());
+            let GameEnd::SessionError { code, message } = &outcome.end else {
+                panic!("a worker dying mid-reply was accepted: {outcome:?}");
+            };
+            assert_eq!(
+                code,
+                mtg_kernel::cube_pod_runner_v1::ATTEMPT_PROCESS_DEATH,
+                "{message}"
+            );
+            assert_eq!(failure_exit_code(message), Some(43), "{message}");
+            assert_eq!(outcome.decisions, 0);
+        }
+    }
+
+    /// A worker that reads its request, closes its output and stays alive.
+    fn closes_output_and_lives() -> Command {
+        let mut command = python();
+        command.args([
+            "-u",
+            "-c",
+            "import os, sys, time\nsys.stdin.readline()\nos.close(1)\ntime.sleep(600)\n",
+        ]);
+        command
+    }
+
+    /// Astra on PR3 (class A): a worker that ends its output but never exits
+    /// cannot hold the pod. It is killed at its bound (the 2 s watchdog
+    /// period) and is an I/O failure; the sweeper reaps it. The supervisor
+    /// used to wait for its exit without limit. The test asserts the bound
+    /// itself; its 60 s guard only keeps a regression from hanging the suite.
+    #[test]
+    fn a_worker_that_closes_its_output_and_lives_is_killed_in_time() {
+        let limit = Duration::from_secs(2);
+        let (done, outcome) = mpsc::channel();
+        std::thread::spawn(move || {
+            let pilot = SupervisedUniformPilot {
+                typed: false,
+                limit,
+                worker_command: Some(closes_output_and_lives),
+            };
+            let deck = canonical_deck(&[0; 40]);
+            let spec = AttemptSpec {
+                decks: [&deck, &deck],
+                seats: [0, 1],
+                episode: 0,
+                env_seed: 1,
+                action_seed: 2,
+            };
+            let started = Instant::now();
+            let outcome = pilot.play(&spec, &GameCaps::default());
+            let _ = done.send((outcome, started.elapsed()));
+        });
+        let (outcome, elapsed) = outcome
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the supervisor waited on a live worker without bound");
+        let GameEnd::SessionError { code, message } = &outcome.end else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(
+            code,
+            mtg_kernel::cube_pod_runner_v1::ATTEMPT_WORKER_IO,
+            "{message}"
+        );
+        assert!(message.contains("killed"), "{message}");
+        assert!(elapsed <= limit + BOUND_SLACK, "{elapsed:?}: {message}");
+        assert!(
+            gone_within(failure_pid(message), Duration::from_secs(10)),
+            "{message}"
+        );
+    }
+
+    /// A stand-in process for retirement: its kill can fail, and it can
+    /// never exit.
+    #[derive(Default)]
+    struct FakeProcess {
+        /// The exit code it reports from its first look on, if any.
+        exited: Option<u32>,
+        kill_fails: bool,
+        looks: u32,
+        kills: u32,
+    }
+
+    impl WorkerProcess for FakeProcess {
+        fn kill(&mut self) -> io::Result<()> {
+            self.kills += 1;
+            if self.kill_fails {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "fixture: access is denied",
+                ));
+            }
+            Ok(())
+        }
+
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            self.looks += 1;
+            Ok(self.exited.map(exit_status))
+        }
+    }
+
+    #[cfg(windows)]
+    fn exit_status(code: u32) -> ExitStatus {
+        std::os::windows::process::ExitStatusExt::from_raw(code)
+    }
+
+    #[cfg(unix)]
+    fn exit_status(code: u32) -> ExitStatus {
+        std::os::unix::process::ExitStatusExt::from_raw(i32::try_from(code).unwrap() << 8)
+    }
+
+    /// The lead's rulings of 12-06 14:16Z and 15:06Z (Astra on 08b8d1567,
+    /// class A). A failed kill is typed and never followed by a wait, where
+    /// the supervisor used to discard kill errors before an unbounded wait. A
+    /// killed process that does not exit is not waited for either: the
+    /// sweeper reaps it. An exit observed first is kept, and that process is
+    /// not killed.
+    #[test]
+    fn retirement_is_typed_and_bounded() {
+        let mut unkillable = FakeProcess {
+            kill_fails: true,
+            ..FakeProcess::default()
+        };
+        let retired = retire_process(&mut unkillable);
+        assert!(matches!(retired, Retired::KillFailed(_)), "{retired:?}");
+        assert!(retired.describe().contains("access is denied"));
+        assert_eq!(
+            (unkillable.looks, unkillable.kills),
+            (1, 1),
+            "no look after a failed kill"
+        );
+
+        let mut undying = FakeProcess::default();
+        let retired = retire_process(&mut undying);
+        assert!(matches!(retired, Retired::Killed), "{retired:?}");
+        assert_eq!(
+            (undying.looks, undying.kills),
+            (1, 1),
+            "no wait after the kill"
+        );
+
+        let mut exited = FakeProcess {
+            exited: Some(47),
+            ..FakeProcess::default()
+        };
+        let retired = retire_process(&mut exited);
+        assert!(
+            matches!(&retired, Retired::Exited(status) if status.code() == Some(47)),
+            "{retired:?}"
+        );
+        assert_eq!(exited.kills, 0, "an observed exit is never killed");
+    }
+
+    fn spec_for(deck: &mtg_kernel::cube_draft_v1::Deck) -> AttemptSpec<'_> {
+        AttemptSpec {
+            decks: [deck, deck],
+            seats: [0, 1],
+            episode: 0,
+            env_seed: 1,
+            action_seed: 2,
+        }
+    }
+
+    /// A worker that takes its request and answers it, with no progress,
+    /// 1.2 s later.
+    fn late_reply() -> Command {
+        let mut command = python();
+        command.args([
+            "-u",
+            "-c",
+            "import json, sys, time\nrequest = json.loads(sys.stdin.readline())\ntime.sleep(1.2)\nprint(json.dumps({'id': request['id'], 'decisions': 4, 'physical_decisions': None, 'policy_steps': None, 'end': {'kind': 'natural', 'winner_seat': 0, 'reason': 'fixture'}, 'last_action_source': None}), flush=True)\ntime.sleep(600)\n",
+        ]);
+        command
+    }
+
+    /// Astra on faad1a75d (class B) and the lead's ruling of 12-06 14:37Z: a
+    /// reply that comes after the watchdog's deadline, with no progress since
+    /// the last check, is not accepted. Here the watchdog period is 1.1 s with
+    /// a 250 ms poll. faad1a75d's last wait before its check then ran from
+    /// about 1.0 s to 1.25 s, so it accepted this reply at 1.2 s as a natural
+    /// end. Now the wait stops at 1.1 s and the watchdog ends the game.
+    #[test]
+    fn a_reply_after_the_watchdog_deadline_is_not_accepted() {
+        let pilot = SupervisedUniformPilot {
+            typed: false,
+            limit: Duration::from_millis(1_100),
+            worker_command: Some(late_reply),
+        };
+        let deck = canonical_deck(&[0; 40]);
+        let outcome = pilot.play(&spec_for(&deck), &GameCaps::default());
+        assert!(is_watchdog_end(&outcome.end), "{outcome:?}");
+        assert_eq!(outcome.decisions, 0);
+    }
+
+    /// A directory this test creates and so owns: a new name each time, never
+    /// one that already existed (Astra on eeb96ae0f).
+    fn fresh_directory(prefix: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let candidate = std::env::temp_dir().join(format!(
+                "{prefix}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => return candidate,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("{}: {error}", candidate.display()),
+            }
+        }
+    }
+
+    /// The lead's rulings of 12-06 14:37Z and 14:55Z: the supervisor reads a
+    /// heartbeat only from a regular file, only its own attempt's count, and
+    /// never a valid sample followed by more bytes. On eeb96ae0f the 64-byte
+    /// read accepted that sample.
+    #[test]
+    fn the_heartbeat_read_takes_only_a_regular_file() {
+        let directory = fresh_directory("cube-heartbeat-read");
+        let live = directory.join("progress.live");
+        std::fs::write(&live, "3 7").unwrap();
+        assert_eq!(read_progress(&live, 3), Some(7));
+        assert_eq!(read_progress(&live, 4), None, "another attempt's count");
+        let full = format!("3 {}7", "0".repeat(HEARTBEAT_BYTES - 3));
+        assert_eq!(full.len(), HEARTBEAT_BYTES);
+        std::fs::write(&live, &full).unwrap();
+        assert_eq!(
+            read_progress(&live, 3),
+            Some(7),
+            "a sample of the full size"
+        );
+        std::fs::write(&live, format!("{full}junk")).unwrap();
+        assert_eq!(
+            read_progress(&live, 3),
+            None,
+            "a valid prefix with more bytes"
+        );
+        std::fs::remove_file(&live).unwrap();
+        assert_eq!(read_progress(&live, 3), None, "no file");
+        std::fs::create_dir(&live).unwrap();
+        assert_eq!(read_progress(&live, 3), None, "a directory is refused");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The lead's ruling of 12-06 14:55Z: a heartbeat sample counts only in
+    /// exactly the form `with_heartbeat` writes, "<attempt> <count>" in
+    /// decimal digits. On eeb96ae0f a signed or trailing field could pass.
+    #[test]
+    fn the_heartbeat_parses_exactly() {
+        assert_eq!(parse_heartbeat(b"3 7", 3), Some(7));
+        assert_eq!(parse_heartbeat(b"3 7", 4), None, "another attempt's count");
+        for refused in [
+            &b"3 7\n"[..],
+            b"3 7 ",
+            b"3  7",
+            b" 3 7",
+            b"+3 7",
+            b"3 +7",
+            b"3 -7",
+            b"3 7x",
+            b"3 ",
+            b" 7",
+            b"3",
+            b"",
+            b"3 18446744073709551616",
+        ] {
+            assert_eq!(
+                parse_heartbeat(refused, 3),
+                None,
+                "{:?}",
+                String::from_utf8_lossy(refused)
+            );
+        }
+    }
+
+    /// The lead's ruling of 12-06 14:55Z (Astra's advisory on eeb96ae0f):
+    /// only strictly increasing progress renews the watchdog. The check is
+    /// driven directly with a 5, 4, 5 sequence and a 1 s period, so the test
+    /// does not depend on which counts a poll happens to see (Astra on
+    /// 3b759696a). The first 5 renews the watchdog, the 4 and the second 5 do
+    /// not, so it expires one period after the first 5. On eeb96ae0f every
+    /// change renewed it, so it was still live then.
+    #[test]
+    fn oscillating_progress_does_not_renew_the_watchdog() {
+        let limit = Duration::from_secs(1);
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        assert_eq!(
+            renew(0, Some(5), start, at(100), limit),
+            Some((5, at(100))),
+            "a rise renews it"
+        );
+        assert_eq!(
+            renew(5, Some(4), at(100), at(600), limit),
+            Some((5, at(100))),
+            "a fall does not"
+        );
+        assert_eq!(
+            renew(5, Some(5), at(100), at(1_050), limit),
+            Some((5, at(100))),
+            "a repeat does not"
+        );
+        assert_eq!(
+            renew(5, Some(5), at(100), at(1_200), limit),
+            None,
+            "so it expires a period after the last rise"
+        );
+        assert_eq!(
+            renew(5, Some(6), at(100), at(1_050), limit),
+            Some((6, at(1_050))),
+            "a new high renews it"
+        );
+    }
+
+    /// The lead's ruling of 12-06 14:55Z (Astra on eeb96ae0f, class B): a
+    /// message received at or after its deadline is a timeout, never success,
+    /// even one already queued, as a Ready answer or a write acknowledgement
+    /// can be when its deadline passes. eeb96ae0f's startup and write waits
+    /// took a queued message with no time left.
+    #[test]
+    fn a_message_received_at_its_deadline_is_a_timeout() {
+        let (send, receive) = mpsc::channel();
+        send.send(1).unwrap();
+        assert_eq!(
+            receive_by(&receive, Instant::now()),
+            Err(RecvTimeoutError::Timeout),
+            "a queued message at the deadline"
+        );
+        send.send(2).unwrap();
+        assert_eq!(
+            receive_by(&receive, Instant::now() + Duration::from_secs(60)),
+            Ok(2)
+        );
+        let started = Instant::now();
+        assert_eq!(
+            receive_by(&receive, Instant::now() + Duration::from_millis(50)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(send);
+        assert_eq!(
+            receive_by(&receive, Instant::now() + Duration::from_secs(60)),
+            Err(RecvTimeoutError::Disconnected)
+        );
+    }
+
+    /// A worker that takes its request, puts a FIFO where its heartbeat file
+    /// goes, and never answers.
+    #[cfg(unix)]
+    fn fifo_heartbeat() -> Command {
+        let mut command = python();
+        command.args([
+            "-u",
+            "-c",
+            "import os, pathlib, sys, time\nsys.stdin.readline()\nos.mkfifo(pathlib.Path(sys.argv[2]).with_suffix('.live'))\ntime.sleep(600)\n",
+        ]);
+        command
+    }
+
+    /// Astra on faad1a75d (class A) and the lead's ruling of 12-06 14:37Z:
+    /// the supervisor never blocks on the worker's heartbeat file. A FIFO in
+    /// its place is refused before it is opened, so the game's watchdog still
+    /// ends the game within its bound. faad1a75d opened the FIFO, which
+    /// blocks until a writer appears, so it never reached the watchdog. Unix
+    /// only: Windows has no FIFOs in a directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_heartbeat_cannot_hold_the_supervisor() {
+        let limit = Duration::from_secs(1);
+        let (done, outcome) = mpsc::channel();
+        std::thread::spawn(move || {
+            let pilot = SupervisedUniformPilot {
+                typed: false,
+                limit,
+                worker_command: Some(fifo_heartbeat),
+            };
+            let deck = canonical_deck(&[0; 40]);
+            let started = Instant::now();
+            let outcome = pilot.play(&spec_for(&deck), &GameCaps::default());
+            let _ = done.send((outcome, started.elapsed()));
+        });
+        let (outcome, elapsed) = outcome
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the supervisor blocked on the heartbeat file");
+        assert!(is_watchdog_end(&outcome.end), "{outcome:?}");
+        assert!(elapsed <= limit + BOUND_SLACK, "{elapsed:?}");
+    }
+
+    /// A worker that only sleeps.
+    fn sleeper() -> Command {
+        let mut command = python();
+        command.args(["-c", "import time\ntime.sleep(600)\n"]);
+        command
+    }
+
+    /// The lead's rulings of 12-06 14:37Z, 14:55Z and 15:06Z (Astra on
+    /// faad1a75d and eeb96ae0f, class B): a destructor performs no I/O and no
+    /// wait. A worker nobody retired, such as a cached worker of another
+    /// binding dropped inside a game, gets a silent kill. Its process, still
+    /// unreaped, and its directory go to the sweeper's queue; nothing is
+    /// reaped or removed on the dropping thread. faad1a75d's destructor wrote
+    /// failed retirements to stderr and removed the directory itself, and
+    /// 3195fcbfa's reaped the process inline and passed on only the
+    /// directory. The check is on the handle the sweeper receives, not on a
+    /// pid, which outlives a reap (Astra on 3b759696a). That the destructor
+    /// makes one look and one kill and no wait is `retire_process`'s, shown
+    /// with a stand-in in `retirement_is_typed_and_bounded`. The worker gets a
+    /// queue of its own here, so no other test's sweeping can race this one;
+    /// the directory is the one its launch created.
+    #[test]
+    fn dropping_an_unretired_worker_only_kills_it() {
+        let mut worker = AttemptWorker::launch(Duration::from_secs(30), sleeper(), FLAG).unwrap();
+        let (queue, swept) = mpsc::channel();
+        worker.sweep = queue;
+        let (pid, directory) = (worker.pid(), worker.directory.clone());
+        drop(worker);
+        let mut leftover = swept
+            .try_recv()
+            .expect("the destructor queues its leftover");
+        assert_eq!(leftover.directory, directory);
+        assert!(
+            directory.exists(),
+            "the destructor removed the directory itself"
+        );
+        assert!(
+            leftover.child.is_some(),
+            "the destructor reaped the process instead of handing it to the sweeper"
+        );
+        // The sweeper's part: reap the killed process, then remove the
+        // directory. A worker the destructor had not killed would never
+        // finish here (it sleeps for ten minutes).
+        let until = Instant::now() + Duration::from_secs(10);
+        while !sweep_one(&mut leftover) {
+            assert!(
+                Instant::now() < until,
+                "the destructor did not kill the worker"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!process_alive(pid));
+        assert!(!directory.exists());
+    }
+
+    /// Astra on 3b759696a (class B): each leftover keeps its own schedule by
+    /// elapsed time. However often the sweeper runs, as it does on every new
+    /// arrival, a leftover that is not yet due is left alone. On 3b759696a
+    /// every arrival counted as a try of every pending leftover.
+    #[test]
+    fn the_sweeper_tries_each_leftover_on_its_own_schedule() {
+        let directory = fresh_directory("cube-sweep-schedule");
+        let start = Instant::now();
+        let mut pending = vec![Pending {
+            leftover: Leftover {
+                child: None,
+                directory: directory.clone(),
+            },
+            queued_at: start,
+            due: start + SWEEP_RETRY,
+        }];
+        for _ in 0..1_000 {
+            sweep_due(&mut pending, start);
+        }
+        assert_eq!(pending.len(), 1, "a leftover not yet due was dropped");
+        assert!(directory.exists(), "a leftover not yet due was tried");
+        sweep_due(&mut pending, start + SWEEP_RETRY);
+        assert!(pending.is_empty());
+        assert!(!directory.exists());
+    }
+
+    /// Astra on 3b759696a (class B): a process is kept until its exit is
+    /// confirmed, long past the time a directory alone would be given up,
+    /// and its directory waits for that exit. On 3b759696a a leftover was
+    /// dropped after a count of tries, child and all.
+    #[test]
+    fn the_sweeper_keeps_a_process_until_its_exit_is_confirmed() {
+        let directory = fresh_directory("cube-sweep-process");
+        let child = sleeper().spawn().unwrap();
+        let pid = child.id();
+        let start = Instant::now();
+        let mut pending = vec![Pending {
+            leftover: Leftover {
+                child: Some(child),
+                directory: directory.clone(),
+            },
+            queued_at: start,
+            due: start,
+        }];
+        let mut now = start + SWEEP_PATIENCE + SWEEP_RETRY;
+        sweep_due(&mut pending, now);
+        assert_eq!(pending.len(), 1, "a running process was given up");
+        assert!(pending[0].leftover.child.is_some());
+        assert!(directory.exists(), "the directory went before the exit");
+        pending[0].leftover.child.as_mut().unwrap().kill().unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !pending.is_empty() {
+            assert!(
+                Instant::now() < until,
+                "the killed process was never reaped"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+            now += SWEEP_RETRY;
+            sweep_due(&mut pending, now);
+        }
+        assert!(!process_alive(pid));
+        assert!(!directory.exists());
+    }
+
+    /// Astra on 3b759696a (class B): a leftover's directory is done only once
+    /// it is removed or confirmed missing; a directory that is still there is
+    /// tried again. Windows also checks a directory that cannot be removed
+    /// yet, because a file in it is held open. An inspection that fails for
+    /// another reason cannot be caused here; `sweep_one` retries it, where
+    /// 3b759696a counted any inspection error as removal.
+    #[test]
+    fn a_leftover_is_done_only_once_its_directory_is_gone() {
+        let directory = fresh_directory("cube-sweep-directory");
+        std::fs::write(directory.join("progress.live"), "0 1").unwrap();
+        let mut leftover = Leftover {
+            child: None,
+            directory: directory.clone(),
+        };
+        assert!(sweep_one(&mut leftover), "a directory it removes");
+        assert!(!directory.exists());
+        assert!(sweep_one(&mut leftover), "a directory already missing");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held_directory = fresh_directory("cube-sweep-held");
+            let held = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .open(held_directory.join("held"))
+                .unwrap();
+            let mut leftover = Leftover {
+                child: None,
+                directory: held_directory.clone(),
+            };
+            assert!(!sweep_one(&mut leftover), "a directory still there");
+            assert!(held_directory.exists());
+            drop(held);
+            assert!(sweep_one(&mut leftover));
+            assert!(!held_directory.exists());
+        }
     }
 }

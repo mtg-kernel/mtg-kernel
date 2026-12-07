@@ -522,6 +522,15 @@ pub trait GamePilot {
     fn play_sampled(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         self.play(spec, caps)
     }
+
+    /// Readies the pilot for its next attempt before the pod runner starts
+    /// watching the game. A supervised learned pilot starts and certifies its
+    /// worker here, under its own startup bound, so startup never counts
+    /// against the game watchdog. `Some` is the typed failure the runner
+    /// records instead of playing. The default is ready at once.
+    fn prepare_attempt(&self) -> Option<AttemptOutcome> {
+        None
+    }
 }
 
 /// Test fixture and reference baseline only: plays uniform-random legal

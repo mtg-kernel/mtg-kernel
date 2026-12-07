@@ -30,6 +30,7 @@ use mtg_kernel::cube_draft_build_v1::card_index::{CardIndexV1, CubeTableSourceV1
 use mtg_kernel::cube_draft_build_v1::model::ModelCardRowsV1;
 use mtg_kernel::cube_draft_v1::{basic_land_ids, CubePool};
 use mtg_kernel::cube_owner_view_v1::cube_pool_from_ordered_ids;
+use mtg_kernel::cube_pilot_adapter_v1::D9PilotConfig;
 use mtg_kernel::cube_pod_runner_v1::{seed, PodPins, PodRecordVersion, SeedPart};
 use mtg_kernel::cube_read_plan_v1::{sha256_hex, shakedown_entry_values};
 use mtg_kernel::cube_seat_v1::GamePilot;
@@ -49,6 +50,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "cube_training_launcher/d9.rs"]
+mod d9;
 #[path = "cube_training_launcher/m5.rs"]
 mod m5;
 #[path = "cube_pod_runner/worker.rs"]
@@ -69,11 +72,14 @@ impl PilotProvider for Supervised {
             self.typed_uniform_pilot,
         ))
     }
+    /// A checkpoint pilot plays only through its certified export binding
+    /// (`m5.rs`, D9 workers); this provider holds none.
     fn load_checkpoint(
         &self,
         pin: &PilotPin,
+        config: &D9PilotConfig,
     ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError> {
-        UniformOnlyPilotProvider.load_checkpoint(pin)
+        UniformOnlyPilotProvider.load_checkpoint(pin, config)
     }
 }
 
@@ -919,6 +925,19 @@ fn execute(
 fn main() -> ExitCode {
     let argv: Vec<_> = env::args().skip(1).collect();
     if let [flag, path, interval] = argv.as_slice() {
+        if flag == d9::D9_FLAG {
+            return match interval
+                .parse()
+                .map_err(|e| format!("{e}"))
+                .and_then(|ms| d9::run_d9_worker(path.into(), Duration::from_millis(ms)))
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         if flag == worker::FLAG || flag == worker::TYPED_FLAG {
             return match interval.parse().map_err(|e| format!("{e}")).and_then(|ms| {
                 worker::run_worker(

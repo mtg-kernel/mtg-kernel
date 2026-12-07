@@ -734,6 +734,19 @@ mod tests {
             let output = Command::new("git")
                 .arg("-C")
                 .arg(&self.root)
+                // Nothing runs in the background: on Linux a commit starts
+                // git's auto-maintenance detached, and it keeps writing in
+                // the repository.
+                .args([
+                    "-c",
+                    "maintenance.auto=false",
+                    "-c",
+                    "maintenance.autoDetach=false",
+                    "-c",
+                    "gc.auto=0",
+                    "-c",
+                    "gc.autoDetach=false",
+                ])
                 .args(args)
                 .output()
                 .unwrap();

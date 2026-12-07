@@ -29,6 +29,7 @@ use crate::cube_draft_v1::{uniform_index, CubePool, SEATS};
 use crate::cube_learned_seat_v1::{
     LearnedSeatBuilder, LearnedSeatPicker, ModelSeatForward, SeatForward,
 };
+use crate::cube_pilot_adapter_v1::D9PilotConfig;
 use crate::cube_pod_runner_v1::{
     is_watchdog_end, pod_league_seed, run_training_pod_with_options, training_roles_with_older,
     AttemptTiming, PilotInfo, PilotKind, PodPilotSample, PodPins, PodRecord, PodRecordVersion,
@@ -307,6 +308,28 @@ impl PilotSchedule {
         }
         true
     }
+
+    /// The role of the pilot this schedule selects at `update`.
+    pub fn role_at(&self, update: u64) -> PilotRole {
+        if self
+            .switch
+            .as_ref()
+            .is_some_and(|switch| update >= switch.update)
+        {
+            PilotRole::Gate
+        } else {
+            PilotRole::Initial
+        }
+    }
+}
+
+/// The scheduled role a checkpoint load serves. `run.json` binds each role's
+/// `D9PilotConfig` digest separately (lead ruling 2), so a load is checked
+/// against its own role's digest even when two roles share a pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PilotRole {
+    Initial,
+    Gate,
 }
 
 pub trait PilotProvider {
@@ -315,9 +338,14 @@ pub trait PilotProvider {
         Arc::new(UniformPilot)
     }
 
+    /// D11.3 item 1 and lead ruling 2: loads the checkpoint pilot `pin` under its
+    /// `D9PilotConfig`, so the load fails closed on any pin field or on the
+    /// London keep offset. The driver passes the config whose canonical digest
+    /// the run binds ([`RunConfig::pilot_configs`]).
     fn load_checkpoint(
         &self,
         pin: &PilotPin,
+        config: &D9PilotConfig,
     ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError>;
 }
 
@@ -327,6 +355,7 @@ impl PilotProvider for UniformOnlyPilotProvider {
     fn load_checkpoint(
         &self,
         _pin: &PilotPin,
+        _config: &D9PilotConfig,
     ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError> {
         Err(invalid("a checkpoint pilot requires the D9 adapter"))
     }
@@ -549,6 +578,11 @@ pub struct RunConfig {
     /// sidecar. An M5 resume entry must name it; it never enters `run.json`.
     #[serde(skip)]
     pub runtime_host: Option<String>,
+    /// Lead ruling 2: the `D9PilotConfig` of each checkpoint pilot this process
+    /// may load, matched by pin. Runtime only: `run.json` binds their canonical
+    /// digests (`m5.pilot_config_sha256` and `m5.gate_config_sha256`).
+    #[serde(skip)]
+    pub pilot_configs: Vec<D9PilotConfig>,
     /// Set only by [`RunConfig::m5_unbound_fixture`], which exists only with the
     /// test-only `m5-driver-fixtures` feature: driver fixtures may open an
     /// `m5-train` plan without its binding.
@@ -652,6 +686,7 @@ impl RunConfig {
             pod_record_version: PodRecordVersion::V2,
             m5: None,
             runtime_host: None,
+            pilot_configs: Vec::new(),
             #[cfg(feature = "m5-driver-fixtures")]
             unbound_m5_fixture: false,
         }
@@ -681,6 +716,8 @@ impl RunConfig {
 
     /// Driver fixtures only (`m5-driver-fixtures`): [`RunConfig::m5`] with
     /// permission to open without an M5 binding. Every launcher plan carries one.
+    /// A checkpoint initial pilot gets the M3 release `D9PilotConfig` of its pin,
+    /// since every checkpoint load passes one (lead ruling 2).
     #[cfg(feature = "m5-driver-fixtures")]
     #[doc(hidden)]
     pub fn m5_unbound_fixture(
@@ -692,6 +729,13 @@ impl RunConfig {
     ) -> Self {
         let mut cfg = Self::m5(root, run, segment, updates, pilot);
         cfg.unbound_m5_fixture = true;
+        if let PilotSelection::Checkpoint { pin } = &cfg.pilot.initial {
+            cfg.pilot_configs = vec![D9PilotConfig::for_compiled_kernel(
+                pin.clone(),
+                crate::cube_pilot_adapter_v1::D9DecodingMode::SampleTemp1Wide,
+                0.0,
+            )];
+        }
         cfg
     }
 
@@ -3672,7 +3716,10 @@ impl TrainingDriver {
         }
         let pilot: Arc<dyn GamePilot + Sync> = match &selection {
             PilotSelection::Uniform => pilots.uniform_pilot(),
-            PilotSelection::Checkpoint { pin } => pilots.load_checkpoint(pin)?,
+            PilotSelection::Checkpoint { pin } => {
+                let role = self.config.pilot.role_at(update);
+                pilots.load_checkpoint(pin, self.config.checkpoint_pilot_config(pin, role)?)?
+            }
         };
         for entry in &self.league {
             if self.snapshots.contains_key(&entry.pin) {

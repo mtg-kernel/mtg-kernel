@@ -1300,6 +1300,7 @@ impl PilotProvider for FastPilotProvider {
     fn load_checkpoint(
         &self,
         _pin: &PilotPin,
+        _config: &crate::cube_pilot_adapter_v1::D9PilotConfig,
     ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError> {
         Ok(Arc::new(FastDeterministicPilot))
     }
@@ -1376,17 +1377,23 @@ fn real_d6_checkpoint_renders_k1_page_end_to_end_via_cli() {
         cfg.update_range = [0, 1];
         cfg.label = "test".to_owned();
         cfg.namespace = "test".to_owned();
-        cfg.pilot.initial = PilotSelection::Checkpoint {
-            pin: PilotPin {
-                checkpoint_sha256: "11".repeat(32),
-                after_state_sha256: "22".repeat(32),
-                card_database_sha256: carddb_hex(),
-                table_sha256: FINAL_CUBE_TABLE_SHA256.to_owned(),
-                training_math: "portable-math-v1".to_owned(),
-                source_binary_sha256: "55".repeat(32),
-                decoding: "uniform-index-splitmix64-v1".to_owned(),
-            },
+        let pin = PilotPin {
+            checkpoint_sha256: "11".repeat(32),
+            after_state_sha256: "22".repeat(32),
+            card_database_sha256: carddb_hex(),
+            table_sha256: FINAL_CUBE_TABLE_SHA256.to_owned(),
+            training_math: "portable-math-v1".to_owned(),
+            source_binary_sha256: "55".repeat(32),
+            decoding: "uniform-index-splitmix64-v1".to_owned(),
         };
+        cfg.pilot_configs = vec![
+            crate::cube_pilot_adapter_v1::D9PilotConfig::for_compiled_kernel(
+                pin.clone(),
+                crate::cube_pilot_adapter_v1::D9DecodingMode::SampleTemp1Wide,
+                0.0,
+            ),
+        ];
+        cfg.pilot.initial = PilotSelection::Checkpoint { pin };
         cfg.pins.card_index = Some(table.index_pin().to_owned());
         cfg.pins.cube_table = Some(table.file_sha256().to_owned());
         cfg.metadata.card_database_sha256 = carddb_hex();

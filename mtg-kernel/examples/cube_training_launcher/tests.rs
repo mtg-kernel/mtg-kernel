@@ -470,6 +470,19 @@ fn fixture_git(repo: &Path, args: &[&str]) {
             "-c",
             "core.autocrlf=false",
         ])
+        // Nothing runs in the background: on Linux a commit starts git's
+        // auto-maintenance detached, and its objects/maintenance.lock comes
+        // and goes under the lineage root that the refusal snapshots compare.
+        .args([
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "maintenance.autoDetach=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "gc.autoDetach=false",
+        ])
         .args(args)
         .output()
         .unwrap();
@@ -557,8 +570,9 @@ impl PilotProvider for DyingWorker {
     fn load_checkpoint(
         &self,
         pin: &PilotPin,
+        config: &D9PilotConfig,
     ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError> {
-        UniformOnlyPilotProvider.load_checkpoint(pin)
+        UniformOnlyPilotProvider.load_checkpoint(pin, config)
     }
 }
 
@@ -672,8 +686,9 @@ impl PilotProvider for Fixture {
     fn load_checkpoint(
         &self,
         pin: &PilotPin,
+        config: &D9PilotConfig,
     ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError> {
-        UniformOnlyPilotProvider.load_checkpoint(pin)
+        UniformOnlyPilotProvider.load_checkpoint(pin, config)
     }
 }
 
@@ -785,8 +800,9 @@ fn killed_launcher_refuses_reopen_without_resume() {
             fn load_checkpoint(
                 &self,
                 pin: &PilotPin,
+                config: &D9PilotConfig,
             ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError> {
-                UniformOnlyPilotProvider.load_checkpoint(pin)
+                UniformOnlyPilotProvider.load_checkpoint(pin, config)
             }
         }
         let root = PathBuf::from(root);
@@ -1018,6 +1034,16 @@ fn m5_p1() -> PilotPin {
     }
 }
 
+/// P1's pin as the spec's pinned `D9PilotConfig` names it (PR3: a certified
+/// export's real pin), else the fixture pin.
+fn m5_spec_p1(spec: &Value) -> PilotPin {
+    spec["pilot_config"]["path"]
+        .as_str()
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<D9PilotConfig>(&bytes).ok())
+        .map_or_else(m5_p1, |config| config.pin)
+}
+
 fn m5_pilot_config_bytes(pin: PilotPin, keep_offset: f32) -> Vec<u8> {
     use mtg_kernel::cube_pilot_adapter_v1::{D9DecodingMode, D9PilotConfig};
     let config =
@@ -1100,7 +1126,7 @@ fn m5_manifest_with(
         &mut manifest,
         4,
         "m5_pilot",
-        json!({"role":"p1","pin":m5_p1(),"config_sha256":spec["pilot_config"]["sha256"]}),
+        json!({"role":"p1","pin":m5_spec_p1(spec),"config_sha256":spec["pilot_config"]["sha256"]}),
     );
     let mut entry = json!({"q8":q8,"initial_state_sha256":initial_state});
     for (key, value) in sizing.as_object().unwrap() {
@@ -1238,13 +1264,11 @@ fn m5_launch(args: &Args, spec: &Value) -> ResultBox<Vec<Value>> {
 }
 
 /// The lineage root, without the exact lock file of the active lineage
-/// (refinement 8: nothing else is excluded).
+/// (refinement 8: nothing else is excluded). The lock file is skipped by its
+/// exact path before any read: on Windows a lineage lock the test holds
+/// refuses reads of that file through any other handle (OS error 33).
 fn m5_snapshot(root: &Path, lineage: u64) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
-    let lock = m5::lineage_lock_path(root, lineage);
-    let lock = lock.file_name().unwrap().to_string_lossy().into_owned();
-    let mut tree = m5_tree(root);
-    tree.remove(&lock);
-    tree
+    m5_tree(root, &m5::lineage_lock_path(root, lineage))
 }
 
 /// Runs a refusal of lineage 1 that does not go through `m5_launch` and
@@ -2505,7 +2529,8 @@ fn m5_resume_receipts_through_admission_on_two_hosts_match() {
     for host in ["host-a", "host-b"] {
         m5::TEST_MACHINE_HOST.with(|machine| *machine.borrow_mut() = Some(host.to_owned()));
         let root = Scratch::new();
-        let (args, mut spec) = m5_fixture(&root.0);
+        // PR3: m5-run plays P1 only through its certified export.
+        let (args, mut spec) = d9_tests::m5_certified_fixture(&root.0);
         let prepared = m5_launch(&args, &spec).unwrap().pop().unwrap();
         // The records repository: the manifest at its fixed path on the lead branch.
         let repo = root.0.join("records");
@@ -2550,12 +2575,14 @@ fn m5_resume_receipts_through_admission_on_two_hosts_match() {
             repo.display().to_string(),
         ])
         .unwrap();
-        // The receipt is published when the driver opens; the fixture provider then
-        // refuses the checkpoint pilot, which ends the run before any game.
-        let error = m5_launch_writes(&resume_args, &spec)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("D9 adapter"), "{error}");
+        // The receipt is published when the driver opens. P1 then plays only
+        // through its certified export, in a supervised D9 worker (PR3). This
+        // test binary is no launcher, so that worker exits before it is ready,
+        // and the run ends on a process-death stop before any game.
+        let receipts = m5_launch_writes(&resume_args, &spec).unwrap();
+        let exit = receipts.last().unwrap();
+        assert_eq!(exit["event"], "exit", "{exit}");
+        assert_eq!(exit["stop_kind"], "process_death", "{exit}");
         let receipt = fs::read(root.0.join("b1/resumes/entry-00000000000000000007.json")).unwrap();
         assert!(!String::from_utf8_lossy(&receipt).contains(host));
         results.push((
@@ -2833,8 +2860,10 @@ fn m5_keep_pre_run_json_files(b1: &Path) {
 }
 
 /// Every file under `dir` with its bytes, every directory, and every link (by
-/// its target, not followed), by relative path.
-fn m5_tree(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+/// its target, not followed), by relative path, except the entry at exactly
+/// `skip`, which is neither listed nor opened (a directory there is still
+/// walked).
+fn m5_tree(dir: &Path, skip: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
     let mut tree = std::collections::BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(next) = stack.pop() {
@@ -2847,6 +2876,12 @@ fn m5_tree(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
                 .to_string_lossy()
                 .replace('\\', "/");
             let kind = entry.file_type().unwrap();
+            if path.as_path() == skip {
+                if kind.is_dir() {
+                    stack.push(path);
+                }
+                continue;
+            }
             if kind.is_symlink() {
                 let target = fs::read_link(&path).unwrap_or_default();
                 tree.insert(
@@ -3851,7 +3886,9 @@ fn m5_interrupted_run_without_proof_gets_signed_resume_advice() {
     // from the recovery table (this host: B1's alternative clears b1 with B1's
     // host records), not the driver's shakedown message.
     let root = Scratch::new();
-    let (_, spec) = m5_fixture(&root.0);
+    // PR3: m5-run plays P1 only through its certified export, so the run
+    // reaches the driver's open.
+    let (_, spec) = d9_tests::m5_certified_fixture(&root.0);
     m5_set_host(Some("host-a"));
     let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
         .unwrap()
@@ -3920,7 +3957,9 @@ fn m5_damaged_pending_commit_gets_the_phase_advice() {
     // store damage. The relaunch is refused, typed, with the phase's table
     // advice (a B1 run: signed resume), keeping the damage diagnostic.
     let root = Scratch::new();
-    let (_, spec) = m5_fixture(&root.0);
+    // PR3: m5-run plays P1 only through its certified export, so the run
+    // reaches the driver's open.
+    let (_, spec) = d9_tests::m5_certified_fixture(&root.0);
     m5_set_host(Some("host-a"));
     let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
         .unwrap()
@@ -4062,7 +4101,9 @@ fn m5_an_unneeded_resume_entry_is_a_usage_refusal() {
     // pending batch) is a usage error: rerun without it, nothing cleared, and
     // no damage advice.
     let root = Scratch::new();
-    let (_, spec) = m5_fixture(&root.0);
+    // PR3: m5-run plays P1 only through its certified export, so the run
+    // reaches the driver's open.
+    let (_, spec) = d9_tests::m5_certified_fixture(&root.0);
     m5_set_host(Some("host-a"));
     let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
         .unwrap()
@@ -4180,7 +4221,9 @@ fn m5_a_wrong_batch_resume_entry_asks_for_the_matching_entry() {
     // intact interrupted B1 is a proof mismatch: supply the matching signed
     // entry; nothing is cleared, and no damage advice.
     let root = Scratch::new();
-    let (_, spec) = m5_fixture(&root.0);
+    // PR3: m5-run plays P1 only through its certified export, so the run
+    // reaches the driver's open.
+    let (_, spec) = d9_tests::m5_certified_fixture(&root.0);
     m5_set_host(Some("host-a"));
     let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
         .unwrap()
@@ -4421,7 +4464,9 @@ fn m5_a_records_repository_failure_is_external_through_the_real_conversion() {
     // value). The whole verification is external, so an interrupted B1 gets
     // restore-or-fix advice and nothing is cleared.
     let root = Scratch::new();
-    let (_, spec) = m5_fixture(&root.0);
+    // PR3: m5-run plays P1 only through its certified export, so the run
+    // reaches the driver's open.
+    let (_, spec) = d9_tests::m5_certified_fixture(&root.0);
     m5_set_host(Some("host-a"));
     let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec)
         .unwrap()
@@ -4476,3 +4521,7 @@ fn m5_a_records_repository_failure_is_external_through_the_real_conversion() {
     assert!(root.0.join("b1/runner-active.json").is_file());
     m5_set_host(None);
 }
+
+// PR3: the D9 learned pilot in supervised workers and its M5 wiring.
+#[path = "d9_tests.rs"]
+mod d9_tests;

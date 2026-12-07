@@ -1251,13 +1251,18 @@ fn play_game_task(
             action_seed,
         };
         let started = Instant::now();
-        let (outcome, stalled) = observe_decisions(ctx.watchdog, || {
-            if sampled {
-                ctx.pilot.play_sampled(&spec, &ctx.game_caps)
-            } else {
-                ctx.pilot.play(&spec, &ctx.game_caps)
-            }
-        });
+        // The game watchdog starts once the pilot is ready: a supervised
+        // pilot's worker startup has its own bound and typed failure.
+        let (outcome, stalled) = match ctx.pilot.prepare_attempt() {
+            Some(failure) => (failure, false),
+            None => observe_decisions(ctx.watchdog, || {
+                if sampled {
+                    ctx.pilot.play_sampled(&spec, &ctx.game_caps)
+                } else {
+                    ctx.pilot.play(&spec, &ctx.game_caps)
+                }
+            }),
+        };
         if let GameEnd::SessionError { code, message } = &outcome.end {
             if code == ATTEMPT_PROCESS_DEATH {
                 return Err(PodRunnerError::ProcessDeath {
