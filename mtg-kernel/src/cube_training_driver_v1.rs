@@ -2626,7 +2626,7 @@ impl PlannedStore {
                 .ok_or_else(|| invalid("invalid pending update name"))?;
             if let Some(commit) = read_commit(&directory, update, false, self.host.as_deref())? {
                 check_sampled_commit(sampled, &commit)?;
-                let destination = self.plan_publish(directory, &name)?;
+                let destination = self.plan_publish(directory, &name, update)?;
                 self.plan_mirrors(&destination, update)?;
                 handled.insert(destination);
                 continue;
@@ -2658,17 +2658,38 @@ impl PlannedStore {
     /// A committed pending batch's publication, planned: renamed into
     /// `updates/` under its own name, or dropped when `updates/` already holds
     /// the same commit. Returns its `updates/` path.
+    ///
+    /// #1161 round 5 item 1: the pending copy is dropped only when the
+    /// published copy is intact: the same commit, every file it pins present
+    /// and matching, and its pinned stop record readable. On any damage or
+    /// difference both copies are kept and the open is refused as damage.
     fn plan_publish(
         &mut self,
         directory: PathBuf,
         name: &str,
+        update: u64,
     ) -> Result<PathBuf, TrainingDriverError> {
         let destination = self.root.join("updates").join(name);
         let rename = if destination.try_exists()? {
             if fs::read(destination.join("commit.json"))?
                 != fs::read(directory.join("commit.json"))?
             {
-                return Err(invalid("pending and published commits differ"));
+                return Err(damaged(format!(
+                    "pending and published copies of batch {update} hold different commits; both are kept"
+                )));
+            }
+            let stop = match staged_stop_copy(&destination, update) {
+                Err(TrainingDriverError::Io(message)) => {
+                    return Err(TrainingDriverError::Io(message))
+                }
+                stop => stop,
+            };
+            if read_commit(&destination, update, false, self.host.as_deref())?.is_none()
+                || stop.is_err()
+            {
+                return Err(damaged(format!(
+                    "the published copy of batch {update} is damaged; it and its pending copy are kept"
+                )));
             }
             false
         } else {
@@ -2719,7 +2740,7 @@ impl PlannedStore {
                 continue;
             }
             check_sampled_commit(sampled, &commit)?;
-            let destination = self.plan_publish(directory, &name)?;
+            let destination = self.plan_publish(directory, &name, update)?;
             self.plan_index_mirrors(&destination, update)?;
             self.plan_ledger_copy(&destination, update)?;
             handled.insert(destination);

@@ -1836,3 +1836,30 @@ fn a_stop_refuses_before_any_unrelated_repair() {
     assert!(!batch.exists());
     assert!(root.join("updates/update-0001/commit.json").is_file());
 }
+
+// ---- Round 5 (review of 66b841807) ----
+
+/// Round 5 item 1: D8 never deletes an intact stopped batch. A valid pending
+/// copy of batch 1 pins a stop, and the published copy has the same commit
+/// but has lost its stop.json. Dropping the pending copy would lose the only
+/// intact one, so both copies are kept and the open is refused as damage,
+/// with nothing written.
+#[test]
+fn a_damaged_published_copy_never_replaces_its_pending_copy() {
+    let scratch = Scratch::new("intact-stop");
+    let root = scratch.join("b1");
+    let d8 = |root: &Path| config(root, 2, HostLossPolicy::AbandonTouchedBatch);
+    drop(publish(d8(&root), &natural(), 2));
+    let published = root.join("updates/update-0001");
+    commit_file(&published, "stop.json", &json_bytes(&tripwire_stop(1)).unwrap());
+    let pending = root.join("pending/update-0001");
+    copy_tree(&published, &pending);
+    fs::remove_file(published.join("stop.json")).unwrap();
+    fs::write(root.join(MARKER), b"null\n").unwrap();
+    let error = refused(&root, d8(&root));
+    assert!(
+        matches!(&error, TrainingDriverError::Damaged(message) if message.contains("batch 1")),
+        "{error:?}"
+    );
+    assert!(pending.join("stop.json").is_file());
+}
