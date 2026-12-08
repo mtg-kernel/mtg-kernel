@@ -1758,7 +1758,7 @@ fn fixture_verification(decl_bytes: Vec<u8>, pinned_panel: Option<String>) -> Ru
         declaration_bytes: decl_bytes,
         pinned_panel_sha256: pinned_panel,
         shakedown_manifest: None,
-        m5_restart_authorized: false,
+        m5_binding: None,
     }
 }
 

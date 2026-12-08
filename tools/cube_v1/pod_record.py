@@ -213,6 +213,22 @@ def _sha_or_null(value: Any, path: str) -> str | None:
     return value
 
 
+def _strict_loads(raw: bytes) -> Any:
+    """PR4 round A2 finding 9: strict JSON (no duplicate member, no NaN or infinity), as read_plans.strict_loads."""
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"duplicate member {key!r}")
+            out[key] = value
+        return out
+
+    def refuse(name: str) -> Any:
+        raise ValueError(f"{name} is not JSON")
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=refuse)
+
+
 def _object(value: Any, path: str, keys: tuple[str, ...]) -> dict[str, Any]:
     if not isinstance(value, dict):
         _fail(path, f"must be an object, got {type(value).__name__}")
@@ -839,8 +855,8 @@ def load_records(path: str | Path) -> tuple[list[dict[str, Any]], str]:
     data = Path(path).read_bytes()
     sha = hashlib.sha256(data).hexdigest()
     try:
-        doc = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        doc = _strict_loads(data)
+    except ValueError as exc:
         raise RecordError(f"pod record file is not UTF-8 JSON: {exc}") from exc
     records = doc if isinstance(doc, list) else [doc]
     if not records:

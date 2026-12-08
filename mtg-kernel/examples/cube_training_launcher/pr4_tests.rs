@@ -22,7 +22,8 @@ fn with_entry(root: &Path, spec: &mut Value, kind: &str, body: Value) {
 
 /// D12's binding of `run`: Full mode on the spec's census.
 fn calibration_entry(spec: &Value, run: &str) -> Value {
-    json!({"run":run,"tripwire":{"mode":"full","baseline":spec["baseline"]["pin"]}})
+    json!({"run":run,"tripwire":{"mode":"full","baseline":spec["baseline"]["pin"]},
+        "pilot":m5_spec_p1(spec),"config_sha256":spec["pilot_config"]["sha256"]})
 }
 
 fn calibrate_args(root: &Path, run: &str) -> Args {
@@ -219,7 +220,16 @@ fn m5_calibration_plays_the_ring_under_read_rules_and_publishes_last() {
         [1, 0].map(|d| lines[9].matchup_decks[d])
     );
     // The receipt is the record of the execution: it pins its hashed files.
-    let read = calibrate::read_execution(&exec_dir).unwrap();
+    let read = calibrate::read_execution(
+        &exec_dir,
+        &calibrate::ExecutionExpectation {
+            run: "v1",
+            execution: 0,
+            pilot: &calibrate::pilot_info(&plan.pin),
+            binary: &plan.binary,
+        },
+    )
+    .unwrap();
     assert_eq!(read, receipt);
     assert!(
         !String::from_utf8(fs::read(exec_dir.join("execution.json")).unwrap())
@@ -484,11 +494,19 @@ fn m5_read_refuses_a_set_without_its_binding_before_any_write() {
         error.contains("no m5_read_set entry for dose-m5/v1/dose-0"),
         "{error}"
     );
+    // Gate 4's panel pin comes before any binding that reads the panel.
+    with_entry(
+        &root.0,
+        &mut spec,
+        "m5_panel",
+        json!({"run":"v1","panel_sha256":manifest["panel_sha256"]}),
+    );
     let entry = |plan_set: &Value| {
         json!({"namespace":"dose-m5","run":"v1","set":"dose-0","plan_set_sha256":plan_set,
             "units":manifest["units"],"reserved":manifest["reserved"],"replaces":manifest["replaces"],
             "retired":manifest["retired"],"panel_sha256":manifest["panel_sha256"],
-            "tripwire":{"mode":"full","baseline":spec["baseline"]["pin"]}})
+            "tripwire":{"mode":"full","baseline":spec["baseline"]["pin"]},
+            "pilot":m5_spec_p1(&spec),"config_sha256":spec["pilot_config"]["sha256"]})
     };
     let mut wrong = spec.clone();
     with_entry(
@@ -594,4 +612,298 @@ fn m5_dose_builders_are_the_marks_checkpoint_and_the_lineages_own_checkpoint_0()
         lineage_initial_checkpoint(root, 3),
         root.join("b3").join("initial/checkpoint.json")
     );
+}
+
+// ---------------------------------------------------------------------------
+// PR4 round A2 (findings 1, 6, 8 and 12, and part B's Gate 4 panel pin): each
+// test fails at 0551219ed, shown by a run, unless its note says otherwise.
+// ---------------------------------------------------------------------------
+
+/// The parity case `name`'s manifest text, with `edits` applied.
+fn parity_manifest(name: &str, edits: &[(&str, &str)]) -> String {
+    #[derive(serde::Deserialize)]
+    struct Case {
+        name: String,
+        manifest_json: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Cases {
+        cases: Vec<Case>,
+    }
+    let cases: Cases = serde_json::from_str(include_str!(
+        "../../tests/fixtures/cube_v1/dose_m5_restart_cases.json"
+    ))
+    .unwrap();
+    let mut text = cases
+        .cases
+        .into_iter()
+        .find(|case| case.name == name)
+        .unwrap()
+        .manifest_json;
+    for (old, new) in edits {
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        text = text.replace(old, new);
+    }
+    text
+}
+
+/// An `m5-read` of `dose-m5/v1/<set>` on the certified fixture, with the set's
+/// manifest written, its read declaration pinned and Gate 4's panel pin.
+fn read_fixture(root: &Path, set: &str, manifest_text: &str) -> (Args, Value) {
+    let (_, mut spec) = m5_certified_fixture(root);
+    let set_dir = root.join("dose-m5/v1").join(set);
+    fs::create_dir_all(&set_dir).unwrap();
+    fs::write(set_dir.join("manifest.json"), manifest_text).unwrap();
+    spec["read_declaration"] = write_pin(root, "a6.md", b"fixture declaration\n");
+    let manifest: Value = serde_json::from_str(manifest_text).unwrap();
+    with_entry(
+        root,
+        &mut spec,
+        "m5_panel",
+        json!({"run":"v1","panel_sha256":manifest["panel_sha256"]}),
+    );
+    let argv = [
+        "m5-read".to_owned(),
+        root.display().to_string(),
+        format!("dose-m5/v1/{set}"),
+        root.join("m5-inputs").display().to_string(),
+        "--execution".to_owned(),
+        "0".to_owned(),
+        "--threads".to_owned(),
+        "1".to_owned(),
+    ];
+    (Args::parse(&argv).unwrap(), spec)
+}
+
+/// A set's m5_read_set binding on `spec`: its manifest fields, Full mode on the
+/// census, and `pilot` and `config` as the pilot's identity.
+fn read_set_binding(spec: &Value, manifest: &Value, pilot: Value, config: &Value) -> Value {
+    json!({"namespace":manifest["namespace"],"run":manifest["run"],"set":manifest["set"],
+        "plan_set_sha256":manifest["plan_set_sha256"],"units":manifest["units"],
+        "reserved":manifest["reserved"],"replaces":manifest["replaces"],
+        "retired":manifest["retired"],"panel_sha256":manifest["panel_sha256"],
+        "tripwire":{"mode":"full","baseline":spec["baseline"]["pin"]},
+        "pilot":pilot,"config_sha256":config})
+}
+
+#[test]
+fn a2_a_k2_phase_read_is_refused_until_pr5() {
+    // Finding 1: ordinal 8 of the S = 0.09 map is k2-64, whose pilot is the
+    // gate pilot; no P1 plan runs under a K2 label.
+    let root = Scratch::new();
+    let text = parity_manifest(
+        "v1 dose-0 fresh",
+        &[
+            ("\"set\": \"dose-0\"", "\"set\": \"dose-8\""),
+            ("prep-dose-0/exec-0", "prep-dose-8/exec-0"),
+        ],
+    );
+    let (args, spec) = read_fixture(&root.0, "dose-8", &text);
+    fs::write(&args.inputs, spec.to_string()).unwrap();
+    let error = m5_launch_unchecked(&args).unwrap_err().to_string();
+    assert!(error.contains("K2-phase read"), "{error}");
+    assert!(!root.0.join("dose-m5/v1/dose-8/exec-0").exists());
+}
+
+#[test]
+fn a2_a_read_binding_names_p1s_pin_and_config() {
+    // Finding 1 (ruling 2): the binding carries the seven-field pin and config
+    // digest of the pilot that plays the read, which must be P1's.
+    let root = Scratch::new();
+    let text = parity_manifest("v1 dose-0 fresh", &[]);
+    let manifest: Value = serde_json::from_str(&text).unwrap();
+    let (args, spec) = read_fixture(&root.0, "dose-0", &text);
+    let p1 = serde_json::to_value(m5_spec_p1(&spec)).unwrap();
+    let mut other = p1.clone();
+    other["checkpoint_sha256"] = json!("ab".repeat(32));
+    for (pilot, config) in [
+        (other, spec["pilot_config"]["sha256"].clone()),
+        (p1.clone(), json!("cd".repeat(32))),
+    ] {
+        let mut bound = spec.clone();
+        let entry = read_set_binding(&spec, &manifest, pilot, &config);
+        with_entry(&root.0, &mut bound, "m5_read_set", entry);
+        fs::write(&args.inputs, bound.to_string()).unwrap();
+        let error = m5_launch_unchecked(&args).unwrap_err().to_string();
+        assert!(error.contains("P1's pin and config"), "{error}");
+    }
+    // Bound to P1 it gets past its binding (the fixture's B1 never trained).
+    let mut bound = spec.clone();
+    let entry = read_set_binding(&spec, &manifest, p1, &spec["pilot_config"]["sha256"]);
+    with_entry(&root.0, &mut bound, "m5_read_set", entry);
+    fs::write(&args.inputs, bound.to_string()).unwrap();
+    let error = m5_launch_unchecked(&args).unwrap_err().to_string();
+    assert!(error.contains("commit.json"), "{error}");
+}
+
+#[test]
+fn a2_a_calibration_binding_names_p1s_pin_and_config() {
+    // Finding 1 (ruling 2), for D12's ring.
+    let root = Scratch::new();
+    let (_, mut spec) = m5_certified_fixture(&root.0);
+    let mut entry = calibration_entry(&spec, "v1");
+    entry["pilot"]["checkpoint_sha256"] = json!("ab".repeat(32));
+    with_entry(&root.0, &mut spec, "m5_calibration", entry);
+    let error = calibration_plan(&calibrate_args(&root.0, "v1"), &spec)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("P1's pin and config"), "{error}");
+}
+
+#[test]
+fn a2_a_calibration_execution_is_validated_whole_before_its_rerun() {
+    // Finding 8: execution 0 met a watchdog halt, so a rerun is allowed, but
+    // only on an execution 0 whose whole listing and rows check out.
+    let root = Scratch::new();
+    let (_, mut spec) = m5_certified_fixture(&root.0);
+    let entry = calibration_entry(&spec, "v1");
+    with_entry(&root.0, &mut spec, "m5_calibration", entry);
+    let args = calibrate_args(&root.0, "v1");
+    let plan = calibration_plan(&args, &spec).unwrap();
+    let watchdog = GameEnd::Terminal {
+        code: WATCHDOG_CODE.to_owned(),
+        classification: WATCHDOG_CLASSIFICATION.to_owned(),
+        reason: WATCHDOG_REASON.to_owned(),
+    };
+    let pilot = RingPilot {
+        ends: BTreeMap::from([(ring_env_seed(&plan, 50), watchdog)]),
+    };
+    calibrate::apply(&plan, &root.0, 1, "host-a", &pilot).unwrap();
+    drop(plan);
+    let exec0 = root.0.join("m5-calibration/v1/exec-0");
+    let timing = fs::read(exec0.join("timing.jsonl")).unwrap();
+    fs::remove_file(exec0.join("timing.jsonl")).unwrap();
+    let error = calibration_plan(&args, &spec).err().unwrap().to_string();
+    assert!(error.contains("listing"), "{error}");
+    fs::write(exec0.join("timing.jsonl"), &timing).unwrap();
+    fs::write(exec0.join("notes.txt"), b"x").unwrap();
+    let error = calibration_plan(&args, &spec).err().unwrap().to_string();
+    assert!(error.contains("listing"), "{error}");
+    fs::remove_file(exec0.join("notes.txt")).unwrap();
+    assert_eq!(calibration_plan(&args, &spec).unwrap().execution, 1);
+}
+
+/// B1 prepared on the certified fixture, with its training_run entry, ready
+/// for a fresh `m5-run` (the prefix stays the preparation's).
+fn certified_prepared_for_run(root: &Path) -> Value {
+    let (_, spec) = m5_certified_fixture(root);
+    let prepared = m5_launch(&m5_args(root, "m5-prepare", "b1"), &spec)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut training = spec.clone();
+    let mut manifest = fs::read_to_string(spec["manifest"]["path"].as_str().unwrap()).unwrap();
+    append_entry(
+        &mut manifest,
+        6,
+        "training_run",
+        json!({"run_id":"m5-train/b1","tripwire":prepared["tripwire"],
+            "files":{"run.json":prepared["run_json_sha256"]}}),
+    );
+    m5_use_manifest(root, &mut training, &manifest);
+    training["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    training
+}
+
+#[test]
+fn a2_m5_run_trains_b1_only_after_gate_4_pins_its_panel() {
+    // Part B (04:38Z addendum item 1) with finding 6: a fresh m5-run of B1 is
+    // refused, before anything is written, until the m5_panel entry exists.
+    let root = Scratch::new();
+    let training = certified_prepared_for_run(&root.0);
+    let run = m5_args(&root.0, "m5-run", "b1");
+    let error = m5_launch(&run, &training).unwrap_err().to_string();
+    assert!(
+        error.contains("no m5_panel entry for dose-m5/v1"),
+        "{error}"
+    );
+    let mut pinned = training.clone();
+    with_entry(
+        &root.0,
+        &mut pinned,
+        "m5_panel",
+        json!({"run":"v1","panel_sha256":"ab".repeat(32)}),
+    );
+    pinned["manifest_prefix_sha256"] = training["manifest_prefix_sha256"].clone();
+    // Pinned, the run opens and plays (this test binary is no D9 worker, so it
+    // ends on a process-death stop).
+    let receipts = m5_launch_writes(&run, &pinned).unwrap();
+    let exit = receipts.last().unwrap();
+    assert_eq!(exit["event"], "exit", "{exit}");
+}
+
+#[test]
+fn a2_a_read_worker_plays_only_the_supervisors_snapshot() {
+    // Finding 12, the worker's half: inputs that differ from the supervisor's
+    // admitted digest are a typed refusal, reported beside the journal. (The
+    // worker's arguments are new, so this half has no run at 0551219ed; the
+    // supervisor's half is the lib test a2_the_supervisor_checks_each_record_
+    // against_its_own_plan.)
+    let root = Scratch::new();
+    let (_, spec) = m5_certified_fixture(&root.0);
+    let inputs = root.0.join("m5-inputs");
+    fs::write(&inputs, spec.to_string()).unwrap();
+    let journal = root.0.join("pod-0.journal.jsonl");
+    let argv: Vec<String> = [
+        inputs.display().to_string(),
+        "00".repeat(32),
+        root.0.display().to_string(),
+        "dose-m5/v1/dose-0".to_owned(),
+        "11".repeat(32),
+        root.0.join("plan.json").display().to_string(),
+        "22".repeat(32),
+        "0".to_owned(),
+        root.0.join("record.json").display().to_string(),
+        root.0.join("timing.jsonl").display().to_string(),
+        journal.display().to_string(),
+        "0".to_owned(),
+        "1".to_owned(),
+    ]
+    .into();
+    let _ = m5::reads::run_worker(&argv);
+    let report: Value =
+        serde_json::from_slice(&fs::read(root.0.join("pod-0.journal.jsonl.failure.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["kind"], "refused");
+    assert!(report["message"]
+        .as_str()
+        .unwrap()
+        .contains("admitted inputs"));
+    assert!(!journal.exists());
+}
+
+#[test]
+fn a2_a_binding_reads_only_its_runs_earlier_m5_panel_pin() {
+    // Finding 6 with part B: admission refuses a manifest whose m5_read_set
+    // entry carries a panel digest that no earlier m5_panel entry of its run
+    // pins, and a run whose panel is pinned twice.
+    let root = Scratch::new();
+    let text = parity_manifest("v1 dose-0 fresh", &[]);
+    let manifest: Value = serde_json::from_str(&text).unwrap();
+    let (_, spec) = m5_certified_fixture(&root.0);
+    let p1 = serde_json::to_value(m5_spec_p1(&spec)).unwrap();
+    let binding = read_set_binding(&spec, &manifest, p1, &spec["pilot_config"]["sha256"]);
+    let panel = json!({"run":"v1","panel_sha256":manifest["panel_sha256"]});
+    let admitted = |entries: &[(&str, &Value)]| {
+        let mut with = spec.clone();
+        for (kind, body) in entries {
+            with_entry(&root.0, &mut with, kind, (*body).clone());
+        }
+        let inputs: m5::M5Inputs = serde_json::from_value(with).unwrap();
+        m5::admit(&inputs).err().map(|error| error.to_string())
+    };
+    assert_eq!(
+        admitted(&[("m5_panel", &panel), ("m5_read_set", &binding)]),
+        None
+    );
+    for entries in [
+        vec![("m5_read_set", &binding)],
+        vec![("m5_read_set", &binding), ("m5_panel", &panel)],
+    ] {
+        let error = admitted(&entries).unwrap();
+        assert!(error.contains("no earlier m5_panel entry"), "{error}");
+    }
+    let error = admitted(&[("m5_panel", &panel), ("m5_panel", &panel)]).unwrap();
+    assert!(error.contains("pinned twice"), "{error}");
 }

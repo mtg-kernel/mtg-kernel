@@ -80,11 +80,11 @@ use mtg_kernel::cube_pod_runner_v1::{seed, PodPins, SeedPart, DEFAULT_WATCHDOG_S
 use mtg_kernel::cube_read_plan_v1::sha256_hex;
 use mtg_kernel::cube_seat_v1::GamePilot;
 use mtg_kernel::cube_training_driver_v1::{
-    load_checkpoint_read_only_bytes_v1, m5_pilot_config_sha256, m5_run_id, m5_run_phase,
-    verify_m5_manifest_bytes, CensusBaselinePin, CensusEvidence, Checkpoint, M5Phase, M5RunBinding,
-    M5Sizing, OpenIntent, PilotPin, PilotProvider, ResumeAuthorization, RunConfig, TrainingDriver,
-    TrainingDriverError, M4_SMOKE_NAMESPACE, M5_CENSUS_DRAFTED_BLOCKS, M5_CENSUS_DRAFTED_GAMES,
-    M5_NAMESPACE,
+    load_checkpoint_read_only_bytes_v1, m5_panel_digest, m5_pilot_config_sha256, m5_run_id,
+    m5_run_phase, verify_m5_manifest_bytes, CensusBaselinePin, CensusEvidence, Checkpoint, M5Phase,
+    M5RunBinding, M5Sizing, OpenIntent, PilotPin, PilotProvider, ResumeAuthorization, RunConfig,
+    TrainingDriver, TrainingDriverError, M4_SMOKE_NAMESPACE, M5_CENSUS_DRAFTED_BLOCKS,
+    M5_CENSUS_DRAFTED_GAMES, M5_NAMESPACE,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1973,6 +1973,25 @@ fn plan(
         return Err(external(
             "P1's certified export",
             "m5-run plays P1 only through it, and inputs give no pilot_export".into(),
+        ));
+    }
+    // PR4 part B with round A2 finding 6 (lead addendum, 2026-12-08 04:38Z
+    // item 1): B<n>'s first update runs only once Gate 4 has pinned
+    // dose-m5/v<n>'s panel by its one m5_panel entry. Only a fresh run starts
+    // that update (a resume continues a run that started), and the manifest is
+    // append-only, so every fresh B run checks it, after every check above.
+    let panel_run = format!("v{lineage}");
+    if !args.prepare
+        && is_builder
+        && args.resume.is_none()
+        && m5_panel_digest(&admitted.entries, &panel_run).is_none()
+    {
+        return Err(external(
+            "M5-MANIFEST.md",
+            format!(
+                "it has no m5_panel entry for dose-m5/{panel_run}: {run} trains only after Gate 4 pins its panel"
+            )
+            .into(),
         ));
     }
     Ok(Plan {

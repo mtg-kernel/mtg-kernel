@@ -1605,6 +1605,18 @@ pub fn execute_ring_games(
             "ring games must have distinct ids".to_owned(),
         ));
     }
+    // PR4 round A2 (advisory): a deck id outside the ring is a typed error,
+    // never an index.
+    if let Some(game) = games
+        .iter()
+        .find(|game| game.decks.iter().any(|&deck| deck as usize >= decks.len()))
+    {
+        return Err(PodRunnerError::InvalidPlan(format!(
+            "ring game {} names a deck outside the ring's {} decks",
+            game.game,
+            decks.len()
+        )));
+    }
     let finalized: Mutex<Vec<Option<FinalizedRingGame>>> = Mutex::new(vec![None; games.len()]);
     let hook = |record: &PodGameRecord,
                 timings: &[AttemptTiming],

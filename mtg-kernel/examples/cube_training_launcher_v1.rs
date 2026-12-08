@@ -969,13 +969,7 @@ fn main() -> ExitCode {
     // PR4: a dose-m5 read's pod worker, started by its supervisor.
     if let [flag, rest @ ..] = argv.as_slice() {
         if flag == m5::reads::WORKER_FLAG {
-            return match m5::reads::run_worker(rest) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("{e}");
-                    ExitCode::FAILURE
-                }
-            };
+            return m5::reads::run_worker(rest);
         }
     }
     if let [flag, path, interval] = argv.as_slice() {

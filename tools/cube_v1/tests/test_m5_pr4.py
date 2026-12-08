@@ -16,6 +16,7 @@ CUBE_V1_DIR = Path(__file__).resolve().parent.parent
 REPO = CUBE_V1_DIR.parent.parent
 sys.path.insert(0, str(CUBE_V1_DIR))
 
+import deal  # noqa: E402
 import deck_signal_summary as dss  # noqa: E402
 import read_plans  # noqa: E402
 import read_sets  # noqa: E402
@@ -78,11 +79,30 @@ def render_m5_manifest(entries: list[dict]) -> bytes:
     return out
 
 
+CENSUS = {"run": "census-b-r3", "summary_sha256": "1" * 64}
+P1_PIN = {"checkpoint_sha256": "2" * 64, "decoding": "sample-temp1-wide-v1"}
+P1_CONFIG = "3" * 64
+Q8_RECORD = dss.q8_sizing(3242591731706757 / 36028797018963968, observed=1024, halted=0,
+                          interruption=None).to_record()
+
+
 def read_set_entry(man: dict) -> dict:
+    """A set's m5_read_set binding: its manifest fields, Full mode on the census, and P1's identity."""
     return {"kind": "m5_read_set", "namespace": man["namespace"], "run": man["run"], "set": man["set"],
             "plan_set_sha256": man["plan_set_sha256"], "units": man["units"], "reserved": man["reserved"],
             "replaces": man["replaces"], "retired": man["retired"], "panel_sha256": man["panel_sha256"],
-            "tripwire": {"mode": "full", "baseline": {"run": "census-b-r3"}}}
+            "tripwire": {"mode": "full", "baseline": CENSUS}, "pilot": P1_PIN, "config_sha256": P1_CONFIG}
+
+
+def bound(man: dict) -> list[dict]:
+    """The entries that bind a set: its run's m5_panel pin (when it reads the panel), then its binding."""
+    panel = [{"kind": "m5_panel", "run": man["run"], "panel_sha256": man["panel_sha256"]}]
+    return (panel if man["panel_sha256"] is not None else []) + [read_set_entry(man)]
+
+
+def restart(lineage: int, signed: bool = True) -> dict:
+    entry = {"kind": "restart", "lineage": lineage, "initial_state_sha256": "4" * 64}
+    return entry | ({"signature_line": "Research lead, restart authorized"} if signed else {})
 
 
 def write_manifest(root: Path, man: dict) -> Path:
@@ -97,10 +117,32 @@ def parity_case(name: str) -> dict:
     return next(json.loads(case["manifest_json"]) for case in doc["cases"] if case["name"] == name)
 
 
+def m5_spec(directory: Path, *entries: dict, name: str = "M5-MANIFEST.md") -> read_sets.M5ManifestSpec:
+    """A pinned M5-MANIFEST.md through Gate 4 plus `entries`, written to `directory` with the signed notes
+    of its signed entries beside it (D0's rule: entry-<seq>.note.md holds the signature line)."""
+    base = [{"kind": "d11_signed", "lead_branch": "lead"}, {"kind": "m5_census", "census": CENSUS},
+            {"kind": "m5_pilot", "role": "p1", "pin": P1_PIN, "config_sha256": P1_CONFIG},
+            {"kind": "m5_sizing", "q8": Q8_RECORD, "initial_state_sha256": "5" * 64}]
+    rendered = []
+    directory.mkdir(parents=True, exist_ok=True)
+    for seq, entry in enumerate(base + list(entries), 1):
+        if "signature_line" in entry:
+            note = f"Restart note.\n{entry['signature_line']}\n".encode("utf-8")
+            (directory / f"entry-{seq}.note.md").write_bytes(note)
+            entry = entry | {"note_path": f"entry-{seq}.note.md",
+                             "note_sha256": hashlib.sha256(note).hexdigest()}
+        rendered.append(entry)
+    raw = render_m5_manifest(rendered)
+    path = directory / name
+    path.write_bytes(raw)
+    return read_sets.M5ManifestSpec(path, hashlib.sha256(raw).hexdigest())
+
+
 class DoseM5RestartReservationsTest(unittest.TestCase):
     """D11.5 item 4 and D11.8 item 1: a restart lineage n reads on dose-m5 v<n> at units [32(n-1), 32n),
     and a set interrupted on the stopped lineage is replaced under -restart-<k>, retiring exactly its
-    unused reserved units, with its lineage's restart entry and its own m5_read_set entry."""
+    unused reserved units, with its lineage's signed restart entry and its own m5_read_set entry (PR4 round
+    A2 finding 5: the same rules as the Rust launcher's)."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -115,66 +157,110 @@ class DoseM5RestartReservationsTest(unittest.TestCase):
         for pod in range(6):  # pods 0..5 started; execution 0 left no receipt
             (timing / f"pod-{pod}.jsonl").write_bytes(b"")
         self.restart = parity_case("v2 restart of an interrupted v1 ordinal")
+        self.seq = 0
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def spec(self, *entries: dict) -> read_sets.M5ManifestSpec:
-        raw = render_m5_manifest([{"kind": "d11_signed", "lead_branch": "lead"}, *entries])
-        return read_sets.M5ManifestSpec(raw, hashlib.sha256(raw).hexdigest())
+        self.seq += 1
+        return m5_spec(self.root / "records" / str(self.seq), *entries)
 
     def test_a_restart_retires_the_unused_units_of_its_interrupted_predecessor(self):
         read_sets.verify_d8_v3_against_root(
-            self.root, self.restart,
-            shakedown_manifest=self.spec({"kind": "restart", "lineage": 2}, read_set_entry(self.restart)))
+            self.root, self.restart, shakedown_manifest=self.spec(restart(2), *bound(self.restart)))
 
     def test_a_restart_run_without_its_m5_binding_is_refused(self):
-        for spec in (None, self.spec(read_set_entry(self.restart)),
-                     self.spec({"kind": "restart", "lineage": 2})):
-            with self.subTest(spec=spec is not None), self.assertRaises(read_sets.SetError):
+        for name, spec in (("no manifest", None), ("no restart entry", self.spec(*bound(self.restart))),
+                           ("no binding", self.spec(restart(2))),
+                           ("an unsigned restart stub", self.spec(restart(2, signed=False), *bound(self.restart)))):
+            with self.subTest(name), self.assertRaises(read_sets.SetError):
                 read_sets.verify_d8_v3_against_root(self.root, self.restart, shakedown_manifest=spec)
+
+    def test_a_v1_set_without_its_binding_is_refused(self):
+        # Round A2 finding 5: v1 is no exemption.
+        fresh = parity_case("v1 dose-0 fresh")
+        with self.assertRaisesRegex(read_sets.SetError, "bound by the pinned M5-MANIFEST.md"):
+            read_sets.verify_m5_read_binding(None, fresh)
+        with self.assertRaisesRegex(read_sets.SetError, "exactly one m5_read_set entry"):
+            read_sets.verify_m5_read_binding(self.spec(), fresh)
+        read_sets.verify_m5_read_binding(self.spec(*bound(fresh)), fresh)
+
+    def test_the_binding_names_the_census_and_p1(self):
+        fresh = parity_case("v1 dose-0 fresh")
+        panel = bound(fresh)[0]
+        for key, value, message in (
+                ("tripwire", {"mode": "full", "baseline": {"run": "census-b-r9"}}, "Full mode on the Gate 2"),
+                ("tripwire", {"mode": "q9"}, "Full mode on the Gate 2"),
+                ("pilot", P1_PIN | {"checkpoint_sha256": "6" * 64}, "P1's pin and config"),
+                ("config_sha256", "7" * 64, "P1's pin and config")):
+            with self.subTest(key=key, value=value):
+                spec = self.spec(panel, read_set_entry(fresh) | {key: value})
+                with self.assertRaisesRegex(read_sets.SetError, message):
+                    read_sets.verify_m5_read_binding(spec, fresh)
+
+    def test_a_k2_phase_read_is_refused_until_pr5(self):
+        # Round A2 finding 1: ordinal 11 of the S = 0.09 map is k2-256.
+        k2 = parity_case("v2 dose-11, the last ordinal")
+        with self.assertRaisesRegex(read_sets.SetError, "K2-phase read"):
+            read_sets.verify_m5_read_binding(self.spec(restart(2), *bound(k2)), k2)
 
     def test_retired_must_equal_the_predecessors_unused_units(self):
         wrong = dict(self.restart, retired=[[7, 32]])
         wrong["plan_set_sha256"] = read_plans.plan_set_sha256(wrong["plans"])
-        spec = self.spec({"kind": "restart", "lineage": 2}, read_set_entry(wrong))
+        spec = self.spec(restart(2), *bound(wrong))
         with self.assertRaisesRegex(read_sets.SetError, "unused reserved ranges"):
             read_sets.verify_d8_v3_against_root(self.root, wrong, shakedown_manifest=spec)
 
     def test_the_binding_must_equal_the_set_manifest(self):
-        entry = read_set_entry(self.restart) | {"retired": [[6, 31]]}
-        spec = self.spec({"kind": "restart", "lineage": 2}, entry)
+        entries = bound(self.restart)
+        entries[-1] = entries[-1] | {"retired": [[6, 31]]}
+        spec = self.spec(restart(2), *entries)
         with self.assertRaisesRegex(read_sets.SetError, "retired differs"):
             read_sets.verify_d8_v3_against_root(self.root, self.restart, shakedown_manifest=spec)
 
     def test_an_interrupted_ordinal_must_be_replaced_not_read_fresh(self):
         fresh = parity_case("v2 dose-11, the last ordinal") | {"set": "dose-3"}
         fresh["prep_set"] = "dose-m5/v2/prep-dose-3/exec-0"
-        spec = self.spec({"kind": "restart", "lineage": 2}, read_set_entry(fresh))
+        spec = self.spec(restart(2), *bound(fresh))
         with self.assertRaisesRegex(read_sets.SetError, "must use a -restart-<k> name"):
             read_sets.verify_d8_v3_against_root(self.root, fresh, shakedown_manifest=spec)
 
     def test_a_restart_lineage_reads_every_other_ordinal_fresh(self):
         # D11.5 item 4: the new lineage trains from B1 update 0, so ordinals that were not in
-        # progress take their plain names on its fresh panel.
-        fresh = parity_case("v2 dose-11, the last ordinal")
-        spec = self.spec({"kind": "restart", "lineage": 2}, read_set_entry(fresh))
+        # progress take their plain names on its fresh panel (here k1-160, ordinal 5).
+        fresh = parity_case("v2 dose-11, the last ordinal") | {"set": "dose-5"}
+        fresh["prep_set"] = "dose-m5/v2/prep-dose-5/exec-0"
+        spec = self.spec(restart(2), *bound(fresh))
         read_sets.verify_d8_v3_against_root(self.root, fresh, shakedown_manifest=spec)
 
-    def test_the_panel_digest_comes_from_the_sets_binding(self):
-        # Gate 4 and item 5: a dose-m5 set's panel digest is its m5_read_set entry's, equal to its manifest.
-        dose = parity_case("v2 dose-11, the last ordinal")
-        spec = self.spec({"kind": "restart", "lineage": 2}, read_set_entry(dose))
+    def test_the_panel_digest_is_the_lineages_own_m5_panel_pin(self):
+        # Part B with round A2 finding 6: a dose-m5 set reads its run's one m5_panel pin, pinned before
+        # its binding; a restart lineage's fresh panel is never compared with v1's declaration digest.
+        dose = parity_case("v2 dose-11, the last ordinal") | {"set": "dose-5"}
+        dose["prep_set"] = "dose-m5/v2/prep-dose-5/exec-0"
+        spec = self.spec(restart(2), *bound(dose))
         self.assertEqual(read_sets.resolve_pinned_panel(dose, None, spec), dose["panel_sha256"])
-        self.assertEqual(read_sets.resolve_pinned_panel(dose, dose["panel_sha256"], spec), dose["panel_sha256"])
+        self.assertEqual(read_sets.resolve_pinned_panel(dose, "f" * 64, spec), dose["panel_sha256"])
+        v1 = parity_case("v1 dose-0 fresh")
+        v1_spec = self.spec(*bound(v1))
         with self.assertRaises(read_sets.SetError):
-            read_sets.resolve_pinned_panel(dose, "f" * 64, spec)
-        other = read_set_entry(dose) | {"panel_sha256": "f" * 64}
-        with self.assertRaisesRegex(read_sets.SetError, "panel_sha256 differs"):
-            read_sets.resolve_pinned_panel(dose, None, self.spec({"kind": "restart", "lineage": 2}, other))
-        # Without M5-MANIFEST.md, a restart run's set has no binding at all.
-        with self.assertRaises(read_sets.SetError):
-            read_sets.verify_m5_read_binding(None, dose)
+            read_sets.resolve_pinned_panel(v1, "f" * 64, v1_spec)
+        panel, binding = bound(dose)
+        for name, entries in (
+                ("no m5_panel", [binding]),
+                ("another digest", [panel | {"panel_sha256": "f" * 64}, binding]),
+                ("pinned after the binding", [binding, panel]),
+                ("pinned twice", [panel, panel, binding])):
+            with self.subTest(name), self.assertRaises(read_sets.SetError):
+                read_sets.resolve_pinned_panel(dose, None, self.spec(restart(2), *entries))
+
+    def test_the_manifest_writer_runs_the_m5_checks(self):
+        # Round A2 finding 5: publication applies the same binding and history checks.
+        (self.root / "w" / "dose-m5" / "v1" / "dose-0").mkdir(parents=True)
+        with self.assertRaisesRegex(read_sets.SetError, "bound by the pinned M5-MANIFEST.md"):
+            read_plans.write_set(self.root / "w", parity_case("v1 dose-0 fresh"), {})
+        self.assertFalse((self.root / "w" / "dose-m5" / "v1" / "dose-0" / "manifest.json").exists())
 
     def test_a_d8_shakedown_manifest_never_binds_a_dose_m5_set(self):
         with self.assertRaisesRegex(read_sets.SetError, "bound by M5-MANIFEST.md"):
@@ -298,30 +384,63 @@ def ring_line(index: int, *, result: str, run: str = "v1", execution: int = 0) -
     return row
 
 
-def write_ring(exec_dir: Path, rows: list[dict], *, stop: dict | None = None, watchdog: list[int] | None = None,
-               ended: str = "complete") -> None:
+def sample_game(namespace: str, run: str, pod: int, game: int) -> bool:
+    """m4-interfaces/v3 section 4's preselection at denominator 16 (Rust is_pilot_sample_game)."""
+    return deal.seed(["pilot-sample", namespace, run, pod, game]) % 16 == 0
+
+
+def ring_sidecar(rows: list[dict], run: str = "v1") -> dict:
+    """The ring's pilot-path sidecar over `rows`: its preselected games, each with 50 null decisions."""
+    sampled = sum(1 for row in rows if sample_game("m5-calibration", run, 0, row["index"]))
+    return {"schema": "mtg-kernel-cube-pilot-path/v1", "namespace": "m5-calibration", "run": run,
+            "segment": None, "update": None, "pilot": P1_INFO, "sample_denom": 16, "total_games": len(rows),
+            "sampled_games": sampled, "sampled_attempts": sampled, "sampled_decisions": 50 * sampled,
+            "sampled_refused_decisions": 0, "offered_decisions_null": 0, "offered_actions_null": 0,
+            "chosen_null": 50 * sampled, "offered_decisions_by_card": {}, "offered_actions_by_card": {},
+            "chosen_by_card": {}}
+
+
+P1_INFO = {"kind": "checkpoint", "pin": "c" * 64, "decoding": "sample-temp1-wide-v1"}
+
+
+def write_ring(exec_dir: Path, rows: list[dict], *, stop: dict | None = None, ended: str = "complete",
+               watchdog: str | None = None, timing: bool = True) -> None:
+    """One whole ring execution in `exec_dir` (`<run>/exec-<e>`), as the Rust launcher writes it."""
     exec_dir.mkdir(parents=True)
     games = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows).encode("utf-8")
     (exec_dir / "games.jsonl").write_bytes(games)
-    (exec_dir / "pilot_path.json").write_bytes(b"{}\n")
-    (exec_dir / "timing.jsonl").write_bytes(b"")
-    files = {"games.jsonl": hashlib.sha256(games).hexdigest(),
-             "pilot_path.json": hashlib.sha256(b"{}\n").hexdigest()}
+    side = (json.dumps(ring_sidecar(rows), indent=2) + "\n").encode("utf-8")
+    (exec_dir / "pilot_path.json").write_bytes(side)
+    if timing:
+        (exec_dir / "timing.jsonl").write_bytes(b"")
+    files = {"games.jsonl": hashlib.sha256(games).hexdigest(), "pilot_path.json": hashlib.sha256(side).hexdigest()}
     if stop is not None:
         raw = (json.dumps(stop, indent=2) + "\n").encode("utf-8")
         (exec_dir / "stop.json").write_bytes(raw)
         files["stop.json"] = hashlib.sha256(raw).hexdigest()
+    halts = [row["index"] for row in rows if row["stop_kind"] == "watchdog_seconds"]
+    if watchdog is None:
+        kind = None if stop is None else stop["kind"]
+        watchdog = (kind if kind in ("hang", "watchdog_stop")
+                    else "rerun_pending" if ended == "complete" and halts else "none")
     receipt = {"schema": dss.CALIBRATION_EXECUTION_SCHEMA, "namespace": "m5-calibration", "run": "v1",
                "execution": 0, "planned_games": 1024, "observed_games": len(rows), "ended": ended,
-               "stop": None if stop is None else stop["kind"], "watchdog_halts": watchdog or [],
-               "binary": "b" * 64, "pilot": {"kind": "checkpoint", "pin": "c" * 64, "decoding": "x"},
-               "files": files}
+               "stop": None if stop is None else stop["kind"], "watchdog_halts": halts, "watchdog": watchdog,
+               "binary": "b" * 64, "pilot": P1_INFO, "files": files}
     (exec_dir / "execution.json").write_bytes((json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
 
 
+def expiring(row: dict) -> dict:
+    """`row` ended on a watchdog expiry."""
+    return row | {"end": {"kind": "terminal", "code": "watchdog", "classification": "watchdog",
+                          "reason": "watchdog_seconds"}, "completed": False, "stop_kind": "watchdog_seconds",
+                  "winner_player": None, "draw": False, "score": None}
+
+
 class CalibrationA3Test(unittest.TestCase):
-    """A3 (Opus review of PR1; M5 rulings item 3): D12's interruption comes only from the execution's own
-    stop record, so a rate rule that fires on the last game voids the ring with all 1,024 games observed."""
+    """A3 (Opus review of PR1; M5 rulings item 3) and PR4 round A2 finding 8: D12's interruption comes only
+    from the execution's own stop record, the whole execution is validated, a watchdog outcome is explicit,
+    and only a standing ring, labelled as P1's, publishes spread estimates."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -333,8 +452,11 @@ class CalibrationA3Test(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def exec_dir(self, name: str) -> Path:
+        return self.root / name / "v1" / "exec-0"
+
     def summary(self, name: str, **kwargs) -> dict:
-        exec_dir = self.root / name / "exec-0"
+        exec_dir = self.exec_dir(name)
         write_ring(exec_dir, kwargs.pop("rows", self.rows), **kwargs)
         return dss.calibration_summary(exec_dir, resamples=200)
 
@@ -350,8 +472,10 @@ class CalibrationA3Test(unittest.TestCase):
         self.assertEqual(out["interruption"], "tripwire")
         self.assertTrue(out["void"])
         self.assertIsNone(out["q8"])
+        # Finding 8: a void ring publishes no spread estimates.
+        self.assertIsNone(out["summary"])
 
-    def test_the_same_ring_without_a_stop_record_is_sized(self):
+    def test_the_same_ring_without_a_stop_record_is_sized_as_p1s(self):
         out = self.summary("clean")
         self.assertEqual((out["observed"], out["halted"], out["completed"]), (1024, 11, 1013))
         self.assertIsNone(out["interruption"])
@@ -359,11 +483,23 @@ class CalibrationA3Test(unittest.TestCase):
         self.assertEqual(out["halt_share"], "11/1024")
         self.assertEqual(out["halted_by_stop_kind"], {"known": 11})
         self.assertEqual(out["q8"]["b1_updates"] + out["q8"]["k1_updates"], out["q8"]["switch_update"])
+        self.assertIn("played by P1", out["summary"]["label"])
+        self.assertNotIn("uniform", out["summary"]["label"])
 
-    def test_a_watchdog_halt_in_execution_0_voids_until_its_rerun(self):
-        out = self.summary("watchdog", watchdog=[17])
-        self.assertEqual(out["interruption"], "watchdog_rerun_pending")
+    def test_a_watchdog_halt_in_execution_0_is_an_explicit_disposition_not_an_interruption(self):
+        rows = list(self.rows)
+        rows[17] = expiring(rows[17])
+        out = self.summary("watchdog", rows=rows)
+        self.assertIsNone(out["interruption"])
+        self.assertEqual(out["watchdog"], "rerun_pending")
+        self.assertEqual(out["void_reason"], "watchdog_rerun_pending")
         self.assertIsNone(out["q8"])
+        self.assertIsNone(out["summary"])
+        # The disposition is the receipt's own, explicit: one that disagrees with the rows is refused.
+        exec_dir = self.exec_dir("watchdog-unrecorded")
+        write_ring(exec_dir, rows, watchdog="none")
+        with self.assertRaisesRegex(ValueError, "watchdog disposition"):
+            dss.calibration_summary(exec_dir, resamples=200)
 
     def test_a_short_ring_reports_missing_games(self):
         stop = {"schema": dss.CALIBRATION_STOP_SCHEMA, "namespace": "m5-calibration", "run": "v1",
@@ -375,11 +511,148 @@ class CalibrationA3Test(unittest.TestCase):
         self.assertIsNone(out["q8"])
 
     def test_a_tampered_or_unpinned_stop_record_is_refused(self):
-        exec_dir = self.root / "tampered" / "exec-0"
+        exec_dir = self.exec_dir("tampered")
         write_ring(exec_dir, self.rows)
         (exec_dir / "stop.json").write_bytes(b"{}\n")
         with self.assertRaises(ValueError):
             dss.calibration_summary(exec_dir, resamples=200)
+
+    def test_the_whole_execution_is_validated(self):
+        # Finding 8: timing is required, the receipt names this run's directory, and the sidecar is the rows'.
+        exec_dir = self.exec_dir("no-timing")
+        write_ring(exec_dir, self.rows, timing=False)
+        with self.assertRaisesRegex(ValueError, "listing"):
+            dss.calibration_summary(exec_dir, resamples=200)
+        exec_dir = self.root / "elsewhere" / "v2" / "exec-0"
+        write_ring(exec_dir, self.rows)
+        with self.assertRaisesRegex(ValueError, "this run's calibration receipt"):
+            dss.calibration_summary(exec_dir, resamples=200)
+        exec_dir = self.exec_dir("sidecar")
+        write_ring(exec_dir, self.rows)
+        side = json.loads((exec_dir / "pilot_path.json").read_text(encoding="utf-8"))
+        side["total_games"] = 1000
+        raw = (json.dumps(side, indent=2) + "\n").encode("utf-8")
+        (exec_dir / "pilot_path.json").write_bytes(raw)
+        receipt = json.loads((exec_dir / "execution.json").read_text(encoding="utf-8"))
+        receipt["files"]["pilot_path.json"] = hashlib.sha256(raw).hexdigest()
+        (exec_dir / "execution.json").write_bytes((json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
+        with self.assertRaisesRegex(ValueError, "pilot_path.json disagrees"):
+            dss.calibration_summary(exec_dir, resamples=200)
+
+
+class StrictJsonTest(unittest.TestCase):
+    """PR4 round A2 finding 9: Python reads every JSON input with the one strict reader."""
+
+    def test_the_readers_refuse_duplicate_members(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            path.write_bytes(b'{"schema":"x","schema":"y"}')
+            with self.assertRaises(read_sets.SetError):
+                read_sets._load(path)
+            with self.assertRaises(ValueError):
+                read_plans.load_json(path)
+
+    def test_the_strict_reader_refuses_duplicates_and_constants(self):
+        for raw in (b'{"a":1,"a":2}', b'{"a":{"b":1,"b":1}}', b'{"a":NaN}', b'[Infinity]'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                read_plans.strict_loads(raw)
+
+
+class ReferralFromQ8Test(unittest.TestCase):
+    """PR4 round A2 finding 10: the B1 referral's mark comes from the lineage's pinned Q8 record."""
+
+    def test_the_final_b1_mark_is_derived_from_the_pinned_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = m5_spec(Path(tmp))
+            self.assertEqual(readers.lineage_b1_final_mark(spec, "v1")["label"], "b1-159")
+            # A restart lineage with its own record refers on its own final mark.
+            own = dss.q8_sizing(0.05, observed=1024, halted=0, interruption=None).to_record()
+            spec2 = m5_spec(Path(tmp) / "2", restart(2) | {"q8": own})
+            label = readers.lineage_b1_final_mark(spec2, "v2")["label"]
+            self.assertEqual(label, f"b1-{own['b1_updates']}")
+            with self.assertRaises(readers.ReadError):
+                readers.lineage_b1_final_mark(None, "v1")
+
+    def test_a_record_whose_marks_differ_from_its_sizes_is_refused(self):
+        record = json.loads(json.dumps(Q8_RECORD))
+        record["marks"]["b1"]["dose_reads"][-1] += 1
+        with self.assertRaises(ValueError):
+            dss.dose_ordinals_from_q8_record(record)
+
+
+class M5ExecutionAcceptanceTest(unittest.TestCase):
+    """PR4 round A2 finding 7: reporting accepts a dose-m5 execution under the M5 rule: every pod's
+    pilot-path sidecar against its record, and an interrupted execution's one cause."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.man = {"namespace": "dose-m5", "run": "v1", "set": "dose-0", "kind": "plans",
+                    "plans": [{"pod_index": 0, "file": "plans/pod-0.json", "sha256": ""}]}
+        set_dir = self.root / "dose-m5" / "v1" / "dose-0"
+        (set_dir / "plans").mkdir(parents=True)
+        plan = json.dumps({"games": [{"game": g} for g in range(4)]}).encode("utf-8")
+        (set_dir / "plans" / "pod-0.json").write_bytes(plan)
+        self.man["plans"][0]["sha256"] = hashlib.sha256(plan).hexdigest()
+        self.exec_dir = set_dir / "exec-0"
+        for folder in ("records", "timing", "pilot_path"):
+            (self.exec_dir / folder).mkdir(parents=True)
+        (self.exec_dir / "records" / "pod-0.json").write_bytes(b"{}")
+        (self.exec_dir / "timing" / "pod-0.jsonl").write_bytes(b"")
+        self.record = {"namespace": "dose-m5", "run": "v1", "pilot": P1_INFO, "status": "complete",
+                       "games": [{"game": g, "attempts": [{"stop_kind": None}]} for g in range(4)], "stop": None}
+        sampled = [g for g in range(4) if sample_game("dose-m5", "v1", 0, g)]
+        self.side = {"schema": "mtg-kernel-cube-pilot-path/v1", "namespace": "dose-m5", "run": "v1",
+                     "segment": None, "update": None, "pilot": P1_INFO, "sample_denom": 16, "total_games": 4,
+                     "sampled_games": len(sampled), "sampled_attempts": len(sampled), "sampled_decisions": 0,
+                     "sampled_refused_decisions": 0, "offered_decisions_null": 0, "offered_actions_null": 0,
+                     "chosen_null": 0, "offered_decisions_by_card": {}, "offered_actions_by_card": {},
+                     "chosen_by_card": {}}
+        self.write_side(self.side)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_side(self, side: dict) -> None:
+        (self.exec_dir / "pilot_path" / "pod-000000.json").write_text(json.dumps(side), encoding="utf-8")
+
+    def check(self, ended: str = "complete") -> None:
+        rec = {"execution": 0, "plan_set_sha256": "p" * 64, "binary": "b" * 64, "ended": ended,
+               "records": [{"pod_index": 0, "sha256": "s" * 64, "status": self.record["status"]}]}
+        read_sets._m5_execution_checks(self.exec_dir, self.man, 0, rec, {0: self.record})
+
+    def test_a_complete_execution_with_its_sidecars_is_accepted(self):
+        self.check()
+
+    def test_a_missing_or_disagreeing_sidecar_is_refused(self):
+        self.write_side(self.side | {"total_games": 3})
+        with self.assertRaisesRegex(read_sets.SetError, "sidecar disagrees"):
+            self.check()
+        (self.exec_dir / "pilot_path" / "pod-000000.json").unlink()
+        with self.assertRaisesRegex(read_sets.SetError, "pilot_path holds other files"):
+            self.check()
+
+    def test_an_interrupted_execution_names_exactly_one_cause(self):
+        with self.assertRaisesRegex(read_sets.SetError, "exactly one cause"):
+            self.check("interrupted")
+        tripwire = {"schema": read_sets.READ_TRIPWIRE_SCHEMA, "namespace": "dose-m5", "run": "v1",
+                    "set": "dose-0", "execution": 0, "planned_games": 4, "observed_games": 4, "game": 3,
+                    "pod_index": 0, "pod_game": 3, "firing": {}}
+        (self.exec_dir / "tripwire.json").write_text(json.dumps(tripwire), encoding="utf-8")
+        self.check("interrupted")
+        (self.exec_dir / "tripwire.json").write_text(json.dumps(tripwire | {"pod_game": 2}), encoding="utf-8")
+        with self.assertRaisesRegex(read_sets.SetError, "complete planned games"):
+            self.check("interrupted")
+        with self.assertRaisesRegex(read_sets.SetError, "names an interruption"):
+            self.check("complete")
+        (self.exec_dir / "tripwire.json").unlink()
+        failure = {"schema": read_sets.READ_INTERRUPTION_SCHEMA, "namespace": "dose-m5", "run": "v1",
+                   "set": "dose-0", "execution": 0, "kind": "publication_failure", "pod_index": 0,
+                   "pod_games": 4}
+        (self.exec_dir / "interruption.json").write_text(json.dumps(failure), encoding="utf-8")
+        self.check("interrupted")
+        reason = read_sets._interruption(self.exec_dir, "execution 0 was interrupted")
+        self.assertIn("publication failure after pod 0 finished its 4 games", reason)
 
 
 if __name__ == "__main__":

@@ -367,7 +367,7 @@ fn load_verification(args: &Args, loaded: &LoadedPool) -> Fallible<RuntimeVerifi
         pinned_panel_sha256: args.get("--panel-pin").map(str::to_owned),
         shakedown_manifest,
         // The pod runner is the D8/uniform reader; it never runs M5 reads.
-        m5_restart_authorized: false,
+        m5_binding: None,
     })
 }
 

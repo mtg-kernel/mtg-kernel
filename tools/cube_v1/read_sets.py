@@ -36,6 +36,7 @@ import read_plans  # noqa: E402
 
 PLAN_RECEIPT_KEYS = ("execution", "plan_set_sha256", "binary", "platform", "ended", "records")
 PREP_RECEIPT_KEYS = ("execution", "plan_set_sha256", "binary", "platform", "ended", "outputs")
+M5_PREP_RECEIPT_KEYS = ("execution", "plan_set_sha256", "binary", "ended", "outputs")
 RECEIPT_RECORD_KEYS = ("pod_index", "sha256", "status")
 RECEIPT_OUTPUT_KEYS = ("unit", "sha256", "status")
 MARKER_KEYS = ("unit", "files")
@@ -52,9 +53,10 @@ def _sha_file(path: Path) -> str:
 
 
 def _load(path: Path) -> Any:
+    """PR4 round A2 finding 9: every JSON input through the one strict reader."""
     try:
-        return json.loads(path.read_bytes().decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return read_plans.strict_loads(path.read_bytes())
+    except (OSError, ValueError) as exc:
         raise SetError(f"{path.name}: unreadable JSON ({exc})") from exc
 
 
@@ -246,12 +248,15 @@ def _prep_receipt_problem(exec_dir: Path, man: dict[str, Any], e: int, units: li
     path = exec_dir / "execution.json"
     if not path.exists():
         return "no receipt"
+    # PR4 round A2 (advisory): a dose-m5 prep receipt names no platform; its manifest entry does.
+    m5 = man["namespace"] in read_plans.M5_RESTART_NAMESPACES
     try:
-        rec = pod_record._object(_load(path), "execution", PREP_RECEIPT_KEYS)
-    except pod_record.RecordError as exc:
+        rec = pod_record._object(_load(path), "execution", M5_PREP_RECEIPT_KEYS if m5 else PREP_RECEIPT_KEYS)
+    except (pod_record.RecordError, SetError) as exc:
         return str(exc)
     entry = man["executions"][e]
-    if (rec["execution"], rec["binary"], rec["platform"]) != (e, entry["binary"], entry["platform"]):
+    mine = (rec["execution"], rec["binary"]) + (() if m5 else (rec["platform"],))
+    if mine != (e, entry["binary"]) + (() if m5 else (entry["platform"],)):
         return "receipt differs from its manifest entry"
     if rec["plan_set_sha256"] != man["plan_set_sha256"]:
         return "receipt names another plan set"
@@ -285,13 +290,104 @@ def _prep_receipt_problem(exec_dir: Path, man: dict[str, Any], e: int, units: li
 # Plan sets: choosing the execution (v1 section 7)
 
 
+M5_PLAN_RECEIPT_KEYS = ("execution", "plan_set_sha256", "binary", "ended", "records")
+M5_SAMPLE_DENOM = 16
+PILOT_PATH_SCHEMA = "mtg-kernel-cube-pilot-path/v1"
+PILOT_PATH_KEYS = ("schema", "namespace", "run", "segment", "update", "pilot", "sample_denom", "total_games",
+                   "sampled_games", "sampled_attempts", "sampled_decisions", "sampled_refused_decisions",
+                   "offered_decisions_null", "offered_actions_null", "chosen_null", "offered_decisions_by_card",
+                   "offered_actions_by_card", "chosen_by_card")
+READ_INTERRUPTION_SCHEMA = "mtg-kernel-cube-read-interruption/v1"
+READ_INTERRUPTION_KEYS = ("schema", "namespace", "run", "set", "execution", "kind", "pod_index", "pod_games")
+READ_TRIPWIRE_KEYS = ("schema", "namespace", "run", "set", "execution", "planned_games", "observed_games",
+                      "game", "pod_index", "pod_game", "firing")
+
+
+def is_pilot_sample_game(namespace: str, run: str, pod_index: int, game: int, denom: int) -> bool:
+    """m4-interfaces/v3 section 4's preselection, the Rust is_pilot_sample_game's twin."""
+    return denom > 0 and deal.seed(["pilot-sample", namespace, run, pod_index, game]) % denom == 0
+
+
+def _m5_execution_checks(exec_dir: Path, man: dict[str, Any], e: int, rec: dict[str, Any],
+                         records: dict[int, dict[str, Any]]) -> None:
+    """PR4 round A2 finding 7: the one M5 acceptance rule the Rust accept_m5_plan_execution applies, for
+    reporting as for history and launch: exact inventories, every pod's pilot-path sidecar against its
+    record, and an interrupted execution's one cause reconciled with the planned games."""
+    allowed = {"records": True, "timing": True, "pilot_path": True, "diagnostics": True,
+               "execution.json": False, "tripwire.json": False, "interruption.json": False}
+    for path in exec_dir.iterdir():
+        if path.name not in allowed or path.is_symlink() or path.is_dir() != allowed[path.name]:
+            raise SetError(f"exec-{e}: unexpected entry {path.name!r}")
+    pods = [item["pod_index"] for item in rec["records"]]
+
+    def listing(folder: str, want: set[str], optional: bool) -> None:
+        have = {p.name for p in (exec_dir / folder).iterdir()} if (exec_dir / folder).exists() else set()
+        if not have <= want or (not optional and have != want):
+            raise SetError(f"exec-{e}/{folder} holds other files than the receipt's pods")
+
+    listing("timing", {f"pod-{i}.jsonl" for i in pods}, False)
+    listing("diagnostics", {f"pod-{i:06d}.jsonl" for i in pods}, True)
+    listing("pilot_path", {f"pod-{i:06d}.json" for i in pods}, False)
+    for index in pods:
+        record = records[index]
+        side = pod_record._object(_load(exec_dir / "pilot_path" / f"pod-{index:06d}.json"),
+                                  f"exec-{e} pilot_path pod {index}", PILOT_PATH_KEYS)
+        sampled = [g for g in record["games"]
+                   if is_pilot_sample_game(record["namespace"], record["run"], index, g["game"], M5_SAMPLE_DENOM)]
+        if (side["schema"] != PILOT_PATH_SCHEMA or side["namespace"] != record["namespace"]
+                or side["run"] != record["run"] or side["segment"] is not None or side["update"] is not None
+                or side["pilot"] != record["pilot"] or side["sample_denom"] != M5_SAMPLE_DENOM
+                or side["total_games"] != len(record["games"]) or side["sampled_games"] != len(sampled)
+                or side["sampled_attempts"] != sum(len(g["attempts"]) for g in sampled)
+                or sum(side["chosen_by_card"].values()) + side["chosen_null"] != side["sampled_decisions"]):
+            raise SetError(f"exec-{e} pod {index}'s pilot-path sidecar disagrees with its record")
+    tripwire = exec_dir / "tripwire.json"
+    interruption = exec_dir / "interruption.json"
+    if rec["ended"] != "interrupted":
+        if tripwire.exists() or interruption.exists():
+            raise SetError(f"exec-{e} names an interruption although it ended {rec['ended']}")
+        return
+    last = records[pods[-1]] if pods else None
+    died = (last is not None and last["status"] == "stopped"
+            and last["stop"]["attempts"][0]["stop_kind"] == "process_death")
+    causes = [died, tripwire.exists(), interruption.exists()]
+    if sum(causes) != 1:
+        raise SetError(f"exec-{e}: an interrupted execution names exactly one cause: a process death in its "
+                       "last pod, its tripwire firing, or a publication failure")
+    plans = load_entries(exec_dir.parent, man)
+    if tripwire.exists():
+        doc = pod_record._object(_load(tripwire), f"exec-{e} tripwire.json", READ_TRIPWIRE_KEYS)
+        sequence = [(index, g["game"]) for index in sorted(plans) for g in plans[index][0]["games"]]
+        planned = len(sequence)
+        placed = 0 <= doc["game"] < planned and sequence[doc["game"]] == (doc["pod_index"], doc["pod_game"])
+        if (doc["schema"] != READ_TRIPWIRE_SCHEMA or (doc["namespace"], doc["run"], doc["set"], doc["execution"])
+                != (man["namespace"], man["run"], man["set"], e) or pods != sorted(plans)
+                or any(r["status"] != "complete" for r in records.values())
+                or doc["planned_games"] != planned or doc["observed_games"] != planned or not placed):
+            raise SetError(f"exec-{e}: tripwire.json does not belong to this execution's complete planned games")
+    if interruption.exists():
+        doc = pod_record._object(_load(interruption), f"exec-{e} interruption.json", READ_INTERRUPTION_KEYS)
+        planned = len(plans[pods[-1]][0]["games"]) if pods and pods[-1] in plans else -1
+        finished = ((last["status"] == "complete" and len(last["games"]) == planned)
+                    or (e == 1 and last["status"] == "stopped"
+                        and last["stop"]["attempts"][0]["stop_kind"] == WATCHDOG_STOP_KIND))
+        if (doc["schema"] != READ_INTERRUPTION_SCHEMA or (doc["namespace"], doc["run"], doc["set"], doc["execution"])
+                != (man["namespace"], man["run"], man["set"], e) or doc["kind"] != "publication_failure"
+                or doc["pod_index"] != pods[-1] or doc["pod_games"] != len(last["games"]) or not finished):
+            raise SetError(f"exec-{e}: interruption.json does not name this execution's finished last pod")
+
+
 def _plan_receipt(exec_dir: Path, man: dict[str, Any], e: int) -> dict[str, Any]:
     path = exec_dir / "execution.json"
     if not path.exists():
         raise SetError(f"exec-{e} has no execution.json")
-    rec = pod_record._object(_load(path), "execution", PLAN_RECEIPT_KEYS)
+    # PR4 round A2 (advisory): a dose-m5 receipt names no platform; its manifest entry does.
+    m5 = man["namespace"] in read_plans.M5_RESTART_NAMESPACES
+    rec = pod_record._object(_load(path), "execution", M5_PLAN_RECEIPT_KEYS if m5 else PLAN_RECEIPT_KEYS)
     entry = man["executions"][e]
-    if (rec["execution"], rec["binary"], rec["platform"]) != (e, entry["binary"], entry["platform"]):
+    mine = (rec["execution"], rec["binary"]) + (() if m5 else (rec["platform"],))
+    want = (e, entry["binary"]) + (() if m5 else (entry["platform"],))
+    if mine != want:
         raise SetError(f"exec-{e}'s receipt differs from its manifest entry")
     if rec["plan_set_sha256"] != man["plan_set_sha256"]:
         raise SetError(f"exec-{e}'s receipt names another plan set")
@@ -326,6 +422,8 @@ def _plan_receipt(exec_dir: Path, man: dict[str, Any], e: int) -> dict[str, Any]
         sp = records[stopped_pods[0]]
         if not sp["games"] or sp["games"][-1]["attempts"][-1]["stop_kind"] != WATCHDOG_STOP_KIND:
             raise SetError(f"exec-{e} watchdog_stop pod {stopped_pods[0]} did not stop on {WATCHDOG_STOP_KIND}")
+    if m5:
+        _m5_execution_checks(exec_dir, man, e, rec, records)
     return {"receipt": rec, "records": records}
 
 
@@ -341,6 +439,13 @@ def _interruption(exec_dir: Path, what: str) -> str:
     """Why an interrupted execution is void. An M5 read whose Full-mode A2.5 window fired after its games
     ended (M5 rulings, 2026-12-08 item 4) names the rule and game from its typed exec-<e>/tripwire.json."""
     path = exec_dir / "tripwire.json"
+    failure = exec_dir / "interruption.json"
+    if failure.exists():
+        doc = _load(failure)
+        if not isinstance(doc, dict) or doc.get("schema") != READ_INTERRUPTION_SCHEMA:
+            raise SetError(f"{failure} is not a read interruption record")
+        return (f"{what} by a publication failure after pod {doc['pod_index']} finished its {doc['pod_games']} "
+                "games; the read is void and restarts in its restart set")
     if not path.exists():
         return f"{what}; the read restarts in its restart set"
     doc = _load(path)
@@ -848,20 +953,74 @@ def m5_manifest_entries(spec: M5ManifestSpec) -> list[dict[str, Any]]:
     return _parse_shakedown_manifest_entries(raw)
 
 
-def verify_m5_read_binding(spec: M5ManifestSpec | None, man: dict[str, Any]) -> dict[str, Any] | None:
-    """D11.5 and D11.8 (M5 rulings, 2026-12-08 02:11Z item 5): a dose-m5 set is bound by its m5_read_set
-    entry, equal to its manifest, and dose-m5 v<n> with n >= 2 belongs to restart lineage n, which needs
-    its restart entry. Returns the set's entry, or None when no manifest is given for a v1 set."""
+LEAD_SIGNATURE = "Research lead,"
+
+
+def _m5_signed(spec: M5ManifestSpec, entry: dict[str, Any], where: str) -> None:
+    """D0's signature rule, the Rust launcher's check_lead_signature: the entry's fixed note
+    entry-<seq>.note.md beside the manifest hashes to its note_sha256, and its signature_line begins
+    "Research lead,", says more, has no word "pending", and is a complete line of that note."""
+    source = spec[0]
+    if isinstance(source, bytes):
+        raise SetError(f"{where}: a restart lineage's signed entry is checked with the manifest file beside "
+                       "its notes")
+    note_path = entry.get("note_path")
+    line = entry.get("signature_line")
+    if note_path != f"entry-{entry.get('seq')}.note.md" or not isinstance(line, str):
+        raise SetError(f"{where}: the restart entry names no fixed signed note and signature line")
+    try:
+        note = (Path(source).parent / note_path).read_bytes()
+    except OSError as exc:
+        raise SetError(f"{where}: the restart entry's signed note is absent ({exc})") from exc
+    words = [w.lower() for w in re.split(r"[^A-Za-z0-9]", line)]
+    if (hashlib.sha256(note).hexdigest() != entry.get("note_sha256") or not line.startswith(LEAD_SIGNATURE)
+            or not line[len(LEAD_SIGNATURE):].strip() or "pending" in words
+            or line not in [ln.rstrip("\r") for ln in note.decode("utf-8").splitlines()]):
+        raise SetError(f"{where}: the restart entry is not lead-signed")
+
+
+def _m5_set_mark(entries: list[dict[str, Any]], lineage: int, set_name: str) -> dict[str, Any] | None:
+    """The dose mark a dose-m5 set reads (rulings 4 and 6), from its lineage's pinned Q8 record; None for
+    prep-panel."""
+    base = set_name.split("-restart-")[0]
+    if base == "prep-panel":
+        return None
+    digits = base.removeprefix("prep-dose-") if base.startswith("prep-dose-") else base.removeprefix("dose-")
+    sizing = [e for e in entries if e.get("kind") == "m5_sizing"]
+    if len(sizing) != 1:
+        raise SetError("M5-MANIFEST.md needs exactly one m5_sizing entry (Gate 4's Q8 record)")
+    record = sizing[0].get("q8")
+    if lineage >= 2:
+        record = next((e.get("q8", record) for e in entries
+                       if e.get("kind") == "restart" and e.get("lineage") == lineage), record)
+    import deck_signal_summary  # local import keeps the module graph acyclic
+    try:
+        marks = deck_signal_summary.dose_ordinals_from_q8_record(record)
+    except ValueError as exc:
+        raise SetError(f"lineage {lineage}'s Q8 record: {exc}") from exc
+    if not digits.isdigit() or (digits != "0" and digits.startswith("0")) or int(digits) >= len(marks):
+        raise SetError(f"{set_name} is not a dose-m5 set of lineage {lineage}")
+    return marks[int(digits)]
+
+
+def verify_m5_read_binding(spec: M5ManifestSpec | None, man: dict[str, Any]) -> dict[str, Any]:
+    """D11.5 and D11.8 (M5 rulings, 2026-12-08 02:11Z item 5) with PR4 round A2 findings 1, 5 and 6, the
+    rules the Rust launcher applies at admission and in its read stages: every dose-m5 set, v1 included,
+    is bound by exactly one m5_read_set entry of its pinned M5-MANIFEST.md, equal to its manifest, binding
+    Full mode on the Gate 2 census (the m5_census entry) and P1's pin and config digest (the m5_pilot
+    entry); a K2-phase set is refused until PR5 admits the gate pilot; a set that reads the panel carries
+    its run's one m5_panel pin, pinned before the set's entry; and dose-m5 v<n> with n >= 2 belongs to
+    restart lineage n, whose restart entry is lead-signed. Returns the set's entry."""
     n = read_plans.run_number(man["run"])
     where = f"{man['namespace']}/{man['run']}/{man['set']}"
-    if spec is None:
-        if n >= 2:
-            raise SetError(f"{where}: dose-m5 restart run {man['run']} requires the pinned M5-MANIFEST.md "
-                           "with its lineage's restart entry")
-        return None
+    if not isinstance(spec, M5ManifestSpec):
+        raise SetError(f"{where}: a dose-m5 set is bound by the pinned M5-MANIFEST.md")
     entries = m5_manifest_entries(spec)
-    if n >= 2 and not any(e.get("kind") == "restart" and e.get("lineage") == n for e in entries):
-        raise SetError(f"{where}: M5-MANIFEST.md has no restart entry for lineage {n}")
+    if n >= 2:
+        restarts = [e for e in entries if e.get("kind") == "restart" and e.get("lineage") == n]
+        if len(restarts) != 1:
+            raise SetError(f"{where}: M5-MANIFEST.md needs exactly one restart entry for lineage {n}")
+        _m5_signed(spec, restarts[0], where)
     found = [e for e in entries if e.get("kind") == "m5_read_set" and e.get("namespace") == man["namespace"]
              and e.get("run") == man["run"] and e.get("set") == man["set"]]
     if len(found) != 1:
@@ -870,7 +1029,31 @@ def verify_m5_read_binding(spec: M5ManifestSpec | None, man: dict[str, Any]) -> 
     for key in ("plan_set_sha256", "units", "reserved", "replaces", "retired", "panel_sha256"):
         if entry.get(key) != man[key]:
             raise SetError(f"{where}: the m5_read_set entry's {key} differs from the set manifest")
+    census = [e for e in entries if e.get("kind") == "m5_census"]
+    if len(census) != 1 or entry.get("tripwire") != {"mode": "full", "baseline": census[0].get("census")}:
+        raise SetError(f"{where}: the m5_read_set entry does not bind Full mode on the Gate 2 census")
+    p1 = [e for e in entries if e.get("kind") == "m5_pilot" and e.get("role") == "p1"]
+    if len(p1) != 1 or entry.get("pilot") != p1[0].get("pin") or entry.get("config_sha256") != p1[0].get(
+            "config_sha256"):
+        raise SetError(f"{where}: the m5_read_set entry does not bind P1's pin and config digest")
+    mark = _m5_set_mark(entries, n, man["set"])
+    if mark is not None and mark["phase"] == "k2":
+        raise SetError(f"{where}: a K2-phase read plays the gate pilot, whose admission comes with PR5")
+    panels = [e for e in entries if e.get("kind") == "m5_panel" and e.get("run") == man["run"]]
+    if len(panels) > 1:
+        raise SetError(f"{where}: dose-m5/{man['run']}'s panel is pinned twice")
+    if man["panel_sha256"] is not None and (not panels or panels[0].get("seq", 0) >= entry.get("seq", 0)
+                                            or panels[0].get("panel_sha256") != man["panel_sha256"]):
+        raise SetError(f"{where}: the set's panel digest is not its run's earlier m5_panel pin")
     return entry
+
+
+def m5_panel_pin(spec: M5ManifestSpec, run: str) -> str | None:
+    """Gate 4's panel pin of dose-m5/<run>: its one m5_panel entry's digest."""
+    panels = [e for e in m5_manifest_entries(spec) if e.get("kind") == "m5_panel" and e.get("run") == run]
+    if len(panels) > 1:
+        raise SetError(f"dose-m5/{run}'s panel is pinned twice")
+    return panels[0].get("panel_sha256") if panels else None
 
 
 def verify_d8_v3_against_root(root: Path, man: dict[str, Any], *,
@@ -1770,10 +1953,12 @@ def resolve_pinned_panel(man: dict[str, Any], pinned_panel: str | None,
     """Resolve the pinned panel digest for a dose or d13 set (Q2.4)."""
     run = man["run"]
     if isinstance(shakedown_manifest, M5ManifestSpec):
-        entry = verify_m5_read_binding(shakedown_manifest, man)
-        resolved = entry["panel_sha256"] if entry is not None else None
-        if resolved is None or (pinned_panel is not None and pinned_panel != resolved):
-            raise SetError(f"{man['namespace']}/{run}/{man['set']}: its m5_read_set entry pins no matching panel")
+        # PR4 round A2 finding 6: the lineage's own pin, its run's m5_panel entry; a restart lineage's
+        # fresh panel is never compared with v1's declaration digest.
+        verify_m5_read_binding(shakedown_manifest, man)
+        resolved = m5_panel_pin(shakedown_manifest, run)
+        if resolved is None or (pinned_panel is not None and run == read_plans.RUN and pinned_panel != resolved):
+            raise SetError(f"{man['namespace']}/{run}/{man['set']}: its run's m5_panel entry pins no matching panel")
         return resolved
     if shakedown_manifest is not None:
         sm_src, sm_sha, sm_repo, sm_branch = _unpack_shakedown_manifest(shakedown_manifest)
@@ -1982,8 +2167,8 @@ def load_timing_side_files(set_dir: Path, execution: int, records: dict[int, dic
             if not raw.strip():
                 continue
             try:
-                entry = json.loads(raw)
-            except json.JSONDecodeError as exc:
+                entry = read_plans.strict_loads(raw.encode("utf-8"))
+            except ValueError as exc:
                 raise SetError(f"timing/{path.name}:{lineno} is not valid JSON: {exc}") from exc
             if not isinstance(entry, dict) or tuple(entry.keys()) != TIMING_KEYS:
                 raise SetError(f"timing/{path.name}:{lineno} must have keys {TIMING_KEYS}")

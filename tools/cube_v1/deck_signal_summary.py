@@ -67,7 +67,7 @@ from typing import Any, Iterable, Sequence
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import b_census_summary as bcs  # noqa: E402
-from deal import MASK  # noqa: E402
+from deal import MASK, seed  # noqa: E402
 
 GAME_LINE_SCHEMA = "cube_deck_signal_game/v1"
 CALIBRATION_LINE_SCHEMA = "mtg-kernel-m5-calibration-game/v1"
@@ -368,6 +368,30 @@ def _checkpoint_marks(updates: int, step: int) -> tuple[int, ...]:
     return (*range(step, updates, step), updates)
 
 
+def dose_ordinals_from_q8_record(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """Rulings 4 and 6 from a pinned Q8 record (the M5-MANIFEST.md m5_sizing entry's `q8`, or a restart
+    entry's): the lineage's dose ordinal map from the record's own sizes, which must give the record's
+    checkpoint marks (as the Rust M5Sizing::from_q8_record checks). PR4 round A2 finding 10: the B1
+    referral's ordinal and label come from here, never from caller input."""
+    try:
+        sizes = {"b1": (record["b1_updates"], record["b1_dose_step"]),
+                 "k1": (record["k1_updates"], record["k1_dose_step"]), "k2": (record["k2_updates"], 64)}
+        marks = {phase: list(_checkpoint_marks(updates, step)) for phase, (updates, step) in sizes.items()}
+        recorded = {phase: record["marks"][phase]["dose_reads"] for phase in sizes}
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"the Q8 record lacks its sizes or marks: {exc}") from exc
+    if any(type(v) is not int or v < 1 for pair in sizes.values() for v in pair) or marks != recorded:
+        raise ValueError("the Q8 record's dose marks differ from its sizes")
+    flat = [(phase, update) for phase in ("b1", "k1", "k2") for update in marks[phase]]
+    return [{"ordinal": ordinal, "phase": phase, "update": update, "label": f"{phase}-{update}"}
+            for ordinal, (phase, update) in enumerate(flat)]
+
+
+def b1_final_mark(record: dict[str, Any]) -> dict[str, Any]:
+    """The B1 final mark (checkpoint U_B1) of a pinned Q8 record: where D11.5 item 2 reports referral."""
+    return [mark for mark in dose_ordinals_from_q8_record(record) if mark["phase"] == "b1"][-1]
+
+
 def _exact(value: Fraction | str) -> str:
     """A JSON-safe record of an exact rational ("p/q" or "p") or of the reason it is undefined."""
     return str(value)
@@ -619,61 +643,136 @@ def _strict_json(raw: bytes, what: str) -> Any:
         raise ValueError(f"{what}: {exc}") from exc
 
 
+CALIBRATION_EXECUTION_KEYS = ("schema", "namespace", "run", "execution", "planned_games", "observed_games",
+                              "ended", "stop", "watchdog_halts", "watchdog", "binary", "pilot", "files")
+CALIBRATION_STOP_KEYS = ("schema", "namespace", "run", "execution", "kind", "game", "observed_games", "firing")
+CALIBRATION_PILOT_PATH_KEYS = ("schema", "namespace", "run", "segment", "update", "pilot", "sample_denom",
+                               "total_games", "sampled_games", "sampled_attempts", "sampled_decisions",
+                               "sampled_refused_decisions", "offered_decisions_null", "offered_actions_null",
+                               "chosen_null", "offered_decisions_by_card", "offered_actions_by_card",
+                               "chosen_by_card")
+PILOT_PATH_SCHEMA = "mtg-kernel-cube-pilot-path/v1"
+CALIBRATION_NAMESPACE = "m5-calibration"
+# The census stop kind of a watchdog expiry, which a ring row carries.
+CALIBRATION_WATCHDOG_STOP_KIND = "watchdog_seconds"
+M5_SAMPLE_DENOM = 16
+
+
+def _is_sha256(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _keys(doc: Any, keys: tuple[str, ...], what: str) -> dict[str, Any]:
+    if not isinstance(doc, dict) or tuple(doc) != keys:
+        raise ValueError(f"{what} does not have its frozen keys")
+    return doc
+
+
+def _watchdog_disposition(execution: int, ended: str, stop: str | None, halts: list[int]) -> str:
+    """The Rust launcher's watchdog_disposition: the rerun's stop, or a complete execution 0 whose halts
+    void it until its one rerun, or none."""
+    if stop in ("hang", "watchdog_stop"):
+        return stop
+    if execution == 0 and ended == "complete" and halts:
+        return "rerun_pending"
+    return "none"
+
+
 def calibration_summary(exec_dir: Path, resamples: int = RESAMPLES) -> dict[str, Any]:
-    """D11.4's D12 report of one ring execution and its Q8 record (None when void). The interruption
-    comes only from the execution's own stop record (A3)."""
+    """D11.4's D12 report of one ring execution and its Q8 record (None when void).
+
+    PR4 round A2 finding 8: the whole execution is validated as the Rust launcher's read_execution does it:
+    the exact listing (timing included), the receipt's run, execution, P1 pilot and binary digest, every
+    pinned file, the rows against the receipt's counts and expired games, the explicit watchdog
+    disposition, the stop record against the rows, and the pilot-path sidecar against the rows'
+    preselection. The interruption comes only from the stop record (A3); a watchdog disposition is
+    reported as such; only a standing ring (every game, no stop, no watchdog halt) publishes spread
+    estimates, labelled as played by P1."""
     exec_dir = Path(exec_dir)
-    names = {path.name for path in exec_dir.iterdir()}
-    if not names <= set(CALIBRATION_ENTRIES):
-        raise ValueError(f"{exec_dir}: unexpected entries {sorted(names - set(CALIBRATION_ENTRIES))}")
-    if "stop.error.txt" in names and "stop.json" not in names:
-        raise ValueError(f"{exec_dir}: stop.error.txt without stop.json")
-    receipt = _strict_json((exec_dir / "execution.json").read_bytes(), "execution.json")
-    if receipt.get("schema") != CALIBRATION_EXECUTION_SCHEMA:
-        raise ValueError(f"{exec_dir}: execution.json is not a calibration receipt")
-    files = receipt["files"]
-    want = {"games.jsonl", "pilot_path.json"} | ({"stop.json"} if receipt["stop"] is not None else set())
-    if set(files) != want or not want <= names or ("stop.json" in names) != ("stop.json" in want):
-        raise ValueError(f"{exec_dir}: the receipt's files differ from the execution's")
-    for name, digest in files.items():
+    entries = list(exec_dir.iterdir())
+    if any(path.is_symlink() or not path.is_file() for path in entries):
+        raise ValueError(f"{exec_dir}: an entry is not a file")
+    names = {path.name for path in entries}
+    receipt = _keys(_strict_json((exec_dir / "execution.json").read_bytes(), "execution.json"),
+                    CALIBRATION_EXECUTION_KEYS, f"{exec_dir}/execution.json")
+    run, execution = receipt["run"], receipt["execution"]
+    if (receipt["schema"] != CALIBRATION_EXECUTION_SCHEMA or receipt["namespace"] != CALIBRATION_NAMESPACE
+            or exec_dir.parent.name != run or exec_dir.name != f"exec-{execution}"):
+        raise ValueError(f"{exec_dir}: execution.json is not this run's calibration receipt")
+    pilot = receipt["pilot"]
+    if (not isinstance(pilot, dict) or pilot.get("kind") != "checkpoint" or not _is_sha256(pilot.get("pin"))
+            or not _is_sha256(receipt["binary"])):
+        raise ValueError(f"{exec_dir}: the receipt names no P1 checkpoint pilot or no binary digest")
+    hashed = {"games.jsonl", "pilot_path.json"} | ({"stop.json"} if receipt["stop"] is not None else set())
+    allowed = hashed | {"execution.json", "timing.jsonl", "diagnostics.jsonl"}
+    if receipt["stop"] == "process_death":
+        allowed.add("stop.error.txt")
+    if not names <= allowed or not (hashed | {"execution.json", "timing.jsonl"}) <= names \
+            or set(receipt["files"]) != hashed:
+        raise ValueError(f"{exec_dir}: its listing differs from the receipt's files")
+    for name, digest in receipt["files"].items():
         if hashlib.sha256((exec_dir / name).read_bytes()).hexdigest() != digest:
             raise ValueError(f"{exec_dir}/{name} differs from its receipt")
-    rows = read_lines(exec_dir / "games.jsonl") if (exec_dir / "games.jsonl").stat().st_size else []
+    raw_rows = (exec_dir / "games.jsonl").read_bytes()
+    if raw_rows and not raw_rows.endswith(b"\n"):
+        raise ValueError(f"{exec_dir}: games.jsonl ends inside a row")
+    rows = [_strict_json(line, "games.jsonl") for line in raw_rows.split(b"\n")[:-1]]
     for expected, row in enumerate(rows):
-        if (row["schema"] != CALIBRATION_LINE_SCHEMA or row["index"] != expected or row["run"] != receipt["run"]
-                or row["execution"] != receipt["execution"]):
+        if (row["schema"] != CALIBRATION_LINE_SCHEMA or row["index"] != expected or row["run"] != run
+                or row["execution"] != execution):
             raise ValueError(f"{exec_dir}: line {expected} is not this execution's game {expected}")
     planned = EXPECTED_GAMES["B"]
     observed = len(rows)
-    if receipt["planned_games"] != planned or receipt["observed_games"] != observed:
-        raise ValueError(f"{exec_dir}: the receipt's game counts differ from games.jsonl")
+    halts = [row["index"] for row in rows if row["stop_kind"] == CALIBRATION_WATCHDOG_STOP_KIND]
+    disposition = _watchdog_disposition(execution, receipt["ended"], receipt["stop"], halts)
+    if (receipt["planned_games"] != planned or receipt["observed_games"] != observed
+            or receipt["watchdog_halts"] != halts or receipt["watchdog"] != disposition):
+        raise ValueError(f"{exec_dir}: the receipt's counts, expired games or watchdog disposition differ "
+                         "from games.jsonl")
     stop = None
     if receipt["stop"] is not None:
-        stop = _strict_json((exec_dir / "stop.json").read_bytes(), "stop.json")
-        if (stop.get("schema") != CALIBRATION_STOP_SCHEMA or stop["kind"] != receipt["stop"]
-                or stop["run"] != receipt["run"] or stop["execution"] != receipt["execution"]
-                or stop["observed_games"] != observed):
-            raise ValueError(f"{exec_dir}: stop.json does not belong to this execution")
-    # A3: only this execution's own stop record interrupts the ring; a watchdog halt in execution 0
-    # voids it until its rerun.
-    if stop is not None:
-        interruption: str | None = stop["kind"]
-    elif receipt["watchdog_halts"]:
-        interruption = "watchdog_rerun_pending"
-    else:
-        interruption = None
+        stop = _keys(_strict_json((exec_dir / "stop.json").read_bytes(), "stop.json"), CALIBRATION_STOP_KEYS,
+                     f"{exec_dir}/stop.json")
+        kind = stop["kind"]
+        placed = {"process_death": observed <= stop["game"] < planned,
+                  "hang": observed > 0 and stop["game"] == observed - 1,
+                  "watchdog_stop": observed > 0 and stop["game"] == observed - 1,
+                  "tripwire": stop["game"] < observed == planned}.get(kind, False)
+        ended = "watchdog_stop" if kind in ("hang", "watchdog_stop") else "interrupted"
+        if (stop["schema"] != CALIBRATION_STOP_SCHEMA or stop["namespace"] != CALIBRATION_NAMESPACE
+                or kind != receipt["stop"] or stop["run"] != run or stop["execution"] != execution
+                or stop["observed_games"] != observed or (stop["firing"] is not None) != (kind == "tripwire")
+                or receipt["ended"] != ended or not placed):
+            raise ValueError(f"{exec_dir}: stop.json does not belong to this execution's rows")
+    elif receipt["ended"] != "complete" or observed != planned:
+        raise ValueError(f"{exec_dir}: an execution without a stop record plays every game")
+    side = _keys(_strict_json((exec_dir / "pilot_path.json").read_bytes(), "pilot_path.json"),
+                 CALIBRATION_PILOT_PATH_KEYS, f"{exec_dir}/pilot_path.json")
+    sampled = sum(1 for row in rows if seed(["pilot-sample", CALIBRATION_NAMESPACE, run, 0, row["index"]])
+                  % M5_SAMPLE_DENOM == 0)
+    if (side["schema"] != PILOT_PATH_SCHEMA or side["namespace"] != CALIBRATION_NAMESPACE or side["run"] != run
+            or side["pilot"] != pilot or side["sample_denom"] != M5_SAMPLE_DENOM or side["total_games"] != observed
+            or side["sampled_games"] != sampled
+            or sum(side["chosen_by_card"].values()) + side["chosen_null"] != side["sampled_decisions"]):
+        raise ValueError(f"{exec_dir}: pilot_path.json disagrees with the rows")
+    # A3: only this execution's own stop record interrupts the ring. A watchdog disposition is reported
+    # as itself: execution 0's halts void it until its rerun, and the rerun's stop is also its record's.
+    interruption: str | None = stop["kind"] if stop is not None else None
+    void_reason = interruption or ("watchdog_rerun_pending" if disposition == "rerun_pending" else None)
     halted_rows = [row for row in rows if halted(row)]
     counts = common(rows) if rows else {"halted_by_stop_kind": {}, "stop_kind_mismatches": []}
     charged = sum(1 for row in halted_rows if culprit_seat(row) is not None)
-    complete = observed == planned
-    summary = summarise(rows, resamples) if complete else None
+    standing = void_reason is None and observed == planned
+    summary = summarise(rows, resamples) if standing else None
+    if summary is not None:
+        summary["label"] = f"D12 ring played by P1 (checkpoint {pilot['pin']}, decoding {pilot['decoding']})"
     draw_spread = summary["treatments"]["draw"]["sigma_d"] if summary is not None else None
-    q8 = q8_sizing(draw_spread, observed=observed, halted=len(halted_rows), interruption=interruption)
+    q8 = q8_sizing(draw_spread, observed=observed, halted=len(halted_rows), interruption=void_reason)
     return {
         "schema": "mtg-kernel-m5-calibration-summary/v1",
         "namespace": receipt["namespace"],
-        "run": receipt["run"],
-        "execution": receipt["execution"],
+        "run": run,
+        "execution": execution,
         "planned": planned,
         "observed": observed,
         "missing": planned - observed,
@@ -685,6 +784,8 @@ def calibration_summary(exec_dir: Path, resamples: int = RESAMPLES) -> dict[str,
         "halts_uncharged": len(halted_rows) - charged,
         "halt_share": _exact(Fraction(len(halted_rows), planned)),
         "interruption": interruption,
+        "watchdog": disposition,
+        "void_reason": void_reason,
         "stop": stop,
         "void": q8 is None,
         "q8": q8.to_record() if q8 is not None else None,
@@ -732,7 +833,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     summary = summarise(rows)
     summary["games_file_sha256"] = hashlib.sha256(args.games.read_bytes()).hexdigest()
     if args.record is not None:
-        record = json.loads(args.record.read_text(encoding="utf-8"))
+        record = _strict_json(args.record.read_bytes(), str(args.record))
         if record.get("part") != summary["part"]:
             raise SystemExit(f"run record is part {record.get('part')!r}, lines are part {summary['part']!r}")
         summary["run_record"] = {

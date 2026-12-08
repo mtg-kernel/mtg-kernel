@@ -149,6 +149,11 @@ pub(crate) struct CalibrationExecution {
     /// Games of this execution with a watchdog halt (execution 0 only: one
     /// voids it until its rerun).
     pub watchdog_halts: Vec<u64>,
+    /// Round A2 finding 8: the watchdog outcome, explicit: `none`;
+    /// `rerun_pending` (a complete execution 0 whose halts void it until its
+    /// one rerun); or the rerun's stop, `hang` or `watchdog_stop`, which its
+    /// stop record also names.
+    pub watchdog: String,
     /// The launcher binary's digest (ruling 1's `training_launcher` role).
     pub binary: String,
     pub pilot: PilotInfo,
@@ -269,9 +274,45 @@ fn present(path: &Path) -> ResultBox<bool> {
     }
 }
 
-/// Reads and checks an earlier execution's receipt: strict, canonical, and
-/// every pinned file matching its digest.
-pub(crate) fn read_execution(exec_dir: &Path) -> ResultBox<CalibrationExecution> {
+/// What an execution of the run must be, for [`read_execution`].
+pub(crate) struct ExecutionExpectation<'a> {
+    pub run: &'a str,
+    pub execution: u64,
+    /// P1's pilot info, as every ring record names it.
+    pub pilot: &'a PilotInfo,
+    /// The launcher binary's digest.
+    pub binary: &'a str,
+}
+
+/// The watchdog disposition an execution's outcome gives.
+fn watchdog_disposition(
+    execution: u64,
+    ended: Ended,
+    stop: Option<&str>,
+    halts: &[u64],
+) -> &'static str {
+    match stop {
+        Some("hang") => "hang",
+        Some("watchdog_stop") => "watchdog_stop",
+        _ if execution == 0 && ended == Ended::Complete && !halts.is_empty() => "rerun_pending",
+        _ => "none",
+    }
+}
+
+/// Reads and validates an earlier execution whole (round A2 finding 8),
+/// before it can authorize a rerun: the exact listing, a strict canonical
+/// receipt naming this run, execution, pilot (P1) and binary, every pinned
+/// file at its digest, `games.jsonl`'s rows in logical order with the
+/// receipt's counts and expired games, the explicit watchdog disposition, the
+/// stop record (when there is one) against the rows, and the pilot-path
+/// sidecar against the rows' preselection.
+pub(crate) fn read_execution(
+    exec_dir: &Path,
+    expect: &ExecutionExpectation<'_>,
+) -> ResultBox<CalibrationExecution> {
+    let invalid = |what: &str| -> Box<dyn std::error::Error> {
+        format!("{}: {what}", exec_dir.display()).into()
+    };
     let path = exec_dir.join("execution.json");
     let bytes = fs::read(&path).map_err(store_io(&path))?;
     let receipt: CalibrationExecution = strict_from_slice(&bytes)?;
@@ -280,11 +321,159 @@ pub(crate) fn read_execution(exec_dir: &Path) -> ResultBox<CalibrationExecution>
     {
         return Err(format!("{} is not a calibration receipt", path.display()).into());
     }
+    if receipt.namespace != CALIBRATION_NAMESPACE
+        || receipt.run != expect.run
+        || receipt.execution != expect.execution
+        || receipt.planned_games != PLANNED_GAMES
+        || receipt.observed_games > PLANNED_GAMES
+        || receipt.binary != expect.binary
+        || receipt.pilot != *expect.pilot
+    {
+        return Err(invalid(
+            "the receipt names another run, execution, pilot or binary",
+        ));
+    }
+    // The exact listing: the receipt, the hashed files, the timing file, and
+    // only the unhashed sidecars that may accompany them.
+    let mut names = BTreeMap::new();
+    for entry in fs::read_dir(exec_dir).map_err(store_io(exec_dir))? {
+        let entry = entry.map_err(store_io(exec_dir))?;
+        let kind = entry.file_type().map_err(store_io(exec_dir))?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid("a name is not UTF-8"))?;
+        if !kind.is_file() {
+            return Err(invalid(&format!("{name:?} is not a file")));
+        }
+        names.insert(name, ());
+    }
+    let mut hashed: Vec<&str> = vec!["games.jsonl", "pilot_path.json"];
+    if receipt.stop.is_some() {
+        hashed.push("stop.json");
+    }
+    let mut allowed: Vec<&str> = hashed.clone();
+    allowed.extend(["execution.json", "timing.jsonl", "diagnostics.jsonl"]);
+    if receipt.stop.as_deref() == Some("process_death") {
+        allowed.push("stop.error.txt");
+    }
+    let mut required = vec!["execution.json", "timing.jsonl"];
+    required.extend(hashed.iter().copied());
+    if names.keys().any(|name| !allowed.contains(&name.as_str()))
+        || required.iter().any(|name| !names.contains_key(*name))
+        || receipt.files.len() != hashed.len()
+        || hashed.iter().any(|name| !receipt.files.contains_key(*name))
+    {
+        return Err(invalid("its listing differs from the receipt's files"));
+    }
     for (name, digest) in &receipt.files {
         let file = exec_dir.join(name);
         if sha256_hex(&fs::read(&file).map_err(store_io(&file))?) != *digest {
             return Err(format!("{} differs from its receipt", file.display()).into());
         }
+    }
+    // The rows: this execution's games, contiguous from 0.
+    let games_path = exec_dir.join("games.jsonl");
+    let games = fs::read(&games_path).map_err(store_io(&games_path))?;
+    let mut rows = Vec::new();
+    for (index, line) in games.split_inclusive(|byte| *byte == b'\n').enumerate() {
+        let line = line
+            .strip_suffix(b"\n")
+            .ok_or_else(|| invalid("games.jsonl ends inside a row"))?;
+        let row: CalibrationLine = strict_from_slice(line)?;
+        if row.schema != LINE_SCHEMA
+            || row.run != expect.run
+            || row.execution != expect.execution
+            || row.index != index as u64
+        {
+            return Err(invalid(&format!(
+                "games.jsonl row {index} is not this execution's game {index}"
+            )));
+        }
+        rows.push(row);
+    }
+    let observed = rows.len() as u64;
+    let halts: Vec<u64> = rows
+        .iter()
+        .filter(|row| row.stop_kind.as_deref() == Some(WATCHDOG_STOP_KIND))
+        .map(|row| row.index)
+        .collect();
+    let disposition = watchdog_disposition(
+        receipt.execution,
+        receipt.ended,
+        receipt.stop.as_deref(),
+        &halts,
+    );
+    if receipt.observed_games != observed
+        || receipt.watchdog_halts != halts
+        || receipt.watchdog != disposition
+    {
+        return Err(invalid(
+            "the receipt's counts, expired games or watchdog disposition differ from its rows",
+        ));
+    }
+    if let Some(kind) = &receipt.stop {
+        let stop_path = exec_dir.join("stop.json");
+        let stop_bytes = fs::read(&stop_path).map_err(store_io(&stop_path))?;
+        let stop: CalibrationStop = strict_from_slice(&stop_bytes)?;
+        let placed = match kind.as_str() {
+            "process_death" => stop.game >= observed && stop.game < PLANNED_GAMES,
+            "hang" | "watchdog_stop" => observed > 0 && stop.game == observed - 1,
+            "tripwire" => stop.game < observed && observed == PLANNED_GAMES,
+            _ => false,
+        };
+        let ended = match kind.as_str() {
+            "hang" | "watchdog_stop" => Ended::WatchdogStop,
+            _ => Ended::Interrupted,
+        };
+        if stop.schema != STOP_SCHEMA
+            || to_canonical_pretty_json(&stop)?.as_bytes() != stop_bytes.as_slice()
+            || stop.namespace != CALIBRATION_NAMESPACE
+            || stop.run != expect.run
+            || stop.execution != expect.execution
+            || stop.kind != *kind
+            || stop.observed_games != observed
+            || stop.firing.is_some() != (kind == "tripwire")
+            || receipt.ended != ended
+            || !placed
+        {
+            return Err(invalid(
+                "stop.json does not belong to this execution's rows",
+            ));
+        }
+    } else if receipt.ended != Ended::Complete || observed != PLANNED_GAMES {
+        return Err(invalid(
+            "an execution without a stop record plays every game",
+        ));
+    }
+    // The pilot-path sidecar: the rows' own preselected sample.
+    let sidecar_path = exec_dir.join("pilot_path.json");
+    let sidecar_bytes = fs::read(&sidecar_path).map_err(store_io(&sidecar_path))?;
+    let sidecar: CalibrationPilotPath = strict_from_slice(&sidecar_bytes)?;
+    let mut sampled = 0u64;
+    for row in &rows {
+        if mtg_kernel::cube_pod_runner_v1::is_pilot_sample_game(
+            CALIBRATION_NAMESPACE,
+            expect.run,
+            0,
+            u32::try_from(row.index)?,
+            M5_PILOT_SAMPLE_DENOM,
+        )? {
+            sampled += 1;
+        }
+    }
+    let chosen: u64 = sidecar.chosen_by_card.values().sum();
+    if sidecar.schema != PILOT_PATH_SCHEMA_V1
+        || to_canonical_pretty_json(&sidecar)?.as_bytes() != sidecar_bytes.as_slice()
+        || sidecar.namespace != CALIBRATION_NAMESPACE
+        || sidecar.run != expect.run
+        || sidecar.pilot != *expect.pilot
+        || sidecar.sample_denom != M5_PILOT_SAMPLE_DENOM
+        || sidecar.total_games != observed
+        || sidecar.sampled_games != sampled
+        || chosen.checked_add(sidecar.chosen_null) != Some(sidecar.sampled_decisions)
+    {
+        return Err(invalid("pilot_path.json disagrees with the rows"));
     }
     Ok(receipt)
 }
@@ -322,6 +511,17 @@ pub(crate) fn plan(
                 .into(),
         ));
     }
+    // Round A2 finding 1 (ruling 2): the ring plays P1, which the binding
+    // names by its seven-field pin and config digest.
+    if entry["pilot"] != serde_json::to_value(&shared.pin)?
+        || entry["config_sha256"] != shared.pilot_config_sha256.as_str()
+    {
+        return Err(external(
+            "M5-MANIFEST.md",
+            format!("the m5_calibration entry for {run} must bind P1's pin and config digest")
+                .into(),
+        ));
+    }
     let dir = run_dir(&args.root, &run);
     let exec0 = dir.join("exec-0");
     let exec1 = dir.join("exec-1");
@@ -334,7 +534,15 @@ pub(crate) fn plan(
             )
             .into());
         }
-        let receipt = read_execution(&exec0)?;
+        let receipt = read_execution(
+            &exec0,
+            &ExecutionExpectation {
+                run: &run,
+                execution: 0,
+                pilot: &pilot_info(&shared.pin),
+                binary: &admitted.launcher_sha256,
+            },
+        )?;
         if receipt.ended != Ended::Complete || receipt.watchdog_halts.is_empty() {
             return Err(format!(
                 "{run}'s execution 0 is final ({:?}); only a watchdog halt allows a rerun",
@@ -656,6 +864,9 @@ pub(crate) fn apply(
             let _ = write_new(&exec_dir.join("stop.error.txt"), exit.as_bytes());
         }
     }
+    let stop_kind = stop.as_ref().map(|(kind, _, _)| (*kind).to_owned());
+    let watchdog =
+        watchdog_disposition(plan.execution, ended, stop_kind.as_deref(), &watchdog_halts);
     let receipt = CalibrationExecution {
         schema: EXECUTION_SCHEMA.to_owned(),
         namespace: CALIBRATION_NAMESPACE.to_owned(),
@@ -664,18 +875,19 @@ pub(crate) fn apply(
         planned_games: PLANNED_GAMES,
         observed_games: observed,
         ended,
-        stop: stop.as_ref().map(|(kind, _, _)| (*kind).to_owned()),
+        stop: stop_kind,
         watchdog_halts,
+        watchdog: watchdog.to_owned(),
         binary: plan.binary.clone(),
         pilot: pilot_info(&plan.pin),
         files,
     };
     mtg_kernel::cube_training_driver_v1::sync_store_directory(exec_dir)?;
-    write_new(
+    // Round A2 finding 9: staged, then linked under its final name.
+    mtg_kernel::cube_read_plan_v1::publish_receipt_atomically(
         &exec_dir.join("execution.json"),
         to_canonical_pretty_json(&receipt)?.as_bytes(),
     )?;
-    mtg_kernel::cube_training_driver_v1::sync_store_directory(exec_dir)?;
     Ok(receipt)
 }
 

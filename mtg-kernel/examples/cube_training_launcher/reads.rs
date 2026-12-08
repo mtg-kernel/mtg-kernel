@@ -32,19 +32,22 @@ use super::{
     Admitted, M5Inputs, M5Pilots, SharedPins,
 };
 use crate::{strict_json, Args, Mode, ResultBox};
-use mtg_kernel::cube_pod_runner_v1::PodRecordVersion;
-use mtg_kernel::cube_pod_runner_v1::{BuilderKind, BuilderPin, PilotInfo, PilotKind};
+use mtg_kernel::cube_pod_runner_v1::{
+    BuilderKind, BuilderPin, PilotInfo, PilotKind, PodRunnerError,
+};
 use mtg_kernel::cube_read_plan_v1::{
-    accept_m5_plan_execution, execute_read_plan_v1, parse_and_validate_manifest_json,
-    parse_and_validate_prep_request_json, parse_and_validate_read_plan_json,
-    run_prep_set_execution_with_ended_claim, sha256_hex, supervise_plan_set_execution_with_window,
-    write_read_pod_outputs, CheckpointSeatFactory, CommandPodWorkerLauncher, DeckRow,
-    ManifestEntry, ManifestKind, MarkKind, PodProgressJournal, ReadPlanRunOptions,
-    ReadPlanSetOptions, ReadPlanV1, ReadPodOutputs, RuntimePins, RuntimeVerification, SetManifest,
+    accept_m5_plan_execution, execute_read_plan_v1, m5_read_status,
+    parse_and_validate_manifest_json, parse_and_validate_prep_request_json,
+    parse_and_validate_read_plan_json, run_prep_set_execution_with_ended_claim, sha256_hex,
+    supervise_plan_set_execution_with_window, write_pod_worker_failure, write_read_pod_outputs,
+    CheckpointSeatFactory, CommandPodWorkerLauncher, DeckRow, M5BindingContext, M5ReadStatus,
+    ManifestEntry, ManifestKind, MarkKind, PodProgressJournal, PodWorkerFailureKind,
+    ReadPlanRunOptions, ReadPlanSetOptions, ReadPlanV1, ReadPodOutputs, RuntimePins,
+    RuntimeVerification, SetManifest, M5_READ_OPTIONS, POD_WORKER_TYPED_FAILURE_EXIT,
 };
 use mtg_kernel::cube_training_driver_v1::{
-    m5_run_id, CensusEvidence, DoseMark, M5Phase, PilotProvider, ReadWindow, TrainingDriverError,
-    TripwireMode, M5_PILOT_SAMPLE_DENOM,
+    m5_panel_digest, m5_run_id, CensusEvidence, DoseMark, M5Phase, PilotProvider, ReadWindow,
+    TrainingDriverError, TripwireMode,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -54,11 +57,9 @@ use std::process::Command;
 pub(crate) const NAMESPACE: &str = "dose-m5";
 pub(crate) const WORKER_FLAG: &str = "--m5-read-worker";
 
-/// M5 reads (D11.7 item 3): v3 records and sample denominator 16.
-pub(crate) const OPTIONS: ReadPlanSetOptions = ReadPlanSetOptions {
-    record_version: PodRecordVersion::V3,
-    pilot_sample_denom: M5_PILOT_SAMPLE_DENOM,
-};
+/// M5 reads (D11.7 item 3): v3 records and sample denominator 16, the lib's
+/// one M5 rule.
+pub(crate) const OPTIONS: ReadPlanSetOptions = M5_READ_OPTIONS;
 
 /// `dose-m5/v<n>/<set>`: lineage `n`, run `v<n>` and the set.
 pub(crate) fn parse_set(set: &str) -> Option<(u64, String, String)> {
@@ -105,6 +106,24 @@ fn store_io(path: &Path) -> impl Fn(std::io::Error) -> TrainingDriverError + '_ 
     move |error| TrainingDriverError::Io(format!("{}: {error}", path.display()))
 }
 
+/// PR4 round A2 finding 1: a K2-phase read plays the gate pilot, whose
+/// admission (PR5's K2 pause and pilot switch) is not in this launcher, so it
+/// is refused, typed; a P1 plan never runs under a K2 label.
+#[derive(Debug)]
+pub(crate) struct K2ReadRefused(String);
+
+impl std::fmt::Display for K2ReadRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is a K2-phase read: it plays the gate pilot, whose admission comes with PR5, so it is refused until then",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for K2ReadRefused {}
+
 /// The set's lock, directly under ROOT.
 fn take_lock(root: &Path, run: &str, set: &str) -> ResultBox<fs::File> {
     let path = root.join(format!("read-{NAMESPACE}-{run}-{set}.lock"));
@@ -128,6 +147,9 @@ fn take_lock(root: &Path, run: &str, set: &str) -> ResultBox<fs::File> {
 pub(crate) struct ReadContext {
     pub set_dir: PathBuf,
     pub manifest: SetManifest,
+    /// The digest of the manifest bytes this context checked (round A2
+    /// finding 12: a worker plays only the supervisor's snapshot).
+    pub manifest_sha256: String,
     pub seats: CheckpointSeatFactory,
     pub verification: RuntimeVerification,
     pub evidence: CensusEvidence,
@@ -188,6 +210,7 @@ pub(crate) fn read_context(
     let set_dir = root.join(NAMESPACE).join(run).join(set);
     let manifest_path = set_dir.join("manifest.json");
     let manifest_bytes = fs::read(&manifest_path).map_err(store_io(&manifest_path))?;
+    let manifest_sha256 = sha256_hex(&manifest_bytes);
     refuse_host_bytes("the set manifest", &manifest_bytes, &admitted.machine_host)?;
     let manifest = parse_and_validate_manifest_json(std::str::from_utf8(&manifest_bytes)?)?;
     let want_kind = if mode == Mode::Prep {
@@ -205,7 +228,24 @@ pub(crate) fn read_context(
             format!("{NAMESPACE}/{run}/{set}'s manifest disagrees with its path or stage").into(),
         );
     }
-    // Item 5: the set's binding, before its execution 0.
+    // PR4 round A2 finding 1: the set's mark decides its pilot. B1 and K1
+    // marks (and prep-panel) play P1; K2's gate pilot is admitted only in PR5.
+    let mark = match set_ordinal(set) {
+        None if set == "prep-panel" && mode == Mode::Prep => None,
+        None => return Err(format!("{set} is not a dose-m5 set").into()),
+        Some(ordinal) => Some(
+            sizing
+                .dose_ordinals()
+                .into_iter()
+                .find(|mark| mark.ordinal == ordinal)
+                .ok_or_else(|| format!("lineage {lineage} has no dose ordinal {ordinal}"))?,
+        ),
+    };
+    if mark.as_ref().is_some_and(|mark| mark.phase == M5Phase::K2) {
+        return Err(K2ReadRefused(format!("{NAMESPACE}/{run}/{set}")).into());
+    }
+    // Item 5: the set's binding, before its execution 0, naming the pilot
+    // that plays it by ruling 2's seven-field pin and config digest.
     let entry = unique(&admitted.entries, "m5_read_set", |e| {
         e["namespace"] == NAMESPACE && e["run"] == run && e["set"] == set
     })?
@@ -224,16 +264,39 @@ pub(crate) fn read_context(
         && entry["replaces"] == json!(manifest.replaces)
         && entry["retired"] == json!(manifest.retired)
         && entry["panel_sha256"] == json!(manifest.panel_sha256)
-        && entry["tripwire"] == serde_json::to_value(&full)?;
+        && entry["tripwire"] == serde_json::to_value(&full)?
+        && entry["pilot"] == serde_json::to_value(&shared.pin)?
+        && entry["config_sha256"] == shared.pilot_config_sha256.as_str();
     if !bound {
         return Err(external(
             "M5-MANIFEST.md",
             format!(
-                "the m5_read_set entry for {NAMESPACE}/{run}/{set} differs from the set manifest or the Gate 2 census"
+                "the m5_read_set entry for {NAMESPACE}/{run}/{set} differs from the set manifest, the Gate 2 census or P1's pin and config"
             )
             .into(),
         ));
     }
+    // Part B with round A2 finding 6: a set that reads the panel reads Gate 4's
+    // pin for this lineage, its run's one m5_panel entry (admission checked
+    // the binding's digest equals it).
+    let pinned_panel = match &manifest.panel_sha256 {
+        None => None,
+        Some(digest) => {
+            let pinned = m5_panel_digest(&admitted.entries, run).ok_or_else(|| {
+                external(
+                    "M5-MANIFEST.md",
+                    format!("it has no m5_panel entry pinning {NAMESPACE}/{run}'s panel").into(),
+                )
+            })?;
+            if &pinned != digest {
+                return Err(format!(
+                    "{NAMESPACE}/{run}/{set}'s panel digest differs from Gate 4's m5_panel pin"
+                )
+                .into());
+            }
+            Some(pinned)
+        }
+    };
     let declaration = read_input(
         admitted,
         inputs.read_declaration.as_ref(),
@@ -259,15 +322,9 @@ pub(crate) fn read_context(
     // Rulings 4 and 6, and the same-lineage comparator.
     let mut seats = CheckpointSeatFactory::default();
     let mut planned_games = 0u64;
-    let dose = match set_ordinal(set) {
-        None if set == "prep-panel" && mode == Mode::Prep => None,
-        None => return Err(format!("{set} is not a dose-m5 set").into()),
-        Some(ordinal) => {
-            let mark = sizing
-                .dose_ordinals()
-                .into_iter()
-                .find(|mark| mark.ordinal == ordinal)
-                .ok_or_else(|| format!("lineage {lineage} has no dose ordinal {ordinal}"))?;
+    let dose = match mark {
+        None => None,
+        Some(mark) => {
             let current_dir = mark_checkpoint(root, lineage, &mark);
             let current_path = published_checkpoint(&current_dir)?;
             let initial_path = lineage_initial_checkpoint(root, lineage);
@@ -359,14 +416,21 @@ pub(crate) fn read_context(
         platform: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
         host: admitted.machine_host.clone(),
         declaration_bytes: declaration.0,
-        pinned_panel_sha256: manifest.panel_sha256.clone(),
+        pinned_panel_sha256: pinned_panel,
         shakedown_manifest: None,
-        // The restart entry was verified by lineage_plan above.
-        m5_restart_authorized: lineage >= 2,
+        // Round A2 finding 5: the context of exactly this set, after its
+        // binding and (lineage_plan above) a restart lineage's signed entry.
+        m5_binding: Some(M5BindingContext {
+            run: run.to_owned(),
+            set: set.to_owned(),
+            plan_set_sha256: manifest.plan_set_sha256.clone(),
+            restart_authorized: lineage >= 2,
+        }),
     };
     Ok(ReadContext {
         set_dir,
         manifest,
+        manifest_sha256,
         seats,
         verification,
         evidence: shared.evidence.clone(),
@@ -405,10 +469,13 @@ pub(crate) fn launch(
     let execution = args.execution.ok_or("a read stage needs --execution")?;
     let (lineage, run, set) =
         parse_set(&args.run).ok_or("the read set must be dose-m5/v<n>/<set>")?;
-    let inputs: M5Inputs = fs::read(&args.inputs)
-        .map_err(Into::into)
-        .and_then(|bytes| strict_json(&bytes))
-        .map_err(|error| external("the M5 inputs file", error))?;
+    // Round A2 finding 12: the exact bytes admitted here are the snapshot every
+    // pod worker must see.
+    let inputs_bytes =
+        fs::read(&args.inputs).map_err(|error| external("the M5 inputs file", error.into()))?;
+    let inputs_sha256 = sha256_hex(&inputs_bytes);
+    let inputs: M5Inputs =
+        strict_json(&inputs_bytes).map_err(|error| external("the M5 inputs file", error))?;
     let _lock = take_lock(&args.root, &run, &set)?;
     let admitted = admit(&inputs).map_err(|error| external("the M5 admitted inputs", error))?;
     let context = read_context(
@@ -441,15 +508,34 @@ pub(crate) fn launch(
     let root = args.root.clone();
     let set_path = args.run.clone();
     let threads = args.threads.to_string();
+    let manifest_sha256 = context.manifest_sha256.clone();
+    let plans: std::collections::BTreeMap<PathBuf, (String, u64)> = context
+        .manifest
+        .plans
+        .iter()
+        .filter_map(|entry| match entry {
+            ManifestEntry::Pod(pod) => Some((
+                context.set_dir.join(&pod.file),
+                (pod.sha256.clone(), pod.pod_index),
+            )),
+            ManifestEntry::Unit(_) => None,
+        })
+        .collect();
     let launcher = CommandPodWorkerLauncher::new(
         move |plan: &Path, record: &Path, timing: &Path, journal: &Path, execution: u64| {
+            // An unlisted plan gets no digest, and its worker refuses it.
+            let (plan_sha256, pod_index) = plans.get(plan).cloned().unwrap_or_default();
             let mut command = Command::new(&exe);
             command
                 .arg(WORKER_FLAG)
                 .arg(&inputs_path)
+                .arg(&inputs_sha256)
                 .arg(&root)
                 .arg(&set_path)
+                .arg(&manifest_sha256)
                 .arg(plan)
+                .arg(plan_sha256)
+                .arg(pod_index.to_string())
                 .arg(record)
                 .arg(timing)
                 .arg(journal)
@@ -469,32 +555,122 @@ pub(crate) fn launch(
         Some(window),
     )?;
     accept_m5_plan_execution(&context.set_dir, execution, OPTIONS)?;
-    let clean = receipt.ended == mtg_kernel::cube_read_plan_v1::PlanExecutionEnded::Complete;
-    output(json!({"event":"exit","status":"read","set":args.run,"receipt":receipt}))?;
-    Ok(clean)
+    // Round A2 finding 3: the standing, by the one rule reporting uses.
+    let standing = m5_read_status(&context.set_dir)?;
+    let status = match &standing {
+        M5ReadStatus::Read { .. } => "read",
+        M5ReadStatus::PendingRerun { .. } => "pending_rerun",
+        M5ReadStatus::Void { .. } => "void",
+    };
+    output(
+        json!({"event":"exit","status":status,"standing":standing,"set":args.run,"receipt":receipt}),
+    )?;
+    Ok(matches!(standing, M5ReadStatus::Read { .. }))
 }
 
-/// The pod worker: `--m5-read-worker INPUTS ROOT SET PLAN RECORD TIMING
-/// JOURNAL EXECUTION THREADS`. It repeats admission and the set's checks (it
-/// takes no lock: its supervisor holds the set's), plays its one pod with P1
-/// in supervised D9 attempt workers, journaling each game with its sample,
-/// and writes the record and sidecar as a pair.
-pub(crate) fn run_worker(argv: &[String]) -> Result<(), String> {
-    let [inputs, root, set, plan_path, record, timing, journal, execution, threads] = argv else {
-        return Err(format!(
-            "usage: {WORKER_FLAG} INPUTS ROOT SET PLAN RECORD TIMING JOURNAL EXECUTION THREADS"
-        ));
+/// How a pod worker fails (round A2 finding 4): typed, with its report beside
+/// its journal, or as a death (one of its attempt workers died).
+enum WorkerFailure {
+    Typed(PodWorkerFailureKind, String),
+    Death(String),
+}
+
+/// The pod worker: `--m5-read-worker INPUTS INPUTS_SHA256 ROOT SET
+/// MANIFEST_SHA256 PLAN PLAN_SHA256 POD RECORD TIMING JOURNAL EXECUTION
+/// THREADS`. It plays only the supervisor's admitted snapshot (round A2
+/// finding 12): the inputs, set manifest and plan bytes must hash to the
+/// supervisor's digests before it repeats admission and the set's checks (it
+/// takes no lock: its supervisor holds the set's). It plays its one pod with
+/// the bound pilot (P1) in supervised D9 attempt workers, journaling each game
+/// with its sample, and writes the record and sidecar as a pair. A refusal, a
+/// validation failure or an I/O failure is typed: its report is written beside
+/// the journal and the worker exits [`POD_WORKER_TYPED_FAILURE_EXIT`].
+pub(crate) fn run_worker(argv: &[String]) -> std::process::ExitCode {
+    use std::process::ExitCode;
+    let [inputs, inputs_sha256, root, set, manifest_sha256, plan_path, plan_sha256, pod_index, record, timing, journal, execution, threads] =
+        argv
+    else {
+        eprintln!(
+            "usage: {WORKER_FLAG} INPUTS INPUTS_SHA256 ROOT SET MANIFEST_SHA256 PLAN PLAN_SHA256 POD RECORD TIMING JOURNAL EXECUTION THREADS"
+        );
+        return ExitCode::FAILURE;
     };
-    let fail = |error: Box<dyn std::error::Error>| error.to_string();
-    let execution: u64 = execution.parse().map_err(|e| format!("{e}"))?;
-    let threads: usize = threads.parse().map_err(|e| format!("{e}"))?;
-    let (lineage, run, set) = parse_set(set).ok_or("the read set must be dose-m5/v<n>/<set>")?;
-    let inputs: M5Inputs = fs::read(inputs)
-        .map_err(Into::into)
-        .and_then(|bytes| strict_json(&bytes))
-        .map_err(fail)?;
-    let admitted = admit(&inputs).map_err(fail)?;
-    let root = PathBuf::from(root);
+    let journal = PathBuf::from(journal);
+    let Ok(pod_index) = pod_index.parse::<u64>() else {
+        eprintln!("{WORKER_FLAG}: invalid pod index {pod_index:?}");
+        return ExitCode::FAILURE;
+    };
+    let snapshot = Snapshot {
+        inputs,
+        inputs_sha256,
+        root,
+        set,
+        manifest_sha256,
+        plan_path,
+        plan_sha256,
+        pod_index,
+        record,
+        timing,
+        journal: &journal,
+        execution,
+        threads,
+    };
+    match play_worker_pod(&snapshot) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(WorkerFailure::Death(message)) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+        Err(WorkerFailure::Typed(kind, message)) => {
+            eprintln!("{message}");
+            match write_pod_worker_failure(&journal, pod_index, kind, &message) {
+                Ok(()) => ExitCode::from(POD_WORKER_TYPED_FAILURE_EXIT as u8),
+                // No report: the supervisor sees a death and keeps the journal.
+                Err(_) => ExitCode::FAILURE,
+            }
+        }
+    }
+}
+
+/// A pod worker's arguments: the supervisor's snapshot and its pod's paths.
+struct Snapshot<'a> {
+    inputs: &'a str,
+    inputs_sha256: &'a str,
+    root: &'a str,
+    set: &'a str,
+    manifest_sha256: &'a str,
+    plan_path: &'a str,
+    plan_sha256: &'a str,
+    pod_index: u64,
+    record: &'a str,
+    timing: &'a str,
+    journal: &'a Path,
+    execution: &'a str,
+    threads: &'a str,
+}
+
+fn play_worker_pod(snapshot: &Snapshot<'_>) -> Result<(), WorkerFailure> {
+    let refused = |error: &dyn std::fmt::Display| {
+        WorkerFailure::Typed(PodWorkerFailureKind::Refused, error.to_string())
+    };
+    let typed = |error: PodRunnerError| match error {
+        PodRunnerError::ProcessDeath { .. } => WorkerFailure::Death(error.to_string()),
+        PodRunnerError::Io(_) => WorkerFailure::Typed(PodWorkerFailureKind::Io, error.to_string()),
+        other => WorkerFailure::Typed(PodWorkerFailureKind::Invalid, other.to_string()),
+    };
+    let execution: u64 = snapshot.execution.parse().map_err(|e| refused(&e))?;
+    let threads: usize = snapshot.threads.parse().map_err(|e| refused(&e))?;
+    let (lineage, run, set) = parse_set(snapshot.set)
+        .ok_or_else(|| refused(&"the read set must be dose-m5/v<n>/<set>"))?;
+    let inputs_bytes = fs::read(snapshot.inputs).map_err(|e| refused(&e))?;
+    if sha256_hex(&inputs_bytes) != snapshot.inputs_sha256 {
+        return Err(refused(
+            &"the inputs file differs from the supervisor's admitted inputs",
+        ));
+    }
+    let inputs: M5Inputs = strict_json(&inputs_bytes).map_err(|e| refused(&e))?;
+    let admitted = admit(&inputs).map_err(|e| refused(&e))?;
+    let root = PathBuf::from(snapshot.root);
     let context = read_context(
         &root,
         &inputs,
@@ -505,24 +681,36 @@ pub(crate) fn run_worker(argv: &[String]) -> Result<(), String> {
         &set,
         threads,
     )
-    .map_err(fail)?;
-    let plan_bytes = fs::read(plan_path).map_err(|e| format!("{plan_path}: {e}"))?;
-    let plan: ReadPlanV1 = parse_and_validate_read_plan_json(
-        std::str::from_utf8(&plan_bytes).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| refused(&e))?;
+    if context.manifest_sha256 != snapshot.manifest_sha256 {
+        return Err(refused(&"the set manifest differs from the supervisor's"));
+    }
+    let plan_bytes = fs::read(snapshot.plan_path)
+        .map_err(|e| refused(&format!("{}: {e}", snapshot.plan_path)))?;
+    if sha256_hex(&plan_bytes) != snapshot.plan_sha256 {
+        return Err(refused(&"the plan differs from the supervisor's"));
+    }
+    let plan: ReadPlanV1 = std::str::from_utf8(&plan_bytes)
+        .map_err(|e| refused(&e))
+        .and_then(|text| parse_and_validate_read_plan_json(text).map_err(|e| refused(&e)))?;
     let listed = context.manifest.plans.iter().any(|entry| {
         matches!(entry, ManifestEntry::Pod(pod)
-            if pod.pod_index == plan.pod_index && pod.sha256 == sha256_hex(&plan_bytes))
+            if pod.pod_index == plan.pod_index && pod.sha256 == snapshot.plan_sha256)
     });
     let exec_dir = context.set_dir.join(format!("exec-{execution}"));
     let expected_record = exec_dir
         .join("records")
         .join(format!("pod-{}.json", plan.pod_index));
-    if !listed || Path::new(record) != expected_record {
-        return Err("the worker's plan or record path is not its set's".into());
+    if !listed
+        || plan.pod_index != snapshot.pod_index
+        || Path::new(snapshot.record) != expected_record
+    {
+        return Err(refused(
+            &"the worker's plan or record path is not its set's",
+        ));
     }
-    let _ = timing;
+    let _ = snapshot.timing;
+    // The bound pilot: the binding names P1's pin and config (read_context).
     let provider = M5Pilots {
         base: &crate::Supervised {
             typed_uniform_pilot: false,
@@ -531,8 +719,8 @@ pub(crate) fn run_worker(argv: &[String]) -> Result<(), String> {
     };
     let pilot = provider
         .load_checkpoint(&context.pin, &context.config)
-        .map_err(|e| e.to_string())?;
-    let journal = PodProgressJournal::create(PathBuf::from(journal)).map_err(|e| e.to_string())?;
+        .map_err(|e| refused(&e))?;
+    let journal = PodProgressJournal::create(snapshot.journal.to_path_buf()).map_err(typed)?;
     let options = ReadPlanRunOptions {
         execution,
         workers: threads,
@@ -549,7 +737,7 @@ pub(crate) fn run_worker(argv: &[String]) -> Result<(), String> {
         pilot.as_ref(),
         &options,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(typed)?;
     write_read_pod_outputs(
         &exec_dir,
         &plan,
@@ -561,6 +749,6 @@ pub(crate) fn run_worker(argv: &[String]) -> Result<(), String> {
             diagnostics: &out.diagnostics,
         },
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(typed)?;
     Ok(())
 }

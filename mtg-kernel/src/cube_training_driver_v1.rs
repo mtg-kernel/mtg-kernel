@@ -16,10 +16,10 @@ pub use tripwire::{
 #[path = "cube_training_m5_v1.rs"]
 mod m5;
 pub use m5::{
-    m5_pilot_config_sha256, m5_run_id, m5_run_phase, m5_strict_json, strict_from_slice,
-    verify_m5_manifest_bytes, DoseMark, M5Phase, M5RunBinding, M5Sizing, M4_SMOKE_LABEL,
-    M4_SMOKE_NAMESPACE, M4_SMOKE_UPDATES, M5_K2_UPDATES, M5_LABEL, M5_NAMESPACE,
-    M5_PILOT_SAMPLE_DENOM,
+    m5_lineage_run, m5_panel_digest, m5_pilot_config_sha256, m5_run_id, m5_run_phase,
+    m5_strict_json, strict_from_slice, verify_m5_manifest_bytes, DoseMark, M5Phase, M5RunBinding,
+    M5Sizing, M4_SMOKE_LABEL, M4_SMOKE_NAMESPACE, M4_SMOKE_UPDATES, M5_K2_UPDATES, M5_LABEL,
+    M5_NAMESPACE, M5_PILOT_SAMPLE_DENOM,
 };
 #[path = "cube_training_resume_v1.rs"]
 mod resume;

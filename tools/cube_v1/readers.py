@@ -40,6 +40,7 @@ from typing import Any, Callable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import deal  # noqa: E402
+import deck_signal_summary as dss  # noqa: E402
 import pod_record  # noqa: E402
 import read_plans  # noqa: E402
 import read_sets  # noqa: E402
@@ -372,8 +373,8 @@ def validate_declaration(doc: Any) -> dict[str, Any]:
 def load_declaration(path: str | Path) -> tuple[dict[str, Any], str]:
     data = Path(path).read_bytes()
     try:
-        doc = json.loads(data.decode("utf-8"), parse_float=Decimal)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        doc = read_plans.strict_loads(data, parse_float=Decimal)
+    except ValueError as exc:
         raise DeclarationError(f"declaration is not UTF-8 JSON: {exc}") from exc
     return validate_declaration(doc), hashlib.sha256(data).hexdigest()
 
@@ -1205,12 +1206,11 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
              peer_sets: list[dict[str, Any]] | None = None, expected_pilot: Any = None,
              expected_picker: Any = None, expected_builders: dict[str, Any] | None = None,
              d0_sha256: str | None = None,
-             shakedown_manifest: read_sets.ShakedownManifestSpec | None = None,
-             b1_final_label: str | None = None) -> dict[str, Any]:
+             shakedown_manifest: read_sets.ShakedownManifestSpec | None = None) -> dict[str, Any]:
     """One read's report. `sets` are read_sets.open_plan_set results: one set, or for a gate's look 2
     the look-1 and look-2 sets. For dose and D13 the look is the mark ordinal (D13 may take one set
-    per pilot). For dose-m5, `b1_final_label` names the lineage's B1 final mark (`b1-<U_B1>`, ruling 6)
-    so the report flags the B1 referral (D11.5 item 2)."""
+    per pilot). For dose-m5, the B1 referral (D11.5 item 2) is reported on the lineage's B1 final mark,
+    derived from its pinned Q8 record in M5-MANIFEST.md (ruling 6; PR4 round A2 finding 10)."""
     if read not in READS:
         raise ReadError(f"unknown read {read!r}")
     family = READ_FAMILY[read]
@@ -1438,8 +1438,9 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
             namespace, section, sets, plans, d0_sha256, shakedown_manifest
         )
         if namespace == "dose-m5":
+            final = lineage_b1_final_mark(shakedown_manifest, sets[0]["manifest"]["run"])
             report["referral"] = dose_referral(raw["current_minus_initial"],
-                                               next(iter(plans.values()))["mark"], b1_final_label)
+                                               next(iter(plans.values()))["mark"], final["label"])
         if look == 0:
             timing0 = sets[0].get("timing")
             basic_ids0 = sets[0].get("basic_ids")
@@ -1488,6 +1489,29 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
         else:
             report["verdict"] = None
     return report
+
+
+def lineage_b1_final_mark(spec: Any, run: str) -> dict[str, Any]:
+    """The B1 final mark of dose-m5 run v<n>'s lineage, from its pinned Q8 record: lineage 1's is the
+    m5_sizing entry's; a restart lineage's is its restart entry's own record when it has one, else the
+    m5_sizing entry's (as the launcher's lineage_plan sizes it)."""
+    if not isinstance(spec, read_sets.M5ManifestSpec):
+        raise ReadError("a dose-m5 read takes its pinned M5-MANIFEST.md, whose Q8 record places the B1 referral")
+    entries = read_sets.m5_manifest_entries(spec)
+    lineage = read_plans.run_number(run)
+    sizing = [e for e in entries if e.get("kind") == "m5_sizing"]
+    if len(sizing) != 1:
+        raise ReadError("M5-MANIFEST.md needs exactly one m5_sizing entry (Gate 4's Q8 record)")
+    record = sizing[0].get("q8")
+    if lineage >= 2:
+        restarts = [e for e in entries if e.get("kind") == "restart" and e.get("lineage") == lineage]
+        if len(restarts) != 1:
+            raise ReadError(f"M5-MANIFEST.md needs exactly one restart entry for lineage {lineage}")
+        record = restarts[0].get("q8", record)
+    try:
+        return dss.b1_final_mark(record)
+    except ValueError as exc:
+        raise ReadError(f"lineage {lineage}'s Q8 record: {exc}") from exc
 
 
 def dose_referral(raw_stat: dict[str, dict[str, Any]], mark: dict[str, Any],
@@ -1622,7 +1646,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cube-table", type=Path)
     parser.add_argument("--m5-manifest", type=Path, help="M5-MANIFEST.md binding dose-m5 sets (D11.5, D11.8)")
     parser.add_argument("--m5-manifest-sha256", help="sha256 pin for --m5-manifest")
-    parser.add_argument("--b1-final-label", help="the lineage's B1 final mark label b1-<U_B1> (ruling 6)")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
     if (args.m5_manifest is None) != (args.m5_manifest_sha256 is None):
@@ -1660,8 +1683,7 @@ def main(argv: list[str] | None = None) -> int:
                  if args.peer_sets else None)
     text = serialize_report(run_read(declaration, decl_sha, args.read, args.look, sets,
                                      a6_file=args.a6_file, peer_sets=peer_sets,
-                                     d0_sha256=args.d0_sha256, shakedown_manifest=sm,
-                                     b1_final_label=args.b1_final_label))
+                                     d0_sha256=args.d0_sha256, shakedown_manifest=sm))
     if args.out is None:
         sys.stdout.write(text)
     else:

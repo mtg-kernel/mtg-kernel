@@ -490,8 +490,8 @@ def verify_a15_golden(path: Path | None = None, *, expected_sha256: str | None =
     if want_sha is not None and actual_sha != want_sha:
         raise PlanError(f"frozen A1.5 golden hash {actual_sha} differs from pinned {want_sha}")
     try:
-        doc = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        doc = strict_loads(raw)
+    except ValueError as exc:
         raise PlanError(f"frozen A1.5 golden is unreadable JSON: {exc}") from exc
     if not isinstance(doc, dict) or doc.get("schema") != "mtg-kernel-cube-a15-golden/v1":
         raise PlanError("frozen A1.5 golden has unexpected schema")
@@ -1114,7 +1114,9 @@ def write_set(root: Path, manifest: dict[str, Any], files: dict[str, Any], *,
               shakedown_manifest: tuple[Any, ...] | None = None) -> Path:
     """Write a set directory <root>/<namespace>/<run>/<set>/ with its manifest and files."""
     check_d8_v3_manifest_shape(manifest)
-    if manifest["namespace"] in D8_RESTART_NAMESPACES:
+    # PR4 round A2 finding 5: dose-m5 takes its history and binding checks at publication too, with its
+    # pinned M5-MANIFEST.md (read_sets.M5ManifestSpec) in place of D0.3b's.
+    if manifest["namespace"] in RESTART_NAMESPACES:
         import read_sets  # local import avoids module-load cycle
         read_sets.verify_d8_v3_against_root(Path(root), manifest, shakedown_manifest=shakedown_manifest)
     set_dir = Path(root) / manifest["namespace"] / manifest["run"] / manifest["set"]
@@ -1294,9 +1296,29 @@ def check_record_against_plan(record: dict[str, Any], plan: dict[str, Any]) -> N
 # Loading and the command line
 
 
+def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate member {key!r}")
+        out[key] = value
+    return out
+
+
+def _refuse_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def strict_loads(raw: bytes, *, parse_float: Any = None) -> Any:
+    """PR4 round A2 finding 9: the one strict JSON reader, the Rust strict_from_slice's twin: UTF-8, no
+    duplicate member name anywhere, and no NaN or infinity."""
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_members, parse_constant=_refuse_constant,
+                      parse_float=parse_float)
+
+
 def load_json(path: str | Path) -> tuple[Any, str]:
     data = Path(path).read_bytes()
-    return json.loads(data.decode("utf-8")), hashlib.sha256(data).hexdigest()
+    return strict_loads(data), hashlib.sha256(data).hexdigest()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1328,6 +1350,9 @@ def main(argv: list[str] | None = None) -> int:
                        help="git repository containing --shakedown-manifest for restart lead-branch check")
     man_p.add_argument("--lead-branch",
                        help="optional assertion that must equal entry 1 (d0_signed) lead_branch")
+    man_p.add_argument("--m5-manifest", type=Path,
+                       help="the pinned M5-MANIFEST.md that binds a dose-m5 set (beside its signed notes)")
+    man_p.add_argument("--m5-manifest-sha256", help="the sha256 pin of --m5-manifest")
     args = parser.parse_args(argv)
 
     spec, _ = load_json(args.spec)
@@ -1364,8 +1389,14 @@ def main(argv: list[str] | None = None) -> int:
                              reserved=spec.get("reserved"), pools_with=spec.get("pools_with"),
                              panel_sha256=spec.get("panel_sha256"), prep_set=spec.get("prep_set"),
                              replaces=spec.get("replaces"), retired=spec.get("retired"), run=spec.get("run", RUN))
-        if doc["namespace"] in D8_RESTART_NAMESPACES:
+        if (args.m5_manifest is None) != (args.m5_manifest_sha256 is None):
+            raise PlanError("--m5-manifest and --m5-manifest-sha256 must be given together")
+        if doc["namespace"] in RESTART_NAMESPACES:
             import read_sets
+            if doc["namespace"] in M5_RESTART_NAMESPACES:
+                # PR4 round A2 finding 5: a dose-m5 set is bound by its pinned M5-MANIFEST.md.
+                sm = (read_sets.M5ManifestSpec(args.m5_manifest, args.m5_manifest_sha256)
+                      if args.m5_manifest is not None else None)
             read_sets.verify_d8_v3_against_root(args.set_dir.parents[2], doc, shakedown_manifest=sm)
         (args.set_dir / "manifest.json").write_bytes(serialize(doc).encode("utf-8"))
         return 0
