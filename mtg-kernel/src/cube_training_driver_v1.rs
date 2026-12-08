@@ -605,7 +605,7 @@ impl RunConfig {
     /// it reads is read by link metadata, the run root's first; a link is
     /// damage, never followed.
     fn check_open_intent(&self, locked: bool) -> Result<(), TrainingDriverError> {
-        let root = &store_root(&self.root);
+        let root = &store_root(&self.root)?;
         let entry = |path: &Path| unlinked_entry(root, path);
         let file = |name: &str| -> Result<bool, TrainingDriverError> {
             Ok(entry(&root.join(name))?.is_some_and(|metadata| metadata.is_file()))
@@ -1725,7 +1725,7 @@ fn store_directory(path: &Path) -> Result<bool, TrainingDriverError> {
 /// junction or any other reparse point, at any level, is damage, named by its
 /// path under the run root.
 fn refuse_store_links(root: &Path) -> Result<(), TrainingDriverError> {
-    let root = &store_root(root);
+    let root = &store_root(root)?;
     if is_link(&fs::symlink_metadata(root)?) {
         return Err(damaged("the run root is a link"));
     }
@@ -1740,35 +1740,69 @@ fn refuse_store_links(root: &Path) -> Result<(), TrainingDriverError> {
 /// an interior component that looks like a drive (`D:other`) would replace
 /// the whole path. (Untrimmed, a lookup of `root/` or `root/.` resolves a
 /// root that is a link before the check.)
+///
+/// Round 8: on Unix a spelling that starts with exactly two slashes keeps
+/// both, since POSIX gives `//` an implementation-defined meaning.
 #[cfg(unix)]
-fn store_root(root: &Path) -> PathBuf {
+fn store_root(root: &Path) -> Result<PathBuf, TrainingDriverError> {
     use std::os::unix::ffi::OsStrExt;
     let bytes = root.as_os_str().as_bytes();
-    let keep = root_part_len(root, |text| text.as_bytes().len());
+    let keep = if bytes.starts_with(b"//") && bytes.get(2) != Some(&b'/') {
+        2
+    } else {
+        root_part_len(root, |text| text.as_bytes().len())
+    };
     let end = trimmed_root_len(bytes, keep, |byte| byte == b'/', b'.');
-    PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]))
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end])))
 }
 
 /// `store_root` on Windows, over the spelling's UTF-16 units, where `\` and
 /// `/` both separate.
+///
+/// #1161 round 8: Windows takes a verbatim (`\\?\`) or device (`\\.\`)
+/// spelling literally, without the slash and dot handling of other paths,
+/// so `\\?\C:\runs\b1/.` is not `\\?\C:\runs\b1`. Such a root whose suffix
+/// (after its prefix and root separator) holds a `/`, or a `.` or `..`
+/// component, is refused as invalid before any I/O, never trimmed; any
+/// other such root loses only trailing `\`.
 #[cfg(windows)]
-fn store_root(root: &Path) -> PathBuf {
+fn store_root(root: &Path) -> Result<PathBuf, TrainingDriverError> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Prefix};
     let units: Vec<u16> = root.as_os_str().encode_wide().collect();
-    let keep = root_part_len(root, |text| text.encode_wide().count());
-    let end = trimmed_root_len(
-        &units,
-        keep,
-        |unit| unit == u16::from(b'\\') || unit == u16::from(b'/'),
-        u16::from(b'.'),
+    let keep = root_part_len(root, |text| text.encode_wide().count()).min(units.len());
+    let backslash = u16::from(b'\\');
+    let slash = u16::from(b'/');
+    let dot = u16::from(b'.');
+    let literal = matches!(
+        root.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(
+            prefix.kind(),
+            Prefix::Verbatim(_) | Prefix::VerbatimUNC(..) | Prefix::VerbatimDisk(_) | Prefix::DeviceNS(_)
+        )
     );
-    PathBuf::from(std::ffi::OsString::from_wide(&units[..end]))
+    let end = if literal {
+        let suffix = &units[keep..];
+        let dotted = suffix.split(|unit| *unit == backslash).any(|part| {
+            matches!(part, [one] if *one == dot)
+                || matches!(part, [one, two] if *one == dot && *two == dot)
+        });
+        if suffix.contains(&slash) || dotted {
+            return Err(invalid(
+                "a verbatim or device run root holds a `/`, `.` or `..`, which Windows takes literally",
+            ));
+        }
+        trimmed_root_len(&units, keep, |unit| unit == backslash, dot)
+    } else {
+        trimmed_root_len(&units, keep, |unit| unit == backslash || unit == slash, dot)
+    };
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&units[..end])))
 }
 
 /// Elsewhere the spelling is kept as supplied.
 #[cfg(not(any(unix, windows)))]
-fn store_root(root: &Path) -> PathBuf {
-    root.to_path_buf()
+fn store_root(root: &Path) -> Result<PathBuf, TrainingDriverError> {
+    Ok(root.to_path_buf())
 }
 
 /// The length, in `len`'s units, of the filesystem root at the start of
@@ -1838,7 +1872,7 @@ fn refuse_links_under(root: &Path, directory: &Path) -> Result<(), TrainingDrive
 /// never followed: the root itself, then each component down to `path`. A
 /// link at any of them is damage, named; None when one of them is missing.
 fn unlinked_entry(root: &Path, path: &Path) -> Result<Option<fs::Metadata>, TrainingDriverError> {
-    let root = &store_root(root);
+    let root = &store_root(root)?;
     let relative = path
         .strip_prefix(root)
         .map_err(|_| invalid("a store path lies outside its run root"))?;
@@ -4150,7 +4184,7 @@ impl TrainingDriver {
         verify_initial_checkpoint: bool,
     ) -> Result<Self, TrainingDriverError> {
         // #1161 round 6 item 2: one spelling of the run root throughout.
-        config.root = store_root(&config.root);
+        config.root = store_root(&config.root)?;
         derive_published_fields(&mut config, &model_layout_pin(&initial_model))?;
         let layout = config.metadata.parameter_layout_sha256.clone();
         let census_rates = match (&config.tripwire, &config.census_evidence) {
@@ -5820,7 +5854,7 @@ mod issue1161_round6_tests {
     /// stays itself.
     #[test]
     fn a_run_root_has_one_spelling() {
-        let spelling = |root: &str| store_root(Path::new(root)).into_os_string();
+        let spelling = |root: &str| store_root(Path::new(root)).unwrap().into_os_string();
         let mut cases = vec![
             ("runs/b1", "runs/b1"),
             ("runs/b1/", "runs/b1"),
@@ -5837,7 +5871,9 @@ mod issue1161_round6_tests {
         #[cfg(unix)]
         cases.extend([
             ("/", "/"),
-            ("//", "/"),
+            ("//", "//"),
+            ("//runs/b1/.", "//runs/b1"),
+            ("///", "/"),
             ("/.", "/"),
             ("/runs/b1/.", "/runs/b1"),
         ]);
@@ -5858,6 +5894,46 @@ mod issue1161_round6_tests {
         for (spelled, trimmed) in cases {
             assert_eq!(
                 spelling(spelled),
+                std::ffi::OsString::from(trimmed),
+                "{spelled}"
+            );
+        }
+    }
+
+    /// Round 8: a verbatim or device root whose suffix holds a `/`, or a `.`
+    /// or `..` component, is refused as invalid, never trimmed: Windows takes
+    /// it literally. Other such roots lose only trailing `\`.
+    #[cfg(windows)]
+    #[test]
+    fn ambiguous_verbatim_roots_are_refused() {
+        for spelled in [
+            r"\\?\C:\runs\b1/.",
+            r"\\?\C:\runs\b1/",
+            r"\\?\C:\runs/b1",
+            r"\\?\C:\runs\.\b1",
+            r"\\?\C:\runs\b1\.",
+            r"\\?\C:\runs\b1\..",
+            r"\\?\UNC\server\share\b1/.",
+            r"\\.\C:\runs\b1/.",
+            r"\\.\C:\runs\b1\.",
+        ] {
+            assert!(
+                matches!(
+                    store_root(Path::new(spelled)),
+                    Err(TrainingDriverError::Invalid(message)) if message.contains("verbatim")
+                ),
+                "{spelled}"
+            );
+        }
+        for (spelled, trimmed) in [
+            (r"\\?\C:\runs\b1", r"\\?\C:\runs\b1"),
+            (r"\\?\C:\runs\b1\\", r"\\?\C:\runs\b1"),
+            (r"\\?\C:\runs\b1.", r"\\?\C:\runs\b1."),
+            (r"\\?\C:\", r"\\?\C:\"),
+            (r"\\.\C:\runs\b1\", r"\\.\C:\runs\b1"),
+        ] {
+            assert_eq!(
+                store_root(Path::new(spelled)).unwrap().into_os_string(),
                 std::ffi::OsString::from(trimmed),
                 "{spelled}"
             );

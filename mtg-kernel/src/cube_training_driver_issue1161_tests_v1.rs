@@ -2146,3 +2146,26 @@ fn a_drive_like_root_component_never_redirects_the_store() {
         elsewhere.display()
     );
 }
+
+// ---- Round 8 (review of febd4fdbb) ----
+
+/// Round 8: Windows takes a verbatim root literally, so `\\?\<store>/.` is
+/// not the store `\\?\<store>`. The open refuses it as invalid before any
+/// I/O, instead of trimming it into the existing store, which is left
+/// exactly as it was.
+#[cfg(windows)]
+#[test]
+fn an_ambiguous_verbatim_root_is_refused_not_trimmed() {
+    let scratch = Scratch::new("verbatim-root");
+    let store = std::path::absolute(scratch.join("b1")).unwrap();
+    let d8 = |root: &Path| config(root, 1, HostLossPolicy::AbandonTouchedBatch);
+    drop(publish(d8(&store), &natural(), 1));
+    let mut spelled = std::ffi::OsString::from(r"\\?\");
+    spelled.push(store.as_os_str());
+    spelled.push("/.");
+    let error = refused(&store, d8(Path::new(&spelled)));
+    assert!(
+        matches!(&error, TrainingDriverError::Invalid(message) if message.contains("verbatim")),
+        "{error:?}"
+    );
+}
