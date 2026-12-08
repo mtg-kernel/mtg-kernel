@@ -2767,7 +2767,9 @@ impl PlannedStore {
                     return Ok(Some(path));
                 }
                 Ok(_) => {}
-                Err(TrainingDriverError::Io(message)) => return Err(TrainingDriverError::Io(message)),
+                Err(TrainingDriverError::Io(message)) => {
+                    return Err(TrainingDriverError::Io(message))
+                }
                 Err(_) => {
                     torn.get_or_insert(path);
                 }

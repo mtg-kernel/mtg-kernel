@@ -1603,7 +1603,7 @@ fn dangling_link(scratch: &Scratch, link: &Path, name: &str) {
 fn assert_link(error: &TrainingDriverError, name: &str) {
     assert!(
         matches!(error, TrainingDriverError::Damaged(message)
-            if message.replace('\', "/").ends_with(&format!("holds a link: {name}"))),
+            if message.replace('\\', "/").ends_with(&format!("holds a link: {name}"))),
         "{error:?}"
     );
 }
