@@ -6555,14 +6555,18 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), &'static str> {
     if !history.has_any(&kinds) {
         return Ok(());
     }
-    // The spell of the cast marker `cast`, before `at`, and its receipt.
+    // The spell of the cast marker `cast`, before `at`, and its receipt. A
+    // marker without its receipt reports the missing receipt.
     let cast_before = |cast: u32, at: usize| {
-        let marker = usize::try_from(cast).ok().filter(|&marker| marker < at)?;
-        let CommittedEvent::SpellCast { spell, .. } = history.get(marker)? else {
-            return None;
+        let marker = usize::try_from(cast)
+            .ok()
+            .filter(|&marker| marker < at)
+            .ok_or(STORM_RECORD_INVALID)?;
+        let Some(CommittedEvent::SpellCast { spell, .. }) = history.get(marker) else {
+            return Err(STORM_RECORD_INVALID);
         };
-        let (_, receipt) = storm_cast_receipt(state, marker)?;
-        Some((*spell, *receipt))
+        let (_, receipt) = storm_cast_receipt(state, marker).ok_or(STORM_CAST_RECEIPT_REQUIRED)?;
+        Ok((*spell, *receipt))
     };
     let mut placed: std::collections::BTreeMap<u32, StackItemId> = Default::default();
     let mut placed_triggers = std::collections::BTreeSet::new();
@@ -6571,9 +6575,9 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), &'static str> {
     for (at, event) in history.of_kinds_v2(&kinds) {
         match event {
             CommittedEvent::StormTriggerPlacedV1 { trigger, cast } => {
+                cast_before(*cast, at)?;
                 if *trigger == StackItemId::default()
                     || trigger.0 > state.engine.next_stack_item_id
-                    || cast_before(*cast, at).is_none()
                     || batch_casts.contains(cast)
                     || placed.insert(*cast, *trigger).is_some()
                     || !placed_triggers.insert(*trigger)
@@ -6586,9 +6590,7 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), &'static str> {
                 cast,
                 copies,
             } => {
-                let Some((spell, receipt)) = cast_before(*cast, at) else {
-                    return Err(STORM_RECORD_INVALID);
-                };
+                let (spell, receipt) = cast_before(*cast, at)?;
                 if placed.get(cast).is_some_and(|placed| placed != trigger)
                     || (placed_triggers.contains(trigger) && placed.get(cast) != Some(trigger))
                     || !batch_casts.insert(*cast)
@@ -50131,12 +50133,18 @@ mod tests {
 
         // Reconstruct the pre-publication format from the two actual casts.
         // In this fixture the Storm binding is the only indexed continuation.
+        // A build before receipts also predates the Storm records (#1165
+        // round 3), which come after the casts and move no marker.
         let legacy_at = original_at - publications;
         binding.spell_cast_event_index = u32::try_from(legacy_at).unwrap();
-        state
-            .engine
-            .event_history
-            .retain(|row| !matches!(row, CommittedEvent::PublishedCastIdentityV1 { .. }));
+        state.engine.event_history.retain(|row| {
+            !matches!(
+                row,
+                CommittedEvent::PublishedCastIdentityV1 { .. }
+                    | CommittedEvent::StormTriggerPlacedV1 { .. }
+                    | CommittedEvent::StormCopiesCreatedV1 { .. }
+            )
+        });
         let (cast_markers, legacy_casts): (Vec<_>, Vec<_>) = state
             .engine
             .event_history
@@ -50263,6 +50271,16 @@ mod tests {
             unreachable!();
         };
         stripped_binding.spell_cast_event_index -= 1;
+        // The trigger's placement record names the same, shifted marker.
+        for at in 0..stripped.engine.event_history.len() {
+            if let Some(CommittedEvent::StormTriggerPlacedV1 { cast, .. }) =
+                stripped.engine.event_history.get_mut(at)
+            {
+                if usize::try_from(*cast).unwrap() > receipt_at {
+                    *cast -= 1;
+                }
+            }
+        }
         let mut envelope = payload;
         envelope.state = serde_json::to_value(&stripped).unwrap();
         envelope.state_sha256 =
