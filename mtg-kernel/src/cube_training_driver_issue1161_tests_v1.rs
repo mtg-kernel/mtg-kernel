@@ -1894,3 +1894,82 @@ fn conflicting_committed_stop_copies_are_damage() {
         "{error:?}"
     );
 }
+
+/// Round 5 item 2: no link is followed before the inventory.
+/// - A run root that is a link is refused, and no lock is created through it.
+/// - A runner.lock that is a dangling link is damage, and nothing is created
+///   at its target.
+/// - A prepared pick phase's journal that is a dangling link is damage, not
+///   a read error; a missing journal is still refused as before, and the
+///   journal is read under the lock once it is back.
+/// - A completed builder's run.json that is a dangling link is damage to its
+///   read-only preflight.
+#[test]
+fn no_link_is_followed_before_the_inventory() {
+    let scratch = Scratch::new("bootstrap-links");
+    let d8 = |root: &Path, updates: u64| config(root, updates, HostLossPolicy::AbandonTouchedBatch);
+
+    // A linked run root.
+    let real = scratch.join("real");
+    fs::create_dir(&real).unwrap();
+    let root = scratch.join("linked");
+    link_directory(&root, &real);
+    let error = TrainingDriver::open(d8(&root, 1), rows(), 1234)
+        .err()
+        .expect("a linked run root is refused");
+    assert_eq!(error, damaged("the run root is a link"));
+    assert!(
+        fs::read_dir(&real).unwrap().next().is_none(),
+        "nothing is created through the link"
+    );
+    unlink_directory(&root);
+
+    // runner.lock is a dangling link.
+    let root = scratch.join("lock");
+    drop(publish(d8(&root, 1), &natural(), 1));
+    let lock = root.join("runner.lock");
+    fs::remove_file(&lock).unwrap();
+    let target = scratch.join("lock-target");
+    fs::create_dir(&target).unwrap();
+    link_directory(&lock, &target);
+    fs::remove_dir(&target).unwrap();
+    assert_link(&refused(&root, d8(&root, 1)), "runner.lock");
+    assert!(!target.exists(), "nothing is created at the link's target");
+
+    // A prepared pick phase's journal is a dangling link, then missing.
+    let builder = publish(d8(&scratch.join("b1"), 1), &natural(), 1);
+    let pick = scratch.join("k1");
+    let prepare = || pick_config(&pick, 1, HostLossPolicy::AbandonTouchedBatch);
+    drop(TrainingDriver::start_pick_phase(&builder, prepare()).unwrap());
+    drop(builder);
+    let journal = pick.join("pick-boundary.json");
+    let staged = fs::read(&journal).unwrap();
+    fs::remove_file(&journal).unwrap();
+    dangling_link(&scratch, &journal, "journal-target");
+    let before = tree(&pick);
+    let error = TrainingDriver::open_existing_pick_phase(prepare(), rows())
+        .err()
+        .expect("a linked journal is refused");
+    assert_link(&error, "pick-boundary.json");
+    assert_eq!(tree(&pick), before);
+    unlink_directory(&journal);
+    let error = TrainingDriver::open_existing_pick_phase(prepare(), rows())
+        .err()
+        .expect("a missing journal is refused");
+    assert!(matches!(error, TrainingDriverError::Io(_)), "{error:?}");
+    fs::write(&journal, staged).unwrap();
+    drop(
+        TrainingDriver::open_existing_pick_phase(prepare(), rows())
+            .expect("the prepared pick phase reopens with its journal"),
+    );
+
+    // A completed builder's run.json is a dangling link.
+    let root = scratch.join("b2");
+    drop(publish(d8(&root, 1), &natural(), 1));
+    let run = root.join("run.json");
+    fs::remove_file(&run).unwrap();
+    dangling_link(&scratch, &run, "run-target");
+    let mut read_only = d8(&root, 1);
+    read_only.open_intent = OpenIntent::ReadCompletedBuilder;
+    assert_link(&refused(&root, read_only), "run.json");
+}

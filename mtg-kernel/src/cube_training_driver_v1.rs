@@ -598,36 +598,42 @@ impl RunConfig {
         self.check_open_intent(false)
     }
     /// A prepare never recovers, consumes a resume entry or records a death.
+    ///
+    /// #1161 round 5 item 2: the gate runs before the inventory, so every name
+    /// it reads is read by link metadata, the run root's first; a link is
+    /// damage, never followed.
     fn check_open_intent(&self, locked: bool) -> Result<(), TrainingDriverError> {
+        let root = &self.root;
+        let entry = |path: &Path| unlinked_entry(root, path);
+        let file = |name: &str| -> Result<bool, TrainingDriverError> {
+            Ok(entry(&root.join(name))?.is_some_and(|metadata| metadata.is_file()))
+        };
         match self.open_intent {
-            OpenIntent::PrepareFresh if self.root.try_exists()? => {
-                for entry in fs::read_dir(&self.root)? {
+            OpenIntent::PrepareFresh if entry(root)?.is_some() => {
+                for entry in fs::read_dir(root)? {
                     if !locked || entry?.file_name() != "runner.lock" {
                         return Err(invalid("prepare requires a fresh segment directory"));
                     }
                 }
             }
             OpenIntent::ReadCompletedBuilder => {
-                if !regular_file(&self.root.join("run.json"))?
-                    || !regular_file(&self.root.join("runner.lock"))?
-                    || self.root.join("runner-active.json").try_exists()?
-                    || !update_directories(&self.root.join("pending"))?.is_empty()
+                if !file("run.json")?
+                    || !file("runner.lock")?
+                    || entry(&root.join("runner-active.json"))?.is_some()
+                    || (entry(&root.join("pending"))?.is_some()
+                        && !update_directories(&root.join("pending"))?.is_empty())
                 {
                     return Err(invalid("builder is missing, active or interrupted"));
                 }
-                check_stop_ledger(&self.root)?;
+                entry(&root.join("stops"))?;
+                check_stop_ledger(root)?;
                 // D6 validates every commit once the clean predecessor is open.
                 let end = self
                     .total_updates()
                     .checked_sub(1)
                     .ok_or_else(|| invalid("empty builder segment"))?;
-                if !regular_file(
-                    &self
-                        .root
-                        .join("updates")
-                        .join(update_name(end))
-                        .join("commit.json"),
-                )? {
+                let last = root.join("updates").join(update_name(end));
+                if !entry(&last.join("commit.json"))?.is_some_and(|metadata| metadata.is_file()) {
                     return Err(invalid(
                         "the pick phase requires a completed builder segment",
                     ));
@@ -1706,6 +1712,118 @@ fn refuse_links_under(root: &Path, directory: &Path) -> Result<(), TrainingDrive
     Ok(())
 }
 
+/// #1161 round 5 item 2: `path`, under the run `root`, by link metadata and
+/// never followed: the root itself, then each component down to `path`. A
+/// link at any of them is damage, named; None when one of them is missing.
+fn unlinked_entry(root: &Path, path: &Path) -> Result<Option<fs::Metadata>, TrainingDriverError> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| invalid("a store path lies outside its run root"))?;
+    let mut current = root.to_path_buf();
+    let mut metadata = match fs::symlink_metadata(&current) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if is_link(&metadata) {
+        return Err(damaged("the run root is a link"));
+    }
+    for component in relative.components() {
+        current.push(component);
+        metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if is_link(&metadata) {
+            return Err(damaged(format!(
+                "the store holds a link: {}",
+                current.strip_prefix(root).unwrap_or(&current).display()
+            )));
+        }
+    }
+    Ok(Some(metadata))
+}
+
+/// `O_NOFOLLOW` for the Unix targets whose value is known (the Linux uapi and
+/// BSD headers); elsewhere 0, no flag, and the link checks around the open
+/// still refuse.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
+))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW: i32 = 0x100;
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NOFOLLOW: i32 = 0;
+
+/// #1161 round 5 item 2: an open that never follows a link at the final
+/// name. On Unix `O_NOFOLLOW` refuses one. On Windows the reparse point
+/// itself is opened (`FILE_FLAG_OPEN_REPARSE_POINT`), never its target, and
+/// the caller refuses it by the handle's metadata.
+fn open_no_follow(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options
+}
+
 /// Whether `metadata` (not followed) is a link: a symlink, or on Windows any
 /// reparse point (a junction included), as the publisher's parent capture
 /// refuses them.
@@ -1881,8 +1999,19 @@ pub fn check_stop_ledger(root: &Path) -> Result<(), TrainingDriverError> {
                 .and_then(|name| name.to_str())
                 .unwrap_or("")
         ));
-        if !resolution.try_exists()? {
-            return Err(TrainingDriverError::StoppedWithoutResolution);
+        // #1161 round 5 item 2: by link metadata, never followed.
+        match fs::symlink_metadata(&resolution) {
+            Ok(metadata) if is_link(&metadata) => {
+                return Err(damaged(format!(
+                    "the stop ledger holds a link: {}",
+                    resolution.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(TrainingDriverError::StoppedWithoutResolution);
+            }
+            Err(error) => return Err(error.into()),
         }
     }
     Err(TrainingDriverError::StoppedRequiresRestart)
@@ -3855,12 +3984,18 @@ impl TrainingDriver {
                 "open_existing_pick_phase requires a prepared pick-phase run",
             ));
         }
-        // The staged journal is read before the lock, so a missing one
-        // refuses before anything is created. #1161 round 4 item 2: its
+        // The staged journal must exist before the lock is taken, so a
+        // missing one refuses before anything is created. #1161 round 5 item
+        // 2: it is checked here by link metadata only (a link is damage) and
+        // read under the lock, in `open_from_state`; round 4 item 2: its
         // checks (validation, the layout comparison, the model it restores)
-        // run under the lock, after the stop classification, in
-        // `open_from_state`, which restores the model into this template.
-        read_json::<BoundaryRecord>(&config.root.join("pick-boundary.json"))?;
+        // run there after the stop classification, restoring the model into
+        // this template.
+        let journal = config.root.join("pick-boundary.json");
+        if unlinked_entry(&config.root, &journal)?.is_none() {
+            // The missing-journal refusal, as before: the I/O error of a read.
+            fs::symlink_metadata(&journal)?;
+        }
         let template =
             ModelV1::initialise_v1(rows.rows(), rows.table_width(), rows.dense_width(), 0)
                 .map_err(|error| TrainingDriverError::Update(error.to_string()))?;

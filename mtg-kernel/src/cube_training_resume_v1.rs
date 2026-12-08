@@ -1,11 +1,11 @@
 use super::{
     as_external, check_sampled_commit, check_stop_ledger, damaged, external_io,
-    index_from_update_path, invalid, json_bytes, ledger_path_for_kind, proof_mismatch,
-    proof_unneeded, publish_bytes, publish_fresh_bytes, published_stage_target,
+    index_from_update_path, invalid, is_link, json_bytes, ledger_path_for_kind, open_no_follow,
+    proof_mismatch, proof_unneeded, publish_bytes, publish_fresh_bytes, published_stage_target,
     published_update_indices, read_commit, read_json, record_process_death, replace_bytes,
     run_samples_pilot_path, sha256_hex, stop_paths, store_directory, sync_directory,
-    sync_parent_chain, update_directories, update_name, HostLossPolicy, PlannedStore, RunConfig,
-    StopRecord, TrainingDriverError,
+    sync_parent_chain, unlinked_entry, update_directories, update_name, HostLossPolicy,
+    PlannedStore, RunConfig, StopRecord, TrainingDriverError,
 };
 #[path = "cube_training_manifest_v1.rs"]
 mod manifest;
@@ -26,15 +26,23 @@ pub(super) struct RunLock {
 impl RunLock {
     pub(super) fn acquire(config: &RunConfig) -> Result<Self, TrainingDriverError> {
         let root = &config.root;
+        let path = root.join("runner.lock");
+        // #1161 round 5 item 2: the run root and runner.lock are checked by
+        // link metadata before either is used, and the lock is opened
+        // without following a link, so nothing is created or read through
+        // a link before the inventory.
+        unlinked_entry(root, &path)?;
         let mut options = OpenOptions::new();
         options.read(true).write(true);
-        let path = root.join("runner.lock");
+        open_no_follow(&mut options);
         let file = match options.open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => {
+                let pending = root.join("pending");
                 if config.resume.is_some()
-                    || root.join(RUNNER_MARKER).try_exists()?
-                    || !update_directories(&root.join("pending"))?.is_empty()
+                    || unlinked_entry(root, &root.join(RUNNER_MARKER))?.is_some()
+                    || (unlinked_entry(root, &pending)?.is_some()
+                        && !update_directories(&pending)?.is_empty())
                 {
                     return Err(invalid(
                         "cannot verify an interrupted run without runner.lock",
@@ -48,6 +56,11 @@ impl RunLock {
             }
             Err(error) => return Err(error.into()),
         };
+        // The handle, opened without following, is the lock file itself.
+        if is_link(&file.metadata()?) {
+            return Err(damaged("the store holds a link: runner.lock"));
+        }
+        unlinked_entry(root, &path)?;
         match file.try_lock() {
             // #1161 finding 4 (round 2): every open syncs the run root's
             // parent chain under the lock, whether or not it created the root.
