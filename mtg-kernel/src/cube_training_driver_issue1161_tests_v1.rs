@@ -571,11 +571,12 @@ fn a_null_marker_after_a_clean_close_never_rolls_back_the_history() {
     assert_eq!(resumed.next_update(), 2);
 }
 
-/// Finding 4: a new directory's entry is synced in its parent, outermost
-/// first, before anything inside it is relied on: a fresh segment directory
-/// (and its missing lineage directory), the stop ledger, the resume receipts
-/// and the first watchdog record. The log is the helper's own record of its
-/// calls, so the order is checked the same way on every platform.
+/// Finding 4: a new directory's entry is synced in its parent before
+/// anything inside it is relied on: a fresh segment directory (and its missing
+/// lineage directory, through the run root's whole parent chain, outermost
+/// first), the stop ledger and the first watchdog record. The log is the
+/// helper's own record of its calls, so the order is checked the same way on
+/// every platform.
 #[test]
 fn new_store_directories_are_durable_in_their_parents() {
     let scratch = Scratch::new("durable");
@@ -585,9 +586,13 @@ fn new_store_directories_are_durable_in_their_parents() {
     sync_log::take();
     let mut driver = TrainingDriver::open(abandon(), rows(), 1234).unwrap();
     let synced = sync_log::take();
+    // The lock's directory, then every ancestor (scratch, then lineage last).
+    let mut expected = vec![root.clone()];
+    expected.extend(parent_chain(&root));
+    assert!(expected.ends_with(&[scratch.0.clone(), lineage.clone()]));
     assert_eq!(
-        synced.get(..3),
-        Some(&[scratch.0.clone(), lineage.clone(), root.clone()][..]),
+        synced.get(..expected.len()),
+        Some(&expected[..]),
         "{synced:?}"
     );
 
@@ -601,17 +606,9 @@ fn new_store_directories_are_durable_in_their_parents() {
     assert!(synced.contains(&root), "{synced:?}");
     drop(driver);
 
-    // The stop ledger and the receipts directory, through the publication
-    // helper they share.
+    // The stop ledger, through the publication helper every record shares.
     sync_log::take();
     ledger_stop(&root, &tripwire_stop(1)).unwrap();
-    assert_eq!(sync_log::take(), vec![root.clone()]);
-    publish_fresh_bytes(
-        &root,
-        &root.join("resumes/entry-00000000000000000002.json"),
-        b"{}\n",
-    )
-    .unwrap();
     assert_eq!(sync_log::take(), vec![root.clone()]);
 }
 
@@ -731,4 +728,423 @@ fn a_void_record_must_be_canonical_for_a_replay() {
         tree(&root.join("updates/update-0001")),
         tree(&reference.join("updates/update-0001"))
     );
+}
+
+// ---- Round 2 (review of 19e0a2010) ----
+
+/// The run root's ancestors, outermost first, as open syncs them.
+fn parent_chain(root: &Path) -> Vec<PathBuf> {
+    let mut chain: Vec<PathBuf> = root.ancestors().skip(1).map(Path::to_path_buf).collect();
+    chain.reverse();
+    chain
+}
+
+/// Stages a League-pinned snapshot in published update `update` (pinned by
+/// its commit) and returns its mirror path and bytes; the mirror is not
+/// written.
+fn stage_league_snapshot(root: &Path, update: u64) -> (PathBuf, Vec<u8>) {
+    let batch = root.join("updates").join(update_name(update));
+    let mut snapshot: Checkpoint = read_json(&batch.join("checkpoint.json")).unwrap();
+    snapshot.pin_reasons.push(CheckpointPinReason::League);
+    snapshot.refresh_pin().unwrap();
+    let bytes = json_bytes(&snapshot).unwrap();
+    commit_file(&batch, "league.json", &bytes);
+    (
+        root.join(league_entry(root, &snapshot).unwrap().path),
+        bytes,
+    )
+}
+
+/// Natural games whose pilot reports pilot-path sample counts.
+struct Sampled;
+
+impl GamePilot for Sampled {
+    fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
+        let mut counts = crate::cube_seat_v1::PilotSampleCounts::default();
+        let card = spec.decks[0].card_ids()[0];
+        counts.decisions = 2;
+        counts.offered_decisions_by_card.insert(card, 2);
+        counts.offered_actions_by_card.insert(card, 3);
+        counts.chosen_by_card.insert(card, 1);
+        AttemptOutcome {
+            pilot_sample: Some(counts),
+            ..Natural.play(spec, caps)
+        }
+    }
+}
+
+/// The first attempt it plays panics with `message`; the rest are natural.
+struct PanicOnce(AtomicBool, String);
+
+impl GamePilot for PanicOnce {
+    fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
+        if !self.0.swap(true, Ordering::SeqCst) {
+            return panic_outcome(&self.1);
+        }
+        Natural.play(spec, caps)
+    }
+}
+
+/// Every attempt panics with its message.
+struct AlwaysPanic(String);
+
+impl GamePilot for AlwaysPanic {
+    fn play(&self, _spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
+        panic_outcome(&self.0)
+    }
+}
+
+fn panic_outcome(message: &str) -> AttemptOutcome {
+    AttemptOutcome {
+        decisions: 0,
+        physical_decisions: None,
+        policy_steps: None,
+        end: GameEnd::Panic {
+            message: message.to_owned(),
+        },
+        last_action_source: None,
+        first_player_seat: None,
+        last_acting_seat: None,
+        pilot_sample: None,
+    }
+}
+
+fn v3(mut config: RunConfig) -> RunConfig {
+    config.interfaces = M4_INTERFACES_VERSION_V3.to_owned();
+    config.pod_record_version = PodRecordVersion::V3;
+    config
+}
+
+fn gunzip(path: &Path) -> String {
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(File::open(path).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    text
+}
+
+/// Every file under `dir` whose text contains `needle`.
+fn files_containing(dir: &Path, needle: &str) -> Vec<String> {
+    tree(dir)
+        .into_iter()
+        .filter_map(|(name, bytes)| {
+            let bytes = bytes?;
+            let text = if name.ends_with("pods.json") {
+                gunzip(&dir.join(&name))
+            } else {
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+            text.contains(needle).then_some(name)
+        })
+        .collect()
+}
+
+/// Round 2 finding 1: a truncated gate pin beside an interrupted batch is
+/// refused by the plan, before the receipt is published or the batch is
+/// discarded; the same entry resumes once the pin is repaired.
+#[test]
+fn a_truncated_gate_pin_is_refused_before_the_receipt() {
+    let scratch = Scratch::new("gate");
+    let root = scratch.join("b1");
+    let gated = |root: &Path| {
+        let mut config = l3(root, 2);
+        config.pilot.switch = Some(PilotSwitch {
+            update: 0,
+            gate: Some(pin()),
+        });
+        config
+    };
+    drop(publish(gated(&root), &natural(), 1));
+    interrupt(&root, 1);
+    let gate_path = root.join("gate-pin.json");
+    let gate = fs::read(&gate_path).unwrap();
+    fs::write(&gate_path, &gate[..gate.len() / 2]).unwrap();
+    let mut records = Records::new(&scratch.0);
+    let seq = records.append(1);
+    let proof = records.proof(seq);
+    let error = refused(&root, with_proof(gated(&root), &proof));
+    assert!(
+        matches!(error, TrainingDriverError::Damaged(_)),
+        "{error:?}"
+    );
+    assert!(root.join("pending/update-0001/partial").is_dir());
+    assert!(!root.join("resumes").exists());
+    fs::write(&gate_path, &gate).unwrap();
+    let mut resumed = TrainingDriver::open(with_proof(gated(&root), &proof), rows(), 1234)
+        .expect("the same entry resumes once the gate pin is repaired");
+    assert_eq!(
+        resumed.run_next_update(&pool(), &natural()),
+        Ok(RunOutcome::Published { update: 1 })
+    );
+}
+
+/// Round 2 finding 1: a sampled run's pilot-path mirror. A readable stale one
+/// is still replaced by recovery; an unreadable one refuses in the plan,
+/// before the receipt, and the same entry resumes once it is removed.
+#[test]
+fn pilot_path_mirrors_are_planned_before_the_receipt() {
+    let scratch = Scratch::new("pilot-mirror");
+    let sampled = |root: &Path| {
+        let mut config = l3(root, 2);
+        config.pilot_sample_denom = 16;
+        config
+    };
+    let reference = scratch.join("reference");
+    drop(publish(
+        sampled(&reference),
+        &Provider(Arc::new(Sampled)),
+        1,
+    ));
+    let committed = fs::read(reference.join("updates/update-0000/pilot_path.json")).unwrap();
+    let mirror = |root: &Path| root.join("pilot_path/update-0000.json");
+    assert_eq!(fs::read(mirror(&reference)).unwrap(), committed);
+
+    // Readable but stale: a clean reopen replaces it.
+    let root = scratch.join("stale");
+    copy_tree(&reference, &root);
+    fs::write(mirror(&root), b"{\"stale\":true}\n").unwrap();
+    drop(TrainingDriver::open(sampled(&root), rows(), 1234).unwrap());
+    assert_eq!(fs::read(mirror(&root)).unwrap(), committed);
+
+    // Unreadable (a directory in its place), beside an interrupted batch.
+    let root = scratch.join("unreadable");
+    copy_tree(&reference, &root);
+    interrupt(&root, 1);
+    fs::remove_file(mirror(&root)).unwrap();
+    fs::create_dir(mirror(&root)).unwrap();
+    let mut records = Records::new(&scratch.0);
+    let seq = records.append(1);
+    let proof = records.proof(seq);
+    refused(&root, with_proof(sampled(&root), &proof));
+    assert!(root.join("pending/update-0001/partial").is_dir());
+    assert!(!root.join("resumes").exists());
+    fs::remove_dir(mirror(&root)).unwrap();
+    drop(
+        TrainingDriver::open(with_proof(sampled(&root), &proof), rows(), 1234)
+            .expect("the same entry resumes once the mirror is removed"),
+    );
+    assert_eq!(fs::read(mirror(&root)).unwrap(), committed);
+}
+
+/// Round 2 finding 2: a clean reopen without proof (no marker, no pending
+/// batch) runs the same plan before its first repair. An earlier committed
+/// league mirror is missing and a later one is truncated: nothing is restored
+/// before the refusal, under L3 and D8 alike.
+#[test]
+fn a_clean_reopen_plans_every_repair_before_the_first() {
+    for policy in [
+        HostLossPolicy::ReplayInterruptedBatch,
+        HostLossPolicy::AbandonTouchedBatch,
+    ] {
+        let scratch = Scratch::new("clean-reopen");
+        let root = scratch.join("b1");
+        drop(publish(config(&root, 2, policy), &natural(), 2));
+        let first = stage_league_snapshot(&root, 0);
+        let second = stage_league_snapshot(&root, 1);
+        fs::write(&second.0, &second.1[..second.1.len() / 2]).unwrap();
+        let error = refused(&root, config(&root, 2, policy));
+        assert!(
+            matches!(&error, TrainingDriverError::Damaged(message) if message.contains("league mirror")),
+            "{policy:?}: {error:?}"
+        );
+        assert!(!first.0.exists(), "{policy:?}");
+        fs::remove_file(&second.0).unwrap();
+        drop(TrainingDriver::open(config(&root, 2, policy), rows(), 1234).unwrap());
+        for (mirror, bytes) in [first, second] {
+            assert_eq!(fs::read(mirror).unwrap(), bytes, "{policy:?}");
+        }
+    }
+}
+
+/// Round 2 finding 3: durable receipts are validated before the already-used
+/// decision. A truncated receipt, or one that names another entry, is damage
+/// even when its own entry is supplied; an unexpected entry in resumes/ is
+/// damage; the publisher's staging debris is ignored.
+#[test]
+fn damaged_receipts_are_damage_not_a_used_entry() {
+    let scratch = Scratch::new("receipt-damage");
+    let state = scratch.join("state");
+    drop(publish(l3(&state, 2), &natural(), 1));
+    interrupt(&state, 1);
+    let mut records = Records::new(&scratch.0);
+    let second = records.append(1);
+    let third = records.append(1);
+    // The exact receipts entries 2 and 3 publish.
+    let receipt = |seq: u64| {
+        let copy = scratch.join(&format!("copy-{seq}"));
+        copy_tree(&state, &copy);
+        drop(
+            TrainingDriver::open(with_proof(l3(&copy, 2), &records.proof(seq)), rows(), 1234)
+                .unwrap(),
+        );
+        fs::read(copy.join(format!("resumes/entry-{seq:020}.json"))).unwrap()
+    };
+    let second_receipt = receipt(second);
+    let third_receipt = receipt(third);
+    let name = format!("resumes/entry-{second:020}.json");
+    for (case, bytes) in [
+        (
+            "truncated",
+            second_receipt[..second_receipt.len() / 2].to_vec(),
+        ),
+        ("another entry", third_receipt.clone()),
+    ] {
+        let root = scratch.join(case);
+        copy_tree(&state, &root);
+        fs::create_dir_all(root.join("resumes")).unwrap();
+        fs::write(root.join(&name), &bytes).unwrap();
+        let error = refused(&root, with_proof(l3(&root, 2), &records.proof(second)));
+        assert!(
+            matches!(error, TrainingDriverError::Damaged(_)),
+            "{case}: {error:?}"
+        );
+    }
+    let root = scratch.join("unexpected");
+    copy_tree(&state, &root);
+    fs::create_dir_all(root.join("resumes")).unwrap();
+    fs::write(root.join("resumes/notes.txt"), b"lead notes\n").unwrap();
+    let error = refused(&root, with_proof(l3(&root, 2), &records.proof(third)));
+    assert!(
+        matches!(error, TrainingDriverError::Damaged(_)),
+        "{error:?}"
+    );
+    // Staging debris of a receipt is the publisher's own: ignored.
+    fs::remove_file(root.join("resumes/notes.txt")).unwrap();
+    fs::write(
+        root.join(format!("resumes/.entry-{second:020}.json.tmp-1-2")),
+        &second_receipt[..3],
+    )
+    .unwrap();
+    drop(
+        TrainingDriver::open(
+            with_proof(l3(&root, 2), &records.proof(second)),
+            rows(),
+            1234,
+        )
+        .expect("staging debris is ignored"),
+    );
+}
+
+/// Round 2 finding 4: an existing directory is no proof that its entry is
+/// durable (a stop after it was created and before its parent was synced, or
+/// a failed sync). Every open syncs the run root's parent chain, and every
+/// write syncs the chain from its directory up to the run root, new or not.
+#[test]
+fn existing_directories_are_synced_again_before_they_are_relied_on() {
+    let scratch = Scratch::new("resync");
+    let root = scratch.join("b1");
+    let chain = parent_chain(&root);
+    let abandon = || config(&root, 1, HostLossPolicy::AbandonTouchedBatch);
+    drop(TrainingDriver::open(abandon(), rows(), 1234).unwrap());
+    sync_log::take();
+    drop(TrainingDriver::open(abandon(), rows(), 1234).unwrap());
+    let synced = sync_log::take();
+    assert_eq!(synced.get(..chain.len()), Some(&chain[..]), "{synced:?}");
+    // stops/ exists, but its entry in the run root was never synced.
+    fs::create_dir(root.join("stops")).unwrap();
+    sync_log::take();
+    ledger_stop(&root, &tripwire_stop(0)).unwrap();
+    assert_eq!(sync_log::take(), vec![root.clone()]);
+}
+
+/// Round 2 finding 5: in v3 no hashed record carries free diagnostic text.
+/// A panic whose message holds a local path reaches neither the published
+/// pods nor a stop record that embeds the batch; its full end is in the
+/// unhashed diagnostics sidecar. D8 (v2) records keep the message.
+#[test]
+fn a_v3_panic_message_stays_out_of_hashed_records() {
+    for version_three in [true, false] {
+        let scratch = Scratch::new("panic");
+        let local = scratch.0.file_name().unwrap().to_str().unwrap().to_owned();
+        let message = format!("failed to read {}", scratch.join("secret").display());
+        let make = |root: &Path| {
+            let config = config(root, 1, HostLossPolicy::AbandonTouchedBatch);
+            if version_three {
+                v3(config)
+            } else {
+                config
+            }
+        };
+        // A completed batch whose first attempt panicked.
+        let root = scratch.join("completed");
+        let pilot = Provider(Arc::new(PanicOnce(AtomicBool::new(false), message.clone())));
+        drop(publish(make(&root), &pilot, 1));
+        let hashed = files_containing(&root.join("updates"), &local);
+        let sidecar = files_containing(&root.join("diagnostics"), &local);
+        if version_three {
+            assert!(hashed.is_empty(), "{hashed:?}");
+            assert_eq!(sidecar.len(), 1, "{sidecar:?}");
+        } else {
+            assert_eq!(hashed, ["update-0000/pods.json"]);
+        }
+        // A stopped batch: every attempt of a game panics.
+        let root = scratch.join("stopped");
+        let mut driver = TrainingDriver::open(make(&root), rows(), 1234).unwrap();
+        let outcome = driver
+            .run_next_update(&pool(), &Provider(Arc::new(AlwaysPanic(message.clone()))))
+            .unwrap();
+        assert!(matches!(outcome, RunOutcome::Stopped { .. }), "{outcome:?}");
+        drop(driver);
+        let hashed = files_containing(&root.join("stops"), &local);
+        if version_three {
+            assert!(hashed.is_empty(), "{hashed:?}");
+            assert!(!files_containing(&root.join("diagnostics"), &local).is_empty());
+        } else {
+            assert_eq!(hashed, ["stop-0000.json"]);
+        }
+    }
+}
+
+/// Round 2 finding 6: one stops/ listing. A v3 ledger holds only exact
+/// names, and an orphan or misnamed sidecar or any other entry is damage,
+/// while staging debris is accepted; a D8 (v2) ledger keeps today's filter.
+#[test]
+fn a_v3_stop_ledger_accepts_only_exact_names() {
+    for version_three in [true, false] {
+        let scratch = Scratch::new("ledger-names");
+        let root = scratch.join("b1");
+        let make = || {
+            let config = config(&root, 1, HostLossPolicy::AbandonTouchedBatch);
+            if version_three {
+                v3(config)
+            } else {
+                config
+            }
+        };
+        let mut driver = TrainingDriver::open(make(), rows(), 1234).unwrap();
+        fs::create_dir(root.join("watchdog")).unwrap();
+        fs::write(root.join("watchdog/update-0000.json"), b"conflicting").unwrap();
+        driver
+            .run_next_update(&pool(), &Provider(Arc::new(WatchdogOnce::default())))
+            .unwrap_err();
+        drop(driver);
+        let stops = root.join("stops");
+        for stray in ["stop-0005.error.txt", "stop-0000.err.txt", "notes.md"] {
+            fs::write(stops.join(stray), b"x").unwrap();
+            let error = refused(&root, make());
+            if version_three {
+                assert!(
+                    matches!(error, TrainingDriverError::Damaged(_)),
+                    "{stray}: {error:?}"
+                );
+            } else {
+                assert_eq!(
+                    error,
+                    TrainingDriverError::StoppedWithoutResolution,
+                    "{stray}"
+                );
+            }
+            fs::remove_file(stops.join(stray)).unwrap();
+        }
+        fs::write(stops.join(".stop-0001.json.tmp-1-2"), b"x").unwrap();
+        fs::write(stops.join(".replace-1-2"), b"x").unwrap();
+        assert_eq!(
+            stop_paths(&root).unwrap(),
+            vec![stops.join("stop-0000.json")]
+        );
+        assert_eq!(
+            TrainingDriver::open(make(), rows(), 1234).err(),
+            Some(TrainingDriverError::StoppedWithoutResolution)
+        );
+    }
 }
