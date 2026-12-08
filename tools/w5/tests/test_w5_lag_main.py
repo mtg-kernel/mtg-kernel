@@ -154,50 +154,156 @@ class LagIndexCache(unittest.TestCase):
             chains.check_repin_request(req, 'c1', man)
 
 
-class ReplayConfigOrder(unittest.TestCase):
-    """Review: supervise's endpoint replay writes spec.json only beside its config. A config that is refused (for
-    example a lag carry that fails its pin) leaves neither file, so the next pass derives both again."""
+class ReplayAttempt(unittest.TestCase):
+    """Review: supervise's endpoint replay runs one prepared attempt per directory. The config is derived first; the
+    old attempt (its record and spec.json first, then exit, receipt, launch record and output) is invalidated before
+    the new config is published; an attempt record pinning spec.json and config.json comes last; an exit counts only
+    for the config it ran. So a refused config, a stop between the writes, or a round-1 directory with a different
+    start or a stale exit or receipt never launches a mismatched pair or skips the repaired launch."""
 
-    def test_a_refused_config_leaves_no_spec_and_the_next_pass_makes_both(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cdir = Path(tmp) / 'chains' / 'x1'
-            cdir.mkdir(parents=True)
-            info = {'path': cdir / 'chain.json', 'chain': {'chain': 'x1'}, 'records': [], 'name': 'x1'}
-            spec = {'endpoint_boundary': 65, 'replay': {'from': {'boundary': 64}, 'updates': 1, 'expected': []}}
-            rdir = cdir / 'replay' / 'b000000065'
-            configs = [SystemExit('stop: the lag carry of a run from boundary 64 differs from its pin'),
-                       {'iterations': [1]}]
+    SPEC64 = {'endpoint_boundary': 65, 'replay': {'from': {'boundary': 64}, 'updates': 1, 'expected': []}}
+    SPEC0 = {'endpoint_boundary': 65, 'replay': {'from': {'boundary': 0}, 'updates': 65, 'expected': []}}
 
-            def replay_config(chain, s, out):
-                result = configs.pop(0)
-                if isinstance(result, BaseException):
-                    raise result
-                return result
-            plan = {'chains': {'x1': {'arm': 'X8'}}}
-            with mock.patch.object(retention, 'select', return_value=spec), \
-                    mock.patch.object(retention, 'snapshots', return_value={}), \
-                    mock.patch.object(retention, 'load_chain', return_value={}), \
-                    mock.patch.object(retention, 'replay_config', side_effect=replay_config), \
-                    mock.patch.object(chains, 'ledger_at', return_value=1), \
-                    mock.patch.object(chains, 'launch_replay', return_value='launched') as launch:
-                with self.assertRaises(SystemExit):
-                    chains.select_endpoint(plan, 'p', info, 65, {})
-                self.assertFalse((rdir / 'spec.json').exists())
-                self.assertFalse((rdir / 'config.json').exists())
-                launch.assert_not_called()
-                self.assertEqual(chains.select_endpoint(plan, 'p', info, 65, {}), 'pending (launched)')
-            self.assertEqual(json.loads((rdir / 'config.json').read_text()), {'iterations': [1]})
-            self.assertEqual(json.loads((rdir / 'spec.json').read_text()), spec)
-            # A spec.json left alone (by an earlier tree, which wrote it first) is not taken as done either.
-            (rdir / 'config.json').unlink()
-            with mock.patch.object(retention, 'select', return_value=spec), \
-                    mock.patch.object(retention, 'snapshots', return_value={}), \
-                    mock.patch.object(retention, 'load_chain', return_value={}), \
-                    mock.patch.object(retention, 'replay_config', return_value={'iterations': [2]}), \
-                    mock.patch.object(chains, 'ledger_at', return_value=1), \
-                    mock.patch.object(chains, 'launch_replay', return_value='launched'):
-                chains.select_endpoint(plan, 'p', info, 65, {})
-            self.assertEqual(json.loads((rdir / 'config.json').read_text()), {'iterations': [2]})
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cdir = Path(self.tmp.name) / 'chains' / 'x1'
+        self.cdir.mkdir(parents=True)
+        self.rdir = self.cdir / 'replay' / 'b000000065'
+        self.info = {'path': self.cdir / 'chain.json', 'chain': {'chain': 'x1'}, 'records': [], 'name': 'x1'}
+        self.plan = {'chains': {'x1': {'arm': 'X8'}}}
+        self.spec, self.configs = self.SPEC0, []
+        self.launch = mock.Mock(return_value='launched')
+
+        def replay_config(chain, spec, out):
+            result = self.configs.pop(0) if self.configs else {'from': spec['replay']['from']['boundary']}
+            if isinstance(result, BaseException):
+                raise result
+            return result
+        patches = [mock.patch.object(retention, 'select', side_effect=lambda *a: self.spec),
+                   mock.patch.object(retention, 'snapshots', return_value={}),
+                   mock.patch.object(retention, 'load_chain', return_value={}),
+                   mock.patch.object(retention, 'replay_config', side_effect=replay_config),
+                   mock.patch.object(retention, 'verify_replay', return_value={'equal': True}),
+                   mock.patch.object(chains, 'ledger_at', return_value=1),
+                   mock.patch.object(chains, 'launch_replay', self.launch)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def select(self):
+        return chains.select_endpoint(self.plan, 'p', self.info, 65, {})
+
+    def files(self):
+        return sorted(p.name for p in self.rdir.iterdir()) if self.rdir.exists() else []
+
+    def round1(self, exit_doc=None, receipt=True):
+        """A directory as the round-1 tree left it: spec.json and config.json of a start at 64, no attempt record,
+        maybe an exit and a receipt, and replay output."""
+        jwrite(self.rdir / 'spec.json', self.SPEC64)
+        jwrite(self.rdir / 'config.json', {'from': 64})
+        if exit_doc is not None:
+            jwrite(self.rdir / 'EXIT.json', exit_doc)
+        if receipt:
+            jwrite(self.rdir / 'RECEIPT.json', {'equal': True})
+        jwrite(self.rdir / 'native' / 'iterations' / '000000' / 'complete.json', {})
+
+    def assert_prepared(self, start):
+        doc = json.loads((self.rdir / chains.REPLAY_PREPARED).read_text())
+        self.assertEqual(doc, {'spec_sha256': chains.sha(self.rdir / 'spec.json'),
+                               'config_sha256': chains.sha(self.rdir / 'config.json')})
+        self.assertEqual(json.loads((self.rdir / 'spec.json').read_text())['replay']['from']['boundary'], start)
+        self.assertEqual(json.loads((self.rdir / 'config.json').read_text()), {'from': start})
+
+    def test_a_refused_config_leaves_no_attempt_and_the_next_pass_prepares_it(self):
+        self.configs = [SystemExit('stop: the lag carry of a run from boundary 64 differs from its pin')]
+        with self.assertRaises(SystemExit):
+            self.select()
+        self.assertEqual(self.files(), ['REPLAY.lock'])
+        self.launch.assert_not_called()
+        self.assertEqual(self.select(), 'pending (launched)')
+        self.assert_prepared(0)
+        self.launch.assert_called_once()
+
+    def test_a_repair_cut_between_its_writes_is_prepared_again(self):
+        """Round 1 left a start at 64 with a stale exit and receipt; the repair derives a start at 0 and is cut after
+        the new config and before spec.json, then after spec.json and before the attempt record. Neither cut leaves
+        an attempt (nothing launches), and the next pass prepares the start at 0 with no stale record or output."""
+        real_write = chains.write
+        for cut_before in ('spec.json', chains.REPLAY_PREPARED):
+            with self.subTest(cut_before=cut_before):
+                self.round1(exit_doc={'exit': 0, 'unix': 1.0})
+
+                def cutting(path, doc):
+                    if Path(path).name == cut_before:
+                        raise KeyboardInterrupt('stopped between the writes')
+                    return real_write(path, doc)
+                with mock.patch.object(chains, 'write', side_effect=cutting):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.select()
+                self.assertIsNone(chains.replay_prepared(self.rdir))
+                self.assertFalse((self.rdir / chains.REPLAY_PREPARED).exists())
+                self.assertEqual(json.loads((self.rdir / 'config.json').read_text()), {'from': 0})
+                if cut_before == 'spec.json':  # the old spec went before the new config was published
+                    self.assertFalse((self.rdir / 'spec.json').exists())
+                for stale in ('EXIT.json', 'RECEIPT.json', 'native'):
+                    self.assertFalse((self.rdir / stale).exists(), stale)
+                self.launch.assert_not_called()
+                self.assertEqual(self.select(), 'pending (launched)')
+                self.assert_prepared(0)
+                self.launch.assert_called_once()
+                self.launch.reset_mock()
+                for p in sorted(self.rdir.rglob('*'), reverse=True):
+                    p.rmdir() if p.is_dir() else p.unlink()
+
+    def test_a_round1_exit_or_receipt_does_not_skip_the_repaired_launch(self):
+        for exit_doc, receipt in (({'exit': 0, 'unix': 1.0}, False), ({'exit': 0, 'unix': 1.0}, True),
+                                  (None, True)):
+            with self.subTest(exit=exit_doc is not None, receipt=receipt):
+                self.round1(exit_doc=exit_doc, receipt=receipt)
+                self.assertEqual(self.select(), 'pending (launched)')  # not selected on the stale records
+                self.assert_prepared(0)
+                self.assertEqual(self.files(), sorted([chains.REPLAY_PREPARED, 'REPLAY.lock', 'config.json',
+                                                       'spec.json']))
+                self.assertFalse((self.cdir / 'SELECTED.json').exists())
+                self.launch.reset_mock()
+                for p in sorted(self.rdir.rglob('*'), reverse=True):
+                    p.rmdir() if p.is_dir() else p.unlink()
+
+    def test_an_exit_counts_only_for_the_config_it_ran(self):
+        self.assertEqual(self.select(), 'pending (launched)')
+        config_sha = chains.sha(self.rdir / 'config.json')
+        for stale in ({'exit': 0, 'unix': 1.0}, {'exit': 0, 'unix': 1.0, 'config_sha256': '0' * 64}):
+            jwrite(self.rdir / 'EXIT.json', stale)
+            jwrite(self.rdir / 'RECEIPT.json', {'equal': True})
+            self.assertEqual(self.select(), 'pending (launched)')
+            self.assertFalse((self.rdir / 'EXIT.json').exists())
+            self.assertFalse((self.rdir / 'RECEIPT.json').exists())
+        self.assertEqual(self.launch.call_count, 3)
+        jwrite(self.rdir / 'EXIT.json', {'exit': 0, 'unix': 1.0, 'config_sha256': config_sha})
+        selected = self.select()
+        self.assertEqual((selected['kind'], selected['spec']), ('replay', self.SPEC0))
+        self.assertEqual(self.launch.call_count, 3)
+
+    def test_an_unprepared_directory_with_a_running_replay_is_left_alone(self):
+        self.round1(exit_doc=None, receipt=False)
+        held = chains.lock(self.rdir / 'REPLAY.lock')
+        try:
+            self.assertEqual(self.select(), 'pending (running)')
+        finally:
+            chains.unlock(held)
+        self.assertEqual(json.loads((self.rdir / 'spec.json').read_text()), self.SPEC64)  # untouched while it runs
+        self.assertTrue((self.rdir / 'native').exists())
+        self.launch.assert_not_called()
+
+    def test_replay_cmd_names_the_config_it_ran(self):
+        jwrite(self.rdir / 'config.json', {'from': 0})
+        plan = {'trainer': {}, 'root': self.tmp.name, 'chains': {}}
+        with mock.patch.object(chains, 'load_plan', return_value=plan), \
+                mock.patch.object(chains, 'run_trainer', return_value=(0, False)):
+            self.assertEqual(chains.replay_cmd(mock.Mock(plan='p', dir=str(self.rdir))), 0)
+        exited = json.loads((self.rdir / 'EXIT.json').read_text())
+        self.assertEqual(exited['config_sha256'], chains.sha(self.rdir / 'config.json'))
 
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'scratch segments are Linux only (rename onto an empty directory)')

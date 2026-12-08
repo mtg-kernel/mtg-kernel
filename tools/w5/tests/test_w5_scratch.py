@@ -442,10 +442,21 @@ class PersistSync(unittest.TestCase):
         """Linux reports a writeback error only to descriptors opened before it: the descriptor syncfs uses is
         opened before persist touches the staging directory (the stale copy is still there, nothing copied yet),
         stays open through the copy, is the one synced, and is closed afterwards."""
-        self.persisted('order', chains.persist, {'persist_sync': 'syncfs'})
+        closed = []
+        real_close = os.close
+
+        def closing(fd):
+            if fd in self.opened:
+                closed.append((fd, list(self.synced)))  # with what had been synced when it was closed
+            return real_close(fd)
+        with mock.patch.object(os, 'close', side_effect=closing):
+            self.persisted('order', chains.persist, {'persist_sync': 'syncfs'})
         self.assertEqual(self.at_open, ['stale.json'])  # before the stale copy's removal and the first copy
         self.assertEqual(len(self.opened), 1)
         self.assertEqual(self.synced, self.opened)
+        # The first close of that number is this descriptor's (no other file can hold it while it is open), and it
+        # comes after its syncfs; later closes of the same number are later files (fsync_path's).
+        self.assertEqual(closed[0], (self.opened[0], self.opened))
         self.assertIn('iterations/000003/complete.json', self.at_syncfs)  # the copy was complete at the syncfs
         self.assertNotIn('stale.json', self.at_syncfs)
 

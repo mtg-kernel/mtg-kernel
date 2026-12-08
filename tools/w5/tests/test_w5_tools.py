@@ -406,6 +406,24 @@ class RetentionTests(unittest.TestCase):
             manifest = retention.prune_manifest(chain, records, 65, receipt)
             self.assertNotIn('behaviour_predecessor', manifest['keep'])
 
+    def test_a_corrupt_lag_boundary_one_is_no_replay_start(self):
+        """Review round 2: boundary 1's predecessor is the parent (never listed), so its own pin decides. With state
+        2 gone and checkpoint 1 present but corrupt in place, the replay of 2 starts at the parent; intact, at 1."""
+        with tempfile.TemporaryDirectory() as tmp:
+            chain_path = make_chain(tmp, 'X', segments=1, per_segment=64, complete_last=False, lag=True)
+            chain, records = retention.index(chain_path)
+            by_boundary = {r['boundary']: r for r in records}
+            Path(by_boundary[2]['checkpoint']['path']).unlink()
+            self.assertEqual(retention.select(chain, records, r_usec=2_000)['replay']['from']['boundary'], 1)
+            one = Path(by_boundary[1]['checkpoint']['path'])
+            one.write_bytes(b'corrupt in place')
+            spec = retention.select(chain, records, r_usec=2_000)
+            self.assertEqual((spec['replay']['from'], spec['replay']['updates']),
+                             ({'boundary': 0, 'checkpoint': None}, 2))
+            cfg = retention.replay_config(retention.load_chain(chain_path), spec, Path(tmp) / 'r2')
+            self.assertNotIn('collection_policy_lag_carry_v1', cfg)
+            self.assertEqual(len(cfg['iterations']), 2)
+
     def test_a_lag_replay_to_boundary_one_needs_no_input_checkpoint(self):
         """Review round 3: boundary 1's behaviour is the run's initial source, here an import with no checkpoint, so
         its one-update replay verifies and is kept with no predecessor; a later endpoint whose replay names no input
