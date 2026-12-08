@@ -2292,7 +2292,10 @@ def make_plan(inputs_path):
             c_arm = read(cman['arm_file']['path'])
             require(arms['F']['parent']['sha256'] == c_arm['parent']['sha256'], 'the filler starts from C\'s parent')
             members['C'] = cname
-            plan_pairs[str(p)] = {'C': cname, 'X': members['X'], 'c_external': True}
+            # The external partner's arm decision and the pins it was read through (retention.arm_lag_record):
+            # its finalization rechecks them (external_partner_ok).
+            plan_pairs[str(p)] = {'C': cname, 'X': members['X'], 'c_external': True,
+                                  'c_arm_lag': retention.arm_lag_record(cman)}
         else:
             require(stage == '0' or set(members) == {'C', 'X'}, f'pair {p} needs a C and an X chain')
             if set(members) != {'C', 'X'}:
@@ -4031,6 +4034,17 @@ def r_i(root, c):
     return max(summary['closed_total_usec'], c_valid[-1]['ledger_usec'] if c_valid else 0)
 
 
+def external_partner_ok(pair):
+    """An external C partner (Stage 1b) is finalized only under the arm decision recorded when the plan admitted
+    it (`c_arm_lag`), rechecked through the recorded pins (retention.arm_lag_recorded); a plan without the record
+    is refused."""
+    record = pair.get('c_arm_lag')
+    require(record is not None, f'{pair["C"]}: the plan has no arm record for this external partner: plan again')
+    now = retention.arm_lag_recorded(record)
+    require(now == record['status'],
+            f'{pair["C"]}: the external partner\'s arm was {record["status"]} when planned, now {now}')
+
+
 def pair_finalize(plan, plan_path, c, x, st, looks, budget, counter=None):
     """Both chains ended and closed: endpoints, selection (replays), PRUNE."""
     c_valid, x_valid = valid_records(c), valid_records(x)
@@ -4411,6 +4425,8 @@ def cycle(plan, plan_path, now=None, caches=None, fills=True, counter=None, guar
                     x['end'] = read_end(root, x['name'])
                 if c['end'] is not None and x['end'] is not None and not c['live'] and not x['live']:
                     x = infos[pair['X']] = chain_info(root, pair['X'], caches)
+                    if pair.get('c_external'):
+                        external_partner_ok(pair)  # before its selection, replay or prune
                     st = pair_finalize(plan, plan_path, c, x, st, looks, budget, counter)
                 st.pop('blocked', None)
             except (Stop, SystemExit) as exc:

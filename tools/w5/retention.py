@@ -1153,13 +1153,16 @@ LAG_REPLAY_REFUSED = ('stop: endpoint replay of a collection_policy_lag_v1 chain
 LAG, LAG_UNKNOWN, LAG_PLAIN = 'lag', 'unknown', 'plain'  # arm_lag results
 
 
-def arm_lag(chain):
+def arm_lag(chain, absent=None, seen=None):
     """Whether a chain runs `collection_policy_lag_v1`, from its single authority: the arm file its plan pins
     (`arm_file` in the manifest), read through that pin each time, and the base the arm names, through its own pin.
     LAG when either names `collection_policy_lag_v1` of 1 or more, LAG_PLAIN when they match their pins and do not,
     LAG_UNKNOWN when one is unreadable or differs from its pin. A manifest without an arm pin, or whose arm file is
     absent, gives no evidence: LAG_PLAIN, main's behaviour (a lag chain whose arm file was deleted is out of scope:
-    its driver cannot run it either). Index row flags and segment configs decide nothing. Read-only."""
+    its driver cannot run it either). Index row flags and segment configs decide nothing. Read-only. `absent`
+    replaces that result for a pinned arm file that is gone (arm_lag_recorded: LAG_UNKNOWN); `seen` (a list)
+    receives each pin whose bytes matched, the arm's then the base's."""
+    absent = LAG_PLAIN if absent is None else absent
     pin = chain.get('arm_file')
     if pin is None:
         return LAG_PLAIN
@@ -1180,10 +1183,12 @@ def arm_lag(chain):
                     data = f.read()
             except FileNotFoundError:
                 if item is pin:
-                    return LAG_PLAIN  # the arm file absent: no evidence (main's behaviour)
+                    return absent  # the arm file absent: no evidence (main's behaviour) unless told otherwise
                 return LAG_UNKNOWN  # the arm names a base that is gone
             if hashlib.sha256(data).hexdigest() != item.get('sha256'):
                 return LAG_UNKNOWN
+            if seen is not None:
+                seen.append({'path': item['path'], 'sha256': item['sha256']})
             docs.append(json.loads(data.decode('utf-8')))
     except (OSError, ValueError):
         return LAG_UNKNOWN
@@ -1193,6 +1198,26 @@ def arm_lag(chain):
     if any(v is not None and not (type(v) is int and v >= 0) for v in values):
         return LAG_UNKNOWN
     return LAG if any(v and v >= 1 for v in values) else LAG_PLAIN
+
+
+def arm_lag_record(chain):
+    """The arm decision of a chain and the pins it was read through, to recheck later (arm_lag_recorded): the arm's
+    and the base's (None when absent or not read)."""
+    seen = []
+    status = arm_lag(chain, seen=seen)
+    return {'status': status, 'arm': seen[0] if seen else None, 'base': seen[1] if len(seen) > 1 else None}
+
+
+def arm_lag_recorded(record):
+    """arm_lag again through the pins an arm_lag_record names: a recorded-absent arm stays plain (main's
+    behaviour); a recorded arm that is now gone is LAG_UNKNOWN, and so is a base other than the recorded one."""
+    if record.get('arm') is None:
+        return LAG_PLAIN
+    seen = []
+    status = arm_lag({'arm_file': record['arm']}, absent=LAG_UNKNOWN, seen=seen)
+    if status != LAG_UNKNOWN and (seen[1] if len(seen) > 1 else None) != record.get('base'):
+        return LAG_UNKNOWN
+    return status
 
 
 def manifest_arm_lag(chain_path):
