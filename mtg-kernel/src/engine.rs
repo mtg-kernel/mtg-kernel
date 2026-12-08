@@ -6543,7 +6543,9 @@ fn validate_storm_placement_v1(
 /// cast when one was recorded; no two name one cast or one trigger. Its
 /// copies are, in order, the copy creation records written right before it,
 /// each a copy of that cast's spell in one stack incarnation, the receipt's
-/// when the receipt names the spell.
+/// when the receipt names the spell. Only what the history keeps is read:
+/// a completed batch needs no live copy or trigger, and an infoset export's
+/// templates (tombstones) name nothing to compare.
 fn validate_storm_records_v1(state: &GameState) -> Result<(), &'static str> {
     let history = &state.engine.event_history;
     let kinds = [
@@ -6606,9 +6608,22 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), &'static str> {
                     else {
                         return Err(STORM_RECORD_INVALID);
                     };
-                    if stack_item_id != copy
-                        || origin.parent != spell
-                        || origin.parent_was_copy
+                    if stack_item_id != copy || origin.parent_was_copy {
+                        return Err(STORM_RECORD_INVALID);
+                    }
+                    // An infoset export names an unlinkable history reference
+                    // by its own template (a tombstone per reference): the
+                    // cast's spell and a copy's parent can then be distinct
+                    // templates, with the parent's generation rewritten. A
+                    // template names nothing to compare, as in the other
+                    // copy record checks; the copy's identity, order and
+                    // place in its batch are still checked.
+                    if is_infoset_template_v1(state, origin.parent)
+                        || is_infoset_template_v1(state, spell)
+                    {
+                        continue;
+                    }
+                    if origin.parent != spell
                         || *generation.get_or_insert(origin.parent_stack_zone_change_count)
                             != origin.parent_stack_zone_change_count
                     {
