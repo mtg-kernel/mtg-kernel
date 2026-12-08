@@ -912,9 +912,10 @@ pub(super) const BOUND_SLACK: Duration = Duration::from_secs(2);
 
 /// Tests (PR4 part B): held by every test that asserts a supervision time
 /// bound, so those tests never run at once and compete only with the rest of
-/// the suite. Each also measures from an observed event, or leaves its
-/// worker's interpreter startup room inside its bound, so a slow start under
-/// load cannot fail it.
+/// the suite. Each also measures from an observed event, or leaves room
+/// inside its bound for what precedes its deadline (the worker's launch, its
+/// interpreter's startup, a large line's serialization), so a slow start
+/// under load does not count against its slack.
 #[cfg(test)]
 pub(super) fn timing_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
