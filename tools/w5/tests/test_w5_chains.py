@@ -1045,8 +1045,8 @@ class ChainTests(unittest.TestCase):
 class LagChainTests(unittest.TestCase):
     """mtg-kernel `collection_policy_lag_v1` through the chain controller with the stand-in trainer's lag model
     (off in every chain until a signed declaration): every continuation carries the lag or is refused by name,
-    retention keeps each kept state's behaviour predecessor, and after actual pruning a replay and the chain's next
-    segment still reproduce the chain."""
+    retention keeps each kept state's behaviour predecessor, and after actual pruning the chain's next segment still
+    runs; endpoint replay of a lag chain is refused in this release."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1084,7 +1084,7 @@ class LagChainTests(unittest.TestCase):
         """The receipt of global update `update` of a chain of one-update segments."""
         return json.loads(Path(man['segments'][update]['root'], 'iterations', '000000', 'complete.json').read_text())
 
-    def test_a_lag_chain_carries_its_lag_and_replays_after_actual_pruning(self):
+    def test_a_lag_chain_carries_its_lag_and_continues_after_actual_pruning(self):
         _, plan = self.lag_plan(C={'segment_updates': 1})
         arm, man_path, ledger = self.run_segments(plan, 10)
         chain, records = retention.index(man_path)
@@ -1122,19 +1122,14 @@ class LagChainTests(unittest.TestCase):
         self.assertEqual(present, {3, 4, 7, 8, 9, 10})
         by_boundary = {r['boundary']: r for r in records}
 
-        # Boundary 6 is gone: its replay starts at the nearest kept state whose behaviour predecessor is on disk
-        # (4, carrying the source of update 3, which is state 3), and reproduces every recorded hash.
+        # Boundary 6 is gone: endpoint replay of a lag chain is not supported in this release, so its selection is
+        # refused by name before anything is written; kept endpoint 8 (its predecessor 7 intact) stands.
         chain, records = retention.index(man_path)
-        spec = retention.select(chain, records, STEP_C * 6)
-        self.assertEqual(spec['endpoint_boundary'], 6)
-        self.assertEqual(spec['replay']['from']['boundary'], 4)
-        rdir = self.node.t / 'replay'
-        cfg = retention.replay_config(retention.load_chain(man_path), spec, rdir / 'native')
-        self.assertEqual(cfg['collection_policy_lag_carry_v1'], self.receipt(man, 3)['source'])
-        self.assertEqual(cfg['collection_policy_lag_carry_v1']['checkpoint'], by_boundary[3]['checkpoint'])
-        cfg_path = jwrite(rdir / 'config.json', cfg)
-        self.assertEqual(chains.run_trainer({'trainer': plan['trainer']}, cfg_path)[0], 0)
-        self.assertTrue(retention.verify_replay(spec, rdir / 'native')['equal'])
+        before = sorted(p.as_posix() for p in self.node.t.rglob('*'))
+        with self.assertRaisesRegex(SystemExit, 'not supported in this release'):
+            retention.select(chain, records, STEP_C * 6)
+        self.assertEqual(sorted(p.as_posix() for p in self.node.t.rglob('*')), before)
+        self.assertIsNone(retention.select(chain, records, STEP_C * 8)['replay'])
 
         # The selected endpoint 10 keeps its behaviour predecessor in the PRUNE manifest.
         manifest = retention.prune_manifest(chain, records, 10)

@@ -101,7 +101,8 @@ previous segment's last update started from (`next_carry`), and one without it i
 silently starting a fork. A run from state b reads state b - 1: rolling retention, the look and the PRUNE
 manifest's endpoint keep b - 1 wherever they keep b (`retention.behaviour_predecessors`), a scratch segment keeps
 its two newest full states while it runs and when it is persisted, a filler of one-update segments keeps one more
-segment, and a replay starts only where b - 1 is on disk and carries it (`retention.replay_config`).
+segment. Endpoint replay of a lag chain is refused in this release (`retention.LAG_REPLAY_REFUSED`), before
+anything is written; a lag endpoint is a kept one.
 
 **In-box driver** (`_drive`, the chain process w5box meters; its own CPU, a few configs and hashes per segment,
 is part of the chain's ledger in every arm). Per segment: END, STOP (`<root>/STOP` or `chains/<name>/STOP`: stop
@@ -3850,46 +3851,11 @@ def replay_cmd(a):
     try:
         quarantine(rdir / 'native', rdir)
         arm = {'trainer': plan['trainer'], 'root': plan['root']}
-        config_sha = sha(rdir / 'config.json')  # the exit names the config it ran (select_endpoint's attempt check)
         code, _ = run_trainer(arm, rdir / 'config.json', None, rdir)
-        write(rdir / 'EXIT.json', {'exit': code, 'unix': time.time(), 'config_sha256': config_sha})
+        write(rdir / 'EXIT.json', {'exit': code, 'unix': time.time()})
         return code
     finally:
         unlock(held)
-
-
-REPLAY_PREPARED = 'PREPARED.json'  # an endpoint replay's attempt: the pins of its spec.json and config.json
-
-
-def replay_prepared(rdir):
-    """The replay directory's attempt record when spec.json and config.json are both the files it pins, else None
-    (never prepared, prepared by an older tree that wrote no record, or cut between its writes)."""
-    path = Path(rdir) / REPLAY_PREPARED
-    if not path.exists():
-        return None
-    doc = read(path)
-    for name, key in (('spec.json', 'spec_sha256'), ('config.json', 'config_sha256')):
-        if not (Path(rdir, name).exists() and sha(Path(rdir, name)) == doc.get(key)):
-            return None
-    return doc
-
-
-def prepare_replay(rdir, spec, chain_path):
-    """A new replay attempt in `rdir` (the caller holds its REPLAY.lock): the config is derived first (it may
-    refuse, e.g. a lag carry that fails its pin: then nothing changes); then the old attempt is invalidated (its
-    attempt record and spec.json first, then its exit, receipt, launch record and output), the config and
-    spec.json are written, and the attempt record that pins both comes last. A stop anywhere before that record
-    leaves no attempt, so the next pass prepares again."""
-    rdir = Path(rdir)
-    config = retention.replay_config(retention.load_chain(chain_path), spec, rdir / 'native')
-    for name in (REPLAY_PREPARED, 'spec.json', 'EXIT.json', 'RECEIPT.json', 'LAUNCHED.json'):
-        (rdir / name).unlink(missing_ok=True)
-    shutil.rmtree(rdir / 'native', ignore_errors=True)  # regenerable: an older attempt's output, maybe another start
-    write(rdir / 'config.json', config)
-    write(rdir / 'spec.json', spec)
-    doc = {'spec_sha256': sha(rdir / 'spec.json'), 'config_sha256': sha(rdir / 'config.json')}
-    write(rdir / REPLAY_PREPARED, doc)
-    return doc
 
 
 def select_endpoint(plan, plan_path, info, boundary, budget):
@@ -3911,22 +3877,13 @@ def select_endpoint(plan, plan_path, info, boundary, budget):
         write_once(sel_path, {'boundary': boundary, 'kind': kind, 'spec': spec})
         return read(sel_path)
     rdir = cdir / 'replay' / f'b{boundary:09d}'
-    prepared = replay_prepared(rdir)
-    if prepared is None:
-        held = lock(rdir / 'REPLAY.lock')
-        if held is None:
-            return 'pending (running)'  # an earlier attempt still runs: prepared again once it has exited
-        try:
-            prepared = prepare_replay(rdir, spec, info['path'])
-        finally:
-            unlock(held)
+    if not (rdir / 'spec.json').exists():
+        write(rdir / 'spec.json', spec)
+        write(rdir / 'config.json', retention.replay_config(retention.load_chain(info['path']), spec,
+                                                            rdir / 'native'))
     spec = read(rdir / 'spec.json')
-    exited = rdir / 'EXIT.json'
-    if exited.exists() and read(exited).get('config_sha256') != prepared['config_sha256']:
-        exited.unlink()  # an exit of another attempt's config is not this attempt's
-        (rdir / 'RECEIPT.json').unlink(missing_ok=True)
     if not (rdir / 'RECEIPT.json').exists():
-        if not exited.exists():
+        if not (rdir / 'EXIT.json').exists():
             return f'pending ({launch_replay(plan, plan_path, rdir, plan["chains"][info["name"]]["arm"], budget)})'
         write(rdir / 'RECEIPT.json', retention.verify_replay(spec, rdir / 'native'))
     receipt = read(rdir / 'RECEIPT.json')
