@@ -23,9 +23,9 @@ mod attestation;
 mod panel;
 mod shakedown;
 pub use panel::{
-    assemble_dose_panel, dose_panel_draft_entry, extract_card_ids, validate_deal_constants,
-    validate_dealer_pool, verify_dose_panel, DealSources, PanelDealer, COMMON_DEAL_KEY,
-    MAX_DECK_SIZE,
+    assemble_dose_panel, assemble_dose_panel_from, dose_panel_draft_entry, extract_card_ids,
+    validate_deal_constants, validate_dealer_pool, verify_dose_panel, DealSources, PanelDealer,
+    PanelPrepEvidence, PanelUnitOutput, COMMON_DEAL_KEY, MAX_DECK_SIZE,
 };
 pub use shakedown::shakedown_entry_values;
 use shakedown::RestartKind;

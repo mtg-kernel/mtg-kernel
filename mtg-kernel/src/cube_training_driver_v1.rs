@@ -3590,7 +3590,18 @@ fn league_snapshot_for(
     Ok(checkpoint)
 }
 
-pub fn prune_checkpoint(path: &Path) -> Result<(), TrainingDriverError> {
+/// Prunes an earlier published checkpoint of a run whose host is `host`.
+///
+/// M5 PR4 (PR2 round 14 advisory): the update is checked here with the run's
+/// host, explicitly, as its open checks it: its commit, every committed file and
+/// the host scan of its `pilot_path.json`. Nothing relies on an earlier open,
+/// and an empty host is refused rather than skipping the scan.
+pub fn prune_checkpoint(path: &Path, host: &str) -> Result<(), TrainingDriverError> {
+    if host.trim().is_empty() {
+        return Err(invalid(
+            "pruning checks the update with the run's host, which is empty",
+        ));
+    }
     let bytes = fs::read(path)?;
     let checkpoint: Checkpoint = m5::strict_from_slice(&bytes)?;
     checkpoint.validate()?;
@@ -3610,9 +3621,8 @@ pub fn prune_checkpoint(path: &Path) -> Result<(), TrainingDriverError> {
     {
         return Err(invalid("can only prune an earlier published checkpoint"));
     }
-    // Pruning runs without a run configuration, on an update its open already
-    // validated with the host; it hashes the remaining files only to find them.
-    let commit = read_commit(directory, update, false, None)?
+    // The update's commit and committed files, the sidecar's host scan included.
+    let commit = read_commit(directory, update, false, Some(host))?
         .ok_or_else(|| invalid("checkpoint has no valid commit"))?;
     let digest = sha256_hex(&bytes);
     if commit.files.get("checkpoint.json") != Some(&digest) {
@@ -5659,6 +5669,9 @@ pub fn tripwire_games_for_test(root: &Path) -> Result<u64, TrainingDriverError> 
 #[cfg(test)]
 #[path = "cube_training_driver_issue1161_tests_v1.rs"]
 mod issue1161_tests;
+#[cfg(test)]
+#[path = "cube_training_driver_pr4_tests_v1.rs"]
+mod pr4_tests;
 
 #[cfg(test)]
 mod refinement7_tests {

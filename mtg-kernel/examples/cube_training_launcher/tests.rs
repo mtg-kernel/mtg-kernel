@@ -1136,6 +1136,14 @@ fn m5_manifest_with(
     manifest
 }
 
+/// The authorized host of `lineage` under `spec`'s admitted inputs (PR4: the
+/// latest lead-signed replacement, else the committed first-preparation host).
+fn m5_authorized(root: &Path, spec: &Value, lineage: u64) -> Option<String> {
+    let inputs: m5::M5Inputs = serde_json::from_value(spec.clone()).unwrap();
+    let admitted = m5::admit(&inputs).unwrap();
+    m5::authorized_host(root, &admitted, lineage).unwrap()
+}
+
 /// Writes `manifest` as the spec's pinned manifest and prefix.
 fn m5_use_manifest(root: &Path, spec: &mut Value, manifest: &str) {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -2055,7 +2063,9 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
     )
     .unwrap());
     assert_eq!(
-        m5::authorized_host(&plain, 1).unwrap().as_deref(),
+        m5::authorized_host(&plain, &admitted_now().1, 1)
+            .unwrap()
+            .as_deref(),
         Some(machine.as_str())
     );
     assert!(!m5::provisional_host_path(&plain, 1).exists());
@@ -2085,10 +2095,14 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
     write_host_sidecar(&root.0, 6, &machine, true);
     let error = resume_error();
     assert!(error.contains("missing training_run entry"), "{error}");
-    // A signed sidecar naming any other host is refused: no host change in PR2.
+    // PR4: a signed sidecar naming another host makes that host the lineage's
+    // authorized host, so this machine is refused, naming the replacement.
     write_host_sidecar(&root.0, 6, "replacement-host", true);
     let error = resume_error();
-    assert!(error.contains("refuses any host change"), "{error}");
+    assert!(
+        error.contains("authorized host is replacement-host"),
+        "{error}"
+    );
     // Unsigned, or absent, the sidecar is refused before the driver.
     write_host_sidecar(&root.0, 6, &machine, false);
     assert!(resume_error().contains("signature line"));
@@ -2312,11 +2326,11 @@ fn m5_interrupted_first_preparation_retries_on_any_host() {
     let machine = m5::machine_host().unwrap();
     m5::write_provisional_host(&root.0, 1, "another-host").unwrap();
     assert!(m5::provisional_host_path(&root.0, 1).is_file());
-    assert_eq!(m5::authorized_host(&root.0, 1).unwrap(), None);
+    assert_eq!(m5_authorized(&root.0, &spec, 1), None);
     let prepared = m5_launch(&args, &spec).unwrap().pop().unwrap();
     assert_eq!(prepared["status"], "prepared");
     assert_eq!(
-        m5::authorized_host(&root.0, 1).unwrap().as_deref(),
+        m5_authorized(&root.0, &spec, 1).as_deref(),
         Some(machine.as_str())
     );
     assert!(!m5::provisional_host_path(&root.0, 1).exists());
@@ -2404,7 +2418,7 @@ fn write_host_sidecar(manifest_dir: &Path, seq: u64, host: &str, signed: bool) {
     let note = write_pin(
         manifest_dir,
         &format!("resume-{seq}.note.md"),
-        format!("Host claim renewed.\n{line}\n").as_bytes(),
+        format!("Host claim renewed.\nDestination host: {host}\n{line}\n").as_bytes(),
     );
     let mut sidecar = json!({"schema":"mtg-kernel-m5-resume-host/v1","entry_seq":seq,
         "host":host,"host_loss_evidence":"the claim lapsed and was renewed"});
@@ -2582,13 +2596,18 @@ fn m5_resume_receipts_through_admission_on_two_hosts_match() {
         ])
         .unwrap();
         // The receipt is published when the driver opens. P1 then plays only
-        // through its certified export, in a supervised D9 worker (PR3). This
-        // test binary is no launcher, so that worker exits before it is ready,
-        // and the run ends on a process-death stop before any game.
+        // through its certified export, in a supervised D9 worker (PR3). PR4:
+        // the worker is a stable scripted one that answers ready and exits 41
+        // in its first game, so the run ends on that process-death stop and
+        // never relies on how libtest answers the worker flag.
+        pr4_tests::use_scripted_d9_worker(&spec, "die-in-game");
         let receipts = m5_launch_writes(&resume_args, &spec).unwrap();
+        pr4_tests::clear_scripted_d9_worker();
         let exit = receipts.last().unwrap();
         assert_eq!(exit["event"], "exit", "{exit}");
         assert_eq!(exit["stop_kind"], "process_death", "{exit}");
+        let death = fs::read_to_string(root.0.join("b1/stops/stop-0000.error.txt")).unwrap();
+        assert_eq!(worker::failure_exit_code(&death), Some(41), "{death}");
         let receipt = fs::read(root.0.join("b1/resumes/entry-00000000000000000007.json")).unwrap();
         assert!(!String::from_utf8_lossy(&receipt).contains(host));
         results.push((
@@ -2967,10 +2986,7 @@ fn m5_first_preparation_states_follow_the_table() {
             m5_set_host(Some("host-b"));
             let again = m5_launch(&args, &spec).unwrap().pop().unwrap();
             assert_eq!(again["run_json_sha256"], first["run_json_sha256"], "{step}");
-            assert_eq!(
-                m5::authorized_host(&root.0, 1).unwrap().as_deref(),
-                Some("host-b")
-            );
+            assert_eq!(m5_authorized(&root.0, &spec, 1).as_deref(), Some("host-b"));
             assert!(!provisional.exists(), "{step}");
             continue;
         }
@@ -3027,7 +3043,7 @@ fn m5_first_preparation_states_follow_the_table() {
         m5_set_host(Some(rerun_host));
         let again = m5_launch(&args, &spec).unwrap().pop().unwrap();
         assert_eq!(
-            m5::authorized_host(&root.0, 1).unwrap().as_deref(),
+            m5_authorized(&root.0, &spec, 1).as_deref(),
             Some(rerun_host),
             "{step}"
         );
@@ -4535,6 +4551,11 @@ fn m5_a_records_repository_failure_is_external_through_the_real_conversion() {
         "{message}"
     );
     assert!(message.contains("external failure"), "{message}");
+    // PR2 round 27 advisory: the diagnostic is git's own rev-parse failure.
+    assert!(
+        message.contains("cannot verify resume commit using git rev-parse"),
+        "{message}"
+    );
     assert!(message.contains("nothing is cleared"), "{message}");
     assert!(!message.contains("have the lead clear"), "{message}");
     assert!(root.0.join("b1/runner-active.json").is_file());

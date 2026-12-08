@@ -834,11 +834,15 @@ fn a2_m5_run_trains_b1_only_after_gate_4_pins_its_panel() {
     // Round A3 item 4: the pin stands on accepted prep-panel evidence.
     let mut pinned = training.clone();
     super::a3_tests::pin_panel(&root.0, &mut pinned, "v1");
-    // Pinned, the run opens and plays (this test binary is no D9 worker, so it
-    // ends on a process-death stop).
-    let receipts = m5_launch_writes(&run, &pinned).unwrap();
-    let exit = receipts.last().unwrap();
+    // Pinned, the run opens and plays. Part B: its D9 worker is the stable
+    // scripted one, which dies in its first game, so the run ends on that
+    // process-death stop.
+    use_scripted_d9_worker(&pinned, "die-in-game");
+    let receipts = m5_launch_writes(&run, &pinned);
+    clear_scripted_d9_worker();
+    let exit = receipts.unwrap().pop().unwrap();
     assert_eq!(exit["event"], "exit", "{exit}");
+    assert_eq!(exit["stop_kind"], "process_death", "{exit}");
 }
 
 #[test]
@@ -914,4 +918,187 @@ fn a2_a_binding_reads_only_its_runs_earlier_m5_panel_pin() {
     }
     let error = admitted(&[("m5_panel", &panel), ("m5_panel", &panel)]).unwrap();
     assert!(error.contains("pinned twice"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// Part B: replacement hosts (ruling 3, refinements 1 to 3) and the carry-overs
+// ---------------------------------------------------------------------------
+
+/// PR3 carry-over: M5 checkpoint pilots loaded on this thread start the
+/// scripted D9 worker in `mode` instead of this test binary, whose behaviour on
+/// the worker flag (libtest's exit 101) the tests must not rely on.
+pub(super) fn use_scripted_d9_worker(spec: &Value, mode: &'static str) {
+    let path = spec["pilot_config"]["path"].as_str().unwrap();
+    let config: D9PilotConfig = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let digest = config.canonical_sha256().unwrap();
+    let command = super::d9_tests::scripted(&config.pin, &digest, mode);
+    m5::TEST_D9_WORKER.with(|worker| *worker.borrow_mut() = Some(Arc::from(command)));
+}
+
+pub(super) fn clear_scripted_d9_worker() {
+    m5::TEST_D9_WORKER.with(|worker| *worker.borrow_mut() = None);
+}
+
+/// A signed host sidecar for resume entry `seq` whose note is `note`.
+fn write_sidecar_with_note(manifest_dir: &Path, seq: u64, host: &str, note: &str) {
+    let line = "Research lead, resume on the destination host";
+    let note = write_pin(
+        manifest_dir,
+        &format!("resume-{seq}.note.md"),
+        format!("{note}{line}\n").as_bytes(),
+    );
+    let sidecar = json!({"schema":"mtg-kernel-m5-resume-host/v1","entry_seq":seq,
+        "host":host,"host_loss_evidence":"the claim lapsed and the run moved",
+        "signature_line":line,"note_path":format!("resume-{seq}.note.md"),
+        "note_sha256":note["sha256"]});
+    fs::write(
+        m5::host_sidecar_path(manifest_dir, seq),
+        sidecar.to_string(),
+    )
+    .unwrap();
+}
+
+/// A prepared B1 on `first`, with its training_run entry committed to a records
+/// repository on the lead branch and one resume entry (7) after it. Returns the
+/// spec pinning that manifest, the manifest's directory and the resume args.
+fn prepared_with_resume(root: &Path, first: &str) -> (Value, PathBuf, Args) {
+    m5::TEST_MACHINE_HOST.with(|machine| *machine.borrow_mut() = Some(first.to_owned()));
+    let (args, mut spec) = m5_certified_fixture(root);
+    let prepared = m5_launch(&args, &spec).unwrap().pop().unwrap();
+    let repo = root.join("records");
+    fs::create_dir_all(&repo).unwrap();
+    fixture_git(&repo, &["init", "-q", "-b", "lead"]);
+    let relative = "LANES/lead/reviews/cube-briefs-20261122/decl-20261124/d11/M5-MANIFEST.md";
+    let path = repo.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut manifest = fs::read_to_string(spec["manifest"]["path"].as_str().unwrap()).unwrap();
+    append_entry(
+        &mut manifest,
+        6,
+        "training_run",
+        json!({"run_id":"m5-train/b1","tripwire":prepared["tripwire"],
+            "files":{"run.json":prepared["run_json_sha256"]}}),
+    );
+    fs::write(&path, &manifest).unwrap();
+    fixture_git(&repo, &["add", "--", relative]);
+    fixture_git(&repo, &["commit", "-qm", "Pin b1"]);
+    append_entry(
+        &mut manifest,
+        7,
+        "resume",
+        json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0}),
+    );
+    // Round A3 item 4: B1 opens, resumed too, only on Gate 4's pin and its
+    // evidence (appended last, so the entries above keep their numbers).
+    super::a3_tests::append_panel_pin(root, &mut manifest, "v1");
+    fs::write(&path, &manifest).unwrap();
+    fixture_git(&repo, &["add", "--", relative]);
+    fixture_git(&repo, &["commit", "-qm", "Record the host loss"]);
+    spec["manifest"] = pinned(&path);
+    // An interrupted run: its runner marker remains.
+    fs::write(root.join("b1/runner-active.json"), b"null\n").unwrap();
+    let resume_args = Args::parse(&[
+        "m5-run".into(),
+        root.display().to_string(),
+        "b1".into(),
+        root.join("m5-inputs").display().to_string(),
+        "--threads".into(),
+        "1".into(),
+        "--resume-entry".into(),
+        "7".into(),
+        "--records-repository".into(),
+        repo.display().to_string(),
+    ])
+    .unwrap();
+    (spec, path.parent().unwrap().to_path_buf(), resume_args)
+}
+
+#[test]
+fn m5_a_signed_replacement_host_takes_over_and_binds_only_its_destination() {
+    // Ruling 3 with refinements 1 and 2 (PR4): a lead-signed resume host
+    // sidecar names the replacement; its note binds exactly one destination,
+    // equal to the sidecar's host, and hosts named elsewhere authorize nothing.
+    let root = Scratch::new();
+    let (spec, manifest_dir, resume_args) = prepared_with_resume(&root.0, "host-a");
+    let run_json = fs::read(root.0.join("b1/run.json")).unwrap();
+    m5_set_host(Some("host-b"));
+    // Refused before anything is written: no sidecar, an unsigned one, a note
+    // binding two destinations, or a destination other than the sidecar's host.
+    let refused = |expected: &str| {
+        let error = m5_launch(&resume_args, &spec).unwrap_err().to_string();
+        assert!(error.contains(expected), "{expected}: {error}");
+    };
+    refused("is bound to a host other than this machine");
+    write_sidecar_with_note(
+        &manifest_dir,
+        7,
+        "host-b",
+        "Destination host: host-b\nDestination host: host-c\n",
+    );
+    refused("more than one destination host");
+    write_sidecar_with_note(
+        &manifest_dir,
+        7,
+        "host-b",
+        "Moved from host-b to host-c.\nDestination host: host-c\n",
+    );
+    refused("does not bind as the destination");
+    write_sidecar_with_note(&manifest_dir, 7, "host-b", "Moved to host-b.\n");
+    refused("binds no destination host");
+    // Signed for host-b: host-b resumes. The note names host-a in prose; only
+    // its destination line counts.
+    write_sidecar_with_note(
+        &manifest_dir,
+        7,
+        "host-b",
+        "Claim on host-a lost; the run moves.\nDestination host: host-b\n",
+    );
+    use_scripted_d9_worker(&spec, "die-in-game");
+    let receipts = m5_launch_writes(&resume_args, &spec).unwrap();
+    clear_scripted_d9_worker();
+    let exit = receipts.last().unwrap();
+    assert_eq!(exit["stop_kind"], "process_death", "{exit}");
+    // No pin or receipt names either host, and run.json is untouched.
+    assert_eq!(fs::read(root.0.join("b1/run.json")).unwrap(), run_json);
+    let receipt = fs::read(root.0.join("b1/resumes/entry-00000000000000000007.json")).unwrap();
+    let receipt = String::from_utf8(receipt).unwrap();
+    assert!(
+        !receipt.contains("host-a") && !receipt.contains("host-b"),
+        "{receipt}"
+    );
+    // The authorized host is now host-b: the first host is refused, naming it.
+    m5_set_host(Some("host-a"));
+    let error = m5_launch(&resume_args, &spec).unwrap_err().to_string();
+    assert!(error.contains("authorized host is host-b"), "{error}");
+    m5_set_host(None);
+}
+
+#[test]
+fn m5_changing_only_the_sidecar_host_changes_no_pin_or_receipt() {
+    // Refinement 1: two lineages resumed on two replacement hosts hash the same
+    // run.json, manifest and resume receipt; only the unhashed sidecars differ.
+    let mut results = Vec::new();
+    for replacement in ["host-b", "host-c"] {
+        let root = Scratch::new();
+        let (spec, manifest_dir, resume_args) = prepared_with_resume(&root.0, "host-a");
+        write_sidecar_with_note(
+            &manifest_dir,
+            7,
+            replacement,
+            &format!("Destination host: {replacement}\n"),
+        );
+        m5_set_host(Some(replacement));
+        use_scripted_d9_worker(&spec, "die-in-game");
+        let receipts = m5_launch_writes(&resume_args, &spec).unwrap();
+        clear_scripted_d9_worker();
+        assert_eq!(receipts.last().unwrap()["stop_kind"], "process_death");
+        let receipt = fs::read(root.0.join("b1/resumes/entry-00000000000000000007.json")).unwrap();
+        results.push((
+            sha256_hex(&receipt),
+            sha256_hex(&fs::read(root.0.join("b1/run.json")).unwrap()),
+            spec["manifest"]["sha256"].clone(),
+        ));
+    }
+    m5_set_host(None);
+    assert_eq!(results[0], results[1]);
 }

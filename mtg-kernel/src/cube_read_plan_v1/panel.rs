@@ -637,16 +637,38 @@ fn prep_panel_manifest(run_dir: &Path) -> Result<SetManifest, PodRunnerError> {
     Ok(manifest)
 }
 
-/// PR4 round A4 item B: the canonical `panel.json` of the dose run in
-/// `run_dir`, assembled from its accepted prep-panel execution alone
-/// (`read_plans.assemble_panel`, family dose), with `pins` (each a sha256)
-/// and the dealer's documents. Returns the panel and its exact bytes.
-pub fn assemble_dose_panel(
-    run_dir: &Path,
+/// One unit's accepted prep output, as a dose panel binds it: its digest
+/// and its seats' pools.
+#[derive(Debug, Clone, Copy)]
+pub struct PanelUnitOutput<'a> {
+    pub unit: u64,
+    pub sha256: &'a str,
+    pub pools: &'a [Vec<u16>],
+}
+
+/// The accepted prep-panel execution a dose panel is assembled from: its
+/// namespace, run and units, its plan set, its execution and each unit's
+/// output.
+#[derive(Debug, Clone)]
+pub struct PanelPrepEvidence<'a> {
+    pub namespace: &'a str,
+    pub run: &'a str,
+    pub units: [u64; 2],
+    pub prep_set_sha256: &'a str,
+    pub prep_execution: u64,
+    pub outputs: Vec<PanelUnitOutput<'a>>,
+}
+
+/// PR4 part B (the lead's cross-language panel check, 2026-12-08 15:36Z):
+/// the canonical `panel.json` of `evidence`, as `read_plans.assemble_panel`
+/// builds it for the dose family, with `pins` (each a sha256) and the
+/// dealer's documents. [`assemble_dose_panel`] reads the evidence from the
+/// accepted prep-panel execution; a test builds it from a fixed input.
+pub fn assemble_dose_panel_from(
+    evidence: &PanelPrepEvidence<'_>,
     pins: &PodPins,
     dealer: &PanelDealer<'_>,
 ) -> Result<(PanelDocument, String), PodRunnerError> {
-    let manifest = prep_panel_manifest(run_dir)?;
     for pin in [
         &pins.binary,
         &pins.cube_list,
@@ -663,56 +685,91 @@ pub fn assemble_dose_panel(
     }
     let pool = validate_dealer_pool(dealer.pool)?;
     let constants = validate_deal_constants(dealer.constants)?;
-    let accepted = accept_prep_execution(&run_dir.join("prep-panel"))?;
-    let [first, end] = manifest.units;
+    let [first, end] = evidence.units;
     let mut drafts = Vec::new();
     let mut prep_outputs = Vec::new();
     for unit in first..end {
-        let output = accepted
-            .receipt
+        let output = evidence
             .outputs
             .iter()
             .find(|output| output.unit == unit)
             .ok_or_else(|| plan_err(format!("prep-panel unit {unit} has no accepted output")))?;
-        let bytes = accepted
-            .output_bytes_by_unit
-            .get(&unit)
-            .ok_or_else(|| plan_err(format!("prep-panel unit {unit} has no accepted bytes")))?;
-        let text = std::str::from_utf8(bytes)
-            .map_err(|error| plan_err(format!("prep-panel unit {unit}: {error}")))?;
-        let result = parse_and_validate_prep_result_json(text)?;
         drafts.push(dose_panel_draft(
-            &manifest.namespace,
-            &manifest.run,
+            evidence.namespace,
+            evidence.run,
             unit,
-            &result.draft.pools,
+            output.pools,
             &pool,
             &constants,
             dealer.sources,
         )?);
         prep_outputs.push(PanelPrepOutput {
             unit,
-            sha256: output.sha256.clone(),
+            sha256: output.sha256.to_owned(),
         });
     }
     let panel = PanelDocument {
         schema: READ_PLAN_SCHEMA.to_owned(),
         kind: "panel".to_owned(),
-        namespace: manifest.namespace.clone(),
-        run: manifest.run.clone(),
-        units: manifest.units,
+        namespace: evidence.namespace.to_owned(),
+        run: evidence.run.to_owned(),
+        units: evidence.units,
         inputs: PlanInputs {
             pool_sha256: Some(dealer.pool_sha256.to_owned()),
             constants_sha256: Some(dealer.constants_sha256.to_owned()),
         },
         pins: pins.clone(),
-        prep_set_sha256: manifest.plan_set_sha256.clone(),
-        prep_execution: accepted.execution,
+        prep_set_sha256: evidence.prep_set_sha256.to_owned(),
+        prep_execution: evidence.prep_execution,
         prep_outputs,
         drafts,
     };
     let text = to_canonical_pretty_json(&panel)?;
     Ok((panel, text))
+}
+
+/// PR4 round A4 item B: the canonical `panel.json` of the dose run in
+/// `run_dir`, assembled from its accepted prep-panel execution alone
+/// (`read_plans.assemble_panel`, family dose), with `pins` (each a sha256)
+/// and the dealer's documents. Returns the panel and its exact bytes.
+pub fn assemble_dose_panel(
+    run_dir: &Path,
+    pins: &PodPins,
+    dealer: &PanelDealer<'_>,
+) -> Result<(PanelDocument, String), PodRunnerError> {
+    let manifest = prep_panel_manifest(run_dir)?;
+    let accepted = accept_prep_execution(&run_dir.join("prep-panel"))?;
+    let mut results = Vec::new();
+    for output in &accepted.receipt.outputs {
+        let bytes = accepted
+            .output_bytes_by_unit
+            .get(&output.unit)
+            .ok_or_else(|| {
+                plan_err(format!(
+                    "prep-panel unit {} has no accepted bytes",
+                    output.unit
+                ))
+            })?;
+        let text = std::str::from_utf8(bytes)
+            .map_err(|error| plan_err(format!("prep-panel unit {}: {error}", output.unit)))?;
+        results.push((output, parse_and_validate_prep_result_json(text)?));
+    }
+    let evidence = PanelPrepEvidence {
+        namespace: &manifest.namespace,
+        run: &manifest.run,
+        units: manifest.units,
+        prep_set_sha256: &manifest.plan_set_sha256,
+        prep_execution: accepted.execution,
+        outputs: results
+            .iter()
+            .map(|(output, result)| PanelUnitOutput {
+                unit: output.unit,
+                sha256: &output.sha256,
+                pools: &result.draft.pools,
+            })
+            .collect(),
+    };
+    assemble_dose_panel_from(&evidence, pins, dealer)
 }
 
 /// PR4 round A4 item B: Gate 4's panel pin of the dose run in `run_dir`

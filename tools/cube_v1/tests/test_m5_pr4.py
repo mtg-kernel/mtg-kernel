@@ -548,6 +548,58 @@ class CalibrationA3Test(unittest.TestCase):
             dss.calibration_summary(exec_dir, resamples=200, admitted=ADMITTED)
 
 
+W5_CUBE = REPO / "tools" / "w5" / "tests" / "fixtures" / "cube"
+# The sha256 of the whole 32-unit dose-m5 panel `fixed_panel_text` builds; the Rust launcher test
+# a4_the_fixed_dose_panel_has_the_committed_digest builds the same bytes (lead, 2026-12-08 15:36Z).
+FIXED_PANEL_SHA256 = "82cf0abc1a8be8918954691b70f99157772dff145d564d44542dd3459977d67d"
+
+
+def fixed_panel_text() -> str:
+    """PR4 part B (the lead's cross-language panel check): the whole 32-unit dose-m5 panel of a fixed input,
+    built by read_plans.assemble_panel. The input is committed files and fixed rules only: tools/w5's cube
+    dealer pool (pool-v3.json) and constants; for unit u and seat s, the 45 card ids from position
+    (8u + s) * 45 (mod the number of nonbasic cards) of the pool's sorted nonbasic ids, wrapping; each unit's
+    output digest the sha256 of "unit-<u>"; and fixed pins and prep set digest."""
+    pool_raw = (W5_CUBE / "pool-v3.json").read_bytes()
+    constants_raw = (W5_CUBE / "constants.json").read_bytes()
+    pool_doc = read_plans.strict_loads(pool_raw)
+    constants_doc = read_plans.strict_loads(constants_raw)
+    ids = sorted(card["card_id"] for card in pool_doc["spells"] + pool_doc["nonbasic_lands"])
+
+    def pools(unit: int) -> list[list[int]]:
+        out = []
+        for seat in range(8):
+            start = (unit * 8 + seat) * 45 % len(ids)
+            out.append([ids[(start + k) % len(ids)] for k in range(45)])
+        return out
+
+    outputs = {unit: ({"draft": {"pools": pools(unit)}}, hashlib.sha256(f"unit-{unit}".encode()).hexdigest())
+               for unit in range(32)}
+    pins = {"binary": "01" * 32, "cube_list": "02" * 32, "fence_record": "03" * 32, "card_index": "04" * 32,
+            "cube_table": "05" * 32}
+    # Every card of the pool is in the pinned sources here, so the sources refuse nothing.
+    index = {"card_ids": ids + [card["card_id"] for card in pool_doc["basics"]]}
+    panel = read_plans.assemble_panel(
+        "dose", "dose-m5", {"run": "v1", "units": [0, 32], "plan_set_sha256": "11" * 32}, 0, outputs,
+        pins=pins, builders=None, pool_doc=pool_doc, constants_doc=constants_doc,
+        pool_sha256=hashlib.sha256(pool_raw).hexdigest(), constants_sha256=hashlib.sha256(constants_raw).hexdigest(),
+        card_index=(index, pins["card_index"]), cube_table=(index, pins["cube_table"]))
+    return read_plans.serialize(panel)
+
+
+class FixedPanelDigestTest(unittest.TestCase):
+    """PR4 part B (the lead, 2026-12-08 15:36Z): one cheap cross-language check of a whole dose panel. The
+    32-unit panel of a fixed input hashes to the committed digest, in Python here and in Rust
+    (examples/cube_training_launcher/a4_tests.rs, a4_the_fixed_dose_panel_has_the_committed_digest)."""
+
+    def test_the_fixed_panel_has_the_committed_digest(self):
+        text = fixed_panel_text()
+        panel = json.loads(text)
+        self.assertEqual(len(panel["drafts"]), 32)
+        self.assertTrue(all(len(d["opponents"]) == 8 and len(d["games"]) == 64 for d in panel["drafts"]))
+        self.assertEqual(hashlib.sha256(text.encode("utf-8")).hexdigest(), FIXED_PANEL_SHA256)
+
+
 class CalibrationRoundA3Test(unittest.TestCase):
     """PR4 round A3 item 5: reporting compares the admitted identities as values, reconciles execution 1's
     first expiry with execution 0 and its stop record, and knows the publisher's debris (item 6)."""

@@ -7,8 +7,8 @@
 
 use super::d9_tests::m5_certified_fixture;
 use super::pr4_tests::{
-    calibrate_args, calibration_entry, calibration_plan, certified_prepared_for_run, ring_env_seed,
-    with_entry, RingPilot,
+    calibrate_args, calibration_entry, calibration_plan, certified_prepared_for_run,
+    clear_scripted_d9_worker, ring_env_seed, use_scripted_d9_worker, with_entry, RingPilot,
 };
 use super::*;
 use m5::calibrate::{self, CalibrationExecution, CalibrationLine};
@@ -360,8 +360,14 @@ fn a3_m5_run_trains_b1_only_on_a_pin_that_stands_on_prep_panel_evidence() {
     );
     let mut pinned = training.clone();
     pin_panel(&root.0, &mut pinned, "v1");
-    let receipts = m5_launch_writes(&run, &pinned).unwrap();
-    assert_eq!(receipts.last().unwrap()["event"], "exit");
+    // Part B: P1's D9 worker is the stable scripted one, which dies in its
+    // first game.
+    use_scripted_d9_worker(&pinned, "die-in-game");
+    let receipts = m5_launch_writes(&run, &pinned);
+    clear_scripted_d9_worker();
+    let exit = receipts.unwrap().pop().unwrap();
+    assert_eq!(exit["event"], "exit", "{exit}");
+    assert_eq!(exit["stop_kind"], "process_death", "{exit}");
 }
 
 #[test]
@@ -428,8 +434,14 @@ fn a3_a_b1_resume_from_checkpoint_zero_needs_gate_4s_pin_too() {
     commit(&manifest, "Pin Gate 4's panel");
     let mut pinned_spec = spec.clone();
     pinned_spec["manifest"] = pinned(&path);
-    let receipts = m5_launch_writes(&resume_args, &pinned_spec).unwrap();
-    assert_eq!(receipts.last().unwrap()["event"], "exit");
+    // Part B: P1's D9 worker is the stable scripted one, which dies in its
+    // first game.
+    use_scripted_d9_worker(&pinned_spec, "die-in-game");
+    let receipts = m5_launch_writes(&resume_args, &pinned_spec);
+    clear_scripted_d9_worker();
+    let exit = receipts.unwrap().pop().unwrap();
+    assert_eq!(exit["event"], "exit", "{exit}");
+    assert_eq!(exit["stop_kind"], "process_death", "{exit}");
     m5::TEST_MACHINE_HOST.with(|machine| *machine.borrow_mut() = None);
 }
 

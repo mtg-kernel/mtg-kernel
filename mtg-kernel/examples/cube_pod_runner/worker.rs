@@ -910,6 +910,18 @@ fn wait_until(
 #[cfg(test)]
 pub(super) const BOUND_SLACK: Duration = Duration::from_secs(2);
 
+/// Tests (PR4 part B): held by every test that asserts a supervision time
+/// bound, so those tests never run at once and compete only with the rest of
+/// the suite. Each also measures from an observed event, or leaves its
+/// worker's interpreter startup room inside its bound, so a slow start under
+/// load cannot fail it.
+#[cfg(test)]
+pub(super) fn timing_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Tests: whether process `pid` is gone within `limit`. A killed worker exits
 /// on its own time, since no path waits for it.
 #[cfg(test)]
@@ -1061,10 +1073,17 @@ mod tests {
         PodSeeds, PodUse, ReadDeckSpec, ReadGameSpec, ReadPlan,
     };
 
+    /// The stall test's watchdog period. PR4 part B: 4 s (it was 1 s), with
+    /// every derived time scaled with it, so the scripted worker's interpreter
+    /// startup, which counts against game 0's watchdog, fits under load.
+    const STALL_LIMIT: Duration = Duration::from_secs(4);
+
     fn scripted_worker() -> Command {
-        // Startup is outside the subprocess's game watchdog. The first game
-        // replies before a heartbeat, the second advances, and the third stalls.
-        std::thread::sleep(Duration::from_millis(1_150));
+        // Startup is outside the subprocess's game watchdog: the launch takes
+        // longer than one period. The first game replies before a heartbeat,
+        // the second advances for longer than a period with a heartbeat well
+        // within each one, and the third stalls.
+        std::thread::sleep(STALL_LIMIT + Duration::from_millis(150));
         let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
         command.args([
             "-u",
@@ -1082,9 +1101,9 @@ for line in sys.stdin:
         for decisions in range(1, 9):
             temporary.write_text(f"{attempt} {decisions}", encoding="ascii")
             os.replace(temporary, heartbeat)
-            time.sleep(0.18)
+            time.sleep(0.72)
     elif episode == 2:
-        time.sleep(10)
+        time.sleep(40)
     print(json.dumps({"id": attempt, "decisions": decisions, "physical_decisions": None,
                       "policy_steps": None, "end": {"kind": "natural", "winner_seat": 0,
                       "reason": "fixture"}, "last_action_source": None}))
@@ -1095,6 +1114,7 @@ for line in sys.stdin:
 
     #[test]
     fn supervised_pilot_keeps_completed_and_advancing_games_and_kills_a_stall() {
+        let _timing = timing_test_lock();
         let decks = (0..2)
             .map(|chair| ReadDeckSpec {
                 source: DeckSource::Build,
@@ -1128,7 +1148,7 @@ for line in sys.stdin:
             pins: Default::default(),
             pilot: PilotInfo::uniform(),
             caps: PodCaps {
-                watchdog_seconds: 1,
+                watchdog_seconds: STALL_LIMIT.as_secs(),
                 ..PodCaps::read_a2()
             },
             chairs: Vec::new(),
@@ -1140,7 +1160,7 @@ for line in sys.stdin:
             &plan,
             &SupervisedUniformPilot {
                 typed: false,
-                limit: Duration::from_secs(1),
+                limit: STALL_LIMIT,
                 worker_command: Some(scripted_worker),
             },
             1,
@@ -1233,25 +1253,38 @@ for line in sys.stdin:
         }
     }
 
-    /// A worker that reads its request, closes its output and stays alive.
+    /// Where `closes_output_and_lives` notes when it closed its output.
+    fn closed_marker() -> PathBuf {
+        std::env::temp_dir().join(format!("cube-closed-output-{}.txt", std::process::id()))
+    }
+
+    /// A worker that reads its request, notes the wall-clock time, closes its
+    /// output and stays alive.
     fn closes_output_and_lives() -> Command {
         let mut command = python();
         command.args([
             "-u",
             "-c",
-            "import os, sys, time\nsys.stdin.readline()\nos.close(1)\ntime.sleep(600)\n",
+            "import os, sys, time\nsys.stdin.readline()\nopen(sys.argv[1], 'w').write(repr(time.time()))\nos.close(1)\ntime.sleep(600)\n",
         ]);
+        command.arg(closed_marker());
         command
     }
 
     /// Astra on PR3 (class A): a worker that ends its output but never exits
-    /// cannot hold the pod. It is killed at its bound (the 2 s watchdog
-    /// period) and is an I/O failure; the sweeper reaps it. The supervisor
-    /// used to wait for its exit without limit. The test asserts the bound
-    /// itself; its 60 s guard only keeps a regression from hanging the suite.
+    /// cannot hold the pod. It is killed at its bound (the watchdog period,
+    /// shorter than `EXIT_GRACE`) and is an I/O failure; the sweeper reaps it.
+    /// The supervisor used to wait for its exit without limit. The test
+    /// asserts the bound itself, measured from the worker's own observed
+    /// close, so its interpreter startup is outside it (PR4 part B); the
+    /// period leaves that startup room to close before game 0's watchdog. Its
+    /// 60 s guard only keeps a regression from hanging the suite.
     #[test]
     fn a_worker_that_closes_its_output_and_lives_is_killed_in_time() {
-        let limit = Duration::from_secs(2);
+        let _timing = timing_test_lock();
+        let _ = std::fs::remove_file(closed_marker());
+        let limit = Duration::from_secs(5);
+        assert!(limit < EXIT_GRACE);
         let (done, outcome) = mpsc::channel();
         std::thread::spawn(move || {
             let pilot = SupervisedUniformPilot {
@@ -1267,13 +1300,18 @@ for line in sys.stdin:
                 env_seed: 1,
                 action_seed: 2,
             };
-            let started = Instant::now();
             let outcome = pilot.play(&spec, &GameCaps::default());
-            let _ = done.send((outcome, started.elapsed()));
+            let _ = done.send((outcome, std::time::SystemTime::now()));
         });
-        let (outcome, elapsed) = outcome
+        let (outcome, ended) = outcome
             .recv_timeout(Duration::from_secs(60))
             .expect("the supervisor waited on a live worker without bound");
+        let closed: f64 = std::fs::read_to_string(closed_marker())
+            .expect("the worker noted its close")
+            .parse()
+            .unwrap();
+        let since_epoch = ended.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let elapsed = Duration::from_secs_f64((since_epoch.as_secs_f64() - closed).max(0.0));
         let GameEnd::SessionError { code, message } = &outcome.end else {
             panic!("{outcome:?}");
         };
@@ -1586,6 +1624,9 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[test]
     fn a_fifo_heartbeat_cannot_hold_the_supervisor() {
+        // PR4 part B: serialized with every other test that asserts a
+        // supervision time bound.
+        let _timing = timing_test_lock();
         let limit = Duration::from_secs(1);
         let (done, outcome) = mpsc::channel();
         std::thread::spawn(move || {

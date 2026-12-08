@@ -602,3 +602,87 @@ fn a4_a_rerun_that_met_an_expiry_never_ends_at_a_later_death() {
         .to_string();
     assert!(error.contains("not resolved by its stop record"), "{error}");
 }
+
+#[test]
+fn a4_the_fixed_dose_panel_has_the_committed_digest() {
+    // Part B (the lead's cross-language panel check, 2026-12-08 15:36Z): the
+    // whole 32-unit dose-m5 panel of a fixed input hashes to the committed
+    // digest, which tools/cube_v1/tests/test_m5_pr4.py's FixedPanelDigestTest
+    // builds too. The input is committed files and fixed rules only: tools/w5's
+    // cube dealer pool and constants; for unit u and seat s, the 45 card ids
+    // from position (8u + s) * 45 (mod the number of nonbasic cards) of the
+    // pool's sorted nonbasic ids, wrapping; each unit's output digest the
+    // sha256 of "unit-<u>"; and fixed pins and prep set digest.
+    use mtg_kernel::cube_pod_runner_v1::PodPins;
+    use mtg_kernel::cube_read_plan_v1::{
+        assemble_dose_panel_from, DealSources, PanelDealer, PanelPrepEvidence, PanelUnitOutput,
+    };
+    use mtg_kernel::cube_training_driver_v1::strict_from_slice;
+    const FIXED_PANEL_SHA256: &str =
+        "82cf0abc1a8be8918954691b70f99157772dff145d564d44542dd3459977d67d";
+    let cube = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/w5/tests/fixtures/cube");
+    let pool_raw = fs::read(cube.join("pool-v3.json")).unwrap();
+    let constants_raw = fs::read(cube.join("constants.json")).unwrap();
+    let pool: Value = strict_from_slice(&pool_raw).unwrap();
+    let constants: Value = strict_from_slice(&constants_raw).unwrap();
+    let mut ids: Vec<u16> = ["spells", "nonbasic_lands"]
+        .iter()
+        .flat_map(|key| pool[*key].as_array().unwrap())
+        .map(|card| u16::try_from(card["card_id"].as_u64().unwrap()).unwrap())
+        .collect();
+    ids.sort_unstable();
+    let pools = |unit: usize| -> Vec<Vec<u16>> {
+        (0..8)
+            .map(|seat| {
+                let start = (unit * 8 + seat) * 45 % ids.len();
+                (0..45).map(|k| ids[(start + k) % ids.len()]).collect()
+            })
+            .collect()
+    };
+    let outputs: Vec<(u64, String, Vec<Vec<u16>>)> = (0..32u64)
+        .map(|unit| {
+            (
+                unit,
+                sha256_hex(format!("unit-{unit}").as_bytes()),
+                pools(unit as usize),
+            )
+        })
+        .collect();
+    let prep_set = "11".repeat(32);
+    let evidence = PanelPrepEvidence {
+        namespace: "dose-m5",
+        run: "v1",
+        units: [0, 32],
+        prep_set_sha256: &prep_set,
+        prep_execution: 0,
+        outputs: outputs
+            .iter()
+            .map(|(unit, sha256, pools)| PanelUnitOutput {
+                unit: *unit,
+                sha256,
+                pools,
+            })
+            .collect(),
+    };
+    let pins = PodPins {
+        binary: Some("01".repeat(32)),
+        cube_list: Some("02".repeat(32)),
+        fence_record: Some("03".repeat(32)),
+        card_index: Some("04".repeat(32)),
+        cube_table: Some("05".repeat(32)),
+    };
+    let (pool_sha256, constants_sha256) = (sha256_hex(&pool_raw), sha256_hex(&constants_raw));
+    let dealer = PanelDealer {
+        pool: &pool,
+        pool_sha256: &pool_sha256,
+        constants: &constants,
+        constants_sha256: &constants_sha256,
+        sources: DealSources::default(),
+    };
+    let (panel, text) = assemble_dose_panel_from(&evidence, &pins, &dealer).unwrap();
+    assert!(panel
+        .drafts
+        .iter()
+        .all(|draft| draft.opponents.len() == 8 && draft.games.len() == 64));
+    assert_eq!(sha256_hex(text.as_bytes()), FIXED_PANEL_SHA256);
+}

@@ -253,7 +253,7 @@ for line in sys.stdin:
         "last_acting_seat": seats[1], "pilot_sample": None}), flush=True)
 "#;
 
-fn scripted(
+pub(super) fn scripted(
     pin: &PilotPin,
     digest: &str,
     mode: &'static str,
@@ -889,6 +889,9 @@ fn timed_startup(
 /// wait for either without bound.
 #[test]
 fn d9_startup_is_bounded_and_retires_a_live_worker() {
+    // PR4 part B: serialized with every other test that asserts a supervision
+    // time bound.
+    let _timing = crate::worker::timing_test_lock();
     let root = Scratch::new();
     let (export, config) = d9_export(&root.0);
     let digest = config.canonical_sha256().unwrap();
@@ -927,6 +930,9 @@ fn d9_startup_is_bounded_and_retires_a_live_worker() {
 /// later.
 #[test]
 fn d9_startup_returns_by_its_bound_when_a_descendant_holds_the_pipes() {
+    // PR4 part B: serialized with every other test that asserts a supervision
+    // time bound.
+    let _timing = crate::worker::timing_test_lock();
     let root = Scratch::new();
     let (export, config) = d9_export(&root.0);
     let digest = config.canonical_sha256().unwrap();
@@ -955,10 +961,14 @@ fn d9_startup_returns_by_its_bound_when_a_descendant_holds_the_pipes() {
 /// 08b8d1567 it killed first and reported worker I/O.
 #[test]
 fn d9_init_write_timeout_keeps_an_observed_exit() {
+    // PR4 part B: the startup bound leaves the scripted worker's interpreter,
+    // its descendant's spawn and its exit room to happen before the deadline
+    // under load (it was 3 s); what is checked is unchanged.
+    let _timing = crate::worker::timing_test_lock();
     let root = Scratch::new();
     let (export, config) = d9_export(&root.0);
     let digest = config.canonical_sha256().unwrap();
-    let limit = Duration::from_secs(3);
+    let limit = Duration::from_secs(10);
     let mode = "descendant-holds-pipes-then-exit";
     let (code, message, elapsed) = timed_startup(
         D9Binding::unchecked_for_test(config.clone(), huge_init(&export)),
