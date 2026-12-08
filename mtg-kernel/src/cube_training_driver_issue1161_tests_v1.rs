@@ -1523,3 +1523,38 @@ fn receipts_are_validated_in_sorted_name_order() {
         damaged("resumes/ holds an unexpected entry: _stray")
     );
 }
+
+/// Round 4 item 4: on `open_from_initial_checkpoint`, a stored initial
+/// checkpoint whose own state digest is wrong is store damage, like every
+/// other stored checkpoint, and nothing is written.
+#[test]
+fn a_stored_initial_checkpoint_that_fails_validation_is_damage() {
+    let scratch = Scratch::new("initial-damage");
+    let d8 = |root: &Path| config(root, 1, HostLossPolicy::AbandonTouchedBatch);
+    let reference = scratch.join("reference");
+    drop(TrainingDriver::open(d8(&reference), rows(), 1234).unwrap());
+    let source: Checkpoint = read_json(&reference.join("initial/checkpoint.json")).unwrap();
+    let root = scratch.join("b1");
+    let open = || {
+        TrainingDriver::open_from_initial_checkpoint(
+            d8(&root),
+            rows(),
+            &source,
+            &source.state_sha256,
+        )
+    };
+    drop(open().unwrap());
+    let path = root.join("initial/checkpoint.json");
+    let mut stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    stored["state_sha256"] = Value::from("00".repeat(32));
+    let mut bytes = serde_json::to_vec_pretty(&stored).unwrap();
+    bytes.push(b'\n');
+    fs::write(&path, bytes).unwrap();
+    let before = tree(&root);
+    let error = open().err().expect("the open is refused");
+    assert!(
+        matches!(&error, TrainingDriverError::Damaged(message) if message.contains("state digest")),
+        "{error:?}"
+    );
+    assert_eq!(tree(&root), before);
+}

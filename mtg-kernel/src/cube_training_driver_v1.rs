@@ -3690,7 +3690,9 @@ impl TrainingDriver {
                     expected_initial.refresh_pin()?;
                 }
                 let stored_initial: Checkpoint = read_json(&initial_path)?;
-                stored_initial.validate()?;
+                // #1161 round 4 item 4: a stored checkpoint that fails
+                // validation is store damage, as on every other path.
+                stored_initial.validate().map_err(as_damage)?;
                 if stored_initial.state_sha256 != expected_initial.state_sha256 {
                     return Err(damaged(
                         "stored initial checkpoint differs from expected canonical checkpoint 0",
