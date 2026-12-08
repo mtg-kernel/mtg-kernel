@@ -1785,83 +1785,65 @@ fn unlinked_entry(root: &Path, path: &Path) -> Result<Option<fs::Metadata>, Trai
     Ok(Some(metadata))
 }
 
-/// `O_NOFOLLOW` for the Unix targets whose value is known (the Linux uapi and
-/// BSD headers); elsewhere 0, no flag, and the link checks around the open
-/// still refuse.
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "x86_64",
-        target_arch = "x86",
-        target_arch = "riscv64",
-        target_arch = "s390x",
-        target_arch = "loongarch64"
-    )
-))]
-const O_NOFOLLOW: i32 = 0o400000;
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )
-))]
-const O_NOFOLLOW: i32 = 0o100000;
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-const O_NOFOLLOW: i32 = 0x100;
-#[cfg(all(
-    unix,
-    not(any(
-        all(
-            target_os = "linux",
-            any(
-                target_arch = "x86_64",
-                target_arch = "x86",
-                target_arch = "riscv64",
-                target_arch = "s390x",
-                target_arch = "loongarch64",
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "powerpc",
-                target_arch = "powerpc64"
-            )
-        ),
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))
-))]
-const O_NOFOLLOW: i32 = 0;
+/// #1161 round 6 item 1: the verified `O_NOFOLLOW` value of a Unix target, by
+/// its `target_os` and `target_arch` (as `std::env::consts` names them), from
+/// the Linux uapi and BSD headers. Any other target has none.
+#[cfg(any(unix, test))]
+fn unix_no_follow_flag(os: &str, arch: &str) -> Option<i32> {
+    match (os, arch) {
+        ("linux", "x86_64" | "x86" | "riscv64" | "s390x" | "loongarch64") => Some(0o400000),
+        ("linux", "aarch64" | "arm" | "powerpc" | "powerpc64") => Some(0o100000),
+        ("macos" | "ios" | "freebsd" | "netbsd" | "openbsd" | "dragonfly", _) => Some(0x100),
+        _ => None,
+    }
+}
 
-/// #1161 round 5 item 2: an open that never follows a link at the final
-/// name. On Unix `O_NOFOLLOW` refuses one. On Windows the reparse point
-/// itself is opened (`FILE_FLAG_OPEN_REPARSE_POINT`), never its target, and
-/// the caller refuses it by the handle's metadata.
-fn open_no_follow(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    options
+/// #1161 round 6 item 1: a target with no verified way to open the run lock
+/// without following a link fails closed, before any open.
+#[cfg(any(not(windows), test))]
+fn unsupported_no_follow(os: &str, arch: &str) -> TrainingDriverError {
+    invalid(format!(
+        "unsupported target {os}/{arch}: no verified way to open the run lock without following a link"
+    ))
+}
+
+/// The verified `O_NOFOLLOW` of a Unix target, or the unsupported-target error.
+#[cfg(any(unix, test))]
+fn verified_no_follow_flag(os: &str, arch: &str) -> Result<i32, TrainingDriverError> {
+    unix_no_follow_flag(os, arch).ok_or_else(|| unsupported_no_follow(os, arch))
+}
+
+/// #1161 round 5 item 2, round 6 item 1: sets up an open that never follows a
+/// link at the final name, or refuses before any open. On Unix the target's
+/// verified `O_NOFOLLOW` refuses a link, and a target without one is refused.
+#[cfg(unix)]
+fn open_no_follow(options: &mut fs::OpenOptions) -> Result<(), TrainingDriverError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.custom_flags(verified_no_follow_flag(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )?);
+    Ok(())
+}
+
+/// #1161 round 5 item 2: on Windows the reparse point itself is opened
+/// (`FILE_FLAG_OPEN_REPARSE_POINT`), never its target, and the caller refuses
+/// it by the handle's metadata.
+#[cfg(windows)]
+fn open_no_follow(options: &mut fs::OpenOptions) -> Result<(), TrainingDriverError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    Ok(())
+}
+
+/// #1161 round 6 item 1: any other target has no verified way, and refuses.
+#[cfg(not(any(unix, windows)))]
+fn open_no_follow(_options: &mut fs::OpenOptions) -> Result<(), TrainingDriverError> {
+    Err(unsupported_no_follow(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    ))
 }
 
 /// Whether `metadata` (not followed) is a link: a symlink, or on Windows any
@@ -5714,5 +5696,54 @@ mod refinement7_tests {
         ));
         unlink_directory(&root.join("stops"));
         fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// #1161 round 6: unit tests of what the round adds. They live here, not in
+/// the issue's test file, so that file still builds against the previous head
+/// for its witness run.
+#[cfg(test)]
+mod issue1161_round6_tests {
+    use super::*;
+
+    /// Round 6 item 1: only the verified Unix targets get an `O_NOFOLLOW`;
+    /// any other target is refused with the unsupported-target error, never
+    /// opened without the flag.
+    #[test]
+    fn unsupported_unix_targets_fail_closed() {
+        for arch in ["x86_64", "x86", "riscv64", "s390x", "loongarch64"] {
+            assert_eq!(
+                verified_no_follow_flag("linux", arch),
+                Ok(0o400000),
+                "{arch}"
+            );
+        }
+        for arch in ["aarch64", "arm", "powerpc", "powerpc64"] {
+            assert_eq!(
+                verified_no_follow_flag("linux", arch),
+                Ok(0o100000),
+                "{arch}"
+            );
+        }
+        for os in ["macos", "ios", "freebsd", "netbsd", "openbsd", "dragonfly"] {
+            assert_eq!(verified_no_follow_flag(os, "aarch64"), Ok(0x100), "{os}");
+        }
+        for (os, arch) in [
+            ("linux", "mips64"),
+            ("linux", "sparc64"),
+            ("linux", "m68k"),
+            ("android", "aarch64"),
+            ("solaris", "x86_64"),
+            ("illumos", "x86_64"),
+            ("aix", "powerpc64"),
+        ] {
+            assert!(
+                matches!(
+                    verified_no_follow_flag(os, arch),
+                    Err(TrainingDriverError::Invalid(message)) if message.contains("unsupported target")
+                ),
+                "{os}/{arch}"
+            );
+        }
     }
 }

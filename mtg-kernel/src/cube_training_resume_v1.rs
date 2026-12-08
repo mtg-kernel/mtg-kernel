@@ -34,7 +34,8 @@ impl RunLock {
         unlinked_entry(root, &path)?;
         let mut options = OpenOptions::new();
         options.read(true).write(true);
-        open_no_follow(&mut options);
+        // #1161 round 6 item 1: an unsupported target refuses here, before any open.
+        open_no_follow(&mut options)?;
         let file = match options.open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => {
