@@ -269,6 +269,23 @@ class LagEndpointReplay(unittest.TestCase):
         self.assertIn(rec[5]['checkpoint']['path'], keep)
         self.assertNotIn(rec[4]['checkpoint']['path'], keep)
 
+    def test_an_old_format_plan_refuses_on_a_lag_chain(self):
+        """A plan document without the arm record (written before it) counts as made under a plain arm: apply
+        refuses it on this lag-arm chain before the log or any file."""
+        rec = {r['boundary']: r for r in self.info()['records']}
+        seven = Path(rec[7]['checkpoint']['path'])  # 8's predecessor, kept
+        self.assertTrue(seven.exists())
+        old = {'schema': 'w5-retention-plan/v1', 'chain': 'c1', 'arm': 'C', 'checkpoints': [
+            {'boundary': 7, 'path': seven.as_posix(), 'sha256': rec[7]['checkpoint']['sha256'], 'bytes': 1}],
+            'trajectories': []}
+        log = self.node.t / 'old-plan.jsonl'
+        before = self.tree()
+        with self.assertRaisesRegex(SystemExit, 'applies only to a plain chain'):
+            retention.apply(old, log)
+        self.assertEqual(self.tree(), before)
+        self.assertFalse(log.exists())
+        self.assertTrue(seven.exists())
+
     def test_a_kept_lag_endpoint_is_selected_as_before(self):
         info = self.info()
         sel = chains.select_endpoint(self.plan, self.path, info, 8, {'headroom': 10**12})

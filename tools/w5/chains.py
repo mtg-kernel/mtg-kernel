@@ -3852,6 +3852,8 @@ def replay_chain_ok(rdir):
         doc = read(bound)
         require(Path(doc['path']).as_posix() == man_path.as_posix() and man_path.exists()
                 and sha(man_path) == doc['sha256'], f'{rdir}: the chain changed since this replay was staged')
+    # With or without CHAIN.json only a plain arm runs; a folder under no chain manifest has no arm (plain, as
+    # main runs it).
     status = retention.manifest_arm_lag(man_path) if man_path.exists() else retention.LAG_PLAIN
     if status != retention.LAG_PLAIN:
         raise SystemExit(f'{retention.LAG_REPLAY_REFUSED} (the staged replay {rdir.name})')
