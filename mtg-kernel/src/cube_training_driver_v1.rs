@@ -1874,12 +1874,39 @@ fn ledger_path_for_kind(
     Ok(None)
 }
 
+/// The writer's name for ledger record `index`.
+fn stop_record_name(index: usize) -> String {
+    format!("stop-{index:04}.json")
+}
+
+/// #1161 round 3 finding 2: the name a new ledger record gets. It is the
+/// first index, from the record count plus the records already planned, whose
+/// name no directory entry holds (by link metadata) and no planned record
+/// takes. A ledger without gaps gets the count, as before; a gap such as only
+/// `stop-0001.json`, held by another stop, never makes a new stop target an
+/// occupied name.
+fn new_ledger_path(root: &Path, planned: &[PathBuf]) -> Result<PathBuf, TrainingDriverError> {
+    let mut index = stop_paths(root)?.len() + planned.len();
+    loop {
+        let path = stop_directory(root).join(stop_record_name(index));
+        let occupied = match fs::symlink_metadata(&path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if !occupied && !planned.contains(&path) {
+            return Ok(path);
+        }
+        index += 1;
+    }
+}
+
 fn ledger_stop(root: &Path, stop: &StopRecord) -> Result<PathBuf, TrainingDriverError> {
     // Publication makes stops/ (new or not) durable in the run root.
     let path = if let Some(path) = ledger_path_for_kind(root, stop)? {
         path
     } else {
-        stop_directory(root).join(format!("stop-{:04}.json", stop_paths(root)?.len()))
+        new_ledger_path(root, &[])?
     };
     let bytes = json_bytes(stop)?;
     publish_bytes(root, &path, &bytes)?;
@@ -1977,7 +2004,7 @@ fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), Trai
         }
         path
     } else {
-        let path = stop_directory(root).join(format!("stop-{:04}.json", paths.len()));
+        let path = new_ledger_path(root, &[])?;
         publish_bytes(root, &path, &bytes)?;
         path
     };
@@ -2489,7 +2516,7 @@ impl PlannedStore {
         let updates = root.join("updates");
         let sampled = run_samples_pilot_path(&root)?;
         let mut handled = std::collections::BTreeSet::new();
-        let mut new_ledger = 0;
+        let mut new_ledger = Vec::new();
         for directory in update_directories(&pending)? {
             let name = directory
                 .file_name()
@@ -2553,7 +2580,7 @@ impl PlannedStore {
         &mut self,
         directory: &Path,
         update: u64,
-        new_ledger: &mut usize,
+        new_ledger: &mut Vec<(PathBuf, StopRecord)>,
     ) -> Result<(), TrainingDriverError> {
         let root = self.root.clone();
         let source = self.resolve(directory);
@@ -2590,10 +2617,18 @@ impl PlannedStore {
                 });
             }
         }
-        // The stop's ledger copy, as `published_stop` writes it.
+        // The stop's ledger copy, as `published_stop` writes it, resolved
+        // against the ledger on disk and the copies already planned.
         if let Some((record, bytes, digest)) = staged_stop_copy(&source, update)? {
             let paths = stop_paths(&root)?;
-            let mut target = ledger_path_for_kind(&root, &record)?;
+            let mut target = ledger_path_for_kind(&root, &record)?.or_else(|| {
+                new_ledger
+                    .iter()
+                    .find(|(_, planned)| {
+                        planned.batch_index == record.batch_index && planned.kind == record.kind
+                    })
+                    .map(|(path, _)| path.clone())
+            });
             if target.is_none() {
                 for path in &paths {
                     if self.planned.contains_key(path) {
@@ -2614,9 +2649,14 @@ impl PlannedStore {
             let (path, replace) = match target {
                 Some(path) => (path, true),
                 None => {
-                    let path = stop_directory(&root)
-                        .join(format!("stop-{:04}.json", paths.len() + *new_ledger));
-                    *new_ledger += 1;
+                    let planned: Vec<PathBuf> =
+                        new_ledger.iter().map(|(path, _)| path.clone()).collect();
+                    let path = new_ledger_path(&root, &planned)?;
+                    new_ledger.push((path.clone(), record.clone()));
+                    // A new copy is immutable: its name must be free.
+                    if !matches!(self.immutable(&path, &bytes)?, Destination::Free) {
+                        return Err(damaged("a new stop ledger name is already taken"));
+                    }
                     (path, false)
                 }
             };

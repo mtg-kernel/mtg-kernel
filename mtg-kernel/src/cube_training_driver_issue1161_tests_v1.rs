@@ -1266,3 +1266,32 @@ fn an_occupied_or_linked_destination_is_refused_before_the_receipt() {
             .expect("the same entry resumes once league/ is a directory again"),
     );
 }
+
+/// Round 3 finding 2: a new ledger name is resolved against the records on
+/// disk and the planned copies. With only `stop-0001.json` in the ledger, for
+/// another stop, D8's roll-forward of a committed stop (residual 1) takes the
+/// free `stop-0002.json` and refuses as before, instead of refusing on the
+/// occupied name after the batch was renamed.
+#[test]
+fn a_new_stop_never_targets_an_occupied_ledger_name() {
+    let scratch = Scratch::new("ledger-gap");
+    let root = scratch.join("b1");
+    let d8 = |root: &Path| config(root, 2, HostLossPolicy::AbandonTouchedBatch);
+    drop(publish(d8(&root), &natural(), 2));
+    let batch = root.join("pending/update-0001");
+    fs::create_dir_all(root.join("pending")).unwrap();
+    fs::rename(root.join("updates/update-0001"), &batch).unwrap();
+    let stop = json_bytes(&tripwire_stop(1)).unwrap();
+    commit_file(&batch, "stop.json", &stop);
+    fs::write(root.join(MARKER), b"null\n").unwrap();
+    fs::create_dir_all(root.join("stops")).unwrap();
+    let other = json_bytes(&tripwire_stop(7)).unwrap();
+    fs::write(root.join("stops/stop-0001.json"), &other).unwrap();
+    assert_eq!(
+        TrainingDriver::open(d8(&root), rows(), 1234).err(),
+        Some(TrainingDriverError::StoppedWithoutResolution)
+    );
+    assert_eq!(fs::read(root.join("stops/stop-0001.json")).unwrap(), other);
+    assert_eq!(fs::read(root.join("stops/stop-0002.json")).unwrap(), stop);
+    assert!(root.join("updates/update-0001/stop.json").is_file());
+}
