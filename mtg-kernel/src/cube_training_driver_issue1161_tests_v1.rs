@@ -1295,3 +1295,30 @@ fn a_new_stop_never_targets_an_occupied_ledger_name() {
     assert_eq!(fs::read(root.join("stops/stop-0002.json")).unwrap(), stop);
     assert!(root.join("updates/update-0001/stop.json").is_file());
 }
+
+/// Round 3 finding 3: durable receipts are validated under the lock on every
+/// branch. After a resume and a clean close, a truncated receipt refuses a
+/// clean open, and an unneeded proof, before any repair or marker write.
+#[test]
+fn receipts_are_validated_on_every_open_branch() {
+    let scratch = Scratch::new("receipt-branches");
+    let (root, proof) = interrupted_store(&scratch, "b1");
+    drop(publish(with_proof(l3(&root, 2), &proof), &natural(), 2));
+    assert!(
+        !root.join(MARKER).exists(),
+        "a clean close removes the marker"
+    );
+    let receipt = root.join(format!("resumes/entry-{:020}.json", proof.entry_seq));
+    let bytes = fs::read(&receipt).unwrap();
+    fs::write(&receipt, &bytes[..bytes.len() / 2]).unwrap();
+    let error = refused(&root, l3(&root, 2));
+    assert!(
+        matches!(error, TrainingDriverError::Damaged(_)),
+        "{error:?}"
+    );
+    let error = refused(&root, with_proof(l3(&root, 2), &proof));
+    assert!(
+        matches!(error, TrainingDriverError::Damaged(_)),
+        "{error:?}"
+    );
+}

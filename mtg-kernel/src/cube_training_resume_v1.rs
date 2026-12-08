@@ -153,6 +153,11 @@ pub(super) fn check_resume(
 ) -> Result<Option<ResumeReceipt>, TrainingDriverError> {
     let root = &config.root;
     let marker = root.join(RUNNER_MARKER);
+    // #1161 round 3 finding 3: every durable receipt is read and validated
+    // under the lock on every branch, the clean open and the unneeded proof
+    // included, before any repair, record or marker write; the proof path
+    // reuses them below.
+    let receipts = durable_receipts(root)?;
     let stops = stop_paths(root)?;
     // D11.6 item 4: L3 never replays past a stop, and (#1161 finding 1) never
     // repairs one either: every L3 stop is refused before any recovery, ledger
@@ -330,10 +335,8 @@ pub(super) fn check_resume(
     // #1161 finding 2: open plans recovery against its destinations, after
     // this check and before the receipt is published or any pending state is
     // deleted (`PlannedStore`).
-    // #1161 finding 3 (round 2): every durable receipt is read and validated
-    // before the already-used decision, so a damaged one is damage, never a
-    // used entry.
-    let receipts = durable_receipts(root)?;
+    // #1161 finding 3 (round 2): the receipts validated above decide whether
+    // the entry was used, so a damaged one is damage, never a used entry.
     if receipts
         .iter()
         .any(|receipt| receipt.entry_seq == proof.entry_seq)
