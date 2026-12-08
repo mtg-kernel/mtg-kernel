@@ -49381,6 +49381,10 @@ mod tests {
                 Decision::ChooseEffectTargets {
                     can_finish: true, ..
                 } => Action::FinishEffectSelection,
+                // The owner orders milled cards into the graveyard.
+                Decision::ChooseEffectTargets { legal_targets, .. } => {
+                    Action::ChooseEffectTarget(legal_targets[0])
+                }
                 Decision::ChooseEffectBoolean { .. } => Action::ChooseEffectBoolean(false),
                 other => panic!(
                     "{label}: {other:?}\nstack: {:#?}",
