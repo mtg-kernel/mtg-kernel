@@ -50041,7 +50041,8 @@ mod tests {
                 edit(rest);
                 state
             };
-            let cases: [(&str, &dyn Fn(&mut Vec<StackItemId>)); 3] = [
+            type EditV1<'a> = &'a dyn Fn(&mut Vec<StackItemId>);
+            let cases: [(&str, EditV1); 3] = [
                 ("the middle copy skipped", &|rest| {
                     rest.remove(0);
                 }),
