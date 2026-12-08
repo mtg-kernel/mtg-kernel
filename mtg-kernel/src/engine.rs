@@ -5914,13 +5914,16 @@ pub(crate) fn authenticate_resolved_permanent_copy(
 }
 
 /// The parts of [`authenticate_resolved_permanent_copy`] that read no cast
-/// receipt, for a recorded copy outside the stack whose physical parent the
-/// history shows cast with no receipt naming it (#1134). Only a copy of a
-/// permanent spell leaves the stack other than by ceasing, and it is a token
-/// (707.10f). It names a stack incarnation its parent has reached. Its first
-/// move is its entry from the stack to the battlefield, after its creation
-/// record, and as a token it never enters the battlefield again (704.5d,
-/// 111.8).
+/// receipt and no printing (#1134). They run for a recorded copy outside the
+/// stack whose physical parent the history shows cast with no receipt naming
+/// it, and for a phased-out token or one with a recorded copy effect, whose
+/// printing exceptions stand. Only a copy of a permanent spell leaves the
+/// stack other than by ceasing, and it is a token (707.10f). It names a
+/// stack incarnation its parent has reached, still on the stack if that is
+/// the parent's current incarnation. Its first move is its entry from the
+/// stack to the battlefield, after its creation record, and as a token it
+/// never enters the battlefield again (704.5d, 111.8). Phasing moves no
+/// object through a zone change record.
 fn validate_receipt_free_resolved_copy_v1(
     state: &GameState,
     object: ObjectId,
@@ -5940,11 +5943,14 @@ fn validate_receipt_free_resolved_copy_v1(
     {
         return Err(invalid());
     }
-    if state
-        .objects
-        .try_get(origin.parent)
-        .is_none_or(|parent| origin.parent_stack_zone_change_count > parent.zone_change_count)
-    {
+    // The parent reached the stack incarnation the copy names, and if that
+    // is still its incarnation, it is still on the stack (as
+    // `spell_copy_origin_chain` requires of a physical parent).
+    if state.objects.try_get(origin.parent).is_none_or(|parent| {
+        parent.zone_change_count < origin.parent_stack_zone_change_count
+            || (parent.zone_change_count == origin.parent_stack_zone_change_count
+                && parent.zone != Zone::Stack)
+    }) {
         return Err("spell copy names a parent incarnation its parent never reached".into());
     }
     let mut changes = state
@@ -7924,7 +7930,9 @@ fn check_restored_cast_receipts_v1(state: &GameState) -> Result<(), (ObjectId, S
                 ) || (source.card_def == origin.parent_card_def
                     && crate::eternal_e5a_v1::phasing::phased_out(state, object))) =>
             {
-                Ok(())
+                // Their printing exceptions stand, and the checks that read
+                // no receipt still apply (#1134, review of 604ec507c).
+                validate_receipt_free_resolved_copy_v1(state, object, source, origin, created_at)
             }
             None => match spell_copy_parent_cast_v1(state, origin) {
                 Ok(None) if parent_cast_without_receipt_v1(state, object, origin, created_at) => {
@@ -53070,6 +53078,103 @@ mod tests {
                 "{outcomes:#?}\n{outcome}"
             );
         }
+    }
+
+    /// Replaces the cast receipt of `spell` with an infoset template, as an
+    /// export does.
+    #[cfg(feature = "eternal-fixtures")]
+    fn template_cast_receipt_v1(state: &mut GameState, spell: ObjectId) {
+        let (at, mut receipt) = state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .find_map(|(at, event)| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == spell => {
+                    Some((at, *receipt))
+                }
+                _ => None,
+            })
+            .unwrap();
+        receipt.spell = push_history_template(state, receipt.owner);
+        receipt.origin_zone_change_count = 0;
+        receipt.stack_zone_change_count = 0;
+        state.engine.event_history[at] = CommittedEvent::PublishedCastIdentityV1 { receipt };
+    }
+
+    /// The token copy's entry record rewritten as an entry from the hand.
+    #[cfg(feature = "eternal-fixtures")]
+    fn token_entered_from_hand_v1(state: &mut GameState, token: ObjectId) {
+        let entry_at = (0..state.engine.event_history.len())
+            .find(|&at| {
+                matches!(state.engine.event_history.get(at),
+                    Some(CommittedEvent::ZoneChange { object, from: Zone::Stack, to: Zone::Battlefield, .. })
+                        if *object == token)
+            })
+            .expect("the token entered from the stack");
+        let CommittedEvent::ZoneChange { from, .. } = &mut state.engine.event_history[entry_at]
+        else {
+            unreachable!();
+        };
+        *from = Zone::Hand;
+    }
+
+    /// Review of PR #1165, finding 4 (#1134). A phased-out token, or one with
+    /// a recorded copy effect, keeps its printing exceptions but not an
+    /// exemption from the checks that read no receipt: the phased-out Aegis
+    /// Sage token whose entry is rewritten as an entry from the hand is
+    /// refused, with its parent's receipt in place and templated alike. And a
+    /// copy naming its parent's current incarnation needs that parent on the
+    /// stack: a resolved Sage token naming its parent's battlefield
+    /// incarnation is refused.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn resolved_copy_receipt_free_checks_cover_phased_and_copied_tokens_and_equal_generations() {
+        let (mut phased, token) = sage_token_equipped_with_aegis("Llanowar Elves");
+        phase_out_with_talon_gates(&mut phased, token);
+        let parent = phased.objects.get(token).spell_copy_origin.unwrap().parent;
+        let mut templated = phased.clone();
+        template_cast_receipt_v1(&mut templated, parent);
+        for (case, genuine) in [("receipt", phased), ("templated receipt", templated)] {
+            assert!(
+                validate_restored_cast_receipts_v1(&mut serde_round_trip(&genuine)).is_ok(),
+                "{case}"
+            );
+            let mut altered = genuine.clone();
+            token_entered_from_hand_v1(&mut altered, token);
+            assert_eq!(
+                validate_restored_cast_receipts_v1(&mut serde_round_trip(&altered)),
+                Err((
+                    token,
+                    "spell copy did not enter the battlefield from the stack".to_string()
+                )),
+                "{case}"
+            );
+        }
+
+        let mut state = ready_game_in_main1(0);
+        let (_, sage, token) = fence_sage_and_token(&mut state);
+        template_cast_receipt_v1(&mut state, sage);
+        assert!(validate_restored_cast_receipts_v1(&mut serde_round_trip(&state)).is_ok());
+        let (created_at, _, _) = spell_copy_creation_v1(&state, token).unwrap().unwrap();
+        let generation = state.objects.get(sage).zone_change_count;
+        assert_eq!(state.objects.get(sage).zone, Zone::Battlefield);
+        let mut origin = state.objects.get(token).spell_copy_origin.unwrap();
+        origin.parent_stack_zone_change_count = generation;
+        state.objects.get_mut(token).spell_copy_origin = Some(origin);
+        let CommittedEvent::SpellCopyCreatedV1 {
+            origin: recorded, ..
+        } = &mut state.engine.event_history[created_at]
+        else {
+            unreachable!();
+        };
+        *recorded = origin;
+        assert_eq!(
+            validate_restored_cast_receipts_v1(&mut serde_round_trip(&state)),
+            Err((
+                token,
+                "spell copy names a parent incarnation its parent never reached".to_string()
+            ))
+        );
     }
 
     fn push_history_template(state: &mut GameState, owner: PlayerId) -> ObjectId {
