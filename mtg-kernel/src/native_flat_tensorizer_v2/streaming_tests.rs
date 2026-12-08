@@ -26,6 +26,7 @@ fn streamed_observation_categories_match_all_frozen_fixture_bytes() {
         let projection = build_object_projection_v2(&owned.objects).unwrap();
         let mut bytes = Vec::new();
         write_canonical_observation_v2(owned.view(), &projection, &mut bytes).unwrap();
+        emit_canonical_observation_v2(owned.view(), &projection, &mut ValidateStateV2).unwrap();
         assert_eq!(
             bytes,
             case.canonical_observation_json.as_bytes(),
@@ -223,6 +224,14 @@ fn streamed_extensions_preserve_errors_before_common_observation_errors() {
         streaming_v3::write_extensions_v4(v4, &mut Vec::new()),
         canonical_extensions_v4(v4).map(|_| ())
     );
+    assert_eq!(
+        streaming_v3::write_extensions_v3(v3, &mut ValidateStateV2),
+        Err(expected)
+    );
+    assert_eq!(
+        streaming_v3::write_extensions_v4(v4, &mut ValidateStateV2),
+        canonical_extensions_v4(v4).map(|_| ())
+    );
     let projection = ObjectProjectionV2 {
         raw_to_node: vec![Some(0)],
         node_to_raw: vec![0],
@@ -231,6 +240,10 @@ fn streamed_extensions_preserve_errors_before_common_observation_errors() {
         write_canonical_observation_v2(common, &projection, &mut Vec::new()),
         Err(NativeFlatTensorErrorV2::ObjectOrder),
         "the malformed common observation must have a distinct error"
+    );
+    assert_eq!(
+        emit_canonical_observation_v2(common, &projection, &mut ValidateStateV2),
+        Err(NativeFlatTensorErrorV2::ObjectOrder)
     );
     let mut output = Vec::new();
     let mut base = b"unwritten".to_vec();
