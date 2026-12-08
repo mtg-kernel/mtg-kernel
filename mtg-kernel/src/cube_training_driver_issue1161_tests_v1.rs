@@ -1379,3 +1379,66 @@ fn a_failed_pod_diagnostic_never_changes_the_batch_outcome() {
     assert!(!root.join("stops").exists());
     assert!(files_containing(&root.join("updates"), &local).is_empty());
 }
+
+/// A `stop-<not UTF-8>.json` name: invalid UTF-8 on Unix, an unpaired
+/// surrogate on Windows.
+fn non_utf8_stop_name() -> std::ffi::OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(b"stop-\xff.json").to_owned()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let mut wide: Vec<u16> = "stop-".encode_utf16().collect();
+        wide.push(0xD800);
+        wide.extend(".json".encode_utf16());
+        std::ffi::OsString::from_wide(&wide)
+    }
+}
+
+/// Round 3 finding 6: in v3 a stop record's name must be exactly the
+/// writer's, so `stop-00000.json` is damage; a D8 ledger keeps its earlier
+/// listing exactly, skipping a name that is not UTF-8 instead of rebuilding a
+/// path from it, so an otherwise good reopen still opens.
+#[test]
+fn stop_names_round_trip_in_v3_and_d8_keeps_its_listing() {
+    let scratch = Scratch::new("stop-names");
+    let root = scratch.join("v3");
+    let make = || v3(config(&root, 1, HostLossPolicy::AbandonTouchedBatch));
+    let mut driver = TrainingDriver::open(make(), rows(), 1234).unwrap();
+    fs::create_dir(root.join("watchdog")).unwrap();
+    fs::write(root.join("watchdog/update-0000.json"), b"conflicting").unwrap();
+    driver
+        .run_next_update(&pool(), &Provider(Arc::new(WatchdogOnce::default())))
+        .unwrap_err();
+    drop(driver);
+    let record = fs::read(root.join("stops/stop-0000.json")).unwrap();
+    fs::write(root.join("stops/stop-00000.json"), &record).unwrap();
+    let error = refused(&root, make());
+    assert!(
+        matches!(error, TrainingDriverError::Damaged(_)),
+        "{error:?}"
+    );
+
+    let root = scratch.join("d8");
+    drop(publish(
+        config(&root, 2, HostLossPolicy::AbandonTouchedBatch),
+        &natural(),
+        1,
+    ));
+    fs::create_dir(root.join("stops")).unwrap();
+    let stray = root.join("stops").join(non_utf8_stop_name());
+    fs::write(&stray, b"{}").unwrap();
+    assert!(stop_paths(&root).unwrap().is_empty());
+    drop(
+        TrainingDriver::open(
+            config(&root, 2, HostLossPolicy::AbandonTouchedBatch),
+            rows(),
+            1234,
+        )
+        .expect("D8 skips a name that is not UTF-8, as before"),
+    );
+    assert!(stray.exists());
+}

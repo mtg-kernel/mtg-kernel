@@ -1720,11 +1720,15 @@ fn stop_directory(root: &Path) -> PathBuf {
     root.join("stops")
 }
 
-/// `stop-NNNN.json` (at least four digits), as the ledger names its records.
+/// A ledger record name exactly as the writer formats it (#1161 round 3
+/// finding 6): the index it parses as must format back to the same name, so
+/// `stop-00000.json` is not a record name.
 fn is_stop_record_name(name: &str) -> bool {
     name.strip_prefix("stop-")
         .and_then(|rest| rest.strip_suffix(".json"))
-        .is_some_and(|digits| digits.len() >= 4 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|digits| digits.parse::<usize>().ok())
+        .is_some_and(|index| stop_record_name(index) == name)
 }
 
 /// The record a `stop-NNNN.<suffix>` name belongs to, if it is well formed.
@@ -1747,50 +1751,68 @@ fn saved_records_are_v3(root: &Path) -> Result<bool, TrainingDriverError> {
 /// and the launcher. It returns the ledger's stop records, sorted.
 ///
 /// A v3 run's ledger (by the record version its own run.json saves) may hold
-/// only `stop-NNNN.json`, `stop-NNNN.resolution.json`, `stop-NNNN.error.txt`
-/// beside its existing record, and the publisher's staging debris for a record
-/// or a sidecar (`.<name>.tmp-<pid>-<seq>`, `.replace-<pid>-<seq>`). Anything
-/// else, an orphan or misnamed sidecar included, is damage. A missing sidecar
-/// is fine. A D8 (v2) ledger keeps its filter: every `stop-*.json` that is not
-/// a resolution, and nothing else is looked at.
+/// only `stop-NNNN.json` exactly as the writer formats it,
+/// `stop-NNNN.resolution.json`, `stop-NNNN.error.txt` beside its existing
+/// record, and the publisher's staging debris for a record or a sidecar
+/// (`.<name>.tmp-<pid>-<seq>`, `.replace-<pid>-<seq>`). Anything else, an
+/// orphan or misnamed sidecar or a name that is not UTF-8 included, is damage.
+/// A missing sidecar is fine. A D8 (v2) ledger keeps its earlier listing
+/// exactly: every UTF-8 `stop-*.json` that is not a resolution, by its own
+/// directory-entry path, and nothing else is looked at.
 pub fn stop_paths(root: &Path) -> Result<Vec<PathBuf>, TrainingDriverError> {
     let directory = stop_directory(root);
     if !store_directory(&directory)? {
         return Ok(Vec::new());
     }
     let strict = saved_records_are_v3(root)?;
-    let mut names = Vec::new();
+    let mut entries = Vec::new();
     for entry in fs::read_dir(&directory)? {
-        names.push(entry?.file_name().to_string_lossy().into_owned());
+        entries.push(entry?.path());
+    }
+    if !strict {
+        // D8 (residual 3): exactly the earlier listing. Each entry keeps its
+        // own path; a name that is not UTF-8 is skipped, never rebuilt.
+        let mut paths: Vec<PathBuf> = entries
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("stop-")
+                            && name.ends_with(".json")
+                            && !name.ends_with(".resolution.json")
+                    })
+            })
+            .collect();
+        paths.sort();
+        return Ok(paths);
+    }
+    let mut names = Vec::new();
+    for path in &entries {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| damaged("stops/ holds a name that is not UTF-8"))?;
+        names.push(name.to_owned());
     }
     names.sort();
     let records: Vec<&str> = names
         .iter()
         .map(String::as_str)
-        .filter(|name| {
-            if strict {
-                is_stop_record_name(name)
-            } else {
-                name.starts_with("stop-")
-                    && name.ends_with(".json")
-                    && !name.ends_with(".resolution.json")
-            }
-        })
+        .filter(|name| is_stop_record_name(name))
         .collect();
-    if strict {
-        for name in &names {
-            let staged = published_stage_target(name);
-            let accepted = is_stop_record_name(name)
-                || stop_record_of(name, ".resolution.json").is_some()
-                || stop_record_of(name, ".error.txt")
-                    .is_some_and(|record| records.contains(&record.as_str()))
-                || staged.is_some_and(|target| {
-                    is_stop_record_name(target) || stop_record_of(target, ".error.txt").is_some()
-                })
-                || is_replace_stage(name);
-            if !accepted {
-                return Err(damaged(format!("stops/ holds an unexpected entry: {name}")));
-            }
+    for name in &names {
+        let staged = published_stage_target(name);
+        let accepted = is_stop_record_name(name)
+            || stop_record_of(name, ".resolution.json").is_some()
+            || stop_record_of(name, ".error.txt")
+                .is_some_and(|record| records.contains(&record.as_str()))
+            || staged.is_some_and(|target| {
+                is_stop_record_name(target) || stop_record_of(target, ".error.txt").is_some()
+            })
+            || is_replace_stage(name);
+        if !accepted {
+            return Err(damaged(format!("stops/ holds an unexpected entry: {name}")));
         }
     }
     Ok(records
