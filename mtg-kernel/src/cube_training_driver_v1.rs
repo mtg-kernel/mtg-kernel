@@ -2369,6 +2369,15 @@ fn check_publication_parent(path: &Path) -> Result<(), TrainingDriverError> {
     Ok(())
 }
 
+/// A ledger record the plan writes, new or repaired (#1161 round 4 item 3).
+struct PlannedLedgerWrite {
+    path: PathBuf,
+    batch_index: u64,
+    kind: String,
+    /// A new name, not an existing record repaired or kept.
+    new: bool,
+}
+
 /// #1161 round 2, findings 1 and 2: the store as open will leave it, planned
 /// read-only before open's first write, on every entry point.
 ///
@@ -2388,6 +2397,8 @@ struct PlannedStore {
     recovery: Vec<RecoveryStep>,
     /// Whether recovery writes a stop's ledger copy (a run that holds a stop).
     ledger_copies: bool,
+    /// Every ledger record the plan resolved a committed stop to, in order.
+    ledger_writes: Vec<PlannedLedgerWrite>,
     /// Open's own writes, in order: path, bytes, and whether it replaces.
     writes: Vec<(PathBuf, Vec<u8>, bool)>,
     /// The published batches after recovery: index, `updates/<name>`.
@@ -2403,6 +2414,7 @@ impl PlannedStore {
             planned: BTreeMap::new(),
             recovery: Vec::new(),
             ledger_copies: false,
+            ledger_writes: Vec::new(),
             writes: Vec::new(),
             published: Vec::new(),
         }
@@ -2541,7 +2553,6 @@ impl PlannedStore {
         let updates = root.join("updates");
         let sampled = run_samples_pilot_path(&root)?;
         let mut handled = std::collections::BTreeSet::new();
-        let mut new_ledger = Vec::new();
         for directory in update_directories(&pending)? {
             let name = directory
                 .file_name()
@@ -2571,7 +2582,7 @@ impl PlannedStore {
                     destination: destination.clone(),
                     rename,
                 });
-                self.plan_mirrors(&destination, update, &mut new_ledger)?;
+                self.plan_mirrors(&destination, update)?;
                 handled.insert(destination);
                 continue;
             }
@@ -2594,19 +2605,14 @@ impl PlannedStore {
                 continue;
             }
             let update = index_from_update_path(&directory)?;
-            self.plan_mirrors(&directory, update, &mut new_ledger)?;
+            self.plan_mirrors(&directory, update)?;
         }
         Ok(())
     }
 
     /// The mirrors and ledger copy of the published batch `directory`
     /// (its `updates/` path), planned as recovery restores them.
-    fn plan_mirrors(
-        &mut self,
-        directory: &Path,
-        update: u64,
-        new_ledger: &mut Vec<(PathBuf, StopRecord)>,
-    ) -> Result<(), TrainingDriverError> {
+    fn plan_mirrors(&mut self, directory: &Path, update: u64) -> Result<(), TrainingDriverError> {
         let root = self.root.clone();
         let source = self.resolve(directory);
         // The league mirror is immutable: absent, or exactly the staged snapshot.
@@ -2643,41 +2649,18 @@ impl PlannedStore {
             }
         }
         // The stop's ledger copy, as `published_stop` writes it, resolved
-        // against the ledger on disk and the copies already planned.
+        // against the copies already planned and the ledger on disk.
         if let Some((record, bytes, digest)) = staged_stop_copy(&source, update)? {
-            let paths = stop_paths(&root)?;
-            let mut target = ledger_path_for_kind(&root, &record)?.or_else(|| {
-                new_ledger
-                    .iter()
-                    .find(|(_, planned)| {
-                        planned.batch_index == record.batch_index && planned.kind == record.kind
-                    })
-                    .map(|(path, _)| path.clone())
-            });
-            if target.is_none() {
-                for path in &paths {
-                    if self.planned.contains_key(path) {
-                        continue;
-                    }
-                    match read_json::<StopRecord>(path) {
-                        Ok(_) => {}
-                        Err(TrainingDriverError::Io(message)) => {
-                            return Err(TrainingDriverError::Io(message));
-                        }
-                        Err(_) => {
-                            target = Some(path.clone());
-                            break;
-                        }
-                    }
-                }
-            }
-            let (path, replace) = match target {
+            let (path, replace) = match self.ledger_target(&record)? {
                 Some(path) => (path, true),
                 None => {
-                    let planned: Vec<PathBuf> =
-                        new_ledger.iter().map(|(path, _)| path.clone()).collect();
+                    let planned: Vec<PathBuf> = self
+                        .ledger_writes
+                        .iter()
+                        .filter(|write| write.new)
+                        .map(|write| write.path.clone())
+                        .collect();
                     let path = new_ledger_path(&root, &planned)?;
-                    new_ledger.push((path.clone(), record.clone()));
                     // A new copy is immutable: its name must be free.
                     if !matches!(self.immutable(&path, &bytes)?, Destination::Free) {
                         return Err(damaged("a new stop ledger name is already taken"));
@@ -2685,6 +2668,14 @@ impl PlannedStore {
                     (path, false)
                 }
             };
+            if !self.ledger_writes.iter().any(|write| write.path == path) {
+                self.ledger_writes.push(PlannedLedgerWrite {
+                    path: path.clone(),
+                    batch_index: record.batch_index,
+                    kind: record.kind.clone(),
+                    new: !replace,
+                });
+            }
             if self.read(&path)?.as_ref() != Some(&bytes) {
                 self.planned.insert(path.clone(), bytes.clone());
                 self.recovery.push(RecoveryStep::Write {
@@ -2697,6 +2688,41 @@ impl PlannedStore {
             }
         }
         Ok(())
+    }
+
+    /// #1161 round 4 item 3: the ledger record a committed stop's copy goes
+    /// to, by batch and stop kind: first every record the plan already
+    /// resolved a stop to (new or repaired), then each record on disk that no
+    /// planned write supersedes, then the first torn record on disk that no
+    /// planned write takes. None: a new record.
+    fn ledger_target(&self, record: &StopRecord) -> Result<Option<PathBuf>, TrainingDriverError> {
+        if let Some(write) = self
+            .ledger_writes
+            .iter()
+            .find(|write| write.batch_index == record.batch_index && write.kind == record.kind)
+        {
+            return Ok(Some(write.path.clone()));
+        }
+        let mut torn = None;
+        for path in stop_paths(&self.root)? {
+            if self.ledger_writes.iter().any(|write| write.path == path) {
+                continue;
+            }
+            // A torn record (parse error) can be repaired; a failed read is an error.
+            match read_json::<StopRecord>(&path) {
+                Ok(saved)
+                    if saved.batch_index == record.batch_index && saved.kind == record.kind =>
+                {
+                    return Ok(Some(path));
+                }
+                Ok(_) => {}
+                Err(TrainingDriverError::Io(message)) => return Err(TrainingDriverError::Io(message)),
+                Err(_) => {
+                    torn.get_or_insert(path);
+                }
+            }
+        }
+        Ok(torn)
     }
 
     /// The published batches after recovery, validated as

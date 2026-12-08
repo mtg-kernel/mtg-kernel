@@ -1558,3 +1558,35 @@ fn a_stored_initial_checkpoint_that_fails_validation_is_damage() {
     );
     assert_eq!(tree(&root), before);
 }
+
+/// Round 4 item 3: two D8 spellings of one batch (`update-0001` and
+/// `update-1`) stage the same committed stop, and the ledger holds a torn
+/// record. The first copy repairs the torn record; the second resolves to
+/// that planned repair by batch and stop kind, so the ledger keeps one record
+/// for the stop instead of gaining a duplicate.
+#[test]
+fn ledger_lookups_see_every_planned_ledger_write() {
+    let scratch = Scratch::new("ledger-resolution");
+    let root = scratch.join("b1");
+    let d8 = |root: &Path| config(root, 2, HostLossPolicy::AbandonTouchedBatch);
+    drop(publish(d8(&root), &natural(), 2));
+    let batch = root.join("pending/update-0001");
+    fs::create_dir_all(root.join("pending")).unwrap();
+    fs::rename(root.join("updates/update-0001"), &batch).unwrap();
+    let stop = json_bytes(&tripwire_stop(1)).unwrap();
+    commit_file(&batch, "stop.json", &stop);
+    copy_tree(&batch, &root.join("pending/update-1"));
+    fs::write(root.join(MARKER), b"null\n").unwrap();
+    fs::create_dir_all(root.join("stops")).unwrap();
+    fs::write(root.join("stops/stop-0000.json"), b"{").unwrap();
+    assert_eq!(
+        TrainingDriver::open(d8(&root), rows(), 1234).err(),
+        Some(TrainingDriverError::StoppedWithoutResolution)
+    );
+    let ledger: Vec<_> = fs::read_dir(root.join("stops"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(ledger, ["stop-0000.json"]);
+    assert_eq!(fs::read(root.join("stops/stop-0000.json")).unwrap(), stop);
+}
