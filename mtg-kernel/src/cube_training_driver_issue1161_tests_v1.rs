@@ -1590,3 +1590,124 @@ fn ledger_lookups_see_every_planned_ledger_write() {
     assert_eq!(ledger, ["stop-0000.json"]);
     assert_eq!(fs::read(root.join("stops/stop-0000.json")).unwrap(), stop);
 }
+
+/// A directory link at `link` whose target no longer exists.
+fn dangling_link(scratch: &Scratch, link: &Path, name: &str) {
+    let target = scratch.join(name);
+    fs::create_dir(&target).unwrap();
+    link_directory(link, &target);
+    fs::remove_dir(&target).unwrap();
+}
+
+/// The error names the link `name` (under the run root) as damage.
+fn assert_link(error: &TrainingDriverError, name: &str) {
+    assert!(
+        matches!(error, TrainingDriverError::Damaged(message)
+            if message.replace('\', "/").ends_with(&format!("holds a link: {name}"))),
+        "{error:?}"
+    );
+}
+
+/// Round 4 item 1: a store holds no links, at any level. Each link is
+/// refused as damage, named, before any receipt, discard, rename or other
+/// write, and the same open succeeds once the link is gone: a dangling
+/// marker beside an interrupted batch (finding 2), a dangling link at a
+/// committed pending batch's rename destination (finding 3), a dangling
+/// pilot_path/ (finding 4), and a link inside a published batch on a clean
+/// reopen. A pilot_path/ that is a file, not a link, is refused by the
+/// plan's parent check, also before the receipt.
+#[test]
+fn a_link_anywhere_in_a_store_is_damage() {
+    let scratch = Scratch::new("links");
+
+    // Finding 2: the marker is a dangling link.
+    let (root, proof) = interrupted_store(&scratch, "marker");
+    let marker = root.join(MARKER);
+    fs::remove_file(&marker).unwrap();
+    dangling_link(&scratch, &marker, "marker-target");
+    assert_link(&refused(&root, with_proof(l3(&root, 2), &proof)), MARKER);
+    assert!(!root.join("resumes").exists());
+    unlink_directory(&marker);
+    fs::write(&marker, b"null\n").unwrap();
+    drop(
+        TrainingDriver::open(with_proof(l3(&root, 2), &proof), rows(), 1234)
+            .expect("the same entry resumes once the link is gone"),
+    );
+
+    // Finding 3: a committed pending batch's destination is a dangling link.
+    let root = scratch.join("destination");
+    drop(publish(l3(&root, 2), &natural(), 2));
+    fs::create_dir_all(root.join("pending")).unwrap();
+    let destination = root.join("updates/update-0001");
+    fs::rename(&destination, root.join("pending/update-0001")).unwrap();
+    fs::write(root.join(MARKER), b"null\n").unwrap();
+    let mut records = Records::new(&scratch.join("destination-records"));
+    let seq = records.append(2);
+    let proof = records.proof(seq);
+    dangling_link(&scratch, &destination, "destination-target");
+    assert_link(
+        &refused(&root, with_proof(l3(&root, 2), &proof)),
+        "updates/update-0001",
+    );
+    assert!(!root.join("resumes").exists());
+    unlink_directory(&destination);
+    drop(
+        TrainingDriver::open(with_proof(l3(&root, 2), &proof), rows(), 1234)
+            .expect("the same entry resumes once the link is gone"),
+    );
+    assert!(destination.join("commit.json").is_file());
+
+    // Finding 4: pilot_path/ is a dangling link, or a file, in a sampled run.
+    let sampled = |root: &Path| {
+        let mut config = l3(root, 2);
+        config.pilot_sample_denom = 16;
+        config
+    };
+    let reference = scratch.join("sampled");
+    drop(publish(
+        sampled(&reference),
+        &Provider(Arc::new(Sampled)),
+        1,
+    ));
+    let mut records = Records::new(&scratch.join("sampled-records"));
+    let seq = records.append(1);
+    let proof = records.proof(seq);
+    for linked in [true, false] {
+        let root = scratch.join(if linked { "pilot-link" } else { "pilot-file" });
+        copy_tree(&reference, &root);
+        interrupt(&root, 1);
+        let mirrors = root.join("pilot_path");
+        fs::remove_dir_all(&mirrors).unwrap();
+        if linked {
+            dangling_link(&scratch, &mirrors, "pilot-target");
+            assert_link(
+                &refused(&root, with_proof(sampled(&root), &proof)),
+                "pilot_path",
+            );
+            unlink_directory(&mirrors);
+        } else {
+            fs::write(&mirrors, b"not a directory").unwrap();
+            refused(&root, with_proof(sampled(&root), &proof));
+            fs::remove_file(&mirrors).unwrap();
+        }
+        assert!(root.join("pending/update-0001/partial").is_dir());
+        assert!(!root.join("resumes").exists());
+        drop(
+            TrainingDriver::open(with_proof(sampled(&root), &proof), rows(), 1234)
+                .expect("the same entry resumes once pilot_path/ is gone"),
+        );
+        assert!(mirrors.join("update-0000.json").is_file());
+    }
+
+    // A link inside a published batch, on a clean reopen.
+    let root = scratch.join("nested");
+    let d8 = |root: &Path| config(root, 1, HostLossPolicy::AbandonTouchedBatch);
+    drop(publish(d8(&root), &natural(), 1));
+    let target = scratch.join("nested-target");
+    fs::create_dir(&target).unwrap();
+    let nested = root.join("updates/update-0000/extra");
+    link_directory(&nested, &target);
+    assert_link(&refused(&root, d8(&root)), "updates/update-0000/extra");
+    unlink_directory(&nested);
+    drop(TrainingDriver::open(d8(&root), rows(), 1234).expect("reopens once the link is gone"));
+}

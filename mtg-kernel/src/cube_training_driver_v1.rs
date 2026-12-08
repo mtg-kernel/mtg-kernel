@@ -1673,6 +1673,54 @@ fn store_directory(path: &Path) -> Result<bool, TrainingDriverError> {
     }
 }
 
+/// #1161 round 4 item 1: a store holds no links. Under the lock, before open
+/// reads anything else, the run root and every entry under it are inspected
+/// by their own metadata, never followed, in sorted name order. A symlink, a
+/// junction or any other reparse point, at any level, is damage, named by its
+/// path under the run root.
+fn refuse_store_links(root: &Path) -> Result<(), TrainingDriverError> {
+    if is_link(&fs::symlink_metadata(root)?) {
+        return Err(damaged("the run root is a link"));
+    }
+    refuse_links_under(root, root)
+}
+
+fn refuse_links_under(root: &Path, directory: &Path) -> Result<(), TrainingDriverError> {
+    let mut names = fs::read_dir(directory)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort();
+    for name in names {
+        let path = directory.join(name);
+        let metadata = fs::symlink_metadata(&path)?;
+        if is_link(&metadata) {
+            return Err(damaged(format!(
+                "the store holds a link: {}",
+                path.strip_prefix(root).unwrap_or(&path).display()
+            )));
+        }
+        if metadata.is_dir() {
+            refuse_links_under(root, &path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `metadata` (not followed) is a link: a symlink, or on Windows any
+/// reparse point (a junction included), as the publisher's parent capture
+/// refuses them.
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
 fn json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, TrainingDriverError> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
@@ -2640,6 +2688,9 @@ impl PlannedStore {
             staged_pilot_mirror(&root, &source, update, self.host.as_deref())?
         {
             if self.read(&destination)?.as_ref() != Some(&bytes) {
+                // #1161 round 4 (finding 4): the replacement's parent must
+                // pass the publisher's own parent checks, here in the plan.
+                check_publication_parent(&destination)?;
                 self.planned.insert(destination.clone(), bytes.clone());
                 self.recovery.push(RecoveryStep::Write {
                     path: destination,
@@ -3697,6 +3748,9 @@ impl TrainingDriver {
         config.check_open_intent(false)?;
         let run_lock = RunLock::acquire(&config)?;
         config.check_open_intent(true)?;
+        // #1161 round 4 item 1: no links anywhere in the store, checked
+        // before open reads anything else in it.
+        refuse_store_links(&config.root)?;
         let initial_path = config.root.join("initial/checkpoint.json");
         if verify_initial_checkpoint {
             if config.segment == Segment::BuilderOnly && initial_path.try_exists()? {
