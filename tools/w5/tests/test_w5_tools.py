@@ -368,16 +368,54 @@ class RetentionTests(unittest.TestCase):
             manifest = retention.prune_manifest(chain, records, 65, receipt)
             self.assertNotIn('behaviour_predecessor', manifest['keep'])
 
+    @staticmethod
+    def strip_lag_rows(chain_path, keep=()):
+        """Rewrites the chain's index rows without their lag flag (as main's indexer wrote them), except at the
+        boundaries in `keep`."""
+        cache = retention.index_path(chain_path)
+        rows = [json.loads(line) for line in cache.read_text(encoding='utf-8').splitlines()]
+        with open(cache, 'w', encoding='utf-8', newline='\n') as f:
+            for row in rows:
+                if row['boundary'] in keep:
+                    row['lag'] = 1
+                else:
+                    row.pop('lag', None)
+                f.write(json.dumps(row) + '\n')
+
+    @staticmethod
+    def without_configs(chain_path, delete=True):
+        """The chain's segment roots and lengths put in the manifest, and its segment configs removed (no config
+        evidence) unless `delete` is false."""
+        man = json.loads(Path(chain_path).read_text())
+        for seg in man['segments']:
+            cfg = json.loads(Path(seg['config']).read_text())
+            seg['root'], seg['updates'] = cfg['output_directory'], len(cfg['iterations'])
+            if delete:
+                Path(seg['config']).unlink()
+        Path(chain_path).write_text(json.dumps(man))
+
+    @staticmethod
+    def pin_arm(tmp, chain_path, lag):
+        """Pins an arm file whose base names (or not) the lag in the chain's manifest; returns the arm path."""
+        base = Path(tmp) / f'base-{lag}.json'
+        base.write_text(json.dumps({'iterations': [], 'collection_policy_lag_v1': 1} if lag else {'iterations': []}))
+        arm = Path(tmp) / f'arm-{lag}.json'
+        arm.write_text(json.dumps({'base': {'path': base.as_posix(), 'sha256': retention.sha(base)}}))
+        man = json.loads(Path(chain_path).read_text())
+        man['arm_file'] = {'path': arm.as_posix(), 'sha256': retention.sha(arm)}
+        Path(chain_path).write_text(json.dumps(man))
+        return arm
+
     def test_the_lag_rule_is_chain_level(self):
-        """Review round 4: whether a chain is a lag chain is decided from its segment configs (or its arm's base),
-        not from index rows, for selection, PRUNE and replay configs. Boundary 1 (whose predecessor is the parent),
-        rows written without `lag`, and a chain that turns the lag on part way are all lag chains: endpoint replay is
-        refused and kept endpoints keep their predecessors."""
+        """Review rounds 4 and 5: a chain is a lag chain when any evidence says so (its pinned arm base, any segment
+        config, any index row); evidence that cannot be read or checked is unknown, and both refuse endpoint replay
+        and keep predecessors in rolling retention. Boundary 1 (whose predecessor is the parent), rows written
+        without `lag`, and a chain that turns the lag on part way are covered."""
         with tempfile.TemporaryDirectory() as tmp:
             chain_path = make_chain(tmp, 'X', segments=4, per_segment=64, complete_last=False, lag=True)
             chain, records = retention.index(chain_path)
             by_boundary = {r['boundary']: r for r in records}
-            self.assertTrue(retention.chain_lagged(chain))
+            self.assertEqual(retention.lag_status(chain), retention.LAG)
             # Boundary 1 stands alone when intact (its predecessor is the parent), keeps no predecessor in the PRUNE
             # manifest, and a replay receipt for it is refused.
             self.assertIsNone(retention.select(chain, records, r_usec=1_000)['replay'])
@@ -395,37 +433,48 @@ class RetentionTests(unittest.TestCase):
                 retention.select(chain, records, r_usec=1_000)
             one.write_bytes(good)
 
-            # Rows written without `lag` (as main's indexer wrote them) change no selection or PRUNE decision (the
-            # rolling plan above them reads rows; it ran first here, keeping 63 and 127 beside 64 and 128).
-            retention.apply(retention.plan(chain_path), Path(tmp) / 'log.jsonl')
-            cache = retention.index_path(chain_path)
-            rows = [json.loads(line) for line in cache.read_text(encoding='utf-8').splitlines()]
-            with open(cache, 'w', encoding='utf-8', newline='\n') as f:
-                for row in rows:
-                    row.pop('lag', None)
-                    f.write(json.dumps(row) + '\n')
+            # Rows written without `lag` before retention runs: the configs decide, so rolling retention still keeps
+            # each kept state's predecessor (63, 127) and selection and PRUNE treat the chain as a lag chain.
+            self.strip_lag_rows(chain_path)
             chain, records = retention.index(chain_path)
             self.assertFalse(any('lag' in r for r in records))
+            doc = retention.plan(chain_path)
+            self.assertEqual({c['boundary'] for c in doc['checkpoints']}, set(range(1, 128)) - {63, 64, 127})
+            self.assertEqual(retention.plan(chain_path, None, retention.IndexCache(chain_path)), doc)
+            retention.apply(doc, Path(tmp) / 'log.jsonl')
+            chain, records = retention.index(chain_path)
             with self.assertRaisesRegex(SystemExit, 'not supported in this release'):
                 retention.select(chain, records, r_usec=100_000)
             self.assertIsNone(retention.select(chain, records, r_usec=64_000)['replay'])
             self.assertEqual([k['boundary'] for k in
                               retention.prune_manifest(chain, records, 64)['keep']['behaviour_predecessor']], [63])
+            import chains  # the look's protection (chains.protected_paths) under the same rule
+            self.assertEqual(chains.protected_paths({'records': records, 'chain': chain}, {64}),
+                             {by_boundary[b]['checkpoint']['path'] for b in (63, 64)})
             Path(by_boundary[63]['checkpoint']['path']).unlink()  # 64 is no longer paired: refused, not replayed
             with self.assertRaisesRegex(SystemExit, 'not supported in this release'):
                 retention.select(chain, records, r_usec=64_000)
             with self.assertRaisesRegex(SystemExit, 'behaviour predecessor is not on disk'):
                 retention.prune_manifest(chain, records, 64)
 
-            # A chain that turns the lag on at segment 2: a replay config of any range, an L0-to-L1 one included, is
-            # refused (main's check read only the first segment of the range).
+    def test_any_lag_evidence_makes_a_lag_chain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # A plain arm base beside lag segment configs: the segments win (a plain base masks nothing).
+            chain_path = make_chain(Path(tmp) / 'a', 'X', segments=2, per_segment=64, complete_last=False, lag=True)
+            self.pin_arm(Path(tmp) / 'a', chain_path, lag=False)
+            chain, records = retention.index(chain_path)
+            self.assertEqual(retention.lag_status(chain), retention.LAG)
+            Path(records[4]['checkpoint']['path']).unlink()
+            with self.assertRaisesRegex(SystemExit, 'not supported in this release'):
+                retention.select(chain, records, r_usec=5_000)
+
+            # A mixed chain (the lag on from segment 2): any replay config is refused, an L0-to-L1 range included.
             mixed = make_chain(Path(tmp) / 'mixed', 'X', segments=4, per_segment=64, complete_last=False)
             for s in (2, 3):
                 path = Path(tmp) / 'mixed' / f'X-seg{s:03d}.json'
                 path.write_text(json.dumps(dict(json.loads(path.read_text()), collection_policy_lag_v1=1)))
-            chain = retention.load_chain(mixed)
-            self.assertTrue(retention.chain_lagged(chain))
-            _, mixed_records = retention.index(mixed)
+            chain, mixed_records = retention.index(mixed)
+            self.assertEqual(retention.lag_status(chain), retention.LAG)
             by_b = {r['boundary']: r for r in mixed_records}
             for start in (64, 0):
                 spec = {'endpoint_boundary': 150, 'replay': {
@@ -433,32 +482,83 @@ class RetentionTests(unittest.TestCase):
                     'from': {'boundary': start, 'checkpoint': by_b[start]['checkpoint'] if start else None}}}
                 with self.assertRaisesRegex(SystemExit, 'not supported in this release'):
                     retention.replay_config(chain, spec, Path(tmp) / 'r150')
-            # Without the lag anywhere the same range replays as on main.
-            plain = make_chain(Path(tmp) / 'plain', 'X', segments=4, per_segment=64, complete_last=False)
-            retention.apply(retention.plan(plain), Path(tmp) / 'plain.jsonl')
-            pchain, plain_records = retention.index(plain)
-            self.assertFalse(retention.chain_lagged(pchain))
-            spec = retention.select(pchain, plain_records, r_usec=100_000)
-            self.assertEqual(spec['replay']['from']['boundary'], 64)
-            self.assertEqual(len(retention.replay_config(pchain, spec, Path(tmp) / 'rp')['iterations']), 36)
+
+            # Configs unavailable, boundary 1 unmarked and a later row marked: the row makes a lag chain, for
+            # selection and for rolling retention (63 kept beside 64).
+            rows = make_chain(Path(tmp) / 'rows', 'X', segments=4, per_segment=64, complete_last=False, lag=True)
+            retention.index(rows)
+            self.without_configs(rows)
+            self.strip_lag_rows(rows, keep={100})
+            chain, records = retention.index(rows)
+            self.assertEqual(retention.lag_evidence(chain), retention.LAG_PLAIN)  # no config evidence left
+            self.assertEqual(retention.lag_status(chain, records), retention.LAG)
+            view = retention.IndexCache(rows, read_only=True).refresh()[1]
+            self.assertEqual(retention.lag_status(chain, view), retention.LAG)
+            Path(records[1]['checkpoint']['path']).unlink()
+            with self.assertRaisesRegex(SystemExit, 'not supported in this release'):
+                retention.select(chain, records, r_usec=2_000)
+            doc = retention.plan(rows)
+            self.assertNotIn(63, {c['boundary'] for c in doc['checkpoints']})
+            # Without any lag row or config the same chain plans and replays as on main.
+            self.strip_lag_rows(rows)
+            chain, records = retention.index(rows)
+            self.assertEqual(retention.lag_status(chain, records), retention.LAG_PLAIN)
+            self.assertIn(63, {c['boundary'] for c in retention.plan(rows)['checkpoints']})
+            self.assertEqual(retention.select(chain, records, r_usec=2_000)['replay']['from']['boundary'], 1)
+
+    def test_unknown_lag_evidence_refuses_replay_and_keeps_predecessors(self):
+        """An arm file or base that differs from its pin, or a segment config that does not parse, is unknown
+        evidence: endpoint replay and replay-based prunes are refused, and rolling retention keeps predecessors."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for case in ('arm', 'base', 'config'):
+                with self.subTest(case):
+                    root = Path(tmp) / case
+                    chain_path = make_chain(root, 'X', segments=2, per_segment=64, complete_last=False)
+                    self.without_configs(chain_path, delete=False)  # the manifest no longer reads the configs
+                    arm = self.pin_arm(root, chain_path, lag=False)
+                    chain, records = retention.index(chain_path)
+                    self.assertEqual(retention.lag_status(chain, records), retention.LAG_PLAIN)
+                    if case == 'arm':
+                        arm.write_text(arm.read_text() + ' ')
+                    elif case == 'base':
+                        (root / 'base-False.json').write_text('{"iterations": [], "edited": true}')
+                    else:
+                        (root / 'X-seg001.json').write_text('{not json')
+                        retention._SEGMENT_LAG.pop((root / 'X-seg001.json').as_posix(), None)
+                    chain = retention.load_chain(chain_path) if case != 'config' else chain
+                    self.assertEqual(retention.lag_status(chain, records), retention.LAG_UNKNOWN)
+                    self.assertNotIn(63, {c['boundary'] for c in retention.plan(chain_path)['checkpoints']})
+                    Path(records[4]['checkpoint']['path']).unlink()
+                    with self.assertRaisesRegex(SystemExit, 'cannot be read or checked'):
+                        retention.select(chain, records, r_usec=5_000)
+                    with self.assertRaisesRegex(SystemExit, 'cannot be read or checked'):
+                        retention.prune_manifest(chain, records, 5, {'equal': True, 'endpoint_boundary': 5})
 
     def test_a_refused_lag_request_takes_no_lock_and_appends_no_rows(self):
-        """The command line decides a lag chain's refusal from its configs before the writable indexer: select,
-        replay-config and prune-manifest with a replay receipt leave no index lock, index file or output; a lag
-        chain's kept-endpoint select reads a read-only index and writes nothing either."""
+        """The command line decides a lag (or undecided) chain read-only before any writable indexer: select,
+        replay-config and prune-manifest with a replay receipt are refused leaving the index file, its lock and the
+        outputs as they were; a lag chain's kept-endpoint select reads a read-only index and writes nothing. Here the
+        configs are gone and only one index row is marked, and the index lacks its last rows (a writable indexer
+        would append them)."""
         with tempfile.TemporaryDirectory() as tmp:
             chain_path = make_chain(tmp, 'X', segments=2, per_segment=64, complete_last=False, lag=True)
-            (Path(tmp) / 'X-seg000' / 'iterations' / '000004' /
-                 'attempt-000000' / 'update' / 'checkpoint.json').unlink()  # boundary 5 needs a replay
-
-            def tree():
-                return sorted(p.as_posix() for p in Path(tmp).rglob('*'))
-            before = tree()
+            retention.index(chain_path)
+            self.without_configs(chain_path)
+            self.strip_lag_rows(chain_path, keep={100})
+            cache = retention.index_path(chain_path)
+            cache.write_text(''.join(cache.read_text(encoding='utf-8').splitlines(keepends=True)[:110]),
+                             encoding='utf-8')
+            Path(chain_path).with_suffix('.index.lock').unlink()
+            (Path(tmp) / 'X-seg000' / 'iterations' / '000004' / 'attempt-000000' / 'update' /
+             'checkpoint.json').unlink()  # boundary 5 needs a replay
             spec = Path(tmp) / 'spec.json'
             spec.write_text(json.dumps({'endpoint_boundary': 5, 'replay': {
                 'chain': 'c', 'updates': 5, 'expected': [], 'from': {'boundary': 0, 'checkpoint': None}}}))
             receipt = Path(tmp) / 'receipt.json'
             receipt.write_text(json.dumps({'equal': True, 'endpoint_boundary': 5}))
+
+            def tree():
+                return {p.as_posix(): p.read_bytes() for p in Path(tmp).rglob('*') if p.is_file()}
             before = tree()
             out = io.StringIO()
             for argv in (['select', str(chain_path), '5000'],
@@ -470,7 +570,6 @@ class RetentionTests(unittest.TestCase):
                         contextlib.redirect_stdout(out):
                     retention.main(argv)
                 self.assertEqual(tree(), before)
-            self.assertFalse(retention.index_path(chain_path).exists())
             self.assertFalse(Path(chain_path).with_suffix('.index.lock').exists())
             with contextlib.redirect_stdout(out):
                 retention.main(['select', str(chain_path), '4000'])  # kept 4 beside 3: read-only, selected

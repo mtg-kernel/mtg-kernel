@@ -3636,9 +3636,11 @@ def chain_info(root, name, caches=None):
 
 def protected_paths(info, boundaries):
     """The files of the given boundaries' full states and, under `collection_policy_lag_v1`, of their behaviour
-    predecessors (retention.behaviour_predecessors)."""
+    predecessors (retention.behaviour_predecessors; with the chain known, its lag evidence decides for every
+    boundary when it is not plain)."""
     boundaries = set(boundaries)
-    boundaries |= retention.behaviour_predecessors(info['records'], boundaries)
+    whole = 'chain' in info and retention.lag_evidence(info['chain']) != retention.LAG_PLAIN
+    boundaries |= retention.behaviour_predecessors(info['records'], boundaries, lag=whole)
     out = set()
     records = info['records']
     columns = retention.fields(records, 'boundary', absent='raise')
