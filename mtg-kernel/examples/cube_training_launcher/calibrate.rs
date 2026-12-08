@@ -303,6 +303,20 @@ fn watchdog_disposition(
     }
 }
 
+/// Round A4 item A, the harness's Linux finding at `2c52a24ec`: every file the
+/// calibration reader opens is a regular file by its own metadata first, so a
+/// link, a folder or a FIFO in an execution is refused before any open (a FIFO
+/// would block the open). A missing file is the same store error as before.
+fn require_regular_file(path: &Path) -> ResultBox<()> {
+    if !fs::symlink_metadata(path)
+        .map_err(store_io(path))?
+        .is_file()
+    {
+        return Err(format!("{} is not a regular file", path.display()).into());
+    }
+    Ok(())
+}
+
 /// Reads and validates an earlier execution whole (round A2 finding 8),
 /// before it can authorize a rerun: the exact listing, a strict canonical
 /// receipt naming this run, execution, pilot (P1) and binary, every pinned
@@ -318,6 +332,7 @@ pub(crate) fn read_execution(
         format!("{}: {what}", exec_dir.display()).into()
     };
     let path = exec_dir.join("execution.json");
+    require_regular_file(&path)?;
     let bytes = fs::read(&path).map_err(store_io(&path))?;
     let receipt: CalibrationExecution = strict_from_slice(&bytes)?;
     if receipt.schema != EXECUTION_SCHEMA
@@ -378,12 +393,14 @@ pub(crate) fn read_execution(
     }
     for (name, digest) in &receipt.files {
         let file = exec_dir.join(name);
+        require_regular_file(&file)?;
         if sha256_hex(&fs::read(&file).map_err(store_io(&file))?) != *digest {
             return Err(format!("{} differs from its receipt", file.display()).into());
         }
     }
     // The rows: this execution's games, contiguous from 0.
     let games_path = exec_dir.join("games.jsonl");
+    require_regular_file(&games_path)?;
     let games = fs::read(&games_path).map_err(store_io(&games_path))?;
     let mut rows = Vec::new();
     for (index, line) in games.split_inclusive(|byte| *byte == b'\n').enumerate() {
@@ -466,6 +483,7 @@ pub(crate) fn read_execution(
     }
     if let Some(kind) = &receipt.stop {
         let stop_path = exec_dir.join("stop.json");
+        require_regular_file(&stop_path)?;
         let stop_bytes = fs::read(&stop_path).map_err(store_io(&stop_path))?;
         let stop: CalibrationStop = strict_from_slice(&stop_bytes)?;
         let placed = match kind.as_str() {
@@ -500,6 +518,7 @@ pub(crate) fn read_execution(
     }
     // The pilot-path sidecar: the rows' own preselected sample.
     let sidecar_path = exec_dir.join("pilot_path.json");
+    require_regular_file(&sidecar_path)?;
     let sidecar_bytes = fs::read(&sidecar_path).map_err(store_io(&sidecar_path))?;
     let sidecar: CalibrationPilotPath = strict_from_slice(&sidecar_bytes)?;
     let mut sampled = 0u64;
