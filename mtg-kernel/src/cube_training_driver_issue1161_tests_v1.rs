@@ -1075,7 +1075,8 @@ fn a_v3_panic_message_stays_out_of_hashed_records() {
             assert!(hashed.is_empty(), "{hashed:?}");
             assert_eq!(sidecar.len(), 1, "{sidecar:?}");
         } else {
-            assert_eq!(hashed, ["update-0000/pods.json"]);
+            // D8 keeps the message in its pods and in update.json's stop kinds.
+            assert_eq!(hashed, ["update-0000/pods.json", "update-0000/update.json"]);
         }
         // A stopped batch: every attempt of a game panics.
         let root = scratch.join("stopped");

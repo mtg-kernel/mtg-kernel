@@ -1875,7 +1875,7 @@ fn ledger_path_for_kind(
 }
 
 fn ledger_stop(root: &Path, stop: &StopRecord) -> Result<PathBuf, TrainingDriverError> {
-    create_directory_durably(root, &stop_directory(root))?;
+    // Publication makes stops/ (new or not) durable in the run root.
     let path = if let Some(path) = ledger_path_for_kind(root, stop)? {
         path
     } else {
@@ -2929,12 +2929,13 @@ fn join_collected_pod(
     })
 }
 
-/// #1161 finding 5 (round 2): the end a v3 hashed record carries. Free
-/// diagnostic text that can quote host-dependent content becomes its fixed
-/// class: a panic payload, a session error's message, and a terminal reply's
-/// reason (an encoder refusal's text among them). The codes and the
-/// classification stay: they are the protocol's class names, and every stop
-/// kind is derived from them. A natural end keeps its game-over reason.
+/// #1161 finding 5 (round 2): the end a v3 run keeps. Free diagnostic text
+/// that can quote host-dependent content becomes its fixed class: a panic
+/// payload, a session error's message, and an encoder refusal's text (its
+/// stop kind is its code). Every other terminal reason (caps, the watchdog)
+/// is engine protocol text that the census stop kinds key on, and a natural
+/// end's game-over reason stays too. Stop kinds derived from a reduced end
+/// name its class ("panic: panic", "session error <code>: session_error").
 fn host_free_end(end: &GameEnd) -> GameEnd {
     match end {
         GameEnd::Panic { .. } => GameEnd::Panic {
@@ -2948,12 +2949,14 @@ fn host_free_end(end: &GameEnd) -> GameEnd {
             code,
             classification,
             ..
-        } => GameEnd::Terminal {
-            code: code.clone(),
-            classification: classification.clone(),
-            reason: classification.clone(),
-        },
-        GameEnd::Natural { .. } | GameEnd::DecisionCap => end.clone(),
+        } if classification == crate::cube_pilot_adapter_v1::ENCODER_REFUSAL_CLASSIFICATION => {
+            GameEnd::Terminal {
+                code: code.clone(),
+                classification: classification.clone(),
+                reason: classification.clone(),
+            }
+        }
+        _ => end.clone(),
     }
 }
 
@@ -4346,7 +4349,14 @@ impl TrainingDriver {
                 if let (Some(agg), Some(pod_sample)) = (pilot_sample.as_mut(), &out.pilot_sample) {
                     agg.merge_from(pod_sample);
                 }
-                completed.push(out.record);
+                // #1161 finding 5: from here on a v3 run keeps the reduced
+                // ends, so its statistics and tripwire, live or rebuilt from
+                // disk, read the same stop kinds as the hashed records.
+                completed.push(if v3 {
+                    hashed_pod(&out.record, true).into_owned()
+                } else {
+                    out.record
+                });
                 Ok(())
             }
             Err(PodRunnerError::Stopped(pod)) => Err(CollectFailure::Stop(BatchFailure {
@@ -4585,7 +4595,7 @@ impl TrainingDriver {
                     }
                     return Err(error);
                 }
-                Err(CollectFailure::Stop(failure)) => {
+                Err(CollectFailure::Stop(mut failure)) => {
                     let watchdog_game = failure.pod.games.iter().find_map(|game| {
                         game.attempts
                             .iter()
@@ -4603,6 +4613,7 @@ impl TrainingDriver {
                             execution,
                             &failure.pod,
                         );
+                        *failure.pod = hashed_pod(&failure.pod, true).into_owned();
                     }
                     if first_watchdog.is_none() && watchdog_game.is_some() {
                         first_watchdog = watchdog_game;
