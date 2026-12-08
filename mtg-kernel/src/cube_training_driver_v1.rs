@@ -1720,27 +1720,83 @@ fn stop_directory(root: &Path) -> PathBuf {
     root.join("stops")
 }
 
-fn stop_paths(root: &Path) -> Result<Vec<PathBuf>, TrainingDriverError> {
+/// `stop-NNNN.json` (at least four digits), as the ledger names its records.
+fn is_stop_record_name(name: &str) -> bool {
+    name.strip_prefix("stop-")
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .is_some_and(|digits| digits.len() >= 4 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// The record a `stop-NNNN.<suffix>` name belongs to, if it is well formed.
+fn stop_record_of(name: &str, suffix: &str) -> Option<String> {
+    let record = format!("{}.json", name.strip_suffix(suffix)?);
+    is_stop_record_name(&record).then_some(record)
+}
+
+/// Whether the run's own saved run.json records v3 pod records (M5 and the
+/// smoke). No run.json yet means no stop either; an unreadable one is an error.
+fn saved_records_are_v3(root: &Path) -> Result<bool, TrainingDriverError> {
+    let path = root.join("run.json");
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    Ok(read_json::<RunConfig>(&path)?.pod_record_version.is_v3())
+}
+
+/// #1161 finding 6 (round 2): the one `stops/` listing, shared by the driver
+/// and the launcher. It returns the ledger's stop records, sorted.
+///
+/// A v3 run's ledger (by the record version its own run.json saves) may hold
+/// only `stop-NNNN.json`, `stop-NNNN.resolution.json`, `stop-NNNN.error.txt`
+/// beside its existing record, and the publisher's staging debris for a record
+/// or a sidecar (`.<name>.tmp-<pid>-<seq>`, `.replace-<pid>-<seq>`). Anything
+/// else, an orphan or misnamed sidecar included, is damage. A missing sidecar
+/// is fine. A D8 (v2) ledger keeps its filter: every `stop-*.json` that is not
+/// a resolution, and nothing else is looked at.
+pub fn stop_paths(root: &Path) -> Result<Vec<PathBuf>, TrainingDriverError> {
     let directory = stop_directory(root);
     if !store_directory(&directory)? {
         return Ok(Vec::new());
     }
-    let mut paths = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
-        if name.starts_with("stop-")
-            && name.ends_with(".json")
-            && !name.ends_with(".resolution.json")
-        {
-            paths.push(path);
+    let strict = saved_records_are_v3(root)?;
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&directory)? {
+        names.push(entry?.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    let records: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| {
+            if strict {
+                is_stop_record_name(name)
+            } else {
+                name.starts_with("stop-")
+                    && name.ends_with(".json")
+                    && !name.ends_with(".resolution.json")
+            }
+        })
+        .collect();
+    if strict {
+        for name in &names {
+            let staged = published_stage_target(name);
+            let accepted = is_stop_record_name(name)
+                || stop_record_of(name, ".resolution.json").is_some()
+                || stop_record_of(name, ".error.txt")
+                    .is_some_and(|record| records.contains(&record.as_str()))
+                || staged.is_some_and(|target| {
+                    is_stop_record_name(target) || stop_record_of(target, ".error.txt").is_some()
+                })
+                || is_replace_stage(name);
+            if !accepted {
+                return Err(damaged(format!("stops/ holds an unexpected entry: {name}")));
+            }
         }
     }
-    paths.sort();
-    Ok(paths)
+    Ok(records
+        .into_iter()
+        .map(|name| directory.join(name))
+        .collect())
 }
 
 pub fn check_stop_ledger(root: &Path) -> Result<(), TrainingDriverError> {
