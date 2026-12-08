@@ -2088,3 +2088,61 @@ fn stored_damage_in_the_stop_scan_is_damage() {
         assert!(root.join("pending/update-0001/stop.json").is_file());
     }
 }
+
+// ---- Round 7 (review of 03ee16219) ----
+
+/// Removes a directory when dropped, panicking or not.
+#[cfg(windows)]
+struct RemoveOnDrop(PathBuf);
+
+#[cfg(windows)]
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Round 7: a run root whose last component looks like a drive
+/// (`<scratch>\runs\N:<name>`, with N the scratch's own drive) keeps its own
+/// spelling. Rebuilding the root from its components used to turn it into
+/// the drive-relative `N:<name>`, so the lock, and then a whole fresh store,
+/// landed under that drive's current directory instead. Whatever the open
+/// makes of the supplied root, it never touches that other place.
+#[cfg(windows)]
+#[test]
+fn a_drive_like_root_component_never_redirects_the_store() {
+    static ID: AtomicUsize = AtomicUsize::new(0);
+    let scratch = Scratch::new("drive-component");
+    let Some(drive) = scratch
+        .0
+        .to_string_lossy()
+        .chars()
+        .next()
+        .filter(char::is_ascii_alphabetic)
+    else {
+        return;
+    };
+    let component = format!(
+        "{drive}:i1161-r7-{}-{}",
+        std::process::id(),
+        ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let elsewhere = std::path::absolute(&component).unwrap();
+    assert!(!elsewhere.exists(), "{}", elsewhere.display());
+    let _cleanup = RemoveOnDrop(elsewhere.clone());
+    // Spelled textually: joining `component` would itself replace the path.
+    let mut spelled = scratch.join("runs").into_os_string();
+    spelled.push("\\");
+    spelled.push(&component);
+    let root = PathBuf::from(spelled);
+    drop(TrainingDriver::open(
+        config(&root, 1, HostLossPolicy::AbandonTouchedBatch),
+        rows(),
+        1234,
+    ));
+    assert!(
+        !elsewhere.exists(),
+        "the store was redirected to {}",
+        elsewhere.display()
+    );
+}

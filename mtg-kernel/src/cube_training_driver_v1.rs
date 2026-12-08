@@ -1732,13 +1732,85 @@ fn refuse_store_links(root: &Path) -> Result<(), TrainingDriverError> {
     refuse_links_under(root, root)
 }
 
-/// #1161 round 6 item 2: the one spelling of a run root, used for every link
-/// check and, from the top of open on, for everything else: its path
-/// components, so trailing separators and terminal `.` components are
-/// dropped and a filesystem root stays itself. (Otherwise a lookup of
-/// `root/` or `root/.` resolves a root that is a link before the check.)
+/// #1161 round 6 item 2, round 7: the one spelling of a run root, used for
+/// every link check and, from the top of open on, for everything else. Its
+/// trailing separators and terminal `.` components are trimmed from the
+/// supplied spelling itself, textually, and its filesystem root (a prefix and
+/// root separator) is never cut. Nothing is rebuilt from components: pushing
+/// an interior component that looks like a drive (`D:other`) would replace
+/// the whole path. (Untrimmed, a lookup of `root/` or `root/.` resolves a
+/// root that is a link before the check.)
+#[cfg(unix)]
 fn store_root(root: &Path) -> PathBuf {
-    root.components().collect()
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = root.as_os_str().as_bytes();
+    let keep = root_part_len(root, |text| text.as_bytes().len());
+    let end = trimmed_root_len(bytes, keep, |byte| byte == b'/', b'.');
+    PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]))
+}
+
+/// `store_root` on Windows, over the spelling's UTF-16 units, where `\` and
+/// `/` both separate.
+#[cfg(windows)]
+fn store_root(root: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let units: Vec<u16> = root.as_os_str().encode_wide().collect();
+    let keep = root_part_len(root, |text| text.encode_wide().count());
+    let end = trimmed_root_len(
+        &units,
+        keep,
+        |unit| unit == u16::from(b'\\') || unit == u16::from(b'/'),
+        u16::from(b'.'),
+    );
+    PathBuf::from(std::ffi::OsString::from_wide(&units[..end]))
+}
+
+/// Elsewhere the spelling is kept as supplied.
+#[cfg(not(any(unix, windows)))]
+fn store_root(root: &Path) -> PathBuf {
+    root.to_path_buf()
+}
+
+/// The length, in `len`'s units, of the filesystem root at the start of
+/// `root`'s spelling: its prefix (a drive, a UNC share, a verbatim prefix)
+/// and the root separator after it, if any. Trimming never cuts into it.
+#[cfg(any(unix, windows))]
+fn root_part_len(root: &Path, len: impl Fn(&std::ffi::OsStr) -> usize) -> usize {
+    let mut components = root.components().peekable();
+    let mut keep = 0;
+    if let Some(std::path::Component::Prefix(prefix)) = components.peek() {
+        keep = len(prefix.as_os_str());
+        components.next();
+    }
+    if let Some(std::path::Component::RootDir) = components.next() {
+        keep += 1;
+    }
+    keep
+}
+
+/// How many of `units` remain once trailing separators and terminal `.`
+/// components (a `.` right after a separator) are trimmed, repeatedly,
+/// without cutting into the first `keep` units.
+#[cfg(any(unix, windows))]
+fn trimmed_root_len<T: Copy + PartialEq>(
+    units: &[T],
+    keep: usize,
+    separator: impl Fn(T) -> bool,
+    dot: T,
+) -> usize {
+    let mut end = units.len();
+    loop {
+        let start = end;
+        while end > keep && separator(units[end - 1]) {
+            end -= 1;
+        }
+        if end > keep && end >= 2 && units[end - 1] == dot && separator(units[end - 2]) {
+            end -= 1;
+        }
+        if end == start {
+            return end;
+        }
+    }
 }
 
 fn refuse_links_under(root: &Path, directory: &Path) -> Result<(), TrainingDriverError> {
@@ -5740,35 +5812,54 @@ mod refinement7_tests {
 mod issue1161_round6_tests {
     use super::*;
 
-    /// Round 6 item 2: a run root has one spelling. Trailing separators and
-    /// terminal `.` components are dropped, and a filesystem root stays
-    /// itself.
+    /// Round 6 item 2, round 7: a run root has one spelling, compared as
+    /// spelled (`as_os_str`, not path equality, which already ignores these
+    /// suffixes). Trailing separators and terminal `.` components are
+    /// trimmed from the supplied spelling, the rest of it (an interior `.`,
+    /// a component that looks like a drive) is kept, and a filesystem root
+    /// stays itself.
     #[test]
     fn a_run_root_has_one_spelling() {
-        for spelled in [
-            "runs/b1",
-            "runs/b1/",
-            "runs/b1/.",
-            "runs/b1/./",
-            "runs/./b1/.",
-        ] {
-            assert_eq!(
-                store_root(Path::new(spelled)),
-                Path::new("runs/b1").to_path_buf(),
-                "{spelled}"
-            );
-        }
+        let spelling = |root: &str| store_root(Path::new(root)).into_os_string();
+        let mut cases = vec![
+            ("runs/b1", "runs/b1"),
+            ("runs/b1/", "runs/b1"),
+            ("runs/b1//", "runs/b1"),
+            ("runs/b1/.", "runs/b1"),
+            ("runs/b1/./", "runs/b1"),
+            ("runs/b1/./.", "runs/b1"),
+            ("runs/./b1/.", "runs/./b1"),
+            ("runs/b1/..", "runs/b1/.."),
+            ("runs/b1.", "runs/b1."),
+            (".", "."),
+            ("./", "."),
+        ];
         #[cfg(unix)]
-        assert_eq!(store_root(Path::new("/")), Path::new("/").to_path_buf());
+        cases.extend([
+            ("/", "/"),
+            ("//", "/"),
+            ("/.", "/"),
+            ("/runs/b1/.", "/runs/b1"),
+        ]);
         #[cfg(windows)]
-        {
+        cases.extend([
+            (r"C:\", r"C:\"),
+            (r"C:\.", r"C:\"),
+            (r"C:", r"C:"),
+            (r"C:runs\b1\", r"C:runs\b1"),
+            (r"C:\runs\b1\.\", r"C:\runs\b1"),
+            (r"C:\runs\D:other", r"C:\runs\D:other"),
+            (r"C:\runs\D:other\.", r"C:\runs\D:other"),
+            (r"C:\runs\D:\", r"C:\runs\D:"),
+            (r"\\server\share\", r"\\server\share\"),
+            (r"\\server\share\runs\b1\", r"\\server\share\runs\b1"),
+            (r"\\?\C:\runs\b1\", r"\\?\C:\runs\b1"),
+        ]);
+        for (spelled, trimmed) in cases {
             assert_eq!(
-                store_root(Path::new(r"C:\")),
-                Path::new(r"C:\").to_path_buf()
-            );
-            assert_eq!(
-                store_root(Path::new(r"C:\runs\b1\.\")),
-                Path::new(r"C:\runs\b1").to_path_buf()
+                spelling(spelled),
+                std::ffi::OsString::from(trimmed),
+                "{spelled}"
             );
         }
     }
