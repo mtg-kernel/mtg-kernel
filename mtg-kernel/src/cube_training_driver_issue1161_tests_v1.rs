@@ -1442,3 +1442,24 @@ fn stop_names_round_trip_in_v3_and_d8_keeps_its_listing() {
     );
     assert!(stray.exists());
 }
+
+/// Round 3 finding 7: a stored head checkpoint whose own state digest is
+/// wrong (its commit pins the changed bytes) is store damage, as round 1's
+/// plan reported it, refused before the receipt.
+#[test]
+fn a_stored_checkpoint_that_fails_validation_is_damage() {
+    let scratch = Scratch::new("checkpoint-damage");
+    let (root, proof) = interrupted_store(&scratch, "b1");
+    let update = root.join("updates/update-0000");
+    let mut checkpoint: Value =
+        serde_json::from_slice(&fs::read(update.join("checkpoint.json")).unwrap()).unwrap();
+    checkpoint["state_sha256"] = Value::from("00".repeat(32));
+    let mut bytes = serde_json::to_vec_pretty(&checkpoint).unwrap();
+    bytes.push(b'\n');
+    commit_file(&update, "checkpoint.json", &bytes);
+    let error = refused(&root, with_proof(l3(&root, 2), &proof));
+    assert!(
+        matches!(&error, TrainingDriverError::Damaged(message) if message.contains("state digest")),
+        "{error:?}"
+    );
+}

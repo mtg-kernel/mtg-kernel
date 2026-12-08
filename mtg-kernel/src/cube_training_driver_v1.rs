@@ -3901,7 +3901,14 @@ impl TrainingDriver {
                 true,
             )
         };
-        checkpoint.validate()?;
+        // #1161 round 3 finding 7: a stored checkpoint (the head's, or the
+        // initial one) that fails validation is store damage, as round 1's
+        // plan reported it; a newly derived checkpoint 0 keeps its own error.
+        if new_initial {
+            checkpoint.validate()?;
+        } else {
+            checkpoint.validate().map_err(as_damage)?;
+        }
         if checkpoint.run != config.run
             || checkpoint.segment != config.segment
             || checkpoint.parameter_layout_sha256 != layout
