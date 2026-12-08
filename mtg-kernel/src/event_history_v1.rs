@@ -1602,6 +1602,18 @@ impl EventHistoryV1 {
         charge
     }
 
+    /// Commits one bookkeeping event without a step charge: a record that
+    /// only witnesses work already charged (the Storm records), so the step
+    /// accounting of the interval is the same as without it.
+    #[cfg_attr(test, track_caller)]
+    pub(crate) fn push_uncharged_v1(&mut self, event: CommittedEvent) {
+        #[cfg(any(test, feature = "event-sample-harvest-v1"))]
+        sample_harvest_v1::note(&event);
+        self.settle();
+        self.counts[event.kind_v1() as usize] += 1;
+        self.events.push(event);
+    }
+
     /// Inserts one committed event: a metered charge, like [`Self::push`].
     #[cfg_attr(test, track_caller)]
     pub fn insert(

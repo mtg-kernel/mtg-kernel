@@ -3120,21 +3120,22 @@ fn record_spell_copy_creation_v1(
 
 /// Records the batch a Storm trigger made (`StormCopiesCreatedV1`), right
 /// after its copies' creation records and in the same transaction, so live
-/// play, a restored game and every replay write it at the same place.
+/// play, a restored game and every replay write it at the same place. It is
+/// bookkeeping and charges no step (lead ruling, round 3).
 fn record_storm_copies_created_v1(
     state: &mut GameState,
     trigger: StackItemId,
     binding: StormCopyBindingV1,
     copies: Vec<StackItemId>,
-) -> crate::step_bound_v1::ChargeV1 {
+) {
     state
         .engine
         .event_history
-        .push(CommittedEvent::StormCopiesCreatedV1 {
+        .push_uncharged_v1(CommittedEvent::StormCopiesCreatedV1 {
             trigger,
             cast: binding.spell_cast_event_index,
             copies,
-        })
+        });
 }
 
 /// Whether `origin` names the parent its copy `child` was created from.
@@ -38572,7 +38573,7 @@ pub(crate) fn create_storm_spell_copies(
             validated_stack_item_target_spec(&copy, staged)?;
             copies.push(stack_item_id);
         }
-        record_storm_copies_created_v1(staged, trigger, binding, copies)?;
+        record_storm_copies_created_v1(staged, trigger, binding, copies);
         Ok(())
     })
 }
@@ -38657,7 +38658,7 @@ pub(crate) fn create_targeted_storm_copies_v1(
             validated_stack_item_target_spec(&copy, staged)?;
             created.push(stack_item_id);
         }
-        record_storm_copies_created_v1(staged, trigger, binding, created.clone())?;
+        record_storm_copies_created_v1(staged, trigger, binding, created.clone());
         Ok(created)
     })
 }
@@ -49710,6 +49711,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Review of PR #1165 round 2, advisory made a fix: the Storm records are
+    /// bookkeeping and charge no step, so the step accounting of a Storm
+    /// batch is main's: one charge per copy's creation record, none for the
+    /// batch record that follows them.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_batch_record_charges_no_step() {
+        let (mut state, _, _) = storm_counterspell_fixture();
+        let top = state.stack.len() - 1;
+        let trigger = state.stack[top].clone();
+        let Some(EffectOp::CreateStormCopies { binding }) = trigger.inline_effect else {
+            panic!("Weather the Storm's trigger is on top");
+        };
+        let mut ctx = crate::effect::ExecCtx::no_targets(trigger.source, trigger.controller);
+        ctx.stack_item_id = Some(trigger.v4.stack_item_id);
+        let steps = state.engine.event_history.step_budget_v1().steps;
+        let events = state.engine.event_history.len();
+        create_storm_spell_copies(&mut state, &ctx, binding).unwrap();
+        let Some(CommittedEvent::StormCopiesCreatedV1 { copies, .. }) =
+            state.engine.event_history.last()
+        else {
+            panic!("the batch record follows the copies");
+        };
+        assert_eq!(state.engine.event_history.len(), events + copies.len() + 1);
+        assert_eq!(
+            state.engine.event_history.step_budget_v1().steps - steps,
+            u64::try_from(copies.len()).unwrap()
+        );
     }
 
     #[test]
