@@ -46511,14 +46511,6 @@ mod tests {
         assert!(refusal.contains(expected), "{refusal}");
     }
 
-    /// FDN builds alone cannot place Weather the Storm's trigger.
-    fn fdn_only_build() -> bool {
-        cfg!(all(
-            feature = "limited-fdn-fixtures",
-            not(feature = "standard-magezero-fixtures")
-        ))
-    }
-
     /// Weather the Storm with its Storm trigger both placed and still
     /// pending, and a later cast by a seat outside the game. Checking the
     /// pending trigger checks its spell, and so the placed trigger beside
@@ -46568,9 +46560,6 @@ mod tests {
     /// range check before Storm counts it.
     #[test]
     fn restore_entries_refuse_later_caster_outside_the_game_before_storm_counts_casts() {
-        if fdn_only_build() {
-            return;
-        }
         assert_restore_entries_refuse_outside_value(
             &weather_storm_with_later_caster_outside_the_game(),
             "player outside the game",
@@ -46583,9 +46572,6 @@ mod tests {
     /// lost, and an action is refused with the same reason.
     #[test]
     fn storm_check_that_stops_partway_halts_advance_as_it_refuses_step() {
-        if fdn_only_build() {
-            return;
-        }
         let mut state = weather_storm_with_later_caster_outside_the_game();
         state.players[1].has_lost = true;
         let error = issue_and_step_for_test(&mut state.clone(), Action::Pass).unwrap_err();
@@ -48228,7 +48214,22 @@ mod tests {
 
     #[test]
     fn plot_then_free_cast_on_a_later_turn() {
-        let mut state = ready_game_in_main1(2);
+        // Both players have libraries: the later turn is reached through the
+        // engine (#1160), so each per-turn record (the Limited life-loss
+        // ledger among them) begins with its own turn.
+        let mountain = card_id_by_name("Mountain").unwrap();
+        let mut state = GameState::new_from_libraries(
+            &[mountain; 4],
+            &[mountain; 4],
+            |def| card_def::CARD_DEFS[usize::from(def)].name.to_owned(),
+            1,
+        );
+        for _ in 0..2 {
+            put_on_battlefield(&mut state, PlayerId::P0, "Mountain");
+        }
+        state.active_player = PlayerId::P0;
+        state.priority_player = PlayerId::P0;
+        state.step = Step::Main1;
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
 
         assert_eq!(plot_action_candidates(PlayerId::P0, &state), vec![robbery]);
@@ -48248,26 +48249,61 @@ mod tests {
         // Same turn: not castable yet (702.163a).
         assert!(!castable_spells(PlayerId::P0, &state).contains(&robbery));
 
-        // A later turn, still Main1: castable for free.
-        state.turn += 1;
-        state.players[0].mana_pool = [0; 6];
-        assert!(
-            castable_spells(PlayerId::P0, &state).contains(&robbery),
-            "Plotted card should be castable for free on a later turn"
-        );
-        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
-        assert_eq!(state.stack.len(), 1);
-        assert_eq!(state.stack[0].source, robbery);
-        // Free: no Mountain should have been tapped for this cast (both were
-        // already tapped paying the Plot cost and stay that way).
-        assert_eq!(
+        // A later turn, reached by passing through the opponent's turn to
+        // P0's next Main1: castable for free.
+        let plotted = state.turn_key_v1();
+        let mut decision = advance_until_decision(&mut state);
+        for _ in 0..256 {
+            if state.turn_key_v1() > plotted
+                && state.step == Step::Main1
+                && matches!(
+                    decision,
+                    Decision::CastSpellOrPass {
+                        player: PlayerId::P0,
+                        ..
+                    }
+                )
+            {
+                break;
+            }
+            let action = match &decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+                other => panic!("unexpected decision on the way to a later turn: {other:?}"),
+            };
+            step(&mut state, action).unwrap();
+            decision = advance_until_decision(&mut state);
+        }
+        assert_eq!(state.active_player, PlayerId::P0);
+        assert_eq!(state.step, Step::Main1);
+        assert!(state.turn_key_v1() > plotted);
+        match &decision {
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                castable_spells,
+                ..
+            } => assert!(
+                castable_spells.contains(&robbery),
+                "Plotted card should be castable for free on a later turn"
+            ),
+            other => panic!("expected P0's priority, got {other:?}"),
+        }
+        assert!(castable_spells(PlayerId::P0, &state).contains(&robbery));
+        // The untap step untapped both Mountains that paid the Plot cost.
+        let tapped = |state: &GameState| {
             state.players[0]
                 .battlefield
                 .iter()
                 .filter(|&&id| state.objects.get(id).tapped)
-                .count(),
-            2
-        );
+                .count()
+        };
+        assert_eq!(tapped(&state), 0);
+        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].source, robbery);
+        // Free: no Mountain was tapped for this cast.
+        assert_eq!(tapped(&state), 0);
     }
 
     #[test]
@@ -51676,15 +51712,10 @@ mod tests {
     /// stack order or place a copy's damage after it ceased.
     #[test]
     fn cast_receipt_restore_checks_sibling_copy_departures() {
-        let mut cases = vec![(bolt_with_two_ceased_sibling_copies(), false)];
-        // FDN builds alone cannot place Weather the Storm's trigger, as the
-        // merge base's Storm tests there show.
-        if !cfg!(all(
-            feature = "limited-fdn-fixtures",
-            not(feature = "standard-magezero-fixtures")
-        )) {
-            cases.push((weather_with_two_ceased_storm_copies(), true));
-        }
+        let cases = vec![
+            (bolt_with_two_ceased_sibling_copies(), false),
+            (weather_with_two_ceased_storm_copies(), true),
+        ];
         for ((state, [first, second]), uses_storm) in cases {
             assert_eq!(
                 state.objects.get(first).spell_copy_origin,
@@ -52230,13 +52261,6 @@ mod tests {
 
     #[test]
     fn live_storm_copies_restore_above_their_parent() {
-        // FDN builds alone cannot place Weather the Storm's trigger.
-        if cfg!(all(
-            feature = "limited-fdn-fixtures",
-            not(feature = "standard-magezero-fixtures")
-        )) {
-            return;
-        }
         let (state, weather, [first, second]) = weather_with_two_live_storm_copies();
         assert_eq!(
             state

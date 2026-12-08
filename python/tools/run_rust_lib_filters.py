@@ -30,6 +30,11 @@ DEFAULT_FILTER_TIMEOUT_SECONDS = 1800
 # Limited-only cases that fail and are tracked in the named issue; skipped by
 # name until fixed.
 KNOWN_FAILURES_PATH = Path(__file__).with_name("rust_limited_only_known_failures.json")
+# The same for the cases both builds compile, run under Limited (#1160).
+SHARED_KNOWN_FAILURES_PATH = Path(__file__).with_name("rust_limited_shared_known_failures.json")
+# The workspace suite runs this timing gate alone, after the rest of the library
+# (run_rust_workspace_tests.py); next to other cases its time limit says nothing.
+TIMING_GATE = "snapshot::tests::snapshot_clone_cost_is_bounded"
 # Recorded seconds per isolated case on a hosted Linux runner, used only to
 # balance shards; refresh with update_rust_case_seconds.py.
 CASE_SECONDS_PATH = Path(__file__).with_name("rust_case_seconds.json")
@@ -105,8 +110,8 @@ def workflow_limited_filters(path: Path) -> list[str]:
             valued = {"--features", "--test", "--bin", "-p", "--package"}
         else:
             continue
-        if "--limited-only-workflow" in words:
-            continue  # the Limited-only call itself selects no filter
+        if "--limited-only-workflow" in words or "--limited-shared-workflow" in words:
+            continue  # the Limited-only and shared calls themselves select no filter
         index = 0
         while index < len(words):
             word = words[index]
@@ -121,6 +126,28 @@ def workflow_limited_filters(path: Path) -> list[str]:
     if not filters:
         raise ValueError(f"No Limited library filters found in {path}")
     return sorted(set(filters))
+
+
+def limited_selection(names: list[str], selection: dict) -> tuple[list[str], dict]:
+    """The Limited build's cases a Limited-only or shared shard runs, and the known failures it skips.
+
+    Mode "only" takes the cases the default-feature build does not compile; mode "shared" takes the cases it
+    does compile, which the workspace suite runs with default features only (#1160), less the timing gate. Both
+    leave out every case a Limited filter of the workflow already selects, and the known failures of their mode.
+    """
+    shared = selection.get("mode", "only") == "shared"
+    if selection.get("mode", "only") not in ("only", "shared"):
+        raise ValueError(f"Unknown Limited selection mode: {selection.get('mode')!r}")
+    default, covered = set(selection["default"]), selection["covered"]
+    names = [name for name in names
+             if (name in default) == shared and not any(f in name for f in covered)
+             and not (shared and name == TIMING_GATE)]
+    known = json.loads((SHARED_KNOWN_FAILURES_PATH if shared else KNOWN_FAILURES_PATH).read_text())
+    stale = sorted(set(known["cases"]) - set(names))
+    if stale:
+        kind = "shared Limited" if shared else "Limited-only"
+        raise ValueError(f"Known failures are no longer {kind} cases: {stale}")
+    return [name for name in names if name not in known["cases"]], known
 
 
 def compiled_names(executable: str, test_filter: str, timeout: int, *, ignored: bool) -> list[str]:
@@ -422,19 +449,15 @@ def main() -> int:
             if limited_only:
                 # Cases only the Limited build compiles: the workspace suite
                 # never runs them, so run each one no Limited step selects.
+                # In shared mode, the cases both builds compile: the workspace
+                # suite runs them with default features only.
                 selection = json.loads(Path(limited_only).read_text())
-                default, covered = set(selection["default"]), selection["covered"]
-                names = [name for name in names
-                         if name not in default and not any(f in name for f in covered)]
-                known = json.loads(KNOWN_FAILURES_PATH.read_text())
-                stale = sorted(set(known["cases"]) - set(names))
-                if stale:
-                    raise ValueError(f"Known failures are no longer Limited-only cases: {stale}")
+                names, known = limited_selection(names, selection)
                 print(json.dumps({"skipped_known_failures": known["cases"], "issue": known["issue"]}),
                       flush=True)
-                names = [name for name in names if name not in known["cases"]]
                 ignored = [name for name in ignored if name in names]
-                filters = [f"Limited-only cases outside {len(covered)} workflow filters"]
+                kind = "Shared" if selection.get("mode") == "shared" else "Limited-only"
+                filters = [f"{kind} cases outside {len(selection['covered'])} workflow filters"]
             if not names or not set(ignored) <= set(names) or (ignored and not skip_ignored):
                 raise ValueError("Sharded inventory is empty or contains unexpected ignored tests")
             # Preserve existing #[ignore] behavior only when explicitly requested.
@@ -487,15 +510,20 @@ def main() -> int:
     parser.add_argument("--limited-only-workflow", type=Path,
                         help="Run every case only the Limited build compiles that no Limited "
                              "filter in this workflow selects")
+    parser.add_argument("--limited-shared-workflow", type=Path,
+                        help="Run every case both the Limited and the default-feature builds compile that no "
+                             "Limited filter in this workflow selects, under Limited")
     parser.add_argument("--default-library-list", type=Path,
-                        help="With --limited-only-workflow: the default-feature library case names written by "
-                             "--write-default-library-list, instead of building that library here")
+                        help="With --limited-only-workflow or --limited-shared-workflow: the default-feature "
+                             "library case names written by --write-default-library-list, instead of building "
+                             "that library here")
     parser.add_argument("--write-default-library-list", type=Path,
                         help="Only build the default-feature library test binary and write its case names here")
     parser.add_argument("filters", nargs="*")
     args = parser.parse_args()
     if args.write_default_library_list is not None:
         if (args.features is not None or args.filters or args.limited_only_workflow is not None
+                or args.limited_shared_workflow is not None
                 or args.default_library_list is not None or args.shard_index is not None
                 or args.shard_count is not None or args.filter_timeout_seconds is not None
                 or args.nocapture or args.skip_ignored or args.isolated_cases):
@@ -504,18 +532,23 @@ def main() -> int:
         return 0
     if args.features is None:
         parser.error("--features is required")
-    if args.default_library_list is not None and args.limited_only_workflow is None:
-        parser.error("--default-library-list requires --limited-only-workflow")
-    if args.limited_only_workflow is not None:
+    if args.limited_only_workflow is not None and args.limited_shared_workflow is not None:
+        parser.error("--limited-only-workflow and --limited-shared-workflow are exclusive")
+    workflow, mode, option = ((args.limited_only_workflow, "only", "--limited-only-workflow")
+                              if args.limited_shared_workflow is None
+                              else (args.limited_shared_workflow, "shared", "--limited-shared-workflow"))
+    if args.default_library_list is not None and workflow is None:
+        parser.error("--default-library-list requires --limited-only-workflow or --limited-shared-workflow")
+    if workflow is not None:
         if args.filters:
-            parser.error("--limited-only-workflow takes no filters")
+            parser.error(f"{option} takes no filters")
         if not args.isolated_cases:
-            parser.error("--limited-only-workflow requires --isolated-cases")
-        covered = workflow_limited_filters(args.limited_only_workflow)
+            parser.error(f"{option} requires --isolated-cases")
+        covered = workflow_limited_filters(workflow)
         default = (read_default_library_list(args.default_library_list) if args.default_library_list is not None
                    else default_library_names())
-        selection = Path(tempfile.mkdtemp()) / "limited_only_selection.json"
-        selection.write_text(json.dumps({"default": default, "covered": covered}))
+        selection = Path(tempfile.mkdtemp()) / f"limited_{mode}_selection.json"
+        selection.write_text(json.dumps({"mode": mode, "default": default, "covered": covered}))
         filters = []
     else:
         filters = valid_filters(args.filters)
@@ -541,7 +574,7 @@ def main() -> int:
     environment[NOCAPTURE_ENV] = "1" if args.nocapture else "0"
     environment[SKIP_IGNORED_ENV] = "1" if args.skip_ignored else "0"
     environment[ISOLATED_CASES_ENV] = "1" if args.isolated_cases else "0"
-    environment[LIMITED_ONLY_ENV] = str(selection) if args.limited_only_workflow else ""
+    environment[LIMITED_ONLY_ENV] = str(selection) if workflow is not None else ""
     runner = [sys.executable, str(Path(__file__).resolve()), "--run"]
     configuration = "target.'cfg(all())'.runner=" + json.dumps(runner)
     command = [

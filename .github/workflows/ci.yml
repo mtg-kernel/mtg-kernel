@@ -1602,6 +1602,27 @@ jobs:
           test -n "$list" || { echo "Missing the default library case list" >&2; exit 1; }
           python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures --shard-index "$shard" --shard-count 3 --isolated-cases --skip-ignored --limited-only-workflow .github/workflows/ci.yml --default-library-list "$list"
 
+      # The cases both builds compile run in the workspace suite with default
+      # features only, so one that fails only under Limited went unseen
+      # (#1160). Each shard also runs its share of them here, under Limited,
+      # isolated like the cases above, less those a Limited filter above
+      # selects and the timing gate (known failures:
+      # python/tools/rust_limited_shared_known_failures.json).
+      - name: Validate the shared library cases under Limited
+        if: ${{ !cancelled() && startsWith(matrix.group, 'limited-only') }}
+        run: |
+          if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            export CARGO_BUILD_JOBS=2
+          fi
+          shard=0
+          if [ '${{ matrix.group }}' != limited-only ]; then
+            shard='${{ matrix.group }}'
+            shard="${shard##*-}"
+          fi
+          list=$(find limited-default-list -mindepth 2 -maxdepth 2 -type f -name default-library-list.json | sort -V | tail -n 1)
+          test -n "$list" || { echo "Missing the default library case list" >&2; exit 1; }
+          python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures --shard-index "$shard" --shard-count 3 --isolated-cases --skip-ignored --limited-shared-workflow .github/workflows/ci.yml --default-library-list "$list"
+
       - name: Report the hosted Linux runner's memory use
         if: always() && steps.memory_guard.outcome == 'success'
         uses: ./.github/actions/memory-guard

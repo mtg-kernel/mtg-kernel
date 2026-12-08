@@ -93,7 +93,8 @@ class DefaultListTests(unittest.TestCase):
                       ["--isolated-cases"], ["--skip-ignored"], ["--nocapture"],
                       ["--filter-timeout-seconds", "1800"], ["--filter-timeout-seconds", "0"],
                       ["--default-library-list", "other.json"],
-                      ["--limited-only-workflow", str(ROOT / ".github" / "workflows" / "ci.yml")]):
+                      ["--limited-only-workflow", str(ROOT / ".github" / "workflows" / "ci.yml")],
+                      ["--limited-shared-workflow", str(ROOT / ".github" / "workflows" / "ci.yml")]):
             with self.subTest(extra=extra), patch("sys.stderr"), self.assertRaises(SystemExit):
                 self.run_main("--write-default-library-list", str(self.path), *extra)
 
@@ -167,6 +168,80 @@ class DefaultListTests(unittest.TestCase):
             filters.os.environ.pop("GITHUB_SHA", None)
             self.assertEqual(REAL_PROVENANCE(), {"commit": None, "features": "default", "rustc_host": None,
                                                  "rustc_release": None})
+
+    def test_a_shared_shard_takes_the_default_cases_from_the_list(self):
+        self.path.write_text(json.dumps(CURRENT_LIST), encoding="utf-8")
+        workflow = ROOT / ".github" / "workflows" / "ci.yml"
+        with patch.object(filters, "default_library_names", refuse_build):
+            code, calls = self.run_main(
+                "--features", "limited-fdn-fixtures", "--shard-index", "2", "--shard-count", "3",
+                "--isolated-cases", "--skip-ignored", "--limited-shared-workflow", str(workflow),
+                "--default-library-list", str(self.path))
+        self.assertEqual(code, 0)
+        ((command, environment),) = calls
+        self.assertIn("--lib", command)
+        selection = json.loads(Path(environment[filters.LIMITED_ONLY_ENV]).read_text())
+        self.assertEqual((selection["mode"], selection["default"]), ("shared", NAMES))
+        self.assertEqual(selection["covered"], filters.workflow_limited_filters(workflow))
+        self.assertEqual(json.loads(environment[filters.SHARD_ENV]), [2, 3])
+
+    def test_a_limited_only_shard_names_its_mode(self):
+        self.path.write_text(json.dumps(CURRENT_LIST), encoding="utf-8")
+        code, calls = self.run_main(
+            "--features", "limited-fdn-fixtures", "--shard-index", "0", "--shard-count", "3",
+            "--isolated-cases", "--skip-ignored", "--limited-only-workflow",
+            str(ROOT / ".github" / "workflows" / "ci.yml"), "--default-library-list", str(self.path))
+        selection = json.loads(Path(calls[0][1][filters.LIMITED_ONLY_ENV]).read_text())
+        self.assertEqual((code, selection["mode"]), (0, "only"))
+
+    def test_the_shared_mode_takes_the_same_options_as_the_limited_only_mode(self):
+        workflow = str(ROOT / ".github" / "workflows" / "ci.yml")
+        shard = ["--features", "x", "--shard-index", "0", "--shard-count", "1"]
+        for arguments in ([*shard, "--isolated-cases", "--limited-only-workflow", workflow,
+                           "--limited-shared-workflow", workflow],
+                          [*shard, "--isolated-cases", "--limited-shared-workflow", workflow, "some_filter::"],
+                          [*shard, "--limited-shared-workflow", workflow]):
+            with self.subTest(arguments=arguments), patch("sys.stderr"), self.assertRaises(SystemExit):
+                self.run_main(*arguments)
+
+    def known(self, cases: list[str]) -> Path:
+        path = Path(self.directory.name) / f"known-{len(list(Path(self.directory.name).iterdir()))}.json"
+        path.write_text(json.dumps({"issue": "https://example.invalid/issue", "cases": cases}), encoding="utf-8")
+        return path
+
+    def test_each_mode_runs_its_side_of_the_default_list(self):
+        compiled = ["alpha::one", "beta::two", "covered::case", "limited::only", filters.TIMING_GATE]
+        selection = {"default": ["alpha::one", "beta::two", "covered::case", filters.TIMING_GATE],
+                     "covered": ["covered::"]}
+        with patch.object(filters, "KNOWN_FAILURES_PATH", self.known([])), \
+                patch.object(filters, "SHARED_KNOWN_FAILURES_PATH", self.known(["beta::two"])):
+            # A selection that names no mode is the Limited-only one, as before.
+            self.assertEqual(filters.limited_selection(compiled, selection)[0], ["limited::only"])
+            self.assertEqual(filters.limited_selection(compiled, {**selection, "mode": "only"})[0],
+                             ["limited::only"])
+            # Shared: the default cases, less the covered case, the timing gate and the known failure.
+            names, known = filters.limited_selection(compiled, {**selection, "mode": "shared"})
+            self.assertEqual((names, known["cases"]), (["alpha::one"], ["beta::two"]))
+            with self.assertRaisesRegex(ValueError, "Unknown Limited selection mode"):
+                filters.limited_selection(compiled, {**selection, "mode": "other"})
+
+    def test_a_known_failure_outside_its_mode_is_refused(self):
+        compiled = ["alpha::one", "limited::only"]
+        selection = {"default": ["alpha::one"], "covered": []}
+        with patch.object(filters, "KNOWN_FAILURES_PATH", self.known(["alpha::one"])), \
+                patch.object(filters, "SHARED_KNOWN_FAILURES_PATH", self.known(["limited::only"])):
+            with self.assertRaisesRegex(ValueError, "no longer Limited-only cases"):
+                filters.limited_selection(compiled, {**selection, "mode": "only"})
+            with self.assertRaisesRegex(ValueError, "no longer shared Limited cases"):
+                filters.limited_selection(compiled, {**selection, "mode": "shared"})
+
+    def test_the_checked_in_known_failure_lists_name_their_issues(self):
+        for path in (filters.KNOWN_FAILURES_PATH, filters.SHARED_KNOWN_FAILURES_PATH):
+            with self.subTest(path=path.name):
+                record = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(sorted(record), ["cases", "issue"])
+                self.assertTrue(record["issue"].startswith("https://github.com/"))
+                self.assertEqual(record["cases"], sorted(set(record["cases"])))
 
     def test_without_the_list_a_shard_still_builds_the_default_library(self):
         with patch.object(filters, "default_library_names", lambda: list(NAMES)):

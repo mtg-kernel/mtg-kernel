@@ -914,6 +914,7 @@ FROZEN_RELEVANCE = [
     ("python/tools/rust_case_seconds.json", True, True, "pr"),
     ("python/tools/rust_case_timeout_seconds.json", True, True, "pr"),
     ("python/tools/rust_limited_only_known_failures.json", True, True, "pr"),
+    ("python/tools/rust_limited_shared_known_failures.json", True, True, "pr"),
     ("python/tools/run_rust_integration_tests.py", True, True, "pr"),
     ("python/tools/rust_integration_module_seconds.json", True, True, "pr"),
     ("python/tools/check_rust_integration_inventory.py", True, True, "pr"),

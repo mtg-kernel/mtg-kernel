@@ -574,6 +574,7 @@ class MatrixTests(unittest.TestCase):
         eternal = job_block("rust-eternal-integration-parts", "eternal-integration-inventory")
         library = job_block("rust-workspace-lib-parts", "workspace-lib-inventory")
         cases = [(limited, "limited-only", "--limited-only-workflow"),
+                 (limited, "limited-only", "--limited-shared-workflow"),
                  (limited, "limited-model", "current_mixed_policy_v1::"),
                  (eternal, "eternal-integration", "--executed-list"),
                  (library, "workspace-lib", "--executed-list")]
@@ -949,8 +950,9 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("--write-default-library-list default-library-list.json", build)
         self.assertIn("name: limited-default-list-${{ matrix.os }}-${{ github.run_attempt }}", build)
         self.assertIn("pattern: limited-default-list-${{ matrix.os }}-*", limited)
-        (line,) = [line for line in limited.splitlines() if "--limited-only-workflow" in line]
-        self.assertIn('--default-library-list "$list"', line)
+        for marker in ("--limited-only-workflow", "--limited-shared-workflow"):
+            (line,) = [line for line in limited.splitlines() if marker in line]
+            self.assertIn('--default-library-list "$list"', line)
         # The shared Limited build's own download pattern does not pick up the list.
         self.assertIn("pattern: limited-build-${{ matrix.os }}-*", limited)
 
