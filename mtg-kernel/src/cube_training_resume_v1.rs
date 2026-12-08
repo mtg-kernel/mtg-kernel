@@ -1,10 +1,11 @@
 use super::{
     as_external, check_sampled_commit, check_stop_ledger, damaged, external_io,
     index_from_update_path, invalid, json_bytes, ledger_path_for_kind, plan_recovery,
-    proof_mismatch, proof_unneeded, publish_bytes, publish_fresh_bytes, published_update_indices,
-    read_commit, read_json, record_process_death, replace_bytes, run_samples_pilot_path,
-    sha256_hex, stop_paths, store_directory, sync_directory, sync_parent_chain, update_directories,
-    update_name, HostLossPolicy, RunConfig, StopRecord, TrainingDriverError,
+    proof_mismatch, proof_unneeded, publish_bytes, publish_fresh_bytes, published_stage_target,
+    published_update_indices, read_commit, read_json, record_process_death, replace_bytes,
+    run_samples_pilot_path, sha256_hex, stop_paths, store_directory, sync_directory,
+    sync_parent_chain, update_directories, update_name, HostLossPolicy, RunConfig, StopRecord,
+    TrainingDriverError,
 };
 #[path = "cube_training_manifest_v1.rs"]
 mod manifest;
@@ -329,7 +330,14 @@ pub(super) fn check_resume(
     // #1161 finding 2: recovery is planned against its destinations before the
     // receipt is published or the interrupted batch is deleted.
     plan_recovery(config, next)?;
-    if receipt_path(root, proof.entry_seq).try_exists()? {
+    // #1161 finding 3 (round 2): every durable receipt is read and validated
+    // before the already-used decision, so a damaged one is damage, never a
+    // used entry.
+    let receipts = durable_receipts(root)?;
+    if receipts
+        .iter()
+        .any(|receipt| receipt.entry_seq == proof.entry_seq)
+    {
         return Err(proof_mismatch("resume entry was already used"));
     }
     let marked = if marker.try_exists()? {
@@ -341,7 +349,7 @@ pub(super) fn check_resume(
     // latest durable receipt, not only the marker's. A stop between a receipt's
     // publication and the marker's replacement, or a clean close and a fresh
     // marker after it, never rolls the authorization history back.
-    let previous = latest_receipt(root, marked)?;
+    let previous = latest_receipt(receipts, marked);
     proof.verify(config, next, previous).map(Some)
 }
 
@@ -394,42 +402,56 @@ fn refuse_l3_stop(config: &RunConfig, stops: &[PathBuf]) -> Result<(), TrainingD
     Err(TrainingDriverError::StoppedWithoutResolution)
 }
 
-/// #1161 finding 3: the latest durable resume receipt (the one binding the
-/// longest manifest prefix), from `resumes/` and the marker's copy. Staging
-/// debris and other names are ignored; a receipt that does not parse or names
-/// another entry is damage.
-fn latest_receipt(
-    root: &Path,
-    marked: Option<ResumeReceipt>,
-) -> Result<Option<ResumeReceipt>, TrainingDriverError> {
-    let mut latest = marked;
+/// The entry a receipt name `entry-<20 digits>.json` records.
+fn receipt_seq(name: &str) -> Option<u64> {
+    name.strip_prefix("entry-")
+        .and_then(|name| name.strip_suffix(".json"))
+        .filter(|seq| seq.len() == 20 && seq.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|seq| seq.parse().ok())
+}
+
+/// #1161 finding 3 (round 2): every durable receipt in `resumes/`, read with
+/// the strict reader and checked against its name, before any decision uses
+/// them. Only the publisher's staging debris for a receipt name is skipped;
+/// any other entry is damage, and so is a receipt that does not parse or
+/// names another entry.
+fn durable_receipts(root: &Path) -> Result<Vec<ResumeReceipt>, TrainingDriverError> {
     let directory = root.join("resumes");
     if !store_directory(&directory)? {
-        return Ok(latest);
+        return Ok(Vec::new());
     }
+    let mut receipts = Vec::new();
     for entry in fs::read_dir(&directory)? {
-        let path = entry?.path();
-        let Some(seq) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix("entry-"))
-            .and_then(|name| name.strip_suffix(".json"))
-            .filter(|seq| seq.len() == 20 && seq.bytes().all(|byte| byte.is_ascii_digit()))
-            .and_then(|seq| seq.parse::<u64>().ok())
-        else {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if published_stage_target(&name)
+            .and_then(receipt_seq)
+            .is_some()
+        {
             continue;
-        };
-        let receipt: ResumeReceipt = read_json(&path)?;
+        }
+        let seq = receipt_seq(&name)
+            .ok_or_else(|| damaged(format!("resumes/ holds an unexpected entry: {name}")))?;
+        let receipt: ResumeReceipt = read_json(&entry.path())?;
         if receipt.entry_seq != seq {
             return Err(damaged("a resume receipt names another entry"));
         }
-        if latest.as_ref().is_none_or(|current| {
-            (receipt.manifest_len, receipt.entry_seq) > (current.manifest_len, current.entry_seq)
-        }) {
-            latest = Some(receipt);
-        }
+        receipts.push(receipt);
     }
-    Ok(latest)
+    Ok(receipts)
+}
+
+/// #1161 finding 3: the latest durable resume receipt (the one binding the
+/// longest manifest prefix), from the validated receipts and the marker's copy.
+fn latest_receipt(
+    receipts: Vec<ResumeReceipt>,
+    marked: Option<ResumeReceipt>,
+) -> Option<ResumeReceipt> {
+    marked
+        .into_iter()
+        .chain(receipts)
+        .max_by_key(|receipt| (receipt.manifest_len, receipt.entry_seq))
 }
 
 fn saved_policy_replays(root: &Path) -> Result<bool, TrainingDriverError> {

@@ -1344,6 +1344,24 @@ fn sync_parent_chain(root: &Path) -> Result<(), TrainingDriverError> {
     Ok(())
 }
 
+/// The final name a publisher staging file stands for: `publish_fresh_bytes`
+/// stages `<final>` as `.<final>.tmp-<pid>-<seq>` in the same directory. None
+/// for any other name.
+fn published_stage_target(name: &str) -> Option<&str> {
+    let (target, suffix) = name.strip_prefix('.')?.rsplit_once(".tmp-")?;
+    let (pid, seq) = suffix.split_once('-')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    (!target.is_empty() && digits(pid) && digits(seq)).then_some(target)
+}
+
+/// Whether `name` is a `replace_bytes` staging file, `.replace-<pid>-<seq>`.
+fn is_replace_stage(name: &str) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    name.strip_prefix(".replace-")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(pid, seq)| digits(pid) && digits(seq))
+}
+
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
     let mut file = File::create(path)?;
     file.write_all(bytes)?;
