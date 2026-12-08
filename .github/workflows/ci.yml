@@ -1606,8 +1606,10 @@ jobs:
       # features only, so one that fails only under Limited went unseen
       # (#1160). Each shard also runs its share of them here, under Limited,
       # isolated like the cases above, less those a Limited filter above
-      # selects and the timing gate (known failures:
-      # python/tools/rust_limited_shared_known_failures.json).
+      # selects and the timing gate.
+      # python/tools/rust_limited_shared_known_failures.json names the known
+      # failures (#1168) and the families bound to the default (Pauper)
+      # catalog left out by name prefix, each with its reason.
       - name: Validate the shared library cases under Limited
         if: ${{ !cancelled() && startsWith(matrix.group, 'limited-only') }}
         run: |

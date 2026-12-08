@@ -132,20 +132,32 @@ def limited_selection(names: list[str], selection: dict) -> tuple[list[str], dic
     """The Limited build's cases a Limited-only or shared shard runs, and the known failures it skips.
 
     Mode "only" takes the cases the default-feature build does not compile; mode "shared" takes the cases it
-    does compile, which the workspace suite runs with default features only (#1160), less the timing gate. Both
-    leave out every case a Limited filter of the workflow already selects, and the known failures of their mode.
+    does compile, which the workspace suite runs with default features only (#1160), less the timing gate and
+    the families bound to the default (Pauper) catalog that the known-failure file excludes by name prefix, each
+    with its reason. Both leave out every case a Limited filter of the workflow already selects, and the known
+    failures of their mode. An excluded prefix that matches no case, or a known failure that is not a case of
+    the mode, is refused as stale.
     """
     shared = selection.get("mode", "only") == "shared"
     if selection.get("mode", "only") not in ("only", "shared"):
         raise ValueError(f"Unknown Limited selection mode: {selection.get('mode')!r}")
+    kind = "shared Limited" if shared else "Limited-only"
     default, covered = set(selection["default"]), selection["covered"]
     names = [name for name in names
              if (name in default) == shared and not any(f in name for f in covered)
              and not (shared and name == TIMING_GATE)]
     known = json.loads((SHARED_KNOWN_FAILURES_PATH if shared else KNOWN_FAILURES_PATH).read_text())
+    excluded = known.get("excluded_prefixes", {})
+    if not isinstance(excluded, dict) or not all(
+            isinstance(prefix, str) and prefix and isinstance(reason, str) and reason.strip()
+            for prefix, reason in excluded.items()):
+        raise ValueError("Excluded prefixes must map a nonempty name prefix to its reason")
+    stale = sorted(prefix for prefix in excluded if not any(name.startswith(prefix) for name in names))
+    if stale:
+        raise ValueError(f"Excluded prefixes match no {kind} case: {stale}")
+    names = [name for name in names if not name.startswith(tuple(excluded))]
     stale = sorted(set(known["cases"]) - set(names))
     if stale:
-        kind = "shared Limited" if shared else "Limited-only"
         raise ValueError(f"Known failures are no longer {kind} cases: {stale}")
     return [name for name in names if name not in known["cases"]], known
 
@@ -453,7 +465,8 @@ def main() -> int:
                 # suite runs them with default features only.
                 selection = json.loads(Path(limited_only).read_text())
                 names, known = limited_selection(names, selection)
-                print(json.dumps({"skipped_known_failures": known["cases"], "issue": known["issue"]}),
+                print(json.dumps({"skipped_known_failures": known["cases"], "issue": known["issue"],
+                                  "excluded_prefixes": known.get("excluded_prefixes", {})}),
                       flush=True)
                 ignored = [name for name in ignored if name in names]
                 kind = "Shared" if selection.get("mode") == "shared" else "Limited-only"

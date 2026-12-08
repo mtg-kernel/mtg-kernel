@@ -236,12 +236,44 @@ class DefaultListTests(unittest.TestCase):
                 filters.limited_selection(compiled, {**selection, "mode": "shared"})
 
     def test_the_checked_in_known_failure_lists_name_their_issues(self):
-        for path in (filters.KNOWN_FAILURES_PATH, filters.SHARED_KNOWN_FAILURES_PATH):
+        for path, keys in ((filters.KNOWN_FAILURES_PATH, ["cases", "issue"]),
+                           (filters.SHARED_KNOWN_FAILURES_PATH, ["cases", "excluded_prefixes", "issue"])):
             with self.subTest(path=path.name):
                 record = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual(sorted(record), ["cases", "issue"])
+                self.assertEqual(sorted(record), keys)
                 self.assertTrue(record["issue"].startswith("https://github.com/"))
                 self.assertEqual(record["cases"], sorted(set(record["cases"])))
+                # A named case under an excluded prefix would never run anyway.
+                prefixes = tuple(record.get("excluded_prefixes", {}))
+                self.assertFalse([case for case in record["cases"] if prefixes and case.startswith(prefixes)])
+                for prefix, reason in record.get("excluded_prefixes", {}).items():
+                    self.assertTrue(prefix and reason.strip(), prefix)
+
+    def known_with_prefixes(self, cases: list[str], prefixes: object) -> Path:
+        path = self.known(cases)
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["excluded_prefixes"] = prefixes
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return path
+
+    def test_the_shared_mode_leaves_out_excluded_prefixes_with_their_reasons(self):
+        compiled = ["alpha::one", "pauper_training::a", "pauper_training::b", "native_store_x::c", "beta::two"]
+        selection = {"mode": "shared", "default": compiled, "covered": []}
+        prefixes = {"pauper_training::": "bound to the default catalog", "native_store_": "also bound"}
+        with patch.object(filters, "SHARED_KNOWN_FAILURES_PATH", self.known_with_prefixes(["beta::two"], prefixes)):
+            names, known = filters.limited_selection(compiled, selection)
+        self.assertEqual(names, ["alpha::one"])
+        self.assertEqual(known["excluded_prefixes"], prefixes)
+        # A prefix that matches nothing is stale; a known failure under an excluded prefix no longer runs, so it
+        # is stale too; a prefix needs a reason.
+        for cases, bad in ((["beta::two"], {**prefixes, "gone::": "no case"}),
+                           (["pauper_training::a"], prefixes),
+                           (["beta::two"], {"pauper_training::": " "}),
+                           (["beta::two"], ["pauper_training::"])):
+            known = self.known_with_prefixes(cases, bad)
+            with self.subTest(cases=cases, prefixes=bad), \
+                    patch.object(filters, "SHARED_KNOWN_FAILURES_PATH", known), self.assertRaises(ValueError):
+                filters.limited_selection(compiled, selection)
 
     def test_without_the_list_a_shard_still_builds_the_default_library(self):
         with patch.object(filters, "default_library_names", lambda: list(NAMES)):

@@ -46259,6 +46259,65 @@ mod tests {
         state
     }
 
+    /// [`ready_game_in_main1`] with four-Mountain libraries for both
+    /// players, so the game can pass through whole turns (#1160).
+    fn ready_game_with_libraries_in_main1(p0_mountains: u32) -> GameState {
+        let mountain = card_id_by_name("Mountain").unwrap();
+        let mut state = GameState::new_from_libraries(
+            &[mountain; 4],
+            &[mountain; 4],
+            |def| card_def::CARD_DEFS[usize::from(def)].name.to_owned(),
+            1,
+        );
+        for _ in 0..p0_mountains {
+            put_on_battlefield(&mut state, PlayerId::P0, "Mountain");
+        }
+        state.active_player = PlayerId::P0;
+        state.priority_player = PlayerId::P0;
+        state.step = Step::Main1;
+        state
+    }
+
+    /// Passes through the engine, the opponent's turn included, to P0's
+    /// priority in Main1 of a later turn, and returns that decision. The
+    /// turn is never edited directly, so each per-turn record (the Limited
+    /// life-loss ledger among them) begins with its own turn (#1160).
+    fn pass_to_p0_main1_of_a_later_turn(state: &mut GameState) -> Decision {
+        let from = state.turn_key_v1();
+        let mut decision = advance_until_decision(state);
+        for _ in 0..256 {
+            if state.turn_key_v1() > from
+                && state.step == Step::Main1
+                && matches!(
+                    decision,
+                    Decision::CastSpellOrPass {
+                        player: PlayerId::P0,
+                        ..
+                    }
+                )
+            {
+                return decision;
+            }
+            let action = match &decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+                other => panic!("unexpected decision on the way to a later turn: {other:?}"),
+            };
+            step(state, action).unwrap();
+            decision = advance_until_decision(state);
+        }
+        panic!("P0's Main1 of a later turn was not reached");
+    }
+
+    /// P0's Main1 of its second turn, reached through the engine.
+    fn ready_game_in_main1_of_a_later_turn(p0_mountains: u32) -> GameState {
+        let mut state = ready_game_with_libraries_in_main1(p0_mountains);
+        pass_to_p0_main1_of_a_later_turn(&mut state);
+        assert_eq!(state.turn_key_v1(), 2);
+        state
+    }
+
     #[test]
     fn affinity_reducer_counts_only_controlled_artifact_permanents_and_floors_generic() {
         let mut state = ready_game_in_main1(0);
@@ -48214,22 +48273,8 @@ mod tests {
 
     #[test]
     fn plot_then_free_cast_on_a_later_turn() {
-        // Both players have libraries: the later turn is reached through the
-        // engine (#1160), so each per-turn record (the Limited life-loss
-        // ledger among them) begins with its own turn.
-        let mountain = card_id_by_name("Mountain").unwrap();
-        let mut state = GameState::new_from_libraries(
-            &[mountain; 4],
-            &[mountain; 4],
-            |def| card_def::CARD_DEFS[usize::from(def)].name.to_owned(),
-            1,
-        );
-        for _ in 0..2 {
-            put_on_battlefield(&mut state, PlayerId::P0, "Mountain");
-        }
-        state.active_player = PlayerId::P0;
-        state.priority_player = PlayerId::P0;
-        state.step = Step::Main1;
+        // The later turn is reached through the engine (#1160).
+        let mut state = ready_game_with_libraries_in_main1(2);
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
 
         assert_eq!(plot_action_candidates(PlayerId::P0, &state), vec![robbery]);
@@ -48252,29 +48297,7 @@ mod tests {
         // A later turn, reached by passing through the opponent's turn to
         // P0's next Main1: castable for free.
         let plotted = state.turn_key_v1();
-        let mut decision = advance_until_decision(&mut state);
-        for _ in 0..256 {
-            if state.turn_key_v1() > plotted
-                && state.step == Step::Main1
-                && matches!(
-                    decision,
-                    Decision::CastSpellOrPass {
-                        player: PlayerId::P0,
-                        ..
-                    }
-                )
-            {
-                break;
-            }
-            let action = match &decision {
-                Decision::CastSpellOrPass { .. } => Action::Pass,
-                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
-                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
-                other => panic!("unexpected decision on the way to a later turn: {other:?}"),
-            };
-            step(&mut state, action).unwrap();
-            decision = advance_until_decision(&mut state);
-        }
+        let decision = pass_to_p0_main1_of_a_later_turn(&mut state);
         assert_eq!(state.active_player, PlayerId::P0);
         assert_eq!(state.step, Step::Main1);
         assert!(state.turn_key_v1() > plotted);
@@ -55058,8 +55081,7 @@ mod tests {
         }
         issue_and_step_for_test(&mut escape, Action::CastSpell(sleep)).unwrap();
 
-        let mut plotted = ready_game_in_main1(0);
-        plotted.turn = 2;
+        let mut plotted = ready_game_in_main1_of_a_later_turn(0);
         let robbery = put_in_hand(&mut plotted, PlayerId::P0, "Highway Robbery");
         event::propose_and_commit(
             &mut plotted,
@@ -55142,8 +55164,7 @@ mod tests {
         }
         issue_and_step_for_test(&mut escape, Action::CastSpell(sleep)).unwrap();
 
-        let mut plotted = ready_game_in_main1(0);
-        plotted.turn = 2;
+        let mut plotted = ready_game_in_main1_of_a_later_turn(0);
         let robbery = put_in_hand(&mut plotted, PlayerId::P0, "Highway Robbery");
         event::propose_and_commit(
             &mut plotted,
@@ -56051,8 +56072,7 @@ mod tests {
 
     #[test]
     fn plot_marker_is_exact_incarnation_provenance_and_survives_only_an_aborted_retry() {
-        let mut resolved = ready_game_in_main1(4);
-        resolved.turn = 2;
+        let mut resolved = ready_game_in_main1_of_a_later_turn(4);
         let robbery = put_in_hand(&mut resolved, PlayerId::P0, "Highway Robbery");
         event::propose_and_commit(
             &mut resolved,
@@ -56099,8 +56119,7 @@ mod tests {
             CastMethodV4::Normal
         );
 
-        let mut retry = ready_game_in_main1(0);
-        retry.turn = 2;
+        let mut retry = ready_game_in_main1_of_a_later_turn(0);
         let robbery = put_in_hand(&mut retry, PlayerId::P0, "Highway Robbery");
         event::propose_and_commit(&mut retry, ProposedEvent::zone_change(robbery, Zone::Exile));
         retry.objects.get_mut(robbery).plotted_turn = Some(1);
