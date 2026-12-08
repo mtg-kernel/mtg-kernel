@@ -147,6 +147,7 @@ fn run(state: &mut GameState, operation: OperationV1) -> Result<(), String> {
     }
     let original = WorldV1::capture(state)?;
     let mut prepared = state.clone();
+    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &prepared);
     let applied = apply(&mut prepared, &operation);
     if crate::step_bound_v1::carry_staged_work_v1(state, &mut prepared) {
         return Ok(());

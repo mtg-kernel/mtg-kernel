@@ -1518,6 +1518,7 @@ fn replay_general_current_slots_v69(
         ReplayInputV1::Borrowed {
             original,
             validation_budget: None,
+            driver: false,
         },
         operation,
         answers,
@@ -1632,6 +1633,7 @@ impl ValidationReplayV1 {
             ReplayInputV1::Borrowed {
                 original,
                 validation_budget: self.0.as_mut(),
+                driver: false,
             },
             operation,
             answers,
@@ -1702,6 +1704,7 @@ fn replay_pending_step_v1(
         ReplayInputV1::Borrowed {
             original: &seeded,
             validation_budget: Some(&mut meter),
+            driver: crate::step_bound_v1::is_driver_world_v1(state),
         },
         operation,
         answers,
@@ -1720,6 +1723,7 @@ fn replay_live_v1(state: &GameState, operation: &OperationV1) -> ReplayedV1 {
         ReplayInputV1::Borrowed {
             original: state,
             validation_budget: Some(&mut meter),
+            driver: crate::step_bound_v1::is_driver_world_v1(state),
         },
         operation,
         &[],
@@ -1732,9 +1736,14 @@ fn replay_live_v1(state: &GameState, operation: &OperationV1) -> ReplayedV1 {
 }
 
 enum ReplayInputV1<'a> {
+    /// `driver`: the replay runs a driver world's own operation or answer,
+    /// its world adopted by that driver world or its budget carried back to
+    /// it, so the staged world is a driver world while the operation runs
+    /// (#1093). A validation replay's is not.
     Borrowed {
         original: &'a GameState,
         validation_budget: Option<&'a mut crate::event_history_v1::StepBudgetV1>,
+        driver: bool,
     },
     /// An owned restored input of a Drake custody validation, with the
     /// meter of the interval that validation is charged to, if any.
@@ -1799,6 +1808,7 @@ fn replay_general_input_v1(
         ReplayInputV1::Borrowed {
             original,
             validation_budget,
+            ..
         } => validation_budget
             .as_deref()
             .copied()
@@ -1895,16 +1905,17 @@ fn replay_general_input_v1(
             })
             .unwrap_or(true),
     };
-    let (mut staged, original, mut validation_budget) = match input {
+    let (mut staged, original, mut validation_budget, driver) = match input {
         ReplayInputV1::Borrowed {
             original,
             validation_budget,
+            driver,
         } => {
             let staged = match current_slots {
                 Some(input) => genesis_current_slots_v69::materialize(original, operation, input)?,
                 None => original.clone(),
             };
-            (staged, Some(original), validation_budget)
+            (staged, Some(original), validation_budget, driver)
         }
         ReplayInputV1::DrakeValidation {
             original,
@@ -1915,7 +1926,7 @@ fn replay_general_input_v1(
             {
                 return Err("owned Drake replay requires its validation scope".into());
             }
-            (*original, None, validation_budget)
+            (*original, None, validation_budget, false)
         }
     };
     if let Some(budget) = validation_budget.as_deref() {
@@ -1970,7 +1981,12 @@ fn replay_general_input_v1(
         }
     }
     let dry_run_graveyard = crate::graveyard_order_v1::begin_dry_run_runner(&mut staged);
-    let result = invoke(&mut staged, operation);
+    // A driver's own operation runs on its staged world as on the driver
+    // world it replaces (#1093).
+    let result = {
+        let _driver = driver.then(|| crate::step_bound_v1::enter_driver_world_v1(&staged));
+        invoke(&mut staged, operation)
+    };
     // Round 23 (audit finding 8): a crossing string from the invocation is
     // classified against the staged world before its settlement or any
     // checkpoint handling can stand in for it.
@@ -5904,6 +5920,7 @@ pub(crate) fn replay_drake_enclosing_metered_v1(
             ReplayInputV1::Borrowed {
                 original: &original,
                 validation_budget,
+                driver: false,
             },
             operation,
             answers,

@@ -517,6 +517,7 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
     // Atomic native entry/checkpoint update. A failed entry/refusal cannot
     // consume the current choice or run an ordinary cast/priority operation.
     let mut scene = state.clone();
+    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &scene);
     let before = scene.engine.event_history.len();
     let entry = if option == 1 {
         event::propose_and_commit(

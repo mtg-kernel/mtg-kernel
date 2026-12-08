@@ -1458,6 +1458,7 @@ impl PolicySurfaceV5 {
         crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "policy surface staging clone");
         let mut next_surface = self.clone();
         let mut next_state = state.clone();
+        let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &next_state);
         if let Err(refusal) = next_surface.apply_in_place(
             &mut next_state,
             action,
@@ -1490,6 +1491,7 @@ impl PolicySurfaceV5 {
         crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "policy surface staging clone");
         let mut next_surface = self.clone();
         let mut next_state = state.clone();
+        let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &next_state);
         if let Err(refusal) = next_surface.apply_in_place(
             &mut next_state,
             action,

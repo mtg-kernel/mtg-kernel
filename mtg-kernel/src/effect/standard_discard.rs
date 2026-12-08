@@ -127,6 +127,7 @@ pub(super) fn random_exile(
         return Ok(());
     }
     let mut staged = state.clone();
+    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &staged);
     let Some(card) = staged
         .random_graveyard_card_v1(player)
         .map_err(|e| e.to_string())?

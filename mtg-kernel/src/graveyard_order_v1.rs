@@ -235,11 +235,15 @@ pub(crate) fn paused_decision(state: &GameState) -> Option<Decision> {
 /// Replays `operation` from `original` on the interval's `meter`, which
 /// seeds the staged world and receives its work on every outcome, a refusal
 /// after work ran included.
+/// `driver`: the replay runs a driver world's own operation or answer, its
+/// world adopted by that driver world or its budget carried back to it
+/// (#1093); a validation replay's is not.
 fn replay(
     original: &GameState,
     operation: &OperationV1,
     answers: &[AnswerV1],
     meter: &mut crate::event_history_v1::StepBudgetV1,
+    driver: bool,
 ) -> Result<(GameState, Option<Decision>), StopV1> {
     let budget = *meter;
     // An enclosing append may already be past the bound (a sacrifice logged
@@ -288,6 +292,9 @@ fn replay(
         OperationV1::EffectBatch(_) => crate::step_bound_v1::batch_effect_source_v1(original),
         _ => None,
     };
+    // A driver's own operation runs on the staged world as on the driver
+    // world it replaces (#1093).
+    let driver = driver.then(|| crate::step_bound_v1::enter_driver_world_v1(&staged));
     let result: Result<_, StopV1> = match operation {
         // The staged world continues the driver call's step budget
         // (`step_bound_v1`): it replaces the live state with the work done.
@@ -309,6 +316,7 @@ fn replay(
             Ok(None)
         }
     };
+    drop(driver);
     // The terminal world keeps the runner as it stood at the crossing.
     if let Some(terminal) = crate::step_bound_v1::crossed_terminal_at_v1(&mut staged, held_source) {
         *meter = staged.engine.event_history.step_budget_v1();
@@ -374,6 +382,7 @@ fn validate_pending_replay(
         &pending.operation,
         &pending.answers,
         meter,
+        false,
     ) {
         Ok(replayed) => replayed,
         // Crossed before staging: the budget a staged copy would settle.
@@ -488,7 +497,8 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
         }
     } else {
         let mut meter = state.engine.event_history.step_budget_v1();
-        match replay(state, &OperationV1::Advance, &[], &mut meter) {
+        let driver = crate::step_bound_v1::is_driver_world_v1(state);
+        match replay(state, &OperationV1::Advance, &[], &mut meter, driver) {
             Ok((next, decision)) => {
                 *state = next;
                 Ok(decision.expect("native advance returns a decision"))
@@ -550,7 +560,14 @@ pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> 
             choice: pending.choice.clone(),
             card,
         });
-        match replay(&pending.original, &pending.operation, &answers, &mut meter) {
+        let driver = crate::step_bound_v1::is_driver_world_v1(state);
+        match replay(
+            &pending.original,
+            &pending.operation,
+            &answers,
+            &mut meter,
+            driver,
+        ) {
             Ok(replayed) => replayed,
             // Only when validation kept an earlier terminal's precedence.
             Err(StopV1::Crossed(crossed)) => {
@@ -569,7 +586,8 @@ pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> 
         }
     } else {
         let mut meter = state.engine.event_history.step_budget_v1();
-        match replay(state, &OperationV1::Step(action), &[], &mut meter) {
+        let driver = crate::step_bound_v1::is_driver_world_v1(state);
+        match replay(state, &OperationV1::Step(action), &[], &mut meter, driver) {
             Ok(replayed) => replayed,
             Err(StopV1::Crossed(crossed)) => {
                 crossed.settle(state);
@@ -604,7 +622,8 @@ fn direct(state: &mut GameState, operation: OperationV1) {
         return;
     }
     let mut meter = state.engine.event_history.step_budget_v1();
-    match replay(state, &operation, &[], &mut meter) {
+    let driver = crate::step_bound_v1::is_driver_world_v1(state);
+    match replay(state, &operation, &[], &mut meter, driver) {
         Ok((next, _)) => *state = next,
         // Crossed before staging: settle on this world, copy nothing.
         Err(StopV1::Crossed(crossed)) => {
@@ -1428,6 +1447,7 @@ mod tests {
             &pending.operation,
             &answers,
             &mut Default::default(),
+            false,
         )
         .unwrap();
         let application_steps = crate::step_bound_v1::steps_since_decision_v1(&answered);

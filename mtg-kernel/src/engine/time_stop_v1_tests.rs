@@ -1153,51 +1153,194 @@ fn native_answer(decision: &Decision) -> Action {
     }
 }
 
-/// #1093: every validation of the retained journals that a driver call or an
-/// answer runs is charged to its interval. The advance's own saved-state
-/// checks reach `time_stop_v1::disposed` for the disposed Garruk draw, which
-/// replays every retained journal; before #1093 they ran outside any
-/// metered frame, so those replays ran on their own budgets and the
-/// interval never counted them.
+/// #1093: every validation of the retained journals that a driver call runs
+/// is charged to its interval, on each entry point that drives the world:
+/// the engine's advance and answers, the same on the world restored from
+/// bytes (its first answer reissues the decision), the same with a linked
+/// entry operation possible (each advance and answer then runs on the linked
+/// operation's staged copy, a driver world: at 0c9183453 its checks ran
+/// unframed), the harness surfaces V1 and V2, and the policy surface V5
+/// (each call tracked as a whole, its own checks included). Before #1093 the advance's own saved-state checks and
+/// each answer's pending-effect check reached `time_stop_v1::disposed` for
+/// the disposed Garruk draw outside any frame (main: 78 unmetered replays
+/// in the engine loop alone), so those replays ran on their own budgets.
+/// The policy surface's feasibility query is a read-only projection of the
+/// world (`&GameState`): it runs outside the tracked calls and opens no
+/// frame, by design. Every entry this scenario drives is pinned to no
+/// unmetered site, except the linked operation's own check of the world it
+/// stages (#1170's row B), pinned to exactly one such check per driver call,
+/// so a new unmetered path fails here. The engine-internal
+/// and nested validations this scenario does not reach (countering, turn
+/// begin, cast admission, target authentication, resumed programs and
+/// replays) are #1170's open rows.
 #[test]
 fn step_bound_retained_time_stop_journals_are_metered_on_every_driver_path_both_seats() {
-    use crate::step_bound_v1::unmetered_reconstructions_v1;
-    for player in [PlayerId::P0, PlayerId::P1] {
-        let (mut state, _, _) = retained_journals(player);
-        unmetered_reconstructions_v1::take();
-        {
-            let _call = unmetered_reconstructions_v1::enter();
-            for _ in 0..6 {
-                let decision = next(&mut state);
-                step(&mut state, native_answer(&decision)).unwrap();
-            }
-            next(&mut state);
+    use crate::policy_surface_v5::{PolicyActionV5, PolicyDecisionV5, PolicySurfaceV5};
+    use crate::step_bound_v1::unmetered_reconstructions_v1 as unmetered;
+    use crate::surface::{HarnessSurfaceV1, SurfaceAction, SurfaceDecision};
+    use crate::surface_v2::HarnessSurfaceV2;
+
+    let surface_answer = |decision: &SurfaceDecision| match decision {
+        SurfaceDecision::Decision(decision) => SurfaceAction::Action(native_answer(decision)),
+        SurfaceDecision::DeclareBlockersForAttacker { .. } => {
+            SurfaceAction::DeclareBlockersForAttacker(vec![])
         }
-        let unmetered = unmetered_reconstructions_v1::take();
-        assert!(
-            unmetered.is_empty(),
-            "unmetered reconstructions inside driver calls: {unmetered:?}"
-        );
+    };
+    // `run` inside one tracked driver call.
+    fn tracked<T>(run: impl FnOnce() -> T) -> T {
+        let _call = crate::step_bound_v1::unmetered_reconstructions_v1::enter();
+        run()
+    }
+    // A Heraldic Banner at the bottom of a library makes a linked entry
+    // operation possible: every advance and answer then runs on the linked
+    // operation's staged copy of the world, whose budget the driver world
+    // adopts or carries back.
+    let linked = |state: &GameState| {
+        let mut world = state.clone();
+        put(&mut world, PlayerId::P0, "Heraldic Banner", Zone::Library);
+        assert!(crate::linked_aura_operation_v1::needs_surrounding_operation_owner(&world));
+        world
+    };
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let (state, _, _) = retained_journals(player);
+        // The linked operation checks the world it stages before it stages
+        // it (`replay_general_input_v1`), outside any frame: #1170's open
+        // row B. One such check, as the tracker reports it.
+        unmetered::take();
+        let pre_staging = {
+            let world = linked(&state);
+            tracked(|| crate::effect::validate_pending_effect_choice(&world)).unwrap();
+            unmetered::take()
+        };
+        assert!(!pre_staging.is_empty());
+        let mut entries = Vec::new();
+
+        for (entry, mut world) in [
+            ("engine", state.clone()),
+            ("restored", restore(&state)),
+            ("engine, linked operation possible", linked(&state)),
+        ] {
+            for _ in 0..6 {
+                let decision = tracked(|| next(&mut world));
+                tracked(|| step(&mut world, native_answer(&decision))).unwrap();
+            }
+            tracked(|| next(&mut world));
+            entries.push((entry, unmetered::take()));
+        }
+        // Restored and answered at once: the answer's admission reissues the
+        // decision on a copy of the world first.
+        let decision = next(&mut state.clone());
+        let mut world = restore(&state);
+        tracked(|| step(&mut world, native_answer(&decision))).unwrap();
+        tracked(|| next(&mut world));
+        entries.push(("restored, answered before any advance", unmetered::take()));
+
+        let mut world = state.clone();
+        let mut v1 = HarnessSurfaceV1::new();
+        for _ in 0..6 {
+            let decision = tracked(|| v1.next_decision(&mut world));
+            tracked(|| v1.apply(&mut world, surface_answer(&decision))).unwrap();
+        }
+        entries.push(("surface v1", unmetered::take()));
+
+        let mut world = restore(&state);
+        let mut v2 = HarnessSurfaceV2::new();
+        for _ in 0..6 {
+            let decision = tracked(|| v2.next_decision(&mut world));
+            tracked(|| v2.apply(&mut world, surface_answer(&decision))).unwrap();
+        }
+        entries.push(("surface v2, restored", unmetered::take()));
+
+        let mut world = state.clone();
+        let mut v5 = PolicySurfaceV5::new();
+        let mut feasibility_queries = 0;
+        for _ in 0..6 {
+            let decision = tracked(|| v5.next_decision(&mut world)).unwrap();
+            let action = match &decision {
+                PolicyDecisionV5::Surface(decision) => {
+                    PolicyActionV5::Surface(surface_answer(decision))
+                }
+                PolicyDecisionV5::AttackerInclusion {
+                    player, attacker, ..
+                } => {
+                    let before = world.clone();
+                    v5.feasible_scan_answers(&world, &decision).unwrap();
+                    assert_eq!(world, before);
+                    feasibility_queries += 1;
+                    PolicyActionV5::ChooseAttackerInclusion {
+                        actor: *player,
+                        attacker: *attacker,
+                        include: false,
+                    }
+                }
+                PolicyDecisionV5::BlockerInclusion {
+                    player,
+                    attacker,
+                    blocker,
+                    ..
+                } => {
+                    let before = world.clone();
+                    v5.feasible_scan_answers(&world, &decision).unwrap();
+                    assert_eq!(world, before);
+                    feasibility_queries += 1;
+                    PolicyActionV5::ChooseBlockerInclusion {
+                        actor: *player,
+                        attacker: *attacker,
+                        blocker: *blocker,
+                        include: false,
+                    }
+                }
+                #[allow(unreachable_patterns)]
+                other => panic!("unexpected policy decision {other:?}"),
+            };
+            tracked(|| v5.apply(&mut world, action)).unwrap();
+        }
+        entries.push(("policy surface v5", unmetered::take()));
+        println!("T1093 seat {player:?} feasibility queries {feasibility_queries}");
+
+        for (entry, sites) in entries {
+            if entry == "engine, linked operation possible" {
+                // Exactly one pre-staging check per driver call (seven
+                // advances, six answers) and nothing else: every check the
+                // staged copy runs is framed.
+                let expected: Vec<String> = (0..13).flat_map(|_| pre_staging.clone()).collect();
+                assert_eq!(
+                    sites, expected,
+                    "{entry}: unmetered reconstructions inside driver calls"
+                );
+                continue;
+            }
+            assert!(
+                sites.is_empty(),
+                "{entry}: unmetered reconstructions inside driver calls: {sites:?}"
+            );
+        }
     }
 }
 
 /// #1093: the retained journals' validation is one charge sequence of the
 /// interval, wherever the driver runs it.
 ///
-/// - The first Time Stop's receipts validate within exactly their own work,
-///   and so do the second's. Bounded at the first group's work, the
-///   combined validation crosses at its next charge, the first of the second
-///   Time Stop's disposal replay, and the bound halt names that Time Stop.
-///   At its last charge (a cleanup operation's replay, which processes no
-///   object) the halt names no source.
+/// - The validation charges every journal replay, nested ones included. The
+///   first Time Stop's journals replay exactly as they do in the world that
+///   holds only them. The second Time Stop's disposal replay then validates
+///   the original owners of its own world; the Garruk's Uprising draw the
+///   first Time Stop disposed is one of them, so that replay replays the
+///   first Time Stop's journals again, nested, before its own work. The
+///   first group fits a bound of its own work; bounded there, the full
+///   validation crosses at the next charge, the first of that nested
+///   replay of the first Time Stop's disposal, and the bound halt names that
+///   operation's source, the first Time Stop. At the validation's last
+///   charge (a cleanup operation's replay, which processes no object) the
+///   halt names no source.
 /// - One driver interval (an answer and the next advance) validates the
-///   journals three times: the answer's preflight, the advance's preflight
-///   and the advance's own saved-state checks, which reach them through the
-///   disposed Garruk's Uprising draw (before #1093 that third validation ran
-///   on its own budgets and the interval counted two). Every charge of the
-///   interval, made the crossing, ends the call there with the bound halt,
-///   and each validation's charges name the same sources as the validation
-///   alone.
+///   journals at least three times: the answer's preflight, the advance's
+///   preflight and the advance's own saved-state checks, which reach them
+///   through the disposed Garruk's Uprising draw (before #1093 that third
+///   validation, and the answer's own pending-effect check, ran on their own
+///   budgets). Every charge of the interval, made the crossing, ends the
+///   call there with the bound halt, and each validation's charges name the
+///   same sources as the validation alone.
 /// - The world restored from bytes, whose answer first reissues its decision
 ///   (itself two validations), gives the same terminal at the same answer
 ///   charge.
@@ -1231,6 +1374,21 @@ fn step_bound_combined_retained_journal_validation_crosses_at_its_charge_live_an
             source,
         })
     };
+    // The source each charge of a validation alone names.
+    let sources = |world: &GameState, total: u64| -> Vec<ObjectId> {
+        (1..=total)
+            .map(|charge| match probe(world, Some(charge - 1)) {
+                (
+                    steps,
+                    Some(Decision::Halted {
+                        mechanic: UnsupportedMechanic::StepBoundExceeded,
+                        source,
+                    }),
+                ) if steps == charge => source,
+                other => panic!("validation charge {charge}: {other:?}"),
+            })
+            .collect()
+    };
     for player in [PlayerId::P0, PlayerId::P1] {
         let (mut live, stops, first_only) = retained_journals(player);
         let journals = |world: &GameState| {
@@ -1248,38 +1406,32 @@ fn step_bound_combined_retained_journal_validation_crosses_at_its_charge_live_an
         assert!(none.is_none());
         let (first, none) = probe(&first_only, None);
         assert!(none.is_none());
-        assert!(0 < first && first < combined, "{first} of {combined}");
-        let second = combined - first;
-        assert!(
-            second <= first,
-            "the second group's {second} > the first's {first}"
-        );
-        // Each group fits the bound alone; together they cross it.
+        assert!(0 < first && 2 * first < combined, "{first} of {combined}");
+        let alone = sources(&first_only, first);
+        let pattern = sources(&live, combined);
+        println!("T1093 seat {player:?} first {alone:?} combined {pattern:?} stops {stops:?}");
+        let width = usize::try_from(first).unwrap();
+        // The first group, as in the world that holds only it, then its
+        // nested replay inside the second Time Stop's disposal replay.
+        assert_eq!(pattern[..width], alone[..]);
+        assert_eq!(alone[0], stops[0]);
+        assert!(alone
+            .iter()
+            .all(|source| *source == stops[0] || *source == ObjectId(0)));
+        assert_eq!(pattern[width], stops[0]);
+        assert!(pattern[2 * width..].contains(&stops[1]));
+        assert!(pattern
+            .iter()
+            .all(|source| stops.contains(source) || *source == ObjectId(0)));
+        // The first group fits the bound of its own work; with the second
+        // group the validation crosses it at the next charge.
         assert_eq!(probe(&first_only, Some(first)), (first, None));
-        assert_eq!(probe(&live, Some(first)), (first + 1, bound_halt(stops[1])));
+        assert_eq!(probe(&live, Some(first)), (first + 1, bound_halt(stops[0])));
         assert_eq!(probe(&live, Some(combined)), (combined, None));
         assert_eq!(
             probe(&live, Some(combined - 1)),
             (combined, bound_halt(ObjectId(0)))
         );
-        // The source each charge of the validation alone names.
-        let pattern: Vec<ObjectId> = (1..=combined)
-            .map(|charge| match probe(&live, Some(charge - 1)) {
-                (
-                    steps,
-                    Some(Decision::Halted {
-                        mechanic: UnsupportedMechanic::StepBoundExceeded,
-                        source,
-                    }),
-                ) if steps == charge => source,
-                other => panic!("validation charge {charge}: {other:?}"),
-            })
-            .collect();
-        assert!(pattern.contains(&stops[0]) && pattern.contains(&stops[1]));
-        assert!(pattern
-            .iter()
-            .all(|source| stops.contains(source) || *source == ObjectId(0)));
-        assert_eq!(pattern[usize::try_from(first).unwrap()], stops[1]);
 
         // One driver interval, in memory and restored from bytes.
         let decision = next(&mut live);

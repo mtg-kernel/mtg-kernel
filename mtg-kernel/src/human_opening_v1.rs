@@ -376,7 +376,10 @@ impl HumanOpeningV1 {
         update: impl FnOnce(&mut GameState) -> Result<(), StopV1>,
     ) -> Result<(), HumanOpeningErrorV1> {
         let mut candidate = self.state.clone();
-        match update(&mut candidate) {
+        let copy = crate::step_bound_v1::mark_driver_copy_v1(&self.state, &candidate);
+        let updated = update(&mut candidate);
+        drop(copy);
+        match updated {
             Ok(()) => {}
             Err(StopV1::Crossed(crossed)) => {
                 carry_staged_work_v1(&mut self.state, &mut candidate);

@@ -15614,6 +15614,7 @@ fn drive_resumable_in_departure_scope_v1(
                         }
                     }
                     let mut staged = state.clone();
+                    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &staged);
                     if let Some(binding) = selected {
                         // The search move itself is an ordinary replaceable
                         // zone change. Public reveal follows the successful
@@ -15695,6 +15696,7 @@ fn drive_resumable_in_departure_scope_v1(
                     let untapped =
                         search_to_battlefield_untapped(state, &continuation, &canonical_path)?;
                     let mut staged = state.clone();
+                    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &staged);
                     if let Some(binding) = selected {
                         event::propose_and_commit(
                             &mut staged,
@@ -15947,6 +15949,7 @@ fn drive_resumable_in_departure_scope_v1(
                         seen.push(binding.object);
                     }
                     let mut staged = state.clone();
+                    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &staged);
                     match destination {
                         LibrarySearchDestinationV1::FirstBattlefieldTappedRestHand => {
                             let mut shown = Vec::new();
@@ -16162,6 +16165,7 @@ fn drive_resumable_in_departure_scope_v1(
                         seen.push(binding.object);
                     }
                     let mut staged = state.clone();
+                    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &staged);
                     try_commit_staged_zone_change_batch_v1(
                         state,
                         &mut staged,
@@ -20187,6 +20191,7 @@ fn resume_library_partition_frame(
                     .is_some_and(|definition| definition.name == "Recruitment Officer");
             if random_bottom && ordered_rest.len() > 1 {
                 let mut projected = state.clone();
+                let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &projected);
                 projected.apply_scry_result(player, &expected_prefix, &[], &bottom)?;
                 projected
                     .randomize_library_bottom_v1(player, ordered_rest.len())
@@ -22351,7 +22356,9 @@ fn try_commit_staged_zone_change_batch_v1(
     to_zone: Zone,
     preserve_known_identity: bool,
 ) -> Result<(), StopV1> {
-    let result = try_commit_zone_change_batch_v1(staged, objects, to_zone, preserve_known_identity);
+    let result = crate::step_bound_v1::on_driver_copy_v1(state, staged, |staged| {
+        try_commit_zone_change_batch_v1(staged, objects, to_zone, preserve_known_identity)
+    });
     if result.is_err() {
         crate::step_bound_v1::carry_staged_work_v1(state, staged);
     }
@@ -26698,6 +26705,7 @@ fn execute_in_departure_scope_v1(
                 return Ok(());
             }
             let mut staged = state.clone();
+            let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &staged);
             // CR 701.24c still shuffles the library if the named object has left.
             if same_incarnation {
                 let moved = event::try_propose_and_commit(
@@ -30384,7 +30392,14 @@ pub(crate) fn resume_owned_tutelage_v1(
         .stack
         .insert(owner.position, owner.pending.resolving_item.clone());
     let loaned = state.stack.clone();
-    let result = validate_pending_effect_choice(state).and_then(|()| drive_resumable(state));
+    // Metered on the driver's world (#1093): the loaned world validates
+    // work of this interval.
+    let result = crate::step_bound_v1::validate_metered_on_driver_world_v1(
+        state,
+        validate_pending_effect_choice,
+    )
+    .map_err(crate::step_bound_v1::StopV1::into_native_v1)
+    .and_then(|()| drive_resumable(state));
     let returned = std::mem::replace(&mut state.stack, owner.remaining_stack);
     crate::step_bound_v1::crossed_native_v1(state)?;
     if returned != loaned {
@@ -31055,6 +31070,7 @@ pub(crate) fn begin_owned_lathril_v1(
     // One complete original simultaneous entry batch. Commit only a successful
     // staged world, preserving the public row on any checked replacement error.
     let mut staged = state.clone();
+    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &staged);
     let result =
         with_resolving_source_v1(&mut staged, ctx.source, |staged| -> Result<(), StopV1> {
             crate::lathril_receipts_v1::record_token_begin(staged, owner.capture);
@@ -31477,6 +31493,7 @@ pub(crate) mod blasphemous_edict_v1 {
             .is_some_and(|source| crate::edict_receipts_v1::is_printing(source.card_def))
             .then_some(pending.resolving_item.v4.stack_item_id);
         let mut committed = state.clone();
+        let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &committed);
         let result = with_resolving_source_v1(
             &mut committed,
             pending.ctx.source,
@@ -31687,7 +31704,14 @@ pub(crate) mod blasphemous_edict_v1 {
         }
         state.stack.insert(owner.position, owner.item);
         let loaned = state.stack.clone();
-        let result = validate_pending_effect_choice(state).and_then(|()| drive_resumable(state));
+        // Metered on the driver's world (#1093): the loaned world validates
+        // work of this interval.
+        let result = crate::step_bound_v1::validate_metered_on_driver_world_v1(
+            state,
+            validate_pending_effect_choice,
+        )
+        .map_err(crate::step_bound_v1::StopV1::into_native_v1)
+        .and_then(|()| drive_resumable(state));
         let returned = std::mem::replace(&mut state.stack, owner.remaining);
         if returned != loaned {
             return Err("Edict private row loan changed stack".into());

@@ -564,6 +564,7 @@ fn run_shuffle_source(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
         return Ok(());
     }
     let mut staged = state.clone();
+    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &staged);
     let Ok(shuffle_token) = staged.preflight_library_shuffle(source.owner) else {
         halt(state, ctx.source);
         return Ok(());

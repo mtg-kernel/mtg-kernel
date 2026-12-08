@@ -654,6 +654,7 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
         .current_player
         .ok_or("missing Eternal opening actor")?;
     let mut scene = state.clone();
+    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &scene);
     let record = match action {
         Action::FinishEffectSelection => RecordV1::Finished(player),
         Action::ChooseEffectTarget(Target::Object(object)) => {

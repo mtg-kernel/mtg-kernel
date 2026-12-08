@@ -469,7 +469,8 @@ pub(crate) fn carry_replay_budget_v1(
 
 /// A native transaction may discard the staged changes on refusal. Carry
 /// its charged work either way, with terminal precedence checked on the
-/// world where the work actually ran.
+/// world where the work actually ran. The staged work ran marked as a
+/// driver world when `state` is one ([`mark_driver_copy_v1`], #1093).
 pub(crate) fn carry_staged_work_v1(state: &mut GameState, staged: &mut GameState) -> bool {
     let live_budget = state.engine.event_history.step_budget_v1();
     // A staged transaction may already have removed the resolving object
@@ -513,13 +514,14 @@ pub(crate) fn carry_staged_work_v1(state: &mut GameState, staged: &mut GameState
 /// changes but first carries the staged work back (round 21, A1):
 /// [`carry_staged_work_v1`] keeps every charge it made and settles a
 /// crossing on `state`. A refusal that follows a crossing returns the
-/// crossing, which is then latched in `state`'s meter.
+/// crossing, which is then latched in `state`'s meter. The staged world is
+/// a driver world when `state` is one (#1093).
 pub(crate) fn staged_transaction_v1<T>(
     state: &mut GameState,
     work: impl FnOnce(&mut GameState) -> Result<T, StopV1>,
 ) -> Result<T, StopV1> {
     let mut staged = state.clone();
-    match work(&mut staged) {
+    match on_driver_copy_v1(state, &mut staged, work) {
         Ok(value) => {
             *state = staged;
             Ok(value)
@@ -538,7 +540,8 @@ pub(crate) fn staged_transaction_v1<T>(
 }
 
 /// Runs a proposed effect on its staged world. A nested preview may settle
-/// the first crossing there while the caller holds the resolving item.
+/// the first crossing there while the caller holds the resolving item. The
+/// staged world is a driver world when `live` is one (#1093).
 pub(crate) fn try_staged_effect_v1(
     live: &mut GameState,
     staged: &mut GameState,
@@ -549,7 +552,7 @@ pub(crate) fn try_staged_effect_v1(
         .engine
         .event_history
         .set_staged_effect_source_v1(Some(source));
-    let charge = run(staged);
+    let charge = on_driver_copy_v1(live, staged, run);
     if charge.is_err() {
         carry_staged_work_v1(live, staged);
     } else {
@@ -750,21 +753,26 @@ pub(crate) fn as_live_resolution_v1<T>(
 /// preview's charges (R10: a discarded preview carries its charges back)
 /// and the first crossing ends the preview: nothing after it may run. A
 /// detached meter starts at zero and is never carried: the read-only,
-/// uncharged checks before an answer's admission (round 9).
+/// uncharged checks before an answer's admission (round 9). A carried
+/// meter's scratch copies are driver worlds while they run when the live
+/// world it carries to is one (#1093); a detached meter's never are.
 pub(crate) struct PreviewMeterV1 {
     steps: std::cell::Cell<u64>,
+    driver: bool,
 }
 
 impl PreviewMeterV1 {
     pub(crate) fn carried(state: &GameState) -> Self {
         Self {
             steps: std::cell::Cell::new(state.engine.event_history.step_budget_v1().steps),
+            driver: is_driver_world_v1(state),
         }
     }
 
     pub(crate) fn detached() -> Self {
         Self {
             steps: std::cell::Cell::new(0),
+            driver: false,
         }
     }
 
@@ -778,6 +786,7 @@ impl PreviewMeterV1 {
         let mut budget = scratch.engine.event_history.step_budget_v1();
         budget.steps = self.steps.get();
         scratch.engine.event_history.set_step_budget_v1(budget);
+        let _copy = self.driver.then(|| enter_driver_world_v1(scratch));
         let result = work(scratch);
         self.steps
             .set(scratch.engine.event_history.step_budget_v1().steps);
@@ -1139,6 +1148,93 @@ pub(crate) fn validate_metered_v1<T>(
     }
 }
 
+thread_local! {
+    /// The driver worlds of this thread (#1093): the world each driver call
+    /// in progress runs on (`drive` and `engine::step` push it), and each
+    /// copy of a driver world that runs that world's work while it runs
+    /// ([`mark_driver_copy_v1`]). Addresses are only compared, never read
+    /// through.
+    static DRIVER_WORLDS_V1: std::cell::RefCell<Vec<*const GameState>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Marks a driver world while it lives (dropped on return).
+#[must_use = "the driver world is marked only while this guard lives"]
+pub(crate) struct DriverWorldV1(());
+
+impl Drop for DriverWorldV1 {
+    fn drop(&mut self) {
+        DRIVER_WORLDS_V1.with(|worlds| {
+            worlds.borrow_mut().pop();
+        });
+    }
+}
+
+/// Marks `state` as the world of the driver call now starting.
+pub(crate) fn enter_driver_world_v1(state: &GameState) -> DriverWorldV1 {
+    DRIVER_WORLDS_V1.with(|worlds| worlds.borrow_mut().push(std::ptr::from_ref(state)));
+    DriverWorldV1(())
+}
+
+/// Whether `state` is a driver world: one whose step budget is its driver
+/// interval's own budget and stays with that interval (#1093).
+pub(crate) fn is_driver_world_v1(state: &GameState) -> bool {
+    let world = std::ptr::from_ref::<GameState>(state);
+    DRIVER_WORLDS_V1.with(|worlds| {
+        worlds
+            .borrow()
+            .iter()
+            .any(|&driver| std::ptr::eq(driver, world))
+    })
+}
+
+/// Marks `copy` as a driver world while the guard lives, when `world` is
+/// one (#1093). `copy` is a copy of `world` (or a world built from it) that
+/// runs `world`'s interval work and whose budget is carried back to `world`:
+/// adopted with the copy, or carried when the copy is discarded
+/// ([`carry_staged_work_v1`], [`carry_replay_budget_v1`],
+/// [`PreviewMeterV1::carry_to`] or a direct budget hand-back). A world is a
+/// driver world exactly when its budget is the interval's own and is carried
+/// back, so every such copy is marked: by its carrying helper
+/// ([`staged_transaction_v1`], [`try_staged_effect_v1`],
+/// [`PreviewMeterV1::run`], [`on_driver_copy_v1`]) or, where the copy is
+/// built and carried by its own site, by this guard taken where the copy is
+/// made (the copy stays in place while the guard lives, at most moving into
+/// `world` as the guard's scope ends). A copy of any other world, and a copy
+/// whose budget is not carried back (a read-only preview on a detached
+/// meter, a reconstruction or validation replay, whose budget goes to its
+/// validation frame), stays unmarked: its validations are #1170's.
+pub(crate) fn mark_driver_copy_v1(world: &GameState, copy: &GameState) -> Option<DriverWorldV1> {
+    is_driver_world_v1(world).then(|| enter_driver_world_v1(copy))
+}
+
+/// Runs `work` on `copy`, a copy of `world` whose budget is carried back to
+/// `world`, marked as [`mark_driver_copy_v1`] marks it.
+pub(crate) fn on_driver_copy_v1<T>(
+    world: &GameState,
+    copy: &mut GameState,
+    work: impl FnOnce(&mut GameState) -> T,
+) -> T {
+    let _copy = mark_driver_copy_v1(world, copy);
+    work(copy)
+}
+
+/// [`validate_metered_v1`] when `state` is a driver world: the validation of
+/// a world the driver call itself changes (#1093). On any other world (a
+/// reconstruction or validation replay, a read-only preview) `validate` runs
+/// as the plain check it was before, its refusal unchanged: those worlds'
+/// own validations are #1170's.
+pub(crate) fn validate_metered_on_driver_world_v1<T>(
+    state: &mut GameState,
+    validate: impl FnOnce(&GameState) -> Result<T, String>,
+) -> Result<T, StopV1> {
+    if is_driver_world_v1(state) {
+        validate_metered_v1(state, validate)
+    } else {
+        validate(state).map_err(StopV1::Refused)
+    }
+}
+
 /// [`validate_metered_v1`] for a world that is not itself the interval's
 /// owner (a saved original a replay validates before staging it): the
 /// frame starts from `meter` and its reconstructions report to `meter`.
@@ -1364,6 +1460,19 @@ pub(crate) mod unmetered_reconstructions_v1 {
 
     pub(super) fn note(at: &'static Location<'static>) {
         if METERED_CALLS.with(Cell::get) > 0 {
+            // Discovery mode (#1093): with MTG_T17_UNMETERED_PANIC set, an
+            // unmetered reconstruction inside a driver call panics at once,
+            // so a run with backtraces names its whole path. Tests that play
+            // outside validation frames on purpose are exempt.
+            if std::env::var_os("MTG_T17_UNMETERED_PANIC").is_some()
+                && !super::FRAMES_OFF_V1.with(Cell::get)
+            {
+                panic!(
+                    "unmetered reconstruction inside a driver call at {}:{}",
+                    at.file(),
+                    at.line()
+                );
+            }
             UNMETERED.with(|unmetered| unmetered.borrow_mut().push(at));
         }
     }
@@ -1580,6 +1689,7 @@ pub(crate) fn drive<T: BoundHaltV1>(
 ) -> T {
     #[cfg(test)]
     let _call = unmetered_reconstructions_v1::enter();
+    let _world = enter_driver_world_v1(state);
     let mut terminal = bound_terminal::<Decision>(state);
     let mut ran = None;
     if terminal.is_none() {
@@ -2346,6 +2456,72 @@ mod tests {
 
     fn opening_state() -> GameState {
         RlEpisodeSessionV1::reset(1, 7, 4096).game_state().clone()
+    }
+
+    /// #1093: a world is a driver world exactly when its budget is its
+    /// driver interval's own and is carried back. Every carrying helper marks
+    /// the copy it runs while the world it carries to is a driver world, and
+    /// only then: a staged transaction, a staged effect, a carried preview
+    /// and a site's own copy ([`mark_driver_copy_v1`]); a detached preview,
+    /// a plain clone and any copy outside a driver call stay unmarked.
+    #[test]
+    fn driver_world_marks_follow_the_carried_budget() {
+        // (inside a driver call, the copy each carrier runs is a driver world)
+        let carriers = |state: &mut GameState| {
+            let mut marked = Vec::new();
+            staged_transaction_v1(state, |staged| {
+                marked.push(("staged transaction", is_driver_world_v1(staged)));
+                Ok(())
+            })
+            .unwrap();
+            let mut staged = state.clone();
+            try_staged_effect_v1(state, &mut staged, ObjectId(1), |staged| {
+                marked.push(("staged effect", is_driver_world_v1(staged)));
+                Ok(())
+            })
+            .unwrap();
+            let mut scratch = state.clone();
+            marked.push((
+                "carried preview",
+                PreviewMeterV1::carried(state).run(&mut scratch, |w| is_driver_world_v1(w)),
+            ));
+            let mut copy = state.clone();
+            marked.push((
+                "site copy",
+                on_driver_copy_v1(state, &mut copy, |w| is_driver_world_v1(w)),
+            ));
+            let guard = mark_driver_copy_v1(state, &copy);
+            marked.push(("site guard", is_driver_world_v1(&copy)));
+            drop(guard);
+            marked.push(("site copy after its guard", is_driver_world_v1(&copy)));
+            marked.push((
+                "detached preview",
+                PreviewMeterV1::detached().run(&mut scratch, |w| is_driver_world_v1(w)),
+            ));
+            marked.push(("plain clone", is_driver_world_v1(&state.clone())));
+            marked.push(("the world itself", is_driver_world_v1(state)));
+            marked
+        };
+        let mut state = opening_state();
+        let outside = carriers(&mut state);
+        assert!(outside.iter().all(|&(_, marked)| !marked), "{outside:?}");
+        let inside = {
+            let _driver = enter_driver_world_v1(&state);
+            carriers(&mut state)
+        };
+        let expected = [
+            ("staged transaction", true),
+            ("staged effect", true),
+            ("carried preview", true),
+            ("site copy", true),
+            ("site guard", true),
+            ("site copy after its guard", false),
+            ("detached preview", false),
+            ("plain clone", false),
+            ("the world itself", true),
+        ];
+        assert_eq!(inside, expected);
+        assert!(!is_driver_world_v1(&state), "every mark ends with its call");
     }
 
     /// A preview carried to an interval that already crossed writes nothing:

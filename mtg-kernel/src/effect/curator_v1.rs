@@ -829,6 +829,7 @@ pub(crate) fn apply(
             // Resolve the chosen hand pile first, then its owner's ordered
             // graveyard pile. The order decision precedes either native move.
             let mut final_state = state.clone();
+            let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &final_state);
             if state.curator_unordered_reveal_v1 {
                 for (roster, planned) in [(&hand, Zone::Hand), (&order, Zone::Graveyard)] {
                     for &binding in roster {

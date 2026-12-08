@@ -4502,6 +4502,7 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
         // Replace on a private proposal scene. A refused final PT must not
         // consume a prevention shield or publish its bookkeeping either.
         let mut replaced = state.clone();
+        let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &replaced);
         let final_event = apply_replacements(&mut replaced, event);
         if crate::step_bound_v1::carry_staged_work_v1(state, &mut replaced) {
             return;
@@ -6459,6 +6460,7 @@ impl FinalZonePtPlanV1 {
         // its private bookkeeping never escapes this discarded scene. All
         // members exist before the one layer-7 query.
         let mut scene = original.clone();
+        let _copy = crate::step_bound_v1::mark_driver_copy_v1(original, &scene);
         let result = Self::materialize_scene_v1(
             &mut scene,
             original,
@@ -8195,6 +8197,7 @@ fn batch_with_aura_token_hosts_v1(
         let authority_batch = crate::authority_of_the_consuls_v1::EntryBatchV1::capture(state);
         let (survivors, zone_plan) = if needs_final_zone_pt_plan_v1(state, &events) {
             let mut replaced = state.clone();
+            let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &replaced);
             let preparation = run_batch_quote(state, &mut replaced, |quote| {
                 let mut survivors = prepared_damage.survivors(quote, events)?;
                 if let Some((_, source)) = quote.engine.halted {
@@ -8293,7 +8296,7 @@ fn run_batch_quote<T>(
         .engine
         .event_history
         .set_staged_effect_source_v1(source);
-    let result = run(quote);
+    let result = crate::step_bound_v1::on_driver_copy_v1(state, quote, run);
     crate::step_bound_v1::carry_staged_work_v1(state, quote);
     let value = result?;
     crossed_v1(state)?;

@@ -123,7 +123,9 @@ pub(super) fn stage_exile_v1<T>(
 ) -> Result<T, StopV1> {
     crossed_v1(state)?;
     let mut staged = state.clone();
-    let result = with_resolving_source_v1(&mut staged, source, run);
+    let result = crate::step_bound_v1::on_driver_copy_v1(state, &mut staged, |staged| {
+        with_resolving_source_v1(staged, source, run)
+    });
     if result.is_err() {
         crate::step_bound_v1::carry_staged_work_v1(state, &mut staged);
     }
