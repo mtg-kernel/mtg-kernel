@@ -605,7 +605,7 @@ impl RunConfig {
     /// it reads is read by link metadata, the run root's first; a link is
     /// damage, never followed.
     fn check_open_intent(&self, locked: bool) -> Result<(), TrainingDriverError> {
-        let root = &self.root;
+        let root = &store_root(&self.root);
         let entry = |path: &Path| unlinked_entry(root, path);
         let file = |name: &str| -> Result<bool, TrainingDriverError> {
             Ok(entry(&root.join(name))?.is_some_and(|metadata| metadata.is_file()))
@@ -1725,10 +1725,20 @@ fn store_directory(path: &Path) -> Result<bool, TrainingDriverError> {
 /// junction or any other reparse point, at any level, is damage, named by its
 /// path under the run root.
 fn refuse_store_links(root: &Path) -> Result<(), TrainingDriverError> {
+    let root = &store_root(root);
     if is_link(&fs::symlink_metadata(root)?) {
         return Err(damaged("the run root is a link"));
     }
     refuse_links_under(root, root)
+}
+
+/// #1161 round 6 item 2: the one spelling of a run root, used for every link
+/// check and, from the top of open on, for everything else: its path
+/// components, so trailing separators and terminal `.` components are
+/// dropped and a filesystem root stays itself. (Otherwise a lookup of
+/// `root/` or `root/.` resolves a root that is a link before the check.)
+fn store_root(root: &Path) -> PathBuf {
+    root.components().collect()
 }
 
 fn refuse_links_under(root: &Path, directory: &Path) -> Result<(), TrainingDriverError> {
@@ -1756,6 +1766,7 @@ fn refuse_links_under(root: &Path, directory: &Path) -> Result<(), TrainingDrive
 /// never followed: the root itself, then each component down to `path`. A
 /// link at any of them is damage, named; None when one of them is missing.
 fn unlinked_entry(root: &Path, path: &Path) -> Result<Option<fs::Metadata>, TrainingDriverError> {
+    let root = &store_root(root);
     let relative = path
         .strip_prefix(root)
         .map_err(|_| invalid("a store path lies outside its run root"))?;
@@ -4045,6 +4056,8 @@ impl TrainingDriver {
         builder_boundary: Option<PickInheritance<'_>>,
         verify_initial_checkpoint: bool,
     ) -> Result<Self, TrainingDriverError> {
+        // #1161 round 6 item 2: one spelling of the run root throughout.
+        config.root = store_root(&config.root);
         derive_published_fields(&mut config, &model_layout_pin(&initial_model))?;
         let layout = config.metadata.parameter_layout_sha256.clone();
         let census_rates = match (&config.tripwire, &config.census_evidence) {
@@ -5705,6 +5718,39 @@ mod refinement7_tests {
 #[cfg(test)]
 mod issue1161_round6_tests {
     use super::*;
+
+    /// Round 6 item 2: a run root has one spelling. Trailing separators and
+    /// terminal `.` components are dropped, and a filesystem root stays
+    /// itself.
+    #[test]
+    fn a_run_root_has_one_spelling() {
+        for spelled in [
+            "runs/b1",
+            "runs/b1/",
+            "runs/b1/.",
+            "runs/b1/./",
+            "runs/./b1/.",
+        ] {
+            assert_eq!(
+                store_root(Path::new(spelled)),
+                Path::new("runs/b1").to_path_buf(),
+                "{spelled}"
+            );
+        }
+        #[cfg(unix)]
+        assert_eq!(store_root(Path::new("/")), Path::new("/").to_path_buf());
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                store_root(Path::new(r"C:\")),
+                Path::new(r"C:\").to_path_buf()
+            );
+            assert_eq!(
+                store_root(Path::new(r"C:\runs\b1\.\")),
+                Path::new(r"C:\runs\b1").to_path_buf()
+            );
+        }
+    }
 
     /// Round 6 item 1: only the verified Unix targets get an `O_NOFOLLOW`;
     /// any other target is refused with the unsupported-target error, never

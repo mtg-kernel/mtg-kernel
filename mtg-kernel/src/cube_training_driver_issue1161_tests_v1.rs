@@ -2004,3 +2004,39 @@ fn staging_debris_never_fails_a_publication() {
         .iter()
         .all(|path| fs::read(path).unwrap() == b"debris"));
 }
+
+// ---- Round 6 (review of 2081d5d3c) ----
+
+/// Round 6 item 2: a linked run root is refused however it is spelled. With
+/// a trailing separator or a terminal `.` the link check still sees the root
+/// entry itself (on Linux such a lookup used to resolve the link and let the
+/// lock be created inside its target), and nothing is created through it.
+#[test]
+fn a_linked_run_root_is_refused_however_it_is_spelled() {
+    let scratch = Scratch::new("root-spelling");
+    let real = scratch.join("real");
+    fs::create_dir(&real).unwrap();
+    let link = scratch.join("linked");
+    link_directory(&link, &real);
+    for spelled in [link.join(""), link.join(".")] {
+        let error = TrainingDriver::open(
+            config(&spelled, 1, HostLossPolicy::AbandonTouchedBatch),
+            rows(),
+            1234,
+        )
+        .err()
+        .expect("a linked run root is refused");
+        assert_eq!(
+            error,
+            damaged("the run root is a link"),
+            "{}",
+            spelled.display()
+        );
+        assert!(
+            fs::read_dir(&real).unwrap().next().is_none(),
+            "nothing is created through {}",
+            spelled.display()
+        );
+    }
+    unlink_directory(&link);
+}
