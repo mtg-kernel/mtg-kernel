@@ -33,17 +33,18 @@ use super::{
 };
 use crate::{strict_json, Args, Mode, ResultBox};
 use mtg_kernel::cube_pod_runner_v1::{
-    BuilderKind, BuilderPin, PilotInfo, PilotKind, PodRunnerError,
+    BuilderKind, BuilderPin, PilotInfo, PilotKind, PodPins, PodRunnerError,
 };
 use mtg_kernel::cube_read_plan_v1::{
-    accept_m5_plan_execution, accept_prep_execution, execute_read_plan_v1, m5_prep_execution_state,
-    m5_read_status, parse_and_validate_manifest_json, parse_and_validate_prep_request_json,
-    parse_and_validate_read_plan_json, run_prep_set_execution_with_ended_claim, sha256_hex,
+    accept_m5_plan_execution, accept_prep_execution, assemble_dose_panel, execute_read_plan_v1,
+    m5_prep_execution_state, m5_read_status, parse_and_validate_manifest_json,
+    parse_and_validate_prep_request_json, parse_and_validate_read_plan_json,
+    publish_receipt_atomically, run_prep_set_execution_with_ended_claim, sha256_hex,
     supervise_plan_set_execution_with_window, verify_m5_panel_pin, write_pod_worker_failure,
-    write_read_pod_outputs, CheckpointSeatFactory, CommandPodWorkerLauncher, DeckRow,
+    write_read_pod_outputs, CheckpointSeatFactory, CommandPodWorkerLauncher, DealSources, DeckRow,
     M5BindingContext, M5ExecutionState, M5ReadStatus, ManifestEntry, ManifestKind, MarkKind,
-    PodProgressJournal, PodWorkerFailureKind, ReadPlanRunOptions, ReadPlanSetOptions, ReadPlanV1,
-    ReadPodOutputs, RuntimePins, RuntimeVerification, SetManifest, M5_READ_OPTIONS,
+    PanelDealer, PodProgressJournal, PodWorkerFailureKind, ReadPlanRunOptions, ReadPlanSetOptions,
+    ReadPlanV1, ReadPodOutputs, RuntimePins, RuntimeVerification, SetManifest, M5_READ_OPTIONS,
     POD_WORKER_TYPED_FAILURE_EXIT,
 };
 use mtg_kernel::cube_training_driver_v1::{
@@ -175,6 +176,111 @@ fn read_input(
     Ok(Some((bytes, file.sha256.clone())))
 }
 
+/// PR4 round A4 item B: the dealer documents a dose-m5 panel is assembled
+/// from (the inputs' `read_pool` and `read_constants`, strict JSON, at their
+/// pinned digests) and the card ids its dealt cards must be in: the admitted
+/// card index's, to which the cube table is bound with a row for each.
+pub(super) struct DealerInputs {
+    pool: Value,
+    pool_sha256: String,
+    constants: Value,
+    constants_sha256: String,
+    index_ids: std::collections::BTreeSet<i128>,
+}
+
+impl DealerInputs {
+    /// `step` names what needs them, for the input refusal when one is absent.
+    pub(super) fn load(inputs: &M5Inputs, admitted: &Admitted, step: &str) -> ResultBox<Self> {
+        let document =
+            |file: Option<&crate::Pinned>, what: &str, key: &str| -> ResultBox<(Value, String)> {
+                let (bytes, sha256) = read_input(admitted, file, what)?.ok_or_else(|| {
+                    external(what, format!("{step} needs {key} in the inputs").into())
+                })?;
+                let value = strict_json::<Value>(&bytes).map_err(|error| external(what, error))?;
+                Ok((value, sha256))
+            };
+        let (pool, pool_sha256) =
+            document(inputs.read_pool.as_ref(), "the read pool", "read_pool")?;
+        let (constants, constants_sha256) = document(
+            inputs.read_constants.as_ref(),
+            "the read constants",
+            "read_constants",
+        )?;
+        let index_ids = admitted
+            .tables
+            .table
+            .index()
+            .ids()
+            .iter()
+            .map(|id| i128::from(*id))
+            .collect();
+        Ok(Self {
+            pool,
+            pool_sha256,
+            constants,
+            constants_sha256,
+            index_ids,
+        })
+    }
+
+    pub(super) fn dealer(&self) -> PanelDealer<'_> {
+        PanelDealer {
+            pool: &self.pool,
+            pool_sha256: &self.pool_sha256,
+            constants: &self.constants,
+            constants_sha256: &self.constants_sha256,
+            sources: DealSources {
+                card_index: Some(&self.index_ids),
+                cube_table: Some(&self.index_ids),
+            },
+        }
+    }
+}
+
+/// PR4 round A4 item B: Gate 4's pin, derived once where prep-panel's
+/// execution is accepted. The panel that execution assembles, with this
+/// stage's runtime pins and the dealer's documents, is published at
+/// `dose-m5/v<n>/panel/panel.json` (staged, then linked under its name), and
+/// its digest is the pin the lead's m5_panel entry takes. A panel already
+/// there must be the same bytes (the same evidence again); it is never
+/// replaced.
+pub(crate) fn publish_panel(
+    root: &Path,
+    run: &str,
+    runtime: &RuntimePins,
+    dealer: &PanelDealer<'_>,
+) -> ResultBox<Value> {
+    let run_dir = root.join(NAMESPACE).join(run);
+    let pins = PodPins {
+        binary: Some(runtime.binary.clone()),
+        cube_list: Some(runtime.cube_list.clone()),
+        fence_record: Some(runtime.fence_record.clone()),
+        card_index: Some(runtime.card_index.clone()),
+        cube_table: Some(runtime.cube_table.clone()),
+    };
+    let (_, text) = assemble_dose_panel(&run_dir, &pins, dealer)?;
+    let digest = sha256_hex(text.as_bytes());
+    let dir = run_dir.join("panel");
+    let path = dir.join("panel.json");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if !metadata.is_file() || fs::read(&path).map_err(store_io(&path))? != text.as_bytes() {
+                return Err(format!(
+                    "{} already holds another panel: Gate 4's pin is derived once",
+                    path.display()
+                )
+                .into());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            mtg_kernel::cube_training_driver_v1::create_store_directory_durably(root, &dir)?;
+            publish_receipt_atomically(&path, text.as_bytes())?;
+        }
+        Err(error) => return Err(format!("{}: {error}", path.display()).into()),
+    }
+    Ok(json!({"path": format!("{NAMESPACE}/{run}/panel/panel.json"), "sha256": digest}))
+}
+
 /// The published checkpoint at a mark, checked against its update's commit.
 fn published_checkpoint(directory: &Path) -> ResultBox<PathBuf> {
     #[derive(serde::Deserialize)]
@@ -210,6 +316,13 @@ pub(crate) fn read_context(
     let (sizing, initial_state, _) = lineage_plan(admitted, lineage)?;
     let set_dir = root.join(NAMESPACE).join(run).join(set);
     let manifest_path = set_dir.join("manifest.json");
+    // Round A4 item A: a regular file by its own metadata before it is opened.
+    if !fs::symlink_metadata(&manifest_path)
+        .map_err(store_io(&manifest_path))?
+        .is_file()
+    {
+        return Err(format!("{} is not a regular file", manifest_path.display()).into());
+    }
     let manifest_bytes = fs::read(&manifest_path).map_err(store_io(&manifest_path))?;
     let manifest_sha256 = sha256_hex(&manifest_bytes);
     refuse_host_bytes("the set manifest", &manifest_bytes, &admitted.machine_host)?;
@@ -243,9 +356,11 @@ pub(crate) fn read_context(
         &shared.pin,
         &shared.pilot_config_sha256,
     )?;
-    // Round A3 item 4: the pin stands on accepted prep-panel evidence.
+    // Round A3 item 4 with round A4 item B: the pin stands only on the panel
+    // its accepted prep-panel execution assembles, rebuilt and compared whole.
     if let Some(pinned) = &pinned_panel {
-        verify_m5_panel_pin(&root.join(NAMESPACE).join(run), pinned)?;
+        let dealer = DealerInputs::load(inputs, admitted, "a read of a pinned panel")?;
+        verify_m5_panel_pin(&root.join(NAMESPACE).join(run), pinned, &dealer.dealer())?;
     }
     let declaration = read_input(
         admitted,
@@ -528,15 +643,31 @@ pub(crate) fn launch(
     )?;
     let pool = &admitted.tables.pool;
     if args.mode == Mode::Prep {
-        let receipt = run_prep_set_execution_with_ended_claim(
-            pool,
-            &context.set_dir,
-            execution,
-            &context.seats,
-            &context.verification,
-            None,
-            None,
-        )?;
+        // Round A4 item B: prep-panel publishes the panel its accepted
+        // execution assembles, so its dealer documents are inputs it refuses
+        // without, before anything runs.
+        let dealer = if context.manifest.is_prep_panel() {
+            Some(DealerInputs::load(&inputs, &admitted, "prep-panel")?)
+        } else {
+            None
+        };
+        // A prep-panel execution accepted before its panel was published (a
+        // stop between the two) publishes it now and runs nothing again.
+        let accepted_before = dealer.is_some()
+            && m5_prep_execution_state(&context.set_dir, execution)? == M5ExecutionState::Published;
+        let receipt = if accepted_before {
+            accept_prep_execution(&context.set_dir)?.receipt
+        } else {
+            run_prep_set_execution_with_ended_claim(
+                pool,
+                &context.set_dir,
+                execution,
+                &context.seats,
+                &context.verification,
+                None,
+                None,
+            )?
+        };
         // Round A3 item 4: "prepared" is the accepted execution, never the
         // receipt's emission alone. For prep-panel it is the evidence Gate 4's
         // m5_panel pin is taken from (the panel assembled from exactly these
@@ -556,8 +687,17 @@ pub(crate) fn launch(
             )
             .into());
         }
+        let panel = match &dealer {
+            Some(dealer) => publish_panel(
+                &args.root,
+                &run,
+                &context.verification.pins,
+                &dealer.dealer(),
+            )?,
+            None => Value::Null,
+        };
         output(
-            json!({"event":"exit","status":"prepared","set":args.run,"receipt":receipt,"accepted":{"execution":accepted.execution,"outputs":accepted.receipt.outputs}}),
+            json!({"event":"exit","status":"prepared","set":args.run,"receipt":receipt,"accepted":{"execution":accepted.execution,"outputs":accepted.receipt.outputs},"panel":panel}),
         )?;
         return Ok(true);
     }

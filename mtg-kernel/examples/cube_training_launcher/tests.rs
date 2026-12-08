@@ -1236,6 +1236,9 @@ fn m5_fixture(root: &Path) -> (Args, Value) {
         "card_index_sha256":d8["card_index_sha256"],
         "build_record":build_record,"pilot_config":pilot_config,"baseline":baseline,
     });
+    // PR4 round A4 item B: the dealer documents Gate 4's panel is assembled
+    // from, which prep-panel and every B open on that panel read.
+    a3_tests::with_dealer_inputs(root, &mut spec);
     let args = m5_args(root, "m5-prepare", "b1");
     // The genesis digest does not depend on the pinned initial-state label.
     m5_write_manifest(root, &mut spec, json!({}), &"00".repeat(32));
@@ -4550,3 +4553,8 @@ mod pr4_tests;
 // reconciliation, and the conformance suite shared with the Python readers.
 #[path = "a3_tests.rs"]
 mod a3_tests;
+
+// PR4 round A4: the differential mutation harness over the conformance suite,
+// and the panel's provenance.
+#[path = "a4_tests.rs"]
+mod a4_tests;

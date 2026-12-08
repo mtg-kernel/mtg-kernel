@@ -2028,9 +2028,13 @@ fn plan(
                 .into(),
             )
         })?;
+        // Round A4 item B: the whole panel, rebuilt from that evidence with the
+        // dealer's documents and compared byte for byte.
+        let dealer = reads::DealerInputs::load(inputs, admitted, "a B run on Gate 4's panel")?;
         verify_m5_panel_pin(
             &args.root.join(reads::NAMESPACE).join(&panel_run),
             &digest,
+            &dealer.dealer(),
         )
         .map_err(|error| {
             external(

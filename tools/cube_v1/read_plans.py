@@ -859,7 +859,7 @@ def build_plan(family: str, namespace: str, unit: int, *, pins: Any, pilot: Any,
         if not (_is_sha(pool_sha256) and _is_sha(constants_sha256)):
             raise PlanError(f"family {family} deals decks: pool and constants sha256 are required")
         pool_state = deal.validate_pool(pool_doc)
-        constants = deal.validate_constants(constants_doc)
+        constants = deal_constants(constants_doc)
         inputs = {"pool_sha256": pool_sha256, "constants_sha256": constants_sha256}
     elif pool_doc is not None or constants_doc is not None:
         raise PlanError(f"family {family} deals no deck")
@@ -1128,6 +1128,21 @@ def write_set(root: Path, manifest: dict[str, Any], files: dict[str, Any], *,
     return set_dir
 
 
+# PR4 round A4 item B: the deal constants a plan or panel deals by are bounded as the Rust dealer bounds them
+# (each integer a u64, the deck at most MAX_DECK_SIZE cards), so a pinned document never asks for an unbounded
+# deck. deal.py stays as pinned; the bounds apply on top of its validate_constants.
+MAX_DECK_SIZE = (1 << 16) - 1
+
+
+def deal_constants(doc: Any) -> dict[str, Any]:
+    constants = deal.validate_constants(doc)
+    if any(type(v) is int and v > pod_record.U64 for v in constants.values()):
+        raise PlanError("every deal constant is a u64")
+    if constants["deck_size"] > MAX_DECK_SIZE:
+        raise PlanError(f"deck_size must be at most {MAX_DECK_SIZE}")
+    return constants
+
+
 def assemble_panel(family: str, namespace: str, prep_manifest: dict[str, Any], prep_execution: int,
                    outputs: dict[int, tuple[dict[str, Any], str]], *, pins: Any, builders: dict[str, Any] | None,
                    pool_doc: Any, constants_doc: Any, pool_sha256: str, constants_sha256: str,
@@ -1154,7 +1169,7 @@ def assemble_panel(family: str, namespace: str, prep_manifest: dict[str, Any], p
         if cube_table_sha != pins["cube_table"]:
             raise PlanError("cube_table does not hash to pins.cube_table")
     pool_state = deal.validate_pool(pool_doc)
-    constants = deal.validate_constants(constants_doc)
+    constants = deal_constants(constants_doc)
     first, end = prep_manifest["units"]
     drafts = []
     for unit in range(first, end):

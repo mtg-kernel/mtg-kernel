@@ -371,6 +371,123 @@ def _checkpoint_marks(updates: int, step: int) -> tuple[int, ...]:
     return (*range(step, updates, step), updates)
 
 
+# The Rust M5_K2_UPDATES: K2's fixed 256 updates (D11.4 item 2).
+M5_K2_UPDATES = 256
+
+
+def _q8_ratio(text: Any, *, reduced: bool) -> tuple[int, int] | None:
+    """An exact positive rational as Python's str(Fraction) writes it ("p" or "p/q" with q > 1, no leading
+    zeros): the Rust parse_ratio (reduced, in u128) or big_ratio (any size, not reduced)."""
+    if not isinstance(text, str):
+        return None
+    p, sep, q = text.partition("/")
+
+    def digits(part: str) -> bool:
+        return part != "" and part[0] != "0" and all(c in "0123456789" for c in part)
+
+    if sep:
+        if not (digits(p) and digits(q)) or q == "1":
+            return None
+    elif not digits(p):
+        return None
+    pn, qn = int(p), int(q) if sep else 1
+    if reduced and (math.gcd(pn, qn) != 1 or pn >= 1 << 128 or qn >= 1 << 128):
+        return None
+    return pn, qn
+
+
+def _q8_marks(updates: int, step: int) -> list[int]:
+    """The Rust mark_steps: multiples of the step below the end, then the end."""
+    step = max(step, 1)
+    return [i * step for i in range(1, (updates - 1) // step + 1) if i * step < updates] + [updates]
+
+
+def check_q8_record(record: Any) -> bool:
+    """PR4 round A4 item A (review item 2): a Gate 4 Q8 record as the Rust M5Sizing::from_q8_record reads
+    it. Every size matches its exact f (U_B1 = ceil(128 f), U_K1 = ceil(256 f), steps ceil(32 f) and
+    ceil(64 f), U_K2 = 256, switch U_B1 + U_K1, f in [1/2, 4]); a defined spread records exact rationals
+    (f_raw = (1/10 / spread)^2, f its clamp) and needs no spread sign-off, an undefined one sizes at the
+    cap and does; requires_halt_authorization is exactly a halt share above 5% of 1,024 games; and every
+    phase's marks are its sizes'. Returns whether the record needs the research lead's sign-off."""
+    u64 = (1 << 64) - 1
+
+    def uint(value: Any) -> bool:
+        return type(value) is int and 0 <= value <= u64
+
+    keys = ("spread", "f_raw", "f", "b1_updates", "k1_updates", "switch_update", "k2_updates", "b1_dose_step",
+            "k1_dose_step", "halt_share", "requires_spread_sign_off", "requires_halt_authorization", "marks")
+    if not isinstance(record, dict) or set(record) != set(keys):
+        raise ValueError("the Q8 record does not have its typed fields")
+    ints = ("b1_updates", "k1_updates", "switch_update", "k2_updates", "b1_dose_step", "k1_dose_step")
+    if (not all(uint(record[k]) for k in ints) or not all(isinstance(record[k], str) for k in
+                                                           ("spread", "f_raw", "f", "halt_share"))
+            or type(record["requires_spread_sign_off"]) is not bool
+            or type(record["requires_halt_authorization"]) is not bool):
+        raise ValueError("the Q8 record's fields are not of their types")
+    marks = record["marks"]
+    if not isinstance(marks, dict) or set(marks) != {"b1", "k1", "k2"} or not all(
+            isinstance(m, dict) and set(m) == {"dose_reads", "owner_views", "read_candidates"}
+            and all(isinstance(m[k], list) and all(uint(v) for v in m[k]) for k in m) for m in marks.values()):
+        raise ValueError("the Q8 record's marks are not typed")
+    f = _q8_ratio(record["f"], reduced=True)
+    if f is None:
+        raise ValueError("Q8 f is not an exact reduced rational")
+    fp, fq = f
+
+    def ceil(n: int) -> int | None:
+        value = -(-fp * n // fq)
+        return value if value <= u64 else None
+
+    switch = record["b1_updates"] + record["k1_updates"]
+    if (not (2 * fp >= fq and fp <= 4 * fq) or record["b1_updates"] != ceil(128)
+            or record["k1_updates"] != ceil(256) or record["b1_dose_step"] != ceil(32)
+            or record["k1_dose_step"] != ceil(64) or record["k2_updates"] != M5_K2_UPDATES
+            or switch > u64 or switch != record["switch_update"]):
+        raise ValueError("Q8 sizes differ from their exact f")
+    defined = not record["spread"].startswith("undefined: ")
+    if defined:
+        spread = _q8_ratio(record["spread"], reduced=False)
+        f_raw = _q8_ratio(record["f_raw"], reduced=False)
+        f_any = _q8_ratio(record["f"], reduced=False)
+        exact = spread is not None and f_raw is not None and f_any is not None
+        if exact:
+            (sp, sq), (ap, aq), (gp, gq) = spread, f_raw, f_any
+            if ap * 100 * sp * sp != aq * sq * sq:
+                exact = False
+            elif ap >= aq * 4:
+                exact = (gp, gq) == (4, 1)
+            elif ap * 2 <= aq:
+                exact = (gp, gq) == (1, 2)
+            else:
+                exact = gp * aq == gq * ap
+        if not exact:
+            raise ValueError("the Q8 record's f_raw or f differs from its exact spread")
+        spread_consistent = not record["requires_spread_sign_off"]
+    else:
+        spread_consistent = (record["f_raw"] == record["spread"] and record["f"] == "4"
+                             and record["requires_spread_sign_off"])
+    share = record["halt_share"]
+    if share == "0":
+        halts_over: bool | None = False
+    else:
+        ratio = _q8_ratio(share, reduced=True)
+        halts_over = (ratio[0] * 20 > ratio[1]
+                      if ratio is not None and ratio[1] <= 1024 and 1024 % ratio[1] == 0 and ratio[0] <= ratio[1]
+                      else None)
+    if not spread_consistent or halts_over != record["requires_halt_authorization"]:
+        raise ValueError("the Q8 record's sign-off flags differ from its spread or halt share")
+    sizes = {"b1": (record["b1_updates"], record["b1_dose_step"]), "k1": (record["k1_updates"], record["k1_dose_step"]),
+             "k2": (record["k2_updates"], 64)}
+    want = {"b1": {"dose_reads": _q8_marks(*sizes["b1"]), "owner_views": [sizes["b1"][0]], "read_candidates": []},
+            "k1": {"dose_reads": _q8_marks(*sizes["k1"]), "owner_views": [sizes["k1"][0] // 2, sizes["k1"][0]],
+                   "read_candidates": [sizes["k1"][0]]},
+            "k2": {"dose_reads": _q8_marks(*sizes["k2"]), "owner_views": [sizes["k2"][0] // 2, sizes["k2"][0]],
+                   "read_candidates": [sizes["k2"][0]]}}
+    if marks != want:
+        raise ValueError("the Q8 record's checkpoint marks differ from its sizes")
+    return record["requires_spread_sign_off"] or record["requires_halt_authorization"]
+
+
 def dose_ordinals_from_q8_record(record: dict[str, Any]) -> list[dict[str, Any]]:
     """Rulings 4 and 6 from a pinned Q8 record (the M5-MANIFEST.md m5_sizing entry's `q8`, or a restart
     entry's): the lineage's dose ordinal map from the record's own sizes, which must give the record's
@@ -676,6 +793,32 @@ def _keys(doc: Any, keys: tuple[str, ...], what: str) -> dict[str, Any]:
     return doc
 
 
+U64_MAX = (1 << 64) - 1
+
+
+def _u64(value: Any) -> bool:
+    """A JSON unsigned integer as serde reads a Rust u64 (never a bool)."""
+    return type(value) is int and 0 <= value <= U64_MAX
+
+
+def _canonical_pretty(doc: Any) -> bytes:
+    """The Rust to_canonical_pretty_json of a document whose keys are in its struct's order."""
+    return (json.dumps(doc, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
+
+
+def _check_canonical(raw: bytes, doc: Any, what: str) -> None:
+    """PR4 round A4 item A (review item 6): a pinned record is exactly its canonical bytes, as Rust requires."""
+    if _canonical_pretty(doc) != raw:
+        raise ValueError(f"{what} is not in its canonical form")
+
+
+def _check_counts_map(value: Any, what: str) -> None:
+    if not isinstance(value, dict) or not all(isinstance(k, str) and _u64(v) for k, v in value.items()):
+        raise ValueError(f"{what} is not a map of unsigned counts")
+    if list(value) != sorted(value):
+        raise ValueError(f"{what} is not in its canonical key order")
+
+
 def _watchdog_disposition(execution: int, ended: str, stop: str | None, halts: list[int]) -> str:
     """The Rust launcher's watchdog_disposition: the rerun's stop, or a complete execution 0 whose halts
     void it until its one rerun, or none."""
@@ -721,6 +864,28 @@ def m5_admitted_identities(manifest: bytes, manifest_sha256: str, build_record: 
                                           "decoding": pin["decoding"]}}
 
 
+CALIBRATION_PILOT_PATH_COUNTS = ("sample_denom", "total_games", "sampled_games", "sampled_attempts",
+                                 "sampled_decisions", "sampled_refused_decisions", "offered_decisions_null",
+                                 "offered_actions_null", "chosen_null")
+
+
+def check_pilot_path_sidecar(side: Any, what: str) -> dict[str, Any]:
+    """PR4 round A4 item A (review item 6): a pilot-path sidecar typed as the Rust struct decodes it: every
+    count an unsigned 64-bit integer, each by-card map of unsigned counts, and the chosen decisions summed
+    in u64 (an overflow disagrees, as Rust's checked addition does)."""
+    side = _keys(side, CALIBRATION_PILOT_PATH_KEYS, what)
+    if (not all(isinstance(side[k], str) for k in ("schema", "namespace", "run"))
+            or not (side["segment"] is None or isinstance(side["segment"], str))
+            or not (side["update"] is None or _u64(side["update"]))
+            or not all(_u64(side[k]) for k in CALIBRATION_PILOT_PATH_COUNTS)):
+        raise ValueError(f"{what}: its fields are not of their types")
+    for key in ("offered_decisions_by_card", "offered_actions_by_card", "chosen_by_card"):
+        _check_counts_map(side[key], f"{what}.{key}")
+    if sum(side["chosen_by_card"].values()) + side["chosen_null"] > U64_MAX:
+        raise ValueError(f"{what}: its chosen decisions overflow u64")
+    return side
+
+
 def calibration_summary(exec_dir: Path, resamples: int = RESAMPLES, *,
                         admitted: dict[str, Any]) -> dict[str, Any]:
     """D11.4's D12 report of one ring execution and its Q8 record (None when void).
@@ -752,8 +917,12 @@ def calibration_summary(exec_dir: Path, resamples: int = RESAMPLES, *,
 
 
 def _reconcile_rerun(exec_dir: Path, checked: dict[str, Any], first_expired: list[int]) -> None:
-    """The Rust read_execution's rerun rule: the rerun stops at its first expiry, which its stop record
-    names (the last row) and execution 0's halts decide; a process death that came first leaves it void."""
+    """The Rust read_execution's rerun rule (PR4 round A4 item D, the one precedence the writer shares):
+    the rerun stops at its first event in logical game order. A watchdog expiry stops it at that game, the
+    last row, named by its stop record as `hang` (a game execution 0 expired on) or `watchdog_stop`. A
+    process death stops it at the game that died; a death and an expiry of the same game resolve to the
+    death (its game never finalized). So a halt in the finalized prefix is always the rerun's one stop:
+    with a process-death stop, the prefix holds no halt."""
     halts, stop_kind, observed = checked["halts"], checked["receipt"]["stop"], checked["observed"]
     watchdog_stop = stop_kind in ("hang", "watchdog_stop")
     if not halts:
@@ -762,7 +931,7 @@ def _reconcile_rerun(exec_dir: Path, checked: dict[str, Any], first_expired: lis
         resolved = (observed > 0 and halts[0] == observed - 1
                     and stop_kind == ("hang" if halts[0] in first_expired else "watchdog_stop"))
     else:
-        resolved = stop_kind == "process_death"
+        resolved = False
     if not resolved:
         raise ValueError(f"{exec_dir}: execution 1's watchdog expiry is not resolved by its stop record against "
                          "execution 0's halts")
@@ -776,8 +945,19 @@ def _check_ring_execution(exec_dir: Path, admitted: dict[str, Any]) -> dict[str,
     # PR4 round A3 item 6: the publisher's staging name for the receipt, beside the verified receipt,
     # is its known debris (#1162's rule); any other name is still refused below.
     names = {path.name for path in entries if _publisher_stage_target(path.name) != "execution.json"}
-    receipt = _keys(_strict_json((exec_dir / "execution.json").read_bytes(), "execution.json"),
-                    CALIBRATION_EXECUTION_KEYS, f"{exec_dir}/execution.json")
+    receipt_raw = (exec_dir / "execution.json").read_bytes()
+    receipt = _keys(_strict_json(receipt_raw, "execution.json"), CALIBRATION_EXECUTION_KEYS,
+                    f"{exec_dir}/execution.json")
+    # PR4 round A4 item A: typed and canonical, as the Rust reader decodes and compares it.
+    if (not all(isinstance(receipt[k], str) for k in ("schema", "namespace", "run", "watchdog", "binary"))
+            or not all(_u64(receipt[k]) for k in ("execution", "planned_games", "observed_games"))
+            or receipt["ended"] not in ("complete", "interrupted", "watchdog_stop")
+            or not (receipt["stop"] is None or isinstance(receipt["stop"], str))
+            or not isinstance(receipt["watchdog_halts"], list) or not all(_u64(h) for h in receipt["watchdog_halts"])
+            or not isinstance(receipt["files"], dict)
+            or not all(isinstance(v, str) for v in receipt["files"].values())):
+        raise ValueError(f"{exec_dir}: execution.json's fields are not of their types")
+    _check_canonical(receipt_raw, receipt, f"{exec_dir}/execution.json")
     run, execution = receipt["run"], receipt["execution"]
     if (receipt["schema"] != CALIBRATION_EXECUTION_SCHEMA or receipt["namespace"] != CALIBRATION_NAMESPACE
             or exec_dir.parent.name != run or exec_dir.name != f"exec-{execution}"):
@@ -814,8 +994,12 @@ def _check_ring_execution(exec_dir: Path, admitted: dict[str, Any]) -> dict[str,
                          "from games.jsonl")
     stop = None
     if receipt["stop"] is not None:
-        stop = _keys(_strict_json((exec_dir / "stop.json").read_bytes(), "stop.json"), CALIBRATION_STOP_KEYS,
-                     f"{exec_dir}/stop.json")
+        stop_raw = (exec_dir / "stop.json").read_bytes()
+        stop = _keys(_strict_json(stop_raw, "stop.json"), CALIBRATION_STOP_KEYS, f"{exec_dir}/stop.json")
+        if (not all(isinstance(stop[k], str) for k in ("schema", "namespace", "run", "kind"))
+                or not all(_u64(stop[k]) for k in ("execution", "game", "observed_games"))):
+            raise ValueError(f"{exec_dir}: stop.json's fields are not of their types")
+        _check_canonical(stop_raw, stop, f"{exec_dir}/stop.json")
         kind = stop["kind"]
         placed = {"process_death": observed <= stop["game"] < planned,
                   "hang": observed > 0 and stop["game"] == observed - 1,
@@ -829,8 +1013,9 @@ def _check_ring_execution(exec_dir: Path, admitted: dict[str, Any]) -> dict[str,
             raise ValueError(f"{exec_dir}: stop.json does not belong to this execution's rows")
     elif receipt["ended"] != "complete" or observed != planned:
         raise ValueError(f"{exec_dir}: an execution without a stop record plays every game")
-    side = _keys(_strict_json((exec_dir / "pilot_path.json").read_bytes(), "pilot_path.json"),
-                 CALIBRATION_PILOT_PATH_KEYS, f"{exec_dir}/pilot_path.json")
+    side_raw = (exec_dir / "pilot_path.json").read_bytes()
+    side = check_pilot_path_sidecar(_strict_json(side_raw, "pilot_path.json"), f"{exec_dir}/pilot_path.json")
+    _check_canonical(side_raw, side, f"{exec_dir}/pilot_path.json")
     sampled = sum(1 for row in rows if seed(["pilot-sample", CALIBRATION_NAMESPACE, run, 0, row["index"]])
                   % M5_SAMPLE_DENOM == 0)
     if (side["schema"] != PILOT_PATH_SCHEMA or side["namespace"] != CALIBRATION_NAMESPACE or side["run"] != run

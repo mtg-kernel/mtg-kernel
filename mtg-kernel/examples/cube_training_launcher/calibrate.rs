@@ -425,7 +425,11 @@ pub(crate) fn read_execution(
     // Round A3 item 5: execution 0 plays through its expiries; the rerun stops
     // at its first, which its stop record names and execution 0's halts decide
     // (a hang on one of them, else watchdog_stop). A complete rerun therefore
-    // has no halt, and an unresolved halt is refused, never reported.
+    // has no halt, and an unresolved halt is refused, never reported. Round A4
+    // item D (table (a)): a concurrent expiry and process death are ordered by
+    // logical game and the first decides, so a rerun holding an expiry ends at
+    // it and never at a later death (review item 7); a same-game tie resolves
+    // to the death, whose game is never a row.
     let stop_kind = receipt.stop.as_deref();
     let watchdog_stop = matches!(stop_kind, Some("hang" | "watchdog_stop"));
     match (receipt.execution, expect.first_expired) {
@@ -444,9 +448,9 @@ pub(crate) fn read_execution(
                                 "watchdog_stop"
                             })
                 }
-                // A process death that came first stops the rerun before its
-                // expiry is resolved: void, with no spread.
-                _ => stop_kind == Some("process_death"),
+                // Several expiries, or an expiry beside another stop: the
+                // rerun did not end at its first expiry.
+                _ => false,
             };
             if !resolved {
                 return Err(invalid(
@@ -803,6 +807,51 @@ struct DiagnosticLine<'a> {
     end: &'a GameEnd,
 }
 
+/// Round A4 item D (table (a)): how a ring execution ends, from its rows (the
+/// finalized prefix's lines, in logical order), the game a process death
+/// interrupted, if any, and execution 0's expired games. Execution 0 plays
+/// through its expiries. The rerun (execution 1) stops at its first expiry,
+/// and an expiry and a death are ordered by logical game: the first decides.
+/// An expiry at game h before a death at game g > h ends the rerun at h (a
+/// `hang` when execution 0 expired on h, else `watchdog_stop`), its rows cut
+/// after h; the death decides when it comes first, and a same-game tie is
+/// resolved to the death, its rows cut before g (a dying game never
+/// finalizes, so a reader never sees the tie as a row). Returns the rows
+/// kept, how the execution ended and its stop (kind and game); a firing is
+/// decided after this, on a complete execution only.
+pub(crate) fn ring_end(
+    execution: u64,
+    rows: &[CalibrationLine],
+    death: Option<u64>,
+    first_expired: &[u64],
+) -> (usize, Ended, Option<(&'static str, u64)>) {
+    let first_halt = if execution == 1 {
+        rows.iter()
+            .position(|row| row.stop_kind.as_deref() == Some(WATCHDOG_STOP_KIND))
+    } else {
+        None
+    };
+    let expiry = |halt: usize| {
+        let game = halt as u64;
+        let kind = if first_expired.contains(&game) {
+            "hang"
+        } else {
+            "watchdog_stop"
+        };
+        (halt + 1, Ended::WatchdogStop, Some((kind, game)))
+    };
+    match (first_halt, death) {
+        (Some(halt), Some(game)) if (halt as u64) < game => expiry(halt),
+        (_, Some(game)) => (
+            rows.len().min(usize::try_from(game).unwrap_or(usize::MAX)),
+            Ended::Interrupted,
+            Some(("process_death", game)),
+        ),
+        (Some(halt), None) => expiry(halt),
+        (None, None) => (rows.len(), Ended::Complete, None),
+    }
+}
+
 /// Plays the ring and writes the execution (apply: the only step that writes).
 pub(crate) fn apply(
     plan: &CalibrationPlan,
@@ -831,31 +880,33 @@ pub(crate) fn apply(
         None,
     )?;
     // The longest contiguous prefix of finalized games, in logical order.
-    let prefix: Vec<&FinalizedRingGame> =
+    let mut prefix: Vec<&FinalizedRingGame> =
         outcome.finalized.iter().map_while(Option::as_ref).collect();
+    let mut lines = lines(&plan.run, plan.execution, &plan.ring, &prefix)?;
+    let first_halt = if plan.execution == 1 {
+        lines
+            .iter()
+            .position(|line| line.stop_kind.as_deref() == Some(WATCHDOG_STOP_KIND))
+    } else {
+        None
+    };
+    if outcome.process_death.is_none() && outcome.first_watchdog_stop != first_halt {
+        return Err("the ring's first expiry differs from its finalized games'".into());
+    }
+    let death = outcome
+        .process_death
+        .as_ref()
+        .map(|(game, _)| u64::from(*game));
+    let (kept, ended, decided) = ring_end(plan.execution, &lines, death, &plan.first_expired);
+    prefix.truncate(kept);
+    lines.truncate(kept);
     let observed = prefix.len() as u64;
-    let lines = lines(&plan.run, plan.execution, &plan.ring, &prefix)?;
     let watchdog_halts: Vec<u64> = lines
         .iter()
         .filter(|line| line.stop_kind.as_deref() == Some(WATCHDOG_STOP_KIND))
         .map(|line| line.index)
         .collect();
-    let (ended, mut stop) = if let Some((game, _)) = &outcome.process_death {
-        (
-            Ended::Interrupted,
-            Some(("process_death", u64::from(*game), None)),
-        )
-    } else if let Some(expired) = outcome.first_watchdog_stop {
-        let game = expired as u64;
-        let kind = if plan.first_expired.contains(&game) {
-            "hang"
-        } else {
-            "watchdog_stop"
-        };
-        (Ended::WatchdogStop, Some((kind, game, None)))
-    } else {
-        (Ended::Complete, None)
-    };
+    let mut stop = decided.map(|(kind, game)| (kind, game, None));
     // Item 4: a standing execution's Full-mode window, after its games end.
     if stop.is_none() && watchdog_halts.is_empty() {
         let mut window = ReadWindow::full(&plan.evidence, PLANNED_GAMES)?;
@@ -943,9 +994,13 @@ pub(crate) fn apply(
         let text = to_canonical_pretty_json(&record)?;
         write_new(&exec_dir.join("stop.json"), text.as_bytes())?;
         files.insert("stop.json".to_owned(), sha256_hex(text.as_bytes()));
-        if let Some((_, exit)) = &outcome.process_death {
-            // #1161 finding 5: the worker's exit text only in the unhashed sidecar.
-            let _ = write_new(&exec_dir.join("stop.error.txt"), exit.as_bytes());
+        match &outcome.process_death {
+            // #1161 finding 5: the worker's exit text only in the unhashed
+            // sidecar, and only beside the death that decided (round A4 item D).
+            Some((_, exit)) if *kind == "process_death" => {
+                let _ = write_new(&exec_dir.join("stop.error.txt"), exit.as_bytes());
+            }
+            _ => {}
         }
     }
     let stop_kind = stop.as_ref().map(|(kind, _, _)| (*kind).to_owned());

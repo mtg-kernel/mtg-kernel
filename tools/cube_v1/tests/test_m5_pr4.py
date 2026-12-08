@@ -573,6 +573,27 @@ class CalibrationRoundA3Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not resolved by its stop record"):
             dss.calibration_summary(run_dir / "exec-1", resamples=200, admitted=ADMITTED)
 
+    def test_a_rerun_that_met_an_expiry_never_ends_at_a_later_death(self):
+        # PR4 round A4 item D (review item 7): the first event in logical game order decides. The rerun's rows
+        # hold its expiry at game 17, so it ended there; a stop record naming a process death at game 18 (or a
+        # second expiry before it) is refused. The Rust read_execution applies the same rule.
+        run_dir = self.root / "death-after-expiry" / "v1"
+        rows0 = list(self.rows)
+        rows0[17] = expiring(rows0[17])
+        write_ring(run_dir / "exec-0", rows0)
+        rows1 = [ring_line(i, result="win" if (i * 7) % 3 else "loss", execution=1) for i in range(18)]
+        rows1[17] = expiring(rows1[17])
+        stop = {"schema": dss.CALIBRATION_STOP_SCHEMA, "namespace": "m5-calibration", "run": "v1",
+                "execution": 1, "kind": "process_death", "game": 18, "observed_games": 18, "firing": None}
+        write_ring(run_dir / "exec-1", rows1, stop=stop, ended="interrupted", execution=1)
+        with self.assertRaisesRegex(ValueError, "not resolved by its stop record"):
+            dss.calibration_summary(run_dir / "exec-1", resamples=200, admitted=ADMITTED)
+        # The same rows ended at the expiry, as the writer ends them, are read.
+        hang = stop | {"kind": "hang", "game": 17}
+        write_ring(self.root / "hang" / "v1" / "exec-0", rows0)
+        write_ring(self.root / "hang" / "v1" / "exec-1", rows1, stop=hang, ended="watchdog_stop", execution=1)
+        dss.calibration_summary(self.root / "hang" / "v1" / "exec-1", resamples=200, admitted=ADMITTED)
+
     def test_the_identities_are_compared_as_admitted_values(self):
         exec_dir = self.root / "identities" / "v1" / "exec-0"
         write_ring(exec_dir, self.rows)
@@ -643,6 +664,11 @@ TYPED_FIRING = {"window": 0, "rule": {"target": "stop_kind", "stop_kind": "known
                 "games": 5, "denominator": 4, "observed_rate_bits": None}
 
 
+def canonical(doc: dict) -> bytes:
+    """A record's canonical bytes (the Rust to_canonical_pretty_json), as PR4 round A4 requires."""
+    return (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+
+
 class M5ExecutionAcceptanceTest(unittest.TestCase):
     """PR4 round A2 finding 7: reporting accepts a dose-m5 execution under the M5 rule: every pod's
     pilot-path sidecar against its record, and an interrupted execution's one cause."""
@@ -677,7 +703,7 @@ class M5ExecutionAcceptanceTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def write_side(self, side: dict) -> None:
-        (self.exec_dir / "pilot_path" / "pod-000000.json").write_text(json.dumps(side), encoding="utf-8")
+        (self.exec_dir / "pilot_path" / "pod-000000.json").write_bytes(canonical(side))
 
     def check(self, ended: str = "complete") -> None:
         rec = {"execution": 0, "plan_set_sha256": "p" * 64, "binary": "b" * 64, "ended": ended,
@@ -701,17 +727,16 @@ class M5ExecutionAcceptanceTest(unittest.TestCase):
         tripwire = {"schema": read_sets.READ_TRIPWIRE_SCHEMA, "namespace": "dose-m5", "run": "v1",
                     "set": "dose-0", "execution": 0, "planned_games": 4, "observed_games": 4, "game": 3,
                     "pod_index": 0, "pod_game": 3, "firing": TYPED_FIRING}
-        (self.exec_dir / "tripwire.json").write_text(json.dumps(tripwire), encoding="utf-8")
+        (self.exec_dir / "tripwire.json").write_bytes(canonical(tripwire))
         self.check("interrupted")
         # Round A3 item 3 (review item 6): the firing is typed at acceptance, never later in reporting.
         for firing in ({}, TYPED_FIRING | {"games": True}, TYPED_FIRING | {"rule": {"target": "card"}},
                        TYPED_FIRING | {"extra": 1}):
-            (self.exec_dir / "tripwire.json").write_text(json.dumps(tripwire | {"firing": firing}),
-                                                         encoding="utf-8")
+            (self.exec_dir / "tripwire.json").write_bytes(canonical(tripwire | {"firing": firing}))
             with self.assertRaisesRegex(read_sets.SetError, "firing"):
                 self.check("interrupted")
-        (self.exec_dir / "tripwire.json").write_text(json.dumps(tripwire), encoding="utf-8")
-        (self.exec_dir / "tripwire.json").write_text(json.dumps(tripwire | {"pod_game": 2}), encoding="utf-8")
+        (self.exec_dir / "tripwire.json").write_bytes(canonical(tripwire))
+        (self.exec_dir / "tripwire.json").write_bytes(canonical(tripwire | {"pod_game": 2}))
         with self.assertRaisesRegex(read_sets.SetError, "complete planned games"):
             self.check("interrupted")
         with self.assertRaisesRegex(read_sets.SetError, "names an interruption"):
@@ -720,7 +745,7 @@ class M5ExecutionAcceptanceTest(unittest.TestCase):
         failure = {"schema": read_sets.READ_INTERRUPTION_SCHEMA, "namespace": "dose-m5", "run": "v1",
                    "set": "dose-0", "execution": 0, "kind": "publication_failure", "pod_index": 0,
                    "pod_games": 4}
-        (self.exec_dir / "interruption.json").write_text(json.dumps(failure), encoding="utf-8")
+        (self.exec_dir / "interruption.json").write_bytes(canonical(failure))
         self.check("interrupted")
         reason = read_sets._interruption(self.exec_dir, "execution 0 was interrupted")
         self.assertIn("publication failure after pod 0 finished its 4 games", reason)

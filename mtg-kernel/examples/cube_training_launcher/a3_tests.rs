@@ -16,21 +16,29 @@ use mtg_kernel::cube_pod_runner_v1::{
     ChairRole, PodPins, PodSeeds, SeatRef, WATCHDOG_CLASSIFICATION, WATCHDOG_CODE, WATCHDOG_REASON,
 };
 use mtg_kernel::cube_read_plan_v1::{
-    accept_m5_plan_execution, compute_plan_set_sha256, m5_execution_state, m5_prep_execution_state,
-    m5_read_status, m5_restart_history, parse_and_validate_manifest_json, run_prep_request,
-    to_canonical_compact_json, to_canonical_pretty_json, verify_m5_panel_pin, ExecutionReason,
-    ManifestEntry, ManifestExecutionEntry, ManifestKind, ManifestUnitEntry, PanelDocument,
-    PanelDraftEntry, PanelPrepOutput, PlanChair, PlanInputs, PrepFamily, PrepRequest,
+    accept_m5_plan_execution, assemble_dose_panel, compute_plan_set_sha256, m5_execution_state,
+    m5_prep_execution_state, m5_read_status, m5_restart_history, parse_and_validate_manifest_json,
+    run_prep_request, to_canonical_compact_json, to_canonical_pretty_json, DealSources,
+    ExecutionReason, ManifestEntry, ManifestExecutionEntry, ManifestKind, ManifestUnitEntry,
+    PanelDealer, PanelDocument, PlanChair, PrepFamily, PrepRequest, SetManifest,
     UniformSeatFactory, M5_READ_OPTIONS, READ_PLAN_SCHEMA,
 };
 use mtg_kernel::cube_training_driver_v1::{m5_lineage_run, strict_from_slice, CensusBaselinePin};
 use std::collections::BTreeMap;
 
 const PARITY_CASES: &str = include_str!("../../tests/fixtures/cube_v1/dose_m5_restart_cases.json");
-const CONFORMANCE: &str = include_str!("../../tests/fixtures/cube_v1/m5_conformance_cases.json");
+/// The one conformance suite, read when the tests run (round A4: rebuilt
+/// fixtures need no rebuild of this binary).
+pub(super) fn conformance_text() -> String {
+    fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/cube_v1/m5_conformance_cases.json"),
+    )
+    .unwrap()
+}
 
 /// A parity case's manifest text.
-fn parity_manifest(name: &str) -> String {
+pub(super) fn parity_manifest(name: &str) -> String {
     let doc: Value = serde_json::from_str(PARITY_CASES).unwrap();
     doc["cases"]
         .as_array()
@@ -47,7 +55,7 @@ fn hex(byte: u8) -> String {
     format!("{byte:02x}").repeat(32)
 }
 
-fn fixture_pool() -> mtg_kernel::cube_draft_v1::CubePool {
+pub(super) fn fixture_pool() -> mtg_kernel::cube_draft_v1::CubePool {
     let list = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../data/cube_v1/mtgo_vintage_cube_20261007.json");
     mtg_kernel::cube_draft_v1::CubePool::from_json_texts(
@@ -62,20 +70,6 @@ fn fixture_pool() -> mtg_kernel::cube_draft_v1::CubePool {
 /// manifest's 32 units, each a real prep draft) and the panel assembled from
 /// exactly its outputs. Returns the panel's digest, the pin Gate 4 takes.
 pub(super) fn write_panel_evidence(root: &Path, run: &str) -> String {
-    let name = if run == "v1" {
-        "v1 prep-panel"
-    } else {
-        "v2 prep-panel on its own units"
-    };
-    let mut manifest = parse_and_validate_manifest_json(&parity_manifest(name)).unwrap();
-    assert_eq!(manifest.run, run);
-    let pool = fixture_pool();
-    let run_dir = root.join("dose-m5").join(run);
-    let prep_dir = run_dir.join("prep-panel");
-    let exec_dir = prep_dir.join("exec-0");
-    for dir in ["requests", "exec-0/prep", "exec-0/done"] {
-        fs::create_dir_all(prep_dir.join(dir)).unwrap();
-    }
     let pins = PodPins {
         binary: Some(hex(1)),
         cube_list: Some(hex(2)),
@@ -83,17 +77,42 @@ pub(super) fn write_panel_evidence(root: &Path, run: &str) -> String {
         card_index: Some(hex(4)),
         cube_table: Some(hex(5)),
     };
-    #[derive(serde::Serialize)]
-    struct Output {
-        unit: u64,
-        sha256: String,
-        status: &'static str,
-    }
-    let (mut entries, mut outputs, mut drafts) = (Vec::new(), Vec::new(), Vec::new());
+    let (manifest, requests) = write_prep_panel_set(root, run, &pins);
+    execute_prep_panel(root, &manifest, &requests);
+    // Round A4 item B: the panel those outputs assemble, opponents and games
+    // included, on the fixture's dealer documents.
+    let run_dir = root.join("dose-m5").join(run);
+    let dealer = FixtureDealer::new(root);
+    let (_, text) = assemble_dose_panel(&run_dir, &pins, &dealer.dealer()).unwrap();
+    fs::create_dir_all(run_dir.join("panel")).unwrap();
+    fs::write(run_dir.join("panel/panel.json"), &text).unwrap();
+    sha256_hex(text.as_bytes())
+}
+
+/// Round A4 item B: the prep-panel set of `dose-m5/<run>` before any
+/// execution: its parity manifest's units, each request on the dose plan seeds
+/// (`read_plans.plan_seeds`, so `build_prep_request` regenerates it) with
+/// `pins`, and its execution 0 declared. Returns the manifest and the requests
+/// with their digests.
+pub(super) fn write_prep_panel_set(
+    root: &Path,
+    run: &str,
+    pins: &PodPins,
+) -> (SetManifest, Vec<(PrepRequest, String)>) {
+    let name = if run == "v1" {
+        "v1 prep-panel"
+    } else {
+        "v2 prep-panel on its own units"
+    };
+    let mut manifest = parse_and_validate_manifest_json(&parity_manifest(name)).unwrap();
+    assert_eq!(manifest.run, run);
+    let prep_dir = root.join("dose-m5").join(run).join("prep-panel");
+    fs::create_dir_all(prep_dir.join("requests")).unwrap();
+    let (mut entries, mut requests) = (Vec::new(), Vec::new());
     for unit in manifest.units[0]..manifest.units[1] {
         let part = |role: &'static str| {
             seed(&[
-                SeedPart::Str("m5-fixture-panel"),
+                SeedPart::Str("dose-m5"),
                 SeedPart::Str(role),
                 SeedPart::Str(run),
                 SeedPart::Int(unit),
@@ -108,7 +127,7 @@ pub(super) fn write_panel_evidence(root: &Path, run: &str) -> String {
             namespace: "dose-m5".to_owned(),
             run: run.to_owned(),
             unit,
-            seeds: seeds.clone(),
+            seeds,
             pins: pins.clone(),
             chairs: (0..8)
                 .map(|chair| PlanChair {
@@ -128,28 +147,7 @@ pub(super) fn write_panel_evidence(root: &Path, run: &str) -> String {
             file,
             sha256: request_sha.clone(),
         }));
-        let result = run_prep_request(&pool, &request, &request_sha, &UniformSeatFactory).unwrap();
-        let text = to_canonical_pretty_json(&result).unwrap();
-        let sha = sha256_hex(text.as_bytes());
-        fs::write(exec_dir.join(format!("prep/unit-{unit}.json")), &text).unwrap();
-        fs::write(
-            exec_dir.join(format!("done/{unit}.json")),
-            format!("{{\"unit\":{unit},\"files\":[{{\"file\":\"prep/unit-{unit}.json\",\"sha256\":\"{sha}\"}}]}}"),
-        )
-        .unwrap();
-        outputs.push(Output {
-            unit,
-            sha256: sha,
-            status: "complete",
-        });
-        drafts.push(PanelDraftEntry {
-            unit,
-            seeds,
-            pools: result.draft.pools.clone(),
-            opponents: Vec::new(),
-            games: Vec::new(),
-            built: None,
-        });
+        requests.push((request, request_sha));
     }
     manifest.plans = entries;
     manifest.plan_set_sha256 = compute_plan_set_sha256(&manifest.plans).unwrap();
@@ -166,6 +164,45 @@ pub(super) fn write_panel_evidence(root: &Path, run: &str) -> String {
         to_canonical_pretty_json(&manifest).unwrap(),
     )
     .unwrap();
+    (manifest, requests)
+}
+
+/// The accepted execution 0 of a prep-panel set from [`write_prep_panel_set`]:
+/// each unit's real prep draft, its completion marker and the platform-free
+/// receipt.
+fn execute_prep_panel(root: &Path, manifest: &SetManifest, requests: &[(PrepRequest, String)]) {
+    #[derive(serde::Serialize)]
+    struct Output {
+        unit: u64,
+        sha256: String,
+        status: &'static str,
+    }
+    let pool = fixture_pool();
+    let exec_dir = root
+        .join("dose-m5")
+        .join(&manifest.run)
+        .join("prep-panel/exec-0");
+    for dir in ["prep", "done"] {
+        fs::create_dir_all(exec_dir.join(dir)).unwrap();
+    }
+    let mut outputs = Vec::new();
+    for (request, request_sha) in requests {
+        let unit = request.unit;
+        let result = run_prep_request(&pool, request, request_sha, &UniformSeatFactory).unwrap();
+        let text = to_canonical_pretty_json(&result).unwrap();
+        let sha = sha256_hex(text.as_bytes());
+        fs::write(exec_dir.join(format!("prep/unit-{unit}.json")), &text).unwrap();
+        fs::write(
+            exec_dir.join(format!("done/{unit}.json")),
+            format!("{{\"unit\":{unit},\"files\":[{{\"file\":\"prep/unit-{unit}.json\",\"sha256\":\"{sha}\"}}]}}"),
+        )
+        .unwrap();
+        outputs.push(Output {
+            unit,
+            sha256: sha,
+            status: "complete",
+        });
+    }
     // The dose-m5 receipt layout: no platform.
     #[derive(serde::Serialize)]
     struct Receipt<'a> {
@@ -187,32 +224,89 @@ pub(super) fn write_panel_evidence(root: &Path, run: &str) -> String {
         to_canonical_pretty_json(&receipt).unwrap(),
     )
     .unwrap();
-    let panel = PanelDocument {
-        schema: READ_PLAN_SCHEMA.to_owned(),
-        kind: "panel".to_owned(),
-        namespace: "dose-m5".to_owned(),
-        run: run.to_owned(),
-        units: manifest.units,
-        inputs: PlanInputs {
-            pool_sha256: Some(hex(7)),
-            constants_sha256: Some(hex(8)),
-        },
-        pins,
-        prep_set_sha256: manifest.plan_set_sha256.clone(),
-        prep_execution: 0,
-        prep_outputs: outputs
-            .iter()
-            .map(|output| PanelPrepOutput {
-                unit: output.unit,
-                sha256: output.sha256.clone(),
-            })
-            .collect(),
-        drafts,
-    };
-    let text = to_canonical_pretty_json(&panel).unwrap();
-    fs::create_dir_all(run_dir.join("panel")).unwrap();
-    fs::write(run_dir.join("panel/panel.json"), &text).unwrap();
-    sha256_hex(text.as_bytes())
+}
+
+/// Round A4 item B: the fixture's dealer documents, written under `root` in
+/// canonical bytes: the dealer pool (`pool.py`'s layout) over every card of
+/// the fixture cube, each a colourless or one-colour spell or a nonbasic land
+/// by its id, with the five basic lands; and A1.5's deal constants. Returns
+/// each document with its digest.
+pub(super) fn dealer_documents(root: &Path) -> ((Value, String), (Value, String)) {
+    const COLORS: [&str; 5] = ["W", "U", "B", "R", "G"];
+    let basics = mtg_kernel::cube_draft_v1::basic_land_ids().unwrap();
+    let (mut spells, mut lands) = (Vec::new(), Vec::new());
+    let mut ids = fixture_pool().ids().to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    for id in ids.into_iter().filter(|id| !basics.contains(id)) {
+        let colors: Vec<&str> = if id % 3 == 0 {
+            vec![COLORS[usize::from(id) % 5]]
+        } else {
+            Vec::new()
+        };
+        let card = json!({"card_id": id, "name": format!("card-{id}"), "colors": colors,
+            "is_land": id % 10 == 3});
+        if id % 10 == 3 {
+            lands.push(card);
+        } else {
+            spells.push(card);
+        }
+    }
+    let basics: Vec<Value> = basics
+        .iter()
+        .zip(COLORS)
+        .map(|(id, color)| {
+            json!({"card_id": id, "name": format!("basic-{color}"), "colors": [color],
+                "is_land": true, "color": color})
+        })
+        .collect();
+    let pool = json!({"schema": "cube_pool/v1", "kernel_carddb_hash": "m5-fixture-dealer",
+        "spells": spells, "nonbasic_lands": lands, "basics": basics});
+    let constants = json!({"deck_size": 40, "colours_per_seat": 2, "nonland_spells": 23,
+        "nonbasic_lands": 3, "basic_split": "even_first_colour_extra", "pairs_per_update": 2});
+    let mut out = Vec::new();
+    for (name, doc) in [
+        ("dealer-pool.json", pool),
+        ("dealer-constants.json", constants),
+    ] {
+        let text = to_canonical_pretty_json(&doc).unwrap();
+        fs::write(root.join(name), &text).unwrap();
+        out.push((doc, sha256_hex(text.as_bytes())));
+    }
+    let constants = out.pop().unwrap();
+    (out.pop().unwrap(), constants)
+}
+
+/// Round A4 item B: the fixture's dealer documents, as the panel's dealer.
+pub(super) struct FixtureDealer {
+    pool: (Value, String),
+    constants: (Value, String),
+}
+
+impl FixtureDealer {
+    pub(super) fn new(root: &Path) -> Self {
+        let (pool, constants) = dealer_documents(root);
+        Self { pool, constants }
+    }
+
+    pub(super) fn dealer(&self) -> PanelDealer<'_> {
+        PanelDealer {
+            pool: &self.pool.0,
+            pool_sha256: &self.pool.1,
+            constants: &self.constants.0,
+            constants_sha256: &self.constants.1,
+            sources: DealSources::default(),
+        }
+    }
+}
+
+/// Round A4 item B: the inputs' `read_pool` and `read_constants`, the
+/// fixture's dealer documents, which every B open on Gate 4's panel and
+/// prep-panel need.
+pub(super) fn with_dealer_inputs(root: &Path, spec: &mut Value) {
+    dealer_documents(root);
+    spec["read_pool"] = pinned(&root.join("dealer-pool.json"));
+    spec["read_constants"] = pinned(&root.join("dealer-constants.json"));
 }
 
 /// Item 4: `spec` with Gate 4's m5_panel pin of dose-m5/<run> on fresh
@@ -346,6 +440,10 @@ fn a3_the_panel_pin_is_bound_to_its_accepted_prep_panel_execution() {
     let root = Scratch::new();
     let digest = write_panel_evidence(&root.0, "v1");
     let run_dir = root.0.join("dose-m5/v1");
+    let dealer = FixtureDealer::new(&root.0);
+    let verify_m5_panel_pin = |run_dir: &Path, digest: &str| {
+        mtg_kernel::cube_read_plan_v1::verify_m5_panel_pin(run_dir, digest, &dealer.dealer())
+    };
     verify_m5_panel_pin(&run_dir, &digest).unwrap();
     assert!(verify_m5_panel_pin(&run_dir, &"ab".repeat(32)).is_err());
     let panel_path = run_dir.join("panel/panel.json");
@@ -367,7 +465,7 @@ fn a3_the_panel_pin_is_bound_to_its_accepted_prep_panel_execution() {
     assert!(verify_m5_panel_pin(&run_dir, &digest).is_err());
 }
 
-fn watchdog_end() -> GameEnd {
+pub(super) fn watchdog_end() -> GameEnd {
     GameEnd::Terminal {
         code: WATCHDOG_CODE.to_owned(),
         classification: WATCHDOG_CLASSIFICATION.to_owned(),
@@ -377,7 +475,9 @@ fn watchdog_end() -> GameEnd {
 
 /// Execution 0 of the ring with a watchdog halt at game 50 (and 51, its
 /// other seat order), and the plan's pilot info and binary.
-fn halted_ring(root: &Path) -> (PathBuf, mtg_kernel::cube_pod_runner_v1::PilotInfo, String) {
+pub(super) fn halted_ring(
+    root: &Path,
+) -> (PathBuf, mtg_kernel::cube_pod_runner_v1::PilotInfo, String) {
     let (_, mut spec) = m5_certified_fixture(root);
     let entry = calibration_entry(&spec, "v1");
     with_entry(root, &mut spec, "m5_calibration", entry);
@@ -482,7 +582,7 @@ fn a3_the_calibration_reader_knows_the_publishers_debris_and_checks_its_sum() {
 
 /// Writes `case`'s tree under `root`: its layers in order (a file is its text
 /// or a stored blob), then its edits.
-fn materialize(root: &Path, doc: &Value, case: &Value) {
+pub(super) fn materialize(root: &Path, doc: &Value, case: &Value) {
     for layer in case["trees"].as_array().unwrap() {
         let tree = &doc["trees"][layer.as_str().unwrap()];
         for dir in tree["dirs"].as_array().unwrap() {
@@ -514,7 +614,7 @@ fn materialize(root: &Path, doc: &Value, case: &Value) {
 }
 
 /// The Rust validators' verdict on a materialized case.
-fn rust_verdict(root: &Path, case: &Value) -> Value {
+pub(super) fn rust_verdict(root: &Path, case: &Value) -> Value {
     let args = &case["args"];
     let path = |key: &str| root.join(args[key].as_str().unwrap());
     let refused = |result: Result<Value, String>| result.unwrap_or_else(|_| json!("refused"));
@@ -573,6 +673,74 @@ fn rust_verdict(root: &Path, case: &Value) -> Value {
                 "refused"
             })
         }
+        // PR4 round A4 item A: a prep set's accepted execution, its results
+        // checked against their requests (read_sets.py's accept_prep_set).
+        "prep_accept" => refused((|| {
+            let accepted = mtg_kernel::cube_read_plan_v1::accept_prep_execution(&path("set"))
+                .map_err(|x| x.to_string())?;
+            let outputs: serde_json::Map<String, Value> = accepted
+                .receipt
+                .outputs
+                .iter()
+                .map(|output| (output.unit.to_string(), json!(output.sha256)))
+                .collect();
+            Ok(json!({"execution": accepted.execution, "outputs": outputs}))
+        })()),
+        // PR4 round A4 item B: one unit's dose panel entry from its accepted
+        // prep result and the dealer's documents, by the digest of its
+        // canonical bytes (read_plans.py's assemble_panel).
+        "panel_draft" => refused((|| {
+            use mtg_kernel::cube_read_plan_v1::{
+                accept_prep_execution, dose_panel_draft_entry, parse_and_validate_prep_result_json,
+            };
+            let set = path("set");
+            let regular = |file: &Path| -> Result<Vec<u8>, String> {
+                if !fs::symlink_metadata(file)
+                    .map_err(|x| x.to_string())?
+                    .is_file()
+                {
+                    return Err(format!("{} is not a regular file", file.display()));
+                }
+                fs::read(file).map_err(|x| x.to_string())
+            };
+            let manifest = parse_and_validate_manifest_json(
+                std::str::from_utf8(&regular(&set.join("manifest.json"))?)
+                    .map_err(|x| x.to_string())?,
+            )
+            .map_err(|x| x.to_string())?;
+            let accepted = accept_prep_execution(&set).map_err(|x| x.to_string())?;
+            let unit = args["unit"].as_u64().unwrap();
+            let bytes = accepted
+                .output_bytes_by_unit
+                .get(&unit)
+                .ok_or("the unit has no accepted output")?;
+            let result = parse_and_validate_prep_result_json(
+                std::str::from_utf8(bytes).map_err(|x| x.to_string())?,
+            )
+            .map_err(|x| x.to_string())?;
+            let document = |key: &str| -> Result<Value, String> {
+                strict_from_slice::<Value>(&regular(&path(key))?).map_err(|x| x.to_string())
+            };
+            let (pool, constants) = (document("pool")?, document("constants")?);
+            let digest = "00".repeat(32);
+            let dealer = PanelDealer {
+                pool: &pool,
+                pool_sha256: &digest,
+                constants: &constants,
+                constants_sha256: &digest,
+                sources: DealSources::default(),
+            };
+            let entry = dose_panel_draft_entry(
+                &manifest.namespace,
+                &manifest.run,
+                unit,
+                &result.draft.pools,
+                &dealer,
+            )
+            .map_err(|x| x.to_string())?;
+            let text = to_canonical_pretty_json(&entry).map_err(|x| x.to_string())?;
+            Ok(json!({"sha256": sha256_hex(text.as_bytes())}))
+        })()),
         check => panic!("unknown check {check}"),
     }
 }
@@ -585,8 +753,13 @@ fn binding_verdict(manifest_path: &Path, set_dir: &Path) -> ResultBox<()> {
     let bytes = fs::read(manifest_path)?;
     let (entries, notes) =
         m5::admit_manifest_bytes(&bytes, manifest_path.parent().unwrap(), &|_, _| Ok(()))?;
-    let manifest =
-        parse_and_validate_manifest_json(&fs::read_to_string(set_dir.join("manifest.json"))?)?;
+    // Round A4: the set manifest, a regular file by its own metadata before
+    // it is opened, as the launcher's read_context reads it.
+    let set_manifest = set_dir.join("manifest.json");
+    if !fs::symlink_metadata(&set_manifest)?.is_file() {
+        return Err("the set manifest is not a regular file".into());
+    }
+    let manifest = parse_and_validate_manifest_json(&fs::read_to_string(set_manifest)?)?;
     let lineage = m5_lineage_run(&manifest.run).ok_or("not a dose-m5 run")?;
     let (sizing, _, _) = m5::lineage_plan_of(&entries, &notes, lineage)?;
     let census = m5::unique(&entries, "m5_census", |_| true)?.ok_or("no census entry")?;
@@ -618,7 +791,7 @@ fn binding_verdict(manifest_path: &Path, set_dir: &Path) -> ResultBox<()> {
 fn a3_the_conformance_cases_get_their_verdicts_from_the_rust_validators() {
     // Item 3: every case of the one suite, run by the Rust validators; the
     // Python half (test_m5_conformance.py) runs the same cases.
-    let doc: Value = serde_json::from_str(CONFORMANCE).unwrap();
+    let doc: Value = serde_json::from_str(&conformance_text()).unwrap();
     assert_eq!(doc["schema"], "mtg-kernel-m5-conformance/v1");
     let mut checks = std::collections::BTreeSet::new();
     let mut failures = Vec::new();
@@ -641,6 +814,8 @@ fn a3_the_conformance_cases_get_their_verdicts_from_the_rust_validators() {
         "prep_history",
         "binding",
         "calibration",
+        "prep_accept",
+        "panel_draft",
     ] {
         assert!(checks.contains(check), "no {check} case");
     }

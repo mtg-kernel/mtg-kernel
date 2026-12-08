@@ -2,10 +2,13 @@
 round A3 item 3) that the Rust validators (examples/cube_training_launcher/a3_tests.rs) and the Python ones
 (test_m5_conformance.py) both run, each case to the same expected verdict.
 
-Usage: python m5_conformance_build.py PLAN_TREES.json
+Usage: python m5_conformance_build.py PLAN_TREES.json PREP_TREES.json
 
 PLAN_TREES.json holds real fixture executions of a one-pod test set in every execution state, written by the
 ignored lib test cube_read_plan_v1::m5_a3_tests::a3_write_conformance_plan_trees (M5_CONFORMANCE_TREES=<file>).
+PREP_TREES.json (round A4) holds a one-unit prep set of the test namespace with its accepted execution and the
+fixture's dealer documents, written by the ignored launcher test a4_tests::a4_write_conformance_prep_trees
+(M5_CONFORMANCE_PREP_TREES=<file>).
 Both classifiers read those trees under the M5 rules. The binding, restart, prep-receipt and calibration trees
 are built here, in the bytes the Rust writers produce (canonical compact entries, pretty receipts). Each case
 is layers of trees plus edits, a check, its arguments and the verdict both sides must give. A tree file is its
@@ -225,6 +228,44 @@ def prep_cases(trees: dict, cases: list) -> None:
 
 
 # ---------------------------------------------------------------------------------------------
+# PR4 round A4: prep acceptance (items A and C) and the dose panel entry (item B), on the generator's
+# one-unit prep set of the test namespace (a4_write_conformance_prep_trees) and its dealer documents.
+
+PREP_SET = "test/v1/fx-dose-provisional-d0-prep-panel"
+
+
+def prep_accept_cases(prep_trees: dict, trees: dict, cases: list) -> None:
+    trees["prep_test"] = prep_trees["prep_test"]
+    files = trees["prep_test"]["files"]
+    result_sha = sha(files[f"{PREP_SET}/exec-0/prep/unit-0.json"])
+    cases.append({"id": "G01", "check": "prep_accept", "trees": ["prep_test"], "edits": [],
+                  "args": {"set": PREP_SET}, "expect": {"execution": 0, "outputs": {"0": result_sha}},
+                  "about": "a complete prep execution, its result checked against its request"})
+    # A result on another draft seed, with its marker and receipt naming its new digest: only the result's
+    # check against its request refuses it.
+    result = json.loads(files[f"{PREP_SET}/exec-0/prep/unit-0.json"])
+    other_seed = pretty(result | {"draft": result["draft"] | {"draft_seed": result["draft"]["draft_seed"] + 1}})
+    marker = files[f"{PREP_SET}/exec-0/done/0.json"].replace(result_sha, sha(other_seed))
+    receipt = json.loads(files[f"{PREP_SET}/exec-0/execution.json"])
+    receipt["outputs"][0]["sha256"] = sha(other_seed)
+    cases.append({"id": "G02", "check": "prep_accept", "trees": ["prep_test"],
+                  "edits": [{"op": "write", "path": f"{PREP_SET}/exec-0/prep/unit-0.json", "text": other_seed},
+                            {"op": "write", "path": f"{PREP_SET}/exec-0/done/0.json", "text": marker},
+                            {"op": "write", "path": f"{PREP_SET}/exec-0/execution.json", "text": pretty(receipt)}],
+                  "args": {"set": PREP_SET}, "expect": "refused",
+                  "about": "a result whose draft is on another seed than its request's"})
+    draft_args = {"set": PREP_SET, "unit": 0, "pool": "dealer/pool.json", "constants": "dealer/constants.json"}
+    cases.append({"id": "G03", "check": "panel_draft", "trees": ["prep_test"], "edits": [], "args": draft_args,
+                  "expect": None, "about": "one unit's dose panel entry: seeds, pools, dealt opponents and games"})
+    constants = json.loads(files["dealer/constants.json"])
+    cases.append({"id": "G04", "check": "panel_draft", "trees": ["prep_test"],
+                  "edits": [{"op": "write", "path": "dealer/constants.json",
+                             "text": pretty(constants | {"deck_size": 65536, "nonland_spells": 23})}],
+                  "args": draft_args, "expect": "refused",
+                  "about": "constants that ask for a deck above 65535 cards"})
+
+
+# ---------------------------------------------------------------------------------------------
 # Calibration identities: compared as admitted values, not shapes.
 
 P1_INFO = {"kind": "checkpoint", "pin": P1_PIN["checkpoint_sha256"], "decoding": P1_PIN["decoding"]}
@@ -277,12 +318,41 @@ def calibration_cases(trees: dict, cases: list) -> None:
          "a folder with the staging name is no publisher debris")
     case("E07", admitted, [{"op": "write", "path": f"{base}/.execution.json.tmp-x", "text": receipt}],
          "refused", "a name the publisher never stages is a forbidden extra file")
+    # Round A4 advisory: two standalone rows of table (b) as shared cases.
+    nonfinite = receipt.replace('"observed_games": 0', '"observed_games": NaN')
+    assert nonfinite != receipt
+    case("E08", admitted, [{"op": "write", "path": f"{base}/execution.json", "text": nonfinite}], "refused",
+         "a nonfinite JSON constant is no number")
+    sidecar = json.loads(trees["ring_death"]["files"][f"{base}/pilot_path.json"])
+    overflowing = pretty(sidecar | {"chosen_by_card": {"7": 18446744073709551615, "8": 1}})
+    resummed = json.loads(receipt)
+    resummed["files"]["pilot_path.json"] = sha(overflowing)
+    case("E09", admitted, [{"op": "write", "path": f"{base}/pilot_path.json", "text": overflowing},
+                           {"op": "write", "path": f"{base}/execution.json", "text": pretty(resummed)}],
+         "refused", "sidecar counts whose sum overflows u64 are refused, never wrapped")
 
 
 # ---------------------------------------------------------------------------------------------
 # Execution states and acceptance, on the Rust trees.
 
-SET = "test/v1/fixed"
+SET = "test/v1/fx-aa-swap-d0"
+GENERATED_SET = "test/v1/fixed"
+
+
+def rename_set(plan_trees: dict) -> None:
+    """PR4 round A4 item A: the generator's one-pod test set, renamed from `fixed` to the fixture name both
+    manifest readers accept (`fx-aa-<case>-<binding>`), in every path and in the canonical files that name it
+    (the manifest and the typed firing), so both sides read and validate the same manifests."""
+    for tree in plan_trees.values():
+        renamed = {}
+        for path, text in tree["files"].items():
+            if path.rsplit("/", 1)[-1] in ("manifest.json", "tripwire.json"):
+                doc = json.loads(text)
+                assert doc["set"] == "fixed", path
+                text = pretty(doc | {"set": SET.rsplit("/", 1)[-1]})
+            renamed[SET + path[len(GENERATED_SET):] if path.startswith(GENERATED_SET + "/") else path] = text
+        tree["files"] = renamed
+        tree["dirs"] = [SET + d[len(GENERATED_SET):] if d.startswith(GENERATED_SET) else d for d in tree["dirs"]]
 
 
 def plan_cases(plan_trees: dict, trees: dict, cases: list) -> None:
@@ -374,6 +444,38 @@ def plan_cases(plan_trees: dict, trees: dict, cases: list) -> None:
     wrong = {"op": "write", "path": f"{SET}/manifest.json", "text": manifest_with_rerun("halted", [[0, 30]])}
     standing("A17", ["plan_halted"], [wrong], None, None, None,
              "a rerun entry that does not list execution 0's expired games")
+    # PR4 round A4 item C (review item 4): an attempt is any entry at an attempt name, a regular file too.
+    for cid, name in (("A18", ".supervisor-exec-2"), ("A19", "exec-2")):
+        standing(cid, ["plan_published"], [{"op": "write", "path": f"{SET}/{name}", "text": ""}], None, None,
+                 None, f"a regular file named {name} is an attempt of execution 2, which is forbidden")
+    # Round A4 advisory: execution 1 beside an execution 0 that started or was interrupted is refused.
+    standing("A20", ["plan_declared"], [{"op": "mkdir", "path": f"{SET}/exec-0"},
+                                         {"op": "mkdir", "path": f"{SET}/exec-1"}], None, None, None,
+             "an attempt of execution 1 beside a started execution 0 is refused")
+    standing("A21", ["plan_died"], [{"op": "mkdir", "path": f"{SET}/exec-1"}], None, None, None,
+             "an attempt of execution 1 beside an interrupted execution 0 is refused")
+    # Round A4 item C (review item 4): a watchdog rerun ends at its first expiry, so it holds exactly one. The
+    # rerun's record with a second expiry before its stop (game 1 expired too, its halt in the ledger), the
+    # receipt naming the record's new digest.
+    files = plan_trees["rerun_other_game"]["files"]
+    record_path, receipt_path = f"{SET}/exec-1/records/pod-0.json", f"{SET}/exec-1/execution.json"
+    record = json.loads(files[record_path])
+    assert pretty(record) == files[record_path] and pretty(json.loads(files[receipt_path])) == files[receipt_path]
+    game, stopped = record["games"][1], record["games"][2]
+    attempt = game["attempts"][0]
+    expired_attempt = stopped["attempts"][0]
+    attempt.update({key: expired_attempt[key] for key in ("end", "halted", "stop_kind", "last_action_source",
+                                                           "first_player_seat", "last_acting_seat",
+                                                           "last_acting_arm")})
+    game["scores"] = None
+    record["halts"].insert(0, {"game": game["game"], "attempt": 0, "stop_kind": attempt["stop_kind"],
+                               "last_action_source": None, "deal_seed": attempt["deal_seed"]})
+    record_text = pretty(record)
+    receipt = json.loads(files[receipt_path])
+    receipt["records"][0]["sha256"] = sha(record_text)
+    standing("A22", ["plan_rerun_other_game"], [{"op": "write", "path": record_path, "text": record_text},
+                                                 {"op": "write", "path": receipt_path, "text": pretty(receipt)}],
+             None, None, None, "a watchdog rerun that holds two expiries did not end at its first")
 
     acceptance("B01", ["plan_published"], [], 0, "accepted", "a whole execution")
     for cid, folder, name in (("B02", "timing", "pod-0.jsonl"), ("B03", "pilot_path", "pod-000000.json"),
@@ -400,12 +502,25 @@ def plan_cases(plan_trees: dict, trees: dict, cases: list) -> None:
                "refused", "a folder with the staging name is no publisher debris")
 
 
+def expected_panel_draft(doc: dict, case: dict) -> object:
+    """The panel entry's digest, from the Python assembler (read_plans.py); the Rust one must equal it."""
+    import tempfile
+    sys.path.insert(0, str(TESTS))
+    import test_m5_conformance as conformance
+    with tempfile.TemporaryDirectory() as tmp:
+        conformance.materialize(Path(tmp), doc, case)
+        return conformance.python_verdict(Path(tmp), case)
+
+
 def main(argv: list[str]) -> int:
     plan_trees = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
+    prep_trees = json.loads(Path(argv[2]).read_text(encoding="utf-8"))
+    rename_set(plan_trees)
     trees: dict = {}
     cases: list = []
     plan_cases(plan_trees, trees, cases)
     prep_cases(trees, cases)
+    prep_accept_cases(prep_trees, trees, cases)
     binding_cases(trees, cases)
     calibration_cases(trees, cases)
     ids = [case["id"] for case in cases]
@@ -423,6 +538,10 @@ def main(argv: list[str]) -> int:
                     "test_m5_conformance.py) run every case to its expected verdict. Built by "
                     "tools/cube_v1/tests/m5_conformance_build.py.",
            "blobs": blobs, "trees": trees, "cases": cases}
+    for case in cases:
+        if case["expect"] is None:
+            case["expect"] = expected_panel_draft(doc, case)
+            assert isinstance(case["expect"], dict), case
     OUT.write_bytes((json.dumps(doc, indent=1, ensure_ascii=True) + "\n").encode("utf-8"))
     print(f"{len(cases)} cases, {OUT.stat().st_size} bytes")
     return 0

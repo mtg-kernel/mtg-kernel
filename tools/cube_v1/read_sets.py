@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 from pathlib import Path
 import re
 import subprocess
@@ -49,12 +50,25 @@ class SetError(ValueError):
     """A set, execution, receipt or panel the readers refuse."""
 
 
+def _regular(path: Path) -> None:
+    """PR4 round A4 item A: a store file is a regular file by its own metadata, checked before any open (a
+    link, a folder or a FIFO is not), as the Rust require_regular_file checks it."""
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError as exc:
+        raise SetError(f"{path}: {exc}") from exc
+    if not stat.S_ISREG(mode):
+        raise SetError(f"{path} is not a regular file")
+
+
 def _sha_file(path: Path) -> str:
+    _regular(path)
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _load(path: Path) -> Any:
-    """PR4 round A2 finding 9: every JSON input through the one strict reader."""
+    """PR4 round A2 finding 9: every JSON input through the one strict reader (round A4: a regular file)."""
+    _regular(path)
     try:
         return read_plans.strict_loads(path.read_bytes())
     except (OSError, ValueError) as exc:
@@ -70,6 +84,106 @@ def _range(value: Any, label: str) -> list[int]:
 
 # ---------------------------------------------------------------------------------------------
 # Manifests
+
+
+# PR4 round A4 item A: the Rust manifest parser's family tables (PlanFamily, PrepFamily).
+_PLAN_FAMILY_NAMESPACES = {
+    "aa": ("read-d8-aa",), "a": ("read-gate-a",), "a_early": ("read-early-a",), "size_a": ("size-gate-a",),
+    "size_a_early": ("size-early-a",), "a_one": ("read-gate-a-one",), "a_early_one": ("read-early-a-one",),
+    "a_all": ("read-gate-a-all",), "a_early_all": ("read-early-a-all",), "b": ("read-gate-b",),
+    "c": ("read-gate-c",), "size_b": ("size-gate-b",), "size_c": ("size-gate-c",),
+    "dose": ("dose-d8", "dose-m5"), "d13": ("panel-k1",),
+}
+_PLAN_FAMILIES_WITH_PREP = ("b", "c", "size_b", "size_c", "dose", "d13")
+_PREP_FAMILY_NAMESPACES = {
+    "b_c": ("read-gate-pools",), "b": (), "c": (), "size_b": ("size-gate-b",), "size_c": ("size-gate-c",),
+    "dose": ("dose-d8", "dose-m5"), "d13": ("panel-k1",),
+}
+_PANEL_FAMILIES = ("dose", "d13")
+
+
+def _check_manifest_fields(man: dict[str, Any]) -> None:
+    """PR4 round A4 item A: every manifest field typed as the Rust parse_and_validate_manifest_json types it:
+    strings, digests, look, ranges (first < end), the family's namespace, prep and panel pattern, the entries
+    and the executions."""
+    def u64(value: Any) -> bool:
+        return type(value) is int and 0 <= value <= pod_record.U64
+
+    def sha_or_null(value: Any) -> bool:
+        return value is None or read_plans._is_sha(value)
+
+    def strict_range(value: Any) -> bool:
+        return (isinstance(value, list) and len(value) == 2 and all(u64(v) for v in value)
+                and value[0] < value[1])
+
+    def fail(message: str) -> None:
+        raise SetError(f"manifest: {message}")
+
+    family, ns, set_name = man["family"], man["namespace"], man["set"]
+    if not (isinstance(family, str) and isinstance(ns, str) and re.fullmatch(r"[a-z0-9-]+", ns)
+            and isinstance(set_name, str) and set_name):
+        fail("family, namespace and set are strings, the namespace a token and the set non-empty")
+    if not read_plans._is_sha(man["declaration_sha256"]):
+        fail("declaration_sha256 is a sha256")
+    look = man["look"]
+    if not (look is None or (type(look) is int and look in (1, 2))):
+        fail("look is null, 1 or 2")
+    if not strict_range(man["units"]) or not (man["reserved"] is None or strict_range(man["reserved"])):
+        fail("units and reserved are [first, end) with first < end")
+    if not isinstance(man["retired"], list) or not all(strict_range(r) for r in man["retired"]):
+        fail("retired holds [first, end) ranges with first < end")
+    if not sha_or_null(man["pools_with"]) or (look == 2) != (man["pools_with"] is not None):
+        fail("pools_with is a sha256 exactly when look is 2")
+    if not sha_or_null(man["panel_sha256"]):
+        fail("panel_sha256 is null or a sha256")
+    for key in ("prep_set", "replaces"):
+        if not (man[key] is None or isinstance(man[key], str)):
+            fail(f"{key} is null or a string")
+    panel = man["panel_sha256"] is not None
+    if man["kind"] == "plans":
+        if family not in _PLAN_FAMILY_NAMESPACES:
+            fail(f"unknown plan family {family!r}")
+        if ns != read_plans.TEST and ns not in _PLAN_FAMILY_NAMESPACES[family]:
+            fail(f"namespace {ns!r} is invalid for family {family!r}")
+        if (family in _PLAN_FAMILIES_WITH_PREP) != (man["prep_set"] is not None):
+            fail("prep_set's null pattern disagrees with the family")
+        if (family in _PANEL_FAMILIES) != panel:
+            fail("panel_sha256 is required for dose and d13 plan sets and null otherwise")
+    else:
+        if family not in _PREP_FAMILY_NAMESPACES:
+            fail(f"unknown prep family {family!r}")
+        if ns != read_plans.TEST and ns not in _PREP_FAMILY_NAMESPACES[family]:
+            fail(f"namespace {ns!r} is invalid for prep family {family!r}")
+        if man["prep_set"] is not None:
+            fail("prep_set is null on prep manifests")
+        base = read_plans.fixture_base(set_name) if ns == read_plans.TEST else None
+        name = set_name[len(base) + 1:] if base and set_name.startswith(base + "-") else set_name
+        if name == "prep-panel" or name.startswith("prep-panel-restart-"):
+            if family not in _PANEL_FAMILIES or panel:
+                fail("prep-panel has family dose or d13 and panel_sha256 null")
+        elif (family in _PANEL_FAMILIES) != panel:
+            fail("panel_sha256 is required for dose and d13 prep sets other than prep-panel, null otherwise")
+    previous = None
+    for i, entry in enumerate(man["plans"]):
+        index = entry.get("pod_index" if man["kind"] == "plans" else "unit") if isinstance(entry, dict) else None
+        if not u64(index) or (previous is not None and index <= previous):
+            fail(f"plans[{i}] has a u64 index above the one before it")
+        previous = index
+        if not read_plans._is_sha(entry.get("sha256")):
+            fail(f"plans[{i}].sha256 is a sha256")
+    for i, entry in enumerate(man["executions"]):
+        expired = entry.get("expired_games") if isinstance(entry, dict) else None
+        if not u64(entry.get("execution")) or entry.get("reason") not in ("first", "watchdog_rerun", "prep_retry"):
+            fail(f"executions[{i}] has a u64 execution and a known reason")
+        if not (isinstance(expired, list)
+                and all(isinstance(pair, list) and len(pair) == 2 and all(u64(v) for v in pair) for pair in expired)):
+            fail(f"executions[{i}].expired_games holds [pod_index, game] pairs")
+        if not read_plans._is_sha(entry.get("binary")):
+            fail(f"executions[{i}].binary is a sha256")
+        if not (isinstance(entry.get("platform"), str) and entry["platform"]):
+            fail(f"executions[{i}].platform is a non-empty string")
+        if man["kind"] == "prep" and expired:
+            fail("prep executions have no expired games")
 
 
 def load_manifest(set_dir: Path) -> dict[str, Any]:
@@ -134,6 +248,7 @@ def load_manifest(set_dir: Path) -> dict[str, Any]:
             raise SetError(f"execution {i} has reason {entry['reason']!r}")
     if man["kind"] == "plans" and len(man["executions"]) > 2:
         raise SetError("a plan set has at most executions 0 and 1")
+    _check_manifest_fields(man)
     return man
 
 
@@ -284,6 +399,11 @@ def _prep_receipt_problem(exec_dir: Path, man: dict[str, Any], e: int, units: li
         result = _load(exec_dir / "prep" / f"unit-{unit}.json")
         if not isinstance(result, dict) or result.get("request_sha256") != requests[unit][1]:
             return f"unit {unit} answers another request"
+        # PR4 round A4 item A (review item 3): the whole result, against its request, as Rust reads it.
+        try:
+            read_plans.check_prep_result(result, requests[unit][0], requests[unit][1])
+        except (read_plans.PlanError, pod_record.RecordError) as exc:
+            return f"unit {unit}: {exc}"
     return None
 
 
@@ -338,10 +458,17 @@ def _m5_execution_checks(exec_dir: Path, man: dict[str, Any], e: int, rec: dict[
     listing("timing", {f"pod-{i}.jsonl" for i in pods}, False)
     listing("diagnostics", {f"pod-{i:06d}.jsonl" for i in pods}, True)
     listing("pilot_path", {f"pod-{i:06d}.json" for i in pods}, False)
+    import deck_signal_summary as dss  # local import keeps the module graph acyclic
     for index in pods:
         record = records[index]
-        side = pod_record._object(_load(exec_dir / "pilot_path" / f"pod-{index:06d}.json"),
-                                  f"exec-{e} pilot_path pod {index}", PILOT_PATH_KEYS)
+        side_path = exec_dir / "pilot_path" / f"pod-{index:06d}.json"
+        side_raw = side_path.read_bytes()
+        # PR4 round A4 item A: typed (u64 counts) and canonical, as Rust decodes and compares it.
+        try:
+            side = dss.check_pilot_path_sidecar(_load(side_path), f"exec-{e} pilot_path pod {index}")
+            dss._check_canonical(side_raw, side, f"exec-{e} pilot_path pod {index}")
+        except ValueError as exc:
+            raise SetError(str(exc)) from exc
         sampled = [g for g in record["games"]
                    if is_pilot_sample_game(record["namespace"], record["run"], index, g["game"], M5_SAMPLE_DENOM)]
         if (side["schema"] != PILOT_PATH_SCHEMA or side["namespace"] != record["namespace"]
@@ -426,23 +553,39 @@ def _check_tripwire_firing(firing: Any, where: str) -> dict[str, Any]:
     return firing
 
 
+def _canonical(path: Path, doc: dict[str, Any], where: str) -> None:
+    """PR4 round A4 item A (review item 6): a pinned record is exactly its canonical bytes (the Rust
+    to_canonical_pretty_json of its struct), never another encoding of the same values."""
+    if (json.dumps(doc, indent=2, ensure_ascii=True) + "\n").encode("utf-8") != path.read_bytes():
+        raise SetError(f"{where} is not in its canonical form")
+
+
 def _read_tripwire_record(path: Path, where: str) -> dict[str, Any]:
-    """exec-<e>/tripwire.json, typed whole (the Rust ReadTripwireRecord)."""
+    """exec-<e>/tripwire.json, typed whole (the Rust ReadTripwireRecord), in its canonical bytes."""
     doc = pod_record._object(_load(path), where, READ_TRIPWIRE_KEYS)
     if not (all(isinstance(doc[k], str) for k in ("schema", "namespace", "run", "set"))
             and all(_uint(doc[k]) for k in ("execution", "planned_games", "observed_games", "game", "pod_index"))
             and _uint(doc["pod_game"], 0xFFFFFFFF)):
         raise SetError(f"{where}: its fields are not typed")
     _check_tripwire_firing(doc["firing"], where)
+    firing = doc["firing"]
+    rule = firing["rule"]
+    canonical_rule = {"target": rule["target"]} | {
+        k: rule[k] for k in ("stop_kind", "card", "min_games", "rate_threshold_bits") if k in rule}
+    canonical = {k: doc[k] for k in READ_TRIPWIRE_KEYS if k != "firing"} | {"firing": {
+        "window": firing["window"], "rule": canonical_rule, "games": firing["games"],
+        "denominator": firing["denominator"], "observed_rate_bits": firing["observed_rate_bits"]}}
+    _canonical(path, canonical, where)
     return doc
 
 
 def _read_interruption_record(path: Path, where: str) -> dict[str, Any]:
-    """exec-<e>/interruption.json, typed whole (the Rust ReadInterruptionRecord)."""
+    """exec-<e>/interruption.json, typed whole (the Rust ReadInterruptionRecord), in its canonical bytes."""
     doc = pod_record._object(_load(path), where, READ_INTERRUPTION_KEYS)
     if not (all(isinstance(doc[k], str) for k in ("schema", "namespace", "run", "set", "kind"))
             and all(_uint(doc[k]) for k in ("execution", "pod_index", "pod_games"))):
         raise SetError(f"{where}: its fields are not typed")
+    _canonical(path, doc, where)
     return doc
 
 
@@ -469,6 +612,19 @@ def _present(path: Path) -> bool:
     except OSError as exc:
         raise SetError(f"{path}: {exc}") from exc
     return True
+
+
+def _attempt_indices(set_dir: Path, man: dict[str, Any]) -> list[int]:
+    """PR4 round A4 item C (review item 4): the executions declared or attempted, an attempt being any entry
+    named exec-<e> or .supervisor-exec-<e> whatever its type (enumerated by name before any type
+    filter), the Rust attempt_indices' twin."""
+    found = {entry["execution"] for entry in man["executions"]}
+    if Path(set_dir).exists():
+        for path in Path(set_dir).iterdir():
+            m = re.fullmatch(r"(?:\.supervisor-)?exec-([0-9]+)", path.name)
+            if m:
+                found.add(int(m.group(1)))
+    return sorted(found)
 
 
 def execution_attempted(set_dir: Path, e: int) -> bool:
@@ -499,6 +655,9 @@ def m5_execution_state(set_dir: Path, man: dict[str, Any], e: int) -> dict[str, 
     if ended == "watchdog_stop":
         if e == 0:
             raise SetError("only the rerun (execution 1) may end watchdog_stop")
+        # PR4 round A4 item C: the rerun ends at its first expiry, so it holds exactly that one.
+        if len(expired) != 1:
+            raise SetError("a watchdog rerun ends at its first expiry: it holds exactly one")
         return {"state": "void_by_watchdog", "expired_games": expired}
     if not expired:
         return {"state": "published"}
@@ -526,7 +685,7 @@ def m5_read_status(set_dir: Path, man: dict[str, Any]) -> dict[str, Any]:
     set_dir = Path(set_dir)
     if man["kind"] != "plans":
         raise SetError("a read standing needs a plan set")
-    beyond = [e for e, _ in _exec_dirs_and_indices(set_dir, man) if e > 1]
+    beyond = [e for e in _attempt_indices(set_dir, man) if e > 1]
     if beyond:
         raise SetError(f"dose-m5 execution {beyond[0]} is forbidden (never e >= 2)")
     first = m5_execution_state(set_dir, man, 0)
@@ -615,12 +774,13 @@ def m5_history_status(set_dir: Path, man: dict[str, Any]) -> str:
     m5_history_status's twin: pending, complete, interrupted or infrastructure_failure."""
     set_dir = Path(set_dir)
     if man["kind"] == "prep":
-        started = False
-        for e, _ in _exec_dirs_and_indices(set_dir, man):
-            state = m5_prep_execution_state(set_dir, man, e)["state"]
-            if state == "published":
-                return "complete"
-            started = started or state not in ("absent", "declared")
+        # PR4 round A4 item C: every attempt is classified, and a published one counts only once the set's
+        # attempts reconcile (accept_prep_set: one accepted execution, byte-identical marked outputs).
+        states = [m5_prep_execution_state(set_dir, man, e)["state"] for e in _attempt_indices(set_dir, man)]
+        if "published" in states:
+            accept_prep_set(set_dir, man)
+            return "complete"
+        started = any(state not in ("absent", "declared") for state in states)
         prep_panel = man["set"] == "prep-panel" or man["set"].startswith("prep-panel-restart-")
         return "interrupted" if started and not prep_panel else "pending"
     status = m5_read_status(set_dir, man)
@@ -1268,6 +1428,7 @@ M5_ENTRY_KINDS: dict[str, tuple[dict[str, str], dict[str, str]]] = {
                      "tripwire": "tripwire", "pilot": "pin", "config_sha256": "sha"}, {}),
     "m5_panel": ({"run": "lineage_run", "panel_sha256": "sha"}, {}),
 }
+M5_FILE_ROLES = {"m5_build": ("build_record",), "training_run": ("run.json",)}
 PILOT_PIN_KEYS = ("checkpoint_sha256", "after_state_sha256", "card_database_sha256", "table_sha256",
                   "training_math", "source_binary_sha256", "decoding")
 CENSUS_PIN_KEYS = ("run", "summary_sha256", "manifest_sha256", "build_sha256", "fence_sha256",
@@ -1326,6 +1487,10 @@ def check_m5_entry(entry: Any) -> dict[str, Any]:
     for key, kind in {**required, **optional}.items():
         if key in entry and not _m5_typed(entry[key], kind):
             raise SetError(f"{where}: field {key} is not of its type")
+    # PR4 round A4 item A (review item 2): each kind pins files only by its fixed roles (the Rust
+    # m5_file_roles).
+    if not set(entry["files"]) <= set(M5_FILE_ROLES.get(entry["kind"], ())):
+        raise SetError(f"{where}: an M5 manifest entry pins a file outside its kind's fixed roles")
     if entry["kind"] == "m5_build" and entry["files"] != {"build_record": entry["build_record_sha256"]}:
         raise SetError(f"{where}: an M5 build entry pins its record once")
     if entry["kind"] == "m5_sizing" and (("note_path" in entry) != ("note_sha256" in entry) or (
@@ -1357,8 +1522,41 @@ def m5_manifest_entries(spec: M5ManifestSpec) -> list[dict[str, Any]]:
     if hashlib.sha256(raw).hexdigest() != expected:
         raise SetError("M5-MANIFEST.md differs from its pin")
     entries = [check_m5_entry(entry) for entry in _parse_shakedown_manifest_entries(raw)]
+    # PR4 round A4 item A (review item 2): the Rust admit_manifest_bytes. The bytes are exactly the
+    # canonical rendering of the typed entries (`## Entry <n>: <kind>`, a blank line and one fenced
+    # compact JSON block of sorted keys each, LF only, nothing else); d11_signed comes first with a valid
+    # lead branch; and each bound note is the entry's fixed note at its digest.
+    rendered = "".join(f"## Entry {i}: {e['kind']}\n\n```json\n"
+                       f"{json.dumps(e, separators=(',', ':'), sort_keys=True, ensure_ascii=True)}\n```\n"
+                       for i, e in enumerate(entries, 1))
+    if rendered.encode("utf-8") != raw:
+        raise SetError("M5-MANIFEST.md holds only canonical entries, with no prose")
+    if not entries or entries[0]["kind"] != "d11_signed" or not _valid_lead_branch(entries[0]["lead_branch"]):
+        raise SetError("M5-MANIFEST.md must begin with d11_signed and a valid lead_branch")
+    if not isinstance(source, bytes):
+        for entry in entries:
+            if "note_path" in entry:
+                if entry["note_path"] != f"entry-{entry['seq']}.note.md":
+                    raise SetError(f"manifest entry {entry['seq']} must name its note entry-{entry['seq']}.note.md")
+                try:
+                    note = (Path(source).parent / entry["note_path"]).read_bytes()
+                except OSError as exc:
+                    raise SetError(f"the signed note {entry['note_path']} is absent ({exc})") from exc
+                if hashlib.sha256(note).hexdigest() != entry["note_sha256"]:
+                    raise SetError("the signed note's sha256 differs from its entry")
     _check_m5_panels(entries)
     return entries
+
+
+def _valid_lead_branch(branch: str) -> bool:
+    """The Rust launcher's valid_lead_branch: git's branch-name rules it enforces."""
+    import unicodedata
+    return not (
+        branch == "" or branch == "@" or branch.endswith(".") or ".." in branch or "@{" in branch
+        or any(c in branch for c in "~^:?*[\\")
+        or any(part == "" or part.startswith(".") or part.endswith(".lock") for part in branch.split("/"))
+        or branch.startswith("-")
+        or any(c.isspace() or unicodedata.category(c) == "Cc" for c in branch))
 
 
 LEAD_SIGNATURE = "Research lead,"
@@ -1385,9 +1583,11 @@ def _m5_signed(spec: M5ManifestSpec, entry: dict[str, Any], where: str, field: s
     except OSError as exc:
         raise SetError(f"{where}: the restart entry's signed note is absent ({exc})") from exc
     words = [w.lower() for w in re.split(r"[^A-Za-z0-9]", line)]
+    # PR4 round A4 item A (review item 2): lines are LF-delimited only, as Rust's str::lines splits them
+    # (a trailing CR dropped); a Unicode line or paragraph separator is no line break.
     if (hashlib.sha256(note).hexdigest() != entry.get("note_sha256") or not line.startswith(LEAD_SIGNATURE)
             or not line[len(LEAD_SIGNATURE):].strip() or "pending" in words
-            or line not in [ln.rstrip("\r") for ln in note.decode("utf-8").splitlines()]):
+            or line not in [ln.rstrip("\r") for ln in note.decode("utf-8").split("\n")]):
         raise SetError(f"{where}: the restart entry is not lead-signed")
 
 
@@ -1483,12 +1683,13 @@ def m5_lineage_admitted(spec: M5ManifestSpec, entries: list[dict[str, Any]], lin
             raise SetError(f"{where}: the restart entry's initial_checkpoint_sha256 is not a sha256")
         if "q8" in restart:
             sized = restart
+    # PR4 round A4 item A (review item 2): the record's full consistency, its flags included, as the Rust
+    # M5Sizing::from_q8_record checks it.
     try:
-        deck_signal_summary.dose_ordinals_from_q8_record(sized["q8"])
+        needs_sign_off = deck_signal_summary.check_q8_record(sized["q8"])
     except ValueError as exc:
         raise SetError(f"{where}: lineage {lineage}'s Q8 record: {exc}") from exc
-    q8 = sized["q8"]
-    if q8["requires_spread_sign_off"] or q8["requires_halt_authorization"]:
+    if needs_sign_off:
         if "lead_authorization" not in sized:
             raise SetError(f"{where}: the Q8 record needs the research lead's lead_authorization line")
         _m5_signed(spec, sized, where, "lead_authorization")
