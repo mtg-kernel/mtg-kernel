@@ -1,5 +1,6 @@
 """Scratch segments (chains.py): reaping, persisting and resetting, with the bind mount simulated; and the counting
 fixture of scratch_bench.py (mtg-kernel#601)."""
+import gzip
 import hashlib
 import json
 import os
@@ -27,7 +28,7 @@ def write(path, data):
     return hashlib.sha256(data).hexdigest()
 
 
-def iteration(seg, i, done=True, s_state=False):
+def iteration(seg, i, done=True, s_state=False, lag=False):
     it = seg / 'iterations' / f'{i:06d}'
     att = it / 'attempt-000000'
     for j in range(3):
@@ -39,8 +40,11 @@ def iteration(seg, i, done=True, s_state=False):
         {'s_learner': {'state': {'path': (att / 'update' / 's-train-state.bin').as_posix(),
                                  'sha256': write(att / 'update' / 's-train-state.bin', f'S{i}'.encode() * 9)}}}).encode())
     if done:
-        write(it / 'complete.json', json.dumps({'update': {'path': update.as_posix(), 'sha256': update_hash},
-                                                'output_identity': {'checkpoint_sha256': digest}}).encode())
+        receipt = {'update': {'path': update.as_posix(), 'sha256': update_hash},
+                   'output_identity': {'checkpoint_sha256': digest}}
+        if lag:  # mtg-kernel collection_policy_lag_v1: the batch was played on the state before the update's input
+            receipt['collection_policy_lag_v1'] = {'lag': 1, 'behaviour': None, 'behaviour_state_sha256': 'b'}
+        write(it / 'complete.json', json.dumps(receipt).encode())
 
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'scratch segments are Linux only (rename onto an empty directory)')
@@ -101,6 +105,31 @@ class Scratch(unittest.TestCase):
         for i in range(3):
             self.assertIn(f'iterations/{i:06d}/complete.json', files)
         self.assertFalse((self.cdir / '.seg-00000.persist').exists())
+
+    def test_under_the_lag_reap_and_persist_keep_the_behaviour_predecessor(self):
+        """collection_policy_lag_v1: the running update plays its batch on the second newest state, and the next
+        segment carries it, so reaping and persisting keep its full state (not its trajectories)."""
+        for i in range(3):
+            iteration(self.target, i, lag=True)
+        iteration(self.target, 3, done=False, lag=True)
+        n = chains.reap(self.target)
+        self.assertEqual(n, 4 + 3)  # iteration 0's episodes and checkpoint, iteration 1's episodes
+
+        def att(root, i):
+            return root / 'iterations' / f'{i:06d}' / 'attempt-000000'
+        self.assertFalse((att(self.target, 0) / 'update' / 'checkpoint.json').exists())
+        self.assertTrue((att(self.target, 1) / 'update' / 'checkpoint.json').exists())
+        self.assertFalse(list(att(self.target, 1).rglob('episode-*')))
+        self.assertTrue((att(self.target, 2) / 'update' / 'checkpoint.json').exists())
+        write(self.target / 'run.json', b'{"run": 1}')
+        self.native.mkdir(parents=True)
+        self.mounts.add(self.native)
+        chains.persist(self.arm, self.native, self.cdir)
+        files = sorted(p.relative_to(self.native).as_posix() for p in self.native.rglob('*') if p.is_file())
+        self.assertEqual([f for f in files if f.endswith('checkpoint.json')],
+                         ['iterations/000001/attempt-000000/update/checkpoint.json',
+                          'iterations/000002/attempt-000000/update/checkpoint.json'])
+        self.assertFalse([f for f in files if 'episode-' in f])
 
     def test_persist_refuses_a_checkpoint_that_differs_from_its_pin(self):
         iteration(self.target, 0)
@@ -206,6 +235,190 @@ class Scratch(unittest.TestCase):
         self.assertIn("recipe == 'C' and a != 'F' and stage == '0'", src)
 
 
+def main_persist(ch, arm, native, cdir):
+    """chains.persist as it stood on main before `persist_sync` (verbatim but for the module prefix): the reference
+    that persist without the arm key must equal call for call and byte for byte."""
+    native = Path(native)
+    ch.require(ch.mounted(native), f'{native} is not a mounted scratch segment')
+    target = ch.scratch_dir(arm, cdir, native)
+    its = target / 'iterations'
+    done = sorted(p for p in its.iterdir() if (p / 'complete.json').exists()) if its.exists() else []
+    keep = ch.scratch_kept_pins(done[-1] if done else None)
+    if arm.get('mull_monitor'):  # before reap and the copy: the newest iteration's trajectories are dropped unread
+        monitor = ch.monitor_module()
+        monitor.record_all(target, monitor.opening_log_path(target))
+    ch.reap(native)
+    tmp = Path(cdir) / f'.{native.name}.persist'
+    shutil.rmtree(tmp, ignore_errors=True)
+    copied, files = 0, []
+    for f in sorted(target.rglob('*')):
+        if not f.is_file() or f.is_symlink():
+            continue
+        rel = f.relative_to(target)
+        if ch.scratch_bulk(f) and f not in keep:
+            continue
+        if rel.parts[:1] == ('iterations',) and len(rel.parts) > 1 and not (target / 'iterations' / rel.parts[1] /
+                                                                           'complete.json').exists():
+            continue  # an unfinished iteration (a wall cut): its records are not a boundary
+        dst = tmp / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if f.name in ch.SCRATCH_GZIP:
+            dst = dst.with_name(dst.name + '.gz')
+            with open(f, 'rb') as src, gzip.open(dst, 'wb', compresslevel=1) as out:
+                shutil.copyfileobj(src, out)
+        else:
+            shutil.copy2(f, dst)
+        ch.fsync_path(dst)
+        copied += dst.stat().st_size
+        files.append(dst.relative_to(tmp).as_posix())
+    for f, digest in keep.items():
+        dst = tmp / f.relative_to(target)
+        ch.require(dst.exists() and ch.sha(dst) == digest, f'{dst} is missing or differs from its pin')
+    tmp.mkdir(parents=True, exist_ok=True)
+    dirs = {tmp} | {q for q in tmp.rglob('*') if q.is_dir()}
+    for d in sorted(dirs, key=lambda q: -len(q.parts)):  # every directory entry is durable before the marker
+        ch.fsync_path(d)
+    marker = tmp / ch.PERSIST_MARKER
+    marker.write_text(json.dumps({'files': len(files), 'bytes': copied,
+                                  'kept': {f.relative_to(target).as_posix(): d for f, d in keep.items()}}) + '\n')
+    ch.fsync_path(marker)
+    ch.fsync_path(tmp)
+    with ch.retention.index_lock(Path(cdir) / 'chain.json'):  # supervise's index scans wait out the swap
+        ch.unmount(native)
+        os.rename(tmp, native)  # replaces the empty segment directory left by the unmount
+        ch.fsync_path(native.parent)
+    shutil.rmtree(target, ignore_errors=True)
+    return copied
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'scratch segments are Linux only (rename onto an empty directory)')
+class PersistSync(unittest.TestCase):
+    """The arm key `persist_sync`: absent, persist makes exactly main's calls and bytes; `"syncfs"` replaces the
+    per-file and per-directory fsyncs with one syncfs of the root's filesystem after the last copy and before the
+    marker, and the copy, marker and swap are otherwise the same."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.mounts = set()
+        self.events = []  # (twin, call, path relative to the twin's directory)
+        patches = [mock.patch.object(chains, 'mounted', lambda p: Path(p) in self.mounts),
+                   mock.patch.object(chains, 'unmount', self.fake_unmount),
+                   mock.patch.object(chains, 'fsync_path', self.recorder('fsync', chains.fsync_path)),
+                   mock.patch.object(chains, 'syncfs_path', self.recorder('syncfs', chains.syncfs_path))]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fake_unmount(self, native):
+        self.mounts.discard(Path(native))
+        Path(native).mkdir(parents=True, exist_ok=True)
+
+    def recorder(self, call, real):
+        def record(path):
+            rel = Path(path).relative_to(self.base)
+            kind = 'dir' if Path(path).is_dir() else 'file'
+            self.events.append((rel.parts[0], call, kind, Path(*rel.parts[1:]).as_posix()))
+            if call == 'syncfs':
+                self.at_syncfs = self.tree(Path(path), gz_raw=True)
+            return real(path)
+        return record
+
+    def twin(self, name, s_state=False, lag=False, cut=True):
+        cdir = self.base / name / 'root' / 'chains' / 'c1'
+        native = cdir / 'seg-00000'
+        arm = {'scratch_root': (self.base / name / 'shm').as_posix()}
+        target = chains.scratch_dir(arm, cdir, native)
+        for i in range(4):
+            iteration(target, i, s_state=s_state, lag=lag)
+        if cut:
+            iteration(target, 4, done=False, s_state=s_state, lag=lag)  # a wall cut
+        write(target / 'run.json', b'{"run": 1}' * 20)
+        write(target / 'iterations' / '000000' / 'attempt-000000' / 'update-command.json', b'{"cmd": 0}' * 20)
+        native.mkdir(parents=True)
+        self.mounts.add(native)
+        return arm, native, cdir
+
+    def tree(self, root, gz_raw=False):
+        """Relative path to content (a .gz file by its decompressed bytes: its header holds a time), with the twin's
+        own directory in the records (receipts name absolute paths) replaced by a placeholder."""
+        out = {}
+        twin = (self.base / Path(root).relative_to(self.base).parts[0]).as_posix().encode()
+        for p in sorted(Path(root).rglob('*')):
+            if p.is_file():
+                data = p.read_bytes()
+                data = data if gz_raw or p.suffix != '.gz' else gzip.decompress(data)
+                out[p.relative_to(root).as_posix()] = data.replace(twin, b'<twin>')
+        return out
+
+    def calls(self, name):
+        """The twin's sync calls in order. persist fsyncs its directories deepest first, and directories of one
+        depth in the order of a set (which differs between twins), so each run of directory fsyncs is compared
+        sorted by depth, then path, after checking that it runs deepest first."""
+        out, run = [], []
+        for twin, call, kind, path in self.events + [(name, None, None, None)]:
+            if twin != name:
+                continue
+            if call == 'fsync' and kind == 'dir':
+                run.append((call, path))
+                continue
+            if run:
+                depths = [-len(p.split('/')) for _, p in run]
+                self.assertEqual(depths, sorted(depths))
+                out += sorted(run, key=lambda c: (-len(c[1].split('/')), c[1]))
+                run = []
+            if call is not None:
+                out.append((call, path))
+        return out
+
+    def persisted(self, name, persist, arm_extra=None, **kwargs):
+        """Builds the twin `name`, persists it with `persist`, and returns (bytes returned, sync calls, tree, marker
+        bytes, tree at the syncfs); the twin is then removed, so the next twin of that name has the same paths (the
+        receipts pin documents that name them)."""
+        self.events, self.at_syncfs = [], None
+        arm, native, cdir = self.twin(name, **kwargs)
+        n = persist(dict(arm, **(arm_extra or {})), native, cdir)
+        out = (n, self.calls(name), self.tree(native), (native / chains.PERSIST_MARKER).read_bytes(), self.at_syncfs,
+               self.tree(native, gz_raw=True))
+        shutil.rmtree(self.base / name)
+        self.mounts.clear()
+        return out
+
+    def test_absent_is_mains_persist_call_for_call_and_byte_for_byte(self):
+        for case, kwargs in (('plain', {}), ('s', {'s_state': True}), ('whole', {'cut': False})):
+            with self.subTest(case):
+                old = self.persisted(case, lambda *a: main_persist(chains, *a), **kwargs)
+                new = self.persisted(case, chains.persist, **kwargs)
+                self.assertTrue(old[1])
+                self.assertNotIn('syncfs', [call for call, _ in new[1]])
+                self.assertEqual(new[:4], old[:4])  # bytes returned, calls in order, tree, marker
+
+    def test_syncfs_replaces_the_data_fsyncs_before_the_marker(self):
+        for case, kwargs in (('plain', {}), ('s', {'s_state': True}), ('lag', {'lag': True})):
+            with self.subTest(case):
+                ref = self.persisted(case, chains.persist, **kwargs)
+                fs = self.persisted(case, chains.persist, {'persist_sync': 'syncfs'}, **kwargs)
+                self.assertEqual(fs[0], ref[0])
+                tmp = 'root/chains/c1/.seg-00000.persist'
+                # One syncfs, then the marker and its directory entry, then the swap's parent: nothing else.
+                self.assertEqual(fs[1], [('syncfs', tmp), ('fsync', f'{tmp}/{chains.PERSIST_MARKER}'),
+                                         ('fsync', tmp), ('fsync', 'root/chains/c1')])
+                # The reference fsyncs the same marker, directory entry and parent last, after its data fsyncs.
+                self.assertEqual(ref[1][-3:], fs[1][1:])
+                self.assertGreater(len(ref[1]), 3)
+                # At the syncfs every copied file is in place with its final bytes, and the marker is not.
+                self.assertEqual(fs[4], {k: v for k, v in fs[5].items() if k != chains.PERSIST_MARKER})
+                self.assertNotIn(chains.PERSIST_MARKER, fs[4])
+                self.assertEqual(fs[2:4], ref[2:4])  # the same tree and marker
+
+    def test_syncfs_path_calls_libc(self):
+        (self.base / 'fs').mkdir()
+        chains.syncfs_path(self.base / 'fs')  # the real call (the recorder passes it through)
+        with self.assertRaises(FileNotFoundError):
+            chains.syncfs_path(self.base / 'fs' / 'absent')
+
+
 class ReaperCursor(unittest.TestCase):
     """mtg-kernel#601 milestone 2: the reaper thread's completion cursor (chains.Reaper) deletes what the full scan
     (chains.reap) deletes, keeps what it keeps, and starts again from the first iteration in a new process."""
@@ -248,6 +461,55 @@ class ReaperCursor(unittest.TestCase):
             self.assertEqual(reaper.tick(), chains.reap(full))
             self.assertEqual(self.files(cur), self.files(full))
             self.assertEqual(chains.reap(cur), 0)  # persist's full pass finds nothing the ticks left
+
+    def test_under_the_lag_ticks_delete_what_the_full_scan_deletes(self):
+        """collection_policy_lag_v1: the same seeded schedules as above, every receipt naming the lag; the cursor
+        keeps the second newest completed iteration's full state while it is the behaviour, as reap does."""
+        rng = random.Random(1113)
+        for trial in range(12):
+            full, cur = self.base / f'lfull{trial}', self.base / f'lcursor{trial}'
+            reaper, started, completed = chains.Reaper(cur, lag=True), 0, 0
+            for step in range(48):
+                op = rng.choice(('start', 'complete', 'complete', 'tick', 'tick', 'tick'))
+                if op == 'start' and started == completed:
+                    for seg in (full, cur):
+                        iteration(seg, started, done=False, s_state=started % 3 == 0, lag=True)
+                    started += 1
+                elif op == 'complete':
+                    for seg in (full, cur):
+                        iteration(seg, completed, s_state=completed % 3 == 0, lag=True)
+                    completed += 1
+                    started = completed
+                elif op == 'tick':
+                    self.assertEqual(reaper.tick(), chains.reap(full), (trial, step))
+                    self.assertEqual(self.files(cur), self.files(full), (trial, step))
+                    if completed >= 2:  # the behaviour predecessor's full state is on disk
+                        held = cur / 'iterations' / f'{completed - 2:06d}' / 'attempt-000000' / 'update'
+                        self.assertTrue((held / 'checkpoint.json').exists(), (trial, step))
+            self.assertEqual(reaper.tick(), chains.reap(full))
+            self.assertEqual(self.files(cur), self.files(full))
+            self.assertEqual(chains.reap(cur), 0)
+
+    def test_under_the_lag_the_held_state_goes_after_the_next_completion(self):
+        seg = self.base / 'seg'
+        for i in range(3):
+            iteration(seg, i, s_state=True, lag=True)
+        iteration(seg, 3, done=False, s_state=True, lag=True)
+        reaper = chains.Reaper(seg, lag=True)
+        # Iteration 0 whole (three trajectories, checkpoint, S container); iteration 1 its trajectories only.
+        self.assertEqual(reaper.tick(), 5 + 3)
+        self.assertEqual(reaper.held, 1)
+        self.assertEqual(sorted(Path(p).name for p in self.bulk(seg, 1)), ['checkpoint.json', 's-train-state.bin'])
+        self.assertEqual(reaper.tick(), 0)
+        iteration(seg, 3, s_state=True, lag=True)
+        self.assertEqual(reaper.tick(), 2 + 3)  # iteration 1's held state, then iteration 2's trajectories
+        self.assertEqual((reaper.held, self.bulk(seg, 1)), (2, []))
+        self.assertEqual(len(self.bulk(seg, 3)), 5)
+        # Without the lag nothing is held.
+        plain = self.base / 'plain'
+        for i in range(3):
+            iteration(plain, i)
+        self.assertEqual(chains.Reaper(plain).tick(), 2 * 4)
 
     def test_newest_in_flight_and_records_are_kept(self):
         seg = self.base / 'seg'
