@@ -1851,7 +1851,11 @@ fn a_damaged_published_copy_never_replaces_its_pending_copy() {
     let d8 = |root: &Path| config(root, 2, HostLossPolicy::AbandonTouchedBatch);
     drop(publish(d8(&root), &natural(), 2));
     let published = root.join("updates/update-0001");
-    commit_file(&published, "stop.json", &json_bytes(&tripwire_stop(1)).unwrap());
+    commit_file(
+        &published,
+        "stop.json",
+        &json_bytes(&tripwire_stop(1)).unwrap(),
+    );
     let pending = root.join("pending/update-0001");
     copy_tree(&published, &pending);
     fs::remove_file(published.join("stop.json")).unwrap();
@@ -1862,4 +1866,31 @@ fn a_damaged_published_copy_never_replaces_its_pending_copy() {
         "{error:?}"
     );
     assert!(pending.join("stop.json").is_file());
+}
+
+/// Round 5 item 3: two published D8 spellings of batch 1 (`update-0001` and
+/// `update-1`) commit stops of the same kind with different bytes, and the
+/// ledger holds the first. The open is refused as damage before any repair:
+/// the ledger record is not replaced, and both copies are kept.
+#[test]
+fn conflicting_committed_stop_copies_are_damage() {
+    let scratch = Scratch::new("stop-aliases");
+    let root = scratch.join("b1");
+    let d8 = |root: &Path| config(root, 2, HostLossPolicy::AbandonTouchedBatch);
+    drop(publish(d8(&root), &natural(), 2));
+    let first = json_bytes(&tripwire_stop(1)).unwrap();
+    let mut second = first.clone();
+    second.extend_from_slice(b"  ");
+    let spelling = root.join("updates/update-0001");
+    commit_file(&spelling, "stop.json", &first);
+    let alias = root.join("updates/update-1");
+    copy_tree(&spelling, &alias);
+    commit_file(&alias, "stop.json", &second);
+    fs::create_dir_all(root.join("stops")).unwrap();
+    fs::write(root.join("stops/stop-0000.json"), &first).unwrap();
+    let error = refused(&root, d8(&root));
+    assert!(
+        matches!(&error, TrainingDriverError::Damaged(message) if message.contains("different")),
+        "{error:?}"
+    );
 }

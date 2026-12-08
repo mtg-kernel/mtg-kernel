@@ -2712,11 +2712,16 @@ impl PlannedStore {
     /// finishes it, in its order: the rename, the batch's own league and
     /// pilot-path mirrors, then its stop's ledger copy and readback. Nothing
     /// is planned for any other batch. Returns whether a stop is outstanding.
+    ///
+    /// #1161 round 5 item 3: first, every committed copy of a stop (pending
+    /// or published, under any spelling) is read. Two copies of one batch
+    /// that pin different bytes for the same stop kind are damage: the open
+    /// is refused before anything is planned, and both copies are kept.
     fn plan_stops(&mut self) -> Result<bool, TrainingDriverError> {
         let root = self.root.clone();
         let sampled = run_samples_pilot_path(&root)?;
         let ledgered = ledgered_batches(&root)?;
-        let mut handled = std::collections::BTreeSet::new();
+        let mut pending = Vec::new();
         for directory in update_directories(&root.join("pending"))? {
             // A name that is not update-<index> holds no committed batch
             // (recovery refuses it later, when nothing is stopped).
@@ -2736,6 +2741,44 @@ impl PlannedStore {
             let Some(commit) = read_commit(&directory, update, false, self.host.as_deref())? else {
                 continue;
             };
+            pending.push((directory, name, update, commit));
+        }
+        let mut published = Vec::new();
+        for directory in update_directories(&root.join("updates"))? {
+            if let Ok(update) = index_from_update_path(&directory) {
+                published.push((directory, update));
+            }
+        }
+        let mut committed: BTreeMap<(u64, String), Vec<u8>> = BTreeMap::new();
+        let copies = pending
+            .iter()
+            .filter(|(_, _, _, commit)| commit.files.contains_key("stop.json"))
+            .map(|(directory, _, update, _)| (directory, *update))
+            .chain(
+                published
+                    .iter()
+                    .map(|(directory, update)| (directory, *update)),
+            );
+        for (directory, update) in copies {
+            let Some((record, bytes, _)) = staged_stop_copy(directory, update)? else {
+                continue;
+            };
+            let key = (record.batch_index, record.kind);
+            match committed.get(&key) {
+                Some(prior) if *prior != bytes => {
+                    return Err(damaged(format!(
+                        "two committed copies of batch {} pin different {} stops; both are kept",
+                        key.0, key.1
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    committed.insert(key, bytes);
+                }
+            }
+        }
+        let mut handled = std::collections::BTreeSet::new();
+        for (directory, name, update, commit) in pending {
             if !commit.files.contains_key("stop.json") && !ledgered.contains(&update) {
                 continue;
             }
@@ -2745,13 +2788,10 @@ impl PlannedStore {
             self.plan_ledger_copy(&destination, update)?;
             handled.insert(destination);
         }
-        for directory in update_directories(&root.join("updates"))? {
+        for (directory, update) in published {
             if handled.contains(&directory) {
                 continue;
             }
-            let Ok(update) = index_from_update_path(&directory) else {
-                continue;
-            };
             let Some((record, bytes, _)) = staged_stop_copy(&directory, update)? else {
                 continue;
             };
