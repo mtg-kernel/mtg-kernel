@@ -986,33 +986,16 @@ fn failure_receipt(args: &Args, error: &dyn std::error::Error) -> Value {
     let lookup = |receipt: &mut Value, error: &dyn std::fmt::Display| {
         receipt["stop_lookup_error"] = json!(error.to_string());
     };
-    let files = match fs::read_dir(root.join("stops")) {
-        Ok(files) => files,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return receipt,
+    // #1161 finding 6: the driver's one stops/ listing, in the mode the run's
+    // own run.json gives (strict for v3, today's filter for D8).
+    let stops = match mtg_kernel::cube_training_driver_v1::stop_paths(&root) {
+        Ok(stops) => stops,
         Err(error) => {
             lookup(&mut receipt, &error);
             return receipt;
         }
     };
-    let mut stops = Vec::new();
-    for entry in files {
-        match entry {
-            Ok(entry) => stops.push(entry.path()),
-            Err(error) => {
-                lookup(&mut receipt, &error);
-                return receipt;
-            }
-        }
-    }
-    let Some(path) = stops
-        .into_iter()
-        .filter(|p| {
-            p.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
-                s.starts_with("stop-") && s.ends_with(".json") && !s.ends_with(".resolution.json")
-            })
-        })
-        .max()
-    else {
+    let Some(path) = stops.into_iter().max() else {
         return receipt;
     };
     #[derive(Deserialize)]

@@ -3014,11 +3014,13 @@ mod m5_driver_fixtures {
             "error": null,
             "batch": []
         });
-        fs::write(
-            root.join("watchdog/update-0000.json"),
-            serde_json::to_vec_pretty(&void_record).unwrap(),
-        )
-        .unwrap();
+        // #1161 finding 6: a replay accepts only the canonical writer's bytes
+        // (pretty JSON of the record, then one newline), as the driver writes them.
+        let void_record: mtg_kernel::cube_training_driver_v1::StopRecord =
+            serde_json::from_value(void_record).unwrap();
+        let mut void_bytes = serde_json::to_vec_pretty(&void_record).unwrap();
+        void_bytes.push(b'\n');
+        fs::write(root.join("watchdog/update-0000.json"), void_bytes).unwrap();
         fs::create_dir_all(root.join("pending/update-0000/partial")).unwrap();
         fs::write(root.join("runner-active.json"), b"null\n").unwrap();
 
