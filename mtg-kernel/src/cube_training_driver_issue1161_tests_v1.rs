@@ -2169,3 +2169,29 @@ fn an_ambiguous_verbatim_root_is_refused_not_trimmed() {
         "{error:?}"
     );
 }
+
+// ---- Round 9 (review of e692bde00) ----
+
+/// Round 9: a device root is checked as text. In `\\.\<drive>:/<rest>`,
+/// Rust reads `\\.\<drive>:` as the prefix and the `/` as its root
+/// separator, and Windows normalises a device path, so this spelling names
+/// an existing store. The open refuses it as invalid before any I/O, and
+/// the store is left exactly as it was.
+#[cfg(windows)]
+#[test]
+fn a_device_root_with_a_slash_is_refused() {
+    let scratch = Scratch::new("device-root");
+    let store = std::path::absolute(scratch.join("b1")).unwrap();
+    let d8 = |root: &Path| config(root, 1, HostLossPolicy::AbandonTouchedBatch);
+    drop(publish(d8(&store), &natural(), 1));
+    let text = store.to_string_lossy().into_owned();
+    let Some((drive, rest)) = text.split_once(":\\") else {
+        return;
+    };
+    let spelled = format!(r"\\.\{drive}:/{rest}");
+    let error = refused(&store, d8(Path::new(&spelled)));
+    assert!(
+        matches!(&error, TrainingDriverError::Invalid(message) if message.contains("verbatim")),
+        "{spelled}: {error:?}"
+    );
+}

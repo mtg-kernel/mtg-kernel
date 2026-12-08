@@ -1759,44 +1759,71 @@ fn store_root(root: &Path) -> Result<PathBuf, TrainingDriverError> {
 /// `store_root` on Windows, over the spelling's UTF-16 units, where `\` and
 /// `/` both separate.
 ///
-/// #1161 round 8: Windows takes a verbatim (`\\?\`) or device (`\\.\`)
-/// spelling literally, without the slash and dot handling of other paths,
-/// so `\\?\C:\runs\b1/.` is not `\\?\C:\runs\b1`. Such a root whose suffix
-/// (after its prefix and root separator) holds a `/`, or a `.` or `..`
-/// component, is refused as invalid before any I/O, never trimmed; any
-/// other such root loses only trailing `\`.
+/// #1161 rounds 8 and 9: a root that starts with a verbatim (`\\?\`) or
+/// device (`\\.\`) marker is checked as text by `marked_root_len`, never
+/// through `Path` parsing.
 #[cfg(windows)]
 fn store_root(root: &Path) -> Result<PathBuf, TrainingDriverError> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::path::{Component, Prefix};
     let units: Vec<u16> = root.as_os_str().encode_wide().collect();
-    let keep = root_part_len(root, |text| text.encode_wide().count()).min(units.len());
-    let backslash = u16::from(b'\\');
-    let slash = u16::from(b'/');
-    let dot = u16::from(b'.');
-    let literal = matches!(
-        root.components().next(),
-        Some(Component::Prefix(prefix)) if matches!(
-            prefix.kind(),
-            Prefix::Verbatim(_) | Prefix::VerbatimUNC(..) | Prefix::VerbatimDisk(_) | Prefix::DeviceNS(_)
-        )
-    );
-    let end = if literal {
-        let suffix = &units[keep..];
-        let dotted = suffix.split(|unit| *unit == backslash).any(|part| {
-            matches!(part, [one] if *one == dot)
-                || matches!(part, [one, two] if *one == dot && *two == dot)
-        });
-        if suffix.contains(&slash) || dotted {
-            return Err(invalid(
-                "a verbatim or device run root holds a `/`, `.` or `..`, which Windows takes literally",
-            ));
-        }
-        trimmed_root_len(&units, keep, |unit| unit == backslash, dot)
+    let separator = |unit: u16| unit == u16::from(b'\\') || unit == u16::from(b'/');
+    let marked = units.len() >= 4
+        && separator(units[0])
+        && separator(units[1])
+        && (units[2] == u16::from(b'?') || units[2] == u16::from(b'.'))
+        && separator(units[3]);
+    let end = if marked {
+        4 + marked_root_len(&units[4..])?
     } else {
-        trimmed_root_len(&units, keep, |unit| unit == backslash || unit == slash, dot)
+        let keep = root_part_len(root, |text| text.encode_wide().count()).min(units.len());
+        trimmed_root_len(&units, keep, separator, u16::from(b'.'))
     };
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&units[..end])))
+}
+
+/// #1161 rounds 8 and 9: the spelling after a verbatim or device marker
+/// (either separator counts in the marker, failing closed), as UTF-16 text,
+/// with no `Path` or component parsing. Windows does not normalise such a
+/// spelling the way it does other paths, so `\\?\C:\runs\b1/.` is not
+/// `\\?\C:\runs\b1`, and Rust would read the `/` of `\\.\C:/runs\b1` as a
+/// root separator. Any `/`, and any `.` or `..` element (splitting on `\` by
+/// hand), is refused as invalid before any I/O. Otherwise only trailing `\`
+/// is trimmed, never into the volume (`C:\`) or share (`UNC\server\share\`)
+/// at its start. Returns the trimmed length of `rest`.
+#[cfg(windows)]
+fn marked_root_len(rest: &[u16]) -> Result<usize, TrainingDriverError> {
+    let backslash = u16::from(b'\\');
+    let dot = u16::from(b'.');
+    let elements: Vec<&[u16]> = rest.split(|unit| *unit == backslash).collect();
+    let dotted = elements.iter().any(|element| {
+        matches!(element, [one] if *one == dot)
+            || matches!(element, [one, two] if *one == dot && *two == dot)
+    });
+    if rest.contains(&u16::from(b'/')) || dotted {
+        return Err(invalid(
+            "a verbatim or device run root holds a `/`, `.` or `..`, which Windows takes literally",
+        ));
+    }
+    let unc = elements.first().is_some_and(|first| {
+        first.len() == 3
+            && first.iter().zip(b"UNC").all(|(unit, letter)| {
+                u8::try_from(*unit).is_ok_and(|byte| byte.to_ascii_uppercase() == *letter)
+            })
+    });
+    let keep = if unc {
+        if elements.len() < 3 {
+            rest.len()
+        } else {
+            elements[..3].iter().map(|element| element.len() + 1).sum()
+        }
+    } else {
+        elements.first().map_or(0, |volume| volume.len() + 1)
+    };
+    let mut end = rest.len();
+    while end > keep && rest[end - 1] == backslash {
+        end -= 1;
+    }
+    Ok(end)
 }
 
 /// Elsewhere the spelling is kept as supplied.
@@ -5910,12 +5937,18 @@ mod issue1161_round6_tests {
             r"\\?\C:\runs\b1/.",
             r"\\?\C:\runs\b1/",
             r"\\?\C:\runs/b1",
+            r"\\?\C:/runs\b1",
             r"\\?\C:\runs\.\b1",
             r"\\?\C:\runs\b1\.",
             r"\\?\C:\runs\b1\..",
             r"\\?\UNC\server\share\b1/.",
+            r"\\?\UNC\server\share/x",
+            r"\\.\C:/runs\b1",
             r"\\.\C:\runs\b1/.",
             r"\\.\C:\runs\b1\.",
+            r"//./C:/runs/b1",
+            r"//?/C:/runs/b1",
+            r"\\?\.\runs",
         ] {
             assert!(
                 matches!(
@@ -5930,6 +5963,11 @@ mod issue1161_round6_tests {
             (r"\\?\C:\runs\b1\\", r"\\?\C:\runs\b1"),
             (r"\\?\C:\runs\b1.", r"\\?\C:\runs\b1."),
             (r"\\?\C:\", r"\\?\C:\"),
+            (r"\\?\C:\\", r"\\?\C:\"),
+            (r"\\?\C:", r"\\?\C:"),
+            (r"\\?\UNC\server\share\", r"\\?\UNC\server\share\"),
+            (r"\\?\unc\server\share\\", r"\\?\unc\server\share\"),
+            (r"\\?\UNC\server\share\x\", r"\\?\UNC\server\share\x"),
             (r"\\.\C:\runs\b1\", r"\\.\C:\runs\b1"),
         ] {
             assert_eq!(
