@@ -1322,3 +1322,30 @@ fn receipts_are_validated_on_every_open_branch() {
         "{error:?}"
     );
 }
+
+/// Round 3 finding 4: a read-only open never writes. A completed gated
+/// builder whose gate-pin.json is missing is refused when opened as a pick
+/// phase's predecessor, instead of having the file published.
+#[test]
+fn a_read_only_open_never_writes() {
+    let scratch = Scratch::new("read-only");
+    let root = scratch.join("b1");
+    let gated = |root: &Path| {
+        let mut config = config(root, 1, HostLossPolicy::AbandonTouchedBatch);
+        config.pilot.switch = Some(PilotSwitch {
+            update: 0,
+            gate: Some(pin()),
+        });
+        config
+    };
+    drop(publish(gated(&root), &natural(), 1));
+    fs::remove_file(root.join("gate-pin.json")).unwrap();
+    let mut read_only = gated(&root);
+    read_only.open_intent = OpenIntent::ReadCompletedBuilder;
+    let error = refused(&root, read_only);
+    assert!(
+        matches!(error, TrainingDriverError::Damaged(_)),
+        "{error:?}"
+    );
+    assert!(!root.join("gate-pin.json").exists());
+}

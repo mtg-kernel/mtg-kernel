@@ -3950,6 +3950,18 @@ impl TrainingDriver {
             .map_err(TrainingDriverError::Update)?;
         let model = Snapshot::new(model, rows.clone()).map_err(TrainingDriverError::Update)?;
 
+        // #1161 round 3 finding 4: a read-only open (a completed builder
+        // inspected as a pick phase's predecessor) never writes. A file its
+        // plan would create or replace, such as a missing gate pin, is refused
+        // here, never published.
+        if read_only {
+            if let Some((path, _, _)) = store.writes.first() {
+                return Err(damaged(format!(
+                    "a read-only open would write {}",
+                    path.strip_prefix(&config.root).unwrap_or(path).display()
+                )));
+            }
+        }
         // The plan has passed: the first write. The receipt and marker, then
         // recovery, then (a stopped run refuses here, after rolling its
         // committed stop forward) open's own writes, all as planned.
@@ -3961,7 +3973,9 @@ impl TrainingDriver {
             store.apply_recovery()?;
         }
         check_stop_ledger(&config.root)?;
-        store.apply_writes()?;
+        if !read_only {
+            store.apply_writes()?;
+        }
         let runner = match runner {
             Some(mut runner) => {
                 runner.finish_batch();
