@@ -24,7 +24,7 @@ pub use m5::{
 #[path = "cube_training_resume_v1.rs"]
 mod resume;
 pub use resume::ResumeAuthorization;
-use resume::{check_resume, RunLock, RunnerMarker};
+use resume::{check_resume, durable_receipts, refuse_stops, RunLock, RunnerMarker};
 
 use crate::cube_draft_v1::{uniform_index, CubePool, GameEnd, SEATS};
 use crate::cube_learned_seat_v1::{
@@ -44,7 +44,9 @@ use crate::cube_seat_v1::{
     M4_INTERFACES_VERSION_V3,
 };
 use crate::cube_worker_liveness_v1::LIVENESS;
-use crate::durable_publication_v1::{capture_existing_publication_parent_v1, publish_new_bytes_v1};
+use crate::durable_publication_v1::{
+    capture_existing_publication_parent_v1, publish_new_bytes_v1, DurablePublicationErrorKindV1,
+};
 use crate::state::SplitMix64;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -599,36 +601,42 @@ impl RunConfig {
         self.check_open_intent(false)
     }
     /// A prepare never recovers, consumes a resume entry or records a death.
+    ///
+    /// #1161 round 5 item 2: the gate runs before the inventory, so every name
+    /// it reads is read by link metadata, the run root's first; a link is
+    /// damage, never followed.
     fn check_open_intent(&self, locked: bool) -> Result<(), TrainingDriverError> {
+        let root = &store_root(&self.root)?;
+        let entry = |path: &Path| unlinked_entry(root, path);
+        let file = |name: &str| -> Result<bool, TrainingDriverError> {
+            Ok(entry(&root.join(name))?.is_some_and(|metadata| metadata.is_file()))
+        };
         match self.open_intent {
-            OpenIntent::PrepareFresh if self.root.try_exists()? => {
-                for entry in fs::read_dir(&self.root)? {
+            OpenIntent::PrepareFresh if entry(root)?.is_some() => {
+                for entry in fs::read_dir(root)? {
                     if !locked || entry?.file_name() != "runner.lock" {
                         return Err(invalid("prepare requires a fresh segment directory"));
                     }
                 }
             }
             OpenIntent::ReadCompletedBuilder => {
-                if !regular_file(&self.root.join("run.json"))?
-                    || !regular_file(&self.root.join("runner.lock"))?
-                    || self.root.join("runner-active.json").try_exists()?
-                    || !update_directories(&self.root.join("pending"))?.is_empty()
+                if !file("run.json")?
+                    || !file("runner.lock")?
+                    || entry(&root.join("runner-active.json"))?.is_some()
+                    || (entry(&root.join("pending"))?.is_some()
+                        && !update_directories(&root.join("pending"))?.is_empty())
                 {
                     return Err(invalid("builder is missing, active or interrupted"));
                 }
-                check_stop_ledger(&self.root)?;
+                entry(&root.join("stops"))?;
+                check_stop_ledger(root)?;
                 // D6 validates every commit once the clean predecessor is open.
                 let end = self
                     .total_updates()
                     .checked_sub(1)
                     .ok_or_else(|| invalid("empty builder segment"))?;
-                if !regular_file(
-                    &self
-                        .root
-                        .join("updates")
-                        .join(update_name(end))
-                        .join("commit.json"),
-                )? {
+                let last = root.join("updates").join(update_name(end));
+                if !entry(&last.join("commit.json"))?.is_some_and(|metadata| metadata.is_file()) {
                     return Err(invalid(
                         "the pick phase requires a completed builder segment",
                     ));
@@ -1402,6 +1410,27 @@ fn publish_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), TrainingD
     publish_fresh_bytes(root, path, bytes)
 }
 
+/// #1161 round 5 item 4: a fresh staging name in `parent`, `name(seq)` for
+/// the next sequence number whose name no directory entry holds (by link
+/// metadata). Staging debris left by an earlier process under a reused
+/// process id is skipped, never fatal.
+fn fresh_stage_name(
+    parent: &Path,
+    name: impl Fn(u64) -> String,
+) -> Result<String, TrainingDriverError> {
+    loop {
+        let stage = name(TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed));
+        match fs::symlink_metadata(parent.join(&stage)) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(stage),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Publishes `bytes` at the free name `path`. It stages them in the same
+/// directory under a fresh `.<name>.tmp-<pid>-<seq>`, created new; a name
+/// taken in between is skipped for the next one (#1161 round 5 item 4).
 fn publish_fresh_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
     let parent = path
         .parent()
@@ -1412,26 +1441,43 @@ fn publish_fresh_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), Tra
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid published file name"))?;
-    let stage = format!(
-        ".{name}.tmp-{}-{}",
-        std::process::id(),
-        TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    publish_new_bytes_v1(&captured, stage, name, bytes).map_err(io_error)?;
-    Ok(())
+    let pid = std::process::id();
+    loop {
+        let stage = fresh_stage_name(parent, |seq| format!(".{name}.tmp-{pid}-{seq}"))?;
+        match publish_new_bytes_v1(&captured, stage, name, bytes) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == DurablePublicationErrorKindV1::StageCollision => {}
+            Err(error) => return Err(io_error(error)),
+        }
+    }
 }
 
+/// Replaces `path` with `bytes`: staged in the same directory under a fresh
+/// `.replace-<pid>-<seq>`, created new (a name taken in between is skipped,
+/// #1161 round 5 item 4), synced, then renamed over `path`.
 fn replace_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("replacement has no parent"))?;
     create_directory_durably(root, parent)?;
-    let stage = parent.join(format!(
-        ".replace-{}-{}",
-        std::process::id(),
-        TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    write_synced(&stage, bytes)?;
+    let pid = std::process::id();
+    let (stage, mut file) = loop {
+        let stage = parent.join(fresh_stage_name(parent, |seq| {
+            format!(".replace-{pid}-{seq}")
+        })?);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage)
+        {
+            Ok(file) => break (stage, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    };
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
     fs::rename(&stage, path)?;
     sync_directory(parent)
 }
@@ -1693,6 +1739,292 @@ fn store_directory(path: &Path) -> Result<bool, TrainingDriverError> {
     }
 }
 
+/// #1161 round 4 item 1: a store holds no links. Under the lock, before open
+/// reads anything else, the run root and every entry under it are inspected
+/// by their own metadata, never followed, in sorted name order. A symlink, a
+/// junction or any other reparse point, at any level, is damage, named by its
+/// path under the run root.
+fn refuse_store_links(root: &Path) -> Result<(), TrainingDriverError> {
+    let root = &store_root(root)?;
+    if is_link(&fs::symlink_metadata(root)?) {
+        return Err(damaged("the run root is a link"));
+    }
+    refuse_links_under(root, root)
+}
+
+/// #1161 round 6 item 2, round 7: the one spelling of a run root, used for
+/// every link check and, from the top of open on, for everything else. Its
+/// trailing separators and terminal `.` components are trimmed from the
+/// supplied spelling itself, textually, and its filesystem root (a prefix and
+/// root separator) is never cut. Nothing is rebuilt from components: pushing
+/// an interior component that looks like a drive (`D:other`) would replace
+/// the whole path. (Untrimmed, a lookup of `root/` or `root/.` resolves a
+/// root that is a link before the check.)
+///
+/// Round 8: on Unix a spelling that starts with exactly two slashes keeps
+/// both, since POSIX gives `//` an implementation-defined meaning.
+#[cfg(unix)]
+fn store_root(root: &Path) -> Result<PathBuf, TrainingDriverError> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = root.as_os_str().as_bytes();
+    let keep = if bytes.starts_with(b"//") && bytes.get(2) != Some(&b'/') {
+        2
+    } else {
+        root_part_len(root, |text| text.as_bytes().len())
+    };
+    let end = trimmed_root_len(bytes, keep, |byte| byte == b'/', b'.');
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end])))
+}
+
+/// `store_root` on Windows, over the spelling's UTF-16 units, where `\` and
+/// `/` both separate.
+///
+/// #1161 rounds 8 and 9: a root that starts with a verbatim (`\\?\`) or
+/// device (`\\.\`) marker is checked as text by `marked_root_len`, never
+/// through `Path` parsing.
+#[cfg(windows)]
+fn store_root(root: &Path) -> Result<PathBuf, TrainingDriverError> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let units: Vec<u16> = root.as_os_str().encode_wide().collect();
+    let separator = |unit: u16| unit == u16::from(b'\\') || unit == u16::from(b'/');
+    let marked = units.len() >= 4
+        && separator(units[0])
+        && separator(units[1])
+        && (units[2] == u16::from(b'?') || units[2] == u16::from(b'.'))
+        && separator(units[3]);
+    let end = if marked {
+        4 + marked_root_len(&units[4..])?
+    } else {
+        let keep = root_part_len(root, |text| text.encode_wide().count()).min(units.len());
+        trimmed_root_len(&units, keep, separator, u16::from(b'.'))
+    };
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&units[..end])))
+}
+
+/// #1161 rounds 8 and 9: the spelling after a verbatim or device marker
+/// (either separator counts in the marker, failing closed), as UTF-16 text,
+/// with no `Path` or component parsing. Windows does not normalise such a
+/// spelling the way it does other paths, so `\\?\C:\runs\b1/.` is not
+/// `\\?\C:\runs\b1`, and Rust would read the `/` of `\\.\C:/runs\b1` as a
+/// root separator. Any `/`, and any `.` or `..` element (splitting on `\` by
+/// hand), is refused as invalid before any I/O. Otherwise only trailing `\`
+/// is trimmed, never into the volume (`C:\`) or share (`UNC\server\share\`)
+/// at its start. Returns the trimmed length of `rest`.
+#[cfg(windows)]
+fn marked_root_len(rest: &[u16]) -> Result<usize, TrainingDriverError> {
+    let backslash = u16::from(b'\\');
+    let dot = u16::from(b'.');
+    let elements: Vec<&[u16]> = rest.split(|unit| *unit == backslash).collect();
+    let dotted = elements.iter().any(|element| {
+        matches!(element, [one] if *one == dot)
+            || matches!(element, [one, two] if *one == dot && *two == dot)
+    });
+    if rest.contains(&u16::from(b'/')) || dotted {
+        return Err(invalid(
+            "a verbatim or device run root holds a `/`, `.` or `..`, which Windows takes literally",
+        ));
+    }
+    let unc = elements.first().is_some_and(|first| {
+        first.len() == 3
+            && first.iter().zip(b"UNC").all(|(unit, letter)| {
+                u8::try_from(*unit).is_ok_and(|byte| byte.to_ascii_uppercase() == *letter)
+            })
+    });
+    let keep = if unc {
+        if elements.len() < 3 {
+            rest.len()
+        } else {
+            elements[..3].iter().map(|element| element.len() + 1).sum()
+        }
+    } else {
+        elements.first().map_or(0, |volume| volume.len() + 1)
+    };
+    let mut end = rest.len();
+    while end > keep && rest[end - 1] == backslash {
+        end -= 1;
+    }
+    Ok(end)
+}
+
+/// Elsewhere the spelling is kept as supplied.
+#[cfg(not(any(unix, windows)))]
+fn store_root(root: &Path) -> Result<PathBuf, TrainingDriverError> {
+    Ok(root.to_path_buf())
+}
+
+/// The length, in `len`'s units, of the filesystem root at the start of
+/// `root`'s spelling: its prefix (a drive, a UNC share, a verbatim prefix)
+/// and the root separator after it, if any. Trimming never cuts into it.
+#[cfg(any(unix, windows))]
+fn root_part_len(root: &Path, len: impl Fn(&std::ffi::OsStr) -> usize) -> usize {
+    let mut components = root.components().peekable();
+    let mut keep = 0;
+    if let Some(std::path::Component::Prefix(prefix)) = components.peek() {
+        keep = len(prefix.as_os_str());
+        components.next();
+    }
+    if let Some(std::path::Component::RootDir) = components.next() {
+        keep += 1;
+    }
+    keep
+}
+
+/// How many of `units` remain once trailing separators and terminal `.`
+/// components (a `.` right after a separator) are trimmed, repeatedly,
+/// without cutting into the first `keep` units.
+#[cfg(any(unix, windows))]
+fn trimmed_root_len<T: Copy + PartialEq>(
+    units: &[T],
+    keep: usize,
+    separator: impl Fn(T) -> bool,
+    dot: T,
+) -> usize {
+    let mut end = units.len();
+    loop {
+        let start = end;
+        while end > keep && separator(units[end - 1]) {
+            end -= 1;
+        }
+        if end > keep && end >= 2 && units[end - 1] == dot && separator(units[end - 2]) {
+            end -= 1;
+        }
+        if end == start {
+            return end;
+        }
+    }
+}
+
+fn refuse_links_under(root: &Path, directory: &Path) -> Result<(), TrainingDriverError> {
+    let mut names = fs::read_dir(directory)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort();
+    for name in names {
+        let path = directory.join(name);
+        let metadata = fs::symlink_metadata(&path)?;
+        if is_link(&metadata) {
+            return Err(damaged(format!(
+                "the store holds a link: {}",
+                path.strip_prefix(root).unwrap_or(&path).display()
+            )));
+        }
+        if metadata.is_dir() {
+            refuse_links_under(root, &path)?;
+        }
+    }
+    Ok(())
+}
+
+/// #1161 round 5 item 2: `path`, under the run `root`, by link metadata and
+/// never followed: the root itself, then each component down to `path`. A
+/// link at any of them is damage, named; None when one of them is missing.
+fn unlinked_entry(root: &Path, path: &Path) -> Result<Option<fs::Metadata>, TrainingDriverError> {
+    let root = &store_root(root)?;
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| invalid("a store path lies outside its run root"))?;
+    let mut current = root.to_path_buf();
+    let mut metadata = match fs::symlink_metadata(&current) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if is_link(&metadata) {
+        return Err(damaged("the run root is a link"));
+    }
+    for component in relative.components() {
+        current.push(component);
+        metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if is_link(&metadata) {
+            return Err(damaged(format!(
+                "the store holds a link: {}",
+                current.strip_prefix(root).unwrap_or(&current).display()
+            )));
+        }
+    }
+    Ok(Some(metadata))
+}
+
+/// #1161 round 6 item 1: the verified `O_NOFOLLOW` value of a Unix target, by
+/// its `target_os` and `target_arch` (as `std::env::consts` names them), from
+/// the Linux uapi and BSD headers. Any other target has none.
+#[cfg(any(unix, test))]
+fn unix_no_follow_flag(os: &str, arch: &str) -> Option<i32> {
+    match (os, arch) {
+        ("linux", "x86_64" | "x86" | "riscv64" | "s390x" | "loongarch64") => Some(0o400000),
+        ("linux", "aarch64" | "arm" | "powerpc" | "powerpc64") => Some(0o100000),
+        ("macos" | "ios" | "freebsd" | "netbsd" | "openbsd" | "dragonfly", _) => Some(0x100),
+        _ => None,
+    }
+}
+
+/// #1161 round 6 item 1: a target with no verified way to open the run lock
+/// without following a link fails closed, before any open.
+#[cfg(any(not(windows), test))]
+fn unsupported_no_follow(os: &str, arch: &str) -> TrainingDriverError {
+    invalid(format!(
+        "unsupported target {os}/{arch}: no verified way to open the run lock without following a link"
+    ))
+}
+
+/// The verified `O_NOFOLLOW` of a Unix target, or the unsupported-target error.
+#[cfg(any(unix, test))]
+fn verified_no_follow_flag(os: &str, arch: &str) -> Result<i32, TrainingDriverError> {
+    unix_no_follow_flag(os, arch).ok_or_else(|| unsupported_no_follow(os, arch))
+}
+
+/// #1161 round 5 item 2, round 6 item 1: sets up an open that never follows a
+/// link at the final name, or refuses before any open. On Unix the target's
+/// verified `O_NOFOLLOW` refuses a link, and a target without one is refused.
+#[cfg(unix)]
+fn open_no_follow(options: &mut fs::OpenOptions) -> Result<(), TrainingDriverError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.custom_flags(verified_no_follow_flag(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )?);
+    Ok(())
+}
+
+/// #1161 round 5 item 2: on Windows the reparse point itself is opened
+/// (`FILE_FLAG_OPEN_REPARSE_POINT`), never its target, and the caller refuses
+/// it by the handle's metadata.
+#[cfg(windows)]
+fn open_no_follow(options: &mut fs::OpenOptions) -> Result<(), TrainingDriverError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    Ok(())
+}
+
+/// #1161 round 6 item 1: any other target has no verified way, and refuses.
+#[cfg(not(any(unix, windows)))]
+fn open_no_follow(_options: &mut fs::OpenOptions) -> Result<(), TrainingDriverError> {
+    Err(unsupported_no_follow(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    ))
+}
+
+/// Whether `metadata` (not followed) is a link: a symlink, or on Windows any
+/// reparse point (a junction included), as the publisher's parent capture
+/// refuses them.
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
 fn json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, TrainingDriverError> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
@@ -1740,11 +2072,15 @@ fn stop_directory(root: &Path) -> PathBuf {
     root.join("stops")
 }
 
-/// `stop-NNNN.json` (at least four digits), as the ledger names its records.
+/// A ledger record name exactly as the writer formats it (#1161 round 3
+/// finding 6): the index it parses as must format back to the same name, so
+/// `stop-00000.json` is not a record name.
 fn is_stop_record_name(name: &str) -> bool {
     name.strip_prefix("stop-")
         .and_then(|rest| rest.strip_suffix(".json"))
-        .is_some_and(|digits| digits.len() >= 4 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|digits| digits.parse::<usize>().ok())
+        .is_some_and(|index| stop_record_name(index) == name)
 }
 
 /// The record a `stop-NNNN.<suffix>` name belongs to, if it is well formed.
@@ -1767,50 +2103,68 @@ fn saved_records_are_v3(root: &Path) -> Result<bool, TrainingDriverError> {
 /// and the launcher. It returns the ledger's stop records, sorted.
 ///
 /// A v3 run's ledger (by the record version its own run.json saves) may hold
-/// only `stop-NNNN.json`, `stop-NNNN.resolution.json`, `stop-NNNN.error.txt`
-/// beside its existing record, and the publisher's staging debris for a record
-/// or a sidecar (`.<name>.tmp-<pid>-<seq>`, `.replace-<pid>-<seq>`). Anything
-/// else, an orphan or misnamed sidecar included, is damage. A missing sidecar
-/// is fine. A D8 (v2) ledger keeps its filter: every `stop-*.json` that is not
-/// a resolution, and nothing else is looked at.
+/// only `stop-NNNN.json` exactly as the writer formats it,
+/// `stop-NNNN.resolution.json`, `stop-NNNN.error.txt` beside its existing
+/// record, and the publisher's staging debris for a record or a sidecar
+/// (`.<name>.tmp-<pid>-<seq>`, `.replace-<pid>-<seq>`). Anything else, an
+/// orphan or misnamed sidecar or a name that is not UTF-8 included, is damage.
+/// A missing sidecar is fine. A D8 (v2) ledger keeps its earlier listing
+/// exactly: every UTF-8 `stop-*.json` that is not a resolution, by its own
+/// directory-entry path, and nothing else is looked at.
 pub fn stop_paths(root: &Path) -> Result<Vec<PathBuf>, TrainingDriverError> {
     let directory = stop_directory(root);
     if !store_directory(&directory)? {
         return Ok(Vec::new());
     }
     let strict = saved_records_are_v3(root)?;
-    let mut names = Vec::new();
+    let mut entries = Vec::new();
     for entry in fs::read_dir(&directory)? {
-        names.push(entry?.file_name().to_string_lossy().into_owned());
+        entries.push(entry?.path());
+    }
+    if !strict {
+        // D8 (residual 3): exactly the earlier listing. Each entry keeps its
+        // own path; a name that is not UTF-8 is skipped, never rebuilt.
+        let mut paths: Vec<PathBuf> = entries
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("stop-")
+                            && name.ends_with(".json")
+                            && !name.ends_with(".resolution.json")
+                    })
+            })
+            .collect();
+        paths.sort();
+        return Ok(paths);
+    }
+    let mut names = Vec::new();
+    for path in &entries {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| damaged("stops/ holds a name that is not UTF-8"))?;
+        names.push(name.to_owned());
     }
     names.sort();
     let records: Vec<&str> = names
         .iter()
         .map(String::as_str)
-        .filter(|name| {
-            if strict {
-                is_stop_record_name(name)
-            } else {
-                name.starts_with("stop-")
-                    && name.ends_with(".json")
-                    && !name.ends_with(".resolution.json")
-            }
-        })
+        .filter(|name| is_stop_record_name(name))
         .collect();
-    if strict {
-        for name in &names {
-            let staged = published_stage_target(name);
-            let accepted = is_stop_record_name(name)
-                || stop_record_of(name, ".resolution.json").is_some()
-                || stop_record_of(name, ".error.txt")
-                    .is_some_and(|record| records.contains(&record.as_str()))
-                || staged.is_some_and(|target| {
-                    is_stop_record_name(target) || stop_record_of(target, ".error.txt").is_some()
-                })
-                || is_replace_stage(name);
-            if !accepted {
-                return Err(damaged(format!("stops/ holds an unexpected entry: {name}")));
-            }
+    for name in &names {
+        let staged = published_stage_target(name);
+        let accepted = is_stop_record_name(name)
+            || stop_record_of(name, ".resolution.json").is_some()
+            || stop_record_of(name, ".error.txt")
+                .is_some_and(|record| records.contains(&record.as_str()))
+            || staged.is_some_and(|target| {
+                is_stop_record_name(target) || stop_record_of(target, ".error.txt").is_some()
+            })
+            || is_replace_stage(name);
+        if !accepted {
+            return Err(damaged(format!("stops/ holds an unexpected entry: {name}")));
         }
     }
     Ok(records
@@ -1831,8 +2185,19 @@ pub fn check_stop_ledger(root: &Path) -> Result<(), TrainingDriverError> {
                 .and_then(|name| name.to_str())
                 .unwrap_or("")
         ));
-        if !resolution.try_exists()? {
-            return Err(TrainingDriverError::StoppedWithoutResolution);
+        // #1161 round 5 item 2: by link metadata, never followed.
+        match fs::symlink_metadata(&resolution) {
+            Ok(metadata) if is_link(&metadata) => {
+                return Err(damaged(format!(
+                    "the stop ledger holds a link: {}",
+                    resolution.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(TrainingDriverError::StoppedWithoutResolution);
+            }
+            Err(error) => return Err(error.into()),
         }
     }
     Err(TrainingDriverError::StoppedRequiresRestart)
@@ -1874,6 +2239,22 @@ fn batch_has_stop(
     Ok(false)
 }
 
+/// #1161 round 4 item 2: the batches the stop ledger holds a readable record
+/// for. A torn record names none; a failed read is an error.
+fn ledgered_batches(root: &Path) -> Result<std::collections::BTreeSet<u64>, TrainingDriverError> {
+    let mut batches = std::collections::BTreeSet::new();
+    for path in stop_paths(root)? {
+        match read_json::<StopRecord>(&path) {
+            Ok(stop) => {
+                batches.insert(stop.batch_index);
+            }
+            Err(TrainingDriverError::Io(message)) => return Err(TrainingDriverError::Io(message)),
+            Err(_) => {}
+        }
+    }
+    Ok(batches)
+}
+
 fn ledger_path_for_kind(
     root: &Path,
     stop: &StopRecord,
@@ -1894,12 +2275,39 @@ fn ledger_path_for_kind(
     Ok(None)
 }
 
+/// The writer's name for ledger record `index`.
+fn stop_record_name(index: usize) -> String {
+    format!("stop-{index:04}.json")
+}
+
+/// #1161 round 3 finding 2: the name a new ledger record gets. It is the
+/// first index, from the record count plus the records already planned, whose
+/// name no directory entry holds (by link metadata) and no planned record
+/// takes. A ledger without gaps gets the count, as before; a gap such as only
+/// `stop-0001.json`, held by another stop, never makes a new stop target an
+/// occupied name.
+fn new_ledger_path(root: &Path, planned: &[PathBuf]) -> Result<PathBuf, TrainingDriverError> {
+    let mut index = stop_paths(root)?.len() + planned.len();
+    loop {
+        let path = stop_directory(root).join(stop_record_name(index));
+        let occupied = match fs::symlink_metadata(&path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if !occupied && !planned.contains(&path) {
+            return Ok(path);
+        }
+        index += 1;
+    }
+}
+
 fn ledger_stop(root: &Path, stop: &StopRecord) -> Result<PathBuf, TrainingDriverError> {
     // Publication makes stops/ (new or not) durable in the run root.
     let path = if let Some(path) = ledger_path_for_kind(root, stop)? {
         path
     } else {
-        stop_directory(root).join(format!("stop-{:04}.json", stop_paths(root)?.len()))
+        new_ledger_path(root, &[])?
     };
     let bytes = json_bytes(stop)?;
     publish_bytes(root, &path, &bytes)?;
@@ -1969,10 +2377,14 @@ fn staged_stop_copy(
     if !path.try_exists()? {
         return Ok(None);
     }
-    let commit: CommitManifest = read_json(&directory.join("commit.json"))?;
+    // #1161 round 6 item 3: a missing commit.json or stored content that
+    // does not parse is damage; a failed read stays an I/O error.
+    let commit: CommitManifest =
+        m5::strict_from_slice(&read_required(&directory.join("commit.json"))?)
+            .map_err(as_damage)?;
     let bytes = fs::read(path)?;
     let digest = sha256_hex(&bytes);
-    let record: StopRecord = m5::strict_from_slice(&bytes)?;
+    let record: StopRecord = m5::strict_from_slice(&bytes).map_err(as_damage)?;
     if commit.batch_index != update
         || record.batch_index != update
         || commit.files.get("stop.json") != Some(&digest)
@@ -1980,6 +2392,21 @@ fn staged_stop_copy(
         return Err(damaged("published stop differs from commit.json"));
     }
     Ok(Some((record, bytes, digest)))
+}
+
+/// #1161 round 6 item 3: a store file that must exist, by its bytes. A
+/// missing one is damage (the message names the file, not its path); any
+/// other failed read is a genuine I/O error.
+fn read_required(path: &Path) -> Result<Vec<u8>, TrainingDriverError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(damaged(format!(
+            "a required store file is missing: {}",
+            path.file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+        ))),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), TrainingDriverError> {
@@ -1997,7 +2424,7 @@ fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), Trai
         }
         path
     } else {
-        let path = stop_directory(root).join(format!("stop-{:04}.json", paths.len()));
+        let path = new_ledger_path(root, &[])?;
         publish_bytes(root, &path, &bytes)?;
         path
     };
@@ -2306,6 +2733,49 @@ enum RecoveryStep {
     Verify { path: PathBuf, digest: String },
 }
 
+/// What an immutable destination holds, as the plan sees it.
+enum Destination {
+    /// The name is free: the publisher will create it.
+    Free,
+    /// The name already holds exactly these bytes: nothing to write.
+    Equal,
+    /// The name holds other bytes: publication would refuse.
+    Differs,
+}
+
+/// #1161 round 3 finding 1: the publisher's parent requirements, checked
+/// before anything is written. The publisher creates the missing directories
+/// as plain directories and then captures the parent, which refuses a link or
+/// reparse point anywhere in its chain; so the nearest existing ancestor of
+/// `path` must pass that same capture.
+fn check_publication_parent(path: &Path) -> Result<(), TrainingDriverError> {
+    let mut ancestor = path
+        .parent()
+        .ok_or_else(|| invalid("published file has no parent"))?;
+    loop {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ancestor = ancestor
+                    .parent()
+                    .ok_or_else(|| invalid("published file has no existing ancestor"))?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    capture_existing_publication_parent_v1(ancestor).map_err(io_error)?;
+    Ok(())
+}
+
+/// A ledger record the plan writes, new or repaired (#1161 round 4 item 3).
+struct PlannedLedgerWrite {
+    path: PathBuf,
+    batch_index: u64,
+    kind: String,
+    /// A new name, not an existing record repaired or kept.
+    new: bool,
+}
+
 /// #1161 round 2, findings 1 and 2: the store as open will leave it, planned
 /// read-only before open's first write, on every entry point.
 ///
@@ -2323,6 +2793,8 @@ struct PlannedStore {
     /// The bytes of every file recovery or open plans to write.
     planned: BTreeMap<PathBuf, Vec<u8>>,
     recovery: Vec<RecoveryStep>,
+    /// Every ledger record the plan resolved a committed stop to, in order.
+    ledger_writes: Vec<PlannedLedgerWrite>,
     /// Open's own writes, in order: path, bytes, and whether it replaces.
     writes: Vec<(PathBuf, Vec<u8>, bool)>,
     /// The published batches after recovery: index, `updates/<name>`.
@@ -2337,6 +2809,7 @@ impl PlannedStore {
             renamed: BTreeMap::new(),
             planned: BTreeMap::new(),
             recovery: Vec::new(),
+            ledger_writes: Vec::new(),
             writes: Vec::new(),
             published: Vec::new(),
         }
@@ -2383,16 +2856,48 @@ impl PlannedStore {
         }
     }
 
-    /// `publish_bytes`, planned: an absent file is planned; an equal one needs
+    /// #1161 round 3 finding 1: an immutable destination as the publisher will
+    /// meet it. The name is occupied when the plan has planned it or any
+    /// directory entry holds it, by link metadata, so a dangling link is
+    /// occupied, never absent; an occupied name is compared by its bytes, read
+    /// through any link, and a dangling link refuses here. A free name's
+    /// parent must pass the publisher's own parent checks.
+    fn immutable(&self, path: &Path, bytes: &[u8]) -> Result<Destination, TrainingDriverError> {
+        if let Some(planned) = self.planned.get(path) {
+            return Ok(if planned.as_slice() == bytes {
+                Destination::Equal
+            } else {
+                Destination::Differs
+            });
+        }
+        let real = self.resolve(path);
+        match fs::symlink_metadata(&real) {
+            Ok(_) => match fs::read(&real) {
+                Ok(existing) if existing == bytes => Ok(Destination::Equal),
+                Ok(_) => Ok(Destination::Differs),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(invalid(
+                    format!("a link that does not resolve occupies {}", path.display()),
+                )),
+                Err(error) => Err(error.into()),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                check_publication_parent(&real)?;
+                Ok(Destination::Free)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// `publish_bytes`, planned: a free name is planned; an equal one needs
     /// nothing; a different one is refused exactly as `publish_bytes` refuses.
     fn publish(&mut self, path: PathBuf, bytes: Vec<u8>) -> Result<(), TrainingDriverError> {
-        match self.read(&path)? {
-            Some(existing) if existing == bytes => Ok(()),
-            Some(_) => Err(invalid(format!(
+        match self.immutable(&path, &bytes)? {
+            Destination::Equal => Ok(()),
+            Destination::Differs => Err(invalid(format!(
                 "immutable file differs: {}",
                 path.display()
             ))),
-            None => {
+            Destination::Free => {
                 self.planned.insert(path.clone(), bytes.clone());
                 self.writes.push((path, bytes, false));
                 Ok(())
@@ -2443,7 +2948,6 @@ impl PlannedStore {
         let updates = root.join("updates");
         let sampled = run_samples_pilot_path(&root)?;
         let mut handled = std::collections::BTreeSet::new();
-        let mut new_ledger = 0;
         for directory in update_directories(&pending)? {
             let name = directory
                 .file_name()
@@ -2456,24 +2960,8 @@ impl PlannedStore {
                 .ok_or_else(|| invalid("invalid pending update name"))?;
             if let Some(commit) = read_commit(&directory, update, false, self.host.as_deref())? {
                 check_sampled_commit(sampled, &commit)?;
-                let destination = updates.join(&name);
-                let rename = if destination.try_exists()? {
-                    if fs::read(destination.join("commit.json"))?
-                        != fs::read(directory.join("commit.json"))?
-                    {
-                        return Err(invalid("pending and published commits differ"));
-                    }
-                    false
-                } else {
-                    self.renamed.insert(destination.clone(), directory.clone());
-                    true
-                };
-                self.recovery.push(RecoveryStep::Publish {
-                    pending: directory,
-                    destination: destination.clone(),
-                    rename,
-                });
-                self.plan_mirrors(&destination, update, &mut new_ledger)?;
+                let destination = self.plan_publish(directory, &name, update)?;
+                self.plan_mirrors(&destination, update)?;
                 handled.insert(destination);
                 continue;
             }
@@ -2496,31 +2984,187 @@ impl PlannedStore {
                 continue;
             }
             let update = index_from_update_path(&directory)?;
-            self.plan_mirrors(&directory, update, &mut new_ledger)?;
+            self.plan_mirrors(&directory, update)?;
         }
         Ok(())
     }
 
+    /// A committed pending batch's publication, planned: renamed into
+    /// `updates/` under its own name, or dropped when `updates/` already holds
+    /// the same commit. Returns its `updates/` path.
+    ///
+    /// #1161 round 5 item 1: the pending copy is dropped only when the
+    /// published copy is intact: the same commit, every file it pins present
+    /// and matching, and its pinned stop record readable. On any damage or
+    /// difference both copies are kept and the open is refused as damage.
+    fn plan_publish(
+        &mut self,
+        directory: PathBuf,
+        name: &str,
+        update: u64,
+    ) -> Result<PathBuf, TrainingDriverError> {
+        let destination = self.root.join("updates").join(name);
+        let rename = if destination.try_exists()? {
+            // #1161 round 6 item 3: a published copy without its commit.json
+            // is damage, never an I/O error.
+            if read_required(&destination.join("commit.json"))?
+                != fs::read(directory.join("commit.json"))?
+            {
+                return Err(damaged(format!(
+                    "pending and published copies of batch {update} hold different commits; both are kept"
+                )));
+            }
+            let stop = match staged_stop_copy(&destination, update) {
+                Err(TrainingDriverError::Io(message)) => {
+                    return Err(TrainingDriverError::Io(message))
+                }
+                stop => stop,
+            };
+            if read_commit(&destination, update, false, self.host.as_deref())?.is_none()
+                || stop.is_err()
+            {
+                return Err(damaged(format!(
+                    "the published copy of batch {update} is damaged; it and its pending copy are kept"
+                )));
+            }
+            false
+        } else {
+            self.renamed.insert(destination.clone(), directory.clone());
+            true
+        };
+        self.recovery.push(RecoveryStep::Publish {
+            pending: directory,
+            destination: destination.clone(),
+            rename,
+        });
+        Ok(destination)
+    }
+
+    /// #1161 round 4 item 2: D8's outstanding stops, planned read-only and
+    /// checked as recovery checks them. A stop is outstanding when a
+    /// committed stop's ledger copy is missing or differs, or when a committed
+    /// pending batch holds a stop, committed or in the ledger, for its own
+    /// batch. Each such batch's publication is finished as the runner
+    /// finishes it, in its order: the rename, the batch's own league and
+    /// pilot-path mirrors, then its stop's ledger copy and readback. Nothing
+    /// is planned for any other batch. Returns whether a stop is outstanding.
+    ///
+    /// #1161 round 5 item 3: first, every committed copy of a stop (pending
+    /// or published, under any spelling) is read. Two copies of one batch
+    /// that pin different bytes for the same stop kind are damage: the open
+    /// is refused before anything is planned, and both copies are kept.
+    fn plan_stops(&mut self) -> Result<bool, TrainingDriverError> {
+        let root = self.root.clone();
+        let sampled = run_samples_pilot_path(&root)?;
+        let ledgered = ledgered_batches(&root)?;
+        let mut pending = Vec::new();
+        for directory in update_directories(&root.join("pending"))? {
+            // A name that is not update-<index> holds no committed batch
+            // (recovery refuses it later, when nothing is stopped).
+            let Some(name) = directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Some(update) = name
+                .strip_prefix("update-")
+                .and_then(|value| value.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let Some(commit) = read_commit(&directory, update, false, self.host.as_deref())? else {
+                continue;
+            };
+            pending.push((directory, name, update, commit));
+        }
+        let mut published = Vec::new();
+        for directory in update_directories(&root.join("updates"))? {
+            if let Ok(update) = index_from_update_path(&directory) {
+                published.push((directory, update));
+            }
+        }
+        let mut committed: BTreeMap<(u64, String), Vec<u8>> = BTreeMap::new();
+        let copies = pending
+            .iter()
+            .filter(|(_, _, _, commit)| commit.files.contains_key("stop.json"))
+            .map(|(directory, _, update, _)| (directory, *update))
+            .chain(
+                published
+                    .iter()
+                    .map(|(directory, update)| (directory, *update)),
+            );
+        for (directory, update) in copies {
+            let Some((record, bytes, _)) = staged_stop_copy(directory, update)? else {
+                continue;
+            };
+            let key = (record.batch_index, record.kind);
+            match committed.get(&key) {
+                Some(prior) if *prior != bytes => {
+                    return Err(damaged(format!(
+                        "two committed copies of batch {} pin different {} stops; both are kept",
+                        key.0, key.1
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    committed.insert(key, bytes);
+                }
+            }
+        }
+        let mut handled = std::collections::BTreeSet::new();
+        for (directory, name, update, commit) in pending {
+            if !commit.files.contains_key("stop.json") && !ledgered.contains(&update) {
+                continue;
+            }
+            check_sampled_commit(sampled, &commit)?;
+            let destination = self.plan_publish(directory, &name, update)?;
+            self.plan_index_mirrors(&destination, update)?;
+            self.plan_ledger_copy(&destination, update)?;
+            handled.insert(destination);
+        }
+        for (directory, update) in published {
+            if handled.contains(&directory) {
+                continue;
+            }
+            let Some((record, bytes, _)) = staged_stop_copy(&directory, update)? else {
+                continue;
+            };
+            if self.ledger_copy_current(&record, &bytes)? {
+                continue;
+            }
+            self.plan_index_mirrors(&directory, update)?;
+            self.plan_ledger_copy(&directory, update)?;
+        }
+        Ok(!self.recovery.is_empty())
+    }
+
     /// The mirrors and ledger copy of the published batch `directory`
     /// (its `updates/` path), planned as recovery restores them.
-    fn plan_mirrors(
+    fn plan_mirrors(&mut self, directory: &Path, update: u64) -> Result<(), TrainingDriverError> {
+        self.plan_index_mirrors(directory, update)?;
+        self.plan_ledger_copy(directory, update)
+    }
+
+    /// The league and pilot-path mirrors of the published batch `directory`.
+    fn plan_index_mirrors(
         &mut self,
         directory: &Path,
         update: u64,
-        new_ledger: &mut usize,
     ) -> Result<(), TrainingDriverError> {
         let root = self.root.clone();
         let source = self.resolve(directory);
         // The league mirror is immutable: absent, or exactly the staged snapshot.
         if let Some((destination, bytes)) = staged_league_snapshot(&root, &source)? {
-            match self.read(&destination)? {
-                Some(existing) if existing == bytes => {}
-                Some(_) => {
+            match self.immutable(&destination, &bytes)? {
+                Destination::Equal => {}
+                Destination::Differs => {
                     return Err(damaged(
                         "a league mirror differs from its committed snapshot",
                     ));
                 }
-                None => {
+                Destination::Free => {
                     self.planned.insert(destination.clone(), bytes.clone());
                     self.recovery.push(RecoveryStep::Write {
                         path: destination,
@@ -2536,6 +3180,9 @@ impl PlannedStore {
             staged_pilot_mirror(&root, &source, update, self.host.as_deref())?
         {
             if self.read(&destination)?.as_ref() != Some(&bytes) {
+                // #1161 round 4 (finding 4): the replacement's parent must
+                // pass the publisher's own parent checks, here in the plan.
+                check_publication_parent(&destination)?;
                 self.planned.insert(destination.clone(), bytes.clone());
                 self.recovery.push(RecoveryStep::Write {
                     path: destination,
@@ -2544,36 +3191,45 @@ impl PlannedStore {
                 });
             }
         }
-        // The stop's ledger copy, as `published_stop` writes it.
+        Ok(())
+    }
+
+    /// The ledger copy of the published batch `directory`'s committed stop,
+    /// as `published_stop` writes it, resolved against the copies already
+    /// planned and the ledger on disk, then read back against its commit.
+    fn plan_ledger_copy(
+        &mut self,
+        directory: &Path,
+        update: u64,
+    ) -> Result<(), TrainingDriverError> {
+        let root = self.root.clone();
+        let source = self.resolve(directory);
         if let Some((record, bytes, digest)) = staged_stop_copy(&source, update)? {
-            let paths = stop_paths(&root)?;
-            let mut target = ledger_path_for_kind(&root, &record)?;
-            if target.is_none() {
-                for path in &paths {
-                    if self.planned.contains_key(path) {
-                        continue;
-                    }
-                    match read_json::<StopRecord>(path) {
-                        Ok(_) => {}
-                        Err(TrainingDriverError::Io(message)) => {
-                            return Err(TrainingDriverError::Io(message));
-                        }
-                        Err(_) => {
-                            target = Some(path.clone());
-                            break;
-                        }
-                    }
-                }
-            }
-            let (path, replace) = match target {
+            let (path, replace) = match self.ledger_target(&record)? {
                 Some(path) => (path, true),
                 None => {
-                    let path = stop_directory(&root)
-                        .join(format!("stop-{:04}.json", paths.len() + *new_ledger));
-                    *new_ledger += 1;
+                    let planned: Vec<PathBuf> = self
+                        .ledger_writes
+                        .iter()
+                        .filter(|write| write.new)
+                        .map(|write| write.path.clone())
+                        .collect();
+                    let path = new_ledger_path(&root, &planned)?;
+                    // A new copy is immutable: its name must be free.
+                    if !matches!(self.immutable(&path, &bytes)?, Destination::Free) {
+                        return Err(damaged("a new stop ledger name is already taken"));
+                    }
                     (path, false)
                 }
             };
+            if !self.ledger_writes.iter().any(|write| write.path == path) {
+                self.ledger_writes.push(PlannedLedgerWrite {
+                    path: path.clone(),
+                    batch_index: record.batch_index,
+                    kind: record.kind.clone(),
+                    new: !replace,
+                });
+            }
             if self.read(&path)?.as_ref() != Some(&bytes) {
                 self.planned.insert(path.clone(), bytes.clone());
                 self.recovery.push(RecoveryStep::Write {
@@ -2585,6 +3241,55 @@ impl PlannedStore {
             }
         }
         Ok(())
+    }
+
+    /// Whether a committed stop's ledger copy holds exactly its bytes.
+    fn ledger_copy_current(
+        &self,
+        record: &StopRecord,
+        bytes: &[u8],
+    ) -> Result<bool, TrainingDriverError> {
+        Ok(match self.ledger_target(record)? {
+            Some(path) => self.read(&path)?.as_deref() == Some(bytes),
+            None => false,
+        })
+    }
+
+    /// #1161 round 4 item 3: the ledger record a committed stop's copy goes
+    /// to, by batch and stop kind: first every record the plan already
+    /// resolved a stop to (new or repaired), then each record on disk that no
+    /// planned write supersedes, then the first torn record on disk that no
+    /// planned write takes. None: a new record.
+    fn ledger_target(&self, record: &StopRecord) -> Result<Option<PathBuf>, TrainingDriverError> {
+        if let Some(write) = self
+            .ledger_writes
+            .iter()
+            .find(|write| write.batch_index == record.batch_index && write.kind == record.kind)
+        {
+            return Ok(Some(write.path.clone()));
+        }
+        let mut torn = None;
+        for path in stop_paths(&self.root)? {
+            if self.ledger_writes.iter().any(|write| write.path == path) {
+                continue;
+            }
+            // A torn record (parse error) can be repaired; a failed read is an error.
+            match read_json::<StopRecord>(&path) {
+                Ok(saved)
+                    if saved.batch_index == record.batch_index && saved.kind == record.kind =>
+                {
+                    return Ok(Some(path));
+                }
+                Ok(_) => {}
+                Err(TrainingDriverError::Io(message)) => {
+                    return Err(TrainingDriverError::Io(message))
+                }
+                Err(_) => {
+                    torn.get_or_insert(path);
+                }
+            }
+        }
+        Ok(torn)
     }
 
     /// The published batches after recovery, validated as
@@ -3023,7 +3728,8 @@ pub const ATTEMPT_DIAGNOSTICS_SCHEMA_V1: &str = "mtg-kernel-cube-training-attemp
 /// #1161 finding 5 (round 2): the unhashed sidecar of `pod`'s full attempt
 /// ends whose hashed form differs (v3 only), one canonical JSON line each:
 /// `diagnostics/update-NNNN/pod-NNNNNN.execution-E.jsonl`. Nothing is written
-/// when no end was reduced.
+/// when no end was reduced. It is optional: every caller ignores a failure, so
+/// it never decides a batch's outcome (round 3 finding 5).
 fn write_pod_diagnostics(
     root: &Path,
     update: u64,
@@ -3485,26 +4191,26 @@ impl TrainingDriver {
                 "open_existing_pick_phase requires a prepared pick-phase run",
             ));
         }
+        // The staged journal must exist before the lock is taken, so a
+        // missing one refuses before anything is created. #1161 round 5 item
+        // 2: it is checked here by link metadata only (a link is damage) and
+        // read under the lock, in `open_from_state`; round 4 item 2: its
+        // checks (validation, the layout comparison, the model it restores)
+        // run there after the stop classification, restoring the model into
+        // this template.
         let journal = config.root.join("pick-boundary.json");
-        let record: BoundaryRecord = read_json(&journal)?;
-        record.checkpoint.validate()?;
+        if unlinked_entry(&config.root, &journal)?.is_none() {
+            // The missing-journal refusal, as before: the I/O error of a read.
+            fs::symlink_metadata(&journal)?;
+        }
         let template =
             ModelV1::initialise_v1(rows.rows(), rows.table_width(), rows.dense_width(), 0)
                 .map_err(|error| TrainingDriverError::Update(error.to_string()))?;
-        if record.checkpoint.parameter_layout_sha256 != model_layout_pin(&template) {
-            return Err(invalid(
-                "pick-phase initial checkpoint parameter layout differs from model",
-            ));
-        }
-        let (model, optimizer) = record
-            .checkpoint
-            .model
-            .restore(template, record.checkpoint.head_updates)
-            .map_err(TrainingDriverError::Update)?;
+        let optimizer = Optimizer::new(&template);
         Self::open_from_state(
             config,
             rows,
-            model,
+            template,
             optimizer,
             Vec::new(),
             Vec::new(),
@@ -3517,13 +4223,15 @@ impl TrainingDriver {
     fn open_from_state(
         mut config: RunConfig,
         rows: Arc<ModelCardRowsV1>,
-        initial_model: ModelV1,
-        initial_optimizer: Optimizer,
+        mut initial_model: ModelV1,
+        mut initial_optimizer: Optimizer,
         initial_lineage: Vec<LineageSegment>,
         initial_league: Vec<LeagueEntry>,
         builder_boundary: Option<PickInheritance<'_>>,
         verify_initial_checkpoint: bool,
     ) -> Result<Self, TrainingDriverError> {
+        // #1161 round 6 item 2: one spelling of the run root throughout.
+        config.root = store_root(&config.root)?;
         derive_published_fields(&mut config, &model_layout_pin(&initial_model))?;
         let layout = config.metadata.parameter_layout_sha256.clone();
         let census_rates = match (&config.tripwire, &config.census_evidence) {
@@ -3558,6 +4266,18 @@ impl TrainingDriver {
         config.check_open_intent(false)?;
         let run_lock = RunLock::acquire(&config)?;
         config.check_open_intent(true)?;
+        // #1161 round 4 item 1: no links anywhere in the store, checked
+        // before open reads anything else in it.
+        refuse_store_links(&config.root)?;
+        // #1161 round 4 item 2: the durable receipts are validated, and then
+        // the stop state is classified once, before any comparison of plan,
+        // pin, range or tripwire and before any recovery step, on every entry
+        // point. Only a run that holds no stop continues; D8 first finishes
+        // the publication of a batch whose stop is outstanding, and nothing
+        // else (residual 1).
+        let receipts = durable_receipts(&config.root)?;
+        let read_only = config.open_intent == OpenIntent::ReadCompletedBuilder;
+        refuse_stops(&config, read_only)?;
         let initial_path = config.root.join("initial/checkpoint.json");
         if verify_initial_checkpoint {
             if config.segment == Segment::BuilderOnly && initial_path.try_exists()? {
@@ -3577,16 +4297,31 @@ impl TrainingDriver {
                     expected_initial.refresh_pin()?;
                 }
                 let stored_initial: Checkpoint = read_json(&initial_path)?;
-                stored_initial.validate()?;
+                // #1161 round 4 item 4: a stored checkpoint that fails
+                // validation is store damage, as on every other path.
+                stored_initial.validate().map_err(as_damage)?;
                 if stored_initial.state_sha256 != expected_initial.state_sha256 {
                     return Err(damaged(
                         "stored initial checkpoint differs from expected canonical checkpoint 0",
                     ));
                 }
             } else if config.segment == Segment::PickPhase {
+                // A prepared pick phase (`open_existing_pick_phase`, the only
+                // caller here): its journal's checkpoint is validated, its
+                // layout compared and its model restored into the template.
                 let journal = config.root.join("pick-boundary.json");
                 let record: BoundaryRecord = read_json(&journal)?;
                 record.checkpoint.validate()?;
+                if record.checkpoint.parameter_layout_sha256 != model_layout_pin(&initial_model) {
+                    return Err(invalid(
+                        "pick-phase initial checkpoint parameter layout differs from model",
+                    ));
+                }
+                (initial_model, initial_optimizer) = record
+                    .checkpoint
+                    .model
+                    .restore(initial_model, record.checkpoint.head_updates)
+                    .map_err(TrainingDriverError::Update)?;
                 if record.config.boundary.is_none()
                     || record.checkpoint.boundary != record.config.boundary
                     || record.checkpoint.segment != Segment::PickPhase
@@ -3624,7 +4359,7 @@ impl TrainingDriver {
                 }
             }
         }
-        let resume_receipt = check_resume(&config, &run_lock)?;
+        let resume_receipt = check_resume(&config, &run_lock, receipts)?;
         let replay_uncommitted_batch =
             if config.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch {
                 resume_receipt.as_ref().map(|receipt| receipt.batch_index)
@@ -3639,21 +4374,23 @@ impl TrainingDriver {
         // published and no pending state is removed until the plan passes.
         //
         // Round 20 finding 1: a completed builder opened as a pick phase's
-        // predecessor is read-only. Its preflight requires no marker and no
-        // pending batch, so there is nothing to recover, and recovery's repair
-        // writes are skipped; nothing in the builder's directory is written.
-        let read_only = config.open_intent == OpenIntent::ReadCompletedBuilder;
+        // predecessor is read-only (`read_only` above). Its preflight requires
+        // no marker and no pending batch, so there is nothing to recover, and
+        // recovery's repair writes are skipped; nothing in the builder's
+        // directory is written.
         let mut store = PlannedStore::new(&config.root, config.runtime_host.as_deref());
-        if !read_only {
-            store.plan_recovery(replay_uncommitted_batch)?;
-        }
         let run_path = config.root.join("run.json");
+        // Main's refusal order (#1161 round 3, PR CI): a resumed run's plan is
+        // compared before recovery, as before the receipt was published.
         if resume_receipt.is_some() {
             let saved: RunConfig = store.read_json(&run_path)?;
             if config.segment == Segment::PickPhase && config.boundary.is_none() {
                 config.boundary = saved.boundary.clone();
             }
             check_run_plan(&saved, &config)?;
+        }
+        if !read_only {
+            store.plan_recovery(replay_uncommitted_batch)?;
         }
         let indices = store.plan_published()?;
         if config.segment == Segment::PickPhase {
@@ -3792,7 +4529,14 @@ impl TrainingDriver {
                 true,
             )
         };
-        checkpoint.validate()?;
+        // #1161 round 3 finding 7: a stored checkpoint (the head's, or the
+        // initial one) that fails validation is store damage, as round 1's
+        // plan reported it; a newly derived checkpoint 0 keeps its own error.
+        if new_initial {
+            checkpoint.validate()?;
+        } else {
+            checkpoint.validate().map_err(as_damage)?;
+        }
         if checkpoint.run != config.run
             || checkpoint.segment != config.segment
             || checkpoint.parameter_layout_sha256 != layout
@@ -3864,9 +4608,22 @@ impl TrainingDriver {
             .map_err(TrainingDriverError::Update)?;
         let model = Snapshot::new(model, rows.clone()).map_err(TrainingDriverError::Update)?;
 
+        // #1161 round 3 finding 4: a read-only open (a completed builder
+        // inspected as a pick phase's predecessor) never writes. A file its
+        // plan would create or replace, such as a missing gate pin, is refused
+        // here, never published.
+        if read_only {
+            if let Some((path, _, _)) = store.writes.first() {
+                return Err(damaged(format!(
+                    "a read-only open would write {}",
+                    path.strip_prefix(&config.root).unwrap_or(path).display()
+                )));
+            }
+        }
         // The plan has passed: the first write. The receipt and marker, then
-        // recovery, then (a stopped run refuses here, after rolling its
-        // committed stop forward) open's own writes, all as planned.
+        // recovery, then open's own writes, all as planned. (A stopped run
+        // was refused before the comparisons, by `refuse_stops`; the ledger
+        // check after recovery stays as a guard.)
         let runner = match resume_receipt {
             Some(receipt) => Some(RunnerMarker::open(&config.root, Some(receipt))?),
             None => None,
@@ -3875,7 +4632,9 @@ impl TrainingDriver {
             store.apply_recovery()?;
         }
         check_stop_ledger(&config.root)?;
-        store.apply_writes()?;
+        if !read_only {
+            store.apply_writes()?;
+        }
         let runner = match runner {
             Some(mut runner) => {
                 runner.finish_batch();
@@ -4343,9 +5102,16 @@ impl TrainingDriver {
                     .join("pending")
                     .join(update_name(update))
                     .join("partial");
+                let v3 = self.config.pod_record_version.is_v3();
+                if v3 {
+                    // #1161 round 3 finding 5: the full ends the hashed row
+                    // reduces, first. Diagnostics only: a failed write never
+                    // changes the batch's outcome (as for a stopped pod).
+                    let _ =
+                        write_pod_diagnostics(&self.config.root, update, execution, &out.record);
+                }
                 create_directory_durably(&self.config.root, &pending)
                     .map_err(CollectFailure::Error)?;
-                let v3 = self.config.pod_record_version.is_v3();
                 let bytes = json_bytes(hashed_pod(&out.record, v3).as_ref())
                     .map_err(CollectFailure::Error)?;
                 write_synced(
@@ -4365,10 +5131,6 @@ impl TrainingDriver {
                         &out.timings,
                     )
                     .map_err(CollectFailure::Error)?;
-                    // #1161 finding 5: the full ends the hashed row reduced,
-                    // failing closed like the timing sidecar.
-                    write_pod_diagnostics(&self.config.root, update, execution, &out.record)
-                        .map_err(CollectFailure::Error)?;
                 }
                 if let (Some(agg), Some(pod_sample)) = (pilot_sample.as_mut(), &out.pilot_sample) {
                     agg.merge_from(pod_sample);
@@ -5121,5 +5883,159 @@ mod refinement7_tests {
         ));
         unlink_directory(&root.join("stops"));
         fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// #1161 round 6: unit tests of what the round adds. They live here, not in
+/// the issue's test file, so that file still builds against the previous head
+/// for its witness run.
+#[cfg(test)]
+mod issue1161_round6_tests {
+    use super::*;
+
+    /// Round 6 item 2, round 7: a run root has one spelling, compared as
+    /// spelled (`as_os_str`, not path equality, which already ignores these
+    /// suffixes). Trailing separators and terminal `.` components are
+    /// trimmed from the supplied spelling, the rest of it (an interior `.`,
+    /// a component that looks like a drive) is kept, and a filesystem root
+    /// stays itself.
+    #[test]
+    fn a_run_root_has_one_spelling() {
+        let spelling = |root: &str| store_root(Path::new(root)).unwrap().into_os_string();
+        let mut cases = vec![
+            ("runs/b1", "runs/b1"),
+            ("runs/b1/", "runs/b1"),
+            ("runs/b1//", "runs/b1"),
+            ("runs/b1/.", "runs/b1"),
+            ("runs/b1/./", "runs/b1"),
+            ("runs/b1/./.", "runs/b1"),
+            ("runs/./b1/.", "runs/./b1"),
+            ("runs/b1/..", "runs/b1/.."),
+            ("runs/b1.", "runs/b1."),
+            (".", "."),
+            ("./", "."),
+        ];
+        #[cfg(unix)]
+        cases.extend([
+            ("/", "/"),
+            ("//", "//"),
+            ("//runs/b1/.", "//runs/b1"),
+            ("///", "/"),
+            ("/.", "/"),
+            ("/runs/b1/.", "/runs/b1"),
+        ]);
+        #[cfg(windows)]
+        cases.extend([
+            (r"C:\", r"C:\"),
+            (r"C:\.", r"C:\"),
+            (r"C:", r"C:"),
+            (r"C:runs\b1\", r"C:runs\b1"),
+            (r"C:\runs\b1\.\", r"C:\runs\b1"),
+            (r"C:\runs\D:other", r"C:\runs\D:other"),
+            (r"C:\runs\D:other\.", r"C:\runs\D:other"),
+            (r"C:\runs\D:\", r"C:\runs\D:"),
+            (r"\\server\share\", r"\\server\share\"),
+            (r"\\server\share\runs\b1\", r"\\server\share\runs\b1"),
+            (r"\\?\C:\runs\b1\", r"\\?\C:\runs\b1"),
+        ]);
+        for (spelled, trimmed) in cases {
+            assert_eq!(
+                spelling(spelled),
+                std::ffi::OsString::from(trimmed),
+                "{spelled}"
+            );
+        }
+    }
+
+    /// Round 8: a verbatim or device root whose suffix holds a `/`, or a `.`
+    /// or `..` component, is refused as invalid, never trimmed: Windows takes
+    /// it literally. Other such roots lose only trailing `\`.
+    #[cfg(windows)]
+    #[test]
+    fn ambiguous_verbatim_roots_are_refused() {
+        for spelled in [
+            r"\\?\C:\runs\b1/.",
+            r"\\?\C:\runs\b1/",
+            r"\\?\C:\runs/b1",
+            r"\\?\C:/runs\b1",
+            r"\\?\C:\runs\.\b1",
+            r"\\?\C:\runs\b1\.",
+            r"\\?\C:\runs\b1\..",
+            r"\\?\UNC\server\share\b1/.",
+            r"\\?\UNC\server\share/x",
+            r"\\.\C:/runs\b1",
+            r"\\.\C:\runs\b1/.",
+            r"\\.\C:\runs\b1\.",
+            r"//./C:/runs/b1",
+            r"//?/C:/runs/b1",
+            r"\\?\.\runs",
+        ] {
+            assert!(
+                matches!(
+                    store_root(Path::new(spelled)),
+                    Err(TrainingDriverError::Invalid(message)) if message.contains("verbatim")
+                ),
+                "{spelled}"
+            );
+        }
+        for (spelled, trimmed) in [
+            (r"\\?\C:\runs\b1", r"\\?\C:\runs\b1"),
+            (r"\\?\C:\runs\b1\\", r"\\?\C:\runs\b1"),
+            (r"\\?\C:\runs\b1.", r"\\?\C:\runs\b1."),
+            (r"\\?\C:\", r"\\?\C:\"),
+            (r"\\?\C:\\", r"\\?\C:\"),
+            (r"\\?\C:", r"\\?\C:"),
+            (r"\\?\UNC\server\share\", r"\\?\UNC\server\share\"),
+            (r"\\?\unc\server\share\\", r"\\?\unc\server\share\"),
+            (r"\\?\UNC\server\share\x\", r"\\?\UNC\server\share\x"),
+            (r"\\.\C:\runs\b1\", r"\\.\C:\runs\b1"),
+        ] {
+            assert_eq!(
+                store_root(Path::new(spelled)).unwrap().into_os_string(),
+                std::ffi::OsString::from(trimmed),
+                "{spelled}"
+            );
+        }
+    }
+
+    /// Round 6 item 1: only the verified Unix targets get an `O_NOFOLLOW`;
+    /// any other target is refused with the unsupported-target error, never
+    /// opened without the flag.
+    #[test]
+    fn unsupported_unix_targets_fail_closed() {
+        for arch in ["x86_64", "x86", "riscv64", "s390x", "loongarch64"] {
+            assert_eq!(
+                verified_no_follow_flag("linux", arch),
+                Ok(0o400000),
+                "{arch}"
+            );
+        }
+        for arch in ["aarch64", "arm", "powerpc", "powerpc64"] {
+            assert_eq!(
+                verified_no_follow_flag("linux", arch),
+                Ok(0o100000),
+                "{arch}"
+            );
+        }
+        for os in ["macos", "ios", "freebsd", "netbsd", "openbsd", "dragonfly"] {
+            assert_eq!(verified_no_follow_flag(os, "aarch64"), Ok(0x100), "{os}");
+        }
+        for (os, arch) in [
+            ("linux", "mips64"),
+            ("linux", "sparc64"),
+            ("linux", "m68k"),
+            ("android", "aarch64"),
+            ("solaris", "x86_64"),
+            ("illumos", "x86_64"),
+            ("aix", "powerpc64"),
+        ] {
+            assert!(
+                matches!(
+                    verified_no_follow_flag(os, arch),
+                    Err(TrainingDriverError::Invalid(message)) if message.contains("unsupported target")
+                ),
+                "{os}/{arch}"
+            );
+        }
     }
 }

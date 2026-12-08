@@ -1,11 +1,11 @@
 use super::{
     as_external, check_sampled_commit, check_stop_ledger, damaged, external_io,
-    index_from_update_path, invalid, json_bytes, ledger_path_for_kind, proof_mismatch,
-    proof_unneeded, publish_bytes, publish_fresh_bytes, published_stage_target,
+    index_from_update_path, invalid, is_link, json_bytes, ledger_path_for_kind, open_no_follow,
+    proof_mismatch, proof_unneeded, publish_bytes, publish_fresh_bytes, published_stage_target,
     published_update_indices, read_commit, read_json, record_process_death, replace_bytes,
     run_samples_pilot_path, sha256_hex, stop_paths, store_directory, sync_directory,
-    sync_parent_chain, update_directories, update_name, HostLossPolicy, RunConfig, StopRecord,
-    TrainingDriverError,
+    sync_parent_chain, unlinked_entry, update_directories, update_name, HostLossPolicy,
+    PlannedStore, RunConfig, StopRecord, TrainingDriverError,
 };
 #[path = "cube_training_manifest_v1.rs"]
 mod manifest;
@@ -26,15 +26,24 @@ pub(super) struct RunLock {
 impl RunLock {
     pub(super) fn acquire(config: &RunConfig) -> Result<Self, TrainingDriverError> {
         let root = &config.root;
+        let path = root.join("runner.lock");
+        // #1161 round 5 item 2: the run root and runner.lock are checked by
+        // link metadata before either is used, and the lock is opened
+        // without following a link, so nothing is created or read through
+        // a link before the inventory.
+        unlinked_entry(root, &path)?;
         let mut options = OpenOptions::new();
         options.read(true).write(true);
-        let path = root.join("runner.lock");
+        // #1161 round 6 item 1: an unsupported target refuses here, before any open.
+        open_no_follow(&mut options)?;
         let file = match options.open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => {
+                let pending = root.join("pending");
                 if config.resume.is_some()
-                    || root.join(RUNNER_MARKER).try_exists()?
-                    || !update_directories(&root.join("pending"))?.is_empty()
+                    || unlinked_entry(root, &root.join(RUNNER_MARKER))?.is_some()
+                    || (unlinked_entry(root, &pending)?.is_some()
+                        && !update_directories(&pending)?.is_empty())
                 {
                     return Err(invalid(
                         "cannot verify an interrupted run without runner.lock",
@@ -48,6 +57,11 @@ impl RunLock {
             }
             Err(error) => return Err(error.into()),
         };
+        // The handle, opened without following, is the lock file itself.
+        if is_link(&file.metadata()?) {
+            return Err(damaged("the store holds a link: runner.lock"));
+        }
+        unlinked_entry(root, &path)?;
         match file.try_lock() {
             // #1161 finding 4 (round 2): every open syncs the run root's
             // parent chain under the lock, whether or not it created the root.
@@ -145,36 +159,48 @@ impl ResumeAuthorization {
     }
 }
 
-/// A staged commit counts as completed so authorization precedes recovery.
-/// On an unrecorded exit without proof, write only the process-death stop.
-pub(super) fn check_resume(
-    config: &RunConfig,
-    _lock: &RunLock,
-) -> Result<Option<ResumeReceipt>, TrainingDriverError> {
+/// #1161 round 4 item 2: the stop state, classified once, under the lock,
+/// right after the durable receipts are validated and before any comparison
+/// of plan, pin, range or tripwire or any recovery step, on every entry point.
+/// It passes only a run that holds no stop at all: no ledger record and no
+/// committed stop.
+///
+/// L3 refuses every stop read-only (D11.6 item 4; #1161 finding 1). D8 first
+/// finishes the publication of each batch whose stop is outstanding, and of
+/// no other batch, as planned and checked before its first write (residual
+/// 1; `PlannedStore::plan_stops`); a read-only open writes nothing. Then the
+/// ledger refuses. A ledger-only stop is refused with no write.
+pub(super) fn refuse_stops(config: &RunConfig, read_only: bool) -> Result<(), TrainingDriverError> {
     let root = &config.root;
-    let marker = root.join(RUNNER_MARKER);
-    let stops = stop_paths(root)?;
-    // D11.6 item 4: L3 never replays past a stop, and (#1161 finding 1) never
-    // repairs one either: every L3 stop is refused before any recovery, ledger
-    // or index write, with or without a resume entry.
     if config.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch
         || saved_policy_replays(root)?
     {
-        refuse_l3_stop(config, &stops)?;
+        return refuse_l3_stop(config, &stop_paths(root)?);
     }
-    let mut process_death = false;
-    for path in &stops {
-        // A torn record (parse error) is not a process death; a failed read is
-        // an error (refinement 6).
-        match read_json::<StopRecord>(path) {
-            Ok(stop) => process_death |= stop.kind == "process_death",
-            Err(TrainingDriverError::Io(message)) => return Err(TrainingDriverError::Io(message)),
-            Err(_) => {}
+    let mut store = PlannedStore::new(root, config.runtime_host.as_deref());
+    if store.plan_stops()? {
+        if read_only {
+            return Err(TrainingDriverError::StoppedWithoutResolution);
         }
+        store.apply_recovery()?;
     }
-    if process_death {
-        return check_stop_ledger(root).map(|()| None);
-    }
+    check_stop_ledger(root)
+}
+
+/// A staged commit counts as completed so authorization precedes recovery.
+/// On an unrecorded exit without proof, write only the process-death stop.
+///
+/// #1161 round 3 finding 3: `receipts` are every durable receipt, validated
+/// under the lock on every branch before any repair, record or marker write;
+/// the proof path uses them below. #1161 round 4 item 2: the run holds no
+/// stop here (`refuse_stops` has refused every one).
+pub(super) fn check_resume(
+    config: &RunConfig,
+    _lock: &RunLock,
+    receipts: Vec<ResumeReceipt>,
+) -> Result<Option<ResumeReceipt>, TrainingDriverError> {
+    let root = &config.root;
+    let marker = root.join(RUNNER_MARKER);
     let pending = update_directories(&root.join("pending"))?;
     if !marker.try_exists()? && pending.is_empty() {
         if config.resume.is_some() {
@@ -210,11 +236,6 @@ pub(super) fn check_resume(
             .entry(batch)
             .or_default()
             .push(path.clone());
-        if path.join("stop.json").try_exists()? {
-            // D8 only (L3 refused above): recovery verifies and mirrors the
-            // committed stop before refusing.
-            return Ok(None);
-        }
         completed.insert(batch);
     }
     let mut pending_commits = Vec::new();
@@ -242,10 +263,6 @@ pub(super) fn check_resume(
             }
             continue;
         };
-        if commit.files.contains_key("stop.json") {
-            // D8 only (L3 refused above): recovery publishes the committed stop.
-            return Ok(None);
-        }
         // A pending copy of a published batch must hold the published commit, or
         // the proof would be spent before recovery refuses the conflict.
         // Reconcile by batch number, whatever the directory spelling (D0 and D8
@@ -268,13 +285,6 @@ pub(super) fn check_resume(
         }
         completed.insert(batch);
         pending_commits.push(commit);
-    }
-    if !stops.is_empty() {
-        if abandoned.is_some() {
-            return check_stop_ledger(root).map(|()| None);
-        }
-        // Recover a completed batch whose publication already logged an I/O stop.
-        return Ok(None);
     }
     let saved: RunConfig = read_json(&root.join("run.json"))?;
     if saved.run != config.run || saved.namespace != config.namespace {
@@ -330,10 +340,8 @@ pub(super) fn check_resume(
     // #1161 finding 2: open plans recovery against its destinations, after
     // this check and before the receipt is published or any pending state is
     // deleted (`PlannedStore`).
-    // #1161 finding 3 (round 2): every durable receipt is read and validated
-    // before the already-used decision, so a damaged one is damage, never a
-    // used entry.
-    let receipts = durable_receipts(root)?;
+    // #1161 finding 3 (round 2): the receipts validated above decide whether
+    // the entry was used, so a damaged one is damage, never a used entry.
     if receipts
         .iter()
         .any(|receipt| receipt.entry_seq == proof.entry_seq)
@@ -415,15 +423,21 @@ fn receipt_seq(name: &str) -> Option<u64> {
 /// them. Only the publisher's staging debris for a receipt name is skipped;
 /// any other entry is damage, and so is a receipt that does not parse or
 /// names another entry.
-fn durable_receipts(root: &Path) -> Result<Vec<ResumeReceipt>, TrainingDriverError> {
+///
+/// #1161 round 4 item 5: the entries are validated in sorted name order, so
+/// the first error is the same whatever order the filesystem lists them in.
+pub(super) fn durable_receipts(root: &Path) -> Result<Vec<ResumeReceipt>, TrainingDriverError> {
     let directory = root.join("resumes");
     if !store_directory(&directory)? {
         return Ok(Vec::new());
     }
+    let mut names = fs::read_dir(&directory)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort();
     let mut receipts = Vec::new();
-    for entry in fs::read_dir(&directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
+    for name in names {
+        let path = directory.join(&name);
         let name = name.to_string_lossy();
         if published_stage_target(&name)
             .and_then(receipt_seq)
@@ -433,7 +447,7 @@ fn durable_receipts(root: &Path) -> Result<Vec<ResumeReceipt>, TrainingDriverErr
         }
         let seq = receipt_seq(&name)
             .ok_or_else(|| damaged(format!("resumes/ holds an unexpected entry: {name}")))?;
-        let receipt: ResumeReceipt = read_json(&entry.path())?;
+        let receipt: ResumeReceipt = read_json(&path)?;
         if receipt.entry_seq != seq {
             return Err(damaged("a resume receipt names another entry"));
         }

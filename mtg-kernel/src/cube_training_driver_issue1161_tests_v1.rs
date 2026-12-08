@@ -54,7 +54,11 @@ fn tree(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            if path.is_dir() {
+            let kind = fs::symlink_metadata(&path).unwrap().file_type();
+            if kind.is_symlink() {
+                // A link (a junction on Windows) is recorded, never followed.
+                found.insert(name, Some(b"<link>".to_vec()));
+            } else if kind.is_dir() {
                 found.insert(name, None);
                 stack.push(path);
             } else if fs::metadata(&path).unwrap().len() == 0 {
@@ -1180,4 +1184,1014 @@ fn a_v3_stop_ledger_accepts_only_exact_names() {
             Some(TrainingDriverError::StoppedWithoutResolution)
         );
     }
+}
+
+// ---- Round 3 (review of 0470504cc) ----
+
+/// A directory link: a junction on Windows (no privilege needed), a symlink
+/// elsewhere.
+fn link_directory(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let native = |path: &Path| path.to_string_lossy().replace('/', "\\");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(native(link))
+            .arg(native(target))
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+    }
+}
+
+fn unlink_directory(link: &Path) {
+    #[cfg(unix)]
+    fs::remove_file(link).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(link).unwrap();
+}
+
+/// A two-update L3 store with update 0 published and batch 1 interrupted,
+/// and a proof for batch 1.
+fn interrupted_store(scratch: &Scratch, name: &str) -> (PathBuf, ResumeAuthorization) {
+    let root = scratch.join(name);
+    drop(publish(l3(&root, 2), &natural(), 1));
+    interrupt(&root, 1);
+    let mut records = Records::new(&scratch.join(&format!("{name}-records")));
+    let seq = records.append(1);
+    (root, records.proof(seq))
+}
+
+/// Round 3 finding 1: a destination's occupancy comes from link metadata, so
+/// a dangling link at a league mirror's name is occupied, not absent; and a
+/// publication parent that is a link fails the publisher's own parent check.
+/// Both refuse in the plan, before the receipt, and the same entry resumes
+/// once the link is gone.
+#[test]
+fn an_occupied_or_linked_destination_is_refused_before_the_receipt() {
+    let scratch = Scratch::new("occupancy");
+    // A dangling link at the mirror's name.
+    let (root, proof) = interrupted_store(&scratch, "dangling");
+    let (mirror, bytes) = stage_league_snapshot(&root, 0);
+    let gone = scratch.join("gone");
+    fs::create_dir(&gone).unwrap();
+    link_directory(&mirror, &gone);
+    fs::remove_dir(&gone).unwrap();
+    refused(&root, with_proof(l3(&root, 2), &proof));
+    assert!(root.join("pending/update-0001/partial").is_dir());
+    assert!(!root.join("resumes").exists());
+    unlink_directory(&mirror);
+    drop(
+        TrainingDriver::open(with_proof(l3(&root, 2), &proof), rows(), 1234)
+            .expect("the same entry resumes once the link is removed"),
+    );
+    assert_eq!(fs::read(&mirror).unwrap(), bytes);
+
+    // league/ itself is a link to a real directory.
+    let (root, proof) = interrupted_store(&scratch, "linked-parent");
+    stage_league_snapshot(&root, 0);
+    let league = root.join("league");
+    let real = root.join("league-real");
+    fs::rename(&league, &real).unwrap();
+    link_directory(&league, &real);
+    refused(&root, with_proof(l3(&root, 2), &proof));
+    assert!(root.join("pending/update-0001/partial").is_dir());
+    assert!(!root.join("resumes").exists());
+    unlink_directory(&league);
+    fs::rename(&real, &league).unwrap();
+    drop(
+        TrainingDriver::open(with_proof(l3(&root, 2), &proof), rows(), 1234)
+            .expect("the same entry resumes once league/ is a directory again"),
+    );
+}
+
+/// Round 3 finding 2: a new ledger name is resolved against the records on
+/// disk and the planned copies. With only `stop-0001.json` in the ledger, for
+/// another stop, D8's roll-forward of a committed stop (residual 1) takes the
+/// free `stop-0002.json` and refuses as before, instead of refusing on the
+/// occupied name after the batch was renamed.
+#[test]
+fn a_new_stop_never_targets_an_occupied_ledger_name() {
+    let scratch = Scratch::new("ledger-gap");
+    let root = scratch.join("b1");
+    let d8 = |root: &Path| config(root, 2, HostLossPolicy::AbandonTouchedBatch);
+    drop(publish(d8(&root), &natural(), 2));
+    let batch = root.join("pending/update-0001");
+    fs::create_dir_all(root.join("pending")).unwrap();
+    fs::rename(root.join("updates/update-0001"), &batch).unwrap();
+    let stop = json_bytes(&tripwire_stop(1)).unwrap();
+    commit_file(&batch, "stop.json", &stop);
+    fs::write(root.join(MARKER), b"null\n").unwrap();
+    fs::create_dir_all(root.join("stops")).unwrap();
+    let other = json_bytes(&tripwire_stop(7)).unwrap();
+    fs::write(root.join("stops/stop-0001.json"), &other).unwrap();
+    assert_eq!(
+        TrainingDriver::open(d8(&root), rows(), 1234).err(),
+        Some(TrainingDriverError::StoppedWithoutResolution)
+    );
+    assert_eq!(fs::read(root.join("stops/stop-0001.json")).unwrap(), other);
+    assert_eq!(fs::read(root.join("stops/stop-0002.json")).unwrap(), stop);
+    assert!(root.join("updates/update-0001/stop.json").is_file());
+}
+
+/// Round 3 finding 3: durable receipts are validated under the lock on every
+/// branch. After a resume and a clean close, a truncated receipt refuses a
+/// clean open, and an unneeded proof, before any repair or marker write.
+#[test]
+fn receipts_are_validated_on_every_open_branch() {
+    let scratch = Scratch::new("receipt-branches");
+    let (root, proof) = interrupted_store(&scratch, "b1");
+    drop(publish(with_proof(l3(&root, 2), &proof), &natural(), 2));
+    assert!(
+        !root.join(MARKER).exists(),
+        "a clean close removes the marker"
+    );
+    let receipt = root.join(format!("resumes/entry-{:020}.json", proof.entry_seq));
+    let bytes = fs::read(&receipt).unwrap();
+    fs::write(&receipt, &bytes[..bytes.len() / 2]).unwrap();
+    let error = refused(&root, l3(&root, 2));
+    assert!(
+        matches!(error, TrainingDriverError::Damaged(_)),
+        "{error:?}"
+    );
+    let error = refused(&root, with_proof(l3(&root, 2), &proof));
+    assert!(
+        matches!(error, TrainingDriverError::Damaged(_)),
+        "{error:?}"
+    );
+}
+
+/// Round 3 finding 4: a read-only open never writes. A completed gated
+/// builder whose gate-pin.json is missing is refused when opened as a pick
+/// phase's predecessor, instead of having the file published.
+#[test]
+fn a_read_only_open_never_writes() {
+    let scratch = Scratch::new("read-only");
+    let root = scratch.join("b1");
+    let gated = |root: &Path| {
+        let mut config = config(root, 1, HostLossPolicy::AbandonTouchedBatch);
+        config.pilot.switch = Some(PilotSwitch {
+            update: 0,
+            gate: Some(pin()),
+        });
+        config
+    };
+    drop(publish(gated(&root), &natural(), 1));
+    fs::remove_file(root.join("gate-pin.json")).unwrap();
+    let mut read_only = gated(&root);
+    read_only.open_intent = OpenIntent::ReadCompletedBuilder;
+    let error = refused(&root, read_only);
+    assert!(
+        matches!(error, TrainingDriverError::Damaged(_)),
+        "{error:?}"
+    );
+    assert!(!root.join("gate-pin.json").exists());
+}
+
+/// Round 3 finding 5: pod diagnostics are optional. With the diagnostics
+/// directory of the batch blocked by a file, a v3 batch whose first attempt
+/// panicked still publishes, its hashed records still reduced.
+#[test]
+fn a_failed_pod_diagnostic_never_changes_the_batch_outcome() {
+    let scratch = Scratch::new("optional-diagnostics");
+    let root = scratch.join("b1");
+    let local = scratch.0.file_name().unwrap().to_str().unwrap().to_owned();
+    let message = format!("failed to read {}", scratch.join("secret").display());
+    let mut driver = TrainingDriver::open(
+        v3(config(&root, 1, HostLossPolicy::AbandonTouchedBatch)),
+        rows(),
+        1234,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("diagnostics")).unwrap();
+    fs::write(root.join("diagnostics/update-0000"), b"blocks the sidecar").unwrap();
+    let pilot = Provider(Arc::new(HaltOnce(
+        AtomicBool::new(false),
+        GameEnd::Panic { message },
+    )));
+    assert_eq!(
+        driver.run_next_update(&pool(), &pilot),
+        Ok(RunOutcome::Published { update: 0 })
+    );
+    drop(driver);
+    assert!(!root.join("stops").exists());
+    assert!(files_containing(&root.join("updates"), &local).is_empty());
+}
+
+/// A `stop-<not UTF-8>.json` name: invalid UTF-8 on Unix, an unpaired
+/// surrogate on Windows.
+fn non_utf8_stop_name() -> std::ffi::OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(b"stop-\xff.json").to_owned()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let mut wide: Vec<u16> = "stop-".encode_utf16().collect();
+        wide.push(0xD800);
+        wide.extend(".json".encode_utf16());
+        std::ffi::OsString::from_wide(&wide)
+    }
+}
+
+/// Round 3 finding 6: in v3 a stop record's name must be exactly the
+/// writer's, so `stop-00000.json` is damage; a D8 ledger keeps its earlier
+/// listing exactly, skipping a name that is not UTF-8 instead of rebuilding a
+/// path from it, so an otherwise good reopen still opens.
+#[test]
+fn stop_names_round_trip_in_v3_and_d8_keeps_its_listing() {
+    let scratch = Scratch::new("stop-names");
+    let root = scratch.join("v3");
+    let make = || v3(config(&root, 1, HostLossPolicy::AbandonTouchedBatch));
+    let mut driver = TrainingDriver::open(make(), rows(), 1234).unwrap();
+    fs::create_dir(root.join("watchdog")).unwrap();
+    fs::write(root.join("watchdog/update-0000.json"), b"conflicting").unwrap();
+    driver
+        .run_next_update(&pool(), &Provider(Arc::new(WatchdogOnce::default())))
+        .unwrap_err();
+    drop(driver);
+    let record = fs::read(root.join("stops/stop-0000.json")).unwrap();
+    fs::write(root.join("stops/stop-00000.json"), &record).unwrap();
+    let error = refused(&root, make());
+    assert!(
+        matches!(error, TrainingDriverError::Damaged(_)),
+        "{error:?}"
+    );
+
+    let root = scratch.join("d8");
+    drop(publish(
+        config(&root, 2, HostLossPolicy::AbandonTouchedBatch),
+        &natural(),
+        1,
+    ));
+    fs::create_dir(root.join("stops")).unwrap();
+    let stray = root.join("stops").join(non_utf8_stop_name());
+    fs::write(&stray, b"{}").unwrap();
+    assert!(stop_paths(&root).unwrap().is_empty());
+    drop(
+        TrainingDriver::open(
+            config(&root, 2, HostLossPolicy::AbandonTouchedBatch),
+            rows(),
+            1234,
+        )
+        .expect("D8 skips a name that is not UTF-8, as before"),
+    );
+    assert!(stray.exists());
+}
+
+/// Round 3 finding 7: a stored head checkpoint whose own state digest is
+/// wrong (its commit pins the changed bytes) is store damage, as round 1's
+/// plan reported it, refused before the receipt.
+#[test]
+fn a_stored_checkpoint_that_fails_validation_is_damage() {
+    let scratch = Scratch::new("checkpoint-damage");
+    let (root, proof) = interrupted_store(&scratch, "b1");
+    let update = root.join("updates/update-0000");
+    let mut checkpoint: Value =
+        serde_json::from_slice(&fs::read(update.join("checkpoint.json")).unwrap()).unwrap();
+    checkpoint["state_sha256"] = Value::from("00".repeat(32));
+    let mut bytes = serde_json::to_vec_pretty(&checkpoint).unwrap();
+    bytes.push(b'\n');
+    commit_file(&update, "checkpoint.json", &bytes);
+    let error = refused(&root, with_proof(l3(&root, 2), &proof));
+    assert!(
+        matches!(&error, TrainingDriverError::Damaged(message) if message.contains("state digest")),
+        "{error:?}"
+    );
+}
+
+/// Round 3 (PR CI at 0470504cc): main's refusal order. As in the eternal
+/// kill-recovery test, a published update's committed stop is rewritten with
+/// extra whitespace and its ledger copy torn, and the run is reopened with a
+/// plan that differs from the saved one. D8 rolls the stop forward (the
+/// ledger copy restored byte for byte) and refuses on the stop before the
+/// run-pin, plan and tripwire-mode comparison; L3 refuses on the stop,
+/// read-only, also before that comparison.
+#[test]
+fn a_stopped_run_refuses_on_its_stop_before_the_plan_comparison() {
+    for policy in [
+        HostLossPolicy::AbandonTouchedBatch,
+        HostLossPolicy::ReplayInterruptedBatch,
+    ] {
+        let scratch = Scratch::new("stop-order");
+        let root = scratch.join("b1");
+        drop(publish(config(&root, 2, policy), &natural(), 2));
+        let mut stop = json_bytes(&tripwire_stop(1)).unwrap();
+        stop.extend_from_slice(b"  \n");
+        commit_file(&root.join("updates/update-0001"), "stop.json", &stop);
+        fs::create_dir_all(root.join("stops")).unwrap();
+        fs::write(root.join("stops/stop-0000.json"), b"{").unwrap();
+        // A plan that differs from the saved one: three updates, not two.
+        let changed = config(&root, 3, policy);
+        assert_eq!(
+            TrainingDriver::open(changed, rows(), 1234).err(),
+            Some(TrainingDriverError::StoppedWithoutResolution),
+            "{policy:?}"
+        );
+        let ledger = fs::read(root.join("stops/stop-0000.json")).unwrap();
+        if policy == HostLossPolicy::AbandonTouchedBatch {
+            assert_eq!(ledger, stop);
+        } else {
+            assert_eq!(ledger, b"{");
+        }
+    }
+}
+
+// ---- Round 4 (review of ddf84df52) ----
+
+/// Round 4 item 5: durable receipts are validated in sorted name order, so
+/// the first error is the same on every filesystem. `_stray` sorts before
+/// `a-stray` by name; NTFS lists `a-stray` first (it orders names by their
+/// upper case, and `A` sorts before `_`), and so does a directory listed in
+/// creation order.
+#[test]
+fn receipts_are_validated_in_sorted_name_order() {
+    let scratch = Scratch::new("receipt-order");
+    let root = scratch.join("b1");
+    let d8 = |root: &Path| config(root, 1, HostLossPolicy::AbandonTouchedBatch);
+    drop(publish(d8(&root), &natural(), 1));
+    fs::create_dir(root.join("resumes")).unwrap();
+    for name in ["a-stray", "_stray"] {
+        fs::write(root.join("resumes").join(name), b"{}").unwrap();
+    }
+    assert_eq!(
+        refused(&root, d8(&root)),
+        damaged("resumes/ holds an unexpected entry: _stray")
+    );
+}
+
+/// Round 4 item 4: on `open_from_initial_checkpoint`, a stored initial
+/// checkpoint whose own state digest is wrong is store damage, like every
+/// other stored checkpoint, and nothing is written.
+#[test]
+fn a_stored_initial_checkpoint_that_fails_validation_is_damage() {
+    let scratch = Scratch::new("initial-damage");
+    let d8 = |root: &Path| config(root, 1, HostLossPolicy::AbandonTouchedBatch);
+    let reference = scratch.join("reference");
+    drop(TrainingDriver::open(d8(&reference), rows(), 1234).unwrap());
+    let source: Checkpoint = read_json(&reference.join("initial/checkpoint.json")).unwrap();
+    let root = scratch.join("b1");
+    let open = || {
+        TrainingDriver::open_from_initial_checkpoint(
+            d8(&root),
+            rows(),
+            &source,
+            &source.state_sha256,
+        )
+    };
+    drop(open().unwrap());
+    let path = root.join("initial/checkpoint.json");
+    let mut stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    stored["state_sha256"] = Value::from("00".repeat(32));
+    let mut bytes = serde_json::to_vec_pretty(&stored).unwrap();
+    bytes.push(b'\n');
+    fs::write(&path, bytes).unwrap();
+    let before = tree(&root);
+    let error = open().err().expect("the open is refused");
+    assert!(
+        matches!(&error, TrainingDriverError::Damaged(message) if message.contains("state digest")),
+        "{error:?}"
+    );
+    assert_eq!(tree(&root), before);
+}
+
+/// Round 4 item 3: two D8 spellings of one batch (`update-0001` and
+/// `update-1`) stage the same committed stop, and the ledger holds a torn
+/// record. The first copy repairs the torn record; the second resolves to
+/// that planned repair by batch and stop kind, so the ledger keeps one record
+/// for the stop instead of gaining a duplicate.
+#[test]
+fn ledger_lookups_see_every_planned_ledger_write() {
+    let scratch = Scratch::new("ledger-resolution");
+    let root = scratch.join("b1");
+    let d8 = |root: &Path| config(root, 2, HostLossPolicy::AbandonTouchedBatch);
+    drop(publish(d8(&root), &natural(), 2));
+    let batch = root.join("pending/update-0001");
+    fs::create_dir_all(root.join("pending")).unwrap();
+    fs::rename(root.join("updates/update-0001"), &batch).unwrap();
+    let stop = json_bytes(&tripwire_stop(1)).unwrap();
+    commit_file(&batch, "stop.json", &stop);
+    copy_tree(&batch, &root.join("pending/update-1"));
+    fs::write(root.join(MARKER), b"null\n").unwrap();
+    fs::create_dir_all(root.join("stops")).unwrap();
+    fs::write(root.join("stops/stop-0000.json"), b"{").unwrap();
+    assert_eq!(
+        TrainingDriver::open(d8(&root), rows(), 1234).err(),
+        Some(TrainingDriverError::StoppedWithoutResolution)
+    );
+    let ledger: Vec<_> = fs::read_dir(root.join("stops"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(ledger, ["stop-0000.json"]);
+    assert_eq!(fs::read(root.join("stops/stop-0000.json")).unwrap(), stop);
+}
+
+/// A directory link at `link` whose target no longer exists.
+fn dangling_link(scratch: &Scratch, link: &Path, name: &str) {
+    let target = scratch.join(name);
+    fs::create_dir(&target).unwrap();
+    link_directory(link, &target);
+    fs::remove_dir(&target).unwrap();
+}
+
+/// The error names the link `name` (under the run root) as damage.
+fn assert_link(error: &TrainingDriverError, name: &str) {
+    assert!(
+        matches!(error, TrainingDriverError::Damaged(message)
+            if message.replace('\\', "/").ends_with(&format!("holds a link: {name}"))),
+        "{error:?}"
+    );
+}
+
+/// Round 4 item 1: a store holds no links, at any level. Each link is
+/// refused as damage, named, before any receipt, discard, rename or other
+/// write, and the same open succeeds once the link is gone: a dangling
+/// marker beside an interrupted batch (finding 2), a dangling link at a
+/// committed pending batch's rename destination (finding 3), a dangling
+/// pilot_path/ (finding 4), and a link inside a published batch on a clean
+/// reopen. A pilot_path/ that is a file, not a link, is refused by the
+/// plan's parent check, also before the receipt.
+#[test]
+fn a_link_anywhere_in_a_store_is_damage() {
+    let scratch = Scratch::new("links");
+
+    // Finding 2: the marker is a dangling link.
+    let (root, proof) = interrupted_store(&scratch, "marker");
+    let marker = root.join(MARKER);
+    fs::remove_file(&marker).unwrap();
+    dangling_link(&scratch, &marker, "marker-target");
+    assert_link(&refused(&root, with_proof(l3(&root, 2), &proof)), MARKER);
+    assert!(!root.join("resumes").exists());
+    unlink_directory(&marker);
+    fs::write(&marker, b"null\n").unwrap();
+    drop(
+        TrainingDriver::open(with_proof(l3(&root, 2), &proof), rows(), 1234)
+            .expect("the same entry resumes once the link is gone"),
+    );
+
+    // Finding 3: a committed pending batch's destination is a dangling link.
+    let root = scratch.join("destination");
+    drop(publish(l3(&root, 2), &natural(), 2));
+    fs::create_dir_all(root.join("pending")).unwrap();
+    let destination = root.join("updates/update-0001");
+    fs::rename(&destination, root.join("pending/update-0001")).unwrap();
+    fs::write(root.join(MARKER), b"null\n").unwrap();
+    let mut records = Records::new(&scratch.join("destination-records"));
+    let seq = records.append(2);
+    let proof = records.proof(seq);
+    dangling_link(&scratch, &destination, "destination-target");
+    assert_link(
+        &refused(&root, with_proof(l3(&root, 2), &proof)),
+        "updates/update-0001",
+    );
+    assert!(!root.join("resumes").exists());
+    unlink_directory(&destination);
+    drop(
+        TrainingDriver::open(with_proof(l3(&root, 2), &proof), rows(), 1234)
+            .expect("the same entry resumes once the link is gone"),
+    );
+    assert!(destination.join("commit.json").is_file());
+
+    // Finding 4: pilot_path/ is a dangling link, or a file, in a sampled run.
+    let sampled = |root: &Path| {
+        let mut config = l3(root, 2);
+        config.pilot_sample_denom = 16;
+        config
+    };
+    let reference = scratch.join("sampled");
+    drop(publish(
+        sampled(&reference),
+        &Provider(Arc::new(Sampled)),
+        1,
+    ));
+    let mut records = Records::new(&scratch.join("sampled-records"));
+    let seq = records.append(1);
+    let proof = records.proof(seq);
+    for linked in [true, false] {
+        let root = scratch.join(if linked { "pilot-link" } else { "pilot-file" });
+        copy_tree(&reference, &root);
+        interrupt(&root, 1);
+        let mirrors = root.join("pilot_path");
+        fs::remove_dir_all(&mirrors).unwrap();
+        if linked {
+            dangling_link(&scratch, &mirrors, "pilot-target");
+            assert_link(
+                &refused(&root, with_proof(sampled(&root), &proof)),
+                "pilot_path",
+            );
+            unlink_directory(&mirrors);
+        } else {
+            fs::write(&mirrors, b"not a directory").unwrap();
+            refused(&root, with_proof(sampled(&root), &proof));
+            fs::remove_file(&mirrors).unwrap();
+        }
+        assert!(root.join("pending/update-0001/partial").is_dir());
+        assert!(!root.join("resumes").exists());
+        drop(
+            TrainingDriver::open(with_proof(sampled(&root), &proof), rows(), 1234)
+                .expect("the same entry resumes once pilot_path/ is gone"),
+        );
+        assert!(mirrors.join("update-0000.json").is_file());
+    }
+
+    // A link inside a published batch, on a clean reopen.
+    let root = scratch.join("nested");
+    let d8 = |root: &Path| config(root, 1, HostLossPolicy::AbandonTouchedBatch);
+    drop(publish(d8(&root), &natural(), 1));
+    let target = scratch.join("nested-target");
+    fs::create_dir(&target).unwrap();
+    let nested = root.join("updates/update-0000/extra");
+    link_directory(&nested, &target);
+    assert_link(&refused(&root, d8(&root)), "updates/update-0000/extra");
+    unlink_directory(&nested);
+    drop(TrainingDriver::open(d8(&root), rows(), 1234).expect("reopens once the link is gone"));
+}
+
+/// A pick-phase run `test/k1` of `updates` updates under `policy`.
+fn pick_config(root: &Path, updates: u64, policy: HostLossPolicy) -> RunConfig {
+    let mut config = config(root, updates, policy);
+    config.run = "k1".to_owned();
+    config.segment = Segment::PickPhase;
+    config.train_sets = Segment::PickPhase.train_sets();
+    config
+}
+
+/// Round 4 item 2 (finding 1): a prepared pick phase classifies its stop
+/// first. Its last update's committed stop is rewritten with extra
+/// whitespace and its ledger copy torn, and `open_existing_pick_phase`
+/// reopens it with a changed update range. D8 rolls the stop forward (the
+/// ledger copy restored byte for byte) and refuses on it; L3 refuses on it
+/// read-only. Neither reaches the boundary journal's plan comparison.
+#[test]
+fn a_stopped_pick_phase_refuses_on_its_stop_before_the_plan_comparison() {
+    for policy in [
+        HostLossPolicy::AbandonTouchedBatch,
+        HostLossPolicy::ReplayInterruptedBatch,
+    ] {
+        let scratch = Scratch::new("pick-stop");
+        let builder = publish(config(&scratch.join("b1"), 1, policy), &natural(), 1);
+        let root = scratch.join("k1");
+        let mut picks =
+            TrainingDriver::start_pick_phase(&builder, pick_config(&root, 2, policy)).unwrap();
+        for update in 0..2 {
+            assert_eq!(
+                picks.run_next_update(&pool(), &natural()),
+                Ok(RunOutcome::Published { update })
+            );
+        }
+        drop(picks);
+        drop(builder);
+        let mut stop = json_bytes(&tripwire_stop(1)).unwrap();
+        stop.extend_from_slice(b"  \n");
+        commit_file(&root.join("updates/update-0001"), "stop.json", &stop);
+        fs::create_dir_all(root.join("stops")).unwrap();
+        fs::write(root.join("stops/stop-0000.json"), b"{").unwrap();
+        // A plan that differs from the staged one: three updates, not two.
+        assert_eq!(
+            TrainingDriver::open_existing_pick_phase(pick_config(&root, 3, policy), rows()).err(),
+            Some(TrainingDriverError::StoppedWithoutResolution),
+            "{policy:?}"
+        );
+        let ledger = fs::read(root.join("stops/stop-0000.json")).unwrap();
+        if policy == HostLossPolicy::AbandonTouchedBatch {
+            assert_eq!(ledger, stop);
+        } else {
+            assert_eq!(ledger, b"{");
+        }
+    }
+}
+
+/// Round 4 item 2 (finding 5): a stop refuses before any repair it does not
+/// need. A clean D8 store with a ledger-only stop and a missing league mirror
+/// is refused with no write. With a committed stop outstanding in pending
+/// batch 1 instead, D8 finishes batch 1's publication only (its rename and
+/// its ledger copy) and refuses, and batch 0's missing mirror stays missing.
+/// A committed pending batch whose stop is in the ledger (main's I/O stop
+/// during publication) still has its publication finished before the
+/// refusal, as on main.
+#[test]
+fn a_stop_refuses_before_any_unrelated_repair() {
+    let scratch = Scratch::new("stop-first");
+    let d8 = |root: &Path| config(root, 2, HostLossPolicy::AbandonTouchedBatch);
+    let stage_pending = |root: &Path| {
+        let batch = root.join("pending/update-0001");
+        fs::create_dir_all(root.join("pending")).unwrap();
+        fs::rename(root.join("updates/update-0001"), &batch).unwrap();
+        batch
+    };
+
+    // Ledger-only: nothing is outstanding.
+    let root = scratch.join("ledger-only");
+    drop(publish(d8(&root), &natural(), 2));
+    let (mirror, _) = stage_league_snapshot(&root, 0);
+    assert!(!mirror.exists());
+    fs::create_dir_all(root.join("stops")).unwrap();
+    let ledgered = json_bytes(&tripwire_stop(2)).unwrap();
+    fs::write(root.join("stops/stop-0000.json"), &ledgered).unwrap();
+    assert_eq!(
+        refused(&root, d8(&root)),
+        TrainingDriverError::StoppedWithoutResolution
+    );
+    assert!(!mirror.exists());
+
+    // A committed stop outstanding in pending batch 1.
+    let root = scratch.join("outstanding");
+    drop(publish(d8(&root), &natural(), 2));
+    let (mirror, _) = stage_league_snapshot(&root, 0);
+    let batch = stage_pending(&root);
+    let stop = json_bytes(&tripwire_stop(1)).unwrap();
+    commit_file(&batch, "stop.json", &stop);
+    fs::write(root.join(MARKER), b"null\n").unwrap();
+    assert_eq!(
+        TrainingDriver::open(d8(&root), rows(), 1234).err(),
+        Some(TrainingDriverError::StoppedWithoutResolution)
+    );
+    assert!(!batch.exists());
+    assert!(root.join("updates/update-0001/stop.json").is_file());
+    assert_eq!(fs::read(root.join("stops/stop-0000.json")).unwrap(), stop);
+    assert!(!mirror.exists(), "batch 0's mirror is no part of batch 1");
+
+    // A committed pending batch whose publication logged its stop.
+    let root = scratch.join("ledgered");
+    drop(publish(d8(&root), &natural(), 2));
+    let batch = stage_pending(&root);
+    let mut io_stop = tripwire_stop(1);
+    io_stop.kind = "io_error".to_owned();
+    io_stop.firing = None;
+    fs::create_dir_all(root.join("stops")).unwrap();
+    fs::write(
+        root.join("stops/stop-0000.json"),
+        json_bytes(&io_stop).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        TrainingDriver::open(d8(&root), rows(), 1234).err(),
+        Some(TrainingDriverError::StoppedWithoutResolution)
+    );
+    assert!(!batch.exists());
+    assert!(root.join("updates/update-0001/commit.json").is_file());
+}
+
+// ---- Round 5 (review of 66b841807) ----
+
+/// Round 5 item 1: D8 never deletes an intact stopped batch. A valid pending
+/// copy of batch 1 pins a stop, and the published copy has the same commit
+/// but has lost its stop.json. Dropping the pending copy would lose the only
+/// intact one, so both copies are kept and the open is refused as damage,
+/// with nothing written.
+#[test]
+fn a_damaged_published_copy_never_replaces_its_pending_copy() {
+    let scratch = Scratch::new("intact-stop");
+    let root = scratch.join("b1");
+    let d8 = |root: &Path| config(root, 2, HostLossPolicy::AbandonTouchedBatch);
+    drop(publish(d8(&root), &natural(), 2));
+    let published = root.join("updates/update-0001");
+    commit_file(
+        &published,
+        "stop.json",
+        &json_bytes(&tripwire_stop(1)).unwrap(),
+    );
+    let pending = root.join("pending/update-0001");
+    copy_tree(&published, &pending);
+    fs::remove_file(published.join("stop.json")).unwrap();
+    fs::write(root.join(MARKER), b"null\n").unwrap();
+    let error = refused(&root, d8(&root));
+    assert!(
+        matches!(&error, TrainingDriverError::Damaged(message) if message.contains("batch 1")),
+        "{error:?}"
+    );
+    assert!(pending.join("stop.json").is_file());
+}
+
+/// Round 5 item 3: two published D8 spellings of batch 1 (`update-0001` and
+/// `update-1`) commit stops of the same kind with different bytes, and the
+/// ledger holds the first. The open is refused as damage before any repair:
+/// the ledger record is not replaced, and both copies are kept.
+#[test]
+fn conflicting_committed_stop_copies_are_damage() {
+    let scratch = Scratch::new("stop-aliases");
+    let root = scratch.join("b1");
+    let d8 = |root: &Path| config(root, 2, HostLossPolicy::AbandonTouchedBatch);
+    drop(publish(d8(&root), &natural(), 2));
+    let first = json_bytes(&tripwire_stop(1)).unwrap();
+    let mut second = first.clone();
+    second.extend_from_slice(b"  ");
+    let spelling = root.join("updates/update-0001");
+    commit_file(&spelling, "stop.json", &first);
+    let alias = root.join("updates/update-1");
+    copy_tree(&spelling, &alias);
+    commit_file(&alias, "stop.json", &second);
+    fs::create_dir_all(root.join("stops")).unwrap();
+    fs::write(root.join("stops/stop-0000.json"), &first).unwrap();
+    let error = refused(&root, d8(&root));
+    assert!(
+        matches!(&error, TrainingDriverError::Damaged(message) if message.contains("different")),
+        "{error:?}"
+    );
+}
+
+/// Round 5 item 2: no link is followed before the inventory.
+/// - A run root that is a link is refused, and no lock is created through it.
+/// - A runner.lock that is a dangling link is damage, and nothing is created
+///   at its target.
+/// - A prepared pick phase's journal that is a dangling link is damage, not
+///   a read error; a missing journal is still refused as before, and the
+///   journal is read under the lock once it is back.
+/// - A completed builder's run.json that is a dangling link is damage to its
+///   read-only preflight.
+#[test]
+fn no_link_is_followed_before_the_inventory() {
+    let scratch = Scratch::new("bootstrap-links");
+    let d8 = |root: &Path, updates: u64| config(root, updates, HostLossPolicy::AbandonTouchedBatch);
+
+    // A linked run root.
+    let real = scratch.join("real");
+    fs::create_dir(&real).unwrap();
+    let root = scratch.join("linked");
+    link_directory(&root, &real);
+    let error = TrainingDriver::open(d8(&root, 1), rows(), 1234)
+        .err()
+        .expect("a linked run root is refused");
+    assert_eq!(error, damaged("the run root is a link"));
+    assert!(
+        fs::read_dir(&real).unwrap().next().is_none(),
+        "nothing is created through the link"
+    );
+    unlink_directory(&root);
+
+    // runner.lock is a dangling link.
+    let root = scratch.join("lock");
+    drop(publish(d8(&root, 1), &natural(), 1));
+    let lock = root.join("runner.lock");
+    fs::remove_file(&lock).unwrap();
+    let target = scratch.join("lock-target");
+    fs::create_dir(&target).unwrap();
+    link_directory(&lock, &target);
+    fs::remove_dir(&target).unwrap();
+    assert_link(&refused(&root, d8(&root, 1)), "runner.lock");
+    assert!(!target.exists(), "nothing is created at the link's target");
+
+    // A prepared pick phase's journal is a dangling link, then missing.
+    let builder = publish(d8(&scratch.join("b1"), 1), &natural(), 1);
+    let pick = scratch.join("k1");
+    let prepare = || pick_config(&pick, 1, HostLossPolicy::AbandonTouchedBatch);
+    drop(TrainingDriver::start_pick_phase(&builder, prepare()).unwrap());
+    drop(builder);
+    let journal = pick.join("pick-boundary.json");
+    let staged = fs::read(&journal).unwrap();
+    fs::remove_file(&journal).unwrap();
+    dangling_link(&scratch, &journal, "journal-target");
+    let before = tree(&pick);
+    let error = TrainingDriver::open_existing_pick_phase(prepare(), rows())
+        .err()
+        .expect("a linked journal is refused");
+    assert_link(&error, "pick-boundary.json");
+    assert_eq!(tree(&pick), before);
+    unlink_directory(&journal);
+    let error = TrainingDriver::open_existing_pick_phase(prepare(), rows())
+        .err()
+        .expect("a missing journal is refused");
+    assert!(matches!(error, TrainingDriverError::Io(_)), "{error:?}");
+    fs::write(&journal, staged).unwrap();
+    drop(
+        TrainingDriver::open_existing_pick_phase(prepare(), rows())
+            .expect("the prepared pick phase reopens with its journal"),
+    );
+
+    // A completed builder's run.json is a dangling link.
+    let root = scratch.join("b2");
+    drop(publish(d8(&root, 1), &natural(), 1));
+    let run = root.join("run.json");
+    fs::remove_file(&run).unwrap();
+    dangling_link(&scratch, &run, "run-target");
+    let mut read_only = d8(&root, 1);
+    read_only.open_intent = OpenIntent::ReadCompletedBuilder;
+    assert_link(&refused(&root, read_only), "run.json");
+}
+
+/// Round 5 item 4: staging debris never fails a publication after the
+/// receipt is durable. A resume finds no marker beside its interrupted
+/// batch, and marker staging debris holds this process's staging names for
+/// the next 4,096 sequence numbers (as debris left under a reused process id
+/// would). The publisher skips each taken name, so the resume succeeds and
+/// the debris is left as it was.
+#[test]
+fn staging_debris_never_fails_a_publication() {
+    let scratch = Scratch::new("stage-debris");
+    let (root, proof) = interrupted_store(&scratch, "b1");
+    fs::remove_file(root.join(MARKER)).unwrap();
+    let pid = std::process::id();
+    let next = TEMP_FILE_SEQ.load(Ordering::Relaxed);
+    let debris: Vec<PathBuf> = (next..next + 4096)
+        .map(|seq| root.join(format!(".{MARKER}.tmp-{pid}-{seq}")))
+        .collect();
+    for path in &debris {
+        fs::write(path, b"debris").unwrap();
+    }
+    let mut resumed = TrainingDriver::open(with_proof(l3(&root, 2), &proof), rows(), 1234)
+        .expect("a taken staging name is skipped, not fatal");
+    assert_eq!(
+        resumed.run_next_update(&pool(), &natural()),
+        Ok(RunOutcome::Published { update: 1 })
+    );
+    drop(resumed);
+    assert!(debris
+        .iter()
+        .all(|path| fs::read(path).unwrap() == b"debris"));
+}
+
+// ---- Round 6 (review of 2081d5d3c) ----
+
+/// Round 6 item 2: a linked run root is refused however it is spelled. With
+/// a trailing separator or a terminal `.` the link check still sees the root
+/// entry itself (on Linux such a lookup used to resolve the link and let the
+/// lock be created inside its target), and nothing is created through it.
+#[test]
+fn a_linked_run_root_is_refused_however_it_is_spelled() {
+    let scratch = Scratch::new("root-spelling");
+    let real = scratch.join("real");
+    fs::create_dir(&real).unwrap();
+    let link = scratch.join("linked");
+    link_directory(&link, &real);
+    for spelled in [link.join(""), link.join(".")] {
+        let error = TrainingDriver::open(
+            config(&spelled, 1, HostLossPolicy::AbandonTouchedBatch),
+            rows(),
+            1234,
+        )
+        .err()
+        .expect("a linked run root is refused");
+        assert_eq!(
+            error,
+            damaged("the run root is a link"),
+            "{}",
+            spelled.display()
+        );
+        assert!(
+            fs::read_dir(&real).unwrap().next().is_none(),
+            "nothing is created through {}",
+            spelled.display()
+        );
+    }
+    unlink_directory(&link);
+}
+
+/// Round 6 item 3: in the stop scan and in duplicate validation, a missing
+/// required file or invalid stored content is damage, not an I/O or
+/// configuration error, and the open writes nothing. Three D8 stores:
+/// - a published stop that does not parse (its commit pins those bytes);
+/// - a valid pending stop beside a published copy of the same batch whose
+///   commit.json is gone (the stop scan reads it);
+/// - the same, with the published copy's stop.json gone too (duplicate
+///   validation reads it).
+#[test]
+fn stored_damage_in_the_stop_scan_is_damage() {
+    let scratch = Scratch::new("stop-damage");
+    let d8 = |root: &Path| config(root, 2, HostLossPolicy::AbandonTouchedBatch);
+    let stopped = |name: &str| {
+        let root = scratch.join(name);
+        drop(publish(d8(&root), &natural(), 2));
+        root
+    };
+
+    let root = stopped("malformed");
+    commit_file(&root.join("updates/update-0001"), "stop.json", b"{");
+    let error = refused(&root, d8(&root));
+    assert!(
+        matches!(error, TrainingDriverError::Damaged(_)),
+        "{error:?}"
+    );
+
+    for lost_stop in [false, true] {
+        let root = stopped(if lost_stop { "no-copy" } else { "no-manifest" });
+        let published = root.join("updates/update-0001");
+        commit_file(
+            &published,
+            "stop.json",
+            &json_bytes(&tripwire_stop(1)).unwrap(),
+        );
+        copy_tree(&published, &root.join("pending/update-0001"));
+        fs::remove_file(published.join("commit.json")).unwrap();
+        if lost_stop {
+            fs::remove_file(published.join("stop.json")).unwrap();
+        }
+        let error = refused(&root, d8(&root));
+        assert!(
+            matches!(error, TrainingDriverError::Damaged(_)),
+            "lost_stop={lost_stop}: {error:?}"
+        );
+        assert!(root.join("pending/update-0001/stop.json").is_file());
+    }
+}
+
+// ---- Round 7 (review of 03ee16219) ----
+
+/// Removes a directory when dropped, panicking or not.
+#[cfg(windows)]
+struct RemoveOnDrop(PathBuf);
+
+#[cfg(windows)]
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Round 7: a run root whose last component looks like a drive
+/// (`<scratch>\runs\N:<name>`, with N the scratch's own drive) keeps its own
+/// spelling. Rebuilding the root from its components used to turn it into
+/// the drive-relative `N:<name>`, so the lock, and then a whole fresh store,
+/// landed under that drive's current directory instead. Whatever the open
+/// makes of the supplied root, it never touches that other place.
+#[cfg(windows)]
+#[test]
+fn a_drive_like_root_component_never_redirects_the_store() {
+    static ID: AtomicUsize = AtomicUsize::new(0);
+    let scratch = Scratch::new("drive-component");
+    let Some(drive) = scratch
+        .0
+        .to_string_lossy()
+        .chars()
+        .next()
+        .filter(char::is_ascii_alphabetic)
+    else {
+        return;
+    };
+    let component = format!(
+        "{drive}:i1161-r7-{}-{}",
+        std::process::id(),
+        ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let elsewhere = std::path::absolute(&component).unwrap();
+    assert!(!elsewhere.exists(), "{}", elsewhere.display());
+    let _cleanup = RemoveOnDrop(elsewhere.clone());
+    // Spelled textually: joining `component` would itself replace the path.
+    let mut spelled = scratch.join("runs").into_os_string();
+    spelled.push("\\");
+    spelled.push(&component);
+    let root = PathBuf::from(spelled);
+    drop(TrainingDriver::open(
+        config(&root, 1, HostLossPolicy::AbandonTouchedBatch),
+        rows(),
+        1234,
+    ));
+    assert!(
+        !elsewhere.exists(),
+        "the store was redirected to {}",
+        elsewhere.display()
+    );
+}
+
+// ---- Round 8 (review of febd4fdbb) ----
+
+/// Round 8: Windows takes a verbatim root literally, so `\\?\<store>/.` is
+/// not the store `\\?\<store>`. The open refuses it as invalid before any
+/// I/O, instead of trimming it into the existing store, which is left
+/// exactly as it was.
+#[cfg(windows)]
+#[test]
+fn an_ambiguous_verbatim_root_is_refused_not_trimmed() {
+    let scratch = Scratch::new("verbatim-root");
+    let store = std::path::absolute(scratch.join("b1")).unwrap();
+    let d8 = |root: &Path| config(root, 1, HostLossPolicy::AbandonTouchedBatch);
+    drop(publish(d8(&store), &natural(), 1));
+    let mut spelled = std::ffi::OsString::from(r"\\?\");
+    spelled.push(store.as_os_str());
+    spelled.push("/.");
+    let error = refused(&store, d8(Path::new(&spelled)));
+    assert!(
+        matches!(&error, TrainingDriverError::Invalid(message) if message.contains("verbatim")),
+        "{error:?}"
+    );
+}
+
+// ---- Round 9 (review of e692bde00) ----
+
+/// Round 9: a device root is checked as text. In `\\.\<drive>:/<rest>`,
+/// Rust reads `\\.\<drive>:` as the prefix and the `/` as its root
+/// separator, and Windows normalises a device path, so this spelling names
+/// an existing store. The open refuses it as invalid before any I/O, and
+/// the store is left exactly as it was.
+#[cfg(windows)]
+#[test]
+fn a_device_root_with_a_slash_is_refused() {
+    let scratch = Scratch::new("device-root");
+    let store = std::path::absolute(scratch.join("b1")).unwrap();
+    let d8 = |root: &Path| config(root, 1, HostLossPolicy::AbandonTouchedBatch);
+    drop(publish(d8(&store), &natural(), 1));
+    let text = store.to_string_lossy().into_owned();
+    let Some((drive, rest)) = text.split_once(":\\") else {
+        return;
+    };
+    let spelled = format!(r"\\.\{drive}:/{rest}");
+    let error = refused(&store, d8(Path::new(&spelled)));
+    assert!(
+        matches!(&error, TrainingDriverError::Invalid(message) if message.contains("verbatim")),
+        "{spelled}: {error:?}"
+    );
 }
