@@ -1349,3 +1349,33 @@ fn a_read_only_open_never_writes() {
     );
     assert!(!root.join("gate-pin.json").exists());
 }
+
+/// Round 3 finding 5: pod diagnostics are optional. With the diagnostics
+/// directory of the batch blocked by a file, a v3 batch whose first attempt
+/// panicked still publishes, its hashed records still reduced.
+#[test]
+fn a_failed_pod_diagnostic_never_changes_the_batch_outcome() {
+    let scratch = Scratch::new("optional-diagnostics");
+    let root = scratch.join("b1");
+    let local = scratch.0.file_name().unwrap().to_str().unwrap().to_owned();
+    let message = format!("failed to read {}", scratch.join("secret").display());
+    let mut driver = TrainingDriver::open(
+        v3(config(&root, 1, HostLossPolicy::AbandonTouchedBatch)),
+        rows(),
+        1234,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("diagnostics")).unwrap();
+    fs::write(root.join("diagnostics/update-0000"), b"blocks the sidecar").unwrap();
+    let pilot = Provider(Arc::new(HaltOnce(
+        AtomicBool::new(false),
+        GameEnd::Panic { message },
+    )));
+    assert_eq!(
+        driver.run_next_update(&pool(), &pilot),
+        Ok(RunOutcome::Published { update: 0 })
+    );
+    drop(driver);
+    assert!(!root.join("stops").exists());
+    assert!(files_containing(&root.join("updates"), &local).is_empty());
+}

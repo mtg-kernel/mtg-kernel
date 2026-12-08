@@ -3109,7 +3109,8 @@ pub const ATTEMPT_DIAGNOSTICS_SCHEMA_V1: &str = "mtg-kernel-cube-training-attemp
 /// #1161 finding 5 (round 2): the unhashed sidecar of `pod`'s full attempt
 /// ends whose hashed form differs (v3 only), one canonical JSON line each:
 /// `diagnostics/update-NNNN/pod-NNNNNN.execution-E.jsonl`. Nothing is written
-/// when no end was reduced.
+/// when no end was reduced. It is optional: every caller ignores a failure, so
+/// it never decides a batch's outcome (round 3 finding 5).
 fn write_pod_diagnostics(
     root: &Path,
     update: u64,
@@ -4443,9 +4444,16 @@ impl TrainingDriver {
                     .join("pending")
                     .join(update_name(update))
                     .join("partial");
+                let v3 = self.config.pod_record_version.is_v3();
+                if v3 {
+                    // #1161 round 3 finding 5: the full ends the hashed row
+                    // reduces, first. Diagnostics only: a failed write never
+                    // changes the batch's outcome (as for a stopped pod).
+                    let _ =
+                        write_pod_diagnostics(&self.config.root, update, execution, &out.record);
+                }
                 create_directory_durably(&self.config.root, &pending)
                     .map_err(CollectFailure::Error)?;
-                let v3 = self.config.pod_record_version.is_v3();
                 let bytes = json_bytes(hashed_pod(&out.record, v3).as_ref())
                     .map_err(CollectFailure::Error)?;
                 write_synced(
@@ -4465,10 +4473,6 @@ impl TrainingDriver {
                         &out.timings,
                     )
                     .map_err(CollectFailure::Error)?;
-                    // #1161 finding 5: the full ends the hashed row reduced,
-                    // failing closed like the timing sidecar.
-                    write_pod_diagnostics(&self.config.root, update, execution, &out.record)
-                        .map_err(CollectFailure::Error)?;
                 }
                 if let (Some(agg), Some(pod_sample)) = (pilot_sample.as_mut(), &out.pilot_sample) {
                     agg.merge_from(pod_sample);
