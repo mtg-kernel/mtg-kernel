@@ -3110,9 +3110,14 @@ pub(crate) fn storm_copies(
                 .cloned()
         })
         .ok_or("Storm copies lost the targets of their cast")?;
+    let trigger = ctx
+        .stack_item_id
+        .filter(|id| *id != StackItemId::default() && *id != binding.producing_stack_item)
+        .ok_or("Storm resolution context changed from its bound trigger")?;
     // A crossing is latched in `state` by the copies' transaction (round 21).
     let copies = crate::engine::create_targeted_storm_copies_v1(
         state,
+        trigger,
         binding,
         &record.targets,
         &record.contracts,

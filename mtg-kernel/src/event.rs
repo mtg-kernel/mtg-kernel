@@ -2390,6 +2390,18 @@ pub enum CommittedEvent {
         copy: ObjectId,
         stack_item_id: StackItemId,
     },
+    /// A Storm trigger made its copies (702.40a): its own stack identity,
+    /// the `SpellCast` marker of the cast it is bound to
+    /// (`StormCopyBindingV1::spell_cast_event_index`), and the copies' stack
+    /// identities in creation order. Written once per Storm trigger, right
+    /// after the copies' `SpellCopyCreatedV1` records, so restore can tell
+    /// the batch a resolving trigger made and refuse a second trigger for a
+    /// cast whose batch was already made (#1151, review of PR #1165).
+    StormCopiesCreatedV1 {
+        trigger: StackItemId,
+        cast: u32,
+        copies: Vec<StackItemId>,
+    },
 }
 
 pub use crate::fixed_source_damage_v3::OutcomeV3 as FixedDamageOutcomeV3;

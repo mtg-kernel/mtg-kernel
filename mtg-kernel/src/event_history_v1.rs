@@ -389,11 +389,12 @@ pub enum EventKindV1 {
     SpellResolutionOptionalCostOfferedV1,
     SpellCopyCreatedV1,
     SpellCopyCeasedV1,
+    StormCopiesCreatedV1,
 }
 
 /// Number of `CommittedEvent` variants (and of `EventKindV1` values).
-pub const EVENT_KIND_COUNT_V1: usize = 346;
-const _: () = assert!(EventKindV1::SpellCopyCeasedV1 as usize + 1 == EVENT_KIND_COUNT_V1);
+pub const EVENT_KIND_COUNT_V1: usize = 347;
+const _: () = assert!(EventKindV1::StormCopiesCreatedV1 as usize + 1 == EVENT_KIND_COUNT_V1);
 
 impl CommittedEvent {
     /// This event's kind (its variant).
@@ -853,6 +854,7 @@ impl CommittedEvent {
             }
             Self::SpellCopyCreatedV1 { .. } => EventKindV1::SpellCopyCreatedV1,
             Self::SpellCopyCeasedV1 { .. } => EventKindV1::SpellCopyCeasedV1,
+            Self::StormCopiesCreatedV1 { .. } => EventKindV1::StormCopiesCreatedV1,
         }
     }
 }
