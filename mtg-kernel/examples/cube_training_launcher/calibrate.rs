@@ -47,8 +47,9 @@ use mtg_kernel::cube_read_plan_v1::{
 };
 use mtg_kernel::cube_seat_v1::GamePilot;
 use mtg_kernel::cube_training_driver_v1::{
-    host_free_end_v1, strict_from_slice, CensusEvidence, PilotPin, PilotProvider, ReadWindow,
-    TrainingDriverError, TripwireFiring, TripwireMode, M5_PILOT_SAMPLE_DENOM,
+    host_free_end_v1, published_stage_target, strict_from_slice, CensusEvidence, PilotPin,
+    PilotProvider, ReadWindow, TrainingDriverError, TripwireFiring, TripwireMode,
+    M5_PILOT_SAMPLE_DENOM,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -282,6 +283,9 @@ pub(crate) struct ExecutionExpectation<'a> {
     pub pilot: &'a PilotInfo,
     /// The launcher binary's digest.
     pub binary: &'a str,
+    /// Round A3 item 5: for execution 1, execution 0's watchdog halts, which
+    /// decide its first expiry (`None` for execution 0).
+    pub first_expired: Option<&'a [u64]>,
 }
 
 /// The watchdog disposition an execution's outcome gives.
@@ -345,6 +349,12 @@ pub(crate) fn read_execution(
             .map_err(|_| invalid("a name is not UTF-8"))?;
         if !kind.is_file() {
             return Err(invalid(&format!("{name:?} is not a file")));
+        }
+        // Round A3 item 6: the shared publisher's known debris, its staging
+        // name for the receipt beside the complete receipt verified above
+        // (#1162's rule); any other name is still refused below.
+        if published_stage_target(&name) == Some("execution.json") {
+            continue;
         }
         names.insert(name, ());
     }
@@ -412,6 +422,44 @@ pub(crate) fn read_execution(
             "the receipt's counts, expired games or watchdog disposition differ from its rows",
         ));
     }
+    // Round A3 item 5: execution 0 plays through its expiries; the rerun stops
+    // at its first, which its stop record names and execution 0's halts decide
+    // (a hang on one of them, else watchdog_stop). A complete rerun therefore
+    // has no halt, and an unresolved halt is refused, never reported.
+    let stop_kind = receipt.stop.as_deref();
+    let watchdog_stop = matches!(stop_kind, Some("hang" | "watchdog_stop"));
+    match (receipt.execution, expect.first_expired) {
+        (0, None) if !watchdog_stop => {}
+        (0, None) => return Err(invalid("execution 0 never stops on a watchdog expiry")),
+        (1, Some(first)) => {
+            let resolved = match halts.as_slice() {
+                [] => !watchdog_stop,
+                [halt] if watchdog_stop => {
+                    observed > 0
+                        && *halt == observed - 1
+                        && stop_kind
+                            == Some(if first.contains(halt) {
+                                "hang"
+                            } else {
+                                "watchdog_stop"
+                            })
+                }
+                // A process death that came first stops the rerun before its
+                // expiry is resolved: void, with no spread.
+                _ => stop_kind == Some("process_death"),
+            };
+            if !resolved {
+                return Err(invalid(
+                    "execution 1's watchdog expiry is not resolved by its stop record against execution 0's halts",
+                ));
+            }
+        }
+        _ => {
+            return Err(invalid(
+                "execution 1 is read with execution 0's halts, and execution 0 without",
+            ))
+        }
+    }
     if let Some(kind) = &receipt.stop {
         let stop_path = exec_dir.join("stop.json");
         let stop_bytes = fs::read(&stop_path).map_err(store_io(&stop_path))?;
@@ -462,7 +510,11 @@ pub(crate) fn read_execution(
             sampled += 1;
         }
     }
-    let chosen: u64 = sidecar.chosen_by_card.values().sum();
+    // Round A3 item 5: checked accumulation; an overflow disagrees.
+    let chosen = sidecar
+        .chosen_by_card
+        .values()
+        .try_fold(0u64, |sum, &count| sum.checked_add(count));
     if sidecar.schema != PILOT_PATH_SCHEMA_V1
         || to_canonical_pretty_json(&sidecar)?.as_bytes() != sidecar_bytes.as_slice()
         || sidecar.namespace != CALIBRATION_NAMESPACE
@@ -471,11 +523,44 @@ pub(crate) fn read_execution(
         || sidecar.sample_denom != M5_PILOT_SAMPLE_DENOM
         || sidecar.total_games != observed
         || sidecar.sampled_games != sampled
-        || chosen.checked_add(sidecar.chosen_null) != Some(sidecar.sampled_decisions)
+        || chosen.and_then(|chosen| chosen.checked_add(sidecar.chosen_null))
+            != Some(sidecar.sampled_decisions)
     {
         return Err(invalid("pilot_path.json disagrees with the rows"));
     }
     Ok(receipt)
+}
+
+/// Round A3 item 5: reads execution `execution` of the ring in `run_dir`
+/// whole, as reporting does: execution 1 only after execution 0, read first,
+/// completed with the watchdog halts that decide its rerun.
+pub(crate) fn read_ring_execution(
+    run_dir: &Path,
+    run: &str,
+    execution: u64,
+    pilot: &PilotInfo,
+    binary: &str,
+) -> ResultBox<CalibrationExecution> {
+    let expect = |execution, first_expired| ExecutionExpectation {
+        run,
+        execution,
+        pilot,
+        binary,
+        first_expired,
+    };
+    let first = read_execution(&run_dir.join("exec-0"), &expect(0, None))?;
+    match execution {
+        0 => Ok(first),
+        1 if first.ended == Ended::Complete && !first.watchdog_halts.is_empty() => read_execution(
+            &run_dir.join("exec-1"),
+            &expect(1, Some(&first.watchdog_halts)),
+        ),
+        1 => Err(format!(
+            "{run}'s execution 1 follows only a complete execution 0 with a watchdog halt"
+        )
+        .into()),
+        _ => Err(format!("{run} has no execution {execution} (never e >= 2)").into()),
+    }
 }
 
 /// Read-only: refusals come before any write, and the lock is the plan's only
@@ -534,14 +619,13 @@ pub(crate) fn plan(
             )
             .into());
         }
-        let receipt = read_execution(
-            &exec0,
-            &ExecutionExpectation {
-                run: &run,
-                execution: 0,
-                pilot: &pilot_info(&shared.pin),
-                binary: &admitted.launcher_sha256,
-            },
+        // Round A3 item 5: through the ring's one reader, whose twin reporting uses.
+        let receipt = read_ring_execution(
+            &dir,
+            &run,
+            0,
+            &pilot_info(&shared.pin),
+            &admitted.launcher_sha256,
         )?;
         if receipt.ended != Ended::Complete || receipt.watchdog_halts.is_empty() {
             return Err(format!(

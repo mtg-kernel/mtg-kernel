@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -316,15 +317,24 @@ def _m5_execution_checks(exec_dir: Path, man: dict[str, Any], e: int, rec: dict[
     allowed = {"records": True, "timing": True, "pilot_path": True, "diagnostics": True,
                "execution.json": False, "tripwire.json": False, "interruption.json": False}
     for path in exec_dir.iterdir():
-        if path.name not in allowed or path.is_symlink() or path.is_dir() != allowed[path.name]:
+        # PR4 round A3 item 6: the shared publisher's known debris, its staging name for the receipt,
+        # beside the complete receipt _plan_receipt verified (#1162's rule); anything else is refused.
+        want_dir = allowed.get(path.name, False if published_stage_target(path.name) == "execution.json" else None)
+        if want_dir is None or path.is_symlink() or path.is_dir() != want_dir or not (want_dir or path.is_file()):
             raise SetError(f"exec-{e}: unexpected entry {path.name!r}")
     pods = [item["pod_index"] for item in rec["records"]]
 
     def listing(folder: str, want: set[str], optional: bool) -> None:
-        have = {p.name for p in (exec_dir / folder).iterdir()} if (exec_dir / folder).exists() else set()
+        # PR4 round A3 item 3 (review item 6): the Rust inventory, file types included: every entry is a
+        # regular file, never a folder or a link that merely carries an expected name.
+        entries = list((exec_dir / folder).iterdir()) if (exec_dir / folder).exists() else []
+        if any(path.is_symlink() or not path.is_file() for path in entries):
+            raise SetError(f"exec-{e}/{folder} holds an entry that is not a regular file")
+        have = {path.name for path in entries}
         if not have <= want or (not optional and have != want):
             raise SetError(f"exec-{e}/{folder} holds other files than the receipt's pods")
 
+    listing("records", {f"pod-{i}.json" for i in pods}, False)
     listing("timing", {f"pod-{i}.jsonl" for i in pods}, False)
     listing("diagnostics", {f"pod-{i:06d}.jsonl" for i in pods}, True)
     listing("pilot_path", {f"pod-{i:06d}.json" for i in pods}, False)
@@ -356,7 +366,7 @@ def _m5_execution_checks(exec_dir: Path, man: dict[str, Any], e: int, rec: dict[
                        "last pod, its tripwire firing, or a publication failure")
     plans = load_entries(exec_dir.parent, man)
     if tripwire.exists():
-        doc = pod_record._object(_load(tripwire), f"exec-{e} tripwire.json", READ_TRIPWIRE_KEYS)
+        doc = _read_tripwire_record(tripwire, f"exec-{e} tripwire.json")
         sequence = [(index, g["game"]) for index in sorted(plans) for g in plans[index][0]["games"]]
         planned = len(sequence)
         placed = 0 <= doc["game"] < planned and sequence[doc["game"]] == (doc["pod_index"], doc["pod_game"])
@@ -366,7 +376,7 @@ def _m5_execution_checks(exec_dir: Path, man: dict[str, Any], e: int, rec: dict[
                 or doc["planned_games"] != planned or doc["observed_games"] != planned or not placed):
             raise SetError(f"exec-{e}: tripwire.json does not belong to this execution's complete planned games")
     if interruption.exists():
-        doc = pod_record._object(_load(interruption), f"exec-{e} interruption.json", READ_INTERRUPTION_KEYS)
+        doc = _read_interruption_record(interruption, f"exec-{e} interruption.json")
         planned = len(plans[pods[-1]][0]["games"]) if pods and pods[-1] in plans else -1
         finished = ((last["status"] == "complete" and len(last["games"]) == planned)
                     or (e == 1 and last["status"] == "stopped"
@@ -377,7 +387,254 @@ def _m5_execution_checks(exec_dir: Path, man: dict[str, Any], e: int, rec: dict[
             raise SetError(f"exec-{e}: interruption.json does not name this execution's finished last pod")
 
 
-def _plan_receipt(exec_dir: Path, man: dict[str, Any], e: int) -> dict[str, Any]:
+U64_MAX = 2 ** 64 - 1
+
+
+def _uint(value: Any, limit: int = U64_MAX) -> bool:
+    """A JSON unsigned integer within `limit` (never a bool), as serde reads a Rust u64 or u32."""
+    return type(value) is int and 0 <= value <= limit
+
+
+def _uint_or_null(value: Any) -> bool:
+    return value is None or _uint(value)
+
+
+def _check_tripwire_firing(firing: Any, where: str) -> dict[str, Any]:
+    """PR4 round A3 item 3 (review item 6): the typed firing schema, the Rust TripwireFiring and
+    TripwireRule (internally tagged by `target`), so a firing is refused at acceptance, never later."""
+    keys = {"window", "rule", "games", "denominator", "observed_rate_bits"}
+    if not isinstance(firing, dict) or set(firing) != keys:
+        raise SetError(f"{where}: firing does not have its typed fields")
+    if not (_uint_or_null(firing["window"]) and _uint(firing["games"]) and _uint(firing["denominator"])
+            and _uint_or_null(firing["observed_rate_bits"])):
+        raise SetError(f"{where}: firing's counts are not typed")
+    rule = firing["rule"]
+    if not isinstance(rule, dict):
+        raise SetError(f"{where}: firing.rule is not an object")
+    target = rule.get("target")
+    counted = {"target", "min_games", "rate_threshold_bits"}
+    if target == "stop_kind":
+        ok = (set(rule) == counted | {"stop_kind"} and isinstance(rule["stop_kind"], str)
+              and _uint(rule["min_games"]) and _uint_or_null(rule["rate_threshold_bits"]))
+    elif target == "card":
+        ok = (set(rule) == counted | {"card"} and _uint(rule["card"], 0xFFFF)
+              and _uint(rule["min_games"]) and _uint_or_null(rule["rate_threshold_bits"]))
+    else:
+        ok = target in ("process_death", "hang") and set(rule) == {"target"}
+    if not ok:
+        raise SetError(f"{where}: firing.rule is not a typed tripwire rule")
+    return firing
+
+
+def _read_tripwire_record(path: Path, where: str) -> dict[str, Any]:
+    """exec-<e>/tripwire.json, typed whole (the Rust ReadTripwireRecord)."""
+    doc = pod_record._object(_load(path), where, READ_TRIPWIRE_KEYS)
+    if not (all(isinstance(doc[k], str) for k in ("schema", "namespace", "run", "set"))
+            and all(_uint(doc[k]) for k in ("execution", "planned_games", "observed_games", "game", "pod_index"))
+            and _uint(doc["pod_game"], 0xFFFFFFFF)):
+        raise SetError(f"{where}: its fields are not typed")
+    _check_tripwire_firing(doc["firing"], where)
+    return doc
+
+
+def _read_interruption_record(path: Path, where: str) -> dict[str, Any]:
+    """exec-<e>/interruption.json, typed whole (the Rust ReadInterruptionRecord)."""
+    doc = pod_record._object(_load(path), where, READ_INTERRUPTION_KEYS)
+    if not (all(isinstance(doc[k], str) for k in ("schema", "namespace", "run", "set", "kind"))
+            and all(_uint(doc[k]) for k in ("execution", "pod_index", "pod_games"))):
+        raise SetError(f"{where}: its fields are not typed")
+    return doc
+
+
+def published_stage_target(name: str) -> str | None:
+    """The final name a publisher staging file stands for, `.<final>.tmp-<pid>-<seq>` (PR4 round A3 item
+    6): the Rust cube_training_driver_v1::published_stage_target's twin, #1162's rule. None otherwise."""
+    if not name.startswith("."):
+        return None
+    target, sep, suffix = name[1:].rpartition(".tmp-")
+    pid, dash, seq = suffix.partition("-")
+
+    def digits(text: str) -> bool:
+        return text != "" and all(c in "0123456789" for c in text)
+
+    return target if sep and target and dash and digits(pid) and digits(seq) else None
+
+
+def _present(path: Path) -> bool:
+    """Whether `path` names an entry, by its own metadata (a link counts); a failed lookup raises."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise SetError(f"{path}: {exc}") from exc
+    return True
+
+
+def execution_attempted(set_dir: Path, e: int) -> bool:
+    """PR4 round A3 item 1: execution e was attempted: an entry named exec-<e> or .supervisor-exec-<e>
+    exists, even an empty folder (the Rust execution_attempted's twin)."""
+    return _present(Path(set_dir) / f"exec-{e}") or _present(Path(set_dir) / f".supervisor-exec-{e}")
+
+
+def m5_execution_state(set_dir: Path, man: dict[str, Any], e: int) -> dict[str, Any]:
+    """PR4 round A3 item 1: the one classification of execution e of a dose-m5 plan set, the Rust
+    m5_execution_state's twin (the same JSON): absent; declared (a manifest entry, no attempt folder);
+    started (an attempt folder, even empty, and no published receipt); interrupted; published (complete,
+    no watchdog halt); void_by_watchdog (execution 0 complete with halts, or the rerun's watchdog_stop,
+    with its expired games); void_by_tripwire. A receipt the one M5 acceptance rule refuses raises."""
+    set_dir = Path(set_dir)
+    if not execution_attempted(set_dir, e):
+        return {"state": "declared" if e < len(man["executions"]) else "absent"}
+    exec_dir = set_dir / f"exec-{e}"
+    if not _present(exec_dir / "execution.json"):
+        return {"state": "started"}
+    if e >= len(man["executions"]):
+        raise SetError(f"exec-{e} has a receipt but no manifest entry")
+    accepted = _plan_receipt(exec_dir, man, e, m5_rules=True)
+    ended = accepted["receipt"]["ended"]
+    expired = _expired(accepted["records"])
+    if ended == "interrupted":
+        return {"state": "void_by_tripwire" if _present(exec_dir / "tripwire.json") else "interrupted"}
+    if ended == "watchdog_stop":
+        if e == 0:
+            raise SetError("only the rerun (execution 1) may end watchdog_stop")
+        return {"state": "void_by_watchdog", "expired_games": expired}
+    if not expired:
+        return {"state": "published"}
+    if e == 0:
+        return {"state": "void_by_watchdog", "expired_games": expired}
+    raise SetError("a rerun that meets a watchdog expiry stops at once")
+
+
+def _check_rerun_entry(man: dict[str, Any], expired0: list[list[int]]) -> None:
+    if len(man["executions"]) != 2:
+        raise SetError("execution 1 was attempted without its manifest entry")
+    entry0, entry1 = man["executions"]
+    if (entry1["binary"], entry1["platform"]) != (entry0["binary"], entry0["platform"]):
+        raise SetError("the watchdog rerun uses another binary or platform")
+    if entry1["expired_games"] != expired0:
+        raise SetError("the rerun's manifest entry does not list execution 0's expired games")
+
+
+def m5_read_status(set_dir: Path, man: dict[str, Any]) -> dict[str, Any]:
+    """PR4 round A3 item 1: a dose-m5 plan set's standing from the one classification, the Rust
+    m5_read_status's twin (the same JSON): {"standing": "pending", "execution", "expired_games"},
+    {"standing": "read", "execution"} or {"standing": "void", "execution", "cause"}, with cause one of
+    unpublished, interrupted, tripwire, hang and infrastructure_failure. A declared-but-unstarted rerun is
+    pending; a started rerun without its receipt is void (unpublished)."""
+    set_dir = Path(set_dir)
+    if man["kind"] != "plans":
+        raise SetError("a read standing needs a plan set")
+    beyond = [e for e, _ in _exec_dirs_and_indices(set_dir, man) if e > 1]
+    if beyond:
+        raise SetError(f"dose-m5 execution {beyond[0]} is forbidden (never e >= 2)")
+    first = m5_execution_state(set_dir, man, 0)
+    rerun = m5_execution_state(set_dir, man, 1)
+
+    def alone(status: dict[str, Any]) -> dict[str, Any]:
+        if rerun["state"] != "absent":
+            raise SetError("execution 1 exists although no watchdog halt voided a complete execution 0")
+        return status
+
+    def void(e: int, cause: str) -> dict[str, Any]:
+        return {"standing": "void", "execution": e, "cause": cause}
+
+    s0 = first["state"]
+    if s0 in ("absent", "declared"):
+        return alone({"standing": "pending", "execution": 0, "expired_games": []})
+    if s0 in ("started", "interrupted", "void_by_tripwire"):
+        return alone(void(0, {"started": "unpublished", "void_by_tripwire": "tripwire"}.get(s0, s0)))
+    if s0 == "published":
+        return alone({"standing": "read", "execution": 0})
+    expired0 = first["expired_games"]
+    s1 = rerun["state"]
+    if s1 != "absent":
+        _check_rerun_entry(man, expired0)
+    if s1 in ("absent", "declared"):
+        return {"standing": "pending", "execution": 1, "expired_games": expired0}
+    if s1 in ("started", "interrupted", "void_by_tripwire"):
+        return void(1, {"started": "unpublished", "void_by_tripwire": "tripwire"}.get(s1, s1))
+    if s1 == "published":
+        return {"standing": "read", "execution": 1}
+    same = any(game in expired0 for game in rerun["expired_games"])
+    return void(1, "hang" if same else "infrastructure_failure")
+
+
+def _load_m5_prep_receipt(path: Path) -> dict[str, Any]:
+    """A dose-m5 prep receipt in its platform-free layout, typed (PR4 round A3 item 3)."""
+    doc = _load(path)
+    try:
+        rec = pod_record._object(doc, "execution", M5_PREP_RECEIPT_KEYS)
+    except pod_record.RecordError as exc:
+        raise SetError(f"{path}: malformed prep receipt: {exc}") from exc
+    if (not _uint(rec["execution"]) or not read_plans._is_sha(rec["plan_set_sha256"])
+            or not read_plans._is_sha(rec["binary"]) or rec["ended"] not in ("complete", "interrupted")
+            or not isinstance(rec["outputs"], list)):
+        raise SetError(f"{path}: malformed prep receipt")
+    for idx, item in enumerate(rec["outputs"]):
+        try:
+            out = pod_record._object(item, f"execution.outputs[{idx}]", RECEIPT_OUTPUT_KEYS)
+        except pod_record.RecordError as exc:
+            raise SetError(f"{path}: malformed prep receipt: {exc}") from exc
+        if not _uint(out["unit"]) or not read_plans._is_sha(out["sha256"]) or out["status"] != "complete":
+            raise SetError(f"{path}: execution.outputs[{idx}] is malformed")
+    return rec
+
+
+def m5_prep_execution_state(set_dir: Path, man: dict[str, Any], e: int) -> dict[str, Any]:
+    """PR4 round A3 item 1: execution e of a dose-m5 prep set, the Rust m5_prep_execution_state's twin:
+    absent, declared, started, interrupted (its platform-free receipt ended interrupted) or published (its
+    complete receipt, accepted whole)."""
+    set_dir = Path(set_dir)
+    if man["kind"] != "prep":
+        raise SetError("a prep execution state needs a prep set")
+    if not execution_attempted(set_dir, e):
+        return {"state": "declared" if e < len(man["executions"]) else "absent"}
+    exec_dir = set_dir / f"exec-{e}"
+    if not _present(exec_dir / "execution.json"):
+        return {"state": "started"}
+    if e >= len(man["executions"]):
+        raise SetError(f"prep exec-{e} has a receipt but no manifest entry")
+    rec = _load_m5_prep_receipt(exec_dir / "execution.json")
+    entry = man["executions"][e]
+    if ((rec["execution"], rec["binary"], rec["plan_set_sha256"])
+            != (e, entry["binary"], man["plan_set_sha256"])):
+        raise SetError(f"prep exec-{e}: its receipt disagrees with the manifest")
+    if rec["ended"] == "interrupted":
+        return {"state": "interrupted"}
+    requests = load_entries(set_dir, man)
+    problem = _prep_receipt_problem(exec_dir, man, e, sorted(requests), requests)
+    if problem is not None:
+        raise SetError(f"prep exec-{e}'s complete receipt is not accepted: {problem}")
+    return {"state": "published"}
+
+
+def m5_history_status(set_dir: Path, man: dict[str, Any]) -> str:
+    """PR4 round A3 item 1: restart history of a dose-m5 set by the one classification, the Rust
+    m5_history_status's twin: pending, complete, interrupted or infrastructure_failure."""
+    set_dir = Path(set_dir)
+    if man["kind"] == "prep":
+        started = False
+        for e, _ in _exec_dirs_and_indices(set_dir, man):
+            state = m5_prep_execution_state(set_dir, man, e)["state"]
+            if state == "published":
+                return "complete"
+            started = started or state not in ("absent", "declared")
+        prep_panel = man["set"] == "prep-panel" or man["set"].startswith("prep-panel-restart-")
+        return "interrupted" if started and not prep_panel else "pending"
+    status = m5_read_status(set_dir, man)
+    if status["standing"] == "pending":
+        return "pending"
+    if status["standing"] == "read":
+        return "complete"
+    return "infrastructure_failure" if status["cause"] == "infrastructure_failure" else "interrupted"
+
+
+def _plan_receipt(exec_dir: Path, man: dict[str, Any], e: int, *, m5_rules: bool | None = None) -> dict[str, Any]:
+    """Execution e's receipt and records, accepted. A dose-m5 set (or `m5_rules`: the one classification
+    reads every execution under them, as the Rust m5_execution_state does) also takes the one M5 acceptance
+    rule; the receipt layout follows the namespace."""
     path = exec_dir / "execution.json"
     if not path.exists():
         raise SetError(f"exec-{e} has no execution.json")
@@ -422,7 +679,7 @@ def _plan_receipt(exec_dir: Path, man: dict[str, Any], e: int) -> dict[str, Any]
         sp = records[stopped_pods[0]]
         if not sp["games"] or sp["games"][-1]["attempts"][-1]["stop_kind"] != WATCHDOG_STOP_KIND:
             raise SetError(f"exec-{e} watchdog_stop pod {stopped_pods[0]} did not stop on {WATCHDOG_STOP_KIND}")
-    if m5:
+    if m5 if m5_rules is None else m5_rules:
         _m5_execution_checks(exec_dir, man, e, rec, records)
     return {"receipt": rec, "records": records}
 
@@ -457,9 +714,44 @@ def _interruption(exec_dir: Path, what: str) -> str:
             f"(pod {doc['pod_index']}, game {doc['pod_game']}); the read is void (A6.7)")
 
 
+def _choose_m5_plan_execution(set_dir: Path, man: dict[str, Any]) -> dict[str, Any]:
+    """PR4 round A3 item 1: reporting of a dose-m5 set through the one classification (m5_read_status),
+    so launch, history and reporting read every execution state the same way."""
+    status = m5_read_status(set_dir, man)
+    e, standing = status["execution"], status["standing"]
+    out: dict[str, Any] = {"execution": e, "records": {}, "expired": {}, "void": None, "standing": status}
+    for i in range(e + 1):
+        if _present(set_dir / f"exec-{i}" / "execution.json"):
+            accepted = _plan_receipt(set_dir / f"exec-{i}", man, i, m5_rules=True)
+            out["expired"][str(i)] = _expired(accepted["records"])
+            if i == e or (standing == "pending" and i == 0):
+                out["records"] = accepted["records"]
+    if standing == "pending":
+        if e == 0:
+            out.update(execution=None, void="execution 0 has not run")
+        else:
+            out.update(execution=0, void="execution 0 holds a watchdog halt and its rerun has not run")
+    elif standing == "void":
+        what = "execution 0" if e == 0 else "the rerun"
+        cause = status["cause"]
+        if cause == "unpublished":
+            out.update(execution=None, void=f"{what} started and never published its receipt; the read "
+                                            "restarts in its restart set")
+        elif cause in ("interrupted", "tripwire"):
+            out["void"] = _interruption(set_dir / f"exec-{e}", f"{what} was interrupted")
+        elif cause == "hang":
+            out["void"] = "hang: the rerun expired on the same game (A6.7 restart)"
+        else:
+            out["void"] = "void infrastructure failure: the rerun expired on a different game"
+    return out
+
+
 def choose_plan_execution(set_dir: Path, man: dict[str, Any]) -> dict[str, Any]:
-    """Section 7. Returns {execution, records, expired: {e: games}, void: None or a reason}."""
+    """Section 7. Returns {execution, records, expired: {e: games}, void: None or a reason}; a dose-m5 set
+    adds its standing (PR4 round A3 item 1)."""
     set_dir = Path(set_dir)
+    if man["namespace"] in read_plans.M5_RESTART_NAMESPACES:
+        return _choose_m5_plan_execution(set_dir, man)
     if not man["executions"]:
         raise SetError("the set has no execution")
     e0 = _plan_receipt(set_dir / "exec-0", man, 0)
@@ -824,6 +1116,15 @@ def is_d8_interrupted_set(set_dir: Path, man: dict[str, Any] | None = None) -> t
     different-game watchdog infrastructure failures."""
     set_dir = Path(set_dir)
     man = man or load_manifest(set_dir)
+    if man["namespace"] in read_plans.M5_RESTART_NAMESPACES:
+        # PR4 round A3 item 1: a dose-m5 set's history is its one classification, the platform-free
+        # M5 prep receipt included.
+        status = m5_history_status(set_dir, man)
+        return {"interrupted": (True, "the dose-m5 set was interrupted (its one classification)"),
+                "complete": (False, "set completed and stands on its build"),
+                "pending": (False, "the dose-m5 set is pending its next execution"),
+                "infrastructure_failure": (False, "different-game watchdog expiry is a void infrastructure "
+                                                  "failure, not restartable")}[status]
     execs = _exec_dirs_and_indices(set_dir, man)
     if man["kind"] == "prep":
         if man["set"] == "prep-panel" or man["set"].startswith("prep-panel-restart-"):
@@ -944,28 +1245,139 @@ class M5ManifestSpec(tuple):
         return super().__new__(cls, (manifest, sha256))
 
 
+# PR4 round A3 item 3 (review item 4): the typed M5-MANIFEST.md entries, the Rust m5_entry! schemas
+# (deny_unknown_fields): each kind's required and optional fields and their types. Every entry is checked
+# against its kind before any comparison, so an omitted field is refused, never compared as None.
+M5_ENTRY_COMMON = {"seq": "u64", "kind": "str", "time_et": "str", "prefix_sha256": "str", "files": "files"}
+M5_ENTRY_KINDS: dict[str, tuple[dict[str, str], dict[str, str]]] = {
+    "d11_signed": ({"lead_branch": "str"}, {}),
+    "m5_build": ({"build_record_sha256": "str", "platform": "str"}, {}),
+    "m5_census": ({"census": "census", "scope": "str", "drafted_blocks": "u64", "drafted_games": "u64",
+                   "accepted": "bool"}, {}),
+    "m5_pilot": ({"role": "str", "pin": "pin", "config_sha256": "str"}, {}),
+    "m5_sizing": ({"q8": "q8", "initial_state_sha256": "str"},
+                  {"lead_authorization": "str", "note_path": "str", "note_sha256": "str"}),
+    "restart": ({"lineage": "u64", "signature_line": "str", "note_path": "str", "note_sha256": "str",
+                 "initial_state_sha256": "str"},
+                {"initial_checkpoint_sha256": "str", "q8": "q8", "lead_authorization": "str"}),
+    "training_run": ({"run_id": "str", "tripwire": "tripwire"}, {}),
+    "resume": ({"run_id": "str", "last_published_update": "u64", "resume_batch": "u64"}, {}),
+    "m5_calibration": ({"run": "str", "tripwire": "tripwire", "pilot": "pin", "config_sha256": "sha"}, {}),
+    "m5_read_set": ({"namespace": "str", "run": "str", "set": "str", "plan_set_sha256": "str", "units": "range",
+                     "reserved": "range", "replaces": "str?", "retired": "ranges", "panel_sha256": "str?",
+                     "tripwire": "tripwire", "pilot": "pin", "config_sha256": "sha"}, {}),
+    "m5_panel": ({"run": "lineage_run", "panel_sha256": "sha"}, {}),
+}
+PILOT_PIN_KEYS = ("checkpoint_sha256", "after_state_sha256", "card_database_sha256", "table_sha256",
+                  "training_math", "source_binary_sha256", "decoding")
+CENSUS_PIN_KEYS = ("run", "summary_sha256", "manifest_sha256", "build_sha256", "fence_sha256",
+                   "authorization_sha256")
+Q8_RECORD_TYPES = {"spread": "str", "f_raw": "str", "f": "str", "b1_updates": "u64", "k1_updates": "u64",
+                   "switch_update": "u64", "k2_updates": "u64", "b1_dose_step": "u64", "k1_dose_step": "u64",
+                   "halt_share": "str", "requires_spread_sign_off": "bool",
+                   "requires_halt_authorization": "bool", "marks": "marks"}
+
+
+def _m5_typed(value: Any, kind: str) -> bool:
+    """Whether `value` has the type a Rust M5 entry field of type `kind` decodes."""
+    if kind == "str":
+        return isinstance(value, str)
+    if kind == "str?":
+        return value is None or isinstance(value, str)
+    if kind == "sha":
+        return read_plans._is_sha(value)
+    if kind == "u64":
+        return _uint(value)
+    if kind == "bool":
+        return type(value) is bool
+    if kind == "files":
+        return isinstance(value, dict) and all(isinstance(v, str) for v in value.values())
+    if kind == "range":
+        return isinstance(value, list) and len(value) == 2 and all(_uint(v) for v in value)
+    if kind == "ranges":
+        return isinstance(value, list) and all(_m5_typed(r, "range") for r in value)
+    if kind in ("pin", "census"):
+        keys = PILOT_PIN_KEYS if kind == "pin" else CENSUS_PIN_KEYS
+        return isinstance(value, dict) and set(value) == set(keys) and all(isinstance(v, str) for v in value.values())
+    if kind == "tripwire":
+        return isinstance(value, dict) and (value == {"mode": "q9"} or (
+            set(value) == {"mode", "baseline"} and value["mode"] == "full" and _m5_typed(value["baseline"], "census")))
+    if kind == "q8":
+        return (isinstance(value, dict) and set(value) == set(Q8_RECORD_TYPES)
+                and all(_m5_typed(value[k], t) for k, t in Q8_RECORD_TYPES.items()))
+    if kind == "marks":
+        return isinstance(value, dict) and set(value) == {"b1", "k1", "k2"} and all(
+            isinstance(v, dict) for v in value.values())
+    if kind == "lineage_run":
+        return isinstance(value, str) and re.fullmatch(r"v[1-9][0-9]*", value) is not None
+    raise AssertionError(kind)
+
+
+def check_m5_entry(entry: Any) -> dict[str, Any]:
+    """One M5-MANIFEST.md entry against its kind's typed schema (the Rust canonical_m5_entry decode, its
+    per-kind checks included): no unknown or missing field, and every field of its type."""
+    if not isinstance(entry, dict) or entry.get("kind") not in M5_ENTRY_KINDS:
+        raise SetError(f"M5-MANIFEST.md: unknown entry kind {entry.get('kind') if isinstance(entry, dict) else entry!r}")
+    required, optional = M5_ENTRY_KINDS[entry["kind"]]
+    required = {**M5_ENTRY_COMMON, **required}
+    where = f"M5-MANIFEST.md entry {entry.get('seq')} ({entry['kind']})"
+    if not set(required) <= set(entry) <= set(required) | set(optional):
+        raise SetError(f"{where}: its fields differ from its kind's schema")
+    for key, kind in {**required, **optional}.items():
+        if key in entry and not _m5_typed(entry[key], kind):
+            raise SetError(f"{where}: field {key} is not of its type")
+    if entry["kind"] == "m5_build" and entry["files"] != {"build_record": entry["build_record_sha256"]}:
+        raise SetError(f"{where}: an M5 build entry pins its record once")
+    if entry["kind"] == "m5_sizing" and (("note_path" in entry) != ("note_sha256" in entry) or (
+            "lead_authorization" in entry and "note_path" not in entry)):
+        raise SetError(f"{where}: an M5 sizing entry binds a note only by both note_path and note_sha256")
+    return entry
+
+
+def _check_m5_panels(entries: list[dict[str, Any]]) -> None:
+    """The Rust check_m5_panels: each run's panel is pinned once, by one m5_panel entry, and every
+    m5_read_set entry carrying a panel digest comes after its run's pin and carries exactly its digest."""
+    panels: dict[str, str] = {}
+    for entry in entries:
+        if entry["kind"] == "m5_panel":
+            if entry["run"] in panels:
+                raise SetError(f"dose-m5/{entry['run']}'s panel is pinned twice; one m5_panel entry pins it once")
+            panels[entry["run"]] = entry["panel_sha256"]
+        elif entry["kind"] == "m5_read_set" and entry["panel_sha256"] is not None:
+            if panels.get(entry["run"]) != entry["panel_sha256"]:
+                raise SetError(f"m5_read_set entry {entry['seq']} carries a panel digest that no earlier "
+                               f"m5_panel entry of dose-m5/{entry['run']} pins")
+
+
 def m5_manifest_entries(spec: M5ManifestSpec) -> list[dict[str, Any]]:
-    """The entries of a pinned M5-MANIFEST.md (D0's entry syntax; the launcher checks its signatures)."""
+    """The entries of a pinned M5-MANIFEST.md (D0's entry syntax), each checked against its kind's typed
+    schema, with the panel pin rules (PR4 round A3 item 3; the launcher checks its signatures)."""
     source, expected = spec
     raw = source if isinstance(source, bytes) else Path(source).read_bytes()
     if hashlib.sha256(raw).hexdigest() != expected:
         raise SetError("M5-MANIFEST.md differs from its pin")
-    return _parse_shakedown_manifest_entries(raw)
+    entries = [check_m5_entry(entry) for entry in _parse_shakedown_manifest_entries(raw)]
+    _check_m5_panels(entries)
+    return entries
 
 
 LEAD_SIGNATURE = "Research lead,"
+# The Rust cube_training_tripwire_v1 constants of Gate 2's census.
+M5_CENSUS_DRAFTED_BLOCKS = 15
+M5_CENSUS_DRAFTED_GAMES = 200_004
 
 
-def _m5_signed(spec: M5ManifestSpec, entry: dict[str, Any], where: str) -> None:
+def _m5_signed(spec: M5ManifestSpec, entry: dict[str, Any], where: str, field: str = "signature_line") -> None:
     """D0's signature rule, the Rust launcher's check_lead_signature: the entry's fixed note
-    entry-<seq>.note.md beside the manifest hashes to its note_sha256, and its signature_line begins
-    "Research lead,", says more, has no word "pending", and is a complete line of that note."""
+    entry-<seq>.note.md beside the manifest hashes to its note_sha256, and its `field` line (signature_line,
+    or a Q8 record's lead_authorization) begins "Research lead,", says more, has no word "pending", and is a
+    complete line of that note."""
     source = spec[0]
     if isinstance(source, bytes):
         raise SetError(f"{where}: a restart lineage's signed entry is checked with the manifest file beside "
                        "its notes")
     note_path = entry.get("note_path")
-    line = entry.get("signature_line")
+    line = entry.get(field)
     if note_path != f"entry-{entry.get('seq')}.note.md" or not isinstance(line, str):
         raise SetError(f"{where}: the restart entry names no fixed signed note and signature line")
     try:
@@ -1015,26 +1427,27 @@ def verify_m5_read_binding(spec: M5ManifestSpec | None, man: dict[str, Any]) -> 
     where = f"{man['namespace']}/{man['run']}/{man['set']}"
     if not isinstance(spec, M5ManifestSpec):
         raise SetError(f"{where}: a dose-m5 set is bound by the pinned M5-MANIFEST.md")
+    # PR4 round A3 item 3: typed entries first; every comparison below reads present, typed values.
     entries = m5_manifest_entries(spec)
-    if n >= 2:
-        restarts = [e for e in entries if e.get("kind") == "restart" and e.get("lineage") == n]
-        if len(restarts) != 1:
-            raise SetError(f"{where}: M5-MANIFEST.md needs exactly one restart entry for lineage {n}")
-        _m5_signed(spec, restarts[0], where)
+    m5_lineage_admitted(spec, entries, n, where)
     found = [e for e in entries if e.get("kind") == "m5_read_set" and e.get("namespace") == man["namespace"]
              and e.get("run") == man["run"] and e.get("set") == man["set"]]
     if len(found) != 1:
         raise SetError(f"{where}: M5-MANIFEST.md needs exactly one m5_read_set entry for the set")
     entry = found[0]
     for key in ("plan_set_sha256", "units", "reserved", "replaces", "retired", "panel_sha256"):
-        if entry.get(key) != man[key]:
+        if entry[key] != man[key]:
             raise SetError(f"{where}: the m5_read_set entry's {key} differs from the set manifest")
-    census = [e for e in entries if e.get("kind") == "m5_census"]
-    if len(census) != 1 or entry.get("tripwire") != {"mode": "full", "baseline": census[0].get("census")}:
+    census = [e for e in entries if e["kind"] == "m5_census"]
+    if len(census) != 1 or entry["tripwire"] != {"mode": "full", "baseline": census[0]["census"]}:
         raise SetError(f"{where}: the m5_read_set entry does not bind Full mode on the Gate 2 census")
-    p1 = [e for e in entries if e.get("kind") == "m5_pilot" and e.get("role") == "p1"]
-    if len(p1) != 1 or entry.get("pilot") != p1[0].get("pin") or entry.get("config_sha256") != p1[0].get(
-            "config_sha256"):
+    # The Rust census(): Gate 2's census is drafted, of 15 blocks and 200,004 games, its summary accepted.
+    if (census[0]["scope"], census[0]["drafted_blocks"], census[0]["drafted_games"], census[0]["accepted"]) != (
+            "drafted", M5_CENSUS_DRAFTED_BLOCKS, M5_CENSUS_DRAFTED_GAMES, True):
+        raise SetError(f"{where}: the census is incomplete: Gate 2 needs 15 drafted blocks, 200,004 games and an "
+                       "accepted summary")
+    p1 = [e for e in entries if e["kind"] == "m5_pilot" and e["role"] == "p1"]
+    if len(p1) != 1 or entry["pilot"] != p1[0]["pin"] or entry["config_sha256"] != p1[0]["config_sha256"]:
         raise SetError(f"{where}: the m5_read_set entry does not bind P1's pin and config digest")
     mark = _m5_set_mark(entries, n, man["set"])
     if mark is not None and mark["phase"] == "k2":
@@ -1046,6 +1459,39 @@ def verify_m5_read_binding(spec: M5ManifestSpec | None, man: dict[str, Any]) -> 
                                             or panels[0].get("panel_sha256") != man["panel_sha256"]):
         raise SetError(f"{where}: the set's panel digest is not its run's earlier m5_panel pin")
     return entry
+
+
+def m5_lineage_admitted(spec: M5ManifestSpec, entries: list[dict[str, Any]], lineage: int, where: str) -> None:
+    """PR4 round A3 item 3 (review item 4): the Rust launcher's lineage_plan admission. Lineage 1 is sized
+    by the one m5_sizing entry; lineage n >= 2 needs exactly one restart entry, lead-signed, with its
+    checkpoint-0 state (typed above) and a present initial_checkpoint_sha256 a sha256 digest. The Q8 record
+    that sizes the lineage (the restart's own, else the sizing entry's) is consistent, and a flagged record
+    carries the lead's authorization line in its entry's signed note."""
+    import deck_signal_summary  # local import keeps the module graph acyclic
+    sizing = [e for e in entries if e["kind"] == "m5_sizing"]
+    if len(sizing) != 1:
+        raise SetError(f"{where}: M5-MANIFEST.md needs exactly one m5_sizing entry (Gate 4's Q8 record)")
+    sized = sizing[0]
+    if lineage >= 2:
+        restarts = [e for e in entries if e["kind"] == "restart" and e["lineage"] == lineage]
+        if len(restarts) != 1:
+            raise SetError(f"{where}: M5-MANIFEST.md needs exactly one restart entry for lineage {lineage}")
+        restart = restarts[0]
+        _m5_signed(spec, restart, where)
+        checkpoint = restart.get("initial_checkpoint_sha256")
+        if checkpoint is not None and not read_plans._is_sha(checkpoint):
+            raise SetError(f"{where}: the restart entry's initial_checkpoint_sha256 is not a sha256")
+        if "q8" in restart:
+            sized = restart
+    try:
+        deck_signal_summary.dose_ordinals_from_q8_record(sized["q8"])
+    except ValueError as exc:
+        raise SetError(f"{where}: lineage {lineage}'s Q8 record: {exc}") from exc
+    q8 = sized["q8"]
+    if q8["requires_spread_sign_off"] or q8["requires_halt_authorization"]:
+        if "lead_authorization" not in sized:
+            raise SetError(f"{where}: the Q8 record needs the research lead's lead_authorization line")
+        _m5_signed(spec, sized, where, "lead_authorization")
 
 
 def m5_panel_pin(spec: M5ManifestSpec, run: str) -> str | None:

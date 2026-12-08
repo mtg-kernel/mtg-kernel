@@ -36,18 +36,19 @@ use mtg_kernel::cube_pod_runner_v1::{
     BuilderKind, BuilderPin, PilotInfo, PilotKind, PodRunnerError,
 };
 use mtg_kernel::cube_read_plan_v1::{
-    accept_m5_plan_execution, execute_read_plan_v1, m5_read_status,
-    parse_and_validate_manifest_json, parse_and_validate_prep_request_json,
+    accept_m5_plan_execution, accept_prep_execution, execute_read_plan_v1, m5_prep_execution_state,
+    m5_read_status, parse_and_validate_manifest_json, parse_and_validate_prep_request_json,
     parse_and_validate_read_plan_json, run_prep_set_execution_with_ended_claim, sha256_hex,
-    supervise_plan_set_execution_with_window, write_pod_worker_failure, write_read_pod_outputs,
-    CheckpointSeatFactory, CommandPodWorkerLauncher, DeckRow, M5BindingContext, M5ReadStatus,
-    ManifestEntry, ManifestKind, MarkKind, PodProgressJournal, PodWorkerFailureKind,
-    ReadPlanRunOptions, ReadPlanSetOptions, ReadPlanV1, ReadPodOutputs, RuntimePins,
-    RuntimeVerification, SetManifest, M5_READ_OPTIONS, POD_WORKER_TYPED_FAILURE_EXIT,
+    supervise_plan_set_execution_with_window, verify_m5_panel_pin, write_pod_worker_failure,
+    write_read_pod_outputs, CheckpointSeatFactory, CommandPodWorkerLauncher, DeckRow,
+    M5BindingContext, M5ExecutionState, M5ReadStatus, ManifestEntry, ManifestKind, MarkKind,
+    PodProgressJournal, PodWorkerFailureKind, ReadPlanRunOptions, ReadPlanSetOptions, ReadPlanV1,
+    ReadPodOutputs, RuntimePins, RuntimeVerification, SetManifest, M5_READ_OPTIONS,
+    POD_WORKER_TYPED_FAILURE_EXIT,
 };
 use mtg_kernel::cube_training_driver_v1::{
-    m5_panel_digest, m5_run_id, CensusEvidence, DoseMark, M5Phase, PilotProvider, ReadWindow,
-    TrainingDriverError, TripwireMode,
+    m5_panel_digest, m5_run_id, CensusBaselinePin, CensusEvidence, DoseMark, M5Phase, M5Sizing,
+    PilotPin, PilotProvider, ReadWindow, TrainingDriverError, TripwireMode,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -228,75 +229,24 @@ pub(crate) fn read_context(
             format!("{NAMESPACE}/{run}/{set}'s manifest disagrees with its path or stage").into(),
         );
     }
-    // PR4 round A2 finding 1: the set's mark decides its pilot. B1 and K1
-    // marks (and prep-panel) play P1; K2's gate pilot is admitted only in PR5.
-    let mark = match set_ordinal(set) {
-        None if set == "prep-panel" && mode == Mode::Prep => None,
-        None => return Err(format!("{set} is not a dose-m5 set").into()),
-        Some(ordinal) => Some(
-            sizing
-                .dose_ordinals()
-                .into_iter()
-                .find(|mark| mark.ordinal == ordinal)
-                .ok_or_else(|| format!("lineage {lineage} has no dose ordinal {ordinal}"))?,
-        ),
-    };
-    if mark.as_ref().is_some_and(|mark| mark.phase == M5Phase::K2) {
-        return Err(K2ReadRefused(format!("{NAMESPACE}/{run}/{set}")).into());
+    // Round A3 item 3: the binding rules, as the one pure function the
+    // conformance suite runs against read_sets.py.
+    let (mark, pinned_panel) = check_read_set_binding(
+        &admitted.entries,
+        &sizing,
+        lineage,
+        run,
+        set,
+        mode,
+        &manifest,
+        &shared.baseline,
+        &shared.pin,
+        &shared.pilot_config_sha256,
+    )?;
+    // Round A3 item 4: the pin stands on accepted prep-panel evidence.
+    if let Some(pinned) = &pinned_panel {
+        verify_m5_panel_pin(&root.join(NAMESPACE).join(run), pinned)?;
     }
-    // Item 5: the set's binding, before its execution 0, naming the pilot
-    // that plays it by ruling 2's seven-field pin and config digest.
-    let entry = unique(&admitted.entries, "m5_read_set", |e| {
-        e["namespace"] == NAMESPACE && e["run"] == run && e["set"] == set
-    })?
-    .ok_or_else(|| {
-        external(
-            "M5-MANIFEST.md",
-            format!("it has no m5_read_set entry for {NAMESPACE}/{run}/{set}").into(),
-        )
-    })?;
-    let full = TripwireMode::Full {
-        baseline: shared.baseline.clone(),
-    };
-    let bound = entry["plan_set_sha256"] == manifest.plan_set_sha256.as_str()
-        && entry["units"] == json!(manifest.units)
-        && Some(&entry["reserved"]) == manifest.reserved.map(|r| json!(r)).as_ref()
-        && entry["replaces"] == json!(manifest.replaces)
-        && entry["retired"] == json!(manifest.retired)
-        && entry["panel_sha256"] == json!(manifest.panel_sha256)
-        && entry["tripwire"] == serde_json::to_value(&full)?
-        && entry["pilot"] == serde_json::to_value(&shared.pin)?
-        && entry["config_sha256"] == shared.pilot_config_sha256.as_str();
-    if !bound {
-        return Err(external(
-            "M5-MANIFEST.md",
-            format!(
-                "the m5_read_set entry for {NAMESPACE}/{run}/{set} differs from the set manifest, the Gate 2 census or P1's pin and config"
-            )
-            .into(),
-        ));
-    }
-    // Part B with round A2 finding 6: a set that reads the panel reads Gate 4's
-    // pin for this lineage, its run's one m5_panel entry (admission checked
-    // the binding's digest equals it).
-    let pinned_panel = match &manifest.panel_sha256 {
-        None => None,
-        Some(digest) => {
-            let pinned = m5_panel_digest(&admitted.entries, run).ok_or_else(|| {
-                external(
-                    "M5-MANIFEST.md",
-                    format!("it has no m5_panel entry pinning {NAMESPACE}/{run}'s panel").into(),
-                )
-            })?;
-            if &pinned != digest {
-                return Err(format!(
-                    "{NAMESPACE}/{run}/{set}'s panel digest differs from Gate 4's m5_panel pin"
-                )
-                .into());
-            }
-            Some(pinned)
-        }
-    };
     let declaration = read_input(
         admitted,
         inputs.read_declaration.as_ref(),
@@ -441,6 +391,94 @@ pub(crate) fn read_context(
     })
 }
 
+/// Round A3 item 3: a dose-m5 read set's binding as a pure function of the
+/// admitted entries, its lineage's sizing and the admitted census, P1 pin and
+/// config digest: the rules [`read_context`] applies, which the conformance
+/// suite runs against `read_sets.py`'s `verify_m5_read_binding`. The set's mark
+/// decides its pilot (round A2 finding 1: B1 and K1 marks and prep-panel play
+/// P1; K2's gate pilot is admitted only in PR5); its one `m5_read_set` entry,
+/// written before its execution 0, equals its manifest and binds Full mode on
+/// the census and P1's seven-field pin and config digest (item 5); and a set
+/// that reads the panel names its run's one `m5_panel` pin (part B with round
+/// A2 finding 6). Returns the mark and that pin.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_read_set_binding(
+    entries: &[Value],
+    sizing: &M5Sizing,
+    lineage: u64,
+    run: &str,
+    set: &str,
+    mode: Mode,
+    manifest: &SetManifest,
+    baseline: &CensusBaselinePin,
+    pin: &PilotPin,
+    config_sha256: &str,
+) -> ResultBox<(Option<DoseMark>, Option<String>)> {
+    let mark = match set_ordinal(set) {
+        None if set == "prep-panel" && mode == Mode::Prep => None,
+        None => return Err(format!("{set} is not a dose-m5 set").into()),
+        Some(ordinal) => Some(
+            sizing
+                .dose_ordinals()
+                .into_iter()
+                .find(|mark| mark.ordinal == ordinal)
+                .ok_or_else(|| format!("lineage {lineage} has no dose ordinal {ordinal}"))?,
+        ),
+    };
+    if mark.as_ref().is_some_and(|mark| mark.phase == M5Phase::K2) {
+        return Err(K2ReadRefused(format!("{NAMESPACE}/{run}/{set}")).into());
+    }
+    let entry = unique(entries, "m5_read_set", |e| {
+        e["namespace"] == NAMESPACE && e["run"] == run && e["set"] == set
+    })?
+    .ok_or_else(|| {
+        external(
+            "M5-MANIFEST.md",
+            format!("it has no m5_read_set entry for {NAMESPACE}/{run}/{set}").into(),
+        )
+    })?;
+    let full = TripwireMode::Full {
+        baseline: baseline.clone(),
+    };
+    let bound = entry["plan_set_sha256"] == manifest.plan_set_sha256.as_str()
+        && entry["units"] == json!(manifest.units)
+        && Some(&entry["reserved"]) == manifest.reserved.map(|r| json!(r)).as_ref()
+        && entry["replaces"] == json!(manifest.replaces)
+        && entry["retired"] == json!(manifest.retired)
+        && entry["panel_sha256"] == json!(manifest.panel_sha256)
+        && entry["tripwire"] == serde_json::to_value(&full)?
+        && entry["pilot"] == serde_json::to_value(pin)?
+        && entry["config_sha256"] == config_sha256;
+    if !bound {
+        return Err(external(
+            "M5-MANIFEST.md",
+            format!(
+                "the m5_read_set entry for {NAMESPACE}/{run}/{set} differs from the set manifest, the Gate 2 census or P1's pin and config"
+            )
+            .into(),
+        ));
+    }
+    let pinned_panel = match &manifest.panel_sha256 {
+        None => None,
+        Some(digest) => {
+            let pinned = m5_panel_digest(entries, run).ok_or_else(|| {
+                external(
+                    "M5-MANIFEST.md",
+                    format!("it has no m5_panel entry pinning {NAMESPACE}/{run}'s panel").into(),
+                )
+            })?;
+            if &pinned != digest {
+                return Err(format!(
+                    "{NAMESPACE}/{run}/{set}'s panel digest differs from Gate 4's m5_panel pin"
+                )
+                .into());
+            }
+            Some(pinned)
+        }
+    };
+    Ok((mark, pinned_panel))
+}
+
 /// Ruling 6's same-lineage comparator, structurally: in a dose set the
 /// `current` row is built by the mark's own checkpoint and the `initial` row by
 /// the lineage's own B1 checkpoint 0, each a learned builder pinned by its state
@@ -499,7 +537,28 @@ pub(crate) fn launch(
             None,
             None,
         )?;
-        output(json!({"event":"exit","status":"prepared","set":args.run,"receipt":receipt}))?;
+        // Round A3 item 4: "prepared" is the accepted execution, never the
+        // receipt's emission alone. For prep-panel it is the evidence Gate 4's
+        // m5_panel pin is taken from (the panel assembled from exactly these
+        // outputs); every use of that pin checks it against this evidence.
+        let state = m5_prep_execution_state(&context.set_dir, execution)?;
+        if state != M5ExecutionState::Published {
+            output(
+                json!({"event":"exit","status":"interrupted","state":state,"set":args.run,"receipt":receipt}),
+            )?;
+            return Ok(false);
+        }
+        let accepted = accept_prep_execution(&context.set_dir)?;
+        if accepted.execution != execution {
+            return Err(format!(
+                "{}: the accepted prep execution is {}, not {execution}",
+                args.run, accepted.execution
+            )
+            .into());
+        }
+        output(
+            json!({"event":"exit","status":"prepared","set":args.run,"receipt":receipt,"accepted":{"execution":accepted.execution,"outputs":accepted.receipt.outputs}}),
+        )?;
         return Ok(true);
     }
     let window = ReadWindow::full(&context.evidence, context.planned_games)?;
@@ -559,7 +618,7 @@ pub(crate) fn launch(
     let standing = m5_read_status(&context.set_dir)?;
     let status = match &standing {
         M5ReadStatus::Read { .. } => "read",
-        M5ReadStatus::PendingRerun { .. } => "pending_rerun",
+        M5ReadStatus::Pending { .. } => "pending",
         M5ReadStatus::Void { .. } => "void",
     };
     output(
@@ -623,11 +682,12 @@ pub(crate) fn run_worker(argv: &[String]) -> std::process::ExitCode {
         }
         Err(WorkerFailure::Typed(kind, message)) => {
             eprintln!("{message}");
-            match write_pod_worker_failure(&journal, pod_index, kind, &message) {
-                Ok(()) => ExitCode::from(POD_WORKER_TYPED_FAILURE_EXIT as u8),
-                // No report: the supervisor sees a death and keeps the journal.
-                Err(_) => ExitCode::FAILURE,
+            // Round A3 item 2: the typed exit stands on its own; a report that
+            // cannot be written never turns it into a death.
+            if let Err(error) = write_pod_worker_failure(&journal, pod_index, kind, &message) {
+                eprintln!("{WORKER_FLAG}: the typed failure report was not written: {error}");
             }
+            ExitCode::from(POD_WORKER_TYPED_FAILURE_EXIT as u8)
         }
     }
 }

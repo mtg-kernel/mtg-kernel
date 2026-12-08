@@ -63,7 +63,7 @@ fn the_m5_standing_is_the_reporting_rule() {
     };
     for (name, pilot, die_after, want) in [
         ("stands", &natural, BTreeMap::new(), "read"),
-        ("pending", &expiring, BTreeMap::new(), "pending_rerun"),
+        ("pending", &expiring, BTreeMap::new(), "pending"),
         ("void", &natural, BTreeMap::from([(1, 3)]), "void"),
     ] {
         let set_dir = scratch.0.join(name).join("test/v1/fixed");
@@ -78,8 +78,13 @@ fn the_m5_standing_is_the_reporting_rule() {
         let status = m5_read_status(&set_dir).unwrap();
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(value["standing"], want, "{name}: {value}");
-        if let M5ReadStatus::PendingRerun { expired_games } = status {
-            assert_eq!(expired_games.len(), 4, "{name}");
+        if let M5ReadStatus::Pending {
+            execution,
+            expired_games,
+        } = status
+        {
+            // Round A3 item 1: the rerun is the next execution.
+            assert_eq!((execution, expired_games.len()), (1, 4), "{name}");
         }
     }
 }

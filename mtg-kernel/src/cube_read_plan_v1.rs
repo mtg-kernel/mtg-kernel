@@ -4473,24 +4473,13 @@ pub const M5_READ_OPTIONS: ReadPlanSetOptions = ReadPlanSetOptions {
     pilot_sample_denom: crate::cube_training_driver_v1::M5_PILOT_SAMPLE_DENOM,
 };
 
-/// PR4 round A2 finding 7: restart history reads an execution under its
-/// namespace's one acceptance rule, the M5 rule for dose-m5 (the same that
-/// launch and reporting use) and the generic one for D8.
-fn accept_for_history(
-    set_dir: &Path,
-    manifest: &SetManifest,
-    execution: u64,
-) -> Result<PlanExecutionReceipt, PodRunnerError> {
-    if m5_namespace(&manifest.namespace) {
-        accept_m5_plan_execution(set_dir, execution, M5_READ_OPTIONS)
-    } else {
-        accept_plan_execution(set_dir, execution)
-    }
-}
-
 fn d8_set_status(set_dir: &Path, manifest: &SetManifest) -> Result<D8SetStatus, PodRunnerError> {
     use D8SetStatus::{Complete, InfrastructureFailure, Interrupted, Pending};
 
+    // PR4 round A3 item 1: a dose-m5 set's history is its one classification.
+    if m5_namespace(&manifest.namespace) {
+        return m5_history_status(set_dir, manifest);
+    }
     let executions = d8_exec_indices(set_dir, manifest)?;
     let receipt_path = |e| set_dir.join(format!("exec-{e}/execution.json"));
     if manifest.kind == ManifestKind::Prep {
@@ -4525,14 +4514,11 @@ fn d8_set_status(set_dir: &Path, manifest: &SetManifest) -> Result<D8SetStatus, 
     {
         return Ok(Interrupted);
     }
-    let m5 = m5_namespace(&manifest.namespace);
-    let e0 = accept_for_history(set_dir, manifest, 0)?;
+    // A dose-m5 set returned above, through its one classification (PR4
+    // round A2 finding 7's M5 acceptance rule inside it).
+    let e0 = accept_plan_execution(set_dir, 0)?;
     match e0.ended {
         PlanExecutionEnded::Interrupted => return Ok(Interrupted),
-        // M5's execution 0 plays through its expiries (only the rerun stops).
-        PlanExecutionEnded::WatchdogStop if m5 => {
-            return Err(plan_err("an M5 execution 0 never ends watchdog_stop"))
-        }
         PlanExecutionEnded::WatchdogStop => return Ok(Pending),
         PlanExecutionEnded::Complete => {}
     }
@@ -4549,7 +4535,7 @@ fn d8_set_status(set_dir: &Path, manifest: &SetManifest) -> Result<D8SetStatus, 
     {
         return Ok(Interrupted);
     }
-    let e1 = accept_for_history(set_dir, manifest, 1)?;
+    let e1 = accept_plan_execution(set_dir, 1)?;
     match e1.ended {
         PlanExecutionEnded::Interrupted => Ok(Interrupted),
         PlanExecutionEnded::Complete if receipt_watchdogs(set_dir, &e1)?.is_empty() => Ok(Complete),
@@ -4659,6 +4645,11 @@ fn load_and_verify_panel(
         return Err(plan_err(
             "panel.json namespace/run disagrees with set manifest",
         ));
+    }
+    // PR4 round A3 item 4: a dose-m5 panel stands on accepted prep-panel
+    // evidence, never on its digest alone.
+    if m5_namespace(&manifest.namespace) {
+        check_panel_prep_evidence(run_dir, &panel)?;
     }
     verify_runtime_pins(&panel.pins, Some(&panel.inputs), &verification.pins)?;
     Ok(Some(panel))
@@ -6294,6 +6285,20 @@ fn preflight_plan_set_execution(
             "plan set execution requires manifest kind=\"plans\"",
         ));
     }
+    // PR4 round A3 item 1: a dose-m5 execution launches only when the one
+    // classification names it the set's next execution (under the set's lock;
+    // an attempt folder, even empty, is evidence that it already ran).
+    if m5_namespace(&manifest.namespace) {
+        match m5_read_status(set_dir)? {
+            M5ReadStatus::Pending { execution: next, .. } if next == execution => {}
+            standing => {
+                return Err(plan_err(format!(
+                    "dose-m5 execution {execution} cannot launch: the set stands {}; an execution never replays as itself",
+                    serde_json::to_string(&standing).map_err(|error| plan_err(error.to_string()))?
+                )))
+            }
+        }
+    }
     // PR4 round A2 finding 6: an M5 (v3) plan set with prep plays only the
     // outputs of its named, accepted prep execution, as `read_sets.py`
     // requires (resolved first: a read-only check of other sets).
@@ -6431,16 +6436,8 @@ fn preflight_plan_set_execution(
         }
         verify_runtime_pins(&plan.pins, Some(&plan.inputs), &verification.pins)?;
         if let Some(outputs) = &prep_outputs {
-            if !plan
-                .prep_sha256
-                .as_ref()
-                .is_some_and(|sha| outputs.contains(sha))
-            {
-                return Err(plan_err(format!(
-                    "{}: its prep_sha256 is not an output of the set's accepted prep execution",
-                    pod_entry.file
-                )));
-            }
+            check_plan_against_its_prep_unit(&plan, outputs)
+                .map_err(|error| plan_err(format!("{}: {error}", pod_entry.file)))?;
         }
         if let Some(ref panel_doc) = panel {
             verify_plan_against_panel(&plan, panel_doc)?;
@@ -6480,51 +6477,108 @@ fn preflight_plan_set_execution(
     })
 }
 
-/// PR4 round A2 finding 2: execution `e` starts only from nothing: no file
-/// under `exec-<e>/` or its journal folder `.supervisor-exec-<e>/` (empty
-/// folders are nothing). An interrupted execution never replays as itself,
-/// and a leftover journal is never read as a new process death: its files stay
-/// as the evidence for the set's restart.
+/// PR4 round A2 finding 2, with round A3 item 1: execution `e` starts only
+/// from nothing. An attempt folder, `exec-<e>/` or its journal folder
+/// `.supervisor-exec-<e>/`, even an empty one, is evidence under the set's
+/// lock that the execution already started: it never replays as itself, and a
+/// leftover journal is never read as a new process death. Its files stay as
+/// the evidence for the set's restart.
 fn check_fresh_execution(set_dir: &Path, execution: u64) -> Result<(), PodRunnerError> {
-    let mut evidence = 0usize;
-    for dir in [
-        set_dir.join(format!("exec-{execution}")),
-        set_dir.join(format!(".supervisor-exec-{execution}")),
-    ] {
-        evidence += count_files(&dir)?;
-    }
-    if evidence > 0 {
+    if execution_attempted(set_dir, execution)? {
         return Err(plan_err(format!(
-            "exec-{execution} was interrupted before its receipt: {evidence} of its files remain, kept for the set's restart; an execution never replays as itself"
+            "exec-{execution} already started and was interrupted before its receipt (its attempt folder, even an empty one, stays for the set's restart); an execution never replays as itself"
         )));
     }
     Ok(())
 }
 
-/// The entries under `dir` that are not folders, recursively; none when `dir`
-/// is absent.
-fn count_files(dir: &Path) -> Result<usize, PodRunnerError> {
-    let mut count = 0;
-    for entry in read_dir_if_present(dir)? {
-        let kind = entry
-            .file_type()
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", entry.path().display())))?;
-        if kind.is_dir() {
-            count += count_files(&entry.path())?;
-        } else {
-            count += 1;
+/// PR4 round A3 item 1: whether execution `e` of the set was attempted: an
+/// entry named `exec-<e>` or `.supervisor-exec-<e>` exists, even an empty
+/// folder. A failed lookup is an error, never "absent".
+pub fn execution_attempted(set_dir: &Path, execution: u64) -> Result<bool, PodRunnerError> {
+    for name in [
+        format!("exec-{execution}"),
+        format!(".supervisor-exec-{execution}"),
+    ] {
+        if entry_present(&set_dir.join(name))? {
+            return Ok(true);
         }
     }
-    Ok(count)
+    Ok(false)
 }
 
-/// PR4 round A2 finding 6: the output digests of a plan set's named prep
-/// execution, which must be the accepted execution of a prep set of the same
-/// namespace and run at the named path (as `read_sets.py` requires).
+/// Whether `path` names an entry, by its own metadata (a symlink counts); a
+/// failed lookup is an error.
+fn entry_present(path: &Path) -> Result<bool, PodRunnerError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(PodRunnerError::Io(format!("{}: {error}", path.display()))),
+    }
+}
+
+/// An accepted prep execution's output of one unit: its digest and result.
+type AcceptedPrepOutputs = BTreeMap<u64, (String, PrepResult)>;
+
+/// PR4 round A3 item 4: a plan reads its own unit's accepted prep output, by
+/// digest and by content: `prep_sha256` is the output digest of `plan.unit`,
+/// and the plan's draft seed, pools and every built deck (by chair and row:
+/// its build index, builder and cards) are that result's. Digest membership in
+/// the whole set is never enough.
+fn check_plan_against_its_prep_unit(
+    plan: &ReadPlanV1,
+    outputs: &AcceptedPrepOutputs,
+) -> Result<(), PodRunnerError> {
+    let (sha256, result) = outputs.get(&plan.unit).ok_or_else(|| {
+        plan_err(format!(
+            "unit {} has no output in the set's accepted prep execution",
+            plan.unit
+        ))
+    })?;
+    let differs = |what: &str| {
+        plan_err(format!(
+            "its {what} differs from unit {}'s accepted prep output",
+            plan.unit
+        ))
+    };
+    if plan.prep_sha256.as_deref() != Some(sha256.as_str()) {
+        return Err(differs("prep_sha256"));
+    }
+    if plan.seeds.draft_seed != Some(result.draft.draft_seed) {
+        return Err(differs("draft seed"));
+    }
+    if plan.pools.as_ref() != Some(&result.draft.pools) {
+        return Err(differs("pools"));
+    }
+    for deck in plan
+        .decks
+        .iter()
+        .filter(|deck| deck.source == DeckSource::Build)
+    {
+        let built = result
+            .builds
+            .iter()
+            .find(|build| Some(build.chair) == deck.chair && build.row == deck.row);
+        let same = built.is_some_and(|build| {
+            deck.build == Some(build.build)
+                && deck.builder == build.builder
+                && deck.cards.as_ref() == Some(&build.cards)
+        });
+        if !same {
+            return Err(differs(&format!("built deck {}", deck.deck)));
+        }
+    }
+    Ok(())
+}
+
+/// PR4 round A2 finding 6, with round A3 item 4: the outputs, by unit, of a
+/// plan set's named prep execution, which must be the accepted execution of a
+/// prep set of the same namespace and run at the named path (as `read_sets.py`
+/// requires).
 fn accepted_prep_outputs(
     set_dir: &Path,
     manifest: &SetManifest,
-) -> Result<BTreeSet<String>, PodRunnerError> {
+) -> Result<AcceptedPrepOutputs, PodRunnerError> {
     let named = manifest
         .prep_set
         .as_deref()
@@ -6564,12 +6618,122 @@ fn accepted_prep_outputs(
             accepted.execution
         )));
     }
-    Ok(accepted
+    let mut outputs = AcceptedPrepOutputs::new();
+    for output in &accepted.receipt.outputs {
+        let bytes = accepted
+            .output_bytes_by_unit
+            .get(&output.unit)
+            .ok_or_else(|| plan_err(format!("prep unit {} has no accepted bytes", output.unit)))?;
+        let text = std::str::from_utf8(bytes)
+            .map_err(|error| plan_err(format!("prep unit {}: {error}", output.unit)))?;
+        let result = parse_and_validate_prep_result_json(text)?;
+        outputs.insert(output.unit, (output.sha256.clone(), result));
+    }
+    Ok(outputs)
+}
+
+/// PR4 round A3 item 4: Gate 4's panel pin of a dose-m5 run stands only on
+/// accepted prep-panel evidence. `<run_dir>/panel/panel.json` hashes to the
+/// pin and binds exactly the accepted execution of `<run_dir>/prep-panel`: its
+/// plan set, its execution, its units and every output digest, and each
+/// draft's seed and pools are its unit's accepted prep result's. A pin taken
+/// before prep-panel completed, or on anything else, is refused.
+pub fn verify_m5_panel_pin(run_dir: &Path, digest: &str) -> Result<PanelDocument, PodRunnerError> {
+    let panel_path = run_dir.join("panel").join("panel.json");
+    let raw = fs::read(&panel_path)
+        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", panel_path.display())))?;
+    if sha256_hex(&raw) != digest {
+        return Err(plan_err(format!(
+            "{} does not hash to the m5_panel pin {digest}",
+            panel_path.display()
+        )));
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|error| plan_err(format!("panel.json is not valid UTF-8: {error}")))?;
+    let panel = parse_and_validate_panel_json(text)?;
+    // The panel names the run whose folder holds it (`<namespace>/<run>`).
+    let named = |path: Option<&Path>| {
+        path.and_then(Path::file_name)
+            .and_then(std::ffi::OsStr::to_str)
+            .map(str::to_owned)
+    };
+    if named(Some(run_dir)).as_deref() != Some(panel.run.as_str())
+        || named(run_dir.parent()).as_deref() != Some(panel.namespace.as_str())
+    {
+        return Err(plan_err(format!(
+            "{} names another namespace or run than its folder",
+            panel_path.display()
+        )));
+    }
+    check_panel_prep_evidence(run_dir, &panel)?;
+    Ok(panel)
+}
+
+/// The prep-panel evidence check of [`verify_m5_panel_pin`], on a parsed
+/// panel of `run_dir`.
+fn check_panel_prep_evidence(run_dir: &Path, panel: &PanelDocument) -> Result<(), PodRunnerError> {
+    let prep_dir = run_dir.join("prep-panel");
+    let prep_manifest = read_set_manifest(&prep_dir)?;
+    if prep_manifest.kind != ManifestKind::Prep
+        || prep_manifest.namespace != panel.namespace
+        || prep_manifest.run != panel.run
+        || prep_manifest.set != "prep-panel"
+        || prep_manifest.panel_sha256.is_some()
+    {
+        return Err(plan_err(format!(
+            "{}/{}'s panel names no stage-1 prep-panel set of its run",
+            panel.namespace, panel.run
+        )));
+    }
+    let accepted = accept_prep_execution(&prep_dir)?;
+    let mut outputs: Vec<PanelPrepOutput> = accepted
         .receipt
         .outputs
         .iter()
-        .map(|output| output.sha256.clone())
-        .collect())
+        .map(|output| PanelPrepOutput {
+            unit: output.unit,
+            sha256: output.sha256.clone(),
+        })
+        .collect();
+    outputs.sort_by_key(|output| output.unit);
+    let units: Vec<u64> = panel.drafts.iter().map(|draft| draft.unit).collect();
+    if panel.prep_set_sha256 != prep_manifest.plan_set_sha256
+        || panel.prep_execution != accepted.execution
+        || panel.units != prep_manifest.units
+        || panel.prep_outputs != outputs
+        || units != (prep_manifest.units[0]..prep_manifest.units[1]).collect::<Vec<u64>>()
+    {
+        return Err(plan_err(format!(
+            "{}/{}'s panel.json does not bind the accepted prep-panel execution (its plan set, execution, units and outputs)",
+            panel.namespace, panel.run
+        )));
+    }
+    for draft in &panel.drafts {
+        let bytes = accepted
+            .output_bytes_by_unit
+            .get(&draft.unit)
+            .ok_or_else(|| plan_err(format!("prep-panel unit {} has no output", draft.unit)))?;
+        let text = std::str::from_utf8(bytes)
+            .map_err(|error| plan_err(format!("prep-panel unit {}: {error}", draft.unit)))?;
+        let result = parse_and_validate_prep_result_json(text)?;
+        if draft.seeds.draft_seed != Some(result.draft.draft_seed)
+            || draft.pools != result.draft.pools
+        {
+            return Err(plan_err(format!(
+                "{}/{}'s panel draft of unit {} differs from its accepted prep-panel result",
+                panel.namespace, panel.run, draft.unit
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A set's `manifest.json`, read and validated.
+fn read_set_manifest(set_dir: &Path) -> Result<SetManifest, PodRunnerError> {
+    let path = set_dir.join("manifest.json");
+    let text = fs::read_to_string(&path)
+        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", path.display())))?;
+    parse_and_validate_manifest_json(&text)
 }
 
 /// Options controlling record schema version and pilot-path sampling for
@@ -6625,6 +6789,16 @@ pub fn write_read_pilot_path_sidecar(
         fs::create_dir_all(parent)
             .map_err(|error| PodRunnerError::Io(format!("{}: {error}", parent.display())))?;
     }
+    let text = read_pilot_path_sidecar_text(plan, sample_denom, sample)?;
+    write_new_bytes(path, text.as_bytes())
+}
+
+/// The canonical bytes of a read pod's pilot-path sidecar.
+pub fn read_pilot_path_sidecar_text(
+    plan: &ReadPlanV1,
+    sample_denom: u64,
+    sample: &PodPilotSample,
+) -> Result<String, PodRunnerError> {
     let sidecar = ReadPilotPathSidecar {
         schema: crate::cube_pod_runner_v1::PILOT_PATH_SCHEMA_V1.to_owned(),
         namespace: plan.namespace.clone(),
@@ -6660,8 +6834,7 @@ pub fn write_read_pilot_path_sidecar(
             .map(|(k, &v)| (k.to_string(), v))
             .collect(),
     };
-    let text = to_canonical_pretty_json(&sidecar)?;
-    write_new_bytes(path, text.as_bytes())
+    to_canonical_pretty_json(&sidecar)
 }
 
 /// Runs a complete plan-set execution in `set_dir/exec-<execution>/`, writing
@@ -7137,12 +7310,23 @@ pub fn validate_read_pod_pair(
         }
         Err(error) => return Err(PodRunnerError::Io(format!("{}: {error}", path.display()))),
     };
+    validate_read_pod_pair_bytes(pod_index, record_bytes, &bytes, sample_denom)
+}
+
+/// [`validate_read_pod_pair`] on the sidecar's bytes, in memory (PR4 round A3
+/// item 2: a recovered pair is checked before any evidence is removed).
+pub fn validate_read_pod_pair_bytes(
+    pod_index: u64,
+    record_bytes: &[u8],
+    bytes: &[u8],
+    sample_denom: u64,
+) -> Result<(), PodRunnerError> {
     let strict = |what: &str, error: crate::cube_training_driver_v1::TrainingDriverError| {
         plan_err(format!("read pod {pod_index}'s {what}: {error}"))
     };
-    let sidecar: ReadPilotPathSidecar = crate::cube_training_driver_v1::strict_from_slice(&bytes)
+    let sidecar: ReadPilotPathSidecar = crate::cube_training_driver_v1::strict_from_slice(bytes)
         .map_err(|error| strict("pilot-path sidecar", error))?;
-    if to_canonical_pretty_json(&sidecar)?.as_bytes() != bytes.as_slice() {
+    if to_canonical_pretty_json(&sidecar)?.as_bytes() != bytes {
         return Err(plan_err(format!(
             "read pod {pod_index}'s pilot-path sidecar is not in canonical form"
         )));
@@ -7163,7 +7347,11 @@ pub fn validate_read_pod_pair(
             sampled_attempts += game.attempts.len() as u64;
         }
     }
-    let chosen: u64 = sidecar.chosen_by_card.values().sum();
+    // PR4 round A3 item 5: checked accumulation; an overflow disagrees.
+    let chosen = sidecar
+        .chosen_by_card
+        .values()
+        .try_fold(0u64, |sum, &count| sum.checked_add(count));
     let agrees = sidecar.schema == crate::cube_pod_runner_v1::PILOT_PATH_SCHEMA_V1
         && record.pod_index == pod_index
         && sidecar.namespace == record.namespace
@@ -7175,7 +7363,8 @@ pub fn validate_read_pod_pair(
         && sidecar.total_games == record.games.len() as u64
         && sidecar.sampled_games == sampled_games
         && sidecar.sampled_attempts == sampled_attempts
-        && chosen.checked_add(sidecar.chosen_null) == Some(sidecar.sampled_decisions);
+        && chosen.and_then(|chosen| chosen.checked_add(sidecar.chosen_null))
+            == Some(sidecar.sampled_decisions);
     if !agrees {
         return Err(plan_err(format!(
             "read pod {pod_index}'s pilot-path sidecar disagrees with its record"
@@ -7265,8 +7454,8 @@ pub fn write_pod_worker_failure(
     )
 }
 
-/// A worker's typed failure, if its exit says so and its report is whole and
-/// names its pod; anything else is no typed failure (a torn report is a death).
+/// A worker's typed failure report, if it is whole and names its pod (PR4
+/// round A3 item 2: the exit status alone makes the failure typed).
 fn read_pod_worker_failure(journal_path: &Path, pod_index: u64) -> Option<PodWorkerFailure> {
     let bytes = fs::read(pod_worker_failure_path(journal_path)).ok()?;
     let failure: PodWorkerFailure =
@@ -7277,8 +7466,8 @@ fn read_pod_worker_failure(journal_path: &Path, pod_index: u64) -> Option<PodWor
 
 /// OS subprocess launcher for D5's supervisor: spawns a child command per pod
 /// and monitors its exit status. A child that exits
-/// [`POD_WORKER_TYPED_FAILURE_EXIT`] with its typed report is that typed
-/// error (PR4 round A2 finding 4); any other non-zero exit is
+/// [`POD_WORKER_TYPED_FAILURE_EXIT`] is a typed error, with or without its
+/// report (PR4 round A2 finding 4, round A3 item 2); any other non-zero exit is
 /// [`SupervisedPodOutcome::ProcessDied`]; a successful exit without the final
 /// record is a typed protocol error, not a death.
 pub struct CommandPodWorkerLauncher<F>
@@ -7315,19 +7504,28 @@ where
         let status = cmd
             .status()
             .map_err(|error| PodRunnerError::Io(format!("spawn worker failed: {error}")))?;
+        // PR4 round A3 item 2: the typed exit is authoritative on its own; its
+        // report only adds the kind and message, and a missing or torn report
+        // never turns it into a death.
         if status.code() == Some(POD_WORKER_TYPED_FAILURE_EXIT) {
-            if let Some(failure) = read_pod_worker_failure(journal_path, plan.pod_index) {
-                let message = format!(
-                    "pod {} worker failed ({:?}): {}",
-                    plan.pod_index, failure.kind, failure.message
-                );
-                return Err(match failure.kind {
-                    PodWorkerFailureKind::Io => PodRunnerError::Io(message),
-                    PodWorkerFailureKind::Refused | PodWorkerFailureKind::Invalid => {
-                        plan_err(message)
+            return Err(match read_pod_worker_failure(journal_path, plan.pod_index) {
+                Some(failure) => {
+                    let message = format!(
+                        "pod {} worker failed ({:?}): {}",
+                        plan.pod_index, failure.kind, failure.message
+                    );
+                    match failure.kind {
+                        PodWorkerFailureKind::Io => PodRunnerError::Io(message),
+                        PodWorkerFailureKind::Refused | PodWorkerFailureKind::Invalid => {
+                            plan_err(message)
+                        }
                     }
-                });
-            }
+                }
+                None => plan_err(format!(
+                    "pod {} worker exited with its typed failure status; its report is unreadable, every file is kept",
+                    plan.pod_index
+                )),
+            });
         }
         if !status.success() {
             return Ok(SupervisedPodOutcome::ProcessDied {
@@ -7532,6 +7730,36 @@ fn check_read_record_against_plan(
     Ok(())
 }
 
+/// PR4 round A3 item 2: a pod recovered from its journal, checked in memory as
+/// it will be published: its record against the supervisor's plan (the normal
+/// plan comparison every published record gets) and, when sampling is on, its
+/// pilot-path sidecar against that record.
+fn check_recovered_read_pod(
+    plan: &ReadPlanV1,
+    set_options: ReadPlanSetOptions,
+    recovered: &FinalizedStoppedPod,
+) -> Result<(), PodRunnerError> {
+    let record_text = to_canonical_pretty_json(&recovered.record)?;
+    check_read_record_against_plan(record_text.as_bytes(), plan)?;
+    let denom = set_options.pilot_sample_denom;
+    if denom > 0 {
+        let sample = recovered.pilot_sample.as_ref().ok_or_else(|| {
+            plan_err(format!(
+                "recovered pod {} has no pilot-path sample",
+                plan.pod_index
+            ))
+        })?;
+        let sidecar = read_pilot_path_sidecar_text(plan, denom, sample)?;
+        validate_read_pod_pair_bytes(
+            plan.pod_index,
+            record_text.as_bytes(),
+            sidecar.as_bytes(),
+            denom,
+        )?;
+    }
+    Ok(())
+}
+
 /// [`supervise_plan_set_execution_with_options`] with an M5 read's Full-mode
 /// A2.5 window ([`decide_read_window`]). A pod whose worker completed must
 /// have published its record (checked against the supervisor's plan) and,
@@ -7646,6 +7874,10 @@ pub fn supervise_plan_set_execution_with_window(
                     set_options,
                     execution,
                 )?;
+                // PR4 round A3 item 2: the reconstructed record against the
+                // supervisor's own plan, and its pair, in memory, before any
+                // evidence is removed; a journal of other games keeps every file.
+                check_recovered_read_pod(plan, set_options, &recovered)?;
                 // Then the dying worker's partial unfinalized files go.
                 remove_partial(&record_path)?;
                 remove_partial(&timing_path)?;
@@ -7748,6 +7980,14 @@ pub fn accept_m5_plan_execution(
             "records" | "timing" | "diagnostics" => true,
             "pilot_path" if denom > 0 => true,
             "execution.json" | "tripwire.json" | "interruption.json" => false,
+            // PR4 round A3 item 6: the shared publisher's known debris, its
+            // staging name for the receipt, beside the complete receipt that
+            // `accept_plan_execution` verified above (#1162's rule).
+            _ if crate::cube_training_driver_v1::published_stage_target(&name)
+                == Some("execution.json") =>
+            {
+                false
+            }
             _ => {
                 return Err(plan_err(format!(
                     "exec-{execution}: unexpected entry {name:?}"
@@ -7937,82 +8177,328 @@ pub fn accept_m5_plan_execution(
     Ok(receipt)
 }
 
-/// An M5 plan set's standing (PR4 round A2 finding 3), the rule `read_sets.py`'s
-/// `choose_plan_execution` applies: the same rule decides the rerun at launch.
+/// PR4 round A3 item 1: the one classification of an execution of a dose-m5
+/// set. Launch (preflight), restart history and reporting all read executions
+/// through it, and `read_sets.py`'s `m5_execution_state` is its twin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "standing", rename_all = "snake_case")]
-pub enum M5ReadStatus {
-    /// The read stands on this execution.
-    Read { execution: u64 },
-    /// Execution 0 completed and these watchdog halts void it until its rerun.
-    PendingRerun { expired_games: Vec<[u64; 2]> },
-    /// The read is void.
-    Void { execution: u64, reason: String },
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum M5ExecutionState {
+    /// No `executions[e]` in the manifest and no attempt folder.
+    Absent,
+    /// `executions[e]` in the manifest and no attempt folder.
+    Declared,
+    /// An attempt folder, `exec-<e>/` or `.supervisor-exec-<e>/`, exists, even
+    /// an empty one, and no receipt is published (a publisher staging name
+    /// alone is no receipt).
+    Started,
+    /// A published, accepted receipt that ended `interrupted` by a process
+    /// death in its last pod or by a publication failure (`interruption.json`).
+    /// For a prep set: a published receipt that ended `interrupted`.
+    Interrupted,
+    /// A published, accepted receipt that ended `complete` with no watchdog
+    /// halt (for a prep set: its complete, accepted receipt).
+    Published,
+    /// A published, accepted receipt voided by watchdog halts: execution 0
+    /// ended `complete` with halts, or the rerun ended `watchdog_stop`.
+    VoidByWatchdog { expired_games: Vec<[u64; 2]> },
+    /// A published, accepted receipt that ended `interrupted` with its typed
+    /// `tripwire.json`.
+    VoidByTripwire,
 }
 
-/// The standing of the dose-m5 plan set in `set_dir`, from its executions
-/// under the one M5 acceptance rule: execution 0 never ends `watchdog_stop`;
-/// an interrupted execution is void; a complete execution 0 with watchdog
-/// halts is pending its rerun, which stands only if it completes without one.
-pub fn m5_read_status(set_dir: &Path) -> Result<M5ReadStatus, PodRunnerError> {
-    let manifest_text = fs::read_to_string(set_dir.join("manifest.json"))
-        .map_err(|error| PodRunnerError::Io(format!("manifest.json: {error}")))?;
-    let manifest = parse_and_validate_manifest_json(&manifest_text)?;
-    let e0 = accept_m5_plan_execution(set_dir, 0, M5_READ_OPTIONS)?;
-    let expired0 = receipt_watchdogs(set_dir, &e0)?;
-    match e0.ended {
-        PlanExecutionEnded::Interrupted => {
-            return Ok(M5ReadStatus::Void {
-                execution: 0,
-                reason: "execution 0 was interrupted; the read restarts in its restart set"
-                    .to_owned(),
-            })
+/// The state of execution `execution` of the dose-m5 plan set in `set_dir`
+/// ([`M5ExecutionState`]). A published receipt is read under the one M5
+/// acceptance rule; one it refuses is an error, never a state.
+pub fn m5_execution_state(
+    set_dir: &Path,
+    execution: u64,
+) -> Result<M5ExecutionState, PodRunnerError> {
+    let manifest = read_set_manifest(set_dir)?;
+    m5_execution_state_of(set_dir, &manifest, execution)
+}
+
+fn m5_execution_state_of(
+    set_dir: &Path,
+    manifest: &SetManifest,
+    execution: u64,
+) -> Result<M5ExecutionState, PodRunnerError> {
+    use M5ExecutionState::{
+        Absent, Declared, Interrupted, Published, Started, VoidByTripwire, VoidByWatchdog,
+    };
+    if !execution_attempted(set_dir, execution)? {
+        let declared =
+            usize::try_from(execution).is_ok_and(|index| index < manifest.executions.len());
+        return Ok(if declared { Declared } else { Absent });
+    }
+    let exec_dir = set_dir.join(format!("exec-{execution}"));
+    if !entry_present(&exec_dir.join("execution.json"))? {
+        return Ok(Started);
+    }
+    let receipt = accept_m5_plan_execution(set_dir, execution, M5_READ_OPTIONS)?;
+    let expired_games = receipt_watchdogs(set_dir, &receipt)?;
+    Ok(match receipt.ended {
+        PlanExecutionEnded::Interrupted if entry_present(&read_tripwire_path(&exec_dir))? => {
+            VoidByTripwire
         }
-        PlanExecutionEnded::WatchdogStop => {
+        PlanExecutionEnded::Interrupted => Interrupted,
+        PlanExecutionEnded::WatchdogStop if execution == 0 => {
             return Err(plan_err(
                 "only the rerun (execution 1) may end watchdog_stop",
             ))
         }
-        PlanExecutionEnded::Complete => {}
-    }
-    if expired0.is_empty() {
-        if manifest.executions.len() > 1 {
-            return Err(plan_err(
-                "execution 1 exists although execution 0 holds no watchdog halt",
-            ));
-        }
-        return Ok(M5ReadStatus::Read { execution: 0 });
-    }
-    let rerun_published = set_dir
-        .join("exec-1/execution.json")
-        .try_exists()
-        .map_err(|error| PodRunnerError::Io(error.to_string()))?;
-    if manifest.executions.len() < 2 || !rerun_published {
-        return Ok(M5ReadStatus::PendingRerun {
-            expired_games: expired0,
-        });
-    }
-    let e1 = accept_m5_plan_execution(set_dir, 1, M5_READ_OPTIONS)?;
-    let expired1 = receipt_watchdogs(set_dir, &e1)?;
-    Ok(match e1.ended {
-        PlanExecutionEnded::Interrupted => M5ReadStatus::Void {
-            execution: 1,
-            reason: "the rerun was interrupted; the read restarts in its restart set".to_owned(),
-        },
-        PlanExecutionEnded::WatchdogStop => M5ReadStatus::Void {
-            execution: 1,
-            reason: if expired1.iter().any(|game| expired0.contains(game)) {
-                "hang: the rerun expired on the same game (A6.7 restart)".to_owned()
-            } else {
-                "void infrastructure failure: the rerun expired on a different game".to_owned()
-            },
-        },
-        PlanExecutionEnded::Complete if expired1.is_empty() => M5ReadStatus::Read { execution: 1 },
+        PlanExecutionEnded::WatchdogStop => VoidByWatchdog { expired_games },
+        PlanExecutionEnded::Complete if expired_games.is_empty() => Published,
+        PlanExecutionEnded::Complete if execution == 0 => VoidByWatchdog { expired_games },
         PlanExecutionEnded::Complete => {
             return Err(plan_err(
                 "a rerun that meets a watchdog expiry stops at once",
             ))
         }
+    })
+}
+
+/// Why a dose-m5 read is void (PR4 round A3 item 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum M5VoidCause {
+    /// The execution started and never published its receipt.
+    Unpublished,
+    /// A process death or a publication failure interrupted it.
+    Interrupted,
+    /// Its Full-mode window fired (A6.7).
+    Tripwire,
+    /// The rerun expired on a game execution 0 expired on (A6.7 restart).
+    Hang,
+    /// The rerun expired on another game: a void infrastructure failure.
+    InfrastructureFailure,
+}
+
+/// A dose-m5 plan set's standing (PR4 round A2 finding 3, round A3 item 1),
+/// from [`M5ExecutionState`]: the rule launch, restart history and reporting
+/// apply, and `read_sets.py`'s `m5_read_status` is its twin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "standing", rename_all = "snake_case")]
+pub enum M5ReadStatus {
+    /// `execution` launches next: execution 0 before any attempt, or the rerun
+    /// after execution 0's watchdog halts `expired_games` voided it.
+    Pending {
+        execution: u64,
+        expired_games: Vec<[u64; 2]>,
+    },
+    /// The read stands on this execution.
+    Read { execution: u64 },
+    /// The read is void.
+    Void { execution: u64, cause: M5VoidCause },
+}
+
+/// The standing of the dose-m5 plan set in `set_dir`. Execution 0 never ends
+/// `watchdog_stop`; a started execution with no receipt, an interrupted one and
+/// a firing are void; a complete execution 0 with watchdog halts awaits its
+/// rerun while the rerun is absent or only declared, and the rerun stands only
+/// if it completes without one. Any attempt of an execution beyond what this
+/// allows (execution 1 beside a final execution 0, or any execution 2) is an
+/// error, as is a rerun entry that is not execution 0's.
+pub fn m5_read_status(set_dir: &Path) -> Result<M5ReadStatus, PodRunnerError> {
+    use M5ExecutionState as S;
+    let manifest = read_set_manifest(set_dir)?;
+    if manifest.kind != ManifestKind::Plans {
+        return Err(plan_err("a read standing needs a plan set"));
+    }
+    if let Some(beyond) = d8_exec_indices(set_dir, &manifest)?
+        .into_iter()
+        .find(|&execution| execution > 1)
+    {
+        return Err(plan_err(format!(
+            "dose-m5 execution {beyond} is forbidden (never e >= 2)"
+        )));
+    }
+    let first = m5_execution_state_of(set_dir, &manifest, 0)?;
+    let rerun = m5_execution_state_of(set_dir, &manifest, 1)?;
+    let alone = |status: M5ReadStatus| {
+        if rerun == S::Absent {
+            Ok(status)
+        } else {
+            Err(plan_err(
+                "execution 1 exists although no watchdog halt voided a complete execution 0",
+            ))
+        }
+    };
+    let void = |execution, cause| M5ReadStatus::Void { execution, cause };
+    match first {
+        S::Absent | S::Declared => alone(M5ReadStatus::Pending {
+            execution: 0,
+            expired_games: Vec::new(),
+        }),
+        S::Started => alone(void(0, M5VoidCause::Unpublished)),
+        S::Interrupted => alone(void(0, M5VoidCause::Interrupted)),
+        S::VoidByTripwire => alone(void(0, M5VoidCause::Tripwire)),
+        S::Published => alone(M5ReadStatus::Read { execution: 0 }),
+        S::VoidByWatchdog {
+            expired_games: expired0,
+        } => {
+            if rerun != S::Absent {
+                check_rerun_entry(&manifest, &expired0)?;
+            }
+            Ok(match rerun {
+                S::Absent | S::Declared => M5ReadStatus::Pending {
+                    execution: 1,
+                    expired_games: expired0,
+                },
+                S::Started => void(1, M5VoidCause::Unpublished),
+                S::Interrupted => void(1, M5VoidCause::Interrupted),
+                S::VoidByTripwire => void(1, M5VoidCause::Tripwire),
+                S::Published => M5ReadStatus::Read { execution: 1 },
+                S::VoidByWatchdog {
+                    expired_games: expired1,
+                } => void(
+                    1,
+                    if expired1.iter().any(|game| expired0.contains(game)) {
+                        M5VoidCause::Hang
+                    } else {
+                        M5VoidCause::InfrastructureFailure
+                    },
+                ),
+            })
+        }
+    }
+}
+
+/// The rerun's manifest entry: execution 0's binary and platform, listing
+/// execution 0's expired games.
+fn check_rerun_entry(manifest: &SetManifest, expired0: &[[u64; 2]]) -> Result<(), PodRunnerError> {
+    let [first, rerun] = manifest.executions.as_slice() else {
+        return Err(plan_err(
+            "execution 1 was attempted without its manifest entry",
+        ));
+    };
+    if rerun.binary != first.binary || rerun.platform != first.platform {
+        return Err(plan_err(
+            "the watchdog rerun uses another binary or platform",
+        ));
+    }
+    if rerun.expired_games != expired0 {
+        return Err(plan_err(
+            "the rerun's manifest entry does not list execution 0's expired games",
+        ));
+    }
+    Ok(())
+}
+
+/// The state of execution `execution` of the dose-m5 prep set in `set_dir`
+/// (PR4 round A3 item 1): absent, declared, started (an attempt folder, no
+/// receipt), interrupted (its receipt, in the platform-free M5 layout, ended
+/// `interrupted`) or published (its complete receipt, accepted whole).
+pub fn m5_prep_execution_state(
+    set_dir: &Path,
+    execution: u64,
+) -> Result<M5ExecutionState, PodRunnerError> {
+    let manifest = read_set_manifest(set_dir)?;
+    m5_prep_execution_state_of(set_dir, &manifest, execution)
+}
+
+fn m5_prep_execution_state_of(
+    set_dir: &Path,
+    manifest: &SetManifest,
+    execution: u64,
+) -> Result<M5ExecutionState, PodRunnerError> {
+    if manifest.kind != ManifestKind::Prep {
+        return Err(plan_err("a prep execution state needs a prep set"));
+    }
+    let entry = usize::try_from(execution)
+        .ok()
+        .and_then(|index| manifest.executions.get(index));
+    if !execution_attempted(set_dir, execution)? {
+        return Ok(if entry.is_some() {
+            M5ExecutionState::Declared
+        } else {
+            M5ExecutionState::Absent
+        });
+    }
+    let path = set_dir.join(format!("exec-{execution}/execution.json"));
+    if !entry_present(&path)? {
+        return Ok(M5ExecutionState::Started);
+    }
+    let entry = entry.ok_or_else(|| {
+        plan_err(format!(
+            "prep exec-{execution} has a receipt but no manifest entry"
+        ))
+    })?;
+    let bytes = fs::read(&path)
+        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", path.display())))?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| plan_err(format!("{}: {error}", path.display())))?;
+    let receipt = parse_and_validate_prep_execution_receipt_json(text)
+        .map_err(|error| plan_err(format!("{}: {error}", path.display())))?;
+    if receipt.execution != execution
+        || receipt.binary != entry.binary
+        || !receipt_platform_ok(&receipt.platform, &entry.platform, true)
+        || receipt.plan_set_sha256 != manifest.plan_set_sha256
+    {
+        return Err(plan_err(format!(
+            "prep exec-{execution}: its receipt disagrees with the manifest"
+        )));
+    }
+    match receipt.ended {
+        PrepExecutionEnded::Interrupted => Ok(M5ExecutionState::Interrupted),
+        PrepExecutionEnded::Complete => {
+            validate_one_prep_execution(set_dir, manifest, entry)?.ok_or_else(|| {
+                plan_err(format!(
+                    "prep exec-{execution}'s complete receipt is not accepted"
+                ))
+            })?;
+            Ok(M5ExecutionState::Published)
+        }
+    }
+}
+
+/// PR4 round A3 item 1: the restart history of the dose-m5 set in `set_dir`
+/// by the one classification, by name: `pending`, `complete`, `interrupted`
+/// or `infrastructure_failure` (`read_sets.py`'s `m5_history_status` gives the
+/// same names; the conformance suite compares them).
+pub fn m5_restart_history(set_dir: &Path) -> Result<&'static str, PodRunnerError> {
+    let manifest = read_set_manifest(set_dir)?;
+    Ok(match m5_history_status(set_dir, &manifest)? {
+        D8SetStatus::Pending => "pending",
+        D8SetStatus::Complete => "complete",
+        D8SetStatus::Interrupted => "interrupted",
+        D8SetStatus::InfrastructureFailure => "infrastructure_failure",
+    })
+}
+
+/// PR4 round A3 item 1: restart history of a dose-m5 set by the one
+/// classification. A plan set maps its standing: pending is pending, a read is
+/// complete, a rerun that expired on another game is an infrastructure failure,
+/// and every other void (unpublished, interrupted, a firing, a hang) is an
+/// interruption that a restart set replaces. A prep set is complete when an
+/// execution is published, pending while nothing started (and prep-panel,
+/// which is never replaced, stays pending), and interrupted otherwise.
+fn m5_history_status(
+    set_dir: &Path,
+    manifest: &SetManifest,
+) -> Result<D8SetStatus, PodRunnerError> {
+    if manifest.kind == ManifestKind::Prep {
+        let mut started = false;
+        for execution in d8_exec_indices(set_dir, manifest)? {
+            match m5_prep_execution_state_of(set_dir, manifest, execution)? {
+                M5ExecutionState::Published => return Ok(D8SetStatus::Complete),
+                M5ExecutionState::Absent | M5ExecutionState::Declared => {}
+                _ => started = true,
+            }
+        }
+        return Ok(if started && !manifest.is_prep_panel() {
+            D8SetStatus::Interrupted
+        } else {
+            D8SetStatus::Pending
+        });
+    }
+    Ok(match m5_read_status(set_dir)? {
+        M5ReadStatus::Pending { .. } => D8SetStatus::Pending,
+        M5ReadStatus::Read { .. } => D8SetStatus::Complete,
+        M5ReadStatus::Void {
+            cause: M5VoidCause::InfrastructureFailure,
+            ..
+        } => D8SetStatus::InfrastructureFailure,
+        M5ReadStatus::Void { .. } => D8SetStatus::Interrupted,
     })
 }
 
@@ -8201,6 +8687,10 @@ pub fn accept_plan_execution(
 
 #[cfg(test)]
 mod m5_a2_api_tests;
+#[cfg(test)]
+mod m5_a3_api_tests;
+#[cfg(test)]
+mod m5_a3_tests;
 #[cfg(test)]
 mod m5_tests;
 #[cfg(test)]

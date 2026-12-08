@@ -2556,6 +2556,9 @@ fn m5_resume_receipts_through_admission_on_two_hosts_match() {
             "resume",
             json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0}),
         );
+        // PR4 round A3 item 4: B1 opens, resumed too, only on Gate 4's pin and its
+        // evidence (appended last, so the entries above keep their numbers).
+        a3_tests::append_panel_pin(&root.0, &mut manifest, "v1");
         fs::write(&path, &manifest).unwrap();
         fixture_git(&repo, &["add", "--", relative]);
         fixture_git(&repo, &["commit", "-qm", "Record the claim renewal"]);
@@ -3905,6 +3908,8 @@ fn m5_interrupted_run_without_proof_gets_signed_resume_advice() {
     );
     m5_use_manifest(&root.0, &mut training, &manifest);
     training["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    // PR4 round A3 item 4: B1 opens only on Gate 4's pin and its evidence.
+    a3_tests::pin_panel(&root.0, &mut training, "v1");
     fs::write(root.0.join("b1/runner-active.json"), b"null\n").unwrap();
     // Round 22 finding 3: a refusal, so the snapshot helper checks it.
     let error = m5_launch(&m5_args(&root.0, "m5-run", "b1"), &training).unwrap_err();
@@ -3976,6 +3981,8 @@ fn m5_damaged_pending_commit_gets_the_phase_advice() {
     );
     m5_use_manifest(&root.0, &mut training, &manifest);
     training["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    // PR4 round A3 item 4: B1 opens only on Gate 4's pin and its evidence.
+    a3_tests::pin_panel(&root.0, &mut training, "v1");
     fs::write(root.0.join("b1/runner-active.json"), b"null\n").unwrap();
     let pending = root.0.join("b1/pending/update-0000");
     fs::create_dir_all(&pending).unwrap();
@@ -4129,6 +4136,9 @@ fn m5_an_unneeded_resume_entry_is_a_usage_refusal() {
         "resume",
         json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0}),
     );
+    // PR4 round A3 item 4: B1 opens, resumed too, only on Gate 4's pin and its
+    // evidence (appended last, so the entries above keep their numbers).
+    a3_tests::append_panel_pin(&root.0, &mut manifest, "v1");
     fs::write(&path, &manifest).unwrap();
     fixture_git(&repo, &["add", "--", relative]);
     fixture_git(&repo, &["commit", "-qm", "Pin b1 and a resume"]);
@@ -4249,6 +4259,9 @@ fn m5_a_wrong_batch_resume_entry_asks_for_the_matching_entry() {
         "resume",
         json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":1}),
     );
+    // PR4 round A3 item 4: B1 opens, resumed too, only on Gate 4's pin and its
+    // evidence (appended last, so the entries above keep their numbers).
+    a3_tests::append_panel_pin(&root.0, &mut manifest, "v1");
     fs::write(&path, &manifest).unwrap();
     fixture_git(&repo, &["add", "--", relative]);
     fixture_git(
@@ -4489,6 +4502,9 @@ fn m5_a_records_repository_failure_is_external_through_the_real_conversion() {
         "resume",
         json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0}),
     );
+    // PR4 round A3 item 4: B1 opens, resumed too, only on Gate 4's pin and its
+    // evidence (appended last, so the entries above keep their numbers).
+    a3_tests::append_panel_pin(&root.0, &mut manifest, "v1");
     fs::write(&path, &manifest).unwrap();
     write_host_sidecar(&proof, 7, "host-a", true);
     let mut spec = spec.clone();
@@ -4529,3 +4545,8 @@ mod d9_tests;
 // PR4: D12's calibration stage, the dose ordinal map and the read stages.
 #[path = "pr4_tests.rs"]
 mod pr4_tests;
+
+// PR4 round A3: the panel pin's evidence, the calibration rerun's
+// reconciliation, and the conformance suite shared with the Python readers.
+#[path = "a3_tests.rs"]
+mod a3_tests;

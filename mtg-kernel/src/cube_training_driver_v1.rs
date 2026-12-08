@@ -1365,8 +1365,9 @@ fn sync_parent_chain(root: &Path) -> Result<(), TrainingDriverError> {
 
 /// The final name a publisher staging file stands for: `publish_fresh_bytes`
 /// stages `<final>` as `.<final>.tmp-<pid>-<seq>` in the same directory. None
-/// for any other name.
-fn published_stage_target(name: &str) -> Option<&str> {
+/// for any other name. PR4 round A3 item 6: also the M5 readers' one rule
+/// for the publisher's debris beside a verified receipt.
+pub fn published_stage_target(name: &str) -> Option<&str> {
     let (target, suffix) = name.strip_prefix('.')?.rsplit_once(".tmp-")?;
     let (pid, seq) = suffix.split_once('-')?;
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());

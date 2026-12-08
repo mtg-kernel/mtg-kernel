@@ -23,7 +23,7 @@ pub(super) fn pool() -> CubePool {
     CubePool::from_json_texts(&cube, &gaps, Some(r#"{"cards": []}"#)).expect("draftable pool")
 }
 
-fn pin_hex(byte: u8) -> String {
+pub(super) fn pin_hex(byte: u8) -> String {
     format!("{byte:02x}").repeat(32)
 }
 
@@ -41,7 +41,7 @@ fn runtime_pins() -> RuntimePins {
 
 const DECLARATION: &[u8] = b"m5 pr4 read fixture declaration\n";
 
-fn verification() -> RuntimeVerification {
+pub(super) fn verification() -> RuntimeVerification {
     RuntimeVerification {
         pins: runtime_pins(),
         platform: "test-platform-v1".to_owned(),
@@ -280,7 +280,7 @@ impl GamePilot for FixturePilot {
     }
 }
 
-const M5: ReadPlanSetOptions = ReadPlanSetOptions {
+pub(super) const M5: ReadPlanSetOptions = ReadPlanSetOptions {
     record_version: PodRecordVersion::V3,
     pilot_sample_denom: crate::cube_training_driver_v1::M5_PILOT_SAMPLE_DENOM,
 };
@@ -733,7 +733,7 @@ fn m5_bound(run: &str, set: &str, plan_set_sha256: &str) -> RuntimeVerification 
 
 /// A pod journal of `plan`, written by the plan's own in-process execution
 /// (its header, then each game in logical order).
-fn real_journal(
+pub(super) fn real_journal(
     dir: &Path,
     pool: &CubePool,
     plan: &ReadPlanV1,
@@ -766,7 +766,7 @@ fn real_journal(
         .collect()
 }
 
-fn joined(lines: &[String]) -> String {
+pub(super) fn joined(lines: &[String]) -> String {
     lines.iter().map(|line| format!("{line}\n")).collect()
 }
 

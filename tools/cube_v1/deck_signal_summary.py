@@ -44,11 +44,14 @@ completed, halted (by stop kind, charged and uncharged) and missing counts and t
 the 1,024 planned games, and the Gate 4 Q8 record. A3 (Opus review of PR1): the interruption is
 taken only from the execution's own stop record, so a rate rule that fires on the last game voids
 the ring even with every planned game observed; an execution 0 with a watchdog halt is void until
-its rerun.
+its rerun. PR4 round A3: the receipt's launcher digest and pilot are compared with the identities the
+launcher admits (from the pinned M5-MANIFEST.md and the build record its m5_build entry binds), and an
+execution 1 is read after execution 0, whose halts decide its first expiry.
 
 Usage:
   deck_signal_summary.py --games GAMES.jsonl [--record RUN.json] --out SUMMARY.json
-  deck_signal_summary.py --calibration EXEC_DIR --out SUMMARY.json
+  deck_signal_summary.py --calibration EXEC_DIR --m5-manifest M5-MANIFEST.md --m5-manifest-sha256 SHA256
+      --build-record BUILD_RECORD.json --out SUMMARY.json
 """
 
 from __future__ import annotations
@@ -636,10 +639,15 @@ CALIBRATION_ENTRIES = ("execution.json", "games.jsonl", "timing.jsonl", "pilot_p
                        "stop.error.txt", "diagnostics.jsonl")
 
 
+def _refuse_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
 def _strict_json(raw: bytes, what: str) -> Any:
+    """The one strict reader (PR4 round A3 item 5): UTF-8, no duplicate member, no NaN or infinity."""
     try:
-        return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_members)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_members, parse_constant=_refuse_constant)
+    except (UnicodeDecodeError, ValueError) as exc:
         raise ValueError(f"{what}: {exc}") from exc
 
 
@@ -678,7 +686,43 @@ def _watchdog_disposition(execution: int, ended: str, stop: str | None, halts: l
     return "none"
 
 
-def calibration_summary(exec_dir: Path, resamples: int = RESAMPLES) -> dict[str, Any]:
+def _publisher_stage_target(name: str) -> str | None:
+    """`.<final>.tmp-<pid>-<seq>`'s final name: read_sets.published_stage_target's rule (#1162)."""
+    if not name.startswith("."):
+        return None
+    target, sep, suffix = name[1:].rpartition(".tmp-")
+    pid, dash, seq = suffix.partition("-")
+
+    def digits(text: str) -> bool:
+        return text != "" and all(c in "0123456789" for c in text)
+
+    return target if sep and target and dash and digits(pid) and digits(seq) else None
+
+
+def m5_admitted_identities(manifest: bytes, manifest_sha256: str, build_record: bytes) -> dict[str, Any]:
+    """PR4 round A3 item 5: the identities the Rust launcher admits for the ring, for reporting: the
+    training launcher's digest from the build record that the pinned M5-MANIFEST.md's one m5_build entry
+    binds by its raw digest, and P1's pilot (checkpoint and decoding) from the one m5_pilot entry of role
+    p1. Returns {"binary", "pilot"}, compared as values with every receipt."""
+    import read_sets  # local import keeps the module graph acyclic
+    entries = read_sets.m5_manifest_entries(read_sets.M5ManifestSpec(manifest, manifest_sha256))
+    record_sha = hashlib.sha256(build_record).hexdigest()
+    builds = [e for e in entries if e["kind"] == "m5_build" and e["build_record_sha256"] == record_sha]
+    p1 = [e for e in entries if e["kind"] == "m5_pilot" and e["role"] == "p1"]
+    if len(builds) != 1 or len(p1) != 1:
+        raise ValueError("M5-MANIFEST.md binds no one m5_build entry for the build record or no one P1 pin")
+    build = _strict_json(build_record, "the build record")
+    launcher = build.get("executables", {}).get("training_launcher") if isinstance(build, dict) else None
+    if (not isinstance(build, dict) or build.get("schema") != "mtg-kernel-m5-build-record/v1"
+            or not _is_sha256(launcher)):
+        raise ValueError("the build record names no training launcher digest")
+    pin = p1[0]["pin"]
+    return {"binary": launcher, "pilot": {"kind": "checkpoint", "pin": pin["checkpoint_sha256"],
+                                          "decoding": pin["decoding"]}}
+
+
+def calibration_summary(exec_dir: Path, resamples: int = RESAMPLES, *,
+                        admitted: dict[str, Any]) -> dict[str, Any]:
     """D11.4's D12 report of one ring execution and its Q8 record (None when void).
 
     PR4 round A2 finding 8: the whole execution is validated as the Rust launcher's read_execution does it:
@@ -687,12 +731,51 @@ def calibration_summary(exec_dir: Path, resamples: int = RESAMPLES) -> dict[str,
     disposition, the stop record against the rows, and the pilot-path sidecar against the rows'
     preselection. The interruption comes only from the stop record (A3); a watchdog disposition is
     reported as such; only a standing ring (every game, no stop, no watchdog halt) publishes spread
-    estimates, labelled as played by P1."""
+    estimates, labelled as played by P1.
+
+    PR4 round A3 item 5: the binary and pilot are compared as values with the admitted identities
+    (`admitted`, from m5_admitted_identities), never as shapes; execution 1 is read only after execution 0,
+    whose watchdog halts decide its first expiry (a hang on one of them, else watchdog_stop), so a rerun
+    with an unresolved halt is refused, never reported."""
     exec_dir = Path(exec_dir)
+    checked = _check_ring_execution(exec_dir, admitted)
+    if checked["receipt"]["execution"] not in (0, 1):
+        raise ValueError(f"{exec_dir}: the ring has executions 0 and 1 only (never e >= 2)")
+    if checked["receipt"]["execution"] == 1:
+        first = _check_ring_execution(exec_dir.parent / "exec-0", admitted)
+        if first["receipt"]["ended"] != "complete" or not first["halts"]:
+            raise ValueError(f"{exec_dir}: execution 1 follows only a complete execution 0 with a watchdog halt")
+        _reconcile_rerun(exec_dir, checked, first["halts"])
+    elif checked["receipt"]["stop"] in ("hang", "watchdog_stop"):
+        raise ValueError(f"{exec_dir}: execution 0 never stops on a watchdog expiry")
+    return _ring_report(checked, resamples)
+
+
+def _reconcile_rerun(exec_dir: Path, checked: dict[str, Any], first_expired: list[int]) -> None:
+    """The Rust read_execution's rerun rule: the rerun stops at its first expiry, which its stop record
+    names (the last row) and execution 0's halts decide; a process death that came first leaves it void."""
+    halts, stop_kind, observed = checked["halts"], checked["receipt"]["stop"], checked["observed"]
+    watchdog_stop = stop_kind in ("hang", "watchdog_stop")
+    if not halts:
+        resolved = not watchdog_stop
+    elif len(halts) == 1 and watchdog_stop:
+        resolved = (observed > 0 and halts[0] == observed - 1
+                    and stop_kind == ("hang" if halts[0] in first_expired else "watchdog_stop"))
+    else:
+        resolved = stop_kind == "process_death"
+    if not resolved:
+        raise ValueError(f"{exec_dir}: execution 1's watchdog expiry is not resolved by its stop record against "
+                         "execution 0's halts")
+
+
+def _check_ring_execution(exec_dir: Path, admitted: dict[str, Any]) -> dict[str, Any]:
+    """One ring execution validated whole (the Rust read_execution), before any report."""
     entries = list(exec_dir.iterdir())
     if any(path.is_symlink() or not path.is_file() for path in entries):
         raise ValueError(f"{exec_dir}: an entry is not a file")
-    names = {path.name for path in entries}
+    # PR4 round A3 item 6: the publisher's staging name for the receipt, beside the verified receipt,
+    # is its known debris (#1162's rule); any other name is still refused below.
+    names = {path.name for path in entries if _publisher_stage_target(path.name) != "execution.json"}
     receipt = _keys(_strict_json((exec_dir / "execution.json").read_bytes(), "execution.json"),
                     CALIBRATION_EXECUTION_KEYS, f"{exec_dir}/execution.json")
     run, execution = receipt["run"], receipt["execution"]
@@ -700,9 +783,9 @@ def calibration_summary(exec_dir: Path, resamples: int = RESAMPLES) -> dict[str,
             or exec_dir.parent.name != run or exec_dir.name != f"exec-{execution}"):
         raise ValueError(f"{exec_dir}: execution.json is not this run's calibration receipt")
     pilot = receipt["pilot"]
-    if (not isinstance(pilot, dict) or pilot.get("kind") != "checkpoint" or not _is_sha256(pilot.get("pin"))
-            or not _is_sha256(receipt["binary"])):
-        raise ValueError(f"{exec_dir}: the receipt names no P1 checkpoint pilot or no binary digest")
+    if receipt["binary"] != admitted["binary"] or pilot != admitted["pilot"]:
+        raise ValueError(f"{exec_dir}: the receipt names another pilot or binary than the admitted P1 and "
+                         "launcher")
     hashed = {"games.jsonl", "pilot_path.json"} | ({"stop.json"} if receipt["stop"] is not None else set())
     allowed = hashed | {"execution.json", "timing.jsonl", "diagnostics.jsonl"}
     if receipt["stop"] == "process_death":
@@ -755,6 +838,15 @@ def calibration_summary(exec_dir: Path, resamples: int = RESAMPLES) -> dict[str,
             or side["sampled_games"] != sampled
             or sum(side["chosen_by_card"].values()) + side["chosen_null"] != side["sampled_decisions"]):
         raise ValueError(f"{exec_dir}: pilot_path.json disagrees with the rows")
+    return {"receipt": receipt, "rows": rows, "halts": halts, "observed": observed, "planned": planned,
+            "disposition": disposition, "stop": stop, "pilot": pilot}
+
+
+def _ring_report(checked: dict[str, Any], resamples: int) -> dict[str, Any]:
+    """The D12 report of a ring execution validated whole by _check_ring_execution."""
+    receipt, rows, halts, observed = checked["receipt"], checked["rows"], checked["halts"], checked["observed"]
+    planned, disposition, stop, pilot = checked["planned"], checked["disposition"], checked["stop"], checked["pilot"]
+    run, execution = receipt["run"], receipt["execution"]
     # A3: only this execution's own stop record interrupts the ring. A watchdog disposition is reported
     # as itself: execution 0's halts void it until its rerun, and the rerun's stop is also its record's.
     interruption: str | None = stop["kind"] if stop is not None else None
@@ -817,12 +909,21 @@ def main(argv: Iterable[str] | None = None) -> int:
     source.add_argument("--games", type=Path)
     source.add_argument("--calibration", type=Path)
     parser.add_argument("--record", type=Path)
+    parser.add_argument("--m5-manifest", type=Path, help="with --calibration: the pinned M5-MANIFEST.md")
+    parser.add_argument("--m5-manifest-sha256", help="with --calibration: its pin")
+    parser.add_argument("--build-record", type=Path,
+                        help="with --calibration: the build record its m5_build entry binds")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.calibration is not None:
         if args.record is not None:
             raise SystemExit("--record belongs to --games")
-        report = calibration_summary(args.calibration)
+        if args.m5_manifest is None or args.m5_manifest_sha256 is None or args.build_record is None:
+            raise SystemExit("--calibration reads the admitted identities: --m5-manifest, --m5-manifest-sha256 "
+                             "and --build-record")
+        admitted = m5_admitted_identities(args.m5_manifest.read_bytes(), args.m5_manifest_sha256,
+                                          args.build_record.read_bytes())
+        report = calibration_summary(args.calibration, admitted=admitted)
         if args.out.exists():
             raise SystemExit(f"{args.out} exists; the summary is written fresh")
         args.out.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")

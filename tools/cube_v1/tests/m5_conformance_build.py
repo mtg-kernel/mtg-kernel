@@ -1,0 +1,432 @@
+"""Builds mtg-kernel/tests/fixtures/cube_v1/m5_conformance_cases.json, the one M5 conformance suite (PR4
+round A3 item 3) that the Rust validators (examples/cube_training_launcher/a3_tests.rs) and the Python ones
+(test_m5_conformance.py) both run, each case to the same expected verdict.
+
+Usage: python m5_conformance_build.py PLAN_TREES.json
+
+PLAN_TREES.json holds real fixture executions of a one-pod test set in every execution state, written by the
+ignored lib test cube_read_plan_v1::m5_a3_tests::a3_write_conformance_plan_trees (M5_CONFORMANCE_TREES=<file>).
+Both classifiers read those trees under the M5 rules. The binding, restart, prep-receipt and calibration trees
+are built here, in the bytes the Rust writers produce (canonical compact entries, pretty receipts). Each case
+is layers of trees plus edits, a check, its arguments and the verdict both sides must give. A tree file is its
+text, or {"blob": sha256} naming a text stored once under "blobs" (the large records recur across trees).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+TESTS = Path(__file__).resolve().parent
+REPO = TESTS.parent.parent.parent
+sys.path.insert(0, str(TESTS.parent))
+
+import deck_signal_summary as dss  # noqa: E402
+
+FIXTURES = REPO / "mtg-kernel" / "tests" / "fixtures" / "cube_v1"
+PARITY = json.loads((FIXTURES / "dose_m5_restart_cases.json").read_text(encoding="utf-8"))
+OUT = FIXTURES / "m5_conformance_cases.json"
+
+
+def sha(data: str | bytes) -> str:
+    return hashlib.sha256(data.encode("utf-8") if isinstance(data, str) else data).hexdigest()
+
+
+def pretty(doc: object) -> str:
+    """The Rust to_canonical_pretty_json: two-space indent, ASCII, trailing LF, keys in struct order."""
+    return json.dumps(doc, indent=2, ensure_ascii=True) + "\n"
+
+
+def parity_manifest(name: str) -> dict:
+    return next(json.loads(case["manifest_json"]) for case in PARITY["cases"] if case["name"] == name)
+
+
+def hexd(byte: int) -> str:
+    return f"{byte:02x}" * 32
+
+
+# ---------------------------------------------------------------------------------------------
+# Bindings and restarts: M5-MANIFEST.md in the launcher's canonical entry syntax.
+
+CENSUS = {"run": "census-b-r3", "summary_sha256": hexd(0x11), "manifest_sha256": hexd(0x12),
+          "build_sha256": hexd(0x13), "fence_sha256": hexd(0x14), "authorization_sha256": hexd(0x15)}
+P1_PIN = {"checkpoint_sha256": hexd(0x21), "after_state_sha256": hexd(0x22), "card_database_sha256": hexd(0x23),
+          "table_sha256": hexd(0x24), "training_math": "m3", "source_binary_sha256": hexd(0x25),
+          "decoding": "sample-temp1-wide-v1"}
+P1_CONFIG = hexd(0x26)
+Q8 = dss.q8_sizing(3242591731706757 / 36028797018963968, observed=1024, halted=0, interruption=None).to_record()
+
+
+def manifest_text(entries: list[dict]) -> str:
+    """M5-MANIFEST.md: per entry `## Entry <seq>: <kind>`, a blank line and one fenced canonical compact JSON
+    block (sorted keys, ASCII), each prefix_sha256 over the bytes before it."""
+    out = ""
+    for seq, entry in enumerate(entries, 1):
+        body = {"seq": seq, "kind": entry["kind"], "time_et": "2026-12-08 01:00 ET",
+                "prefix_sha256": sha(out), "files": {}}
+        body.update({k: v for k, v in entry.items() if k not in ("kind", "_note")})
+        text = json.dumps(body, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+        out += f"## Entry {seq}: {entry['kind']}\n\n```json\n{text}\n```\n"
+    return out
+
+
+def signed(entry: dict, seq: int, line: str = "Research lead, restart authorized") -> tuple[dict, str]:
+    """`entry` lead-signed by its fixed note entry-<seq>.note.md; returns it and the note's text."""
+    note = f"Restart note.\n{line}\n"
+    return entry | {"signature_line": line, "note_path": f"entry-{seq}.note.md", "note_sha256": sha(note)}, note
+
+
+BASE = [{"kind": "d11_signed", "lead_branch": "lead"},
+        {"kind": "m5_census", "census": CENSUS, "scope": "drafted", "drafted_blocks": 15, "drafted_games": 200004,
+         "accepted": True},
+        {"kind": "m5_pilot", "role": "p1", "pin": P1_PIN, "config_sha256": P1_CONFIG},
+        {"kind": "m5_sizing", "q8": Q8, "initial_state_sha256": hexd(0x31)}]
+
+
+def read_set_entry(man: dict, **edits: object) -> dict:
+    entry = {"kind": "m5_read_set", "namespace": man["namespace"], "run": man["run"], "set": man["set"],
+             "plan_set_sha256": man["plan_set_sha256"], "units": man["units"], "reserved": man["reserved"],
+             "replaces": man["replaces"], "retired": man["retired"], "panel_sha256": man["panel_sha256"],
+             "tripwire": {"mode": "full", "baseline": CENSUS}, "pilot": P1_PIN, "config_sha256": P1_CONFIG}
+    for key, value in edits.items():
+        if value is None:
+            entry.pop(key)
+        else:
+            entry[key] = value
+    return entry
+
+
+def binding_tree(man: dict, entries: list[dict], notes: dict[int, str] | None = None) -> dict:
+    files = {"M5-MANIFEST.md": manifest_text(entries),
+             f"{man['namespace']}/{man['run']}/{man['set']}/manifest.json": pretty(man)}
+    for seq, note in (notes or {}).items():
+        files[f"entry-{seq}.note.md"] = note
+    return {"files": files, "dirs": []}
+
+
+def binding_cases(trees: dict, cases: list) -> None:
+    v1 = parity_manifest("v1 dose-0 fresh")
+    panel = {"kind": "m5_panel", "run": "v1", "panel_sha256": v1["panel_sha256"]}
+
+    def case(cid: str, man: dict, entries: list[dict], expect: str, about: str,
+             notes: dict[int, str] | None = None) -> None:
+        trees[cid] = binding_tree(man, entries, notes)
+        cases.append({"id": cid, "check": "binding", "trees": [cid], "edits": [],
+                      "args": {"manifest": "M5-MANIFEST.md",
+                               "set": f"{man['namespace']}/{man['run']}/{man['set']}"},
+                      "expect": expect, "about": about})
+
+    case("D01", v1, BASE + [panel, read_set_entry(v1)], "bound", "a complete v1 binding")
+    case("D02", v1, BASE + [panel, read_set_entry(v1, pilot=None)], "refused",
+         "the m5_read_set entry omits P1's pin")
+    case("D03", v1, BASE + [panel, read_set_entry(v1, config_sha256=None)], "refused",
+         "the m5_read_set entry omits P1's config digest")
+    bare_p1 = {"kind": "m5_pilot", "role": "p1"}
+    case("D04", v1, BASE[:2] + [bare_p1, BASE[3], panel, read_set_entry(v1, pilot=None, config_sha256=None)],
+         "refused", "both entries omit the pin and config: absent never equals absent")
+    case("D05", v1, BASE + [panel, read_set_entry(v1, tripwire={"mode": "full",
+                                                                  "baseline": CENSUS | {"run": "census-b-r9"}})],
+         "refused", "the binding names another census")
+    case("D06", v1, BASE + [read_set_entry(v1)], "refused", "a panel digest without its run's earlier m5_panel pin")
+    case("D07", v1, BASE + [panel, read_set_entry(v1) | {"host": "box-1"}], "refused",
+         "an entry names a host (an unknown field)")
+    census_dealt = dict(BASE[1], scope="dealt")
+    case("D08", v1, [BASE[0], census_dealt, BASE[2], BASE[3], panel, read_set_entry(v1)], "refused",
+         "the census entry is not Gate 2's drafted census")
+    # Restart lineage 2: dose-m5 v2's sets need lineage 2's lead-signed restart entry, whole.
+    v2 = parity_manifest("v2 restart of an interrupted v1 ordinal")
+    panel2 = {"kind": "m5_panel", "run": "v2", "panel_sha256": v2["panel_sha256"]}
+    seq = len(BASE) + 1
+    restart, note = signed({"kind": "restart", "lineage": 2, "initial_state_sha256": hexd(0x41)}, seq)
+    case("D09", v2, BASE + [restart, panel2, read_set_entry(v2)], "bound", "a signed restart lineage",
+         {seq: note})
+    stateless = {k: v for k, v in restart.items() if k != "initial_state_sha256"}
+    case("D10", v2, BASE + [stateless, panel2, read_set_entry(v2)], "refused",
+         "a signed restart without its checkpoint-0 state", {seq: note})
+    unsigned = {"kind": "restart", "lineage": 2, "initial_state_sha256": hexd(0x41)}
+    case("D11", v2, BASE + [unsigned, panel2, read_set_entry(v2)], "refused", "an unsigned restart stub")
+    pending, pending_note = signed({"kind": "restart", "lineage": 2, "initial_state_sha256": hexd(0x41)}, seq,
+                                   "Research lead, pending review")
+    case("D12", v2, BASE + [pending, panel2, read_set_entry(v2)], "refused",
+         "a restart signature line that is still pending", {seq: pending_note})
+    bad_checkpoint = restart | {"initial_checkpoint_sha256": "not-a-digest"}
+    case("D13", v2, BASE + [bad_checkpoint, panel2, read_set_entry(v2)], "refused",
+         "a restart's initial checkpoint pin that is no sha256", {seq: note})
+    case("D14", v2, BASE + [panel2, read_set_entry(v2)], "refused", "lineage 2 without its restart entry")
+    case("D16", v1, BASE + [panel], "refused", "a set without its m5_read_set entry")
+    case("D17", v1, BASE + [panel, read_set_entry(v1, pilot=P1_PIN | {"checkpoint_sha256": hexd(0x27)})],
+         "refused", "the binding names another checkpoint than P1's pin")
+    flagged = dss.q8_sizing(None, observed=1024, halted=0, interruption=None).to_record()
+    unauthorized = dict(BASE[3], q8=flagged)
+    case("D18", v1, BASE[:3] + [unauthorized, panel, read_set_entry(v1)], "refused",
+         "a Q8 record that needs the lead's sign-off, without its authorization line")
+    line = "Research lead, the undefined spread is authorized"
+    sizing_note = f"Sizing note.\n{line}\n"
+    authorized = dict(BASE[3], q8=flagged, lead_authorization=line, note_path="entry-4.note.md",
+                      note_sha256=sha(sizing_note))
+    case("D19", v1, BASE[:3] + [authorized, panel, read_set_entry(v1)], "bound",
+         "a flagged Q8 record with the lead's signed authorization", {4: sizing_note})
+    k2 = parity_manifest("v2 dose-11, the last ordinal")
+    case("D15", k2, BASE + [restart, panel2, read_set_entry(k2)], "refused",
+         "a K2-phase read plays the gate pilot, admitted only in PR5", {seq: note})
+
+
+# ---------------------------------------------------------------------------------------------
+# M5 prep receipts in history: platform-free, everywhere.
+
+def prep_tree(name: str) -> tuple[dict, str]:
+    man = parity_manifest(name)
+    man["executions"] = [{"execution": 0, "reason": "first", "expired_games": [], "binary": hexd(0x51),
+                          "platform": "x86_64-windows", "claim_id": "m5-conformance-claim"}]
+    path = f"{man['namespace']}/{man['run']}/{man['set']}"
+    return {"files": {f"{path}/manifest.json": pretty(man)}, "dirs": []}, path
+
+
+def prep_receipt(man_path: str, trees: dict, tree: str, platform: bool = False) -> str:
+    man = json.loads(trees[tree]["files"][f"{man_path}/manifest.json"])
+    receipt = {"execution": 0, "plan_set_sha256": man["plan_set_sha256"], "binary": hexd(0x51)}
+    if platform:
+        receipt["platform"] = "x86_64-windows"
+    receipt.update({"ended": "interrupted", "outputs": []})
+    return pretty(receipt)
+
+
+def prep_cases(trees: dict, cases: list) -> None:
+    trees["prep_dose"], dose = prep_tree("v3 prep-dose restart of v2's")
+    trees["prep_panel"], panel = prep_tree("v1 prep-panel")
+
+    def case(cid: str, tree: str, path: str, edits: list, expect: object, about: str) -> None:
+        cases.append({"id": cid, "check": "prep_history", "trees": [tree], "edits": edits,
+                      "args": {"set": path}, "expect": expect, "about": about})
+
+    absent = {"state": "absent"}
+    case("C01", "prep_dose", dose, [], {"states": [{"state": "declared"}, absent], "history": "pending"},
+         "a declared prep execution that never started is pending")
+    case("C02", "prep_dose", dose, [{"op": "mkdir", "path": f"{dose}/exec-0"}],
+         {"states": [{"state": "started"}, absent], "history": "interrupted"},
+         "an empty attempt folder is a started execution")
+    receipt = {"op": "write", "path": f"{dose}/exec-0/execution.json",
+               "text": prep_receipt(dose, trees, "prep_dose")}
+    case("C03", "prep_dose", dose, [receipt], {"states": [{"state": "interrupted"}, absent],
+                                               "history": "interrupted"},
+         "an interrupted prep receipt in the platform-free M5 layout")
+    with_platform = dict(receipt, text=prep_receipt(dose, trees, "prep_dose", platform=True))
+    case("C04", "prep_dose", dose, [with_platform], "refused", "a dose-m5 prep receipt that names a platform")
+    panel_receipt = {"op": "write", "path": f"{panel}/exec-0/execution.json",
+                     "text": prep_receipt(panel, trees, "prep_panel")}
+    case("C05", "prep_panel", panel, [panel_receipt], {"states": [{"state": "interrupted"}, absent],
+                                                       "history": "pending"},
+         "an interrupted prep-panel is never replaced")
+    case("C06", "prep_dose", dose, [{"op": "mkdir", "path": f"{dose}/.supervisor-exec-0"}],
+         {"states": [{"state": "started"}, absent], "history": "interrupted"},
+         "an empty journal folder is a started execution too")
+
+
+# ---------------------------------------------------------------------------------------------
+# Calibration identities: compared as admitted values, not shapes.
+
+P1_INFO = {"kind": "checkpoint", "pin": P1_PIN["checkpoint_sha256"], "decoding": P1_PIN["decoding"]}
+BINARY = hexd(0x61)
+
+
+def ring_tree() -> dict:
+    """A ring execution 0 that a worker death stopped before its first game: whole, and small."""
+    base = "m5-calibration/v1/exec-0"
+    sidecar = {"schema": dss.PILOT_PATH_SCHEMA, "namespace": "m5-calibration", "run": "v1", "segment": None,
+               "update": None, "pilot": P1_INFO, "sample_denom": 16, "total_games": 0, "sampled_games": 0,
+               "sampled_attempts": 0, "sampled_decisions": 0, "sampled_refused_decisions": 0,
+               "offered_decisions_null": 0, "offered_actions_null": 0, "chosen_null": 0,
+               "offered_decisions_by_card": {}, "offered_actions_by_card": {}, "chosen_by_card": {}}
+    stop = {"schema": dss.CALIBRATION_STOP_SCHEMA, "namespace": "m5-calibration", "run": "v1", "execution": 0,
+            "kind": "process_death", "game": 0, "observed_games": 0, "firing": None}
+    files = {"games.jsonl": "", "pilot_path.json": pretty(sidecar), "stop.json": pretty(stop)}
+    receipt = {"schema": dss.CALIBRATION_EXECUTION_SCHEMA, "namespace": "m5-calibration", "run": "v1",
+               "execution": 0, "planned_games": 1024, "observed_games": 0, "ended": "interrupted",
+               "stop": "process_death", "watchdog_halts": [], "watchdog": "none", "binary": BINARY,
+               "pilot": P1_INFO, "files": {name: sha(text) for name, text in sorted(files.items())}}
+    out = {f"{base}/{name}": text for name, text in files.items()}
+    out[f"{base}/timing.jsonl"] = ""
+    out[f"{base}/execution.json"] = pretty(receipt)
+    return {"files": out, "dirs": []}
+
+
+def calibration_cases(trees: dict, cases: list) -> None:
+    trees["ring_death"] = ring_tree()
+    base = "m5-calibration/v1/exec-0"
+
+    def case(cid: str, admitted: dict, edits: list, expect: str, about: str) -> None:
+        cases.append({"id": cid, "check": "calibration", "trees": ["ring_death"], "edits": edits,
+                      "args": {"run": "m5-calibration/v1", "run_id": "v1", "execution": 0,
+                               "admitted": admitted},
+                      "expect": expect, "about": about})
+
+    admitted = {"binary": BINARY, "pilot": P1_INFO}
+    case("E01", admitted, [], "accepted", "the receipt names the admitted launcher and P1")
+    case("E02", admitted | {"binary": hexd(0x62)}, [], "refused",
+         "a digest-shaped binary that is not the admitted launcher's")
+    case("E03", admitted | {"pilot": P1_INFO | {"pin": hexd(0x63)}}, [], "refused",
+         "a digest-shaped checkpoint that is not P1's")
+    case("E04", admitted | {"pilot": P1_INFO | {"decoding": "greedy"}}, [], "refused",
+         "P1's checkpoint under another decoding")
+    receipt = trees["ring_death"]["files"][f"{base}/execution.json"]
+    case("E05", admitted, [{"op": "write", "path": f"{base}/.execution.json.tmp-7-0", "text": receipt}],
+         "accepted", "the publisher's staging name beside the verified receipt is its known debris")
+    case("E06", admitted, [{"op": "mkdir", "path": f"{base}/.execution.json.tmp-7-0"}], "refused",
+         "a folder with the staging name is no publisher debris")
+    case("E07", admitted, [{"op": "write", "path": f"{base}/.execution.json.tmp-x", "text": receipt}],
+         "refused", "a name the publisher never stages is a forbidden extra file")
+
+
+# ---------------------------------------------------------------------------------------------
+# Execution states and acceptance, on the Rust trees.
+
+SET = "test/v1/fixed"
+
+
+def plan_cases(plan_trees: dict, trees: dict, cases: list) -> None:
+    for name, tree in plan_trees.items():
+        trees[f"plan_{name}"] = tree
+
+    def expired(name: str, e: int) -> list[list[int]]:
+        """The watchdog halts a generated tree's records hold, as [pod, game] (data, not a verdict)."""
+        files = plan_trees[name]["files"]
+        out = []
+        for path, text in sorted(files.items()):
+            if path.startswith(f"{SET}/exec-{e}/records/"):
+                record = json.loads(text)
+                out += [[record["pod_index"], g["game"]] for g in record["games"] for a in g["attempts"]
+                        if a["stop_kind"] == "terminal:watchdog"]
+        return sorted(out)
+
+    def manifest_with_rerun(name: str, expired_games: list[list[int]]) -> str:
+        man = json.loads(plan_trees[name]["files"][f"{SET}/manifest.json"])
+        first = man["executions"][0]
+        man["executions"].append({k: (1 if k == "execution" else "watchdog_rerun" if k == "reason"
+                                      else expired_games if k == "expired_games" else v)
+                                  for k, v in first.items()})
+        return pretty(man)
+
+    absent = {"state": "absent"}
+    e0 = expired("halted", 0)
+    vbw0 = {"state": "void_by_watchdog", "expired_games": e0}
+
+    def standing(cid, layers, edits, states, status, history, about):
+        expect = "refused" if states is None else {"states": states, "standing": status, "history": history}
+        cases.append({"id": cid, "check": "plan_standing", "trees": layers, "edits": edits,
+                      "args": {"set": SET}, "expect": expect, "about": about})
+
+    def acceptance(cid, layers, edits, execution, expect, about):
+        cases.append({"id": cid, "check": "acceptance", "trees": layers, "edits": edits,
+                      "args": {"set": SET, "execution": execution}, "expect": expect, "about": about})
+
+    pending0 = {"standing": "pending", "execution": 0, "expired_games": []}
+    standing("A01", ["plan_declared"], [], [{"state": "declared"}, absent], pending0, "pending",
+             "execution 0 declared, no attempt folder")
+    for cid, folder in (("A02", "exec-0"), ("A03", ".supervisor-exec-0")):
+        standing(cid, ["plan_declared"], [{"op": "mkdir", "path": f"{SET}/{folder}"}],
+                 [{"state": "started"}, absent], {"standing": "void", "execution": 0, "cause": "unpublished"},
+                 "interrupted", f"an empty {folder} is evidence that execution 0 started")
+    receipt0 = plan_trees["published"]["files"][f"{SET}/exec-0/execution.json"]
+    standing("A04", ["plan_published"],
+             [{"op": "remove", "path": f"{SET}/exec-0/execution.json"},
+              {"op": "write", "path": f"{SET}/exec-0/.execution.json.tmp-7-0", "text": receipt0}],
+             [{"state": "started"}, absent], {"standing": "void", "execution": 0, "cause": "unpublished"},
+             "interrupted", "a staging name without its final receipt publishes nothing")
+    standing("A05", ["plan_published"], [], [{"state": "published"}, absent],
+             {"standing": "read", "execution": 0}, "complete", "a complete execution 0 without a halt")
+    standing("A06", ["plan_published"],
+             [{"op": "write", "path": f"{SET}/exec-0/.execution.json.tmp-7-0", "text": receipt0}],
+             [{"state": "published"}, absent], {"standing": "read", "execution": 0}, "complete",
+             "the publisher's two-name state is its known debris")
+    standing("A07", ["plan_published"],
+             [{"op": "write", "path": f"{SET}/exec-0/.execution.json.tmp-x", "text": receipt0}],
+             None, None, None, "a name the publisher never stages is refused")
+    standing("A08", ["plan_halted"], [], [vbw0, absent],
+             {"standing": "pending", "execution": 1, "expired_games": e0}, "pending",
+             "a complete execution 0 voided by a watchdog halt awaits its rerun")
+    declared1 = {"op": "write", "path": f"{SET}/manifest.json", "text": manifest_with_rerun("halted", e0)}
+    standing("A09", ["plan_halted"], [declared1], [vbw0, {"state": "declared"}],
+             {"standing": "pending", "execution": 1, "expired_games": e0}, "pending",
+             "a declared but unstarted rerun is pending in every consumer")
+    standing("A10", ["plan_halted"], [declared1, {"op": "mkdir", "path": f"{SET}/exec-1"}],
+             [vbw0, {"state": "started"}], {"standing": "void", "execution": 1, "cause": "unpublished"},
+             "interrupted", "a started rerun without its receipt is void and never replays")
+    standing("A11", ["plan_died"], [], [{"state": "interrupted"}, absent],
+             {"standing": "void", "execution": 0, "cause": "interrupted"}, "interrupted",
+             "a process death interrupts execution 0")
+    standing("A12", ["plan_fired"], [], [{"state": "void_by_tripwire"}, absent],
+             {"standing": "void", "execution": 0, "cause": "tripwire"}, "interrupted",
+             "execution 0's Full-mode window fired")
+    standing("A13", ["plan_rerun_published"], [], [vbw0, {"state": "published"}],
+             {"standing": "read", "execution": 1}, "complete", "the rerun completed without an expiry")
+    standing("A14", ["plan_rerun_hang"], [],
+             [vbw0, {"state": "void_by_watchdog", "expired_games": expired("rerun_hang", 1)}],
+             {"standing": "void", "execution": 1, "cause": "hang"}, "interrupted",
+             "the rerun expired on the same game: a hang")
+    standing("A15", ["plan_rerun_other_game"], [],
+             [vbw0, {"state": "void_by_watchdog", "expired_games": expired("rerun_other_game", 1)}],
+             {"standing": "void", "execution": 1, "cause": "infrastructure_failure"}, "infrastructure_failure",
+             "the rerun expired on another game: a void infrastructure failure")
+    standing("A16", ["plan_published"], [{"op": "mkdir", "path": f"{SET}/exec-1"}], None, None, None,
+             "an attempt of execution 1 beside a final execution 0 is refused")
+    wrong = {"op": "write", "path": f"{SET}/manifest.json", "text": manifest_with_rerun("halted", [[0, 30]])}
+    standing("A17", ["plan_halted"], [wrong], None, None, None,
+             "a rerun entry that does not list execution 0's expired games")
+
+    acceptance("B01", ["plan_published"], [], 0, "accepted", "a whole execution")
+    for cid, folder, name in (("B02", "timing", "pod-0.jsonl"), ("B03", "pilot_path", "pod-000000.json"),
+                              ("B04", "records", "pod-0.json")):
+        acceptance(cid, ["plan_published"],
+                   [{"op": "remove", "path": f"{SET}/exec-0/{folder}/{name}"},
+                    {"op": "mkdir", "path": f"{SET}/exec-0/{folder}/{name}"}], 0, "refused",
+                   f"a folder carrying the expected {folder} file name is no regular file")
+    acceptance("B05", ["plan_fired"], [], 0, "accepted", "a typed firing record")
+    tripwire_path = f"{SET}/exec-0/tripwire.json"
+    tripwire = json.loads(plan_trees["fired"]["files"][tripwire_path])
+    for cid, firing, about in (
+            ("B06", {}, "an untyped firing"),
+            ("B07", tripwire["firing"] | {"games": "5"}, "a firing count that is a string"),
+            ("B08", tripwire["firing"] | {"rule": {"target": "card"}}, "a card rule without its fields"),
+            ("B09", tripwire["firing"] | {"rule": {"target": "unknown"}}, "an unknown rule target"),
+            ("B10", tripwire["firing"] | {"extra": 1}, "a firing with an unknown field")):
+        acceptance(cid, ["plan_fired"], [{"op": "write", "path": tripwire_path,
+                                          "text": pretty(tripwire | {"firing": firing})}], 0, "refused", about)
+    acceptance("B11", ["plan_published"],
+               [{"op": "write", "path": f"{SET}/exec-0/.execution.json.tmp-7-0", "text": receipt0}], 0,
+               "accepted", "the publisher's staging name beside the verified receipt")
+    acceptance("B12", ["plan_published"], [{"op": "mkdir", "path": f"{SET}/exec-0/.execution.json.tmp-7-0"}], 0,
+               "refused", "a folder with the staging name is no publisher debris")
+
+
+def main(argv: list[str]) -> int:
+    plan_trees = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
+    trees: dict = {}
+    cases: list = []
+    plan_cases(plan_trees, trees, cases)
+    prep_cases(trees, cases)
+    binding_cases(trees, cases)
+    calibration_cases(trees, cases)
+    ids = [case["id"] for case in cases]
+    assert len(ids) == len(set(ids)), ids
+    # Every file text over 2 KiB is stored once, by its digest; a tree names it as {"blob": digest}.
+    blobs: dict[str, str] = {}
+    for tree in trees.values():
+        for path, text in tree["files"].items():
+            if len(text) > 2048:
+                blobs[sha(text)] = text
+                tree["files"][path] = {"blob": sha(text)}
+    doc = {"schema": "mtg-kernel-m5-conformance/v1",
+           "about": "PR4 round A3 item 3: one set of evidence cases; the Rust validators (examples/"
+                    "cube_training_launcher/a3_tests.rs) and the Python ones (tools/cube_v1/tests/"
+                    "test_m5_conformance.py) run every case to its expected verdict. Built by "
+                    "tools/cube_v1/tests/m5_conformance_build.py.",
+           "blobs": blobs, "trees": trees, "cases": cases}
+    OUT.write_bytes((json.dumps(doc, indent=1, ensure_ascii=True) + "\n").encode("utf-8"))
+    print(f"{len(cases)} cases, {OUT.stat().st_size} bytes")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

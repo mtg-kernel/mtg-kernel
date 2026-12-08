@@ -79,8 +79,12 @@ def render_m5_manifest(entries: list[dict]) -> bytes:
     return out
 
 
-CENSUS = {"run": "census-b-r3", "summary_sha256": "1" * 64}
-P1_PIN = {"checkpoint_sha256": "2" * 64, "decoding": "sample-temp1-wide-v1"}
+# PR4 round A3 item 3: typed like the Rust entries (CensusBaselinePin, PilotPin), every field present.
+CENSUS = {"run": "census-b-r3", "summary_sha256": "1" * 64, "manifest_sha256": "1a" * 32,
+          "build_sha256": "1b" * 32, "fence_sha256": "1c" * 32, "authorization_sha256": "1d" * 32}
+P1_PIN = {"checkpoint_sha256": "2" * 64, "after_state_sha256": "2a" * 32, "card_database_sha256": "2b" * 32,
+          "table_sha256": "2c" * 32, "training_math": "m3", "source_binary_sha256": "2d" * 32,
+          "decoding": "sample-temp1-wide-v1"}
 P1_CONFIG = "3" * 64
 Q8_RECORD = dss.q8_sizing(3242591731706757 / 36028797018963968, observed=1024, halted=0,
                           interruption=None).to_record()
@@ -120,7 +124,9 @@ def parity_case(name: str) -> dict:
 def m5_spec(directory: Path, *entries: dict, name: str = "M5-MANIFEST.md") -> read_sets.M5ManifestSpec:
     """A pinned M5-MANIFEST.md through Gate 4 plus `entries`, written to `directory` with the signed notes
     of its signed entries beside it (D0's rule: entry-<seq>.note.md holds the signature line)."""
-    base = [{"kind": "d11_signed", "lead_branch": "lead"}, {"kind": "m5_census", "census": CENSUS},
+    base = [{"kind": "d11_signed", "lead_branch": "lead"},
+            {"kind": "m5_census", "census": CENSUS, "scope": "drafted", "drafted_blocks": 15,
+             "drafted_games": 200004, "accepted": True},
             {"kind": "m5_pilot", "role": "p1", "pin": P1_PIN, "config_sha256": P1_CONFIG},
             {"kind": "m5_sizing", "q8": Q8_RECORD, "initial_state_sha256": "5" * 64}]
     rendered = []
@@ -190,7 +196,7 @@ class DoseM5RestartReservationsTest(unittest.TestCase):
         fresh = parity_case("v1 dose-0 fresh")
         panel = bound(fresh)[0]
         for key, value, message in (
-                ("tripwire", {"mode": "full", "baseline": {"run": "census-b-r9"}}, "Full mode on the Gate 2"),
+                ("tripwire", {"mode": "full", "baseline": CENSUS | {"run": "census-b-r9"}}, "Full mode on the Gate 2"),
                 ("tripwire", {"mode": "q9"}, "Full mode on the Gate 2"),
                 ("pilot", P1_PIN | {"checkpoint_sha256": "6" * 64}, "P1's pin and config"),
                 ("config_sha256", "7" * 64, "P1's pin and config")):
@@ -401,10 +407,12 @@ def ring_sidecar(rows: list[dict], run: str = "v1") -> dict:
 
 
 P1_INFO = {"kind": "checkpoint", "pin": "c" * 64, "decoding": "sample-temp1-wide-v1"}
+# PR4 round A3 item 5: the identities the launcher admits, which reporting compares as values.
+ADMITTED = {"binary": "b" * 64, "pilot": P1_INFO}
 
 
 def write_ring(exec_dir: Path, rows: list[dict], *, stop: dict | None = None, ended: str = "complete",
-               watchdog: str | None = None, timing: bool = True) -> None:
+               watchdog: str | None = None, timing: bool = True, execution: int = 0) -> None:
     """One whole ring execution in `exec_dir` (`<run>/exec-<e>`), as the Rust launcher writes it."""
     exec_dir.mkdir(parents=True)
     games = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows).encode("utf-8")
@@ -424,7 +432,7 @@ def write_ring(exec_dir: Path, rows: list[dict], *, stop: dict | None = None, en
         watchdog = (kind if kind in ("hang", "watchdog_stop")
                     else "rerun_pending" if ended == "complete" and halts else "none")
     receipt = {"schema": dss.CALIBRATION_EXECUTION_SCHEMA, "namespace": "m5-calibration", "run": "v1",
-               "execution": 0, "planned_games": 1024, "observed_games": len(rows), "ended": ended,
+               "execution": execution, "planned_games": 1024, "observed_games": len(rows), "ended": ended,
                "stop": None if stop is None else stop["kind"], "watchdog_halts": halts, "watchdog": watchdog,
                "binary": "b" * 64, "pilot": P1_INFO, "files": files}
     (exec_dir / "execution.json").write_bytes((json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
@@ -458,7 +466,7 @@ class CalibrationA3Test(unittest.TestCase):
     def summary(self, name: str, **kwargs) -> dict:
         exec_dir = self.exec_dir(name)
         write_ring(exec_dir, kwargs.pop("rows", self.rows), **kwargs)
-        return dss.calibration_summary(exec_dir, resamples=200)
+        return dss.calibration_summary(exec_dir, resamples=200, admitted=ADMITTED)
 
     def test_a_rate_firing_with_every_game_observed_voids_the_ring(self):
         stop = {"schema": dss.CALIBRATION_STOP_SCHEMA, "namespace": "m5-calibration", "run": "v1",
@@ -499,7 +507,7 @@ class CalibrationA3Test(unittest.TestCase):
         exec_dir = self.exec_dir("watchdog-unrecorded")
         write_ring(exec_dir, rows, watchdog="none")
         with self.assertRaisesRegex(ValueError, "watchdog disposition"):
-            dss.calibration_summary(exec_dir, resamples=200)
+            dss.calibration_summary(exec_dir, resamples=200, admitted=ADMITTED)
 
     def test_a_short_ring_reports_missing_games(self):
         stop = {"schema": dss.CALIBRATION_STOP_SCHEMA, "namespace": "m5-calibration", "run": "v1",
@@ -515,18 +523,18 @@ class CalibrationA3Test(unittest.TestCase):
         write_ring(exec_dir, self.rows)
         (exec_dir / "stop.json").write_bytes(b"{}\n")
         with self.assertRaises(ValueError):
-            dss.calibration_summary(exec_dir, resamples=200)
+            dss.calibration_summary(exec_dir, resamples=200, admitted=ADMITTED)
 
     def test_the_whole_execution_is_validated(self):
         # Finding 8: timing is required, the receipt names this run's directory, and the sidecar is the rows'.
         exec_dir = self.exec_dir("no-timing")
         write_ring(exec_dir, self.rows, timing=False)
         with self.assertRaisesRegex(ValueError, "listing"):
-            dss.calibration_summary(exec_dir, resamples=200)
+            dss.calibration_summary(exec_dir, resamples=200, admitted=ADMITTED)
         exec_dir = self.root / "elsewhere" / "v2" / "exec-0"
         write_ring(exec_dir, self.rows)
         with self.assertRaisesRegex(ValueError, "this run's calibration receipt"):
-            dss.calibration_summary(exec_dir, resamples=200)
+            dss.calibration_summary(exec_dir, resamples=200, admitted=ADMITTED)
         exec_dir = self.exec_dir("sidecar")
         write_ring(exec_dir, self.rows)
         side = json.loads((exec_dir / "pilot_path.json").read_text(encoding="utf-8"))
@@ -537,11 +545,61 @@ class CalibrationA3Test(unittest.TestCase):
         receipt["files"]["pilot_path.json"] = hashlib.sha256(raw).hexdigest()
         (exec_dir / "execution.json").write_bytes((json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
         with self.assertRaisesRegex(ValueError, "pilot_path.json disagrees"):
-            dss.calibration_summary(exec_dir, resamples=200)
+            dss.calibration_summary(exec_dir, resamples=200, admitted=ADMITTED)
+
+
+class CalibrationRoundA3Test(unittest.TestCase):
+    """PR4 round A3 item 5: reporting compares the admitted identities as values, reconciles execution 1's
+    first expiry with execution 0 and its stop record, and knows the publisher's debris (item 6)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.rows = [ring_line(i, result="win" if (i * 7) % 3 else "loss") for i in range(1024)]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_a_complete_rerun_with_an_unresolved_halt_publishes_nothing(self):
+        # Execution 0 completed with a watchdog halt; a complete execution 1 that also holds one has no stop
+        # record naming its first expiry, so it is refused, never reported (no spread).
+        run_dir = self.root / "unresolved" / "v1"
+        rows0 = list(self.rows)
+        rows0[17] = expiring(rows0[17])
+        write_ring(run_dir / "exec-0", rows0)
+        rows1 = [ring_line(i, result="win" if (i * 7) % 3 else "loss", execution=1) for i in range(1024)]
+        rows1[17] = expiring(rows1[17])
+        write_ring(run_dir / "exec-1", rows1, watchdog="none", execution=1)
+        with self.assertRaisesRegex(ValueError, "not resolved by its stop record"):
+            dss.calibration_summary(run_dir / "exec-1", resamples=200, admitted=ADMITTED)
+
+    def test_the_identities_are_compared_as_admitted_values(self):
+        exec_dir = self.root / "identities" / "v1" / "exec-0"
+        write_ring(exec_dir, self.rows)
+        dss.calibration_summary(exec_dir, resamples=200, admitted=ADMITTED)
+        for admitted in (ADMITTED | {"binary": "e" * 64}, ADMITTED | {"pilot": P1_INFO | {"pin": "f" * 64}},
+                         ADMITTED | {"pilot": P1_INFO | {"decoding": "greedy"}}):
+            with self.subTest(admitted=admitted), self.assertRaisesRegex(ValueError, "admitted"):
+                dss.calibration_summary(exec_dir, resamples=200, admitted=admitted)
+
+    def test_the_publishers_staging_name_beside_the_receipt_is_its_debris(self):
+        exec_dir = self.root / "debris" / "v1" / "exec-0"
+        write_ring(exec_dir, self.rows)
+        (exec_dir / ".execution.json.tmp-7-0").write_bytes((exec_dir / "execution.json").read_bytes())
+        dss.calibration_summary(exec_dir, resamples=200, admitted=ADMITTED)
+        (exec_dir / ".execution.json.tmp-x").write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "listing"):
+            dss.calibration_summary(exec_dir, resamples=200, admitted=ADMITTED)
 
 
 class StrictJsonTest(unittest.TestCase):
     """PR4 round A2 finding 9: Python reads every JSON input with the one strict reader."""
+
+    def test_the_calibration_reader_refuses_nonfinite_constants(self):
+        # PR4 round A3 item 5.
+        for raw in (b'{"a":NaN}', b'{"a":-Infinity}', b'[Infinity]'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                dss._strict_json(raw, "x")
 
     def test_the_readers_refuse_duplicate_members(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -578,6 +636,11 @@ class ReferralFromQ8Test(unittest.TestCase):
         record["marks"]["b1"]["dose_reads"][-1] += 1
         with self.assertRaises(ValueError):
             dss.dose_ordinals_from_q8_record(record)
+
+
+TYPED_FIRING = {"window": 0, "rule": {"target": "stop_kind", "stop_kind": "known", "min_games": 5,
+                                     "rate_threshold_bits": None},
+                "games": 5, "denominator": 4, "observed_rate_bits": None}
 
 
 class M5ExecutionAcceptanceTest(unittest.TestCase):
@@ -637,9 +700,17 @@ class M5ExecutionAcceptanceTest(unittest.TestCase):
             self.check("interrupted")
         tripwire = {"schema": read_sets.READ_TRIPWIRE_SCHEMA, "namespace": "dose-m5", "run": "v1",
                     "set": "dose-0", "execution": 0, "planned_games": 4, "observed_games": 4, "game": 3,
-                    "pod_index": 0, "pod_game": 3, "firing": {}}
+                    "pod_index": 0, "pod_game": 3, "firing": TYPED_FIRING}
         (self.exec_dir / "tripwire.json").write_text(json.dumps(tripwire), encoding="utf-8")
         self.check("interrupted")
+        # Round A3 item 3 (review item 6): the firing is typed at acceptance, never later in reporting.
+        for firing in ({}, TYPED_FIRING | {"games": True}, TYPED_FIRING | {"rule": {"target": "card"}},
+                       TYPED_FIRING | {"extra": 1}):
+            (self.exec_dir / "tripwire.json").write_text(json.dumps(tripwire | {"firing": firing}),
+                                                         encoding="utf-8")
+            with self.assertRaisesRegex(read_sets.SetError, "firing"):
+                self.check("interrupted")
+        (self.exec_dir / "tripwire.json").write_text(json.dumps(tripwire), encoding="utf-8")
         (self.exec_dir / "tripwire.json").write_text(json.dumps(tripwire | {"pod_game": 2}), encoding="utf-8")
         with self.assertRaisesRegex(read_sets.SetError, "complete planned games"):
             self.check("interrupted")

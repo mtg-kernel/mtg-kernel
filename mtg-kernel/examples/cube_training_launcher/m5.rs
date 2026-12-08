@@ -77,7 +77,7 @@ use super::{
 pub(super) use calibrate::calibration_run_number;
 use mtg_kernel::cube_pilot_adapter_v1::{D9ExportV1, D9PilotConfig};
 use mtg_kernel::cube_pod_runner_v1::{seed, PodPins, SeedPart, DEFAULT_WATCHDOG_SECONDS};
-use mtg_kernel::cube_read_plan_v1::sha256_hex;
+use mtg_kernel::cube_read_plan_v1::{sha256_hex, verify_m5_panel_pin};
 use mtg_kernel::cube_seat_v1::GamePilot;
 use mtg_kernel::cube_training_driver_v1::{
     load_checkpoint_read_only_bytes_v1, m5_panel_digest, m5_pilot_config_sha256, m5_run_id,
@@ -177,7 +177,7 @@ fn platform() -> String {
     format!("{}-{}", env::consts::ARCH, env::consts::OS)
 }
 
-fn unique<'a>(
+pub(super) fn unique<'a>(
     entries: &'a [Value],
     kind: &str,
     keep: impl Fn(&Value) -> bool,
@@ -285,10 +285,9 @@ fn check_lead_signature(entry: &Value, line_field: &str, note: &[u8]) -> ResultB
 }
 
 /// The note a hashed entry binds, as read and digest-checked at admission.
-fn bound_note<'a>(admitted: &'a Admitted, entry: &Value) -> ResultBox<&'a [u8]> {
+fn bound_note_of<'a>(notes: &'a BTreeMap<u64, Vec<u8>>, entry: &Value) -> ResultBox<&'a [u8]> {
     let seq = entry["seq"].as_u64().ok_or("manifest entry has no seq")?;
-    Ok(admitted
-        .notes
+    Ok(notes
         .get(&seq)
         .ok_or_else(|| format!("manifest entry {seq} has no signed note"))?)
 }
@@ -399,19 +398,15 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
     .load()?;
     let manifest = inputs.manifest.read()?;
     refuse_host_bytes("M5-MANIFEST.md", &manifest, &machine)?;
-    // Prefix digests are over the committed LF bytes.
-    if !manifest.ends_with(b"\n") || manifest.contains(&b'\r') {
-        return Err("M5-MANIFEST.md must use LF line endings and end with LF".into());
-    }
-    // Refinement 3: host-free by construction, canonical entries only.
-    let entries = verify_m5_manifest_bytes(&manifest)?;
-    if entries[0]["kind"] != "d11_signed"
-        || !entries[0]["lead_branch"]
-            .as_str()
-            .is_some_and(valid_lead_branch)
-    {
-        return Err("M5-MANIFEST.md must begin with d11_signed and a valid lead_branch".into());
-    }
+    let manifest_dir = inputs
+        .manifest
+        .path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let (entries, notes) = admit_manifest_bytes(&manifest, &manifest_dir, &|what, bytes| {
+        refuse_host_bytes(what, bytes, &machine)
+    })?;
     let record = inputs.build_record.sha256.as_str();
     let build_entry = unique(&entries, "m5_build", |e| e["build_record_sha256"] == record)?
         .ok_or("M5-MANIFEST.md does not pin this build record")?;
@@ -420,6 +415,44 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
         .is_some_and(|files| files.values().any(|digest| digest.as_str() == Some(record)));
     if build_entry["platform"] != platform().as_str() || !files_pin_record {
         return Err("the build entry's platform or files differ".into());
+    }
+    Ok(Admitted {
+        tables,
+        entries,
+        launcher_sha256,
+        profile: build.profile,
+        machine_host: machine,
+        manifest_dir,
+        notes,
+    })
+}
+
+/// Each hashed entry's signed note by the entry's seq, read and digest-checked.
+pub(super) type SignedNotes = BTreeMap<u64, Vec<u8>>;
+
+/// The admitted M5-MANIFEST.md as a pure function of its bytes and folder
+/// (round A3 item 3: the conformance suite runs exactly this against
+/// `read_sets.py`): LF bytes; canonical typed entries (`verify_m5_manifest_bytes`,
+/// its panel rules included); `d11_signed` first with a valid lead branch; no
+/// host and no resume free text; and each bound note at its fixed name,
+/// digest-checked and scanned by `scan`.
+pub(super) fn admit_manifest_bytes(
+    manifest: &[u8],
+    manifest_dir: &Path,
+    scan: &dyn Fn(&str, &[u8]) -> ResultBox<()>,
+) -> ResultBox<(Vec<Value>, SignedNotes)> {
+    // Prefix digests are over the committed LF bytes.
+    if !manifest.ends_with(b"\n") || manifest.contains(&b'\r') {
+        return Err("M5-MANIFEST.md must use LF line endings and end with LF".into());
+    }
+    // Refinement 3: host-free by construction, canonical entries only.
+    let entries = verify_m5_manifest_bytes(manifest)?;
+    if entries[0]["kind"] != "d11_signed"
+        || !entries[0]["lead_branch"]
+            .as_str()
+            .is_some_and(valid_lead_branch)
+    {
+        return Err("M5-MANIFEST.md must begin with d11_signed and a valid lead_branch".into());
     }
     // Ruling 3: no manifest entry names a host, so no host enters hashed bytes.
     if entries.iter().any(|e| e.get("host").is_some()) {
@@ -450,12 +483,6 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
     }
     // Refinement 4: a hashed entry names its signed note only by the fixed
     // per-entry name. Each bound note is read once, digest-checked and scanned.
-    let manifest_dir = inputs
-        .manifest
-        .path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
     let mut notes = BTreeMap::new();
     for entry in &entries {
         if let Some(note) = entry.get("note_path") {
@@ -467,20 +494,12 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
                 )
                 .into());
             }
-            let bytes = read_signed_note(entry, &manifest_dir)?;
-            refuse_host_bytes("a signed note", &bytes, &machine)?;
+            let bytes = read_signed_note(entry, manifest_dir)?;
+            scan("a signed note", &bytes)?;
             notes.insert(seq, bytes);
         }
     }
-    Ok(Admitted {
-        tables,
-        entries,
-        launcher_sha256,
-        profile: build.profile,
-        machine_host: machine,
-        manifest_dir,
-        notes,
-    })
+    Ok((entries, notes))
 }
 
 /// D11.2 Gate 2: the census the manifest authorizes for this build record and fence.
@@ -495,18 +514,7 @@ fn census(
     let pin = serde_json::to_value(&baseline.pin)?;
     let entry = unique(&admitted.entries, "m5_census", |e| e["census"] == pin)?
         .ok_or("M5-MANIFEST.md does not authorize this census baseline")?;
-    if entry["scope"] != "drafted" {
-        return Err("a dealt census never serves as an M5 tripwire baseline".into());
-    }
-    if entry["drafted_blocks"] != M5_CENSUS_DRAFTED_BLOCKS
-        || entry["drafted_games"] != M5_CENSUS_DRAFTED_GAMES
-        || entry["accepted"] != true
-    {
-        return Err(
-            "the census is incomplete: Gate 2 needs 15 drafted blocks, 200,004 games and an accepted summary"
-                .into(),
-        );
-    }
+    census_entry_admits(entry)?;
     let evidence = baseline
         .pin
         .verify_m5(
@@ -520,6 +528,24 @@ fn census(
         )
         .map_err(|error| external("the census baseline", error.into()))?;
     Ok((baseline.pin.clone(), evidence))
+}
+
+/// Gate 2's census entry: a drafted census of 15 blocks and 200,004 games
+/// with an accepted summary (round A3 item 3: the conformance suite runs it).
+pub(super) fn census_entry_admits(entry: &Value) -> ResultBox<()> {
+    if entry["scope"] != "drafted" {
+        return Err("a dealt census never serves as an M5 tripwire baseline".into());
+    }
+    if entry["drafted_blocks"] != M5_CENSUS_DRAFTED_BLOCKS
+        || entry["drafted_games"] != M5_CENSUS_DRAFTED_GAMES
+        || entry["accepted"] != true
+    {
+        return Err(
+            "the census is incomplete: Gate 2 needs 15 drafted blocks, 200,004 games and an accepted summary"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Gate 3 and ruling 2: P1's certified pin, its exact `D9PilotConfig` digest and
@@ -602,8 +628,18 @@ fn lineage_plan(
     admitted: &Admitted,
     lineage: u64,
 ) -> ResultBox<(M5Sizing, String, Option<String>)> {
-    let sizing = unique(&admitted.entries, "m5_sizing", |_| true)?
-        .ok_or("M5-MANIFEST.md has no Gate 4 Q8 record")?;
+    lineage_plan_of(&admitted.entries, &admitted.notes, lineage)
+}
+
+/// [`lineage_plan`] as a pure function of the admitted entries and their
+/// signed notes (round A3 item 3: the conformance suite runs it).
+pub(super) fn lineage_plan_of(
+    entries: &[Value],
+    notes: &BTreeMap<u64, Vec<u8>>,
+    lineage: u64,
+) -> ResultBox<(M5Sizing, String, Option<String>)> {
+    let sizing =
+        unique(entries, "m5_sizing", |_| true)?.ok_or("M5-MANIFEST.md has no Gate 4 Q8 record")?;
     // D11.4 cases B2 and C: a flagged record needs the lead's launch authorization.
     let q8 = |entry: &Value| -> ResultBox<M5Sizing> {
         let (sizing, needs_sign_off) = M5Sizing::from_q8_record(&entry["q8"])?;
@@ -613,7 +649,7 @@ fn lineage_plan(
                     "the Q8 record needs the research lead's lead_authorization line".into(),
                 );
             }
-            check_lead_signature(entry, "lead_authorization", bound_note(admitted, entry)?)?;
+            check_lead_signature(entry, "lead_authorization", bound_note_of(notes, entry)?)?;
         }
         Ok(sizing)
     };
@@ -624,9 +660,9 @@ fn lineage_plan(
         return Ok((q8(sizing)?, state.to_owned(), None));
     }
     // D11.5 item 4: a restart lineage starts only under the lead's restart entry.
-    let restart = unique(&admitted.entries, "restart", |e| e["lineage"] == lineage)?
+    let restart = unique(entries, "restart", |e| e["lineage"] == lineage)?
         .ok_or_else(|| format!("restart lineage {lineage} has no restart entry"))?;
-    check_lead_signature(restart, "signature_line", bound_note(admitted, restart)?)?;
+    check_lead_signature(restart, "signature_line", bound_note_of(notes, restart)?)?;
     if restart.get("host").is_some() {
         return Err(
             "a restart entry never names a host; a replacement host needs a lead resume entry"
@@ -1976,23 +2012,35 @@ fn plan(
         ));
     }
     // PR4 part B with round A2 finding 6 (lead addendum, 2026-12-08 04:38Z
-    // item 1): B<n>'s first update runs only once Gate 4 has pinned
-    // dose-m5/v<n>'s panel by its one m5_panel entry. Only a fresh run starts
-    // that update (a resume continues a run that started), and the manifest is
-    // append-only, so every fresh B run checks it, after every check above.
+    // item 1) and round A3 item 4: B<n> trains only once Gate 4 has pinned
+    // dose-m5/v<n>'s panel by its one m5_panel entry, on accepted prep-panel
+    // evidence. Every B open that trains checks it, fresh or resumed (a resume
+    // from checkpoint zero included), as an input refusal after every check
+    // above (PR2's precedence).
     let panel_run = format!("v{lineage}");
-    if !args.prepare
-        && is_builder
-        && args.resume.is_none()
-        && m5_panel_digest(&admitted.entries, &panel_run).is_none()
-    {
-        return Err(external(
-            "M5-MANIFEST.md",
-            format!(
-                "it has no m5_panel entry for dose-m5/{panel_run}: {run} trains only after Gate 4 pins its panel"
+    if !args.prepare && is_builder {
+        let digest = m5_panel_digest(&admitted.entries, &panel_run).ok_or_else(|| {
+            external(
+                "M5-MANIFEST.md",
+                format!(
+                    "it has no m5_panel entry for dose-m5/{panel_run}: {run} trains only after Gate 4 pins its panel"
+                )
+                .into(),
             )
-            .into(),
-        ));
+        })?;
+        verify_m5_panel_pin(
+            &args.root.join(reads::NAMESPACE).join(&panel_run),
+            &digest,
+        )
+        .map_err(|error| {
+            external(
+                "M5-MANIFEST.md",
+                format!(
+                    "the m5_panel pin of dose-m5/{panel_run} does not stand on accepted prep-panel evidence: {error}"
+                )
+                .into(),
+            )
+        })?;
     }
     Ok(Plan {
         _lineage_lock: lineage_lock,

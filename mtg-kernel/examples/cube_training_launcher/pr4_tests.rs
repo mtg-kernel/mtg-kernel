@@ -12,7 +12,7 @@ use mtg_kernel::cube_seat_v1::PilotSampleCounts;
 use std::collections::BTreeMap;
 
 /// The spec's manifest with one more entry, re-pinned.
-fn with_entry(root: &Path, spec: &mut Value, kind: &str, body: Value) {
+pub(super) fn with_entry(root: &Path, spec: &mut Value, kind: &str, body: Value) {
     let path = spec["manifest"]["path"].as_str().unwrap().to_owned();
     let mut manifest = fs::read_to_string(path).unwrap();
     let seq = manifest.matches("## Entry ").count() + 1;
@@ -21,12 +21,12 @@ fn with_entry(root: &Path, spec: &mut Value, kind: &str, body: Value) {
 }
 
 /// D12's binding of `run`: Full mode on the spec's census.
-fn calibration_entry(spec: &Value, run: &str) -> Value {
+pub(super) fn calibration_entry(spec: &Value, run: &str) -> Value {
     json!({"run":run,"tripwire":{"mode":"full","baseline":spec["baseline"]["pin"]},
         "pilot":m5_spec_p1(spec),"config_sha256":spec["pilot_config"]["sha256"]})
 }
 
-fn calibrate_args(root: &Path, run: &str) -> Args {
+pub(super) fn calibrate_args(root: &Path, run: &str) -> Args {
     m5_args(root, "m5-calibrate", run)
 }
 
@@ -44,7 +44,7 @@ fn plan_with(args: &Args, spec: &Value, lock: fs::File) -> ResultBox<calibrate::
     calibrate::plan(args, &inputs, &admitted, lock)
 }
 
-fn calibration_plan(args: &Args, spec: &Value) -> ResultBox<calibrate::CalibrationPlan> {
+pub(super) fn calibration_plan(args: &Args, spec: &Value) -> ResultBox<calibrate::CalibrationPlan> {
     let lock = calibration_lock(args, spec);
     plan_with(args, spec, lock)
 }
@@ -77,8 +77,8 @@ fn with_known_baseline(root: &Path, spec: &mut Value) {
 /// A deterministic ring pilot: every game ends naturally after 4 decisions,
 /// won by p0 on even episodes, except the scripted game ends (by the deck pair
 /// and env seed of the game, so each logical game is addressed exactly).
-struct RingPilot {
-    ends: BTreeMap<u64, GameEnd>,
+pub(super) struct RingPilot {
+    pub(super) ends: BTreeMap<u64, GameEnd>,
 }
 
 impl RingPilot {
@@ -123,7 +123,7 @@ impl GamePilot for RingPilot {
 }
 
 /// The env seed of ring game `index`: attempt 0 of its deal's game seed.
-fn ring_env_seed(plan: &calibrate::CalibrationPlan, index: usize) -> u64 {
+pub(super) fn ring_env_seed(plan: &calibrate::CalibrationPlan, index: usize) -> u64 {
     mtg_kernel::cube_draft_v1::derive_seed(
         plan.ring.games[index].game_seed,
         mtg_kernel::cube_draft_v1::SeedStream::GameEnv,
@@ -227,6 +227,7 @@ fn m5_calibration_plays_the_ring_under_read_rules_and_publishes_last() {
             execution: 0,
             pilot: &calibrate::pilot_info(&plan.pin),
             binary: &plan.binary,
+            first_expired: None,
         },
     )
     .unwrap();
@@ -453,8 +454,10 @@ fn m5_read_refuses_a_set_without_its_binding_before_any_write() {
         .find(|case| case.name == "v1 dose-0 fresh")
         .unwrap()
         .manifest_json;
-    let manifest: Value = serde_json::from_str(&manifest_json).unwrap();
     let root = Scratch::new();
+    // Round A3 item 4: the set reads a panel pinned on accepted evidence.
+    let manifest_json = with_panel_evidence(&root.0, &manifest_json);
+    let manifest: Value = serde_json::from_str(&manifest_json).unwrap();
     let (_, mut spec) = m5_certified_fixture(&root.0);
     let set_dir = root.0.join("dose-m5/v1/dose-0");
     fs::create_dir_all(&set_dir).unwrap();
@@ -647,6 +650,16 @@ fn parity_manifest(name: &str, edits: &[(&str, &str)]) -> String {
     text
 }
 
+/// Round A3 item 4: `text` with its panel digest replaced by the digest of
+/// fresh prep-panel evidence for dose-m5/v1 under `root`, so a read of it
+/// stands on an accepted panel pin.
+fn with_panel_evidence(root: &Path, text: &str) -> String {
+    let manifest: Value = serde_json::from_str(text).unwrap();
+    let old = manifest["panel_sha256"].as_str().unwrap();
+    assert_eq!(text.matches(old).count(), 1);
+    text.replace(old, &super::a3_tests::write_panel_evidence(root, "v1"))
+}
+
 /// An `m5-read` of `dose-m5/v1/<set>` on the certified fixture, with the set's
 /// manifest written, its read declaration pinned and Gate 4's panel pin.
 fn read_fixture(root: &Path, set: &str, manifest_text: &str) -> (Args, Value) {
@@ -710,7 +723,7 @@ fn a2_a_read_binding_names_p1s_pin_and_config() {
     // Finding 1 (ruling 2): the binding carries the seven-field pin and config
     // digest of the pilot that plays the read, which must be P1's.
     let root = Scratch::new();
-    let text = parity_manifest("v1 dose-0 fresh", &[]);
+    let text = with_panel_evidence(&root.0, &parity_manifest("v1 dose-0 fresh", &[]));
     let manifest: Value = serde_json::from_str(&text).unwrap();
     let (args, spec) = read_fixture(&root.0, "dose-0", &text);
     let p1 = serde_json::to_value(m5_spec_p1(&spec)).unwrap();
@@ -786,7 +799,7 @@ fn a2_a_calibration_execution_is_validated_whole_before_its_rerun() {
 
 /// B1 prepared on the certified fixture, with its training_run entry, ready
 /// for a fresh `m5-run` (the prefix stays the preparation's).
-fn certified_prepared_for_run(root: &Path) -> Value {
+pub(super) fn certified_prepared_for_run(root: &Path) -> Value {
     let (_, spec) = m5_certified_fixture(root);
     let prepared = m5_launch(&m5_args(root, "m5-prepare", "b1"), &spec)
         .unwrap()
@@ -818,14 +831,9 @@ fn a2_m5_run_trains_b1_only_after_gate_4_pins_its_panel() {
         error.contains("no m5_panel entry for dose-m5/v1"),
         "{error}"
     );
+    // Round A3 item 4: the pin stands on accepted prep-panel evidence.
     let mut pinned = training.clone();
-    with_entry(
-        &root.0,
-        &mut pinned,
-        "m5_panel",
-        json!({"run":"v1","panel_sha256":"ab".repeat(32)}),
-    );
-    pinned["manifest_prefix_sha256"] = training["manifest_prefix_sha256"].clone();
+    super::a3_tests::pin_panel(&root.0, &mut pinned, "v1");
     // Pinned, the run opens and plays (this test binary is no D9 worker, so it
     // ends on a process-death stop).
     let receipts = m5_launch_writes(&run, &pinned).unwrap();
