@@ -20,6 +20,16 @@ equals the last config's except output_directory, iterations and initial_source.
 the last run's last output checkpoint; anything else exits 3 before any work. Knobs: follow_fail_at (exit 1 at that
 global update, only in a run that is not its process's first) and FAKE_FOLLOW_REFUSE (environment only: refuse
 every next config).
+
+Under `collection_policy_lag_v1` (mtg-kernel docs/design/collection_policy_lag_v1.md), as the native trainer:
+each batch after a run's first is played on the source the previous update started from, the first on the
+config's `collection_policy_lag_carry_v1` or, without one, on the initial source; a carry must be the update input
+the initial checkpoint records; the behaviour's pinned file is checked; and every receipt records the lag. The
+behaviour's hash enters the checkpoint, so a continuation without its carry (a fork) reaches other states than the
+uninterrupted chain. A checkpoint's lag record (its update's input and behaviour, which name paths) is the sidecar
+`checkpoint.lag.json`, so a checkpoint's bytes stay free of paths and a segmented chain still reaches the states of
+one whole run. A followed run admits a next config whose carry changes only when it is the last run's next
+behaviour (the source its last update started from), as follow_v1 does.
 """
 import hashlib
 import json
@@ -64,13 +74,29 @@ def ledger(cfg, step):
 
 
 FOLLOW_REFUSED = 3
+LAG_RECORD = 'checkpoint.lag.json'  # a checkpoint's lag record, beside it
+
+
+def state_pin(source):
+    """The file a source's state is in: its checkpoint, or an S source's initial state."""
+    return source['checkpoint'] or source['s_learner']['initial']
 
 
 def run(cfg, followed=False):
-    """One run; returns (exit code, the source after its last completed iteration)."""
+    """One run; returns (exit code, the source after its last completed iteration, the source that iteration
+    started from: under the lag, the next run's carry)."""
     root = Path(cfg['output_directory'])
     x = bool(cfg.get('ex1'))
     source = cfg['initial_source']
+    lag = cfg.get('collection_policy_lag_v1') == 1
+    carry = cfg.get('collection_policy_lag_carry_v1')
+    if carry is not None:
+        assert lag, 'a lag carry without collection_policy_lag_v1'
+        assert source['checkpoint'], 'a lag carry needs an initial checkpoint'
+        sidecar = Path(source['checkpoint']['path']).with_name(LAG_RECORD)
+        record = json.loads(sidecar.read_text())['collection_policy_lag_v1'] if sidecar.exists() else None
+        assert record and record['input'] == carry, 'the carry is not the update input the checkpoint records'
+    previous = None  # the source the last completed update started from (the next batch's behaviour)
     recovered_stop = (json.loads(Path(cfg['chain_ledger']['source']).read_text()).get('stop_at_usec')
                       if cfg.get('chain_ledger') else None)
     stopped = False
@@ -79,6 +105,7 @@ def run(cfg, followed=False):
         a = d / 'attempt-000000'
         if (d / 'complete.json').exists():
             done = json.loads((d / 'complete.json').read_text())
+            previous = done['source']
             source = dict(done['source'], checkpoint={'path': (a / 'update' / 'checkpoint.json').as_posix(),
                                                       'sha256': done['output_identity']['checkpoint_sha256']})
             if recovered_stop is not None and done.get('chain_ledger') and \
@@ -93,11 +120,16 @@ def run(cfg, followed=False):
         follow_fail_at = knob(cfg, 'follow_fail_at', x) if followed else None
         if (fail_at is not None and update >= fail_at) or (follow_fail_at is not None and update == follow_fail_at):
             (a / 'collect').mkdir(parents=True, exist_ok=True)  # a partial attempt, as a crash leaves one
-            return 1, source
+            return 1, source, previous
         # An S source at its initial train state has no checkpoint; `s_learner.initial` pins it (s_learner_v1.rs).
         # A fresh net-8 start has neither: the play import (the fresh-initialization parameters) is the pin.
         pinned = source['checkpoint'] or (source.get('s_learner') or {}).get('initial') or source['play_import']
         assert h(pinned['path']) == pinned['sha256'], 'source differs'
+        # Under the lag the batch is played on the previous update's source (the carry or the initial source for
+        # the first), whose pinned file is checked as the native collection's load checks it.
+        behaviour = (previous or carry or source) if lag else None
+        if lag:
+            assert h(state_pin(behaviour)['path']) == state_pin(behaviour)['sha256'], 'behaviour differs'
         # A named opponent with a checkpoint (a CG ladder member): its pin is checked, as the native collection
         # boundary does, and its hash enters the output checkpoint, so a chain's states depend on its roster.
         named = {o['id']: o.get('source') for o in cfg.get('opponents', [])}
@@ -119,6 +151,10 @@ def run(cfg, followed=False):
         content = {'from': pinned['sha256'], 'ids': ids, 'search': (cfg.get('ex1') or {}).get('w5')}
         if played:
             content['opponents'] = played
+        if lag:
+            content['behaviour'] = state_pin(behaviour)['sha256']
+            (a / 'update' / LAG_RECORD).write_text(json.dumps(
+                {'collection_policy_lag_v1': {'lag': 1, 'input': source, 'behaviour': behaviour}}))
         ck.write_text(json.dumps(content))
         c = a / 'collect' / 'collection.json'
         collection = {'collection_elapsed_seconds': 0.1, 'trajectories': [{'path': ep.as_posix(), 'sha256': h(ep)}]}
@@ -139,27 +175,35 @@ def run(cfg, followed=False):
                    'source': source, 'output_identity': {'checkpoint_sha256': h(ck)}}
         if record is not None:
             receipt['chain_ledger'] = record
+        if lag:
+            receipt['collection_policy_lag_v1'] = {'lag': 1, 'behaviour': behaviour,
+                                                   'behaviour_state_sha256': state_pin(behaviour)['sha256']}
         tmp = d / 'complete.json.tmp'
         tmp.write_text(json.dumps(receipt))
         os.replace(tmp, d / 'complete.json')
+        previous = source
         source = dict(source, checkpoint={'path': ck.as_posix(), 'sha256': h(ck)})
         print(json.dumps({'completed_iteration': i}), flush=True)
         stopped = stop is not None and record['usec'] >= stop
     if len(list((root / 'iterations').glob('*/complete.json'))) == len(cfg['iterations']):
         time.sleep(knob(cfg, 'publish_delay', x) or 0.0)
         (root / 'completion.json').write_text('{}')  # as native: a stop at the last update completes the run
-    return 0, source
+    return 0, source, previous
 
 
-def continues(previous, source, nxt):
-    """follow_v1::check_continuation_v1's rule."""
+def continues(previous, source, nxt, behaviour=None):
+    """follow_v1::check_continuation_v1's rule: under the lag the carry may change too, and must be `behaviour`."""
     if nxt.get('output_directory') == previous.get('output_directory'):
         return False
     a, b = json.loads(json.dumps(previous)), json.loads(json.dumps(nxt))
     for d in (a, b):
         d.pop('output_directory', None)
         d.pop('iterations', None)
+        d.pop('collection_policy_lag_carry_v1', None)
         d.get('initial_source', {}).pop('checkpoint', None)
+    if nxt.get('collection_policy_lag_v1') == 1 and (behaviour is None or
+                                                     nxt.get('collection_policy_lag_carry_v1') != behaviour):
+        return False
     return a == b and (nxt.get('initial_source') or {}).get('checkpoint') == source.get('checkpoint')
 
 
@@ -184,7 +228,7 @@ def main():
     spool, parent = Path(sys.argv[3]), os.getppid()
     index = 0
     while True:
-        code, source = run(cfg, followed=index > 0)
+        code, source, behaviour = run(cfg, followed=index > 0)
         root = Path(cfg['output_directory'])
         if code or not (root / 'completion.json').exists():
             return code
@@ -195,7 +239,9 @@ def main():
         nxt = wait_spool(spool, parent)
         if nxt is None:
             return 0
-        if os.environ.get('FAKE_FOLLOW_REFUSE') or not continues(cfg, source, nxt):
+        if os.environ.get('FAKE_FOLLOW_REFUSE') or not continues(cfg, source, nxt,
+                                                                 behaviour if cfg.get('collection_policy_lag_v1') == 1
+                                                                 else None):
             print('follow refused the next config', file=sys.stderr, flush=True)
             return FOLLOW_REFUSED
         cfg = nxt

@@ -35,11 +35,14 @@ stage<stage>), `node`, `root` (the node's W5 root, one volume), `cgroup_root`, `
   less memory traffic per update), optional `follow` (`true`: the chain's consecutive segments run in one trainer
   process, mtg-kernel `--follow`, section "followed trainer" in the code; same configs, states and receipts;
   C-recipe chain arms without a ladder or resident reads; outside the recipe identity, so a running chain can
-  take it or drop it through a re-plan), optional `keep_offset` (`{b0, end_update, shape: "linear-v1"}`, qual.py: every
-  episode with an `opening` carries `london_keep_offset = b(u)` while the chain's update u (counted from 0 at its
-  first segment, so from the fork point) is below `end_update`, and no such field from there on; C-recipe arms only,
-  on a base whose every episode has the London opening and its modes and whose loss and backend are the plain CPU GAE
-  update; part of the recipe identity only when present, so a started chain refuses a changed schedule; `b0` is a
+  take it or drop it through a re-plan), optional `persist_sync` (`"syncfs"`, scratch arms only: persist makes a
+  segment's copy durable with one syncfs(2) of the root's filesystem before its marker, instead of one fsync per
+  file and per directory; same bytes and order of durability; outside the recipe identity), optional `keep_offset`
+  (`{b0, end_update, shape: "linear-v1"}`, qual.py: every episode with an `opening` carries `london_keep_offset =
+  b(u)` while the chain's update u (counted from 0 at its first segment, so from the fork point) is below
+  `end_update`, and no such field from there on; C-recipe arms only, on a base whose every episode has the London
+  opening and its modes and whose loss and backend are the plain CPU GAE update; part of the recipe identity only when
+  present, so a started chain refuses a changed schedule; `b0` is a
   number or a list of 7, one lean per number of mulligans the acting seat has already taken), optional `pass_offset`
   (`{b0, end_update, shape: "linear-v1"}`, qual.py: every episode with `priority_windows` carries the trainer's
   `priority_pass_offset = b(u)` on the same terms; C-recipe arms only, on a base whose every episode has
@@ -90,6 +93,17 @@ so a chain is consecutive native runs, and bulk leaves only finished ones. Segme
 the global update), its initial source the previous segment's last source with its last output checkpoint. The
 driver writes the config, appends `{config, offset, root, updates}` to the manifest (atomic rewrite), and runs it.
 A chain has no planned length: C stops at its wall, X at R_i (or the cap); a filler runs until it is stopped.
+
+**Lag** (mtg-kernel `collection_policy_lag_v1` in an arm's base; off in every chain until a signed declaration).
+Each batch after a chain's first is played on the state before its update's input, so every continuation (a
+segment after the first, a filler's, segcheck's seg-b) passes `collection_policy_lag_carry_v1`, the source the
+previous segment's last update started from (`next_carry`), and one without it is refused by name rather than
+silently starting a fork. A run from state b reads state b - 1: rolling retention, the look and the PRUNE
+manifest's endpoint keep b - 1 wherever they keep b (`retention.behaviour_predecessors`; the chain's pinned arm
+decides, `retention.arm_lag`), a scratch segment keeps
+its two newest full states while it runs and when it is persisted, a filler of one-update segments keeps one more
+segment. Endpoint replay of a lag chain is refused in this release (`retention.LAG_REPLAY_REFUSED`), before
+anything is written; a lag endpoint is a kept one.
 
 **In-box driver** (`_drive`, the chain process w5box meters; its own CPU, a few configs and hashes per segment,
 is part of the chain's ledger in every arm). Per segment: END, STOP (`<root>/STOP` or `chains/<name>/STOP`: stop
@@ -494,6 +508,30 @@ def next_source(native):
     return source
 
 
+def lagged(iteration):
+    """Whether an iteration's receipt names a `collection_policy_lag_v1` behaviour (mtg-kernel
+    docs/design/collection_policy_lag_v1.md): each batch after a chain's first is played on the state before its
+    update's input."""
+    return bool(read(Path(iteration) / 'complete.json').get('collection_policy_lag_v1'))
+
+
+def next_carry(native):
+    """The `collection_policy_lag_v1` carry of the run after this one: the source this run's last update started
+    from, as its receipt records it (the update input its output checkpoint names), with every file it pins
+    checked; None for a run without the lag. The next run's first batch is played on it; a lag-1 continuation
+    without it would start a fork."""
+    its = sorted(p for p in (Path(native) / 'iterations').iterdir() if (p / 'complete.json').exists())
+    require(its, f'{native} has no completed iteration')
+    complete = read(its[-1] / 'complete.json')
+    if not complete.get('collection_policy_lag_v1'):
+        return None
+    carry = copy.deepcopy(complete['source'])
+    for p in (carry.get('checkpoint'), (carry.get('s_learner') or {}).get('initial')):
+        require(p is None or (Path(p['path']).exists() and sha(p['path']) == p['sha256']),
+                f'the lag carry after {native} ({p and p["path"]}) is missing or differs from its pin')
+    return carry
+
+
 # ---------------------------------------------------------------- carried continuations
 #
 # A carried chain continues another C chain of the same recipe (only the trainer build may differ) under a new name
@@ -554,6 +592,9 @@ def make_carry(manifest_path, boundary, objects, out):
             f'{root} is not a complete persisted segment')
     last = root / 'iterations' / f'{seg["updates"] - 1:06d}'
     complete = read(last / 'complete.json')
+    require(not complete.get('collection_policy_lag_v1'),
+            'a collection_policy_lag_v1 chain is not carried: its next segment also plays on the state before B, '
+            'which the carry does not copy')
     update_path = attempt_dir(last, complete) / 'update' / 'update.json'
     require(sha(update_path) == complete['update']['sha256'], f'{update_path} differs from its receipt pin')
     update = read(update_path)
@@ -1008,7 +1049,7 @@ def repin_next_config_sha256(arm, man):
     k = len(segs) - 1
     native = Path(segs[k]['root']).parent / f'seg-{k + 1:05d}'
     cfg = arm_config(arm, man['seed_root'], segs[k]['offset'] + segs[k]['updates'], arm['segment_updates'], native,
-                     next_source(segs[k]['root']), None, None)
+                     next_source(segs[k]['root']), None, None, next_carry(segs[k]['root']))
     cfg.pop('chain_ledger', None)
     cfg.pop('output_directory', None)
     return hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest(), next_source(segs[k]['root'])
@@ -1061,6 +1102,10 @@ def check_repin_request(req, name, man, to_sha=None, man_path=None, arm=None):
     last = Path(segs[-1]['root'])
     require((last / 'completion.json').exists() and not os.path.ismount(last),
             f'{name}: its last segment is not complete and persisted')
+    # The re-pin gates replay and run from one state; a collection_policy_lag_v1 chain also needs the state before
+    # it (the carry), which the proofs do not name yet: refused rather than proven on the wrong inputs.
+    require(not lagged(newest_iteration(last)),
+            f'{name}: a collection_policy_lag_v1 chain is not re-pinned by this tool')
     boundary = segs[-1]['offset'] + segs[-1]['updates']
     require(req.get('boundary') == boundary and req.get('segment') == len(segs),
             f'{name}: the request is for boundary {req.get("boundary")}, segment {req.get("segment")}; the chain '
@@ -1372,11 +1417,13 @@ def quarantine(native, dest_root):
     return moved
 
 
-def arm_config(arm, seed_root, offset, updates, native, source=None, ledger_source=None, ladder=None):
+def arm_config(arm, seed_root, offset, updates, native, source=None, ledger_source=None, ladder=None, carry=None):
     """The arm's segment config: EX1's construction keyed by the seed root (xact.build_config), sliced at the
     global update `offset`; `source` replaces the parent for every segment after the first. A CG arm's replaced
     episodes then play its ladder roster (pgrow.apply): `ladder` is the chain's verified ladder to date
-    (pgrow.ladder), by default the parent alone (a chain's first segments, segcheck)."""
+    (pgrow.ladder), by default the parent alone (a chain's first segments, segcheck). Under the base's
+    `collection_policy_lag_v1` every continuation also takes the previous segment's `carry` (next_carry) as its
+    `collection_policy_lag_carry_v1`, and one without a carry is refused (it would silently start a fork)."""
     x = arm['x'] or {}
     parent = read(arm['parent']['path'])
     keep_offset = arm.get('keep_offset')  # absent otherwise: the config is exactly what it was
@@ -1403,6 +1450,14 @@ def arm_config(arm, seed_root, offset, updates, native, source=None, ledger_sour
         if arm.get('input_contract') is not None:
             check_input_contract_source(source, arm['input_contract'], f'{arm["arm"]} continuation')
         cfg['initial_source'] = source
+        if cfg.get('collection_policy_lag_v1'):
+            require(carry is not None, 'a collection_policy_lag_v1 continuation needs its carry, and the previous '
+                    'segment recorded none')
+            cfg['collection_policy_lag_carry_v1'] = carry
+        else:
+            require(carry is None, 'a lag carry for a segment without collection_policy_lag_v1')
+    else:
+        require(carry is None, 'a lag carry for a segment that starts from the parent')
     if arm.get('record_envelope'):
         cfg['record_envelope'] = arm['record_envelope']
     if arm.get('verified_reads'):
@@ -1820,6 +1875,8 @@ def make_plan(inputs_path):
     require(root.is_absolute(), 'root must be absolute')
     layout_doc = read(inputs['layout'])
     layout = {k: layout_doc[k] for k in w5box.LAYOUT_KEYS}
+    if layout_doc.get('grant') is not None:  # a grant box (w5box layout --grant); absent otherwise, plans unchanged
+        layout['grant'] = layout_doc['grant']
     require(layout_doc.get('host_class', inputs['host_class']) == inputs['host_class'],
             'the layout was detected on another host class')
     boxes = len(layout['boxes'])
@@ -2068,6 +2125,12 @@ def make_plan(inputs_path):
                     f'{full}, so segment ends hold every ladder state')
             require(r_nom is None, f'{a}: scratch keeps no look state (no r_nom_usec)')
             doc['scratch_root'] = Path(scratch_root).as_posix()  # absent otherwise: existing arm files unchanged
+        persist_sync = spec.get('persist_sync')
+        if persist_sync is not None:
+            # How persist makes a scratch segment's copy durable before its marker (persist): execution only.
+            require(persist_sync in PERSIST_SYNCS, f'{a}: persist_sync is one of {PERSIST_SYNCS} or absent')
+            require(spec.get('scratch'), f'{a}: persist_sync is for scratch arms (it sets how persist syncs)')
+            doc['persist_sync'] = persist_sync  # absent otherwise: existing arm files unchanged; not in the recipe
         follow = spec.get('follow')
         require(follow is None or isinstance(follow, bool), f'{a}: follow is true or absent')
         if follow:
@@ -2229,7 +2292,14 @@ def make_plan(inputs_path):
             c_arm = read(cman['arm_file']['path'])
             require(arms['F']['parent']['sha256'] == c_arm['parent']['sha256'], 'the filler starts from C\'s parent')
             members['C'] = cname
-            plan_pairs[str(p)] = {'C': cname, 'X': members['X'], 'c_external': True}
+            # The external partner's arm decision, the pins it was read through (retention.arm_lag_record) and its
+            # manifest's arm pin: its finalization rechecks them (external_partner_ok). Only a plain (or absent)
+            # arm is admitted in this version.
+            record = dict(retention.arm_lag_record(cman), pin=cman.get('arm_file'))
+            require(record['status'] == retention.LAG_PLAIN,
+                    f'pair {p}: Stage 1b with a lag or unverifiable partner is not supported in this version '
+                    f'({cname}: {record["status"]})')
+            plan_pairs[str(p)] = {'C': cname, 'X': members['X'], 'c_external': True, 'c_arm_lag': record}
         else:
             require(stage == '0' or set(members) == {'C', 'X'}, f'pair {p} needs a C and an X chain')
             if set(members) != {'C', 'X'}:
@@ -2523,8 +2593,11 @@ def current_segment(arm, man, man_path, ledger_source):
     offset = start + s * length
     native = cdir / f'seg-{s:05d}'
     source = next_source(segs[s - 1]['root']) if s > 0 else carry_source(man)
+    # collection_policy_lag_v1: a later segment carries the lag (next_carry). The first segment has none: from the
+    # parent it starts the lag afresh, and a carried chain under the lag is refused (make_carry, arm_config).
+    carry = next_carry(segs[s - 1]['root']) if s > 0 else None
     ladder = chain_ladder(arm, man, cdir, offset) if arm.get('ladder') else None
-    cfg = arm_config(arm, man['seed_root'], offset, length, native, source, ledger_source, ladder)
+    cfg = arm_config(arm, man['seed_root'], offset, length, native, source, ledger_source, ladder, carry)
     path = cdir / 'segments' / f'seg-{s:05d}.json'
     if path.exists():
         require(read(path) == cfg, f'{path} differs from the segment config derived from the pins')
@@ -2565,6 +2638,7 @@ REAP_EVERY = 0.5
 # as <name>.gz; receipts (complete.json, update.json, collection.json, completion.json) stay plain for the index.
 PERSIST_MARKER = '.scratch-persisted.json'  # written last (fsynced): only a marked staging copy is promoted
 SCRATCH_GZIP = ('collect-command.json', 'update-command.json', 'update-input.json', 'run.json')
+PERSIST_SYNCS = ('syncfs',)  # arm key persist_sync: absent (per-file and per-directory fsync) or one of these
 
 
 def scratch_dir(arm, cdir, native):
@@ -2577,29 +2651,39 @@ def scratch_bulk(path):
         base.endswith('.stage')
 
 
+def full_state_file(path):
+    """A checkpoint or an S container: the files of a full train state among a segment's bulk."""
+    return path.name == 'checkpoint.json' or path.suffix == '.bin'
+
+
 def reap(native, opening_log=None):
     """Deletes the transient bulk of every completed iteration except the newest; returns the number of files.
     It visits every completed iteration (persist's final pass); the reaper thread's ticks use a Reaper.
-    `opening_log`: see reap_iteration."""
+    `opening_log`: see reap_iteration. Under `collection_policy_lag_v1` the second newest keeps its full state too:
+    the running update plays its batch on it, and the next segment carries it."""
     its = Path(native) / 'iterations'
     if not its.exists() or is_link(its):
         return 0
     done = sorted(p for p in its.iterdir() if (p / 'complete.json').exists())
-    return sum(reap_iteration(d, opening_log) for d in done[:-1])
+    behaviour = done[-2] if len(done) >= 2 and lagged(done[-1]) else None
+    return sum(reap_iteration(d, opening_log, keep_state=d == behaviour) for d in done[:-1])
 
 
-def reap_iteration(iteration, opening_log=None):
+def reap_iteration(iteration, opening_log=None, keep_state=False):
     """Deletes one completed iteration's transient bulk; returns the number of files. With `opening_log` (a path:
     an arm with `mull_monitor`) the iteration's one opening line is appended to it first
     (mull_monitor.record_iteration: idempotent, never raises, keeps and deletes nothing else); without it nothing
     else happens. An iteration directory that is a link (or sits in a linked `iterations` directory) is left alone:
-    the trainer writes plain directories, and a link could lead the deletion into files of another tree."""
+    the trainer writes plain directories, and a link could lead the deletion into files of another tree. With
+    `keep_state` its full train state (checkpoint and S container) is kept: a lag behaviour predecessor."""
     if is_link(iteration) or is_link(Path(iteration).parent):
         return 0
     if opening_log is not None:
         monitor_module().record_iteration(iteration, opening_log)
     n = 0
     for f in Path(iteration).rglob('*'):
+        if keep_state and full_state_file(f):
+            continue
         if f.is_file() and not f.is_symlink() and scratch_bulk(f):
             try:
                 f.unlink()
@@ -2618,21 +2702,33 @@ class Reaper:
     newest and in-flight iterations are never touched. An iteration counts as reaped only once its deletion has
     returned, so after an error it is visited again, by a later tick or by persist's full pass. A gap in the prefix
     stops the probe, and a tick then reaps less than `reap` would, never more. Each run_reaped starts a new Reaper at
-    iteration 0, so a driver start, a resumed trainer or the next segment rescans the whole completed prefix."""
+    iteration 0, so a driver start, a resumed trainer or the next segment rescans the whole completed prefix.
 
-    def __init__(self, native, opening_log=None):
+    With `lag` (the segment's config names `collection_policy_lag_v1`; run_reaped passes it) the second newest
+    completed iteration keeps its full state when it is reaped (`held`), and the state goes at the first tick after
+    a newer completion, as `reap` keeps and deletes it. A tick reads no receipt for it."""
+
+    def __init__(self, native, opening_log=None, lag=False):
         self.iterations = Path(native) / 'iterations'
         self.opening_log = opening_log  # reap_iteration's: set only for an arm with `mull_monitor`
         self.completed = 0  # iterations below this have complete.json
         self.reaped = 0  # iterations below this have had their bulk deleted
+        self.lag = bool(lag)
+        self.held = None  # a reaped iteration whose full state is still kept (the lag's behaviour predecessor)
 
     def tick(self):
         """Deletes the bulk that completions since the last tick released; returns the number of files."""
         while (self.iterations / f'{self.completed:06d}' / 'complete.json').exists():
             self.completed += 1
         n = 0
+        if self.held is not None and self.held < self.completed - 2:
+            n += reap_iteration(self.iterations / f'{self.held:06d}', self.opening_log)
+            self.held = None
         while self.reaped < self.completed - 1:
-            n += reap_iteration(self.iterations / f'{self.reaped:06d}', self.opening_log)
+            keep = self.lag and self.reaped == self.completed - 2
+            n += reap_iteration(self.iterations / f'{self.reaped:06d}', self.opening_log, keep_state=keep)
+            if keep:
+                self.held = self.reaped
             self.reaped += 1
         return n
 
@@ -2659,6 +2755,18 @@ def scratch_kept_pins(newest, path_at=Path):
     return keep
 
 
+def scratch_kept_state(done, path_at=Path):
+    """The full states a scratch segment keeps (`scratch_kept_pins`): its newest completed iteration's, and under
+    `collection_policy_lag_v1` (the newest receipt names it) the one before it too, the next segment's carry."""
+    if not done:
+        return {}
+    keep = {}
+    if len(done) >= 2 and read(path_at(done[-1] / 'complete.json')).get('collection_policy_lag_v1'):
+        keep.update(scratch_kept_pins(done[-2], path_at))
+    keep.update(scratch_kept_pins(done[-1], path_at))
+    return keep
+
+
 def validate_scratch_stage(stage):
     """Authenticate retained state before promoting an interrupted copy."""
     def staged(path):
@@ -2679,10 +2787,10 @@ def validate_scratch_stage(stage):
                     done.append(iteration)
         require([p.name for p in done] == [f'{i:06d}' for i in range(len(done))],
                 f'{stage} has a noncontiguous completed iteration prefix')
-        keep = scratch_kept_pins(done[-1] if done else None, staged)
+        keep = scratch_kept_state(done, staged)
         expected = {staged(path).relative_to(stage).as_posix(): digest for path, digest in keep.items()}
         require(isinstance(marker, dict) and marker.get('kept') == expected,
-                f'{stage} marker kept pins differ from its newest completed state')
+                f'{stage} marker kept pins differ from its newest completed state (and its lag predecessor)')
         for path, digest in keep.items():
             require(path.is_file() and sha(path) == digest, f'{path} is missing or differs from its pin')
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
@@ -2691,47 +2799,63 @@ def validate_scratch_stage(stage):
 
 def persist(arm, native, cdir):
     """Copies a scratch segment's records and its newest checkpoint to the root's volume and swaps the copy in at
-    the segment's path. Returns the bytes copied."""
+    the segment's path. Returns the bytes copied. Durability order: every copied file and directory entry, then the
+    marker (written and fsynced), then the swap. By default each copied file and each directory is fsynced; with the
+    arm's `persist_sync: "syncfs"` one syncfs(2) of the root's filesystem replaces those fsyncs, after the last copy
+    and before the marker, on a descriptor opened before the first staging write (Linux only). A failed syncfs
+    raises before the marker: the unmarked staging copy is discarded and the segment reruns (scratch_settle)."""
+    syncfs = arm.get('persist_sync') == 'syncfs'
     native = Path(native)
     require(mounted(native), f'{native} is not a mounted scratch segment')
     target = scratch_dir(arm, cdir, native)
     its = target / 'iterations'
     done = sorted(p for p in its.iterdir() if (p / 'complete.json').exists()) if its.exists() else []
-    keep = scratch_kept_pins(done[-1] if done else None)
+    keep = scratch_kept_state(done)
     if arm.get('mull_monitor'):  # before reap and the copy: the newest iteration's trajectories are dropped unread
         monitor = monitor_module()
         monitor.record_all(target, monitor.opening_log_path(target))
     reap(native)
     tmp = Path(cdir) / f'.{native.name}.persist'
-    shutil.rmtree(tmp, ignore_errors=True)
-    copied, files = 0, []
-    for f in sorted(target.rglob('*')):
-        if not f.is_file() or f.is_symlink():
-            continue
-        rel = f.relative_to(target)
-        if scratch_bulk(f) and f not in keep:
-            continue
-        if rel.parts[:1] == ('iterations',) and len(rel.parts) > 1 and not (target / 'iterations' / rel.parts[1] /
-                                                                           'complete.json').exists():
-            continue  # an unfinished iteration (a wall cut): its records are not a boundary
-        dst = tmp / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if f.name in SCRATCH_GZIP:
-            dst = dst.with_name(dst.name + '.gz')
-            with open(f, 'rb') as src, gzip.open(dst, 'wb', compresslevel=1) as out:
-                shutil.copyfileobj(src, out)
+    # persist_sync syncfs: the descriptor on the chain directory (the durable filesystem) is opened before the first
+    # staging write and held through the copy, so a writeback error of any copied file reaches its syncfs.
+    sync_fd = syncfs_open(cdir) if syncfs else None
+    try:
+        shutil.rmtree(tmp, ignore_errors=True)
+        copied, files = 0, []
+        for f in sorted(target.rglob('*')):
+            if not f.is_file() or f.is_symlink():
+                continue
+            rel = f.relative_to(target)
+            if scratch_bulk(f) and f not in keep:
+                continue
+            if rel.parts[:1] == ('iterations',) and len(rel.parts) > 1 and not (
+                    target / 'iterations' / rel.parts[1] / 'complete.json').exists():
+                continue  # an unfinished iteration (a wall cut): its records are not a boundary
+            dst = tmp / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if f.name in SCRATCH_GZIP:
+                dst = dst.with_name(dst.name + '.gz')
+                with open(f, 'rb') as src, gzip.open(dst, 'wb', compresslevel=1) as out:
+                    shutil.copyfileobj(src, out)
+            else:
+                shutil.copy2(f, dst)
+            if not syncfs:
+                fsync_path(dst)
+            copied += dst.stat().st_size
+            files.append(dst.relative_to(tmp).as_posix())
+        for f, digest in keep.items():
+            dst = tmp / f.relative_to(target)
+            require(dst.exists() and sha(dst) == digest, f'{dst} is missing or differs from its pin')
+        tmp.mkdir(parents=True, exist_ok=True)
+        if syncfs:
+            syncfs_fd(sync_fd, cdir)  # every file and directory entry of the copy is durable before the marker
         else:
-            shutil.copy2(f, dst)
-        fsync_path(dst)
-        copied += dst.stat().st_size
-        files.append(dst.relative_to(tmp).as_posix())
-    for f, digest in keep.items():
-        dst = tmp / f.relative_to(target)
-        require(dst.exists() and sha(dst) == digest, f'{dst} is missing or differs from its pin')
-    tmp.mkdir(parents=True, exist_ok=True)
-    dirs = {tmp} | {q for q in tmp.rglob('*') if q.is_dir()}
-    for d in sorted(dirs, key=lambda q: -len(q.parts)):  # every directory entry is durable before the marker
-        fsync_path(d)
+            dirs = {tmp} | {q for q in tmp.rglob('*') if q.is_dir()}
+            for d in sorted(dirs, key=lambda q: -len(q.parts)):  # every directory entry is durable before the marker
+                fsync_path(d)
+    finally:
+        if sync_fd is not None:
+            os.close(sync_fd)
     marker = tmp / PERSIST_MARKER
     marker.write_text(json.dumps({'files': len(files), 'bytes': copied,
                                   'kept': {f.relative_to(target).as_posix(): d for f, d in keep.items()}}) + '\n')
@@ -2751,6 +2875,25 @@ def fsync_path(path):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def syncfs_open(path):
+    """A descriptor on `path` for `syncfs_fd` (Linux only). Linux reports a writeback error to a descriptor only if
+    the error happens after that descriptor was opened, so open it before the first write that syncfs must cover
+    and keep it open until the syncfs."""
+    require(sys.platform.startswith('linux'), 'persist_sync syncfs needs Linux')
+    return os.open(path, os.O_RDONLY)
+
+
+def syncfs_fd(fd, what):
+    """syncfs(2) through libc on `fd` (from `syncfs_open`): every dirty page and inode of its filesystem is written,
+    and a writeback error on that filesystem since the descriptor was opened fails the call (OSError)."""
+    import ctypes
+    import ctypes.util
+    libc = ctypes.CDLL(ctypes.util.find_library('c') or 'libc.so.6', use_errno=True)
+    if libc.syncfs(fd) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(what))
 
 
 def compress_config(config_path):
@@ -2786,7 +2929,9 @@ def run_reaped(arm, config_path, deadline, logs, native, follower=None):
     process; returns (code, killed, files reaped)."""
     import threading
     log = monitor_module().opening_log_path(native) if arm.get('mull_monitor') else None
-    stop, count, reaper = threading.Event(), [0], Reaper(native, log)
+    # collection_policy_lag_v1: the reaper keeps the running update's behaviour state (Reaper).
+    lag = Path(config_path).exists() and bool(read(config_path).get('collection_policy_lag_v1'))
+    stop, count, reaper = threading.Event(), [0], Reaper(native, log, lag)
 
     def loop():
         while not stop.wait(REAP_EVERY):
@@ -3233,7 +3378,8 @@ def drive_locked(a, arm, root, cdir, man_path, follower=None):
 def run_filler(arm, out_root, seed_root, stop_check):
     """C-recipe RT1 from the C parent at update 0, unmeasured and discarded: earlier runs in `out_root` are
     removed, and each finished segment's predecessor is deleted (the rolling hot set is the live segment and its
-    source)."""
+    source). Under `collection_policy_lag_v1` each continuation carries the lag; with one-update segments the
+    carry lies in the segment before the source's, which then goes one segment later."""
     out_root = Path(out_root)
     out_root.mkdir(parents=True, exist_ok=True)
     for old in out_root.glob('run-*'):
@@ -3247,13 +3393,16 @@ def run_filler(arm, out_root, seed_root, stop_check):
             return EXIT_STOP
         native = run / f'seg-{s:05d}'
         source = next_source(run / f'seg-{s - 1:05d}') if s else None
+        carry = next_carry(run / f'seg-{s - 1:05d}') if s else None
         path = run / 'segments' / f'seg-{s:05d}.json'
-        write(path, arm_config(arm, seed_root, s * length, length, native, source))
+        cfg = arm_config(arm, seed_root, s * length, length, native, source, carry=carry)
+        write(path, cfg)
         code, _ = run_trainer(arm, path, None, run)
         if not (native / 'completion.json').exists():
             return code or 1
-        if s:
-            shutil.rmtree(run / f'seg-{s - 1:05d}')
+        gone = s - 2 if cfg.get('collection_policy_lag_v1') and length == 1 else s - 1
+        if gone >= 0 and s:
+            shutil.rmtree(run / f'seg-{gone:05d}')
         s += 1
 
 
@@ -3494,6 +3643,13 @@ def chain_info(root, name, caches=None):
 
 
 def protected_paths(info, boundaries):
+    """The files of the given boundaries' full states and, under `collection_policy_lag_v1`, of their behaviour
+    predecessors when the chain's pinned arm says so or cannot be checked (retention.arm_lag)."""
+    boundaries = set(boundaries)
+    lag = 'chain' in info and retention.arm_lag(info['chain']) != retention.LAG_PLAIN
+    boundaries |= retention.behaviour_predecessors(boundaries, lag)
+    if lag and 'path' in info:  # a weights snapshot is an endpoint select can choose: its predecessor stays too
+        boundaries |= retention.behaviour_predecessors(retention.snapshots(info['path']), lag)
     out = set()
     records = info['records']
     columns = retention.fields(records, 'boundary', absent='raise')
@@ -3690,9 +3846,35 @@ def launch_replay(plan, plan_path, rdir, arm, budget):
     return 'launched'
 
 
+REPLAY_CHAIN = 'CHAIN.json'  # a staged endpoint replay's chain: its manifest path and digest at staging
+
+
+def replay_chain_ok(rdir):
+    """Before a detached replay takes its lock: the chain it was staged for (REPLAY_CHAIN, else the chain directory
+    holding `replay/`) is unchanged and its pinned arm is plain (retention.arm_lag); refuses otherwise."""
+    rdir = Path(rdir)
+    man_path = rdir.parent.parent / 'chain.json'
+    bound = rdir / REPLAY_CHAIN
+    if bound.exists():  # one read of the manifest: the bytes digested are the bytes that decide the arm
+        doc = read(bound)
+        try:
+            with open(man_path, 'rb') as f:
+                data = f.read()
+        except OSError:
+            raise Stop(f'{rdir}: the chain this replay was staged for has no readable manifest')
+        require(Path(doc['path']).as_posix() == man_path.as_posix() and sha256(data).hexdigest() == doc['sha256'],
+                f'{rdir}: the chain changed since this replay was staged')
+        status = retention.arm_lag(json.loads(data.decode('utf-8')))
+    else:  # an unbound (legacy) replay: a folder under no chain manifest has no arm (plain, as main runs it)
+        status = retention.manifest_arm_lag(man_path) if man_path.exists() else retention.LAG_PLAIN
+    if status != retention.LAG_PLAIN:
+        raise SystemExit(f'{retention.LAG_REPLAY_REFUSED} (the staged replay {rdir.name})')
+
+
 def replay_cmd(a):
     plan = load_plan(a.plan)
     rdir = Path(a.dir)
+    replay_chain_ok(rdir)  # read-only, before the lock and anything the replay writes
     if any(guarded_entry(c) for c in plan['chains'].values()):  # a guarded plan: its trees and the replay folder
         carried_plan_ok(plan)
         absolute = os.path.abspath(rdir)
@@ -3720,7 +3902,20 @@ def select_endpoint(plan, plan_path, info, boundary, budget):
     sel_path = cdir / 'SELECTED.json'
     if sel_path.exists():
         sel = read(sel_path)
-        return sel if sel['boundary'] == boundary else f'{info["name"]} was selected at {sel["boundary"]}'
+        if sel['boundary'] != boundary:
+            return f'{info["name"]} was selected at {sel["boundary"]}'
+        if boundary != 0 and retention.arm_lag(info['chain']) != retention.LAG_PLAIN:
+            # collection_policy_lag_v1: the endpoint and its predecessor must still be intact; select refuses a
+            # replay (and an endpoint without its predecessor) as it would for a fresh selection.
+            spec = retention.select(info['chain'], info['records'], ledger_at(info['records'], boundary),
+                                    retention.snapshots(info['path']))
+            kind = 'weights' if spec.get('weights_snapshot') else 'checkpoint'
+            saved = sel.get('spec') or {}
+            require(spec['endpoint_boundary'] == boundary and spec['replay'] is None and sel.get('kind') == kind
+                    and saved.get('checkpoint') == spec['checkpoint']
+                    and saved.get('weights_snapshot') == spec.get('weights_snapshot'),
+                    f'{info["name"]}: the saved selection of {boundary} no longer stands')
+        return sel
     if boundary == 0:
         write_once(sel_path, {'boundary': 0, 'kind': 'parent'})
         return read(sel_path)
@@ -3733,6 +3928,7 @@ def select_endpoint(plan, plan_path, info, boundary, budget):
         return read(sel_path)
     rdir = cdir / 'replay' / f'b{boundary:09d}'
     if not (rdir / 'spec.json').exists():
+        write(rdir / REPLAY_CHAIN, {'path': Path(info['path']).as_posix(), 'sha256': sha(info['path'])})
         write(rdir / 'spec.json', spec)
         write(rdir / 'config.json', retention.replay_config(retention.load_chain(info['path']), spec,
                                                             rdir / 'native'))
@@ -3840,6 +4036,22 @@ def r_i(root, c):
     if summary is None or summary['open'] is not None:
         return None
     return max(summary['closed_total_usec'], c_valid[-1]['ledger_usec'] if c_valid else 0)
+
+
+def external_partner_ok(pair, c_chain):
+    """An external C partner (Stage 1b) is finalized only under the arm decision recorded when the plan admitted
+    it (`c_arm_lag`): that decision is plain (or absent), the recheck through the recorded pins
+    (retention.arm_lag_recorded) gives it again, and the partner's current manifest (`c_chain`, the one the
+    finalization reads) pins exactly the recorded arm, path and digest (or none, as recorded). A plan without the
+    record is refused. Read-only."""
+    record = pair.get('c_arm_lag')
+    require(record is not None, f'{pair["C"]}: the plan has no arm record for this external partner: plan again')
+    now = retention.arm_lag_recorded(record)
+    require(record['status'] == retention.LAG_PLAIN and now == retention.LAG_PLAIN,
+            f'{pair["C"]}: the external partner\'s arm was {record["status"]} when planned, now {now}; Stage 1b with '
+            'a lag or unverifiable partner is not supported in this version')
+    require('pin' in record and c_chain.get('arm_file') == record['pin'],
+            f'{pair["C"]}: the external partner\'s manifest pins another arm than the plan recorded: plan again')
 
 
 def pair_finalize(plan, plan_path, c, x, st, looks, budget, counter=None):
@@ -4222,6 +4434,8 @@ def cycle(plan, plan_path, now=None, caches=None, fills=True, counter=None, guar
                     x['end'] = read_end(root, x['name'])
                 if c['end'] is not None and x['end'] is not None and not c['live'] and not x['live']:
                     x = infos[pair['X']] = chain_info(root, pair['X'], caches)
+                    if pair.get('c_external'):
+                        external_partner_ok(pair, c['chain'])  # before its selection, replay or prune
                     st = pair_finalize(plan, plan_path, c, x, st, looks, budget, counter)
                 st.pop('blocked', None)
             except (Stop, SystemExit) as exc:
@@ -4438,7 +4652,8 @@ def segcheck(a):
 
     codes = [go(arm_config(arm, seed, 0, 2, out / 'whole'), 'whole'),
              go(arm_config(arm, seed, 0, 1, out / 'seg-a'), 'seg-a')]
-    codes.append(go(arm_config(arm, seed, 1, 1, out / 'seg-b', next_source(out / 'seg-a')), 'seg-b'))
+    codes.append(go(arm_config(arm, seed, 1, 1, out / 'seg-b', next_source(out / 'seg-a'),
+                               carry=next_carry(out / 'seg-a')), 'seg-b'))
     whole = list(qual.iterations(out / 'whole'))
     split = list(qual.iterations(out / 'seg-a')) + list(qual.iterations(out / 'seg-b'))
     states = ([u['after_state_sha256'] for _, u, _ in whole], [u['after_state_sha256'] for _, u, _ in split])

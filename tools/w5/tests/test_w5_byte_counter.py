@@ -100,7 +100,9 @@ class CounterTests(unittest.TestCase):
             self.assertEqual(counter.total([root]), retention.tree_bytes(root))
         # The standalone `retention.py apply` (no counter in sight) deletes from a finished segment.
         victim = next((root / 'chains' / 'c1' / 'seg-00000').rglob('episode-*.json'))
-        doc = {'checkpoints': [], 'trajectories': [{'path': victim.as_posix(), 'bytes': victim.stat().st_size}]}
+        doc = {'checkpoints': [], 'trajectories': [{'path': victim.as_posix(), 'bytes': victim.stat().st_size}],
+               'arm_lag': {'chain_path': (root / 'chains' / 'c1' / 'chain.json').resolve().as_posix(),
+                           'status': retention.LAG_PLAIN}}  # a plan carries its chain's arm decision
         jlog = self.node.t / 'apply.jsonl'
         with contextlib.redirect_stdout(io.StringIO()):
             retention.main(['apply', str(jwrite(self.node.t / 'plan.json', doc)), '--log', str(jlog)])
@@ -164,7 +166,9 @@ class CounterTests(unittest.TestCase):
             counter.total([root], later)
         victim = next((root / 'chains' / 'c1' / 'seg-00000').rglob('episode-*.json'))
         hold = root / 'chains' / 'c1' / 'seg-00001' / 'iterations'  # an existing directory of another segment
-        doc = {'checkpoints': [], 'trajectories': [{'path': victim.as_posix(), 'bytes': victim.stat().st_size}]}
+        doc = {'checkpoints': [], 'trajectories': [{'path': victim.as_posix(), 'bytes': victim.stat().st_size}],
+               'arm_lag': {'chain_path': (root / 'chains' / 'c1' / 'chain.json').resolve().as_posix(),
+                           'status': retention.LAG_PLAIN}}  # a plan carries its chain's arm decision
         retention.apply(doc, self.node.t / 'apply.jsonl', hold=hold)
         self.assertEqual(counter.total([root], later + 5), retention.tree_bytes(root))
 
