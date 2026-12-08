@@ -2292,10 +2292,14 @@ def make_plan(inputs_path):
             c_arm = read(cman['arm_file']['path'])
             require(arms['F']['parent']['sha256'] == c_arm['parent']['sha256'], 'the filler starts from C\'s parent')
             members['C'] = cname
-            # The external partner's arm decision and the pins it was read through (retention.arm_lag_record):
-            # its finalization rechecks them (external_partner_ok).
-            plan_pairs[str(p)] = {'C': cname, 'X': members['X'], 'c_external': True,
-                                  'c_arm_lag': retention.arm_lag_record(cman)}
+            # The external partner's arm decision, the pins it was read through (retention.arm_lag_record) and its
+            # manifest's arm pin: its finalization rechecks them (external_partner_ok). Only a plain (or absent)
+            # arm is admitted in this version.
+            record = dict(retention.arm_lag_record(cman), pin=cman.get('arm_file'))
+            require(record['status'] == retention.LAG_PLAIN,
+                    f'pair {p}: Stage 1b with a lag or unverifiable partner is not supported in this version '
+                    f'({cname}: {record["status"]})')
+            plan_pairs[str(p)] = {'C': cname, 'X': members['X'], 'c_external': True, 'c_arm_lag': record}
         else:
             require(stage == '0' or set(members) == {'C', 'X'}, f'pair {p} needs a C and an X chain')
             if set(members) != {'C', 'X'}:
@@ -4034,15 +4038,20 @@ def r_i(root, c):
     return max(summary['closed_total_usec'], c_valid[-1]['ledger_usec'] if c_valid else 0)
 
 
-def external_partner_ok(pair):
+def external_partner_ok(pair, c_chain):
     """An external C partner (Stage 1b) is finalized only under the arm decision recorded when the plan admitted
-    it (`c_arm_lag`), rechecked through the recorded pins (retention.arm_lag_recorded); a plan without the record
-    is refused."""
+    it (`c_arm_lag`): that decision is plain (or absent), the recheck through the recorded pins
+    (retention.arm_lag_recorded) gives it again, and the partner's current manifest (`c_chain`, the one the
+    finalization reads) pins exactly the recorded arm, path and digest (or none, as recorded). A plan without the
+    record is refused. Read-only."""
     record = pair.get('c_arm_lag')
     require(record is not None, f'{pair["C"]}: the plan has no arm record for this external partner: plan again')
     now = retention.arm_lag_recorded(record)
-    require(now == record['status'],
-            f'{pair["C"]}: the external partner\'s arm was {record["status"]} when planned, now {now}')
+    require(record['status'] == retention.LAG_PLAIN and now == retention.LAG_PLAIN,
+            f'{pair["C"]}: the external partner\'s arm was {record["status"]} when planned, now {now}; Stage 1b with '
+            'a lag or unverifiable partner is not supported in this version')
+    require('pin' in record and c_chain.get('arm_file') == record['pin'],
+            f'{pair["C"]}: the external partner\'s manifest pins another arm than the plan recorded: plan again')
 
 
 def pair_finalize(plan, plan_path, c, x, st, looks, budget, counter=None):
@@ -4426,7 +4435,7 @@ def cycle(plan, plan_path, now=None, caches=None, fills=True, counter=None, guar
                 if c['end'] is not None and x['end'] is not None and not c['live'] and not x['live']:
                     x = infos[pair['X']] = chain_info(root, pair['X'], caches)
                     if pair.get('c_external'):
-                        external_partner_ok(pair)  # before its selection, replay or prune
+                        external_partner_ok(pair, c['chain'])  # before its selection, replay or prune
                     st = pair_finalize(plan, plan_path, c, x, st, looks, budget, counter)
                 st.pop('blocked', None)
             except (Stop, SystemExit) as exc:

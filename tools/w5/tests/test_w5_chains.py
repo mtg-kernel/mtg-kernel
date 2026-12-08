@@ -516,46 +516,72 @@ class ChainTests(unittest.TestCase):
         record = plan['pairs']['1'].pop('c_arm_lag')  # the partner's arm decision and its pins
         self.assertEqual(plan['pairs']['1'], {'C': 'c1', 'X': 'xs-1', 'c_external': True})
         c_man = json.loads((self.node.root / 'chains' / 'c1' / 'chain.json').read_text())
-        self.assertEqual((record['status'], record['arm']), (retention.LAG_PLAIN, c_man['arm_file']))
+        self.assertEqual((record['status'], record['arm'], record['pin']),
+                         (retention.LAG_PLAIN, c_man['arm_file'], c_man['arm_file']))
         self.assertEqual(plan['xs_recipe_differences'], {'1': ['initial_source'], '2': ['initial_source']})
 
-    def test_r9_an_external_lag_partner_whose_arm_disappears_is_refused(self):
-        """Round 9: Stage 1b planning records the external C partner's arm decision and the pins it was read
-        through; before the partner's finalization the decision is rechecked through them, so a recorded lag arm
-        that has since gone is LAG_UNKNOWN (not absent, not plain) and finalization is refused. A recorded plain
-        arm, and a plan made before the record, behave as stated."""
+    def stage1b_ready(self):
         self.stage1a()
-        specs = {'xs-1': {'arm': 'XS', 'slot': 0, 'pair': 1, 'seed_root': 'w5/chain1', 'partner': 'c1'},
-                 'xs-2': {'arm': 'XS', 'slot': 1, 'pair': 2, 'seed_root': 'w5/chain2', 'partner': 'c2'},
-                 'f2': {'arm': 'F', 'slot': 2, 'seed_root': 'w5/filler2'},
-                 'f3': {'arm': 'F', 'slot': 3, 'seed_root': 'w5/filler3'}}
         for c in ('c1', 'c2'):
             chains.write_once(self.node.root / 'chains' / c / 'END.json', {'reason': 'c-wall'})
-        # c1's plan pinned a lag arm: its base with collection_policy_lag_v1 (the arm otherwise as planned).
+        return {'xs-1': {'arm': 'XS', 'slot': 0, 'pair': 1, 'seed_root': 'w5/chain1', 'partner': 'c1'},
+                'xs-2': {'arm': 'XS', 'slot': 1, 'pair': 2, 'seed_root': 'w5/chain2', 'partner': 'c2'},
+                'f2': {'arm': 'F', 'slot': 2, 'seed_root': 'w5/filler2'},
+                'f3': {'arm': 'F', 'slot': 3, 'seed_root': 'w5/filler3'}}
+
+    def repin_c1_arm(self, lag):
+        """c1's manifest pins a copy of its arm (with a lag base when `lag`); returns (manifest, arm path)."""
         man_path = self.node.root / 'chains' / 'c1' / 'chain.json'
         man = json.loads(man_path.read_text())
         arm = json.loads(Path(man['arm_file']['path']).read_text())
-        base = dict(json.loads(Path(arm['base']['path']).read_text()), collection_policy_lag_v1=1)
-        lag_base = jwrite(self.node.t / 'lag-base.json', base)
-        lag_arm = jwrite(self.node.t / 'lag-arm.json',
-                         dict(arm, base={'path': lag_base.as_posix(), 'sha256': chains.sha(lag_base)}))
-        man['arm_file'] = {'path': lag_arm.as_posix(), 'sha256': chains.sha(lag_arm)}
+        if lag:
+            base = dict(json.loads(Path(arm['base']['path']).read_text()), collection_policy_lag_v1=1)
+            lag_base = jwrite(self.node.t / 'lag-base.json', base)
+            arm = dict(arm, base={'path': lag_base.as_posix(), 'sha256': chains.sha(lag_base)})
+        copy = jwrite(self.node.t / ('lag-arm.json' if lag else 'arm-copy.json'), arm)
+        man['arm_file'] = {'path': copy.as_posix(), 'sha256': chains.sha(copy)}
         man_path.write_text(json.dumps(man))
+        return man, copy
+
+    def test_r10_stage1b_refuses_a_lag_partner_at_planning(self):
+        """Round 10: Stage 1b with a lag (or unverifiable) external C partner is not supported in this version: the
+        plan refuses it."""
+        specs = self.stage1b_ready()
+        self.repin_c1_arm(lag=True)
+        with self.assertRaisesRegex(chains.Stop, 'Stage 1b with a lag or unverifiable partner is not supported'):
+            self.node.plan('1b', specs)
+
+    def test_r10_an_external_partner_is_finalized_only_as_recorded(self):
+        """Round 10: external_partner_ok refuses an UNKNOWN recheck even when UNKNOWN was recorded, and a current
+        manifest whose arm pin differs from the recorded one; a recorded plain partner, unchanged, passes, and so
+        does a recorded absent arm; a plan without the record refuses."""
+        specs = self.stage1b_ready()
         _, plan = self.node.plan('1b', specs)
         pair = plan['pairs']['1']
-        self.assertEqual(pair['c_arm_lag']['status'], retention.LAG)
-        self.assertEqual(pair['c_arm_lag']['base'], {'path': lag_base.as_posix(), 'sha256': chains.sha(lag_base)})
-        chains.external_partner_ok(pair)  # as recorded: finalization may go on
-        lag_arm.unlink()  # the earlier stage's arm file is gone: arm_lag alone would now say plain
-        self.assertEqual(retention.arm_lag(man), retention.LAG_PLAIN)
-        self.assertEqual(retention.arm_lag_recorded(pair['c_arm_lag']), retention.LAG_UNKNOWN)
-        with self.assertRaisesRegex(chains.Stop, 'when planned, now unknown'):
-            chains.external_partner_ok(pair)
+        c_man = json.loads((self.node.root / 'chains' / 'c1' / 'chain.json').read_text())
+        self.assertEqual(pair['c_arm_lag']['status'], retention.LAG_PLAIN)
+        self.assertEqual(pair['c_arm_lag']['pin'], c_man['arm_file'])
+        chains.external_partner_ok(pair, c_man)  # plain, as recorded
+        # An UNKNOWN recorded and found again (the arm's base differs from its pin): refused.
+        base_pin = json.loads(Path(c_man['arm_file']['path']).read_text())['base']
+        base = Path(base_pin['path'])
+        kept = base.read_bytes()
+        base.write_bytes(kept + b' ')
+        unknown = dict(pair, c_arm_lag={'status': retention.LAG_UNKNOWN, 'arm': c_man['arm_file'], 'base': base_pin,
+                                        'pin': c_man['arm_file']})
+        self.assertEqual(retention.arm_lag_recorded(unknown['c_arm_lag']), retention.LAG_UNKNOWN)
+        with self.assertRaisesRegex(chains.Stop, 'not supported in this version'):
+            chains.external_partner_ok(unknown, c_man)
+        base.write_bytes(kept)
+        # The current manifest pins another arm path (same recipe, as a Stage 1a replan can publish): refused.
+        moved, _ = self.repin_c1_arm(lag=False)
+        with self.assertRaisesRegex(chains.Stop, 'pins another arm'):
+            chains.external_partner_ok(pair, moved)
+        # A partner recorded with no arm (and a manifest without the pin) keeps main's behaviour.
+        absent = dict(pair, c_arm_lag={'status': retention.LAG_PLAIN, 'arm': None, 'base': None, 'pin': None})
+        chains.external_partner_ok(absent, {k: v for k, v in c_man.items() if k != 'arm_file'})
         with self.assertRaisesRegex(chains.Stop, 'plan again'):  # a plan made before the record
-            chains.external_partner_ok({k: v for k, v in pair.items() if k != 'c_arm_lag'})
-        plain = plan['pairs']['2']  # recorded plain through its pins: unchanged
-        self.assertEqual(plain['c_arm_lag']['status'], retention.LAG_PLAIN)
-        chains.external_partner_ok(plain)
+            chains.external_partner_ok({k: v for k, v in pair.items() if k != 'c_arm_lag'}, c_man)
 
     # ------------------------------------------------------------ the in-box driver
 
