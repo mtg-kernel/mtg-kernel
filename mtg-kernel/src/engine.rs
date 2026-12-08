@@ -49885,8 +49885,12 @@ mod tests {
             for (case, altered) in [("one copy too many", counted), ("another trigger", other)] {
                 let refusal =
                     validate_storm_cast_receipts_v1(&serde_round_trip(&altered)).unwrap_err();
+                // Round 3 checks every batch record first: the record no
+                // longer matches the creation records before it, or the
+                // trigger placed for its cast.
                 assert!(
-                    refusal.contains(STORM_TRIGGER_BINDING_MISMATCH),
+                    refusal.contains(STORM_TRIGGER_BINDING_MISMATCH)
+                        || refusal.contains(STORM_RECORD_INVALID),
                     "{bounce}, {case}: {refusal}"
                 );
             }
