@@ -22,7 +22,10 @@ Rules (frozen in the design):
   complete (a live segment resumes from its own checkpoints and the next segment's source).
 - Lag (mtg-kernel `collection_policy_lag_v1`, off in every chain until a signed declaration): a run from state b
   (a resume or a continuation) plays its first batch on state b - 1, the input b's update recorded. Every rule
-  here that keeps b's full state keeps b - 1's too (`behaviour_predecessors`). Endpoint replay of a lag chain is
+  here that keeps b's full state keeps b - 1's too (`behaviour_predecessors`). Whether a chain runs the lag is
+  decided by one authority, the arm file its plan pins and that arm's base, each read through its pin (`arm_lag`):
+  a pinned file that is unreadable or differs from its pin counts as the lag (fail closed); unpinned chain files
+  (index rows, segment configs) decide nothing. Endpoint replay of a lag chain is
   not supported in this release (LAG_REPLAY_REFUSED): select, replay_config and prune_manifest refuse it before
   anything is written, so a lag endpoint is a kept one.
 - Trajectories (`collect/episode-*.json` and their EX1/W5 search-target sidecars `collect/ex1-*.json`): kept for
@@ -1147,128 +1150,63 @@ class IndexCache:
 
 LAG_REPLAY_REFUSED = ('stop: endpoint replay of a collection_policy_lag_v1 chain is not supported in this release; '
                       'use a kept endpoint (a boundary whose state and behaviour predecessor are on disk)')
-LAG, LAG_UNKNOWN, LAG_PLAIN = 'lag', 'unknown', 'plain'  # lag_status results
-_SEGMENT_LAG = {}  # segment config path -> whether it names collection_policy_lag_v1 (a written config never changes)
+LAG, LAG_UNKNOWN, LAG_PLAIN = 'lag', 'unknown', 'plain'  # arm_lag results
 
 
-def pinned_doc(pin):
-    """The JSON document a pin names when the file is there and matches its SHA-256, else None."""
-    if not (isinstance(pin, dict) and isinstance(pin.get('path'), str) and Path(pin['path']).is_file()):
-        return None
-    if sha(pin['path']) != pin.get('sha256'):
-        return None
-    return read(pin['path'])
+def arm_lag(chain):
+    """Whether a chain runs `collection_policy_lag_v1`, from its single authority: the arm file its plan pins
+    (`arm_file` in the manifest), read through that pin each time, and the base the arm names, through its own pin.
+    LAG when either names `collection_policy_lag_v1` of 1 or more, LAG_PLAIN when they match their pins and do not,
+    LAG_UNKNOWN when one is unreadable or differs from its pin. A manifest without an arm pin, or whose arm file is
+    absent, gives no evidence: LAG_PLAIN, main's behaviour (a lag chain whose arm file was deleted is out of scope:
+    its driver cannot run it either). Index row flags and segment configs decide nothing. Read-only."""
+    pin = chain.get('arm_file')
+    if pin is None:
+        return LAG_PLAIN
+    if not (isinstance(pin, dict) and isinstance(pin.get('path'), str)):
+        return LAG_UNKNOWN
+    if not Path(pin['path']).exists():
+        return LAG_PLAIN
+    docs = []
+    try:
+        for item in (pin, None):
+            if item is None:
+                item = docs[0].get('base') if isinstance(docs[0], dict) else None
+                if item is None:
+                    break
+                if not (isinstance(item, dict) and isinstance(item.get('path'), str)):
+                    return LAG_UNKNOWN
+            if not Path(item['path']).is_file() or sha(item['path']) != item.get('sha256'):
+                return LAG_UNKNOWN
+            docs.append(read(item['path']))
+    except (OSError, ValueError):
+        return LAG_UNKNOWN
+    if not all(isinstance(d, dict) for d in docs):
+        return LAG_UNKNOWN
+    values = [d.get('collection_policy_lag_v1') for d in docs]
+    if any(v is not None and not (type(v) is int and v >= 0) for v in values):
+        return LAG_UNKNOWN
+    return LAG if any(v and v >= 1 for v in values) else LAG_PLAIN
 
 
-def lag_evidence(chain):
-    """`collection_policy_lag_v1` evidence of a chain's durable files, read-only: LAG when any says so (the pinned
-    arm file's base, both matching their pins, or any segment config), LAG_UNKNOWN when some evidence cannot be
-    read or checked (a pinned arm or base missing or differing from its pin, a segment config that does not parse),
-    else LAG_PLAIN. A segment config that is not on disk at all (plain or gzip) gives no evidence. Segment configs
-    are read once per process."""
-    status = LAG_PLAIN
-    if chain.get('arm_file') is not None:
-        try:
-            arm = pinned_doc(chain['arm_file'])
-            base = pinned_doc(arm.get('base')) if isinstance(arm, dict) else None
-        except (OSError, ValueError):
-            base = None
-        if not isinstance(base, dict):
-            status = LAG_UNKNOWN
-        elif base.get('collection_policy_lag_v1'):
-            return LAG
-    for seg in chain.get('segments') or []:
-        key = str(seg.get('config'))
-        if key not in _SEGMENT_LAG:
-            cfg = Path(key)
-            if not (cfg.exists() or cfg.with_name(cfg.name + '.gz').exists()):
-                continue
-            try:
-                doc = read_config(cfg)
-            except (OSError, ValueError, EOFError):
-                status = LAG_UNKNOWN
-                continue
-            if not isinstance(doc, dict):
-                status = LAG_UNKNOWN
-                continue
-            _SEGMENT_LAG[key] = bool(doc.get('collection_policy_lag_v1'))
-        if _SEGMENT_LAG[key]:
-            return LAG
-    return status
-
-
-LAG_ROW = b'"lag": 1'  # how json.dumps writes an index row's lag flag (scan's `rec['lag'] = 1`)
-
-
-def index_rows_lagged(chain_path):
-    """Whether any row of the chain's index file carries the lag flag: a read-only byte scan (no lock, no parse)."""
-    return index_file_lagged(index_path(chain_path))
-
-
-def index_file_lagged(path):
-    """index_rows_lagged on an index file's path."""
-    path = Path(path)
-    if not path.exists():
-        return False
-    tail = b''
-    with open(path, 'rb') as f:
-        while True:
-            block = f.read(1 << 22)
-            if not block:
-                return False
-            if LAG_ROW in tail + block:
-                return True
-            tail = block[-len(LAG_ROW):]
-
-
-def rows_lagged(records):
-    """Whether any of the records carries the lag flag (an IndexView: a byte scan of its file and its unwritten
-    records, without parsing)."""
-    if isinstance(records, IndexView):
-        return index_file_lagged(records.store.path) or any(
-            r.get('lag') for r in records.store.extra.values())
-    return any(r.get('lag') for r in records)
-
-
-def lag_status(chain, records=None, chain_path=None):
-    """The chain-level rule: LAG when any evidence says so (lag_evidence, any index row's flag among `records` or
-    in the index file of `chain_path`), else LAG_UNKNOWN when some evidence cannot be read or checked, else
-    LAG_PLAIN. Read-only."""
-    status = lag_evidence(chain)
-    if status == LAG:
-        return LAG
-    if (records is not None and rows_lagged(records)) or (chain_path is not None and index_rows_lagged(chain_path)):
-        return LAG
-    return status
+def manifest_arm_lag(chain_path):
+    """arm_lag of the manifest at `chain_path`, read directly (no index, no lock, no segment config)."""
+    return arm_lag(read(chain_path))
 
 
 def refuse_lag_replay(status, what=''):
-    """LAG_REPLAY_REFUSED unless the status is LAG_PLAIN: endpoint replay and replay-based prunes refuse a lag chain
-    and a chain whose lag cannot be decided, before anything is written."""
+    """LAG_REPLAY_REFUSED unless arm_lag is LAG_PLAIN: endpoint replay and replay-based prunes refuse a lag chain and
+    a chain whose pinned arm or base cannot be read or checked, before anything is written."""
     if status != LAG_PLAIN:
-        extra = ' (the chain\'s lag evidence cannot be read or checked)' if status == LAG_UNKNOWN else ''
+        extra = ' (the pinned arm or base cannot be read or differs from its pin)' if status == LAG_UNKNOWN else ''
         raise SystemExit(f'{LAG_REPLAY_REFUSED}{extra}{what}')
 
 
-def behaviour_predecessors(records, boundaries, by_boundary=None, lag=False):
-    """Under `collection_policy_lag_v1` a run from state b plays its first batch on state b - 1: the boundaries
-    b - 1 of the given lag boundaries b, which are kept wherever b is. The parent (b - 1 = 0) is outside the chain's
-    files and is never listed. With `lag` (lag_status not LAG_PLAIN) every given boundary counts as a lag
-    one; otherwise a record's `lag` decides. `by_boundary` (boundary to record, as `select` builds it) saves looking
-    them up again; an `IndexView` parses only the records of the given boundaries (the last record of a boundary
-    counts)."""
-    boundaries = {b for b in boundaries if b >= 2}
-    if not boundaries:
-        return set()
-    if lag:
-        return {b - 1 for b in boundaries}
-    if by_boundary is None:
-        if isinstance(records, IndexView):
-            picked = [j for j, b in enumerate(records.column('boundary')) if b in boundaries]
-            by_boundary = {r['boundary']: r for r in records.pick(picked)}
-        else:
-            by_boundary = {r['boundary']: r for r in records if r['boundary'] in boundaries}
-    return {b - 1 for b in boundaries if b in by_boundary and by_boundary[b].get('lag')}
+def behaviour_predecessors(boundaries, lag):
+    """Under `collection_policy_lag_v1` (`lag`: arm_lag is not LAG_PLAIN) a run from state b plays its first batch on
+    state b - 1: the boundaries b - 1 of the given boundaries, kept wherever b is. The parent (b - 1 = 0) is outside
+    the chain's files and is never listed. Without the lag: none."""
+    return {b - 1 for b in boundaries if b >= 2} if lag else set()
 
 
 def keeps_full_state(arm, boundary, latest):
@@ -1375,6 +1313,7 @@ def plan(chain_path, snapshot_from=None, cache=None):
     segment are complete, it is not the latest, and, inside the snapshot window (boundary at or past
     `snapshot_from`), its weights-only snapshot exists. Trajectories of complete segments older than the 64 most
     recent are pruned. With an `IndexCache` the same plan reads only its active records and unswept segments."""
+    lag = manifest_arm_lag(chain_path) != LAG_PLAIN  # decided read-only, before the indexer
     chain, records = index(chain_path) if cache is None else cache.refresh()
     candidates = records if cache is None else cache.active
     have = snapshots(chain_path)
@@ -1407,27 +1346,23 @@ def plan(chain_path, snapshot_from=None, cache=None):
     # boundaries; the others' files survive unless their boundary is pruned too. A cache's are kept by position.
     view = isinstance(candidates, IndexView)
     prunable, pruned, others = (array('q'), Boundaries(), array('q')) if view else ([], set(), [])
-    # collection_policy_lag_v1: kept candidates on disk, and whether a candidate's row names the lag.
-    prunable_boundaries, lag_kept, lag_row = [], [], False
+    prunable_boundaries, lag_kept = [], []  # collection_policy_lag_v1: the kept candidates on disk
     for j, rec in enumerate(candidates):
         s = rec['segment']
-        lag_row = lag_row or bool(rec.get('lag'))
         keep = keeps_full_state(chain['arm'], rec['boundary'], latest) or rec['boundary'] == latest or (
             snapshot_from is not None and rec['boundary'] >= snapshot_from and not verified(rec['boundary']))
         if keep or not (complete[s] and s + 1 < len(segs) and complete[s + 1]):
             others.append(j if view else rec)
-            if state_present(rec['checkpoint'], rec.get('state')):
-                lag_kept.append((rec['boundary'], bool(rec.get('lag'))))
+            if lag and state_present(rec['checkpoint'], rec.get('state')):
+                lag_kept.append(rec['boundary'])
             continue
         prunable.append(j if view else rec)
         prunable_boundaries.append(rec['boundary'])
         pruned.add(rec['boundary'])
-    # A kept lag state on disk keeps its behaviour predecessor (a run from b plays its first batch on b - 1): those
-    # boundaries go back among the kept candidates. On a lag chain, or one whose lag evidence cannot be checked
-    # (lag_evidence), or with any lag row among the candidates, every kept state counts as a lag one; else a row's
-    # flag decides, and without the lag nothing changes.
-    whole = lag_row or lag_evidence(chain) != LAG_PLAIN
-    needed = {b - 1 for b, flagged in lag_kept if (whole or flagged) and b >= 2 and b not in pruned}
+    # On a lag chain (arm_lag LAG, or LAG_UNKNOWN) a kept state on disk keeps its behaviour predecessor (a run from b
+    # plays its first batch on b - 1): those boundaries go back among the kept candidates. Without the lag nothing
+    # changes.
+    needed = behaviour_predecessors((b for b in lag_kept if b not in pruned), lag)
     if needed and any(b in needed for b in prunable_boundaries):
         back = [i for i, b in enumerate(prunable_boundaries) if b in needed]
         others.extend(prunable[i] for i in back)
@@ -1613,12 +1548,12 @@ def select(chain, records, r_usec, weights=None):
     if not hit:
         raise SystemExit('stop: no boundary reaches R yet')
     endpoint = hit['boundary']
-    status = lag_status(chain, records)  # the chain-level rule
+    status = arm_lag(chain)  # the single authority
     lag = status != LAG_PLAIN
     by_boundary = records.lookup('boundary') if isinstance(records, IndexView) else {r['boundary']: r for r in records}
     paired = all(by_boundary.get(p) is not None and state_intact(by_boundary[p]['checkpoint'],
                                                                  by_boundary[p].get('state'))
-                 for p in behaviour_predecessors(records, {endpoint}, by_boundary, lag))
+                 for p in behaviour_predecessors({endpoint}, lag))
     if paired and state_intact(hit['checkpoint'], hit.get('state')):
         return {'endpoint_boundary': endpoint, 'r_usec': r_usec, 'checkpoint': hit['checkpoint'], 'replay': None}
     snap = (weights or {}).get(endpoint)
@@ -1647,9 +1582,9 @@ def replay_config(chain, spec, out_dir):
     its source, the global update offset of its first update, and no ledger. Opponent assignments that name the
     run's own history (`initial`, `completed_iteration`) resolve against a segment's source and iteration
     indices, so a replay that slices them is refused; every segment crossed must share one opponent roster and
-    one source import. A `collection_policy_lag_v1` chain's replay (lag_status not LAG_PLAIN) is refused
+    one source import. A `collection_policy_lag_v1` chain's replay (arm_lag not LAG_PLAIN) is refused
     (LAG_REPLAY_REFUSED) before anything is written."""
-    refuse_lag_replay(lag_status(chain))
+    refuse_lag_replay(arm_lag(chain))
     replay = spec['replay']
     first = replay['from']['boundary']
     last = spec['endpoint_boundary']
@@ -1720,11 +1655,11 @@ def prune_manifest(chain, records, selected_boundary, replay_receipt=None, weigh
     (`behaviour_predecessor`), and a selection without it, or by a replay (LAG_REPLAY_REFUSED), is refused."""
     prune, keep = [], []
     weights = weights or {}
-    status = lag_status(chain, records)
+    status = arm_lag(chain)
     lag = status != LAG_PLAIN
     if replay_receipt is not None:  # boundary 1 included
         refuse_lag_replay(status)
-    predecessors = behaviour_predecessors(records, {selected_boundary}, lag=lag)
+    predecessors = behaviour_predecessors({selected_boundary}, lag)
     if replay_receipt is not None:
         if not (replay_receipt.get('equal') and replay_receipt.get('endpoint_boundary') == selected_boundary
                 and replay_receipt.get('endpoint_checkpoint')):
@@ -2027,12 +1962,12 @@ def main(argv=None):
     elif a.cmd == 'select':
         # A lag (or undecided) chain is read without the lock or any append (a read-only index), decided read-only
         # first: its selection writes nothing.
-        plain = lag_status(load_chain(a.chain), chain_path=a.chain) == LAG_PLAIN
+        plain = manifest_arm_lag(a.chain) == LAG_PLAIN
         chain, records = index(a.chain) if plain else IndexCache(a.chain, read_only=True).refresh()
         out = select(chain, records, a.r_usec, snapshots(a.chain))
     elif a.cmd == 'replay-config':
         chain = load_chain(a.chain)
-        refuse_lag_replay(lag_status(chain, chain_path=a.chain))  # read-only, before any check that writes
+        refuse_lag_replay(arm_lag(chain))  # read-only, before any check that writes
         if guarded(chain):
             carried_output_unlinked(a.out, a.output_dir)
         write(a.out, replay_config(chain, read(a.spec), a.output_dir))
@@ -2040,7 +1975,7 @@ def main(argv=None):
     elif a.cmd == 'verify-replay':
         out = verify_replay(read(a.spec), a.replay_root)
     elif a.cmd == 'prune-manifest':
-        status = lag_status(load_chain(a.chain), chain_path=a.chain)  # read-only, before the index lock
+        status = manifest_arm_lag(a.chain)  # read-only, before the index lock
         if a.replay_receipt:
             refuse_lag_replay(status)
         chain, records = index(a.chain) if status == LAG_PLAIN else IndexCache(a.chain, read_only=True).refresh()

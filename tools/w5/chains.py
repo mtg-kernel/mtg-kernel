@@ -99,7 +99,8 @@ Each batch after a chain's first is played on the state before its update's inpu
 segment after the first, a filler's, segcheck's seg-b) passes `collection_policy_lag_carry_v1`, the source the
 previous segment's last update started from (`next_carry`), and one without it is refused by name rather than
 silently starting a fork. A run from state b reads state b - 1: rolling retention, the look and the PRUNE
-manifest's endpoint keep b - 1 wherever they keep b (`retention.behaviour_predecessors`), a scratch segment keeps
+manifest's endpoint keep b - 1 wherever they keep b (`retention.behaviour_predecessors`; the chain's pinned arm
+decides, `retention.arm_lag`), a scratch segment keeps
 its two newest full states while it runs and when it is persisted, a filler of one-update segments keeps one more
 segment. Endpoint replay of a lag chain is refused in this release (`retention.LAG_REPLAY_REFUSED`), before
 anything is written; a lag endpoint is a kept one.
@@ -3636,11 +3637,10 @@ def chain_info(root, name, caches=None):
 
 def protected_paths(info, boundaries):
     """The files of the given boundaries' full states and, under `collection_policy_lag_v1`, of their behaviour
-    predecessors (retention.behaviour_predecessors; with the chain known, its lag evidence decides for every
-    boundary when it is not plain)."""
+    predecessors when the chain's pinned arm says so or cannot be checked (retention.arm_lag)."""
     boundaries = set(boundaries)
-    whole = 'chain' in info and retention.lag_evidence(info['chain']) != retention.LAG_PLAIN
-    boundaries |= retention.behaviour_predecessors(info['records'], boundaries, lag=whole)
+    lag = 'chain' in info and retention.arm_lag(info['chain']) != retention.LAG_PLAIN
+    boundaries |= retention.behaviour_predecessors(boundaries, lag)
     out = set()
     records = info['records']
     columns = retention.fields(records, 'boundary', absent='raise')

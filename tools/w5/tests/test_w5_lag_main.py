@@ -141,7 +141,8 @@ class LagIndexCache(unittest.TestCase):
         for form in (view, records):  # 6 would need a replay: refused in this release
             with self.assertRaisesRegex(SystemExit, 'not supported in this release'):
                 retention.select(chain, form, STEP_C * 6)
-        self.assertEqual(retention.behaviour_predecessors(view, {8, 12, 1}), {7, 11})
+        self.assertEqual(retention.arm_lag(chain), retention.LAG)
+        self.assertEqual(retention.behaviour_predecessors({8, 12, 1}, True), {7, 11})
 
     def test_a_lag_chain_is_neither_carried_nor_re_pinned(self):
         self.segment()
