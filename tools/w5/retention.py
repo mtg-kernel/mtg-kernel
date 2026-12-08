@@ -1165,8 +1165,6 @@ def arm_lag(chain):
         return LAG_PLAIN
     if not (isinstance(pin, dict) and isinstance(pin.get('path'), str)):
         return LAG_UNKNOWN
-    if not Path(pin['path']).exists():
-        return LAG_PLAIN
     docs = []
     try:
         for item in (pin, None):
@@ -1176,9 +1174,17 @@ def arm_lag(chain):
                     break
                 if not (isinstance(item, dict) and isinstance(item.get('path'), str)):
                     return LAG_UNKNOWN
-            if not Path(item['path']).is_file() or sha(item['path']) != item.get('sha256'):
+            # One open and one read: the bytes hashed are the bytes parsed.
+            try:
+                with open(item['path'], 'rb') as f:
+                    data = f.read()
+            except FileNotFoundError:
+                if item is pin:
+                    return LAG_PLAIN  # the arm file absent: no evidence (main's behaviour)
+                return LAG_UNKNOWN  # the arm names a base that is gone
+            if hashlib.sha256(data).hexdigest() != item.get('sha256'):
                 return LAG_UNKNOWN
-            docs.append(read(item['path']))
+            docs.append(json.loads(data.decode('utf-8')))
     except (OSError, ValueError):
         return LAG_UNKNOWN
     if not all(isinstance(d, dict) for d in docs):
@@ -1313,7 +1319,8 @@ def plan(chain_path, snapshot_from=None, cache=None):
     segment are complete, it is not the latest, and, inside the snapshot window (boundary at or past
     `snapshot_from`), its weights-only snapshot exists. Trajectories of complete segments older than the 64 most
     recent are pruned. With an `IndexCache` the same plan reads only its active records and unswept segments."""
-    lag = manifest_arm_lag(chain_path) != LAG_PLAIN  # decided read-only, before the indexer
+    lag_status_made = manifest_arm_lag(chain_path)  # decided read-only, before the indexer
+    lag = lag_status_made != LAG_PLAIN
     chain, records = index(chain_path) if cache is None else cache.refresh()
     candidates = records if cache is None else cache.active
     have = snapshots(chain_path)
@@ -1363,6 +1370,9 @@ def plan(chain_path, snapshot_from=None, cache=None):
     # plays its first batch on b - 1): those boundaries go back among the kept candidates. Without the lag nothing
     # changes.
     needed = behaviour_predecessors((b for b in lag_kept if b not in pruned), lag)
+    # A weights snapshot is an endpoint select can choose: on a lag chain it stands only beside its predecessor's
+    # full state, so every snapshot boundary keeps that too.
+    needed |= behaviour_predecessors(have, lag)
     if needed and any(b in needed for b in prunable_boundaries):
         back = [i for i, b in enumerate(prunable_boundaries) if b in needed]
         others.extend(prunable[i] for i in back)
@@ -1396,6 +1406,7 @@ def plan(chain_path, snapshot_from=None, cache=None):
         if cache is not None and not found:
             cache.swept.add(s)
     out = {'schema': 'w5-retention-plan/v1', 'chain': chain['chain'], 'arm': chain['arm'], 'latest': latest,
+           'arm_lag': {'chain_path': Path(chain_path).as_posix(), 'status': lag_status_made},
            'snapshot_from': snapshot_from, 'checkpoints': checkpoints, 'trajectories': trajectories,
            'bytes': sum(c['bytes'] for c in checkpoints) + sum(t['bytes'] for t in trajectories)}
     if guarded(chain):  # absent otherwise: an ordinary plan keeps its bytes
@@ -1414,6 +1425,11 @@ def apply(plan_doc, log_path, hold=None):
     """Deletes (or moves under `hold`, same volume) every planned file, appending one log line per file.
     Checkpoints are regenerable by replay against their recorded hashes; trajectories by recollection."""
     done, touched = 0, []
+    made = plan_doc.get('arm_lag')
+    if made is not None:  # the arm decision the plan was made under still holds, before the log or any file moves
+        now = manifest_arm_lag(made['chain_path'])
+        if now != made['status']:
+            raise SystemExit(f"stop: the plan was made with the chain's arm {made['status']}, now {now}: plan again")
     if plan_doc.get('own_dir'):  # a carried chain's plan: every path link-free and inside its chain directory
         stray = [i['path'] for kind in ('checkpoints', 'trajectories') for i in plan_doc[kind]
                  if not unlinked_inside(i['path'], plan_doc['own_dir'])]

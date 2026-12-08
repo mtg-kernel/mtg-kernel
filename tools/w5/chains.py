@@ -3641,6 +3641,8 @@ def protected_paths(info, boundaries):
     boundaries = set(boundaries)
     lag = 'chain' in info and retention.arm_lag(info['chain']) != retention.LAG_PLAIN
     boundaries |= retention.behaviour_predecessors(boundaries, lag)
+    if lag and 'path' in info:  # a weights snapshot is an endpoint select can choose: its predecessor stays too
+        boundaries |= retention.behaviour_predecessors(retention.snapshots(info['path']), lag)
     out = set()
     records = info['records']
     columns = retention.fields(records, 'boundary', absent='raise')
@@ -3837,9 +3839,28 @@ def launch_replay(plan, plan_path, rdir, arm, budget):
     return 'launched'
 
 
+REPLAY_CHAIN = 'CHAIN.json'  # a staged endpoint replay's chain: its manifest path and digest at staging
+
+
+def replay_chain_ok(rdir):
+    """Before a detached replay takes its lock: the chain it was staged for (REPLAY_CHAIN, else the chain directory
+    holding `replay/`) is unchanged and its pinned arm is plain (retention.arm_lag); refuses otherwise."""
+    rdir = Path(rdir)
+    man_path = rdir.parent.parent / 'chain.json'
+    bound = rdir / REPLAY_CHAIN
+    if bound.exists():
+        doc = read(bound)
+        require(Path(doc['path']).as_posix() == man_path.as_posix() and man_path.exists()
+                and sha(man_path) == doc['sha256'], f'{rdir}: the chain changed since this replay was staged')
+    status = retention.manifest_arm_lag(man_path) if man_path.exists() else retention.LAG_PLAIN
+    if status != retention.LAG_PLAIN:
+        raise SystemExit(f'{retention.LAG_REPLAY_REFUSED} (the staged replay {rdir.name})')
+
+
 def replay_cmd(a):
     plan = load_plan(a.plan)
     rdir = Path(a.dir)
+    replay_chain_ok(rdir)  # read-only, before the lock and anything the replay writes
     if any(guarded_entry(c) for c in plan['chains'].values()):  # a guarded plan: its trees and the replay folder
         carried_plan_ok(plan)
         absolute = os.path.abspath(rdir)
@@ -3867,7 +3888,16 @@ def select_endpoint(plan, plan_path, info, boundary, budget):
     sel_path = cdir / 'SELECTED.json'
     if sel_path.exists():
         sel = read(sel_path)
-        return sel if sel['boundary'] == boundary else f'{info["name"]} was selected at {sel["boundary"]}'
+        if sel['boundary'] != boundary:
+            return f'{info["name"]} was selected at {sel["boundary"]}'
+        if boundary != 0 and retention.arm_lag(info['chain']) != retention.LAG_PLAIN:
+            # collection_policy_lag_v1: the endpoint and its predecessor must still be intact; select refuses a
+            # replay (and an endpoint without its predecessor) as it would for a fresh selection.
+            spec = retention.select(info['chain'], info['records'], ledger_at(info['records'], boundary),
+                                    retention.snapshots(info['path']))
+            require(spec['endpoint_boundary'] == boundary and spec['replay'] is None,
+                    f'{info["name"]}: the saved selection of {boundary} no longer stands')
+        return sel
     if boundary == 0:
         write_once(sel_path, {'boundary': 0, 'kind': 'parent'})
         return read(sel_path)
@@ -3880,6 +3910,7 @@ def select_endpoint(plan, plan_path, info, boundary, budget):
         return read(sel_path)
     rdir = cdir / 'replay' / f'b{boundary:09d}'
     if not (rdir / 'spec.json').exists():
+        write(rdir / REPLAY_CHAIN, {'path': Path(info['path']).as_posix(), 'sha256': sha(info['path'])})
         write(rdir / 'spec.json', spec)
         write(rdir / 'config.json', retention.replay_config(retention.load_chain(info['path']), spec,
                                                             rdir / 'native'))

@@ -537,6 +537,97 @@ class RetentionTests(unittest.TestCase):
             self.assertIn('"endpoint_boundary": 4', out.getvalue())
             self.assertEqual(tree(), before)
 
+    def test_r7_arm_lag_hashes_and_parses_the_same_read(self):
+        """Round 7 item 1: an arm replaced between the hash and the parse must not be read as the new bytes. Here
+        the arm is replaced (by a lag arm with its own valid base pin) right after the bytes are hashed: the
+        decision follows the bytes that were hashed, plain."""
+        with tempfile.TemporaryDirectory() as tmp:
+            chain_path = make_chain(tmp, 'X', segments=1, per_segment=8, complete_last=False, arm_file=True)
+            arm = Path(json.loads(chain_path.read_text())['arm_file']['path'])
+            lag_base = Path(tmp) / 'lag-base.json'
+            lag_base.write_text(json.dumps({'iterations': [], 'collection_policy_lag_v1': 1}))
+            lag_arm = json.dumps({'base': {'path': lag_base.as_posix(), 'sha256': retention.sha(lag_base)}})
+            real_sha, real_sha256 = retention.sha, retention.hashlib.sha256
+
+            def swap_after(digest):
+                if not arm.read_text().startswith(lag_arm):
+                    arm.write_text(lag_arm)  # the atomic replacement, after the hash was taken
+                return digest
+
+            with mock.patch.object(retention, 'sha', lambda p: swap_after(real_sha(p))), \
+                    mock.patch.object(retention.hashlib, 'sha256',
+                                      lambda data=b'': swap_after(real_sha256(data))):
+                self.assertEqual(retention.arm_lag(retention.load_chain(chain_path)), retention.LAG_PLAIN)
+
+    def test_r7_an_arm_that_cannot_be_opened_is_unknown(self):
+        """Round 7 item 2: only an absent arm (FileNotFoundError) is plain; a permission error is LAG_UNKNOWN, even
+        where an existence check would say the file is not there."""
+        with tempfile.TemporaryDirectory() as tmp:
+            chain_path = make_chain(tmp, 'X', segments=1, per_segment=8, complete_last=False, arm_file=True)
+            chain = retention.load_chain(chain_path)
+            arm = Path(chain['arm_file']['path'])
+            real_open, real_exists = open, Path.exists
+
+            def denied(path, *args, **kwargs):
+                if Path(path) == arm:
+                    raise PermissionError(13, 'denied', str(path))
+                return real_open(path, *args, **kwargs)
+
+            def hidden(self):
+                return False if self == arm else real_exists(self)
+            with mock.patch('builtins.open', denied), mock.patch.object(Path, 'exists', hidden):
+                self.assertEqual(retention.arm_lag(chain), retention.LAG_UNKNOWN)
+            arm.unlink()
+            self.assertEqual(retention.arm_lag(chain), retention.LAG_PLAIN)  # absent: main's behaviour
+
+    def test_r7_a_snapshot_boundary_keeps_its_predecessor(self):
+        """Round 7 item 3: lag boundaries 99 and 100 with verified weights snapshots, neither a stride: both plan
+        forms keep full state 99 (and 98), and select then takes snapshot 100 beside it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            chain_path = make_chain(tmp, 'X', segments=4, per_segment=64, complete_last=False, lag=True)
+            chain, records = retention.index(chain_path)
+            by_boundary = {r['boundary']: r for r in records}
+            lines = []
+            for b in (99, 100):
+                snap = Path(tmp) / f'snap-{b}.bin'
+                snap.write_bytes(f'weights-{b}'.encode())
+                lines.append(json.dumps({'boundary': b, 'path': snap.as_posix(), 'sha256': retention.sha(snap),
+                                         'parameters_sha256': 'p', 'cut_from_state_sha256':
+                                             by_boundary[b]['after_state_sha256']}))
+            retention.snapshot_index_path(chain_path).write_text('\n'.join(lines) + '\n')
+            doc = retention.plan(chain_path)
+            pruned = {c['boundary'] for c in doc['checkpoints']}
+            self.assertFalse({98, 99} & pruned)
+            self.assertIn(100, pruned)  # its own full state goes: the snapshot stands for it
+            self.assertEqual(retention.plan(chain_path, None, retention.IndexCache(chain_path)), doc)
+            retention.apply(doc, Path(tmp) / 'log.jsonl')
+            chain, records = retention.index(chain_path)
+            spec = retention.select(chain, records, r_usec=100_000, weights=retention.snapshots(chain_path))
+            self.assertEqual((spec['endpoint_boundary'], spec['replay']), (100, None))
+            self.assertIn('weights_snapshot', spec)
+
+    def test_r7_apply_refuses_a_plan_made_under_another_arm_decision(self):
+        """Round 7 item 6: a plan records its chain and the arm decision it was made under; apply recomputes it
+        before the log or any file, and refuses a plan made while the arm was absent once the lag arm is back."""
+        with tempfile.TemporaryDirectory() as tmp:
+            chain_path = make_chain(tmp, 'X', segments=4, per_segment=64, complete_last=False, lag=True)
+            retention.index(chain_path)
+            arm = Path(json.loads(chain_path.read_text())['arm_file']['path'])
+            kept = arm.read_bytes()
+            arm.unlink()
+            doc = retention.plan(chain_path)  # made with no arm: plain, so 63 is planned for deletion
+            self.assertEqual(doc['arm_lag'], {'chain_path': chain_path.as_posix(), 'status': retention.LAG_PLAIN})
+            self.assertIn(63, {c['boundary'] for c in doc['checkpoints']})
+            arm.write_bytes(kept)
+            log = Path(tmp) / 'log.jsonl'
+            with self.assertRaisesRegex(SystemExit, 'plan again'):
+                retention.apply(doc, log)
+            self.assertFalse(log.exists())
+            self.assertTrue(all(Path(c['path']).exists() for c in doc['checkpoints']))
+            again = retention.plan(chain_path)  # the lag arm back: 63 is kept, and the plan applies
+            self.assertNotIn(63, {c['boundary'] for c in again['checkpoints']})
+            retention.apply(again, log)
+
     def test_replay_refuses_history_relative_opponents(self):
         with tempfile.TemporaryDirectory() as tmp:
             chain_path = make_chain(tmp, 'X', segments=2, per_segment=64)

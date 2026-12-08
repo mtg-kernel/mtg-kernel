@@ -221,6 +221,54 @@ class LagEndpointReplay(unittest.TestCase):
         launch.assert_not_called()
         self.assertEqual(self.tree(), before)
 
+    def test_r7_a_saved_lag_selection_is_checked_again(self):
+        """Round 7 item 4: a saved SELECTED.json of a lag chain is returned only while its endpoint and predecessor
+        still stand; with the predecessor gone it is refused, as a fresh selection would be."""
+        info = self.info()
+        sel = chains.select_endpoint(self.plan, self.path, info, 8, {'headroom': 10**12})
+        self.assertEqual((sel['boundary'], sel['kind']), (8, 'checkpoint'))
+        self.assertEqual(chains.select_endpoint(self.plan, self.path, self.info(), 8, {'headroom': 10**12}), sel)
+        Path(info['records'][6]['checkpoint']['path']).unlink()  # the predecessor 7
+        before = self.tree()
+        with self.assertRaisesRegex(SystemExit, 'not supported in this release'):
+            chains.select_endpoint(self.plan, self.path, self.info(), 8, {'headroom': 10**12})
+        self.assertEqual(self.tree(), before)
+
+    def test_r7_a_staged_replay_refuses_a_lag_chain_before_its_lock(self):
+        """Round 7 item 5: the detached _replay checks the chain it was staged for (CHAIN.json: manifest path and
+        digest) and the chain's pinned arm before it takes REPLAY.lock or runs anything."""
+        rdir = self.man_path.parent / 'replay' / 'b000000005'
+        jwrite(rdir / 'spec.json', {'endpoint_boundary': 5, 'replay': {'updates': 5}})
+        jwrite(rdir / 'config.json', {'iterations': []})
+        args = mock.Mock(plan=str(self.path), dir=str(rdir))
+        for binding, why in ((None, 'not supported in this release'),
+                             ({'path': self.man_path.as_posix(), 'sha256': '0' * 64}, 'chain changed'),
+                             ({'path': self.man_path.as_posix(), 'sha256': chains.sha(self.man_path)},
+                              'not supported in this release')):
+            with self.subTest(binding=binding is not None and binding['sha256'][:4]):
+                if binding is not None:
+                    jwrite(rdir / chains.REPLAY_CHAIN, binding)
+                with mock.patch.object(chains, 'run_trainer') as trainer, \
+                        self.assertRaisesRegex((SystemExit, chains.Stop), why):
+                    chains.replay_cmd(args)
+                trainer.assert_not_called()
+                self.assertFalse((rdir / 'REPLAY.lock').exists())
+                self.assertFalse((rdir / 'EXIT.json').exists())
+
+    def test_r7_the_look_keeps_a_snapshot_boundarys_predecessor(self):
+        """Round 7 item 3, the look: on a lag chain, protected_paths keeps the predecessor of every weights
+        snapshot boundary too."""
+        info = dict(self.info())
+        rec = {r['boundary']: r for r in info['records']}
+        snap = self.node.t / 'snap-6.bin'
+        snap.write_bytes(b'weights')
+        retention.snapshot_index_path(self.man_path).write_text(json.dumps(
+            {'boundary': 6, 'path': snap.as_posix(), 'sha256': chains.sha(snap), 'parameters_sha256': 'p',
+             'cut_from_state_sha256': rec[6]['after_state_sha256']}) + '\n')
+        keep = chains.protected_paths(info, set())
+        self.assertIn(rec[5]['checkpoint']['path'], keep)
+        self.assertNotIn(rec[4]['checkpoint']['path'], keep)
+
     def test_a_kept_lag_endpoint_is_selected_as_before(self):
         info = self.info()
         sel = chains.select_endpoint(self.plan, self.path, info, 8, {'headroom': 10**12})
