@@ -20328,31 +20328,21 @@ fn advance_historical_preflight(
     linked_decision.unwrap_or_else(|| crate::linked_aura_operation_v1::advance(state))
 }
 
-pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision {
-    if halt_on_invalid_battlefield_pt(state) {
-        let (mechanic, source) = state.engine.halted.expect("PT refusal halted");
-        return Decision::Halted { mechanic, source };
-    }
+/// The halt the advance records for a world whose saved state fails one of
+/// its validations, in the order they run (`None`: all pass). Read only;
+/// [`advance_without_linked_aura_v1`] runs it in a metered frame.
+fn advance_validation_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId)> {
+    let invalid = |source| Some((UnsupportedMechanic::InvalidEffectContinuation, source));
     if crate::bloodthirsty_conqueror_v49::validate(state).is_err()
         || crate::snack_wide_life_v59::validate(state).is_err()
     {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return invalid(ObjectId(0));
     }
     if crate::high_society_hunter_custody_v45::validate(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source: ObjectId(0),
-        };
+        return invalid(ObjectId(0));
     }
     if crate::faebloom_trick_v43::validate_state(state).is_err() {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return invalid(ObjectId(0));
     }
     // Refuse lost captured Raid owners before refresh, legend, SBA or automatic work.
     if crate::source_power_activation_v1::validate_state(state).is_err()
@@ -20364,51 +20354,33 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         || effect::validate_inspiration_resolution(state).is_err()
         || effect::validate_vampire_gourmand_state(state).is_err()
     {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return invalid(ObjectId(0));
     }
     if crate::ashroot_animist_v1::validate_state(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source: ObjectId(0),
-        };
+        return invalid(ObjectId(0));
     }
     if crate::stromkirk_bloodthief_v1::validate_state(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source: ObjectId(0),
-        };
+        return invalid(ObjectId(0));
     }
     if crate::extra_turn_v1::validate(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source: ObjectId(0),
-        };
+        return invalid(ObjectId(0));
     }
     if effect::crystal_prevention_v1::validate(state).is_err() {
-        let source = state
-            .engine
-            .pending_effect
-            .as_ref()
-            .map(|p| p.ctx.source)
-            .or_else(|| {
-                state
-                    .stack
-                    .iter()
-                    .find(|i| i.v4.crystal_prevention_started_v1.0.is_some())
-                    .map(|i| i.source)
-            })
-            .unwrap_or(ObjectId(0));
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
-        return Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source,
-        };
+        return invalid(
+            state
+                .engine
+                .pending_effect
+                .as_ref()
+                .map(|p| p.ctx.source)
+                .or_else(|| {
+                    state
+                        .stack
+                        .iter()
+                        .find(|i| i.v4.crystal_prevention_started_v1.0.is_some())
+                        .map(|i| i.source)
+                })
+                .unwrap_or(ObjectId(0)),
+        );
     }
     // A closed Cerberus operation still owns historical authority. Validate it
     // before automatic step/cleanup work can mutate a restored malformed state.
@@ -20418,28 +20390,21 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         || crate::krenko_v1::validate_state(state).is_err()
         || crate::fishing_pole_v39::lifecycle::validate_state(state).is_err()
     {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source: ObjectId(0),
-        };
+        return invalid(ObjectId(0));
     }
     if crate::cerberus_capture_v1::validate_state(state).is_err() {
-        let source = state
-            .engine
-            .event_history
-            .scan_for_v1(&[EventKindV1::CerberusCaptureV1])
-            .iter()
-            .find_map(|event| match event {
-                CommittedEvent::CerberusCaptureV1 { capture } => Some(capture.source.source),
-                _ => None,
-            })
-            .unwrap_or(ObjectId(0));
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
-        return Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source,
-        };
+        return invalid(
+            state
+                .engine
+                .event_history
+                .scan_for_v1(&[EventKindV1::CerberusCaptureV1])
+                .iter()
+                .find_map(|event| match event {
+                    CommittedEvent::CerberusCaptureV1 { capture } => Some(capture.source.source),
+                    _ => None,
+                })
+                .unwrap_or(ObjectId(0)),
+        );
     }
     if crate::effect::sphinx_lore_v1::validate_state(state).is_err()
         || crate::librarian_activation_v1::validate_state(state).is_err()
@@ -20447,8 +20412,35 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         || crate::krenko_v1::validate_state(state).is_err()
         || crate::fishing_pole_v39::lifecycle::validate_state(state).is_err()
     {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
+        return invalid(ObjectId(0));
+    }
+    None
+}
+
+pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision {
+    if halt_on_invalid_battlefield_pt(state) {
+        let (mechanic, source) = state.engine.halted.expect("PT refusal halted");
+        return Decision::Halted { mechanic, source };
+    }
+    // The saved-state validations run in one metered frame
+    // (`step_bound_v1::validate_metered_v1`), as the driver's preflight does
+    // (#1093): the Time Stop journal replays they reach (through
+    // `time_stop_v1::disposed` and `cleanup_boundary`) are work of this
+    // interval, and a crossing inside one settles with its own source before
+    // any validation halt is recorded.
+    let halt = match crate::step_bound_v1::validate_metered_v1(state, |state| {
+        Ok(advance_validation_halt_v1(state))
+    }) {
+        Ok(halt) => halt,
+        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
+            return crossed.settle_decision(state);
+        }
+        // The checks never refuse: each failure is a halt.
+        Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+            Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)))
+        }
+    };
+    if let Some((mechanic, source)) = halt {
         state.engine.halted = Some((mechanic, source));
         return Decision::Halted { mechanic, source };
     }
