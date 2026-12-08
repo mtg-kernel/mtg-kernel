@@ -23,9 +23,9 @@ pub use m5::{
 #[path = "cube_training_resume_v1.rs"]
 mod resume;
 pub use resume::ResumeAuthorization;
-use resume::{check_resume, RunLock, RunnerMarker};
+use resume::{check_resume, durable_receipts, refuse_stops, RunLock, RunnerMarker};
 
-use crate::cube_draft_v1::{uniform_index, CubePool, SEATS};
+use crate::cube_draft_v1::{uniform_index, CubePool, GameEnd, SEATS};
 use crate::cube_learned_seat_v1::{
     LearnedSeatBuilder, LearnedSeatPicker, ModelSeatForward, SeatForward,
 };
@@ -43,7 +43,9 @@ use crate::cube_seat_v1::{
     M4_INTERFACES_VERSION_V3,
 };
 use crate::cube_worker_liveness_v1::LIVENESS;
-use crate::durable_publication_v1::{capture_existing_publication_parent_v1, publish_new_bytes_v1};
+use crate::durable_publication_v1::{
+    capture_existing_publication_parent_v1, publish_new_bytes_v1, DurablePublicationErrorKindV1,
+};
 use crate::state::SplitMix64;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -598,36 +600,42 @@ impl RunConfig {
         self.check_open_intent(false)
     }
     /// A prepare never recovers, consumes a resume entry or records a death.
+    ///
+    /// #1161 round 5 item 2: the gate runs before the inventory, so every name
+    /// it reads is read by link metadata, the run root's first; a link is
+    /// damage, never followed.
     fn check_open_intent(&self, locked: bool) -> Result<(), TrainingDriverError> {
+        let root = &store_root(&self.root)?;
+        let entry = |path: &Path| unlinked_entry(root, path);
+        let file = |name: &str| -> Result<bool, TrainingDriverError> {
+            Ok(entry(&root.join(name))?.is_some_and(|metadata| metadata.is_file()))
+        };
         match self.open_intent {
-            OpenIntent::PrepareFresh if self.root.try_exists()? => {
-                for entry in fs::read_dir(&self.root)? {
+            OpenIntent::PrepareFresh if entry(root)?.is_some() => {
+                for entry in fs::read_dir(root)? {
                     if !locked || entry?.file_name() != "runner.lock" {
                         return Err(invalid("prepare requires a fresh segment directory"));
                     }
                 }
             }
             OpenIntent::ReadCompletedBuilder => {
-                if !regular_file(&self.root.join("run.json"))?
-                    || !regular_file(&self.root.join("runner.lock"))?
-                    || self.root.join("runner-active.json").try_exists()?
-                    || !update_directories(&self.root.join("pending"))?.is_empty()
+                if !file("run.json")?
+                    || !file("runner.lock")?
+                    || entry(&root.join("runner-active.json"))?.is_some()
+                    || (entry(&root.join("pending"))?.is_some()
+                        && !update_directories(&root.join("pending"))?.is_empty())
                 {
                     return Err(invalid("builder is missing, active or interrupted"));
                 }
-                check_stop_ledger(&self.root)?;
+                entry(&root.join("stops"))?;
+                check_stop_ledger(root)?;
                 // D6 validates every commit once the clean predecessor is open.
                 let end = self
                     .total_updates()
                     .checked_sub(1)
                     .ok_or_else(|| invalid("empty builder segment"))?;
-                if !regular_file(
-                    &self
-                        .root
-                        .join("updates")
-                        .join(update_name(end))
-                        .join("commit.json"),
-                )? {
+                let last = root.join("updates").join(update_name(end));
+                if !entry(&last.join("commit.json"))?.is_some_and(|metadata| metadata.is_file()) {
                     return Err(invalid(
                         "the pick phase requires a completed builder segment",
                     ));
@@ -1271,11 +1279,95 @@ fn update_name(update: u64) -> String {
 /// Directory sync is a no-op on Windows, which has no portable handle for it, so
 /// power-loss durability of a rename there rests on the filesystem.
 fn sync_directory(path: &Path) -> Result<(), TrainingDriverError> {
+    #[cfg(test)]
+    sync_log::record(path);
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+/// Unit tests only: the directories this thread synced, in order (#1161
+/// finding 4). Never compiled into a production build.
+#[cfg(test)]
+mod sync_log {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(path: &Path) {
+        SYNCED.with(|synced| synced.borrow_mut().push(path.to_path_buf()));
+    }
+
+    pub(super) fn take() -> Vec<PathBuf> {
+        SYNCED.with(|synced| std::mem::take(&mut *synced.borrow_mut()))
+    }
+}
+
+/// #1161 finding 4: creates `directory`, under the run `root`, if it is
+/// missing, then syncs the parent of every component between `directory` and
+/// `root` (`root` itself, then each directory down to `directory`'s parent),
+/// outermost first, whether the component is new or not (round 2: an existing
+/// directory is no proof that its entry is durable, after a crash or a failed
+/// sync). The run root's own parent chain is synced when open takes the lock
+/// ([`sync_parent_chain`]).
+fn create_directory_durably(root: &Path, directory: &Path) -> Result<(), TrainingDriverError> {
+    let relative = directory
+        .strip_prefix(root)
+        .map_err(|_| invalid("a store directory lies outside its run root"))?;
+    fs::create_dir_all(directory)?;
+    let mut parent = root.to_path_buf();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        sync_directory(&parent)?;
+        if components.peek().is_some() {
+            parent.push(component);
+        }
+    }
+    Ok(())
+}
+
+/// #1161 finding 4 (round 2): syncs every ancestor of the run root, outermost
+/// first, so the root's entry and each entry above it are durable whether or
+/// not this process created them.
+fn sync_parent_chain(root: &Path) -> Result<(), TrainingDriverError> {
+    let ancestors: Vec<&Path> = root
+        .ancestors()
+        .skip(1)
+        .map(|ancestor| {
+            if ancestor.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                ancestor
+            }
+        })
+        .collect();
+    for ancestor in ancestors.into_iter().rev() {
+        sync_directory(ancestor)?;
+    }
+    Ok(())
+}
+
+/// The final name a publisher staging file stands for: `publish_fresh_bytes`
+/// stages `<final>` as `.<final>.tmp-<pid>-<seq>` in the same directory. None
+/// for any other name.
+fn published_stage_target(name: &str) -> Option<&str> {
+    let (target, suffix) = name.strip_prefix('.')?.rsplit_once(".tmp-")?;
+    let (pid, seq) = suffix.split_once('-')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    (!target.is_empty() && digits(pid) && digits(seq)).then_some(target)
+}
+
+/// Whether `name` is a `replace_bytes` staging file, `.replace-<pid>-<seq>`.
+fn is_replace_stage(name: &str) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    name.strip_prefix(".replace-")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(pid, seq)| digits(pid) && digits(seq))
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
@@ -1285,7 +1377,7 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
     Ok(())
 }
 
-fn publish_bytes(path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
+fn publish_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
     if path.try_exists()? {
         if fs::read(path)? == bytes {
             return Ok(());
@@ -1295,38 +1387,77 @@ fn publish_bytes(path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
             path.display()
         )));
     }
-    publish_fresh_bytes(path, bytes)
+    publish_fresh_bytes(root, path, bytes)
 }
 
-fn publish_fresh_bytes(path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
+/// #1161 round 5 item 4: a fresh staging name in `parent`, `name(seq)` for
+/// the next sequence number whose name no directory entry holds (by link
+/// metadata). Staging debris left by an earlier process under a reused
+/// process id is skipped, never fatal.
+fn fresh_stage_name(
+    parent: &Path,
+    name: impl Fn(u64) -> String,
+) -> Result<String, TrainingDriverError> {
+    loop {
+        let stage = name(TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed));
+        match fs::symlink_metadata(parent.join(&stage)) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(stage),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Publishes `bytes` at the free name `path`. It stages them in the same
+/// directory under a fresh `.<name>.tmp-<pid>-<seq>`, created new; a name
+/// taken in between is skipped for the next one (#1161 round 5 item 4).
+fn publish_fresh_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("published file has no parent"))?;
-    fs::create_dir_all(parent)?;
+    create_directory_durably(root, parent)?;
     let captured = capture_existing_publication_parent_v1(parent).map_err(io_error)?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid published file name"))?;
-    let stage = format!(
-        ".{name}.tmp-{}-{}",
-        std::process::id(),
-        TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    publish_new_bytes_v1(&captured, stage, name, bytes).map_err(io_error)?;
-    Ok(())
+    let pid = std::process::id();
+    loop {
+        let stage = fresh_stage_name(parent, |seq| format!(".{name}.tmp-{pid}-{seq}"))?;
+        match publish_new_bytes_v1(&captured, stage, name, bytes) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == DurablePublicationErrorKindV1::StageCollision => {}
+            Err(error) => return Err(io_error(error)),
+        }
+    }
 }
 
-fn replace_bytes(path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
+/// Replaces `path` with `bytes`: staged in the same directory under a fresh
+/// `.replace-<pid>-<seq>`, created new (a name taken in between is skipped,
+/// #1161 round 5 item 4), synced, then renamed over `path`.
+fn replace_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("replacement has no parent"))?;
-    let stage = parent.join(format!(
-        ".replace-{}-{}",
-        std::process::id(),
-        TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    write_synced(&stage, bytes)?;
+    create_directory_durably(root, parent)?;
+    let pid = std::process::id();
+    let (stage, mut file) = loop {
+        let stage = parent.join(fresh_stage_name(parent, |seq| {
+            format!(".replace-{pid}-{seq}")
+        })?);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage)
+        {
+            Ok(file) => break (stage, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    };
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
     fs::rename(&stage, path)?;
     sync_directory(parent)
 }
@@ -1344,10 +1475,10 @@ fn persist_gate(
     if switch.gate.as_ref().is_some_and(|saved| saved != pin) {
         return Err(invalid("the gate pin is already fixed"));
     }
-    publish_bytes(&root.join("gate-pin.json"), &json_bytes(pin)?)?;
+    publish_bytes(root, &root.join("gate-pin.json"), &json_bytes(pin)?)?;
     if switch.gate.is_none() {
         switch.gate = Some(pin.clone());
-        if let Err(error) = replace_bytes(&root.join("run.json"), &json_bytes(config)?) {
+        if let Err(error) = replace_bytes(root, &root.join("run.json"), &json_bytes(config)?) {
             config.pilot.switch.as_mut().unwrap().gate = None;
             return Err(error);
         }
@@ -1588,6 +1719,292 @@ fn store_directory(path: &Path) -> Result<bool, TrainingDriverError> {
     }
 }
 
+/// #1161 round 4 item 1: a store holds no links. Under the lock, before open
+/// reads anything else, the run root and every entry under it are inspected
+/// by their own metadata, never followed, in sorted name order. A symlink, a
+/// junction or any other reparse point, at any level, is damage, named by its
+/// path under the run root.
+fn refuse_store_links(root: &Path) -> Result<(), TrainingDriverError> {
+    let root = &store_root(root)?;
+    if is_link(&fs::symlink_metadata(root)?) {
+        return Err(damaged("the run root is a link"));
+    }
+    refuse_links_under(root, root)
+}
+
+/// #1161 round 6 item 2, round 7: the one spelling of a run root, used for
+/// every link check and, from the top of open on, for everything else. Its
+/// trailing separators and terminal `.` components are trimmed from the
+/// supplied spelling itself, textually, and its filesystem root (a prefix and
+/// root separator) is never cut. Nothing is rebuilt from components: pushing
+/// an interior component that looks like a drive (`D:other`) would replace
+/// the whole path. (Untrimmed, a lookup of `root/` or `root/.` resolves a
+/// root that is a link before the check.)
+///
+/// Round 8: on Unix a spelling that starts with exactly two slashes keeps
+/// both, since POSIX gives `//` an implementation-defined meaning.
+#[cfg(unix)]
+fn store_root(root: &Path) -> Result<PathBuf, TrainingDriverError> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = root.as_os_str().as_bytes();
+    let keep = if bytes.starts_with(b"//") && bytes.get(2) != Some(&b'/') {
+        2
+    } else {
+        root_part_len(root, |text| text.as_bytes().len())
+    };
+    let end = trimmed_root_len(bytes, keep, |byte| byte == b'/', b'.');
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end])))
+}
+
+/// `store_root` on Windows, over the spelling's UTF-16 units, where `\` and
+/// `/` both separate.
+///
+/// #1161 rounds 8 and 9: a root that starts with a verbatim (`\\?\`) or
+/// device (`\\.\`) marker is checked as text by `marked_root_len`, never
+/// through `Path` parsing.
+#[cfg(windows)]
+fn store_root(root: &Path) -> Result<PathBuf, TrainingDriverError> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let units: Vec<u16> = root.as_os_str().encode_wide().collect();
+    let separator = |unit: u16| unit == u16::from(b'\\') || unit == u16::from(b'/');
+    let marked = units.len() >= 4
+        && separator(units[0])
+        && separator(units[1])
+        && (units[2] == u16::from(b'?') || units[2] == u16::from(b'.'))
+        && separator(units[3]);
+    let end = if marked {
+        4 + marked_root_len(&units[4..])?
+    } else {
+        let keep = root_part_len(root, |text| text.encode_wide().count()).min(units.len());
+        trimmed_root_len(&units, keep, separator, u16::from(b'.'))
+    };
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&units[..end])))
+}
+
+/// #1161 rounds 8 and 9: the spelling after a verbatim or device marker
+/// (either separator counts in the marker, failing closed), as UTF-16 text,
+/// with no `Path` or component parsing. Windows does not normalise such a
+/// spelling the way it does other paths, so `\\?\C:\runs\b1/.` is not
+/// `\\?\C:\runs\b1`, and Rust would read the `/` of `\\.\C:/runs\b1` as a
+/// root separator. Any `/`, and any `.` or `..` element (splitting on `\` by
+/// hand), is refused as invalid before any I/O. Otherwise only trailing `\`
+/// is trimmed, never into the volume (`C:\`) or share (`UNC\server\share\`)
+/// at its start. Returns the trimmed length of `rest`.
+#[cfg(windows)]
+fn marked_root_len(rest: &[u16]) -> Result<usize, TrainingDriverError> {
+    let backslash = u16::from(b'\\');
+    let dot = u16::from(b'.');
+    let elements: Vec<&[u16]> = rest.split(|unit| *unit == backslash).collect();
+    let dotted = elements.iter().any(|element| {
+        matches!(element, [one] if *one == dot)
+            || matches!(element, [one, two] if *one == dot && *two == dot)
+    });
+    if rest.contains(&u16::from(b'/')) || dotted {
+        return Err(invalid(
+            "a verbatim or device run root holds a `/`, `.` or `..`, which Windows takes literally",
+        ));
+    }
+    let unc = elements.first().is_some_and(|first| {
+        first.len() == 3
+            && first.iter().zip(b"UNC").all(|(unit, letter)| {
+                u8::try_from(*unit).is_ok_and(|byte| byte.to_ascii_uppercase() == *letter)
+            })
+    });
+    let keep = if unc {
+        if elements.len() < 3 {
+            rest.len()
+        } else {
+            elements[..3].iter().map(|element| element.len() + 1).sum()
+        }
+    } else {
+        elements.first().map_or(0, |volume| volume.len() + 1)
+    };
+    let mut end = rest.len();
+    while end > keep && rest[end - 1] == backslash {
+        end -= 1;
+    }
+    Ok(end)
+}
+
+/// Elsewhere the spelling is kept as supplied.
+#[cfg(not(any(unix, windows)))]
+fn store_root(root: &Path) -> Result<PathBuf, TrainingDriverError> {
+    Ok(root.to_path_buf())
+}
+
+/// The length, in `len`'s units, of the filesystem root at the start of
+/// `root`'s spelling: its prefix (a drive, a UNC share, a verbatim prefix)
+/// and the root separator after it, if any. Trimming never cuts into it.
+#[cfg(any(unix, windows))]
+fn root_part_len(root: &Path, len: impl Fn(&std::ffi::OsStr) -> usize) -> usize {
+    let mut components = root.components().peekable();
+    let mut keep = 0;
+    if let Some(std::path::Component::Prefix(prefix)) = components.peek() {
+        keep = len(prefix.as_os_str());
+        components.next();
+    }
+    if let Some(std::path::Component::RootDir) = components.next() {
+        keep += 1;
+    }
+    keep
+}
+
+/// How many of `units` remain once trailing separators and terminal `.`
+/// components (a `.` right after a separator) are trimmed, repeatedly,
+/// without cutting into the first `keep` units.
+#[cfg(any(unix, windows))]
+fn trimmed_root_len<T: Copy + PartialEq>(
+    units: &[T],
+    keep: usize,
+    separator: impl Fn(T) -> bool,
+    dot: T,
+) -> usize {
+    let mut end = units.len();
+    loop {
+        let start = end;
+        while end > keep && separator(units[end - 1]) {
+            end -= 1;
+        }
+        if end > keep && end >= 2 && units[end - 1] == dot && separator(units[end - 2]) {
+            end -= 1;
+        }
+        if end == start {
+            return end;
+        }
+    }
+}
+
+fn refuse_links_under(root: &Path, directory: &Path) -> Result<(), TrainingDriverError> {
+    let mut names = fs::read_dir(directory)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort();
+    for name in names {
+        let path = directory.join(name);
+        let metadata = fs::symlink_metadata(&path)?;
+        if is_link(&metadata) {
+            return Err(damaged(format!(
+                "the store holds a link: {}",
+                path.strip_prefix(root).unwrap_or(&path).display()
+            )));
+        }
+        if metadata.is_dir() {
+            refuse_links_under(root, &path)?;
+        }
+    }
+    Ok(())
+}
+
+/// #1161 round 5 item 2: `path`, under the run `root`, by link metadata and
+/// never followed: the root itself, then each component down to `path`. A
+/// link at any of them is damage, named; None when one of them is missing.
+fn unlinked_entry(root: &Path, path: &Path) -> Result<Option<fs::Metadata>, TrainingDriverError> {
+    let root = &store_root(root)?;
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| invalid("a store path lies outside its run root"))?;
+    let mut current = root.to_path_buf();
+    let mut metadata = match fs::symlink_metadata(&current) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if is_link(&metadata) {
+        return Err(damaged("the run root is a link"));
+    }
+    for component in relative.components() {
+        current.push(component);
+        metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if is_link(&metadata) {
+            return Err(damaged(format!(
+                "the store holds a link: {}",
+                current.strip_prefix(root).unwrap_or(&current).display()
+            )));
+        }
+    }
+    Ok(Some(metadata))
+}
+
+/// #1161 round 6 item 1: the verified `O_NOFOLLOW` value of a Unix target, by
+/// its `target_os` and `target_arch` (as `std::env::consts` names them), from
+/// the Linux uapi and BSD headers. Any other target has none.
+#[cfg(any(unix, test))]
+fn unix_no_follow_flag(os: &str, arch: &str) -> Option<i32> {
+    match (os, arch) {
+        ("linux", "x86_64" | "x86" | "riscv64" | "s390x" | "loongarch64") => Some(0o400000),
+        ("linux", "aarch64" | "arm" | "powerpc" | "powerpc64") => Some(0o100000),
+        ("macos" | "ios" | "freebsd" | "netbsd" | "openbsd" | "dragonfly", _) => Some(0x100),
+        _ => None,
+    }
+}
+
+/// #1161 round 6 item 1: a target with no verified way to open the run lock
+/// without following a link fails closed, before any open.
+#[cfg(any(not(windows), test))]
+fn unsupported_no_follow(os: &str, arch: &str) -> TrainingDriverError {
+    invalid(format!(
+        "unsupported target {os}/{arch}: no verified way to open the run lock without following a link"
+    ))
+}
+
+/// The verified `O_NOFOLLOW` of a Unix target, or the unsupported-target error.
+#[cfg(any(unix, test))]
+fn verified_no_follow_flag(os: &str, arch: &str) -> Result<i32, TrainingDriverError> {
+    unix_no_follow_flag(os, arch).ok_or_else(|| unsupported_no_follow(os, arch))
+}
+
+/// #1161 round 5 item 2, round 6 item 1: sets up an open that never follows a
+/// link at the final name, or refuses before any open. On Unix the target's
+/// verified `O_NOFOLLOW` refuses a link, and a target without one is refused.
+#[cfg(unix)]
+fn open_no_follow(options: &mut fs::OpenOptions) -> Result<(), TrainingDriverError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.custom_flags(verified_no_follow_flag(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )?);
+    Ok(())
+}
+
+/// #1161 round 5 item 2: on Windows the reparse point itself is opened
+/// (`FILE_FLAG_OPEN_REPARSE_POINT`), never its target, and the caller refuses
+/// it by the handle's metadata.
+#[cfg(windows)]
+fn open_no_follow(options: &mut fs::OpenOptions) -> Result<(), TrainingDriverError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    Ok(())
+}
+
+/// #1161 round 6 item 1: any other target has no verified way, and refuses.
+#[cfg(not(any(unix, windows)))]
+fn open_no_follow(_options: &mut fs::OpenOptions) -> Result<(), TrainingDriverError> {
+    Err(unsupported_no_follow(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    ))
+}
+
+/// Whether `metadata` (not followed) is a link: a symlink, or on Windows any
+/// reparse point (a junction included), as the publisher's parent capture
+/// refuses them.
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
 fn json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, TrainingDriverError> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
@@ -1635,27 +2052,105 @@ fn stop_directory(root: &Path) -> PathBuf {
     root.join("stops")
 }
 
-fn stop_paths(root: &Path) -> Result<Vec<PathBuf>, TrainingDriverError> {
+/// A ledger record name exactly as the writer formats it (#1161 round 3
+/// finding 6): the index it parses as must format back to the same name, so
+/// `stop-00000.json` is not a record name.
+fn is_stop_record_name(name: &str) -> bool {
+    name.strip_prefix("stop-")
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|digits| digits.parse::<usize>().ok())
+        .is_some_and(|index| stop_record_name(index) == name)
+}
+
+/// The record a `stop-NNNN.<suffix>` name belongs to, if it is well formed.
+fn stop_record_of(name: &str, suffix: &str) -> Option<String> {
+    let record = format!("{}.json", name.strip_suffix(suffix)?);
+    is_stop_record_name(&record).then_some(record)
+}
+
+/// Whether the run's own saved run.json records v3 pod records (M5 and the
+/// smoke). No run.json yet means no stop either; an unreadable one is an error.
+fn saved_records_are_v3(root: &Path) -> Result<bool, TrainingDriverError> {
+    let path = root.join("run.json");
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    Ok(read_json::<RunConfig>(&path)?.pod_record_version.is_v3())
+}
+
+/// #1161 finding 6 (round 2): the one `stops/` listing, shared by the driver
+/// and the launcher. It returns the ledger's stop records, sorted.
+///
+/// A v3 run's ledger (by the record version its own run.json saves) may hold
+/// only `stop-NNNN.json` exactly as the writer formats it,
+/// `stop-NNNN.resolution.json`, `stop-NNNN.error.txt` beside its existing
+/// record, and the publisher's staging debris for a record or a sidecar
+/// (`.<name>.tmp-<pid>-<seq>`, `.replace-<pid>-<seq>`). Anything else, an
+/// orphan or misnamed sidecar or a name that is not UTF-8 included, is damage.
+/// A missing sidecar is fine. A D8 (v2) ledger keeps its earlier listing
+/// exactly: every UTF-8 `stop-*.json` that is not a resolution, by its own
+/// directory-entry path, and nothing else is looked at.
+pub fn stop_paths(root: &Path) -> Result<Vec<PathBuf>, TrainingDriverError> {
     let directory = stop_directory(root);
     if !store_directory(&directory)? {
         return Ok(Vec::new());
     }
-    let mut paths = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
+    let strict = saved_records_are_v3(root)?;
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&directory)? {
+        entries.push(entry?.path());
+    }
+    if !strict {
+        // D8 (residual 3): exactly the earlier listing. Each entry keeps its
+        // own path; a name that is not UTF-8 is skipped, never rebuilt.
+        let mut paths: Vec<PathBuf> = entries
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("stop-")
+                            && name.ends_with(".json")
+                            && !name.ends_with(".resolution.json")
+                    })
+            })
+            .collect();
+        paths.sort();
+        return Ok(paths);
+    }
+    let mut names = Vec::new();
+    for path in &entries {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("");
-        if name.starts_with("stop-")
-            && name.ends_with(".json")
-            && !name.ends_with(".resolution.json")
-        {
-            paths.push(path);
+            .ok_or_else(|| damaged("stops/ holds a name that is not UTF-8"))?;
+        names.push(name.to_owned());
+    }
+    names.sort();
+    let records: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| is_stop_record_name(name))
+        .collect();
+    for name in &names {
+        let staged = published_stage_target(name);
+        let accepted = is_stop_record_name(name)
+            || stop_record_of(name, ".resolution.json").is_some()
+            || stop_record_of(name, ".error.txt")
+                .is_some_and(|record| records.contains(&record.as_str()))
+            || staged.is_some_and(|target| {
+                is_stop_record_name(target) || stop_record_of(target, ".error.txt").is_some()
+            })
+            || is_replace_stage(name);
+        if !accepted {
+            return Err(damaged(format!("stops/ holds an unexpected entry: {name}")));
         }
     }
-    paths.sort();
-    Ok(paths)
+    Ok(records
+        .into_iter()
+        .map(|name| directory.join(name))
+        .collect())
 }
 
 pub fn check_stop_ledger(root: &Path) -> Result<(), TrainingDriverError> {
@@ -1670,8 +2165,19 @@ pub fn check_stop_ledger(root: &Path) -> Result<(), TrainingDriverError> {
                 .and_then(|name| name.to_str())
                 .unwrap_or("")
         ));
-        if !resolution.try_exists()? {
-            return Err(TrainingDriverError::StoppedWithoutResolution);
+        // #1161 round 5 item 2: by link metadata, never followed.
+        match fs::symlink_metadata(&resolution) {
+            Ok(metadata) if is_link(&metadata) => {
+                return Err(damaged(format!(
+                    "the stop ledger holds a link: {}",
+                    resolution.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(TrainingDriverError::StoppedWithoutResolution);
+            }
+            Err(error) => return Err(error.into()),
         }
     }
     Err(TrainingDriverError::StoppedRequiresRestart)
@@ -1713,6 +2219,22 @@ fn batch_has_stop(
     Ok(false)
 }
 
+/// #1161 round 4 item 2: the batches the stop ledger holds a readable record
+/// for. A torn record names none; a failed read is an error.
+fn ledgered_batches(root: &Path) -> Result<std::collections::BTreeSet<u64>, TrainingDriverError> {
+    let mut batches = std::collections::BTreeSet::new();
+    for path in stop_paths(root)? {
+        match read_json::<StopRecord>(&path) {
+            Ok(stop) => {
+                batches.insert(stop.batch_index);
+            }
+            Err(TrainingDriverError::Io(message)) => return Err(TrainingDriverError::Io(message)),
+            Err(_) => {}
+        }
+    }
+    Ok(batches)
+}
+
 fn ledger_path_for_kind(
     root: &Path,
     stop: &StopRecord,
@@ -1733,36 +2255,144 @@ fn ledger_path_for_kind(
     Ok(None)
 }
 
+/// The writer's name for ledger record `index`.
+fn stop_record_name(index: usize) -> String {
+    format!("stop-{index:04}.json")
+}
+
+/// #1161 round 3 finding 2: the name a new ledger record gets. It is the
+/// first index, from the record count plus the records already planned, whose
+/// name no directory entry holds (by link metadata) and no planned record
+/// takes. A ledger without gaps gets the count, as before; a gap such as only
+/// `stop-0001.json`, held by another stop, never makes a new stop target an
+/// occupied name.
+fn new_ledger_path(root: &Path, planned: &[PathBuf]) -> Result<PathBuf, TrainingDriverError> {
+    let mut index = stop_paths(root)?.len() + planned.len();
+    loop {
+        let path = stop_directory(root).join(stop_record_name(index));
+        let occupied = match fs::symlink_metadata(&path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if !occupied && !planned.contains(&path) {
+            return Ok(path);
+        }
+        index += 1;
+    }
+}
+
 fn ledger_stop(root: &Path, stop: &StopRecord) -> Result<PathBuf, TrainingDriverError> {
-    fs::create_dir_all(stop_directory(root))?;
+    // Publication makes stops/ (new or not) durable in the run root.
     let path = if let Some(path) = ledger_path_for_kind(root, stop)? {
         path
     } else {
-        stop_directory(root).join(format!("stop-{:04}.json", stop_paths(root)?.len()))
+        new_ledger_path(root, &[])?
     };
     let bytes = json_bytes(stop)?;
-    publish_bytes(&path, &bytes)?;
+    publish_bytes(root, &path, &bytes)?;
     if fs::read(&path)? != bytes {
         return Err(invalid("stop ledger readback differs"));
     }
     Ok(path)
 }
 
-fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), TrainingDriverError> {
-    let path = directory.join("stop.json");
-    if !path.try_exists()? {
+/// #1161 finding 5: the error text a hashed v3 stop record may carry. Store,
+/// external and configuration errors can quote local paths or platform text,
+/// and pod runner errors can quote worker I/O, so only their fixed class is
+/// kept. A failed update's message stays: `update_model` and `Snapshot::new`
+/// build it from computed values only (no I/O error or path is displayed).
+/// Anything else is a fixed text.
+fn host_free_error(error: &TrainingDriverError) -> String {
+    match error {
+        TrainingDriverError::Update(_) => error.to_string(),
+        TrainingDriverError::Io(_) | TrainingDriverError::External(_) => {
+            "training store I/O error".to_owned()
+        }
+        TrainingDriverError::Invalid(_)
+        | TrainingDriverError::ExternalInvalid(_)
+        | TrainingDriverError::Damaged(_)
+        | TrainingDriverError::ProofMismatch(_)
+        | TrainingDriverError::ProofUnneeded(_) => "invalid training configuration".to_owned(),
+        TrainingDriverError::Pod(_) => "pod runner error".to_owned(),
+        TrainingDriverError::StoppedWithoutResolution
+        | TrainingDriverError::StoppedRequiresRestart
+        | TrainingDriverError::RunAlreadyActive
+        | TrainingDriverError::ResumeAuthorizationRequired
+        | TrainingDriverError::PinnedCheckpoint => error.to_string(),
+    }
+}
+
+/// The unhashed diagnostic sidecar of the ledgered stop `stops/stop-NNNN.json`:
+/// `stops/stop-NNNN.error.txt`. The ledger scan reads only `stop-*.json`, so it
+/// never sees the sidecar, and nothing requires it.
+fn stop_diagnostic_path(ledgered: &Path) -> Option<PathBuf> {
+    let name = ledgered.file_name()?.to_str()?.strip_suffix(".json")?;
+    Some(ledgered.with_file_name(format!("{name}.error.txt")))
+}
+
+/// #1161 finding 5: writes the full diagnostic beside a v3 stop record, only
+/// after the record is durable, so a sidecar never exists without its record.
+/// An existing sidecar is kept.
+fn write_stop_diagnostic(
+    root: &Path,
+    ledgered: &Path,
+    diagnostic: &str,
+) -> Result<(), TrainingDriverError> {
+    let path = stop_diagnostic_path(ledgered)
+        .ok_or_else(|| invalid("a ledgered stop record has no .json name"))?;
+    if path.try_exists()? {
         return Ok(());
     }
-    let commit: CommitManifest = read_json(&directory.join("commit.json"))?;
+    publish_fresh_bytes(root, &path, format!("{diagnostic}\n").as_bytes())
+}
+
+/// A batch directory's committed stop record, checked against its commit:
+/// the record, its bytes and their digest. Nothing is written.
+fn staged_stop_copy(
+    directory: &Path,
+    update: u64,
+) -> Result<Option<(StopRecord, Vec<u8>, String)>, TrainingDriverError> {
+    let path = directory.join("stop.json");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    // #1161 round 6 item 3: a missing commit.json or stored content that
+    // does not parse is damage; a failed read stays an I/O error.
+    let commit: CommitManifest =
+        m5::strict_from_slice(&read_required(&directory.join("commit.json"))?)
+            .map_err(as_damage)?;
     let bytes = fs::read(path)?;
     let digest = sha256_hex(&bytes);
-    let record: StopRecord = m5::strict_from_slice(&bytes)?;
+    let record: StopRecord = m5::strict_from_slice(&bytes).map_err(as_damage)?;
     if commit.batch_index != update
         || record.batch_index != update
         || commit.files.get("stop.json") != Some(&digest)
     {
         return Err(damaged("published stop differs from commit.json"));
     }
+    Ok(Some((record, bytes, digest)))
+}
+
+/// #1161 round 6 item 3: a store file that must exist, by its bytes. A
+/// missing one is damage (the message names the file, not its path); any
+/// other failed read is a genuine I/O error.
+fn read_required(path: &Path) -> Result<Vec<u8>, TrainingDriverError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(damaged(format!(
+            "a required store file is missing: {}",
+            path.file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+        ))),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), TrainingDriverError> {
+    let Some((record, bytes, digest)) = staged_stop_copy(directory, update)? else {
+        return Ok(());
+    };
     let paths = stop_paths(root)?;
     let target = match ledger_path_for_kind(root, &record)? {
         Some(path) => Some(path),
@@ -1770,12 +2400,12 @@ fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), Trai
     };
     let target = if let Some(path) = target {
         if fs::read(&path)? != bytes {
-            replace_bytes(&path, &bytes)?;
+            replace_bytes(root, &path, &bytes)?;
         }
         path
     } else {
-        let path = stop_directory(root).join(format!("stop-{:04}.json", paths.len()));
-        publish_bytes(&path, &bytes)?;
+        let path = new_ledger_path(root, &[])?;
+        publish_bytes(root, &path, &bytes)?;
         path
     };
     if sha256_hex(&fs::read(target)?) != digest {
@@ -1795,14 +2425,41 @@ fn first_watchdog(root: &Path, update: u64) -> Result<Option<(u64, u32)>, Traini
         return Ok(None);
     }
     let record: StopRecord = read_json(&path)?;
+    void_key(&record, update).map(Some)
+}
+
+/// The expired game a void watchdog record of `update` names.
+fn void_key(record: &StopRecord, update: u64) -> Result<(u64, u32), TrainingDriverError> {
     if record.kind != "watchdog_void" || record.batch_index != update {
         return Err(invalid("invalid void watchdog execution"));
     }
     record
         .first_watchdog_pod
         .zip(record.first_watchdog_game)
-        .map(Some)
         .ok_or_else(|| invalid("void execution missing expired game"))
+}
+
+/// The expired game a void record names, and the record's checked bytes.
+type VoidExecution = ((u64, u32), Vec<u8>);
+
+/// #1161 finding 6: the execution-0 void record of `update` that an L3 replay
+/// reuses, read once. The bytes must be exactly the canonical writer's output
+/// for the record they parse as (a record that lost only its final newline
+/// still parses, but would change `void_execution_sha256` and the replay
+/// copy), and this one checked buffer is what the replay hashes and copies.
+fn void_execution(root: &Path, update: u64) -> Result<Option<VoidExecution>, TrainingDriverError> {
+    let bytes = match fs::read(watchdog_path(root, update)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let record: StopRecord = m5::strict_from_slice(&bytes).map_err(as_damage)?;
+    if json_bytes(&record)? != bytes {
+        return Err(damaged(
+            "the void watchdog record differs from its canonical bytes",
+        ));
+    }
+    Ok(Some((void_key(&record, update)?, bytes)))
 }
 
 fn apply_first_watchdog(stop: &mut StopRecord, first: Option<(u64, u32)>) {
@@ -1980,9 +2637,28 @@ fn restore_update_pilot_path(
     update: u64,
     host: Option<&str>,
 ) -> Result<(), TrainingDriverError> {
+    let Some((dest, bytes)) = staged_pilot_mirror(root, update_dir, update, host)? else {
+        return Ok(());
+    };
+    create_directory_durably(root, &root.join("pilot_path"))?;
+    if dest.try_exists()? && fs::read(&dest)? == bytes {
+        return Ok(());
+    }
+    replace_bytes(root, &dest, &bytes)
+}
+
+/// The pilot-path mirror a batch directory's committed sidecar restores, with
+/// its bytes, checked (strict, host-free, pinned by the commit) as the restore
+/// checks them; nothing is written.
+fn staged_pilot_mirror(
+    root: &Path,
+    update_dir: &Path,
+    update: u64,
+    host: Option<&str>,
+) -> Result<Option<(PathBuf, Vec<u8>)>, TrainingDriverError> {
     let source = update_dir.join("pilot_path.json");
     if !source.try_exists()? {
-        return Ok(());
+        return Ok(None);
     }
     let bytes = fs::read(&source)?;
     refuse_host_text("pilot_path.json", &bytes, host)?;
@@ -1992,13 +2668,10 @@ fn restore_update_pilot_path(
             "published pilot_path.json differs from commit.json",
         ));
     }
-    let dir = root.join("pilot_path");
-    fs::create_dir_all(&dir)?;
-    let dest = dir.join(format!("{}.json", update_name(update)));
-    if dest.try_exists()? && fs::read(&dest)? == bytes {
-        return Ok(());
-    }
-    replace_bytes(&dest, &bytes)
+    let dest = root
+        .join("pilot_path")
+        .join(format!("{}.json", update_name(update)));
+    Ok(Some((dest, bytes)))
 }
 
 /// D11.7 item 3: a sampled run pins `pilot_path.json` in every commit.
@@ -2017,69 +2690,705 @@ fn check_sampled_commit(sampled: bool, commit: &CommitManifest) -> Result<(), Tr
     Ok(())
 }
 
+/// One step of recovery, planned read-only and applied only after open's
+/// whole plan has passed (#1161 round 2, findings 1 and 2).
+enum RecoveryStep {
+    /// A committed pending batch is published: renamed into `updates/`, or
+    /// dropped when `updates/` already holds the same commit.
+    Publish {
+        pending: PathBuf,
+        destination: PathBuf,
+        rename: bool,
+    },
+    /// An unfinished pending batch is discarded (replayed, or already ledgered).
+    Discard(PathBuf),
+    /// A mirror or ledger copy is written: published once, or replaced.
+    Write {
+        path: PathBuf,
+        bytes: Vec<u8>,
+        replace: bool,
+    },
+    /// A ledger copy written by the previous step is read back against its
+    /// commit digest.
+    Verify { path: PathBuf, digest: String },
+}
+
+/// What an immutable destination holds, as the plan sees it.
+enum Destination {
+    /// The name is free: the publisher will create it.
+    Free,
+    /// The name already holds exactly these bytes: nothing to write.
+    Equal,
+    /// The name holds other bytes: publication would refuse.
+    Differs,
+}
+
+/// #1161 round 3 finding 1: the publisher's parent requirements, checked
+/// before anything is written. The publisher creates the missing directories
+/// as plain directories and then captures the parent, which refuses a link or
+/// reparse point anywhere in its chain; so the nearest existing ancestor of
+/// `path` must pass that same capture.
+fn check_publication_parent(path: &Path) -> Result<(), TrainingDriverError> {
+    let mut ancestor = path
+        .parent()
+        .ok_or_else(|| invalid("published file has no parent"))?;
+    loop {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ancestor = ancestor
+                    .parent()
+                    .ok_or_else(|| invalid("published file has no existing ancestor"))?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    capture_existing_publication_parent_v1(ancestor).map_err(io_error)?;
+    Ok(())
+}
+
+/// A ledger record the plan writes, new or repaired (#1161 round 4 item 3).
+struct PlannedLedgerWrite {
+    path: PathBuf,
+    batch_index: u64,
+    kind: String,
+    /// A new name, not an existing record repaired or kept.
+    new: bool,
+}
+
+/// #1161 round 2, findings 1 and 2: the store as open will leave it, planned
+/// read-only before open's first write, on every entry point.
+///
+/// Every read open makes goes through it: it sees recovery's renames (a
+/// committed pending batch is read from `pending/` under its `updates/` name)
+/// and every file recovery or open plans to write. Every check open performs
+/// therefore runs, and can refuse, before anything is written. Only then are
+/// recovery's steps and open's own writes applied, in the order planned.
+struct PlannedStore {
+    root: PathBuf,
+    host: Option<String>,
+    /// `updates/<name>` -> the pending directory it is read from until
+    /// recovery renames it.
+    renamed: BTreeMap<PathBuf, PathBuf>,
+    /// The bytes of every file recovery or open plans to write.
+    planned: BTreeMap<PathBuf, Vec<u8>>,
+    recovery: Vec<RecoveryStep>,
+    /// Every ledger record the plan resolved a committed stop to, in order.
+    ledger_writes: Vec<PlannedLedgerWrite>,
+    /// Open's own writes, in order: path, bytes, and whether it replaces.
+    writes: Vec<(PathBuf, Vec<u8>, bool)>,
+    /// The published batches after recovery: index, `updates/<name>`.
+    published: Vec<(u64, PathBuf)>,
+}
+
+impl PlannedStore {
+    fn new(root: &Path, host: Option<&str>) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            host: host.map(str::to_owned),
+            renamed: BTreeMap::new(),
+            planned: BTreeMap::new(),
+            recovery: Vec::new(),
+            ledger_writes: Vec::new(),
+            writes: Vec::new(),
+            published: Vec::new(),
+        }
+    }
+
+    /// Where `path` is read from now.
+    fn resolve(&self, path: &Path) -> PathBuf {
+        for (destination, pending) in &self.renamed {
+            if let Ok(rest) = path.strip_prefix(destination) {
+                return pending.join(rest);
+            }
+        }
+        path.to_path_buf()
+    }
+
+    fn exists(&self, path: &Path) -> Result<bool, TrainingDriverError> {
+        if self.planned.contains_key(path) {
+            return Ok(true);
+        }
+        Ok(self.resolve(path).try_exists()?)
+    }
+
+    /// The bytes `path` will hold; None if it will not exist. A failed read is
+    /// an error, never "absent" (refinement 6).
+    fn read(&self, path: &Path) -> Result<Option<Vec<u8>>, TrainingDriverError> {
+        if let Some(bytes) = self.planned.get(path) {
+            return Ok(Some(bytes.clone()));
+        }
+        match fs::read(self.resolve(path)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// `read_json` through the plan.
+    fn read_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &Path,
+    ) -> Result<T, TrainingDriverError> {
+        match self.read(path)? {
+            Some(bytes) => m5::strict_from_slice(&bytes).map_err(as_damage),
+            None => Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()),
+        }
+    }
+
+    /// #1161 round 3 finding 1: an immutable destination as the publisher will
+    /// meet it. The name is occupied when the plan has planned it or any
+    /// directory entry holds it, by link metadata, so a dangling link is
+    /// occupied, never absent; an occupied name is compared by its bytes, read
+    /// through any link, and a dangling link refuses here. A free name's
+    /// parent must pass the publisher's own parent checks.
+    fn immutable(&self, path: &Path, bytes: &[u8]) -> Result<Destination, TrainingDriverError> {
+        if let Some(planned) = self.planned.get(path) {
+            return Ok(if planned.as_slice() == bytes {
+                Destination::Equal
+            } else {
+                Destination::Differs
+            });
+        }
+        let real = self.resolve(path);
+        match fs::symlink_metadata(&real) {
+            Ok(_) => match fs::read(&real) {
+                Ok(existing) if existing == bytes => Ok(Destination::Equal),
+                Ok(_) => Ok(Destination::Differs),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(invalid(
+                    format!("a link that does not resolve occupies {}", path.display()),
+                )),
+                Err(error) => Err(error.into()),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                check_publication_parent(&real)?;
+                Ok(Destination::Free)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// `publish_bytes`, planned: a free name is planned; an equal one needs
+    /// nothing; a different one is refused exactly as `publish_bytes` refuses.
+    fn publish(&mut self, path: PathBuf, bytes: Vec<u8>) -> Result<(), TrainingDriverError> {
+        match self.immutable(&path, &bytes)? {
+            Destination::Equal => Ok(()),
+            Destination::Differs => Err(invalid(format!(
+                "immutable file differs: {}",
+                path.display()
+            ))),
+            Destination::Free => {
+                self.planned.insert(path.clone(), bytes.clone());
+                self.writes.push((path, bytes, false));
+                Ok(())
+            }
+        }
+    }
+
+    /// `replace_bytes`, planned.
+    fn replace(&mut self, path: PathBuf, bytes: Vec<u8>) {
+        self.planned.insert(path.clone(), bytes.clone());
+        self.writes.push((path, bytes, true));
+    }
+
+    /// `persist_gate`, planned.
+    fn plan_gate(
+        &mut self,
+        saved: &mut RunConfig,
+        pin: &PilotPin,
+    ) -> Result<(), TrainingDriverError> {
+        let switch = saved
+            .pilot
+            .switch
+            .as_mut()
+            .ok_or_else(|| invalid("the run has no pilot switch"))?;
+        if switch.gate.as_ref().is_some_and(|fixed| fixed != pin) {
+            return Err(invalid("the gate pin is already fixed"));
+        }
+        let fix = switch.gate.is_none();
+        self.publish(self.root.join("gate-pin.json"), json_bytes(pin)?)?;
+        if fix {
+            if let Some(switch) = saved.pilot.switch.as_mut() {
+                switch.gate = Some(pin.clone());
+            }
+            self.replace(self.root.join("run.json"), json_bytes(saved)?);
+        }
+        Ok(())
+    }
+
+    /// Recovery, planned: every check it makes, in its order, against the
+    /// mirrors and ledger copies it would write (the plan sees each one it
+    /// has already planned).
+    fn plan_recovery(
+        &mut self,
+        replay_uncommitted_batch: Option<u64>,
+    ) -> Result<(), TrainingDriverError> {
+        let root = self.root.clone();
+        let pending = root.join("pending");
+        let updates = root.join("updates");
+        let sampled = run_samples_pilot_path(&root)?;
+        let mut handled = std::collections::BTreeSet::new();
+        for directory in update_directories(&pending)? {
+            let name = directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| invalid("invalid pending update name"))?
+                .to_owned();
+            let update = name
+                .strip_prefix("update-")
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(|| invalid("invalid pending update name"))?;
+            if let Some(commit) = read_commit(&directory, update, false, self.host.as_deref())? {
+                check_sampled_commit(sampled, &commit)?;
+                let destination = self.plan_publish(directory, &name, update)?;
+                self.plan_mirrors(&destination, update)?;
+                handled.insert(destination);
+                continue;
+            }
+            if ledger_path_for_update(&root, update)?.is_none() {
+                if replay_uncommitted_batch != Some(update) {
+                    return Err(invalid("unfinished batch has no stop ledger record"));
+                }
+                // D11.6 item 4: replay only a batch that has no commit file.
+                if directory.join("commit.json").try_exists()? {
+                    return Err(invalid(
+                        "an unfinished batch holds a damaged commit.json; replay refused",
+                    ));
+                }
+            }
+            self.recovery.push(RecoveryStep::Discard(directory));
+        }
+        // Sorted, so repair writes happen in the same order on every platform.
+        for directory in update_directories(&updates)? {
+            if handled.contains(&directory) {
+                continue;
+            }
+            let update = index_from_update_path(&directory)?;
+            self.plan_mirrors(&directory, update)?;
+        }
+        Ok(())
+    }
+
+    /// A committed pending batch's publication, planned: renamed into
+    /// `updates/` under its own name, or dropped when `updates/` already holds
+    /// the same commit. Returns its `updates/` path.
+    ///
+    /// #1161 round 5 item 1: the pending copy is dropped only when the
+    /// published copy is intact: the same commit, every file it pins present
+    /// and matching, and its pinned stop record readable. On any damage or
+    /// difference both copies are kept and the open is refused as damage.
+    fn plan_publish(
+        &mut self,
+        directory: PathBuf,
+        name: &str,
+        update: u64,
+    ) -> Result<PathBuf, TrainingDriverError> {
+        let destination = self.root.join("updates").join(name);
+        let rename = if destination.try_exists()? {
+            // #1161 round 6 item 3: a published copy without its commit.json
+            // is damage, never an I/O error.
+            if read_required(&destination.join("commit.json"))?
+                != fs::read(directory.join("commit.json"))?
+            {
+                return Err(damaged(format!(
+                    "pending and published copies of batch {update} hold different commits; both are kept"
+                )));
+            }
+            let stop = match staged_stop_copy(&destination, update) {
+                Err(TrainingDriverError::Io(message)) => {
+                    return Err(TrainingDriverError::Io(message))
+                }
+                stop => stop,
+            };
+            if read_commit(&destination, update, false, self.host.as_deref())?.is_none()
+                || stop.is_err()
+            {
+                return Err(damaged(format!(
+                    "the published copy of batch {update} is damaged; it and its pending copy are kept"
+                )));
+            }
+            false
+        } else {
+            self.renamed.insert(destination.clone(), directory.clone());
+            true
+        };
+        self.recovery.push(RecoveryStep::Publish {
+            pending: directory,
+            destination: destination.clone(),
+            rename,
+        });
+        Ok(destination)
+    }
+
+    /// #1161 round 4 item 2: D8's outstanding stops, planned read-only and
+    /// checked as recovery checks them. A stop is outstanding when a
+    /// committed stop's ledger copy is missing or differs, or when a committed
+    /// pending batch holds a stop, committed or in the ledger, for its own
+    /// batch. Each such batch's publication is finished as the runner
+    /// finishes it, in its order: the rename, the batch's own league and
+    /// pilot-path mirrors, then its stop's ledger copy and readback. Nothing
+    /// is planned for any other batch. Returns whether a stop is outstanding.
+    ///
+    /// #1161 round 5 item 3: first, every committed copy of a stop (pending
+    /// or published, under any spelling) is read. Two copies of one batch
+    /// that pin different bytes for the same stop kind are damage: the open
+    /// is refused before anything is planned, and both copies are kept.
+    fn plan_stops(&mut self) -> Result<bool, TrainingDriverError> {
+        let root = self.root.clone();
+        let sampled = run_samples_pilot_path(&root)?;
+        let ledgered = ledgered_batches(&root)?;
+        let mut pending = Vec::new();
+        for directory in update_directories(&root.join("pending"))? {
+            // A name that is not update-<index> holds no committed batch
+            // (recovery refuses it later, when nothing is stopped).
+            let Some(name) = directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Some(update) = name
+                .strip_prefix("update-")
+                .and_then(|value| value.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let Some(commit) = read_commit(&directory, update, false, self.host.as_deref())? else {
+                continue;
+            };
+            pending.push((directory, name, update, commit));
+        }
+        let mut published = Vec::new();
+        for directory in update_directories(&root.join("updates"))? {
+            if let Ok(update) = index_from_update_path(&directory) {
+                published.push((directory, update));
+            }
+        }
+        let mut committed: BTreeMap<(u64, String), Vec<u8>> = BTreeMap::new();
+        let copies = pending
+            .iter()
+            .filter(|(_, _, _, commit)| commit.files.contains_key("stop.json"))
+            .map(|(directory, _, update, _)| (directory, *update))
+            .chain(
+                published
+                    .iter()
+                    .map(|(directory, update)| (directory, *update)),
+            );
+        for (directory, update) in copies {
+            let Some((record, bytes, _)) = staged_stop_copy(directory, update)? else {
+                continue;
+            };
+            let key = (record.batch_index, record.kind);
+            match committed.get(&key) {
+                Some(prior) if *prior != bytes => {
+                    return Err(damaged(format!(
+                        "two committed copies of batch {} pin different {} stops; both are kept",
+                        key.0, key.1
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    committed.insert(key, bytes);
+                }
+            }
+        }
+        let mut handled = std::collections::BTreeSet::new();
+        for (directory, name, update, commit) in pending {
+            if !commit.files.contains_key("stop.json") && !ledgered.contains(&update) {
+                continue;
+            }
+            check_sampled_commit(sampled, &commit)?;
+            let destination = self.plan_publish(directory, &name, update)?;
+            self.plan_index_mirrors(&destination, update)?;
+            self.plan_ledger_copy(&destination, update)?;
+            handled.insert(destination);
+        }
+        for (directory, update) in published {
+            if handled.contains(&directory) {
+                continue;
+            }
+            let Some((record, bytes, _)) = staged_stop_copy(&directory, update)? else {
+                continue;
+            };
+            if self.ledger_copy_current(&record, &bytes)? {
+                continue;
+            }
+            self.plan_index_mirrors(&directory, update)?;
+            self.plan_ledger_copy(&directory, update)?;
+        }
+        Ok(!self.recovery.is_empty())
+    }
+
+    /// The mirrors and ledger copy of the published batch `directory`
+    /// (its `updates/` path), planned as recovery restores them.
+    fn plan_mirrors(&mut self, directory: &Path, update: u64) -> Result<(), TrainingDriverError> {
+        self.plan_index_mirrors(directory, update)?;
+        self.plan_ledger_copy(directory, update)
+    }
+
+    /// The league and pilot-path mirrors of the published batch `directory`.
+    fn plan_index_mirrors(
+        &mut self,
+        directory: &Path,
+        update: u64,
+    ) -> Result<(), TrainingDriverError> {
+        let root = self.root.clone();
+        let source = self.resolve(directory);
+        // The league mirror is immutable: absent, or exactly the staged snapshot.
+        if let Some((destination, bytes)) = staged_league_snapshot(&root, &source)? {
+            match self.immutable(&destination, &bytes)? {
+                Destination::Equal => {}
+                Destination::Differs => {
+                    return Err(damaged(
+                        "a league mirror differs from its committed snapshot",
+                    ));
+                }
+                Destination::Free => {
+                    self.planned.insert(destination.clone(), bytes.clone());
+                    self.recovery.push(RecoveryStep::Write {
+                        path: destination,
+                        bytes,
+                        replace: false,
+                    });
+                }
+            }
+        }
+        // The pilot-path mirror is an index copy: a readable stale one is
+        // replaced; an unreadable one refuses here.
+        if let Some((destination, bytes)) =
+            staged_pilot_mirror(&root, &source, update, self.host.as_deref())?
+        {
+            if self.read(&destination)?.as_ref() != Some(&bytes) {
+                // #1161 round 4 (finding 4): the replacement's parent must
+                // pass the publisher's own parent checks, here in the plan.
+                check_publication_parent(&destination)?;
+                self.planned.insert(destination.clone(), bytes.clone());
+                self.recovery.push(RecoveryStep::Write {
+                    path: destination,
+                    bytes,
+                    replace: true,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The ledger copy of the published batch `directory`'s committed stop,
+    /// as `published_stop` writes it, resolved against the copies already
+    /// planned and the ledger on disk, then read back against its commit.
+    fn plan_ledger_copy(
+        &mut self,
+        directory: &Path,
+        update: u64,
+    ) -> Result<(), TrainingDriverError> {
+        let root = self.root.clone();
+        let source = self.resolve(directory);
+        if let Some((record, bytes, digest)) = staged_stop_copy(&source, update)? {
+            let (path, replace) = match self.ledger_target(&record)? {
+                Some(path) => (path, true),
+                None => {
+                    let planned: Vec<PathBuf> = self
+                        .ledger_writes
+                        .iter()
+                        .filter(|write| write.new)
+                        .map(|write| write.path.clone())
+                        .collect();
+                    let path = new_ledger_path(&root, &planned)?;
+                    // A new copy is immutable: its name must be free.
+                    if !matches!(self.immutable(&path, &bytes)?, Destination::Free) {
+                        return Err(damaged("a new stop ledger name is already taken"));
+                    }
+                    (path, false)
+                }
+            };
+            if !self.ledger_writes.iter().any(|write| write.path == path) {
+                self.ledger_writes.push(PlannedLedgerWrite {
+                    path: path.clone(),
+                    batch_index: record.batch_index,
+                    kind: record.kind.clone(),
+                    new: !replace,
+                });
+            }
+            if self.read(&path)?.as_ref() != Some(&bytes) {
+                self.planned.insert(path.clone(), bytes.clone());
+                self.recovery.push(RecoveryStep::Write {
+                    path: path.clone(),
+                    bytes,
+                    replace,
+                });
+                self.recovery.push(RecoveryStep::Verify { path, digest });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a committed stop's ledger copy holds exactly its bytes.
+    fn ledger_copy_current(
+        &self,
+        record: &StopRecord,
+        bytes: &[u8],
+    ) -> Result<bool, TrainingDriverError> {
+        Ok(match self.ledger_target(record)? {
+            Some(path) => self.read(&path)?.as_deref() == Some(bytes),
+            None => false,
+        })
+    }
+
+    /// #1161 round 4 item 3: the ledger record a committed stop's copy goes
+    /// to, by batch and stop kind: first every record the plan already
+    /// resolved a stop to (new or repaired), then each record on disk that no
+    /// planned write supersedes, then the first torn record on disk that no
+    /// planned write takes. None: a new record.
+    fn ledger_target(&self, record: &StopRecord) -> Result<Option<PathBuf>, TrainingDriverError> {
+        if let Some(write) = self
+            .ledger_writes
+            .iter()
+            .find(|write| write.batch_index == record.batch_index && write.kind == record.kind)
+        {
+            return Ok(Some(write.path.clone()));
+        }
+        let mut torn = None;
+        for path in stop_paths(&self.root)? {
+            if self.ledger_writes.iter().any(|write| write.path == path) {
+                continue;
+            }
+            // A torn record (parse error) can be repaired; a failed read is an error.
+            match read_json::<StopRecord>(&path) {
+                Ok(saved)
+                    if saved.batch_index == record.batch_index && saved.kind == record.kind =>
+                {
+                    return Ok(Some(path));
+                }
+                Ok(_) => {}
+                Err(TrainingDriverError::Io(message)) => {
+                    return Err(TrainingDriverError::Io(message))
+                }
+                Err(_) => {
+                    torn.get_or_insert(path);
+                }
+            }
+        }
+        Ok(torn)
+    }
+
+    /// The published batches after recovery, validated as
+    /// `published_update_indices` validates them.
+    fn plan_published(&mut self) -> Result<Vec<u64>, TrainingDriverError> {
+        let mut entries = Vec::new();
+        for path in update_directories(&self.root.join("updates"))? {
+            entries.push((index_from_update_path(&path)?, path));
+        }
+        for destination in self.renamed.keys() {
+            entries.push((index_from_update_path(destination)?, destination.clone()));
+        }
+        entries.sort_by_key(|(index, _)| *index);
+        let sampled = run_samples_pilot_path(&self.root)?;
+        for (position, (index, path)) in entries.iter().enumerate() {
+            if *index != position as u64 {
+                return Err(damaged("published updates are not contiguous from zero"));
+            }
+            let commit = read_commit(
+                &self.resolve(path),
+                *index,
+                position + 1 < entries.len(),
+                self.host.as_deref(),
+            )?
+            .ok_or_else(|| damaged("published update has an invalid commit"))?;
+            check_sampled_commit(sampled, &commit)?;
+        }
+        let indices = entries.iter().map(|(index, _)| *index).collect();
+        self.published = entries;
+        Ok(indices)
+    }
+
+    /// `name` in the published batch `update`, by its `updates/` path.
+    fn batch_file(&self, update: u64, name: &str) -> Result<PathBuf, TrainingDriverError> {
+        self.published
+            .iter()
+            .find(|(index, _)| *index == update)
+            .map(|(_, directory)| directory.join(name))
+            .ok_or_else(|| invalid("published update is missing"))
+    }
+
+    /// The published batches and the directories their files are read from now.
+    fn published_sources(&self) -> Vec<(u64, PathBuf)> {
+        self.published
+            .iter()
+            .map(|(index, directory)| (*index, self.resolve(directory)))
+            .collect()
+    }
+
+    /// Recovery's steps, in order: the first writes of an open.
+    fn apply_recovery(&self) -> Result<(), TrainingDriverError> {
+        let root = &self.root;
+        let pending = root.join("pending");
+        let updates = root.join("updates");
+        create_directory_durably(root, &pending)?;
+        create_directory_durably(root, &updates)?;
+        for step in &self.recovery {
+            match step {
+                RecoveryStep::Publish {
+                    pending: directory,
+                    destination,
+                    rename,
+                } => {
+                    if *rename {
+                        fs::rename(directory, destination)?;
+                    } else {
+                        fs::remove_dir_all(directory)?;
+                    }
+                    sync_directory(&pending)?;
+                    sync_directory(&updates)?;
+                }
+                RecoveryStep::Discard(directory) => {
+                    fs::remove_dir_all(directory)?;
+                    sync_directory(&pending)?;
+                }
+                RecoveryStep::Write {
+                    path,
+                    bytes,
+                    replace,
+                } => {
+                    if *replace {
+                        replace_bytes(root, path, bytes)?;
+                    } else {
+                        publish_bytes(root, path, bytes)?;
+                    }
+                }
+                RecoveryStep::Verify { path, digest } => {
+                    if sha256_hex(&fs::read(path)?) != *digest {
+                        return Err(damaged("stop ledger copy differs from commit.json"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Open's own writes, in the order planned.
+    fn apply_writes(&self) -> Result<(), TrainingDriverError> {
+        for (path, bytes, replace) in &self.writes {
+            if *replace {
+                replace_bytes(&self.root, path, bytes)?;
+            } else {
+                publish_bytes(&self.root, path, bytes)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Recovery alone, planned and then applied (unit tests).
+#[cfg(test)]
 fn recover(
     root: &Path,
     replay_uncommitted_batch: Option<u64>,
     host: Option<&str>,
 ) -> Result<(), TrainingDriverError> {
-    let pending = root.join("pending");
-    let updates = root.join("updates");
-    fs::create_dir_all(&pending)?;
-    fs::create_dir_all(&updates)?;
-    let sampled = run_samples_pilot_path(root)?;
-    for directory in update_directories(&pending)? {
-        let name = directory
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| invalid("invalid pending update name"))?;
-        let update = name
-            .strip_prefix("update-")
-            .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(|| invalid("invalid pending update name"))?;
-        if let Some(commit) = read_commit(&directory, update, false, host)? {
-            check_sampled_commit(sampled, &commit)?;
-            let destination = updates.join(name);
-            if destination.try_exists()? {
-                if fs::read(destination.join("commit.json"))?
-                    != fs::read(directory.join("commit.json"))?
-                {
-                    return Err(invalid("pending and published commits differ"));
-                }
-                fs::remove_dir_all(&directory)?;
-            } else {
-                fs::rename(&directory, &destination)?;
-            }
-            sync_directory(&pending)?;
-            sync_directory(&updates)?;
-            restore_update_league_snapshot(root, &destination)?;
-            restore_update_pilot_path(root, &destination, update, host)?;
-            published_stop(root, &destination, update)?;
-            continue;
-        }
-        if ledger_path_for_update(root, update)?.is_none() {
-            if replay_uncommitted_batch != Some(update) {
-                return Err(invalid("unfinished batch has no stop ledger record"));
-            }
-            // D11.6 item 4: replay only a batch that has no commit file.
-            if directory.join("commit.json").try_exists()? {
-                return Err(invalid(
-                    "an unfinished batch holds a damaged commit.json; replay refused",
-                ));
-            }
-        }
-        fs::remove_dir_all(&directory)?;
-        sync_directory(&pending)?;
-    }
-    // Sorted, so repair writes happen in the same order on every platform.
-    for directory in update_directories(&updates)? {
-        let update = index_from_update_path(&directory)?;
-        restore_update_league_snapshot(root, &directory)?;
-        restore_update_pilot_path(root, &directory, update, host)?;
-        if directory.join("stop.json").try_exists()? {
-            published_stop(root, &directory, update)?;
-        }
-    }
-    Ok(())
+    let mut store = PlannedStore::new(root, host);
+    store.plan_recovery(replay_uncommitted_batch)?;
+    store.apply_recovery()
 }
 
 fn index_from_update_path(path: &Path) -> Result<u64, TrainingDriverError> {
@@ -2129,14 +3438,24 @@ fn rebuild_tripwire(
     window_sizes: Vec<u64>,
     host: Option<&str>,
 ) -> Result<TripwireTracker, TrainingDriverError> {
+    let batches: Vec<(u64, PathBuf)> = published_update_indices(root, host)?
+        .into_iter()
+        .map(|update| (update, root.join("updates").join(update_name(update))))
+        .collect();
+    tripwire_from(&batches, baseline, window_sizes)
+}
+
+/// The tripwire state of the published batches `batches` (index, the
+/// directory its pods are read from), in order.
+fn tripwire_from(
+    batches: &[(u64, PathBuf)],
+    baseline: Option<&CensusRates>,
+    window_sizes: Vec<u64>,
+) -> Result<TripwireTracker, TrainingDriverError> {
     let mut tracker = TripwireTracker::new(window_sizes);
-    for update in published_update_indices(root, host)? {
-        let pods = read_pods(
-            &root
-                .join("updates")
-                .join(update_name(update))
-                .join("pods.json"),
-        )?;
+    for (update, directory) in batches {
+        let update = *update;
+        let pods = read_pods(&directory.join("pods.json"))?;
         if pods.len() != PODS_PER_UPDATE as usize {
             return Err(invalid("published update does not contain exactly 16 pods"));
         }
@@ -2195,19 +3514,22 @@ fn league_entry(root: &Path, checkpoint: &Checkpoint) -> Result<LeagueEntry, Tra
     })
 }
 
-fn write_league_snapshot(
-    root: &Path,
-    checkpoint: &Checkpoint,
-) -> Result<LeagueEntry, TrainingDriverError> {
-    let entry = league_entry(root, checkpoint)?;
-    publish_bytes(&root.join(&entry.path), &json_bytes(checkpoint)?)?;
-    Ok(entry)
+fn restore_update_league_snapshot(root: &Path, update: &Path) -> Result<(), TrainingDriverError> {
+    match staged_league_snapshot(root, update)? {
+        Some((destination, bytes)) => publish_bytes(root, &destination, &bytes),
+        None => Ok(()),
+    }
 }
 
-fn restore_update_league_snapshot(root: &Path, update: &Path) -> Result<(), TrainingDriverError> {
+/// The league mirror a batch directory's staged `league.json` restores, with
+/// its bytes, checked as the restore checks them; nothing is written.
+fn staged_league_snapshot(
+    root: &Path,
+    update: &Path,
+) -> Result<Option<(PathBuf, Vec<u8>)>, TrainingDriverError> {
     let snapshot = update.join("league.json");
     if !snapshot.try_exists()? {
-        return Ok(());
+        return Ok(None);
     }
     let bytes = fs::read(snapshot)?;
     let commit: CommitManifest = read_json(&update.join("commit.json"))?;
@@ -2226,7 +3548,26 @@ fn restore_update_league_snapshot(root: &Path, update: &Path) -> Result<(), Trai
         ));
     }
     let entry = league_entry(root, &checkpoint)?;
-    publish_bytes(&root.join(entry.path), &bytes)
+    Ok(Some((root.join(entry.path), bytes)))
+}
+
+/// The league snapshot `bytes` of `entry`, checked as a run loads it before a
+/// batch: strict, valid, and matching the entry's pin and head counts and the
+/// run's parameter layout.
+fn league_snapshot_for(
+    entry: &LeagueEntry,
+    layout: &str,
+    bytes: &[u8],
+) -> Result<Checkpoint, TrainingDriverError> {
+    let checkpoint: Checkpoint = m5::strict_from_slice(bytes).map_err(as_damage)?;
+    checkpoint.validate()?;
+    if checkpoint.state_sha256 != entry.pin
+        || checkpoint.parameter_layout_sha256 != layout
+        || checkpoint.head_updates != entry.head_updates
+    {
+        return Err(invalid("league snapshot differs from its pin"));
+    }
+    Ok(checkpoint)
 }
 
 pub fn prune_checkpoint(path: &Path) -> Result<(), TrainingDriverError> {
@@ -2257,7 +3598,14 @@ pub fn prune_checkpoint(path: &Path) -> Result<(), TrainingDriverError> {
     if commit.files.get("checkpoint.json") != Some(&digest) {
         return Err(invalid("checkpoint digest changed during pruning"));
     }
-    publish_bytes(&directory.join("checkpoint.pruned"), digest.as_bytes())?;
+    let root = updates
+        .parent()
+        .ok_or_else(|| invalid("missing run root"))?;
+    publish_bytes(
+        root,
+        &directory.join("checkpoint.pruned"),
+        digest.as_bytes(),
+    )?;
     fs::remove_file(path)?;
     sync_directory(directory)
 }
@@ -2286,7 +3634,121 @@ fn join_collected_pod(
     })
 }
 
-fn stop_from_failure(run: &str, update: u64, failure: BatchFailure) -> StopRecord {
+/// #1161 finding 5 (round 2): the one reduction of a v3 pod end, applied by
+/// every path that takes in v3 pod ends (the driver's intake and the
+/// tripwire's rebuild from disk; any census or baseline reader of v3 pods
+/// must use it too). Free diagnostic text that can quote host-dependent
+/// content becomes its fixed class: a panic payload, a session error's
+/// message, and an encoder refusal's text (its stop kind is its code). Every
+/// other terminal reason (caps, the watchdog) is engine protocol text that
+/// the census stop kinds key on, and a natural end's game-over reason stays
+/// too. Stop kinds derived from a reduced end name its class ("panic:
+/// panic", "session error <code>: session_error"): every v3 panic shares one
+/// kind and session errors are keyed by code. D8 (v2) ends are never reduced.
+pub fn host_free_end_v1(end: &GameEnd) -> GameEnd {
+    match end {
+        GameEnd::Panic { .. } => GameEnd::Panic {
+            message: "panic".to_owned(),
+        },
+        GameEnd::SessionError { code, .. } => GameEnd::SessionError {
+            code: code.clone(),
+            message: "session_error".to_owned(),
+        },
+        GameEnd::Terminal {
+            code,
+            classification,
+            ..
+        } if classification == crate::cube_pilot_adapter_v1::ENCODER_REFUSAL_CLASSIFICATION => {
+            GameEnd::Terminal {
+                code: code.clone(),
+                classification: classification.clone(),
+                reason: classification.clone(),
+            }
+        }
+        _ => end.clone(),
+    }
+}
+
+/// The pod record a run hashes: for v3, every attempt's end is
+/// [`host_free_end_v1`]; v2 (D8) records are unchanged.
+fn hashed_pod(pod: &PodRecord, v3: bool) -> std::borrow::Cow<'_, PodRecord> {
+    if !v3 {
+        return std::borrow::Cow::Borrowed(pod);
+    }
+    let mut pod = pod.clone();
+    for attempt in pod
+        .games
+        .iter_mut()
+        .flat_map(|game| game.attempts.iter_mut())
+    {
+        attempt.end = host_free_end_v1(&attempt.end);
+    }
+    std::borrow::Cow::Owned(pod)
+}
+
+/// `pod` as the JSON value a stop or void record embeds.
+fn hashed_pod_value(pod: &PodRecord, v3: bool) -> Result<Value, TrainingDriverError> {
+    Ok(serde_json::to_value(hashed_pod(pod, v3).as_ref())?)
+}
+
+#[derive(Serialize)]
+struct AttemptDiagnosticLine<'a> {
+    schema: &'static str,
+    update: u64,
+    execution: u8,
+    pod_index: u64,
+    game: u32,
+    attempt: u8,
+    end: &'a GameEnd,
+}
+
+/// Schema of the unhashed per-pod diagnostics sidecar (#1161 finding 5).
+pub const ATTEMPT_DIAGNOSTICS_SCHEMA_V1: &str = "mtg-kernel-cube-training-attempt-diagnostics/v1";
+
+/// #1161 finding 5 (round 2): the unhashed sidecar of `pod`'s full attempt
+/// ends whose hashed form differs (v3 only), one canonical JSON line each:
+/// `diagnostics/update-NNNN/pod-NNNNNN.execution-E.jsonl`. Nothing is written
+/// when no end was reduced. It is optional: every caller ignores a failure, so
+/// it never decides a batch's outcome (round 3 finding 5).
+fn write_pod_diagnostics(
+    root: &Path,
+    update: u64,
+    execution: u8,
+    pod: &PodRecord,
+) -> Result<(), TrainingDriverError> {
+    let mut lines = String::new();
+    for game in &pod.games {
+        for attempt in &game.attempts {
+            if host_free_end_v1(&attempt.end) == attempt.end {
+                continue;
+            }
+            let line = AttemptDiagnosticLine {
+                schema: ATTEMPT_DIAGNOSTICS_SCHEMA_V1,
+                update,
+                execution,
+                pod_index: pod.pod_index,
+                game: game.game,
+                attempt: attempt.attempt,
+                end: &attempt.end,
+            };
+            lines.push_str(&to_canonical_compact_json(&line).map_err(TrainingDriverError::Pod)?);
+            lines.push('\n');
+        }
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let path = root
+        .join("diagnostics")
+        .join(update_name(update))
+        .join(format!(
+            "pod-{:06}.execution-{execution}.jsonl",
+            pod.pod_index
+        ));
+    replace_bytes(root, &path, lines.as_bytes())
+}
+
+fn stop_from_failure(run: &str, update: u64, failure: BatchFailure, v3: bool) -> StopRecord {
     let pod = *failure.pod;
     let stop = pod.stop.clone();
     let attempts = stop
@@ -2324,7 +3786,7 @@ fn stop_from_failure(run: &str, update: u64, failure: BatchFailure) -> StopRecor
         error: None,
         batch: batch
             .iter()
-            .map(|pod| serde_json::to_value(pod).expect("pod json"))
+            .map(|pod| hashed_pod_value(pod, v3).expect("pod json"))
             .collect(),
     }
 }
@@ -2709,26 +4171,26 @@ impl TrainingDriver {
                 "open_existing_pick_phase requires a prepared pick-phase run",
             ));
         }
+        // The staged journal must exist before the lock is taken, so a
+        // missing one refuses before anything is created. #1161 round 5 item
+        // 2: it is checked here by link metadata only (a link is damage) and
+        // read under the lock, in `open_from_state`; round 4 item 2: its
+        // checks (validation, the layout comparison, the model it restores)
+        // run there after the stop classification, restoring the model into
+        // this template.
         let journal = config.root.join("pick-boundary.json");
-        let record: BoundaryRecord = read_json(&journal)?;
-        record.checkpoint.validate()?;
+        if unlinked_entry(&config.root, &journal)?.is_none() {
+            // The missing-journal refusal, as before: the I/O error of a read.
+            fs::symlink_metadata(&journal)?;
+        }
         let template =
             ModelV1::initialise_v1(rows.rows(), rows.table_width(), rows.dense_width(), 0)
                 .map_err(|error| TrainingDriverError::Update(error.to_string()))?;
-        if record.checkpoint.parameter_layout_sha256 != model_layout_pin(&template) {
-            return Err(invalid(
-                "pick-phase initial checkpoint parameter layout differs from model",
-            ));
-        }
-        let (model, optimizer) = record
-            .checkpoint
-            .model
-            .restore(template, record.checkpoint.head_updates)
-            .map_err(TrainingDriverError::Update)?;
+        let optimizer = Optimizer::new(&template);
         Self::open_from_state(
             config,
             rows,
-            model,
+            template,
             optimizer,
             Vec::new(),
             Vec::new(),
@@ -2741,13 +4203,15 @@ impl TrainingDriver {
     fn open_from_state(
         mut config: RunConfig,
         rows: Arc<ModelCardRowsV1>,
-        initial_model: ModelV1,
-        initial_optimizer: Optimizer,
+        mut initial_model: ModelV1,
+        mut initial_optimizer: Optimizer,
         initial_lineage: Vec<LineageSegment>,
         initial_league: Vec<LeagueEntry>,
         builder_boundary: Option<PickInheritance<'_>>,
         verify_initial_checkpoint: bool,
     ) -> Result<Self, TrainingDriverError> {
+        // #1161 round 6 item 2: one spelling of the run root throughout.
+        config.root = store_root(&config.root)?;
         derive_published_fields(&mut config, &model_layout_pin(&initial_model))?;
         let layout = config.metadata.parameter_layout_sha256.clone();
         let census_rates = match (&config.tripwire, &config.census_evidence) {
@@ -2782,6 +4246,18 @@ impl TrainingDriver {
         config.check_open_intent(false)?;
         let run_lock = RunLock::acquire(&config)?;
         config.check_open_intent(true)?;
+        // #1161 round 4 item 1: no links anywhere in the store, checked
+        // before open reads anything else in it.
+        refuse_store_links(&config.root)?;
+        // #1161 round 4 item 2: the durable receipts are validated, and then
+        // the stop state is classified once, before any comparison of plan,
+        // pin, range or tripwire and before any recovery step, on every entry
+        // point. Only a run that holds no stop continues; D8 first finishes
+        // the publication of a batch whose stop is outstanding, and nothing
+        // else (residual 1).
+        let receipts = durable_receipts(&config.root)?;
+        let read_only = config.open_intent == OpenIntent::ReadCompletedBuilder;
+        refuse_stops(&config, read_only)?;
         let initial_path = config.root.join("initial/checkpoint.json");
         if verify_initial_checkpoint {
             if config.segment == Segment::BuilderOnly && initial_path.try_exists()? {
@@ -2801,16 +4277,31 @@ impl TrainingDriver {
                     expected_initial.refresh_pin()?;
                 }
                 let stored_initial: Checkpoint = read_json(&initial_path)?;
-                stored_initial.validate()?;
+                // #1161 round 4 item 4: a stored checkpoint that fails
+                // validation is store damage, as on every other path.
+                stored_initial.validate().map_err(as_damage)?;
                 if stored_initial.state_sha256 != expected_initial.state_sha256 {
                     return Err(damaged(
                         "stored initial checkpoint differs from expected canonical checkpoint 0",
                     ));
                 }
             } else if config.segment == Segment::PickPhase {
+                // A prepared pick phase (`open_existing_pick_phase`, the only
+                // caller here): its journal's checkpoint is validated, its
+                // layout compared and its model restored into the template.
                 let journal = config.root.join("pick-boundary.json");
                 let record: BoundaryRecord = read_json(&journal)?;
                 record.checkpoint.validate()?;
+                if record.checkpoint.parameter_layout_sha256 != model_layout_pin(&initial_model) {
+                    return Err(invalid(
+                        "pick-phase initial checkpoint parameter layout differs from model",
+                    ));
+                }
+                (initial_model, initial_optimizer) = record
+                    .checkpoint
+                    .model
+                    .restore(initial_model, record.checkpoint.head_updates)
+                    .map_err(TrainingDriverError::Update)?;
                 if record.config.boundary.is_none()
                     || record.checkpoint.boundary != record.config.boundary
                     || record.checkpoint.segment != Segment::PickPhase
@@ -2848,36 +4339,40 @@ impl TrainingDriver {
                 }
             }
         }
-        let resume_receipt = check_resume(&config, &run_lock)?;
+        let resume_receipt = check_resume(&config, &run_lock, receipts)?;
         let replay_uncommitted_batch =
             if config.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch {
                 resume_receipt.as_ref().map(|receipt| receipt.batch_index)
             } else {
                 None
             };
+        // #1161 round 2, findings 1 and 2: open's reads come first. Every check
+        // open performs runs here against the planned store (recovery's
+        // renames, and every mirror, ledger copy and file recovery or open
+        // would write), on every entry point, the clean reopen included, and
+        // any of them can refuse before the first write: no receipt is
+        // published and no pending state is removed until the plan passes.
+        //
+        // Round 20 finding 1: a completed builder opened as a pick phase's
+        // predecessor is read-only (`read_only` above). Its preflight requires
+        // no marker and no pending batch, so there is nothing to recover, and
+        // recovery's repair writes are skipped; nothing in the builder's
+        // directory is written.
+        let mut store = PlannedStore::new(&config.root, config.runtime_host.as_deref());
         let run_path = config.root.join("run.json");
-        let mut runner = None;
-        if let Some(receipt) = resume_receipt {
-            let saved: RunConfig = read_json(&run_path)?;
+        // Main's refusal order (#1161 round 3, PR CI): a resumed run's plan is
+        // compared before recovery, as before the receipt was published.
+        if resume_receipt.is_some() {
+            let saved: RunConfig = store.read_json(&run_path)?;
             if config.segment == Segment::PickPhase && config.boundary.is_none() {
                 config.boundary = saved.boundary.clone();
             }
             check_run_plan(&saved, &config)?;
-            runner = Some(RunnerMarker::open(&config.root, Some(receipt))?);
         }
-        // Round 20 finding 1: a completed builder opened as a pick phase's
-        // predecessor is read-only. Its preflight requires no marker and no
-        // pending batch, so there is nothing to recover, and recovery's repair
-        // writes are skipped; nothing in the builder's directory is written.
-        if config.open_intent != OpenIntent::ReadCompletedBuilder {
-            recover(
-                &config.root,
-                replay_uncommitted_batch,
-                config.runtime_host.as_deref(),
-            )?;
+        if !read_only {
+            store.plan_recovery(replay_uncommitted_batch)?;
         }
-        check_stop_ledger(&config.root)?;
-        let indices = published_update_indices(&config.root, config.runtime_host.as_deref())?;
+        let indices = store.plan_published()?;
         if config.segment == Segment::PickPhase {
             let boundary_source = if let Some((boundary, builder_root, league)) = builder_boundary {
                 // Round 21 finding 1: exactly the bytes `verified_league`
@@ -2885,7 +4380,7 @@ impl TrainingDriver {
                 for (path, bytes) in &league {
                     let destination = config.root.join(path);
                     if builder_root.join(path) != destination {
-                        publish_bytes(&destination, bytes)?;
+                        store.publish(destination, bytes.clone())?;
                     }
                 }
                 Some(boundary)
@@ -2893,8 +4388,8 @@ impl TrainingDriver {
                 None
             };
             let journal = config.root.join("pick-boundary.json");
-            let record = if journal.try_exists()? {
-                read_json::<BoundaryRecord>(&journal)?
+            let record = if store.exists(&journal)? {
+                store.read_json::<BoundaryRecord>(&journal)?
             } else {
                 let source = boundary_source
                     .clone()
@@ -2913,7 +4408,7 @@ impl TrainingDriver {
                     config: config.clone(),
                     checkpoint,
                 };
-                publish_bytes(&journal, &json_bytes(&record)?)?;
+                store.publish(journal.clone(), json_bytes(&record)?)?;
                 record
             };
             record.checkpoint.validate()?;
@@ -2934,19 +4429,19 @@ impl TrainingDriver {
             }
             config.boundary = record.config.boundary.clone();
             check_run_plan(&record.config, &config)?;
-            publish_bytes(&initial_path, &json_bytes(&record.checkpoint)?)?;
-            if !run_path.try_exists()? {
-                publish_bytes(&run_path, &json_bytes(&record.config)?)?;
+            store.publish(initial_path.clone(), json_bytes(&record.checkpoint)?)?;
+            if !store.exists(&run_path)? {
+                store.publish(run_path.clone(), json_bytes(&record.config)?)?;
             }
         } else if config.boundary.is_some() {
             return Err(invalid("builder-only run has a pick phase boundary"));
         }
-        if run_path.try_exists()? {
-            let mut saved: RunConfig = read_json(&run_path)?;
+        if store.exists(&run_path)? {
+            let mut saved: RunConfig = store.read_json(&run_path)?;
             check_run_plan(&saved, &config)?;
             let gate_path = config.root.join("gate-pin.json");
-            let durable_gate = if gate_path.try_exists()? {
-                Some(read_json::<PilotPin>(&gate_path)?)
+            let durable_gate = if store.exists(&gate_path)? {
+                Some(store.read_json::<PilotPin>(&gate_path)?)
             } else {
                 None
             };
@@ -2975,42 +4470,31 @@ impl TrainingDriver {
                 }
                 config.pilot.switch.as_mut().unwrap().gate = Some(gate.clone());
                 if let Some(&last) = indices.last() {
-                    let receipt: UpdateReceipt = read_json(
-                        &config
-                            .root
-                            .join("updates")
-                            .join(update_name(last))
-                            .join("update.json"),
-                    )?;
+                    let receipt: UpdateReceipt =
+                        store.read_json(&store.batch_file(last, "update.json")?)?;
                     check_published_pilot(&config.pilot, last, &receipt.pilot)?;
                 }
-                persist_gate(&mut saved, &config.root, &gate)?;
+                store.plan_gate(&mut saved, &gate)?;
             }
         } else {
-            publish_bytes(&run_path, &json_bytes(&config)?)?;
+            store.publish(run_path.clone(), json_bytes(&config)?)?;
             if let Some(gate) = config
                 .pilot
                 .switch
                 .as_ref()
                 .and_then(|switch| switch.gate.as_ref())
             {
-                publish_bytes(&config.root.join("gate-pin.json"), &json_bytes(gate)?)?;
+                store.publish(config.root.join("gate-pin.json"), json_bytes(gate)?)?;
             }
         }
 
-        let (mut checkpoint, new_initial) = if let Some(update) = indices.last() {
+        let (mut checkpoint, new_initial) = if let Some(&update) = indices.last() {
             (
-                read_json::<Checkpoint>(
-                    &config
-                        .root
-                        .join("updates")
-                        .join(update_name(*update))
-                        .join("checkpoint.json"),
-                )?,
+                store.read_json::<Checkpoint>(&store.batch_file(update, "checkpoint.json")?)?,
                 false,
             )
-        } else if initial_path.try_exists()? {
-            (read_json::<Checkpoint>(&initial_path)?, false)
+        } else if store.exists(&initial_path)? {
+            (store.read_json::<Checkpoint>(&initial_path)?, false)
         } else {
             (
                 Checkpoint::new(
@@ -3025,7 +4509,14 @@ impl TrainingDriver {
                 true,
             )
         };
-        checkpoint.validate()?;
+        // #1161 round 3 finding 7: a stored checkpoint (the head's, or the
+        // initial one) that fails validation is store damage, as round 1's
+        // plan reported it; a newly derived checkpoint 0 keeps its own error.
+        if new_initial {
+            checkpoint.validate()?;
+        } else {
+            checkpoint.validate().map_err(as_damage)?;
+        }
         if checkpoint.run != config.run
             || checkpoint.segment != config.segment
             || checkpoint.parameter_layout_sha256 != layout
@@ -3045,20 +4536,16 @@ impl TrainingDriver {
         }
         if new_initial {
             if checkpoint.league.is_empty() {
-                let entry = write_league_snapshot(&config.root, &checkpoint)?;
+                let entry = league_entry(&config.root, &checkpoint)?;
+                store.publish(config.root.join(&entry.path), json_bytes(&checkpoint)?)?;
                 checkpoint.league.push(entry);
                 checkpoint.refresh_pin()?;
             }
-            publish_bytes(&initial_path, &json_bytes(&checkpoint)?)?;
+            store.publish(initial_path.clone(), json_bytes(&checkpoint)?)?;
         }
         if let Some(&last) = indices.last() {
-            let receipt: UpdateReceipt = read_json(
-                &config
-                    .root
-                    .join("updates")
-                    .join(update_name(last))
-                    .join("update.json"),
-            )?;
+            let receipt: UpdateReceipt =
+                store.read_json(&store.batch_file(last, "update.json")?)?;
             if receipt.after_state_sha256 != checkpoint.state_sha256
                 || receipt.checkpoint_number != checkpoint.update
                 || checkpoint.update != last + 1
@@ -3072,29 +4559,62 @@ impl TrainingDriver {
             check_published_pilot(&config.pilot, last, &receipt.pilot)?;
         }
         let next_update = indices.last().map_or(0, |update| update + 1);
-        let tripwire = rebuild_tripwire(
-            &config.root,
+        let tripwire = tripwire_from(
+            &store.published_sources(),
             census_rates.as_ref(),
             config.tripwire_window_games.clone(),
-            config.runtime_host.as_deref(),
         )?;
         if tripwire.firing.is_some() && !indices.is_empty() {
             let last = *indices.last().unwrap();
-            if !config
-                .root
-                .join("updates")
-                .join(update_name(last))
-                .join("stop.json")
-                .try_exists()?
-            {
+            if !store.exists(&store.batch_file(last, "stop.json")?)? {
                 return Err(invalid("a published tripwire firing has no stop record"));
             }
+        }
+        // #1161 finding 2: what the next batch reads first is part of the plan:
+        // every league snapshot the head names (restored or written above, or
+        // already present), and under L3 the void record of the batch to replay.
+        for entry in &checkpoint.league {
+            let bytes = store
+                .read(&config.root.join(&entry.path))?
+                .ok_or_else(|| damaged("an active league snapshot is missing"))?;
+            league_snapshot_for(entry, &layout, &bytes).map_err(as_damage)?;
+        }
+        if config.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch {
+            void_execution(&config.root, next_update)?;
         }
         let (model, optimizer) = checkpoint
             .model
             .restore(initial_model, checkpoint.head_updates)
             .map_err(TrainingDriverError::Update)?;
         let model = Snapshot::new(model, rows.clone()).map_err(TrainingDriverError::Update)?;
+
+        // #1161 round 3 finding 4: a read-only open (a completed builder
+        // inspected as a pick phase's predecessor) never writes. A file its
+        // plan would create or replace, such as a missing gate pin, is refused
+        // here, never published.
+        if read_only {
+            if let Some((path, _, _)) = store.writes.first() {
+                return Err(damaged(format!(
+                    "a read-only open would write {}",
+                    path.strip_prefix(&config.root).unwrap_or(path).display()
+                )));
+            }
+        }
+        // The plan has passed: the first write. The receipt and marker, then
+        // recovery, then open's own writes, all as planned. (A stopped run
+        // was refused before the comparisons, by `refuse_stops`; the ledger
+        // check after recovery stays as a guard.)
+        let runner = match resume_receipt {
+            Some(receipt) => Some(RunnerMarker::open(&config.root, Some(receipt))?),
+            None => None,
+        };
+        if !read_only {
+            store.apply_recovery()?;
+        }
+        check_stop_ledger(&config.root)?;
+        if !read_only {
+            store.apply_writes()?;
+        }
         let runner = match runner {
             Some(mut runner) => {
                 runner.finish_batch();
@@ -3102,9 +4622,7 @@ impl TrainingDriver {
             }
             // A read-only predecessor open publishes no runner marker, so a
             // crash during a pick phase's preparation leaves the builder as it was.
-            None if config.open_intent == OpenIntent::ReadCompletedBuilder => {
-                RunnerMarker::read_only(&config.root)
-            }
+            None if read_only => RunnerMarker::read_only(&config.root),
             None => RunnerMarker::open(&config.root, None)?,
         };
         Ok(Self {
@@ -3483,7 +5001,7 @@ impl TrainingDriver {
         timings: &[AttemptTiming],
     ) -> Result<(), TrainingDriverError> {
         let dir = self.config.root.join("timing").join(update_name(update));
-        fs::create_dir_all(&dir)?;
+        create_directory_durably(&self.config.root, &dir)?;
         let mut buf = String::new();
         for entry in timings {
             let line = TrainingTimingLine {
@@ -3501,7 +5019,7 @@ impl TrainingDriver {
             buf.push('\n');
         }
         let path = dir.join(format!("pod-{pod_index:06}.jsonl"));
-        replace_bytes(&path, buf.as_bytes())
+        replace_bytes(&self.config.root, &path, buf.as_bytes())
     }
 
     fn pilot_path_sidecar_bytes(
@@ -3564,10 +5082,18 @@ impl TrainingDriver {
                     .join("pending")
                     .join(update_name(update))
                     .join("partial");
-                fs::create_dir_all(&pending)
-                    .map_err(TrainingDriverError::from)
+                let v3 = self.config.pod_record_version.is_v3();
+                if v3 {
+                    // #1161 round 3 finding 5: the full ends the hashed row
+                    // reduces, first. Diagnostics only: a failed write never
+                    // changes the batch's outcome (as for a stopped pod).
+                    let _ =
+                        write_pod_diagnostics(&self.config.root, update, execution, &out.record);
+                }
+                create_directory_durably(&self.config.root, &pending)
                     .map_err(CollectFailure::Error)?;
-                let bytes = json_bytes(&out.record).map_err(CollectFailure::Error)?;
+                let bytes = json_bytes(hashed_pod(&out.record, v3).as_ref())
+                    .map_err(CollectFailure::Error)?;
                 write_synced(
                     &pending.join(format!("pod-{:06}.json", out.record.pod_index)),
                     &bytes,
@@ -3589,7 +5115,14 @@ impl TrainingDriver {
                 if let (Some(agg), Some(pod_sample)) = (pilot_sample.as_mut(), &out.pilot_sample) {
                     agg.merge_from(pod_sample);
                 }
-                completed.push(out.record);
+                // #1161 finding 5: from here on a v3 run keeps the reduced
+                // ends, so its statistics and tripwire, live or rebuilt from
+                // disk, read the same stop kinds as the hashed records.
+                completed.push(if v3 {
+                    hashed_pod(&out.record, true).into_owned()
+                } else {
+                    out.record
+                });
                 Ok(())
             }
             Err(PodRunnerError::Stopped(pod)) => Err(CollectFailure::Stop(BatchFailure {
@@ -3638,10 +5171,15 @@ impl TrainingDriver {
             },
             |pods| {
                 pods.iter()
-                    .map(|pod| serde_json::to_value(pod).map_err(TrainingDriverError::from))
+                    .map(|pod| hashed_pod_value(pod, self.config.pod_record_version.is_v3()))
                     .collect()
             },
         )?;
+        // #1161 finding 5: a v3 (M5 or smoke) stop record is hashed evidence,
+        // so it carries only host-free error text; the full diagnostic, which
+        // can quote local paths or platform text, goes to an unhashed sidecar
+        // once the record is durable. D8 (v2) records are unchanged.
+        let v3 = self.config.pod_record_version.is_v3();
         let mut stop = StopRecord {
             schema: STOP_SCHEMA.to_owned(),
             kind: kind.to_owned(),
@@ -3659,7 +5197,11 @@ impl TrainingDriver {
             second_watchdog_game: None,
             firing: None,
             process_death: None,
-            error: Some(error.to_string()),
+            error: Some(if v3 {
+                host_free_error(error)
+            } else {
+                error.to_string()
+            }),
             batch,
         };
         if let TrainingDriverError::Pod(PodRunnerError::ProcessDeath { pod, game, .. }) = error {
@@ -3669,7 +5211,12 @@ impl TrainingDriver {
             stop.process_death = Some(death_evidence(update.checked_sub(1))?);
         }
         apply_first_watchdog(&mut stop, first);
-        ledger_stop(&self.config.root, &stop)?;
+        let ledgered = ledger_stop(&self.config.root, &stop)?;
+        if v3 {
+            // Diagnostics only: a missing sidecar is acceptable, so a failed
+            // write never replaces the batch's own error or skips the cleanup.
+            let _ = write_stop_diagnostic(&self.config.root, &ledgered, &error.to_string());
+        }
         // A fully staged commit can still be published by recovery if the
         // rename failed. Preserve it alongside the error ledger.
         if pending.try_exists()? {
@@ -3705,6 +5252,7 @@ impl TrainingDriver {
         let Some(selection) = self.config.pilot.at(update) else {
             let pause = self.config.root.join("pause.json");
             publish_bytes(
+                &self.config.root,
                 &pause,
                 &json_bytes(&serde_json::json!({"update": update, "reason": "missing_gate_pin"}))?,
             )?;
@@ -3725,15 +5273,11 @@ impl TrainingDriver {
             if self.snapshots.contains_key(&entry.pin) {
                 continue;
             }
-            let checkpoint: Checkpoint = read_json(&self.config.root.join(&entry.path))?;
-            checkpoint.validate()?;
-            if checkpoint.state_sha256 != entry.pin
-                || checkpoint.parameter_layout_sha256
-                    != self.config.metadata.parameter_layout_sha256
-                || checkpoint.head_updates != entry.head_updates
-            {
-                return Err(invalid("league snapshot differs from its pin"));
-            }
+            let checkpoint = league_snapshot_for(
+                entry,
+                &self.config.metadata.parameter_layout_sha256,
+                &fs::read(self.config.root.join(&entry.path))?,
+            )?;
             let (model, _) = checkpoint
                 .model
                 .restore(self.model.model.as_ref().clone(), checkpoint.head_updates)
@@ -3780,7 +5324,7 @@ impl TrainingDriver {
         pilot: &(dyn GamePilot + Sync),
         pending: &Path,
     ) -> Result<RunOutcome, TrainingDriverError> {
-        fs::create_dir_all(pending)?;
+        create_directory_durably(&self.config.root, pending)?;
         sync_directory(pending)?;
         sync_directory(&self.config.root.join("pending"))?;
 
@@ -3788,15 +5332,14 @@ impl TrainingDriver {
         // watchdog void so a host loss during execution 1 never resets the
         // 1-rerun watchdog budget. Under D0/D8 AbandonTouchedBatch, start
         // clean so conflicting pre-existing watchdog files fail at publish.
+        // #1161 finding 6: one canonical, checked buffer serves the key, the
+        // digest and the execution-0 copy.
         let (mut first_watchdog, mut void_execution) =
             if self.config.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch {
-                let first = first_watchdog(&self.config.root, update)?;
-                let void_bytes = if first.is_some() {
-                    Some(fs::read(watchdog_path(&self.config.root, update))?)
-                } else {
-                    None
-                };
-                (first, void_bytes)
+                match void_execution(&self.config.root, update)? {
+                    Some((first, bytes)) => (Some(first), Some(bytes)),
+                    None => (None, None),
+                }
             } else {
                 (None, None)
             };
@@ -3818,20 +5361,37 @@ impl TrainingDriver {
                     }
                     return Err(error);
                 }
-                Err(CollectFailure::Stop(failure)) => {
+                Err(CollectFailure::Stop(mut failure)) => {
                     let watchdog_game = failure.pod.games.iter().find_map(|game| {
                         game.attempts
                             .iter()
                             .any(|attempt| is_watchdog_end(&attempt.end))
                             .then_some((failure.pod.pod_index, game.game))
                     });
+                    let v3 = self.config.pod_record_version.is_v3();
+                    if v3 {
+                        // #1161 finding 5: the stopped pod's full ends, before
+                        // the hashed record reduces them. Diagnostics only: a
+                        // failed write never replaces the stop.
+                        let _ = write_pod_diagnostics(
+                            &self.config.root,
+                            update,
+                            execution,
+                            &failure.pod,
+                        );
+                        *failure.pod = hashed_pod(&failure.pod, true).into_owned();
+                    }
                     if first_watchdog.is_none() && watchdog_game.is_some() {
                         first_watchdog = watchdog_game;
-                        let mut record = stop_from_failure(&self.config.run, update, failure);
+                        let mut record = stop_from_failure(&self.config.run, update, failure, v3);
                         record.kind = "watchdog_void".to_owned();
                         apply_first_watchdog(&mut record, first_watchdog);
                         let bytes = json_bytes(&record)?;
-                        publish_bytes(&watchdog_path(&self.config.root, update), &bytes)?;
+                        publish_bytes(
+                            &self.config.root,
+                            &watchdog_path(&self.config.root, update),
+                            &bytes,
+                        )?;
                         if partial.try_exists()? {
                             fs::remove_dir_all(&partial)?;
                             sync_directory(pending)?;
@@ -3839,7 +5399,7 @@ impl TrainingDriver {
                         void_execution = Some(bytes);
                         continue;
                     }
-                    let mut stop = stop_from_failure(&self.config.run, update, failure);
+                    let mut stop = stop_from_failure(&self.config.run, update, failure, v3);
                     apply_first_watchdog(&mut stop, first_watchdog);
                     if let Some((second_pod, second_game)) = watchdog_game {
                         let hang = first_watchdog == Some((second_pod, second_game));
@@ -3950,7 +5510,13 @@ impl TrainingDriver {
             workers: self.config.workers,
         };
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        serde_json::to_writer(&mut encoder, &pods)?;
+        let v3 = self.config.pod_record_version.is_v3();
+        if v3 {
+            let hashed: Vec<_> = pods.iter().map(|pod| hashed_pod(pod, v3)).collect();
+            serde_json::to_writer(&mut encoder, &hashed)?;
+        } else {
+            serde_json::to_writer(&mut encoder, &pods)?;
+        }
         let pod_bytes = encoder.finish()?;
         write_synced(&pending.join("pods.json"), &pod_bytes)?;
         write_synced(&pending.join("checkpoint.json"), &json_bytes(&checkpoint)?)?;
@@ -3988,7 +5554,7 @@ impl TrainingDriver {
                 error: None,
                 batch: pods
                     .iter()
-                    .map(|pod| serde_json::to_value(pod).expect("pod json"))
+                    .map(|pod| hashed_pod_value(pod, v3).expect("pod json"))
                     .collect(),
             };
             write_synced(&pending.join("stop.json"), &json_bytes(&stop)?)?;
@@ -4021,7 +5587,11 @@ impl TrainingDriver {
         if self.config.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch {
             // L3 publishes commit.json atomically, so a present one is complete and
             // a damaged one is never mistaken for an interrupted batch.
-            replace_bytes(&pending.join("commit.json"), &commit_bytes)?;
+            replace_bytes(
+                &self.config.root,
+                &pending.join("commit.json"),
+                &commit_bytes,
+            )?;
         } else {
             write_synced(&pending.join("commit.json"), &commit_bytes)?;
         }
@@ -4065,6 +5635,10 @@ pub fn tripwire_games_for_test(root: &Path) -> Result<u64, TrainingDriverError> 
     let config: RunConfig = read_json(&root.join("run.json"))?;
     Ok(rebuild_tripwire(root, None, config.tripwire_window_games, None)?.games())
 }
+
+#[cfg(test)]
+#[path = "cube_training_driver_issue1161_tests_v1.rs"]
+mod issue1161_tests;
 
 #[cfg(test)]
 mod refinement7_tests {
@@ -4289,5 +5863,159 @@ mod refinement7_tests {
         ));
         unlink_directory(&root.join("stops"));
         fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// #1161 round 6: unit tests of what the round adds. They live here, not in
+/// the issue's test file, so that file still builds against the previous head
+/// for its witness run.
+#[cfg(test)]
+mod issue1161_round6_tests {
+    use super::*;
+
+    /// Round 6 item 2, round 7: a run root has one spelling, compared as
+    /// spelled (`as_os_str`, not path equality, which already ignores these
+    /// suffixes). Trailing separators and terminal `.` components are
+    /// trimmed from the supplied spelling, the rest of it (an interior `.`,
+    /// a component that looks like a drive) is kept, and a filesystem root
+    /// stays itself.
+    #[test]
+    fn a_run_root_has_one_spelling() {
+        let spelling = |root: &str| store_root(Path::new(root)).unwrap().into_os_string();
+        let mut cases = vec![
+            ("runs/b1", "runs/b1"),
+            ("runs/b1/", "runs/b1"),
+            ("runs/b1//", "runs/b1"),
+            ("runs/b1/.", "runs/b1"),
+            ("runs/b1/./", "runs/b1"),
+            ("runs/b1/./.", "runs/b1"),
+            ("runs/./b1/.", "runs/./b1"),
+            ("runs/b1/..", "runs/b1/.."),
+            ("runs/b1.", "runs/b1."),
+            (".", "."),
+            ("./", "."),
+        ];
+        #[cfg(unix)]
+        cases.extend([
+            ("/", "/"),
+            ("//", "//"),
+            ("//runs/b1/.", "//runs/b1"),
+            ("///", "/"),
+            ("/.", "/"),
+            ("/runs/b1/.", "/runs/b1"),
+        ]);
+        #[cfg(windows)]
+        cases.extend([
+            (r"C:\", r"C:\"),
+            (r"C:\.", r"C:\"),
+            (r"C:", r"C:"),
+            (r"C:runs\b1\", r"C:runs\b1"),
+            (r"C:\runs\b1\.\", r"C:\runs\b1"),
+            (r"C:\runs\D:other", r"C:\runs\D:other"),
+            (r"C:\runs\D:other\.", r"C:\runs\D:other"),
+            (r"C:\runs\D:\", r"C:\runs\D:"),
+            (r"\\server\share\", r"\\server\share\"),
+            (r"\\server\share\runs\b1\", r"\\server\share\runs\b1"),
+            (r"\\?\C:\runs\b1\", r"\\?\C:\runs\b1"),
+        ]);
+        for (spelled, trimmed) in cases {
+            assert_eq!(
+                spelling(spelled),
+                std::ffi::OsString::from(trimmed),
+                "{spelled}"
+            );
+        }
+    }
+
+    /// Round 8: a verbatim or device root whose suffix holds a `/`, or a `.`
+    /// or `..` component, is refused as invalid, never trimmed: Windows takes
+    /// it literally. Other such roots lose only trailing `\`.
+    #[cfg(windows)]
+    #[test]
+    fn ambiguous_verbatim_roots_are_refused() {
+        for spelled in [
+            r"\\?\C:\runs\b1/.",
+            r"\\?\C:\runs\b1/",
+            r"\\?\C:\runs/b1",
+            r"\\?\C:/runs\b1",
+            r"\\?\C:\runs\.\b1",
+            r"\\?\C:\runs\b1\.",
+            r"\\?\C:\runs\b1\..",
+            r"\\?\UNC\server\share\b1/.",
+            r"\\?\UNC\server\share/x",
+            r"\\.\C:/runs\b1",
+            r"\\.\C:\runs\b1/.",
+            r"\\.\C:\runs\b1\.",
+            r"//./C:/runs/b1",
+            r"//?/C:/runs/b1",
+            r"\\?\.\runs",
+        ] {
+            assert!(
+                matches!(
+                    store_root(Path::new(spelled)),
+                    Err(TrainingDriverError::Invalid(message)) if message.contains("verbatim")
+                ),
+                "{spelled}"
+            );
+        }
+        for (spelled, trimmed) in [
+            (r"\\?\C:\runs\b1", r"\\?\C:\runs\b1"),
+            (r"\\?\C:\runs\b1\\", r"\\?\C:\runs\b1"),
+            (r"\\?\C:\runs\b1.", r"\\?\C:\runs\b1."),
+            (r"\\?\C:\", r"\\?\C:\"),
+            (r"\\?\C:\\", r"\\?\C:\"),
+            (r"\\?\C:", r"\\?\C:"),
+            (r"\\?\UNC\server\share\", r"\\?\UNC\server\share\"),
+            (r"\\?\unc\server\share\\", r"\\?\unc\server\share\"),
+            (r"\\?\UNC\server\share\x\", r"\\?\UNC\server\share\x"),
+            (r"\\.\C:\runs\b1\", r"\\.\C:\runs\b1"),
+        ] {
+            assert_eq!(
+                store_root(Path::new(spelled)).unwrap().into_os_string(),
+                std::ffi::OsString::from(trimmed),
+                "{spelled}"
+            );
+        }
+    }
+
+    /// Round 6 item 1: only the verified Unix targets get an `O_NOFOLLOW`;
+    /// any other target is refused with the unsupported-target error, never
+    /// opened without the flag.
+    #[test]
+    fn unsupported_unix_targets_fail_closed() {
+        for arch in ["x86_64", "x86", "riscv64", "s390x", "loongarch64"] {
+            assert_eq!(
+                verified_no_follow_flag("linux", arch),
+                Ok(0o400000),
+                "{arch}"
+            );
+        }
+        for arch in ["aarch64", "arm", "powerpc", "powerpc64"] {
+            assert_eq!(
+                verified_no_follow_flag("linux", arch),
+                Ok(0o100000),
+                "{arch}"
+            );
+        }
+        for os in ["macos", "ios", "freebsd", "netbsd", "openbsd", "dragonfly"] {
+            assert_eq!(verified_no_follow_flag(os, "aarch64"), Ok(0x100), "{os}");
+        }
+        for (os, arch) in [
+            ("linux", "mips64"),
+            ("linux", "sparc64"),
+            ("linux", "m68k"),
+            ("android", "aarch64"),
+            ("solaris", "x86_64"),
+            ("illumos", "x86_64"),
+            ("aix", "powerpc64"),
+        ] {
+            assert!(
+                matches!(
+                    verified_no_follow_flag(os, arch),
+                    Err(TrainingDriverError::Invalid(message)) if message.contains("unsupported target")
+                ),
+                "{os}/{arch}"
+            );
+        }
     }
 }

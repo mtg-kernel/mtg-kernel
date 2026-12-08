@@ -519,7 +519,7 @@ impl TripwireTracker {
             games: Vec<Game>,
         }
 
-        let pod: ReplayPod = serde_json::from_value(pod)?;
+        let mut pod: ReplayPod = serde_json::from_value(pod)?;
         if (pod.schema != crate::cube_pod_runner_v1::POD_RECORD_SCHEMA
             && pod.schema != crate::cube_pod_runner_v1::POD_RECORD_SCHEMA_V3)
             || pod.games.len() != crate::cube_pod_runner_v1::TRAINING_POD_GAMES
@@ -527,6 +527,17 @@ impl TripwireTracker {
             return Err(invalid(
                 "published pod schema or training game count differs",
             ));
+        }
+        // #1161 finding 5: a v3 pod's ends through the one reduction, so a
+        // rebuilt tracker reads the live tracker's stop kinds.
+        if pod.schema == crate::cube_pod_runner_v1::POD_RECORD_SCHEMA_V3 {
+            for attempt in pod
+                .games
+                .iter_mut()
+                .flat_map(|game| game.attempts.iter_mut())
+            {
+                attempt.end = super::host_free_end_v1(&attempt.end);
+            }
         }
         for game in pod.games {
             let [a, b] = game.decks;

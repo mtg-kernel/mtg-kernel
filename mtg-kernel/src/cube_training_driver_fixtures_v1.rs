@@ -115,6 +115,7 @@ pub fn run_two_action_part3(
                     pod: Box::new(pod),
                     completed: Vec::new(),
                 },
+                false,
             );
             ledger_stop(root, &record)?;
             if check_stop_ledger(root) != Err(TrainingDriverError::StoppedWithoutResolution) {
