@@ -54,7 +54,11 @@ fn tree(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            if path.is_dir() {
+            let kind = fs::symlink_metadata(&path).unwrap().file_type();
+            if kind.is_symlink() {
+                // A link (a junction on Windows) is recorded, never followed.
+                found.insert(name, Some(b"<link>".to_vec()));
+            } else if kind.is_dir() {
                 found.insert(name, None);
                 stack.push(path);
             } else if fs::metadata(&path).unwrap().len() == 0 {
@@ -1180,4 +1184,85 @@ fn a_v3_stop_ledger_accepts_only_exact_names() {
             Some(TrainingDriverError::StoppedWithoutResolution)
         );
     }
+}
+
+// ---- Round 3 (review of 0470504cc) ----
+
+/// A directory link: a junction on Windows (no privilege needed), a symlink
+/// elsewhere.
+fn link_directory(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let native = |path: &Path| path.to_string_lossy().replace('/', "\\");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(native(link))
+            .arg(native(target))
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+    }
+}
+
+fn unlink_directory(link: &Path) {
+    #[cfg(unix)]
+    fs::remove_file(link).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(link).unwrap();
+}
+
+/// A two-update L3 store with update 0 published and batch 1 interrupted,
+/// and a proof for batch 1.
+fn interrupted_store(scratch: &Scratch, name: &str) -> (PathBuf, ResumeAuthorization) {
+    let root = scratch.join(name);
+    drop(publish(l3(&root, 2), &natural(), 1));
+    interrupt(&root, 1);
+    let mut records = Records::new(&scratch.join(&format!("{name}-records")));
+    let seq = records.append(1);
+    (root, records.proof(seq))
+}
+
+/// Round 3 finding 1: a destination's occupancy comes from link metadata, so
+/// a dangling link at a league mirror's name is occupied, not absent; and a
+/// publication parent that is a link fails the publisher's own parent check.
+/// Both refuse in the plan, before the receipt, and the same entry resumes
+/// once the link is gone.
+#[test]
+fn an_occupied_or_linked_destination_is_refused_before_the_receipt() {
+    let scratch = Scratch::new("occupancy");
+    // A dangling link at the mirror's name.
+    let (root, proof) = interrupted_store(&scratch, "dangling");
+    let (mirror, bytes) = stage_league_snapshot(&root, 0);
+    let gone = scratch.join("gone");
+    fs::create_dir(&gone).unwrap();
+    link_directory(&mirror, &gone);
+    fs::remove_dir(&gone).unwrap();
+    refused(&root, with_proof(l3(&root, 2), &proof));
+    assert!(root.join("pending/update-0001/partial").is_dir());
+    assert!(!root.join("resumes").exists());
+    unlink_directory(&mirror);
+    drop(
+        TrainingDriver::open(with_proof(l3(&root, 2), &proof), rows(), 1234)
+            .expect("the same entry resumes once the link is removed"),
+    );
+    assert_eq!(fs::read(&mirror).unwrap(), bytes);
+
+    // league/ itself is a link to a real directory.
+    let (root, proof) = interrupted_store(&scratch, "linked-parent");
+    stage_league_snapshot(&root, 0);
+    let league = root.join("league");
+    let real = root.join("league-real");
+    fs::rename(&league, &real).unwrap();
+    link_directory(&league, &real);
+    refused(&root, with_proof(l3(&root, 2), &proof));
+    assert!(root.join("pending/update-0001/partial").is_dir());
+    assert!(!root.join("resumes").exists());
+    unlink_directory(&league);
+    fs::rename(&real, &league).unwrap();
+    drop(
+        TrainingDriver::open(with_proof(l3(&root, 2), &proof), rows(), 1234)
+            .expect("the same entry resumes once league/ is a directory again"),
+    );
 }

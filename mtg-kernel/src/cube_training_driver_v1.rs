@@ -2286,6 +2286,40 @@ enum RecoveryStep {
     Verify { path: PathBuf, digest: String },
 }
 
+/// What an immutable destination holds, as the plan sees it.
+enum Destination {
+    /// The name is free: the publisher will create it.
+    Free,
+    /// The name already holds exactly these bytes: nothing to write.
+    Equal,
+    /// The name holds other bytes: publication would refuse.
+    Differs,
+}
+
+/// #1161 round 3 finding 1: the publisher's parent requirements, checked
+/// before anything is written. The publisher creates the missing directories
+/// as plain directories and then captures the parent, which refuses a link or
+/// reparse point anywhere in its chain; so the nearest existing ancestor of
+/// `path` must pass that same capture.
+fn check_publication_parent(path: &Path) -> Result<(), TrainingDriverError> {
+    let mut ancestor = path
+        .parent()
+        .ok_or_else(|| invalid("published file has no parent"))?;
+    loop {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ancestor = ancestor
+                    .parent()
+                    .ok_or_else(|| invalid("published file has no existing ancestor"))?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    capture_existing_publication_parent_v1(ancestor).map_err(io_error)?;
+    Ok(())
+}
+
 /// #1161 round 2, findings 1 and 2: the store as open will leave it, planned
 /// read-only before open's first write, on every entry point.
 ///
@@ -2363,16 +2397,48 @@ impl PlannedStore {
         }
     }
 
-    /// `publish_bytes`, planned: an absent file is planned; an equal one needs
+    /// #1161 round 3 finding 1: an immutable destination as the publisher will
+    /// meet it. The name is occupied when the plan has planned it or any
+    /// directory entry holds it, by link metadata, so a dangling link is
+    /// occupied, never absent; an occupied name is compared by its bytes, read
+    /// through any link, and a dangling link refuses here. A free name's
+    /// parent must pass the publisher's own parent checks.
+    fn immutable(&self, path: &Path, bytes: &[u8]) -> Result<Destination, TrainingDriverError> {
+        if let Some(planned) = self.planned.get(path) {
+            return Ok(if planned.as_slice() == bytes {
+                Destination::Equal
+            } else {
+                Destination::Differs
+            });
+        }
+        let real = self.resolve(path);
+        match fs::symlink_metadata(&real) {
+            Ok(_) => match fs::read(&real) {
+                Ok(existing) if existing == bytes => Ok(Destination::Equal),
+                Ok(_) => Ok(Destination::Differs),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(invalid(
+                    format!("a link that does not resolve occupies {}", path.display()),
+                )),
+                Err(error) => Err(error.into()),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                check_publication_parent(&real)?;
+                Ok(Destination::Free)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// `publish_bytes`, planned: a free name is planned; an equal one needs
     /// nothing; a different one is refused exactly as `publish_bytes` refuses.
     fn publish(&mut self, path: PathBuf, bytes: Vec<u8>) -> Result<(), TrainingDriverError> {
-        match self.read(&path)? {
-            Some(existing) if existing == bytes => Ok(()),
-            Some(_) => Err(invalid(format!(
+        match self.immutable(&path, &bytes)? {
+            Destination::Equal => Ok(()),
+            Destination::Differs => Err(invalid(format!(
                 "immutable file differs: {}",
                 path.display()
             ))),
-            None => {
+            Destination::Free => {
                 self.planned.insert(path.clone(), bytes.clone());
                 self.writes.push((path, bytes, false));
                 Ok(())
@@ -2493,14 +2559,14 @@ impl PlannedStore {
         let source = self.resolve(directory);
         // The league mirror is immutable: absent, or exactly the staged snapshot.
         if let Some((destination, bytes)) = staged_league_snapshot(&root, &source)? {
-            match self.read(&destination)? {
-                Some(existing) if existing == bytes => {}
-                Some(_) => {
+            match self.immutable(&destination, &bytes)? {
+                Destination::Equal => {}
+                Destination::Differs => {
                     return Err(damaged(
                         "a league mirror differs from its committed snapshot",
                     ));
                 }
-                None => {
+                Destination::Free => {
                     self.planned.insert(destination.clone(), bytes.clone());
                     self.recovery.push(RecoveryStep::Write {
                         path: destination,
