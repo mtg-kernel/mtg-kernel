@@ -6425,13 +6425,37 @@ fn validate_placed_storm_binding(
     else {
         return Ok(());
     };
+    // One exception to "below it": a trigger whose resolution suspends (its
+    // copy waits for new targets) goes back on top of the stack
+    // (`resolution_cast_v1::restore_index`), above the copies of its cast it
+    // has already made. Those copies place nothing before the trigger.
+    let resolving =
+        state.engine.pending_effect.as_ref().is_some_and(|pending| {
+            pending.resolving_item.v4.stack_item_id == item.v4.stack_item_id
+        });
+    let copies_its_cast = |row: &StackItem| {
+        resolving
+            && row.is_copy
+            && state
+                .objects
+                .try_get(row.source)
+                .and_then(|copy| copy.spell_copy_origin)
+                .is_some_and(|origin| {
+                    !origin.parent_was_copy
+                        && origin.parent == binding.source_contract.source
+                        && origin.parent_stack_zone_change_count
+                            == binding.source_contract.zone_change_count
+                })
+    };
     let recorded = recorded_spell_row_positions_v1(state);
     for (index, other) in state.stack.iter().enumerate() {
         let Some(recorded_at) = recorded(other) else {
             continue;
         };
         if (index > row && recorded_at < marker)
-            || (index < row && next_receipt_at.is_some_and(|next| recorded_at >= next))
+            || (index < row
+                && !copies_its_cast(other)
+                && next_receipt_at.is_some_and(|next| recorded_at >= next))
         {
             return Err(STORM_TRIGGER_BINDING_MISMATCH);
         }
@@ -49210,6 +49234,115 @@ mod tests {
                 source: weather,
             },
         );
+    }
+
+    /// PR #1165's CI, mirrored from the integration test
+    /// `eternal_cube_c7a_v1::brain_freeze_recast_after_remand_or_reprieve_keeps_its_first_storm_trigger`.
+    /// Brain Freeze, cast after Lotus Petal, is returned by Remand or Reprieve
+    /// while its first Storm trigger waits, and cast again at P0. The second
+    /// cast and its copies resolve. Then the first trigger resolves: its copy
+    /// waits for new targets and the suspended trigger goes back on top of the
+    /// stack, above that copy, which the history records after the recast.
+    /// The copy does not place the trigger after the recast (#1151's order
+    /// check refused it). Live and restored, the first trigger keeps its
+    /// binding and its copy mills P1.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_trigger_resolving_above_its_own_copy_after_a_recast_keeps_its_binding() {
+        let island = card_id_by_name("Island").unwrap();
+        for (bounce, colors) in [
+            ("Remand", [ManaColor::U, ManaColor::U, ManaColor::U]),
+            ("Reprieve", [ManaColor::U, ManaColor::U, ManaColor::W]),
+        ] {
+            let mut state = GameState::new_from_libraries(
+                &[island; 40],
+                &[island; 40],
+                |id| card_def::CARD_DEFS[usize::from(id)].object_name.into(),
+                0x4355_4245_3761,
+            );
+            state.active_player = PlayerId::P0;
+            state.priority_player = PlayerId::P0;
+            state.step = Step::Main1;
+            // Answers every decision with its first legal choice, keeping
+            // copies' targets, until `stop`; a halt fails the test.
+            let drive = |state: &mut GameState, stop: &dyn Fn(&GameState) -> bool| {
+                for _ in 0..400 {
+                    let decision = advance_until_decision(state);
+                    if stop(state) {
+                        return;
+                    }
+                    let action = match decision {
+                        Decision::CastSpellOrPass { .. } => Action::Pass,
+                        Decision::OrderTriggers { pending, .. } => {
+                            Action::OrderTriggers((0..pending.len()).collect())
+                        }
+                        Decision::ChooseEffectTargets {
+                            can_finish: true, ..
+                        } => Action::FinishEffectSelection,
+                        Decision::ChooseEffectBoolean { .. } => Action::ChooseEffectBoolean(false),
+                        other => panic!(
+                            "{bounce}: {other:?}\nstack: {:#?}",
+                            state
+                                .stack
+                                .iter()
+                                .map(|row| (row.kind, row.source, row.v4.stack_item_id))
+                                .collect::<Vec<_>>()
+                        ),
+                    };
+                    issue_and_step_for_test(state, action).unwrap();
+                }
+                panic!("{bounce}: the game did not reach its stop");
+            };
+            let cast = |state: &mut GameState, spell: ObjectId, target: Option<Target>| {
+                assert!(matches!(
+                    advance_until_decision(state),
+                    Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&spell)
+                ));
+                issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
+                if let Some(target) = target {
+                    assert!(matches!(
+                        advance_until_decision(state),
+                        Decision::ChooseTargets { .. }
+                    ));
+                    issue_and_step_for_test(state, Action::ChooseTarget(target)).unwrap();
+                }
+            };
+            let petal = put_in_hand(&mut state, PlayerId::P0, "Lotus Petal");
+            cast(&mut state, petal, None);
+            drive(&mut state, &|state: &GameState| state.stack.is_empty());
+            let freeze = put_in_hand(&mut state, PlayerId::P0, "Brain Freeze");
+            let counter = put_in_hand(&mut state, PlayerId::P0, bounce);
+            fence_pool(&mut state, PlayerId::P0, &colors, 3);
+            cast(&mut state, freeze, Some(Target::Player(PlayerId::P1)));
+            cast(&mut state, counter, Some(Target::Object(freeze)));
+            drive(&mut state, &|state: &GameState| {
+                state.objects.get(counter).zone == Zone::Graveyard
+            });
+            assert_eq!(state.objects.get(freeze).zone, Zone::Hand, "{bounce}");
+            assert_eq!(
+                state.stack.len(),
+                1,
+                "{bounce}: the first Storm trigger waits"
+            );
+            let own_before = state.players[0].library.len();
+            let other_before = state.players[1].library.len();
+            cast(&mut state, freeze, Some(Target::Player(PlayerId::P0)));
+            drive(&mut state, &|state: &GameState| {
+                state.objects.get(freeze).zone == Zone::Graveyard && state.stack.len() == 1
+            });
+            // The second cast and its three copies milled P0.
+            assert_eq!(state.players[0].library.len(), own_before - 12, "{bounce}");
+            for mut branch in [state.clone(), serde_round_trip(&state)] {
+                drive(&mut branch, &|state: &GameState| {
+                    state.stack.is_empty() && state.engine.pending_effect.is_none()
+                });
+                assert_eq!(
+                    branch.players[1].library.len(),
+                    other_before - 3,
+                    "{bounce}"
+                );
+            }
+        }
     }
 
     #[test]
