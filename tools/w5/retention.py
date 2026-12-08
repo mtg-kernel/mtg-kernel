@@ -1516,10 +1516,13 @@ def select(chain, records, r_usec, weights=None):
         rec = by_boundary.get(b)
         if not (rec and state_present(rec['checkpoint'], rec.get('state'))):
             continue
-        # Under collection_policy_lag_v1 a replay from b also plays on b - 1, which must be on disk too.
-        if any(by_boundary.get(p) is None or not state_present(by_boundary[p]['checkpoint'],
-                                                               by_boundary[p].get('state'))
-               for p in behaviour_predecessors(records, {b}, by_boundary)):
+        # Under collection_policy_lag_v1 a replay from b also plays on b - 1 (lag_carry checks its pin): a lag start
+        # needs both states intact against their pins, else the search goes on to an earlier start (or the parent).
+        predecessors = behaviour_predecessors(records, {b}, by_boundary)
+        if predecessors and not (state_intact(rec['checkpoint'], rec.get('state')) and all(
+                by_boundary.get(p) is not None and state_intact(by_boundary[p]['checkpoint'],
+                                                                by_boundary[p].get('state'))
+                for p in predecessors)):
             continue
         start = {'boundary': b, 'checkpoint': rec['checkpoint']}
         break

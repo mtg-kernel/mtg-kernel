@@ -2793,7 +2793,8 @@ def persist(arm, native, cdir):
     the segment's path. Returns the bytes copied. Durability order: every copied file and directory entry, then the
     marker (written and fsynced), then the swap. By default each copied file and each directory is fsynced; with the
     arm's `persist_sync: "syncfs"` one syncfs(2) of the root's filesystem replaces those fsyncs, after the last copy
-    and before the marker (Linux only)."""
+    and before the marker, on a descriptor opened before the first staging write (Linux only). A failed syncfs
+    raises before the marker: the unmarked staging copy is discarded and the segment reruns (scratch_settle)."""
     syncfs = arm.get('persist_sync') == 'syncfs'
     native = Path(native)
     require(mounted(native), f'{native} is not a mounted scratch segment')
@@ -2806,39 +2807,46 @@ def persist(arm, native, cdir):
         monitor.record_all(target, monitor.opening_log_path(target))
     reap(native)
     tmp = Path(cdir) / f'.{native.name}.persist'
-    shutil.rmtree(tmp, ignore_errors=True)
-    copied, files = 0, []
-    for f in sorted(target.rglob('*')):
-        if not f.is_file() or f.is_symlink():
-            continue
-        rel = f.relative_to(target)
-        if scratch_bulk(f) and f not in keep:
-            continue
-        if rel.parts[:1] == ('iterations',) and len(rel.parts) > 1 and not (target / 'iterations' / rel.parts[1] /
-                                                                           'complete.json').exists():
-            continue  # an unfinished iteration (a wall cut): its records are not a boundary
-        dst = tmp / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if f.name in SCRATCH_GZIP:
-            dst = dst.with_name(dst.name + '.gz')
-            with open(f, 'rb') as src, gzip.open(dst, 'wb', compresslevel=1) as out:
-                shutil.copyfileobj(src, out)
+    # persist_sync syncfs: the descriptor on the chain directory (the durable filesystem) is opened before the first
+    # staging write and held through the copy, so a writeback error of any copied file reaches its syncfs.
+    sync_fd = syncfs_open(cdir) if syncfs else None
+    try:
+        shutil.rmtree(tmp, ignore_errors=True)
+        copied, files = 0, []
+        for f in sorted(target.rglob('*')):
+            if not f.is_file() or f.is_symlink():
+                continue
+            rel = f.relative_to(target)
+            if scratch_bulk(f) and f not in keep:
+                continue
+            if rel.parts[:1] == ('iterations',) and len(rel.parts) > 1 and not (
+                    target / 'iterations' / rel.parts[1] / 'complete.json').exists():
+                continue  # an unfinished iteration (a wall cut): its records are not a boundary
+            dst = tmp / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if f.name in SCRATCH_GZIP:
+                dst = dst.with_name(dst.name + '.gz')
+                with open(f, 'rb') as src, gzip.open(dst, 'wb', compresslevel=1) as out:
+                    shutil.copyfileobj(src, out)
+            else:
+                shutil.copy2(f, dst)
+            if not syncfs:
+                fsync_path(dst)
+            copied += dst.stat().st_size
+            files.append(dst.relative_to(tmp).as_posix())
+        for f, digest in keep.items():
+            dst = tmp / f.relative_to(target)
+            require(dst.exists() and sha(dst) == digest, f'{dst} is missing or differs from its pin')
+        tmp.mkdir(parents=True, exist_ok=True)
+        if syncfs:
+            syncfs_fd(sync_fd, cdir)  # every file and directory entry of the copy is durable before the marker
         else:
-            shutil.copy2(f, dst)
-        if not syncfs:
-            fsync_path(dst)
-        copied += dst.stat().st_size
-        files.append(dst.relative_to(tmp).as_posix())
-    for f, digest in keep.items():
-        dst = tmp / f.relative_to(target)
-        require(dst.exists() and sha(dst) == digest, f'{dst} is missing or differs from its pin')
-    tmp.mkdir(parents=True, exist_ok=True)
-    if syncfs:
-        syncfs_path(tmp)  # every file and directory entry of the copy is durable before the marker
-    else:
-        dirs = {tmp} | {q for q in tmp.rglob('*') if q.is_dir()}
-        for d in sorted(dirs, key=lambda q: -len(q.parts)):  # every directory entry is durable before the marker
-            fsync_path(d)
+            dirs = {tmp} | {q for q in tmp.rglob('*') if q.is_dir()}
+            for d in sorted(dirs, key=lambda q: -len(q.parts)):  # every directory entry is durable before the marker
+                fsync_path(d)
+    finally:
+        if sync_fd is not None:
+            os.close(sync_fd)
     marker = tmp / PERSIST_MARKER
     marker.write_text(json.dumps({'files': len(files), 'bytes': copied,
                                   'kept': {f.relative_to(target).as_posix(): d for f, d in keep.items()}}) + '\n')
@@ -2860,20 +2868,23 @@ def fsync_path(path):
         os.close(fd)
 
 
-def syncfs_path(path):
-    """syncfs(2) of the filesystem holding `path` (Linux, through libc): every dirty page and inode of that
-    filesystem is written, and a writeback error since the descriptor was opened fails the call."""
+def syncfs_open(path):
+    """A descriptor on `path` for `syncfs_fd` (Linux only). Linux reports a writeback error to a descriptor only if
+    the error happens after that descriptor was opened, so open it before the first write that syncfs must cover
+    and keep it open until the syncfs."""
+    require(sys.platform.startswith('linux'), 'persist_sync syncfs needs Linux')
+    return os.open(path, os.O_RDONLY)
+
+
+def syncfs_fd(fd, what):
+    """syncfs(2) through libc on `fd` (from `syncfs_open`): every dirty page and inode of its filesystem is written,
+    and a writeback error on that filesystem since the descriptor was opened fails the call (OSError)."""
     import ctypes
     import ctypes.util
-    require(sys.platform.startswith('linux'), 'persist_sync syncfs needs Linux')
     libc = ctypes.CDLL(ctypes.util.find_library('c') or 'libc.so.6', use_errno=True)
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        if libc.syncfs(fd) != 0:
-            err = ctypes.get_errno()
-            raise OSError(err, os.strerror(err), str(path))
-    finally:
-        os.close(fd)
+    if libc.syncfs(fd) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(what))
 
 
 def compress_config(config_path):
@@ -3865,10 +3876,12 @@ def select_endpoint(plan, plan_path, info, boundary, budget):
         write_once(sel_path, {'boundary': boundary, 'kind': kind, 'spec': spec})
         return read(sel_path)
     rdir = cdir / 'replay' / f'b{boundary:09d}'
-    if not (rdir / 'spec.json').exists():
+    if not ((rdir / 'spec.json').exists() and (rdir / 'config.json').exists()):
+        # The config first (it may refuse, e.g. a lag carry that fails its pin), spec.json last: a spec.json is
+        # written only beside its config, so a refused pass leaves nothing that makes the next pass skip this step.
+        config = retention.replay_config(retention.load_chain(info['path']), spec, rdir / 'native')
+        write(rdir / 'config.json', config)
         write(rdir / 'spec.json', spec)
-        write(rdir / 'config.json', retention.replay_config(retention.load_chain(info['path']), spec,
-                                                            rdir / 'native'))
     spec = read(rdir / 'spec.json')
     if not (rdir / 'RECEIPT.json').exists():
         if not (rdir / 'EXIT.json').exists():

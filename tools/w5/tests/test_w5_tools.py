@@ -77,6 +77,7 @@ def make_chain(tmp, arm, segments, per_segment, ledger_step=1000, t0=1.0e9, dt=6
             del cfg['ex1']
         if lag:
             cfg['collection_policy_lag_v1'] = 1
+            cfg['opponents'] = []  # as a real config has, so a lag replay may cross segments
         cfg_path = tmp / f'{arm}-seg{s:03d}.json'
         cfg_path.write_text(json.dumps(cfg))
         for i in range(per_segment):
@@ -368,6 +369,30 @@ class RetentionTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 retention.prune_manifest(chain, records, 66, {k: v for k, v in receipt.items()
                                                               if k != 'endpoint_input_checkpoint'})
+
+            # Review: a lag start needs itself and its predecessor intact against their pins, not only present. With
+            # 64 or 63 corrupt in place, 64 is no start and the search goes on (here to the parent), and the
+            # earlier start gives a usable config (lag_carry would refuse the corrupt 63).
+            for corrupt in (64, 63):
+                path = Path(by_boundary[corrupt]['checkpoint']['path'])
+                good = path.read_bytes()
+                path.write_bytes(b'corrupt in place')
+                try:
+                    self.assertTrue(path.exists())
+                    spec = retention.select(chain, records, r_usec=65_000)
+                    self.assertEqual((spec['replay']['from']['boundary'], spec['replay']['updates']), (0, 65))
+                    cfg = retention.replay_config(retention.load_chain(chain_path), spec,
+                                                  Path(tmp) / f'r65-{corrupt}')
+                    self.assertNotIn('collection_policy_lag_carry_v1', cfg)
+                    self.assertEqual(len(cfg['iterations']), 65)
+                    self.assertEqual(cfg['initial_source'],  # the chain's own start: segment 0's source
+                                     retention.read_config(chain['segments'][0]['config'])['initial_source'])
+                    if corrupt == 63:
+                        with self.assertRaises(SystemExit):
+                            retention.lag_carry(chain, 64)
+                finally:
+                    path.write_bytes(good)
+            self.assertEqual(retention.select(chain, records, r_usec=65_000)['replay']['from']['boundary'], 64)
 
             # Without the lag: no predecessor is required, named or kept.
             plain = make_chain(Path(tmp) / 'plain', 'X', segments=4, per_segment=64, complete_last=False)

@@ -154,6 +154,52 @@ class LagIndexCache(unittest.TestCase):
             chains.check_repin_request(req, 'c1', man)
 
 
+class ReplayConfigOrder(unittest.TestCase):
+    """Review: supervise's endpoint replay writes spec.json only beside its config. A config that is refused (for
+    example a lag carry that fails its pin) leaves neither file, so the next pass derives both again."""
+
+    def test_a_refused_config_leaves_no_spec_and_the_next_pass_makes_both(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / 'chains' / 'x1'
+            cdir.mkdir(parents=True)
+            info = {'path': cdir / 'chain.json', 'chain': {'chain': 'x1'}, 'records': [], 'name': 'x1'}
+            spec = {'endpoint_boundary': 65, 'replay': {'from': {'boundary': 64}, 'updates': 1, 'expected': []}}
+            rdir = cdir / 'replay' / 'b000000065'
+            configs = [SystemExit('stop: the lag carry of a run from boundary 64 differs from its pin'),
+                       {'iterations': [1]}]
+
+            def replay_config(chain, s, out):
+                result = configs.pop(0)
+                if isinstance(result, BaseException):
+                    raise result
+                return result
+            plan = {'chains': {'x1': {'arm': 'X8'}}}
+            with mock.patch.object(retention, 'select', return_value=spec), \
+                    mock.patch.object(retention, 'snapshots', return_value={}), \
+                    mock.patch.object(retention, 'load_chain', return_value={}), \
+                    mock.patch.object(retention, 'replay_config', side_effect=replay_config), \
+                    mock.patch.object(chains, 'ledger_at', return_value=1), \
+                    mock.patch.object(chains, 'launch_replay', return_value='launched') as launch:
+                with self.assertRaises(SystemExit):
+                    chains.select_endpoint(plan, 'p', info, 65, {})
+                self.assertFalse((rdir / 'spec.json').exists())
+                self.assertFalse((rdir / 'config.json').exists())
+                launch.assert_not_called()
+                self.assertEqual(chains.select_endpoint(plan, 'p', info, 65, {}), 'pending (launched)')
+            self.assertEqual(json.loads((rdir / 'config.json').read_text()), {'iterations': [1]})
+            self.assertEqual(json.loads((rdir / 'spec.json').read_text()), spec)
+            # A spec.json left alone (by an earlier tree, which wrote it first) is not taken as done either.
+            (rdir / 'config.json').unlink()
+            with mock.patch.object(retention, 'select', return_value=spec), \
+                    mock.patch.object(retention, 'snapshots', return_value={}), \
+                    mock.patch.object(retention, 'load_chain', return_value={}), \
+                    mock.patch.object(retention, 'replay_config', return_value={'iterations': [2]}), \
+                    mock.patch.object(chains, 'ledger_at', return_value=1), \
+                    mock.patch.object(chains, 'launch_replay', return_value='launched'):
+                chains.select_endpoint(plan, 'p', info, 65, {})
+            self.assertEqual(json.loads((rdir / 'config.json').read_text()), {'iterations': [2]})
+
+
 @unittest.skipUnless(sys.platform.startswith('linux'), 'scratch segments are Linux only (rename onto an empty directory)')
 class LagScratch(test_w5_scratch_short.ShortScratchSegments):
     """test_w5_scratch_short's harness on a lag base: the scratch chain persists each segment's two newest states,

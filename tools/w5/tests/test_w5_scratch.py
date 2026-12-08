@@ -1,5 +1,6 @@
 """Scratch segments (chains.py): reaping, persisting and resetting, with the bind mount simulated; and the counting
 fixture of scratch_bench.py (mtg-kernel#601)."""
+import errno
 import gzip
 import hashlib
 import json
@@ -303,10 +304,13 @@ class PersistSync(unittest.TestCase):
         self.base = Path(self.tmp.name)
         self.mounts = set()
         self.events = []  # (twin, call, path relative to the twin's directory)
+        self.opened, self.synced, self.at_open, self.sync_error = [], [], None, None
+        self.real_open, self.real_sync = chains.syncfs_open, chains.syncfs_fd
         patches = [mock.patch.object(chains, 'mounted', lambda p: Path(p) in self.mounts),
                    mock.patch.object(chains, 'unmount', self.fake_unmount),
                    mock.patch.object(chains, 'fsync_path', self.recorder('fsync', chains.fsync_path)),
-                   mock.patch.object(chains, 'syncfs_path', self.recorder('syncfs', chains.syncfs_path))]
+                   mock.patch.object(chains, 'syncfs_open', self.opener),
+                   mock.patch.object(chains, 'syncfs_fd', self.syncer)]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -320,14 +324,34 @@ class PersistSync(unittest.TestCase):
             rel = Path(path).relative_to(self.base)
             kind = 'dir' if Path(path).is_dir() else 'file'
             self.events.append((rel.parts[0], call, kind, Path(*rel.parts[1:]).as_posix()))
-            if call == 'syncfs':
-                self.at_syncfs = self.tree(Path(path), gz_raw=True)
             return real(path)
         return record
+
+    def opener(self, path):
+        """chains.syncfs_open, recorded: what the staging directory held when the descriptor was opened."""
+        rel = Path(path).relative_to(self.base)
+        self.events.append((rel.parts[0], 'syncfs-open', 'dir', Path(*rel.parts[1:]).as_posix()))
+        staging = Path(path) / '.seg-00000.persist'
+        self.at_open = sorted(p.relative_to(staging).as_posix() for p in staging.rglob('*')) \
+            if staging.exists() else None
+        self.opened.append(self.real_open(path))
+        return self.opened[-1]
+
+    def syncer(self, fd, what):
+        """chains.syncfs_fd, recorded: the descriptor it syncs and the staging copy at that moment."""
+        rel = Path(what).relative_to(self.base)
+        self.events.append((rel.parts[0], 'syncfs', 'dir', Path(*rel.parts[1:]).as_posix()))
+        self.synced.append(fd)
+        os.fstat(fd)  # still open
+        self.at_syncfs = self.tree(Path(what) / '.seg-00000.persist', gz_raw=True)
+        if self.sync_error is not None:
+            raise self.sync_error
+        return self.real_sync(fd, what)
 
     def twin(self, name, s_state=False, lag=False, cut=True):
         cdir = self.base / name / 'root' / 'chains' / 'c1'
         native = cdir / 'seg-00000'
+        write(cdir / '.seg-00000.persist' / 'stale.json', b'{}')  # a staging copy cut before its marker
         arm = {'scratch_root': (self.base / name / 'shm').as_posix()}
         target = chains.scratch_dir(arm, cdir, native)
         for i in range(4):
@@ -401,22 +425,55 @@ class PersistSync(unittest.TestCase):
                 fs = self.persisted(case, chains.persist, {'persist_sync': 'syncfs'}, **kwargs)
                 self.assertEqual(fs[0], ref[0])
                 tmp = 'root/chains/c1/.seg-00000.persist'
-                # One syncfs, then the marker and its directory entry, then the swap's parent: nothing else.
-                self.assertEqual(fs[1], [('syncfs', tmp), ('fsync', f'{tmp}/{chains.PERSIST_MARKER}'),
-                                         ('fsync', tmp), ('fsync', 'root/chains/c1')])
+                # A descriptor on the chain directory first, one syncfs on it, then the marker and its directory
+                # entry, then the swap's parent: nothing else.
+                self.assertEqual(fs[1], [('syncfs-open', 'root/chains/c1'), ('syncfs', 'root/chains/c1'),
+                                         ('fsync', f'{tmp}/{chains.PERSIST_MARKER}'), ('fsync', tmp),
+                                         ('fsync', 'root/chains/c1')])
                 # The reference fsyncs the same marker, directory entry and parent last, after its data fsyncs.
-                self.assertEqual(ref[1][-3:], fs[1][1:])
+                self.assertEqual(ref[1][-3:], fs[1][2:])
                 self.assertGreater(len(ref[1]), 3)
                 # At the syncfs every copied file is in place with its final bytes, and the marker is not.
                 self.assertEqual(fs[4], {k: v for k, v in fs[5].items() if k != chains.PERSIST_MARKER})
                 self.assertNotIn(chains.PERSIST_MARKER, fs[4])
                 self.assertEqual(fs[2:4], ref[2:4])  # the same tree and marker
 
-    def test_syncfs_path_calls_libc(self):
+    def test_the_syncfs_descriptor_is_opened_before_the_first_staging_write(self):
+        """Linux reports a writeback error only to descriptors opened before it: the descriptor syncfs uses is
+        opened before persist touches the staging directory (the stale copy is still there, nothing copied yet),
+        stays open through the copy, is the one synced, and is closed afterwards."""
+        self.persisted('order', chains.persist, {'persist_sync': 'syncfs'})
+        self.assertEqual(self.at_open, ['stale.json'])  # before the stale copy's removal and the first copy
+        self.assertEqual(len(self.opened), 1)
+        self.assertEqual(self.synced, self.opened)
+        self.assertIn('iterations/000003/complete.json', self.at_syncfs)  # the copy was complete at the syncfs
+        self.assertNotIn('stale.json', self.at_syncfs)
+
+    def test_a_failed_syncfs_writes_no_marker_and_keeps_the_scratch_segment(self):
+        self.sync_error = OSError(errno.EIO, 'injected writeback error')
+        arm, native, cdir = self.twin('eio')
+        target = chains.scratch_dir(arm, cdir, native)
+        with mock.patch.object(os, 'close', wraps=os.close) as close:
+            with self.assertRaises(OSError) as raised:
+                chains.persist(dict(arm, persist_sync='syncfs'), native, cdir)
+        self.assertEqual(raised.exception.errno, errno.EIO)
+        self.assertIn(mock.call(self.opened[0]), close.call_args_list)  # closed on the error path too
+        staging = cdir / '.seg-00000.persist'
+        self.assertFalse((staging / chains.PERSIST_MARKER).exists())  # scratch_settle discards an unmarked copy
+        self.assertIn(native, self.mounts)  # not unmounted, not swapped
+        self.assertFalse(any(native.iterdir()))
+        self.assertTrue((target / 'iterations' / '000003' / 'complete.json').exists())  # the scratch segment stays
+        self.assertNotIn('fsync', [call for _, call, _, _ in self.events])  # no marker fsync, no swap
+
+    def test_syncfs_calls_libc(self):
         (self.base / 'fs').mkdir()
-        chains.syncfs_path(self.base / 'fs')  # the real call (the recorder passes it through)
+        fd = self.real_open(self.base / 'fs')
+        try:
+            self.real_sync(fd, self.base / 'fs')  # the real call
+        finally:
+            os.close(fd)
         with self.assertRaises(FileNotFoundError):
-            chains.syncfs_path(self.base / 'fs' / 'absent')
+            self.real_open(self.base / 'fs' / 'absent')
 
 
 class ReaperCursor(unittest.TestCase):
