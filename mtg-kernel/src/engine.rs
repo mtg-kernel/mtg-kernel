@@ -6449,25 +6449,28 @@ fn validate_placed_storm_binding(
     }
 }
 
-/// A placed Storm trigger's own stack identity: allocated (nonzero and
-/// issued), distinct from its producer's, held by exactly one live stack
-/// row, and named by no cast receipt, no copy creation and no other cast's
-/// Storm batch record.
+/// A placed Storm trigger's own stack identity: nonzero, distinct from its
+/// producer's, held by exactly one live stack row and issued, and named by
+/// no cast receipt, no copy creation and no other cast's Storm batch
+/// record. A trigger about to be placed is checked as the prospective row
+/// it will become (`validate_pending_trigger_for_stack`): no live row holds
+/// it yet, and its identity is the next one the allocator issues.
 fn validate_storm_trigger_identity_v1(
     state: &GameState,
     id: StackItemId,
     binding: StormCopyBindingV1,
 ) -> Result<(), &'static str> {
-    if id == StackItemId::default()
-        || id.0 > state.engine.next_stack_item_id
-        || id == binding.producing_stack_item
-        || state
-            .stack
-            .iter()
-            .filter(|row| row.v4.stack_item_id == id)
-            .count()
-            != 1
-    {
+    let rows = state
+        .stack
+        .iter()
+        .filter(|row| row.v4.stack_item_id == id)
+        .count();
+    let issued = match rows {
+        1 => id.0 <= state.engine.next_stack_item_id,
+        0 => state.engine.next_stack_item_id.checked_add(1) == Some(id.0),
+        _ => false,
+    };
+    if id == StackItemId::default() || id == binding.producing_stack_item || !issued {
         return Err(STORM_TRIGGER_BINDING_MISMATCH);
     }
     let named_elsewhere = state
