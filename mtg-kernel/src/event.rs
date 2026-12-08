@@ -2397,10 +2397,20 @@ pub enum CommittedEvent {
     /// after the copies' `SpellCopyCreatedV1` records, so restore can tell
     /// the batch a resolving trigger made and refuse a second trigger for a
     /// cast whose batch was already made (#1151, review of PR #1165).
+    /// Bookkeeping: appended without a step charge.
     StormCopiesCreatedV1 {
         trigger: StackItemId,
         cast: u32,
         copies: Vec<StackItemId>,
+    },
+    /// A Storm trigger was put on the stack (702.40a): its stack identity and
+    /// the `SpellCast` marker of the cast it is bound to. Written once, when
+    /// the trigger is placed, so restore can tell which trigger each cast's
+    /// Storm trigger is, whatever its number after a rebuild (#1151, review
+    /// of PR #1165 round 2). Bookkeeping: appended without a step charge.
+    StormTriggerPlacedV1 {
+        trigger: StackItemId,
+        cast: u32,
     },
 }
 
