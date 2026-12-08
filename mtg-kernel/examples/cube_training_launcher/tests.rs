@@ -1970,6 +1970,10 @@ fn m5_signature_fragments_and_pending_lines_never_authorize() {
     );
 }
 
+/// The host-change refusal's advice after its authorized host (PR4: ruling 3,
+/// refinements 1 to 3), spelled out here so a wording change fails the tests.
+const HOST_CHANGE: &str = "another host takes over only under a lead-signed resume host sidecar whose note binds it as the destination";
+
 #[test]
 fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
     let root = Scratch::new();
@@ -2034,8 +2038,9 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
         );
     }
 
-    // Refinement 3: PR2 refuses any host change. A resume entry carries no host
-    // text; its signed sidecar carries the evidence and names the recorded host.
+    // Refinement 3 (PR4): another host takes over only under a lead-signed host
+    // sidecar. A resume entry carries no host text; its signed sidecar carries
+    // the evidence and names the authorized host.
     let mut manifest = m5_manifest(&spec, json!({}), &state);
     append_entry(
         &mut manifest,
@@ -2149,7 +2154,7 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
     .to_string();
     // Round 16 finding 1: a lineage committed to another host is a host
     // change, refused as such (never "clear and rerun" on this machine).
-    assert!(error.contains("refuses any host change"), "{error}");
+    assert!(error.contains(HOST_CHANGE), "{error}");
     assert!(!error.contains("clear"), "{error}");
     assert!(!elsewhere.join("b1").exists());
 }
@@ -2342,7 +2347,7 @@ fn m5_interrupted_first_preparation_retries_on_any_host() {
         "another-host"
     );
     let error = m5_launch(&args, &spec).unwrap_err().to_string();
-    assert!(error.contains("refuses any host change"), "{error}");
+    assert!(error.contains(HOST_CHANGE), "{error}");
     assert!(!other.0.join("b1").exists());
 }
 
@@ -3010,10 +3015,7 @@ fn m5_first_preparation_states_follow_the_table() {
             );
             let advice = error.to_string();
             if expected == AuthorizedElsewhere {
-                assert!(
-                    advice.contains("refuses any host change"),
-                    "{step}: {advice}"
-                );
+                assert!(advice.contains(HOST_CHANGE), "{step}: {advice}");
                 assert!(!advice.contains("clear"), "{step}: {advice}");
             } else {
                 assert!(
@@ -3562,9 +3564,7 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
     let restore = |run: &str| {
         format!("have the lead restore or fix the named input or tool, then rerun {run}; nothing is cleared")
     };
-    let change = |host: &str| {
-        format!("the lineage's authorized host is {host}; PR2 refuses any host change")
-    };
+    let change = |host: &str| format!("the lineage's authorized host is {host}; {HOST_CHANGE}");
     let resolve = |run: &str| {
         format!("have the lead resolve the store error, then rerun {run}; nothing is cleared")
     };
