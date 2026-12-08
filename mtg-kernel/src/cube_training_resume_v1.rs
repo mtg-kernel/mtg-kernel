@@ -418,15 +418,21 @@ fn receipt_seq(name: &str) -> Option<u64> {
 /// them. Only the publisher's staging debris for a receipt name is skipped;
 /// any other entry is damage, and so is a receipt that does not parse or
 /// names another entry.
+///
+/// #1161 round 4 item 5: the entries are validated in sorted name order, so
+/// the first error is the same whatever order the filesystem lists them in.
 fn durable_receipts(root: &Path) -> Result<Vec<ResumeReceipt>, TrainingDriverError> {
     let directory = root.join("resumes");
     if !store_directory(&directory)? {
         return Ok(Vec::new());
     }
+    let mut names = fs::read_dir(&directory)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort();
     let mut receipts = Vec::new();
-    for entry in fs::read_dir(&directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
+    for name in names {
+        let path = directory.join(&name);
         let name = name.to_string_lossy();
         if published_stage_target(&name)
             .and_then(receipt_seq)
@@ -436,7 +442,7 @@ fn durable_receipts(root: &Path) -> Result<Vec<ResumeReceipt>, TrainingDriverErr
         }
         let seq = receipt_seq(&name)
             .ok_or_else(|| damaged(format!("resumes/ holds an unexpected entry: {name}")))?;
-        let receipt: ResumeReceipt = read_json(&entry.path())?;
+        let receipt: ResumeReceipt = read_json(&path)?;
         if receipt.entry_seq != seq {
             return Err(damaged("a resume receipt names another entry"));
         }

@@ -1500,3 +1500,26 @@ fn a_stopped_run_refuses_on_its_stop_before_the_plan_comparison() {
         }
     }
 }
+
+// ---- Round 4 (review of ddf84df52) ----
+
+/// Round 4 item 5: durable receipts are validated in sorted name order, so
+/// the first error is the same on every filesystem. `_stray` sorts before
+/// `a-stray` by name; NTFS lists `a-stray` first (it orders names by their
+/// upper case, and `A` sorts before `_`), and so does a directory listed in
+/// creation order.
+#[test]
+fn receipts_are_validated_in_sorted_name_order() {
+    let scratch = Scratch::new("receipt-order");
+    let root = scratch.join("b1");
+    let d8 = |root: &Path| config(root, 1, HostLossPolicy::AbandonTouchedBatch);
+    drop(publish(d8(&root), &natural(), 1));
+    fs::create_dir(root.join("resumes")).unwrap();
+    for name in ["a-stray", "_stray"] {
+        fs::write(root.join("resumes").join(name), b"{}").unwrap();
+    }
+    assert_eq!(
+        refused(&root, d8(&root)),
+        damaged("resumes/ holds an unexpected entry: _stray")
+    );
+}
