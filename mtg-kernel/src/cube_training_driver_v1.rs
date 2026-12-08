@@ -43,7 +43,9 @@ use crate::cube_seat_v1::{
     M4_INTERFACES_VERSION_V3,
 };
 use crate::cube_worker_liveness_v1::LIVENESS;
-use crate::durable_publication_v1::{capture_existing_publication_parent_v1, publish_new_bytes_v1};
+use crate::durable_publication_v1::{
+    capture_existing_publication_parent_v1, publish_new_bytes_v1, DurablePublicationErrorKindV1,
+};
 use crate::state::SplitMix64;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -1388,6 +1390,27 @@ fn publish_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), TrainingD
     publish_fresh_bytes(root, path, bytes)
 }
 
+/// #1161 round 5 item 4: a fresh staging name in `parent`, `name(seq)` for
+/// the next sequence number whose name no directory entry holds (by link
+/// metadata). Staging debris left by an earlier process under a reused
+/// process id is skipped, never fatal.
+fn fresh_stage_name(
+    parent: &Path,
+    name: impl Fn(u64) -> String,
+) -> Result<String, TrainingDriverError> {
+    loop {
+        let stage = name(TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed));
+        match fs::symlink_metadata(parent.join(&stage)) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(stage),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Publishes `bytes` at the free name `path`. It stages them in the same
+/// directory under a fresh `.<name>.tmp-<pid>-<seq>`, created new; a name
+/// taken in between is skipped for the next one (#1161 round 5 item 4).
 fn publish_fresh_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
     let parent = path
         .parent()
@@ -1398,26 +1421,43 @@ fn publish_fresh_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), Tra
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid published file name"))?;
-    let stage = format!(
-        ".{name}.tmp-{}-{}",
-        std::process::id(),
-        TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    publish_new_bytes_v1(&captured, stage, name, bytes).map_err(io_error)?;
-    Ok(())
+    let pid = std::process::id();
+    loop {
+        let stage = fresh_stage_name(parent, |seq| format!(".{name}.tmp-{pid}-{seq}"))?;
+        match publish_new_bytes_v1(&captured, stage, name, bytes) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == DurablePublicationErrorKindV1::StageCollision => {}
+            Err(error) => return Err(io_error(error)),
+        }
+    }
 }
 
+/// Replaces `path` with `bytes`: staged in the same directory under a fresh
+/// `.replace-<pid>-<seq>`, created new (a name taken in between is skipped,
+/// #1161 round 5 item 4), synced, then renamed over `path`.
 fn replace_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("replacement has no parent"))?;
     create_directory_durably(root, parent)?;
-    let stage = parent.join(format!(
-        ".replace-{}-{}",
-        std::process::id(),
-        TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    write_synced(&stage, bytes)?;
+    let pid = std::process::id();
+    let (stage, mut file) = loop {
+        let stage = parent.join(fresh_stage_name(parent, |seq| {
+            format!(".replace-{pid}-{seq}")
+        })?);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage)
+        {
+            Ok(file) => break (stage, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    };
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
     fs::rename(&stage, path)?;
     sync_directory(parent)
 }

@@ -1973,3 +1973,34 @@ fn no_link_is_followed_before_the_inventory() {
     read_only.open_intent = OpenIntent::ReadCompletedBuilder;
     assert_link(&refused(&root, read_only), "run.json");
 }
+
+/// Round 5 item 4: staging debris never fails a publication after the
+/// receipt is durable. A resume finds no marker beside its interrupted
+/// batch, and marker staging debris holds this process's staging names for
+/// the next 4,096 sequence numbers (as debris left under a reused process id
+/// would). The publisher skips each taken name, so the resume succeeds and
+/// the debris is left as it was.
+#[test]
+fn staging_debris_never_fails_a_publication() {
+    let scratch = Scratch::new("stage-debris");
+    let (root, proof) = interrupted_store(&scratch, "b1");
+    fs::remove_file(root.join(MARKER)).unwrap();
+    let pid = std::process::id();
+    let next = TEMP_FILE_SEQ.load(Ordering::Relaxed);
+    let debris: Vec<PathBuf> = (next..next + 4096)
+        .map(|seq| root.join(format!(".{MARKER}.tmp-{pid}-{seq}")))
+        .collect();
+    for path in &debris {
+        fs::write(path, b"debris").unwrap();
+    }
+    let mut resumed = TrainingDriver::open(with_proof(l3(&root, 2), &proof), rows(), 1234)
+        .expect("a taken staging name is skipped, not fatal");
+    assert_eq!(
+        resumed.run_next_update(&pool(), &natural()),
+        Ok(RunOutcome::Published { update: 1 })
+    );
+    drop(resumed);
+    assert!(debris
+        .iter()
+        .all(|path| fs::read(path).unwrap() == b"debris"));
+}
