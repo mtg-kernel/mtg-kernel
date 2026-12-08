@@ -72,9 +72,9 @@ pub fn validate_dealer_pool(doc: &Value) -> Result<DealerPool, PodRunnerError> {
             return Err(dealer_err(format!("pool lacks required key {key:?}")));
         }
     }
-    if !doc["kernel_carddb_hash"]
+    if doc["kernel_carddb_hash"]
         .as_str()
-        .is_some_and(|hash| !hash.trim().is_empty())
+        .is_none_or(|hash| hash.trim().is_empty())
     {
         return Err(dealer_err(
             "pool lacks a non-empty string 'kernel_carddb_hash'",
@@ -218,7 +218,7 @@ pub fn validate_deal_constants(doc: &Value) -> Result<DealConstants, PodRunnerEr
     if doc["basic_split"].as_str() != Some(BASIC_SPLIT) {
         return Err(dealer_err(format!("basic_split must be {BASIC_SPLIT:?}")));
     }
-    if pairs_per_update == 0 || pairs_per_update % 2 != 0 {
+    if pairs_per_update == 0 || !pairs_per_update.is_multiple_of(2) {
         return Err(dealer_err("pairs_per_update must be an even integer >= 1"));
     }
     Ok(DealConstants {
@@ -370,6 +370,7 @@ pub struct DealSources<'a> {
 
 /// `deal_common.deal_common_opponent`'s mainboard: C(P) for the seat's pool
 /// `cards` at `(namespace, draft, seat, opponent)`.
+#[allow(clippy::too_many_arguments)]
 fn deal_common_opponent(
     pool: &DealerPool,
     constants: &DealConstants,
@@ -478,7 +479,7 @@ fn deal_common_opponent(
 
 /// `read_plans._focal`: the focal deck is player 0 at even slots.
 fn focal(slot: u64, focal: u32, opponent: u32, chair: u8) -> ([u32; 2], [Option<u8>; 2]) {
-    if slot % 2 == 0 {
+    if slot.is_multiple_of(2) {
         ([focal, opponent], [Some(chair), None])
     } else {
         ([opponent, focal], [None, Some(chair)])

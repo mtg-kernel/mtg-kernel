@@ -239,7 +239,7 @@ pub(super) fn dealer_documents(root: &Path) -> ((Value, String), (Value, String)
     ids.sort_unstable();
     ids.dedup();
     for id in ids.into_iter().filter(|id| !basics.contains(id)) {
-        let colors: Vec<&str> = if id % 3 == 0 {
+        let colors: Vec<&str> = if id.is_multiple_of(3) {
             vec![COLORS[usize::from(id) % 5]]
         } else {
             Vec::new()
