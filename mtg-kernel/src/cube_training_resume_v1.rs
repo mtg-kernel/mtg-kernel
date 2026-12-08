@@ -1,10 +1,10 @@
 use super::{
-    as_external, check_sampled_commit, check_stop_ledger, create_directory_durably, damaged,
-    external_io, index_from_update_path, invalid, json_bytes, ledger_path_for_kind, plan_recovery,
+    as_external, check_sampled_commit, check_stop_ledger, damaged, external_io,
+    index_from_update_path, invalid, json_bytes, ledger_path_for_kind, plan_recovery,
     proof_mismatch, proof_unneeded, publish_bytes, publish_fresh_bytes, published_update_indices,
     read_commit, read_json, record_process_death, replace_bytes, run_samples_pilot_path,
-    sha256_hex, stop_paths, store_directory, sync_directory, update_directories, update_name,
-    HostLossPolicy, RunConfig, StopRecord, TrainingDriverError,
+    sha256_hex, stop_paths, store_directory, sync_directory, sync_parent_chain, update_directories,
+    update_name, HostLossPolicy, RunConfig, StopRecord, TrainingDriverError,
 };
 #[path = "cube_training_manifest_v1.rs"]
 mod manifest;
@@ -39,9 +39,7 @@ impl RunLock {
                         "cannot verify an interrupted run without runner.lock",
                     ));
                 }
-                // #1161 finding 4: a new segment directory's entry in its
-                // parent is durable before the lock inside it is relied on.
-                create_directory_durably(root)?;
+                fs::create_dir_all(root)?;
                 let file = options.create(true).truncate(false).open(&path)?;
                 file.sync_all()?;
                 sync_directory(root)?;
@@ -50,7 +48,9 @@ impl RunLock {
             Err(error) => return Err(error.into()),
         };
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
+            // #1161 finding 4 (round 2): every open syncs the run root's
+            // parent chain under the lock, whether or not it created the root.
+            Ok(()) => sync_parent_chain(root).map(|()| Self { _file: file }),
             Err(TryLockError::WouldBlock) => Err(TrainingDriverError::RunAlreadyActive),
             Err(TryLockError::Error(error)) => Err(error.into()),
         }
@@ -455,18 +455,19 @@ impl RunnerMarker {
         let resuming = receipt.is_some();
         if let Some(receipt) = &receipt {
             publish_fresh_bytes(
+                root,
                 &receipt_path(root, receipt.entry_seq),
                 &json_bytes(receipt)?,
             )?;
         }
         let bytes = json_bytes(&receipt)?;
         if resuming && path.try_exists()? {
-            replace_bytes(&path, &bytes)?;
+            replace_bytes(root, &path, &bytes)?;
         } else {
             if path.try_exists()? {
                 return Err(TrainingDriverError::ResumeAuthorizationRequired);
             }
-            publish_bytes(&path, &bytes)?;
+            publish_bytes(root, &path, &bytes)?;
         }
         // Retain the marker if recovery fails after accepting the resume entry.
         Ok(Self {

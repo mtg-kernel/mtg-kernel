@@ -607,6 +607,7 @@ fn new_store_directories_are_durable_in_their_parents() {
     ledger_stop(&root, &tripwire_stop(1)).unwrap();
     assert_eq!(sync_log::take(), vec![root.clone()]);
     publish_fresh_bytes(
+        &root,
         &root.join("resumes/entry-00000000000000000002.json"),
         b"{}\n",
     )

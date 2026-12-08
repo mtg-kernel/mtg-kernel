@@ -1300,35 +1300,46 @@ mod sync_log {
     }
 }
 
-/// #1161 finding 4: creates `directory` and any missing ancestors, and makes
-/// each new directory's entry in its parent durable (`sync_directory`) before
-/// a stop, receipt, watchdog or batch record inside it is relied on. A failed
-/// lookup is an error, never "absent" (refinement 6).
-fn create_directory_durably(directory: &Path) -> Result<(), TrainingDriverError> {
-    let mut created = Vec::new();
-    let mut next = Some(directory);
-    while let Some(path) = next {
-        match fs::metadata(path) {
-            Ok(_) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => created.push(path),
-            Err(error) => return Err(error.into()),
-        }
-        next = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty());
-    }
-    if created.is_empty() {
-        return Ok(());
-    }
+/// #1161 finding 4: creates `directory`, under the run `root`, if it is
+/// missing, then syncs the parent of every component between `directory` and
+/// `root` (`root` itself, then each directory down to `directory`'s parent),
+/// outermost first, whether the component is new or not (round 2: an existing
+/// directory is no proof that its entry is durable, after a crash or a failed
+/// sync). The run root's own parent chain is synced when open takes the lock
+/// ([`sync_parent_chain`]).
+fn create_directory_durably(root: &Path, directory: &Path) -> Result<(), TrainingDriverError> {
+    let relative = directory
+        .strip_prefix(root)
+        .map_err(|_| invalid("a store directory lies outside its run root"))?;
     fs::create_dir_all(directory)?;
-    // Outermost first, so each entry is durable before the one inside it.
-    for path in created.into_iter().rev() {
-        let parent = match path.parent() {
-            Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
-            Some(parent) => parent,
-            None => continue,
-        };
-        sync_directory(parent)?;
+    let mut parent = root.to_path_buf();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        sync_directory(&parent)?;
+        if components.peek().is_some() {
+            parent.push(component);
+        }
+    }
+    Ok(())
+}
+
+/// #1161 finding 4 (round 2): syncs every ancestor of the run root, outermost
+/// first, so the root's entry and each entry above it are durable whether or
+/// not this process created them.
+fn sync_parent_chain(root: &Path) -> Result<(), TrainingDriverError> {
+    let ancestors: Vec<&Path> = root
+        .ancestors()
+        .skip(1)
+        .map(|ancestor| {
+            if ancestor.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                ancestor
+            }
+        })
+        .collect();
+    for ancestor in ancestors.into_iter().rev() {
+        sync_directory(ancestor)?;
     }
     Ok(())
 }
@@ -1340,7 +1351,7 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
     Ok(())
 }
 
-fn publish_bytes(path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
+fn publish_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
     if path.try_exists()? {
         if fs::read(path)? == bytes {
             return Ok(());
@@ -1350,14 +1361,14 @@ fn publish_bytes(path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
             path.display()
         )));
     }
-    publish_fresh_bytes(path, bytes)
+    publish_fresh_bytes(root, path, bytes)
 }
 
-fn publish_fresh_bytes(path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
+fn publish_fresh_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("published file has no parent"))?;
-    create_directory_durably(parent)?;
+    create_directory_durably(root, parent)?;
     let captured = capture_existing_publication_parent_v1(parent).map_err(io_error)?;
     let name = path
         .file_name()
@@ -1372,10 +1383,11 @@ fn publish_fresh_bytes(path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverEr
     Ok(())
 }
 
-fn replace_bytes(path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
+fn replace_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("replacement has no parent"))?;
+    create_directory_durably(root, parent)?;
     let stage = parent.join(format!(
         ".replace-{}-{}",
         std::process::id(),
@@ -1399,10 +1411,10 @@ fn persist_gate(
     if switch.gate.as_ref().is_some_and(|saved| saved != pin) {
         return Err(invalid("the gate pin is already fixed"));
     }
-    publish_bytes(&root.join("gate-pin.json"), &json_bytes(pin)?)?;
+    publish_bytes(root, &root.join("gate-pin.json"), &json_bytes(pin)?)?;
     if switch.gate.is_none() {
         switch.gate = Some(pin.clone());
-        if let Err(error) = replace_bytes(&root.join("run.json"), &json_bytes(config)?) {
+        if let Err(error) = replace_bytes(root, &root.join("run.json"), &json_bytes(config)?) {
             config.pilot.switch.as_mut().unwrap().gate = None;
             return Err(error);
         }
@@ -1789,14 +1801,14 @@ fn ledger_path_for_kind(
 }
 
 fn ledger_stop(root: &Path, stop: &StopRecord) -> Result<PathBuf, TrainingDriverError> {
-    create_directory_durably(&stop_directory(root))?;
+    create_directory_durably(root, &stop_directory(root))?;
     let path = if let Some(path) = ledger_path_for_kind(root, stop)? {
         path
     } else {
         stop_directory(root).join(format!("stop-{:04}.json", stop_paths(root)?.len()))
     };
     let bytes = json_bytes(stop)?;
-    publish_bytes(&path, &bytes)?;
+    publish_bytes(root, &path, &bytes)?;
     if fs::read(&path)? != bytes {
         return Err(invalid("stop ledger readback differs"));
     }
@@ -1840,13 +1852,17 @@ fn stop_diagnostic_path(ledgered: &Path) -> Option<PathBuf> {
 /// #1161 finding 5: writes the full diagnostic beside a v3 stop record, only
 /// after the record is durable, so a sidecar never exists without its record.
 /// An existing sidecar is kept.
-fn write_stop_diagnostic(ledgered: &Path, diagnostic: &str) -> Result<(), TrainingDriverError> {
+fn write_stop_diagnostic(
+    root: &Path,
+    ledgered: &Path,
+    diagnostic: &str,
+) -> Result<(), TrainingDriverError> {
     let path = stop_diagnostic_path(ledgered)
         .ok_or_else(|| invalid("a ledgered stop record has no .json name"))?;
     if path.try_exists()? {
         return Ok(());
     }
-    publish_fresh_bytes(&path, format!("{diagnostic}\n").as_bytes())
+    publish_fresh_bytes(root, &path, format!("{diagnostic}\n").as_bytes())
 }
 
 fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), TrainingDriverError> {
@@ -1871,12 +1887,12 @@ fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), Trai
     };
     let target = if let Some(path) = target {
         if fs::read(&path)? != bytes {
-            replace_bytes(&path, &bytes)?;
+            replace_bytes(root, &path, &bytes)?;
         }
         path
     } else {
         let path = stop_directory(root).join(format!("stop-{:04}.json", paths.len()));
-        publish_bytes(&path, &bytes)?;
+        publish_bytes(root, &path, &bytes)?;
         path
     };
     if sha256_hex(&fs::read(target)?) != digest {
@@ -2121,12 +2137,12 @@ fn restore_update_pilot_path(
         ));
     }
     let dir = root.join("pilot_path");
-    create_directory_durably(&dir)?;
+    create_directory_durably(root, &dir)?;
     let dest = dir.join(format!("{}.json", update_name(update)));
     if dest.try_exists()? && fs::read(&dest)? == bytes {
         return Ok(());
     }
-    replace_bytes(&dest, &bytes)
+    replace_bytes(root, &dest, &bytes)
 }
 
 /// D11.7 item 3: a sampled run pins `pilot_path.json` in every commit.
@@ -2152,8 +2168,8 @@ fn recover(
 ) -> Result<(), TrainingDriverError> {
     let pending = root.join("pending");
     let updates = root.join("updates");
-    create_directory_durably(&pending)?;
-    create_directory_durably(&updates)?;
+    create_directory_durably(root, &pending)?;
+    create_directory_durably(root, &updates)?;
     let sampled = run_samples_pilot_path(root)?;
     for directory in update_directories(&pending)? {
         let name = directory
@@ -2328,13 +2344,13 @@ fn write_league_snapshot(
     checkpoint: &Checkpoint,
 ) -> Result<LeagueEntry, TrainingDriverError> {
     let entry = league_entry(root, checkpoint)?;
-    publish_bytes(&root.join(&entry.path), &json_bytes(checkpoint)?)?;
+    publish_bytes(root, &root.join(&entry.path), &json_bytes(checkpoint)?)?;
     Ok(entry)
 }
 
 fn restore_update_league_snapshot(root: &Path, update: &Path) -> Result<(), TrainingDriverError> {
     match staged_league_snapshot(root, update)? {
-        Some((destination, bytes)) => publish_bytes(&destination, &bytes),
+        Some((destination, bytes)) => publish_bytes(root, &destination, &bytes),
         None => Ok(()),
     }
 }
@@ -2495,7 +2511,14 @@ pub fn prune_checkpoint(path: &Path) -> Result<(), TrainingDriverError> {
     if commit.files.get("checkpoint.json") != Some(&digest) {
         return Err(invalid("checkpoint digest changed during pruning"));
     }
-    publish_bytes(&directory.join("checkpoint.pruned"), digest.as_bytes())?;
+    let root = updates
+        .parent()
+        .ok_or_else(|| invalid("missing run root"))?;
+    publish_bytes(
+        root,
+        &directory.join("checkpoint.pruned"),
+        digest.as_bytes(),
+    )?;
     fs::remove_file(path)?;
     sync_directory(directory)
 }
@@ -3123,7 +3146,7 @@ impl TrainingDriver {
                 for (path, bytes) in &league {
                     let destination = config.root.join(path);
                     if builder_root.join(path) != destination {
-                        publish_bytes(&destination, bytes)?;
+                        publish_bytes(&config.root, &destination, bytes)?;
                     }
                 }
                 Some(boundary)
@@ -3151,7 +3174,7 @@ impl TrainingDriver {
                     config: config.clone(),
                     checkpoint,
                 };
-                publish_bytes(&journal, &json_bytes(&record)?)?;
+                publish_bytes(&config.root, &journal, &json_bytes(&record)?)?;
                 record
             };
             record.checkpoint.validate()?;
@@ -3172,9 +3195,13 @@ impl TrainingDriver {
             }
             config.boundary = record.config.boundary.clone();
             check_run_plan(&record.config, &config)?;
-            publish_bytes(&initial_path, &json_bytes(&record.checkpoint)?)?;
+            publish_bytes(
+                &config.root,
+                &initial_path,
+                &json_bytes(&record.checkpoint)?,
+            )?;
             if !run_path.try_exists()? {
-                publish_bytes(&run_path, &json_bytes(&record.config)?)?;
+                publish_bytes(&config.root, &run_path, &json_bytes(&record.config)?)?;
             }
         } else if config.boundary.is_some() {
             return Err(invalid("builder-only run has a pick phase boundary"));
@@ -3225,14 +3252,18 @@ impl TrainingDriver {
                 persist_gate(&mut saved, &config.root, &gate)?;
             }
         } else {
-            publish_bytes(&run_path, &json_bytes(&config)?)?;
+            publish_bytes(&config.root, &run_path, &json_bytes(&config)?)?;
             if let Some(gate) = config
                 .pilot
                 .switch
                 .as_ref()
                 .and_then(|switch| switch.gate.as_ref())
             {
-                publish_bytes(&config.root.join("gate-pin.json"), &json_bytes(gate)?)?;
+                publish_bytes(
+                    &config.root,
+                    &config.root.join("gate-pin.json"),
+                    &json_bytes(gate)?,
+                )?;
             }
         }
 
@@ -3287,7 +3318,7 @@ impl TrainingDriver {
                 checkpoint.league.push(entry);
                 checkpoint.refresh_pin()?;
             }
-            publish_bytes(&initial_path, &json_bytes(&checkpoint)?)?;
+            publish_bytes(&config.root, &initial_path, &json_bytes(&checkpoint)?)?;
         }
         if let Some(&last) = indices.last() {
             let receipt: UpdateReceipt = read_json(
@@ -3721,7 +3752,7 @@ impl TrainingDriver {
         timings: &[AttemptTiming],
     ) -> Result<(), TrainingDriverError> {
         let dir = self.config.root.join("timing").join(update_name(update));
-        create_directory_durably(&dir)?;
+        create_directory_durably(&self.config.root, &dir)?;
         let mut buf = String::new();
         for entry in timings {
             let line = TrainingTimingLine {
@@ -3739,7 +3770,7 @@ impl TrainingDriver {
             buf.push('\n');
         }
         let path = dir.join(format!("pod-{pod_index:06}.jsonl"));
-        replace_bytes(&path, buf.as_bytes())
+        replace_bytes(&self.config.root, &path, buf.as_bytes())
     }
 
     fn pilot_path_sidecar_bytes(
@@ -3802,7 +3833,8 @@ impl TrainingDriver {
                     .join("pending")
                     .join(update_name(update))
                     .join("partial");
-                create_directory_durably(&pending).map_err(CollectFailure::Error)?;
+                create_directory_durably(&self.config.root, &pending)
+                    .map_err(CollectFailure::Error)?;
                 let bytes = json_bytes(&out.record).map_err(CollectFailure::Error)?;
                 write_synced(
                     &pending.join(format!("pod-{:06}.json", out.record.pod_index)),
@@ -3918,7 +3950,7 @@ impl TrainingDriver {
         if v3 {
             // Diagnostics only: a missing sidecar is acceptable, so a failed
             // write never replaces the batch's own error or skips the cleanup.
-            let _ = write_stop_diagnostic(&ledgered, &error.to_string());
+            let _ = write_stop_diagnostic(&self.config.root, &ledgered, &error.to_string());
         }
         // A fully staged commit can still be published by recovery if the
         // rename failed. Preserve it alongside the error ledger.
@@ -3955,6 +3987,7 @@ impl TrainingDriver {
         let Some(selection) = self.config.pilot.at(update) else {
             let pause = self.config.root.join("pause.json");
             publish_bytes(
+                &self.config.root,
                 &pause,
                 &json_bytes(&serde_json::json!({"update": update, "reason": "missing_gate_pin"}))?,
             )?;
@@ -4026,7 +4059,7 @@ impl TrainingDriver {
         pilot: &(dyn GamePilot + Sync),
         pending: &Path,
     ) -> Result<RunOutcome, TrainingDriverError> {
-        create_directory_durably(pending)?;
+        create_directory_durably(&self.config.root, pending)?;
         sync_directory(pending)?;
         sync_directory(&self.config.root.join("pending"))?;
 
@@ -4076,7 +4109,11 @@ impl TrainingDriver {
                         record.kind = "watchdog_void".to_owned();
                         apply_first_watchdog(&mut record, first_watchdog);
                         let bytes = json_bytes(&record)?;
-                        publish_bytes(&watchdog_path(&self.config.root, update), &bytes)?;
+                        publish_bytes(
+                            &self.config.root,
+                            &watchdog_path(&self.config.root, update),
+                            &bytes,
+                        )?;
                         if partial.try_exists()? {
                             fs::remove_dir_all(&partial)?;
                             sync_directory(pending)?;
@@ -4266,7 +4303,11 @@ impl TrainingDriver {
         if self.config.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch {
             // L3 publishes commit.json atomically, so a present one is complete and
             // a damaged one is never mistaken for an interrupted batch.
-            replace_bytes(&pending.join("commit.json"), &commit_bytes)?;
+            replace_bytes(
+                &self.config.root,
+                &pending.join("commit.json"),
+                &commit_bytes,
+            )?;
         } else {
             write_synced(&pending.join("commit.json"), &commit_bytes)?;
         }
