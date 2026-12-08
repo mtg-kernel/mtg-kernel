@@ -2040,3 +2040,51 @@ fn a_linked_run_root_is_refused_however_it_is_spelled() {
     }
     unlink_directory(&link);
 }
+
+/// Round 6 item 3: in the stop scan and in duplicate validation, a missing
+/// required file or invalid stored content is damage, not an I/O or
+/// configuration error, and the open writes nothing. Three D8 stores:
+/// - a published stop that does not parse (its commit pins those bytes);
+/// - a valid pending stop beside a published copy of the same batch whose
+///   commit.json is gone (the stop scan reads it);
+/// - the same, with the published copy's stop.json gone too (duplicate
+///   validation reads it).
+#[test]
+fn stored_damage_in_the_stop_scan_is_damage() {
+    let scratch = Scratch::new("stop-damage");
+    let d8 = |root: &Path| config(root, 2, HostLossPolicy::AbandonTouchedBatch);
+    let stopped = |name: &str| {
+        let root = scratch.join(name);
+        drop(publish(d8(&root), &natural(), 2));
+        root
+    };
+
+    let root = stopped("malformed");
+    commit_file(&root.join("updates/update-0001"), "stop.json", b"{");
+    let error = refused(&root, d8(&root));
+    assert!(
+        matches!(error, TrainingDriverError::Damaged(_)),
+        "{error:?}"
+    );
+
+    for lost_stop in [false, true] {
+        let root = stopped(if lost_stop { "no-copy" } else { "no-manifest" });
+        let published = root.join("updates/update-0001");
+        commit_file(
+            &published,
+            "stop.json",
+            &json_bytes(&tripwire_stop(1)).unwrap(),
+        );
+        copy_tree(&published, &root.join("pending/update-0001"));
+        fs::remove_file(published.join("commit.json")).unwrap();
+        if lost_stop {
+            fs::remove_file(published.join("stop.json")).unwrap();
+        }
+        let error = refused(&root, d8(&root));
+        assert!(
+            matches!(error, TrainingDriverError::Damaged(_)),
+            "lost_stop={lost_stop}: {error:?}"
+        );
+        assert!(root.join("pending/update-0001/stop.json").is_file());
+    }
+}

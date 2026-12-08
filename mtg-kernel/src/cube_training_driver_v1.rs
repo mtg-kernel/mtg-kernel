@@ -2224,10 +2224,14 @@ fn staged_stop_copy(
     if !path.try_exists()? {
         return Ok(None);
     }
-    let commit: CommitManifest = read_json(&directory.join("commit.json"))?;
+    // #1161 round 6 item 3: a missing commit.json or stored content that
+    // does not parse is damage; a failed read stays an I/O error.
+    let commit: CommitManifest =
+        m5::strict_from_slice(&read_required(&directory.join("commit.json"))?)
+            .map_err(as_damage)?;
     let bytes = fs::read(path)?;
     let digest = sha256_hex(&bytes);
-    let record: StopRecord = m5::strict_from_slice(&bytes)?;
+    let record: StopRecord = m5::strict_from_slice(&bytes).map_err(as_damage)?;
     if commit.batch_index != update
         || record.batch_index != update
         || commit.files.get("stop.json") != Some(&digest)
@@ -2235,6 +2239,21 @@ fn staged_stop_copy(
         return Err(damaged("published stop differs from commit.json"));
     }
     Ok(Some((record, bytes, digest)))
+}
+
+/// #1161 round 6 item 3: a store file that must exist, by its bytes. A
+/// missing one is damage (the message names the file, not its path); any
+/// other failed read is a genuine I/O error.
+fn read_required(path: &Path) -> Result<Vec<u8>, TrainingDriverError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(damaged(format!(
+            "a required store file is missing: {}",
+            path.file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+        ))),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), TrainingDriverError> {
@@ -2833,7 +2852,9 @@ impl PlannedStore {
     ) -> Result<PathBuf, TrainingDriverError> {
         let destination = self.root.join("updates").join(name);
         let rename = if destination.try_exists()? {
-            if fs::read(destination.join("commit.json"))?
+            // #1161 round 6 item 3: a published copy without its commit.json
+            // is damage, never an I/O error.
+            if read_required(&destination.join("commit.json"))?
                 != fs::read(directory.join("commit.json"))?
             {
                 return Err(damaged(format!(
