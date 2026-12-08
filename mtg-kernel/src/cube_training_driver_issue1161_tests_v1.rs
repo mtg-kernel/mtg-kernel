@@ -773,35 +773,33 @@ impl GamePilot for Sampled {
     }
 }
 
-/// The first attempt it plays panics with `message`; the rest are natural.
-struct PanicOnce(AtomicBool, String);
+/// The first attempt it plays ends with `end`; the rest are natural.
+struct HaltOnce(AtomicBool, GameEnd);
 
-impl GamePilot for PanicOnce {
+impl GamePilot for HaltOnce {
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         if !self.0.swap(true, Ordering::SeqCst) {
-            return panic_outcome(&self.1);
+            return halted_outcome(&self.1);
         }
         Natural.play(spec, caps)
     }
 }
 
-/// Every attempt panics with its message.
-struct AlwaysPanic(String);
+/// Every attempt ends with its end.
+struct AlwaysHalt(GameEnd);
 
-impl GamePilot for AlwaysPanic {
+impl GamePilot for AlwaysHalt {
     fn play(&self, _spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
-        panic_outcome(&self.0)
+        halted_outcome(&self.0)
     }
 }
 
-fn panic_outcome(message: &str) -> AttemptOutcome {
+fn halted_outcome(end: &GameEnd) -> AttemptOutcome {
     AttemptOutcome {
         decisions: 0,
         physical_decisions: None,
         policy_steps: None,
-        end: GameEnd::Panic {
-            message: message.to_owned(),
-        },
+        end: end.clone(),
         last_action_source: None,
         first_player_seat: None,
         last_acting_seat: None,
@@ -1048,15 +1046,27 @@ fn existing_directories_are_synced_again_before_they_are_relied_on() {
 }
 
 /// Round 2 finding 5: in v3 no hashed record carries free diagnostic text.
-/// A panic whose message holds a local path reaches neither the published
-/// pods nor a stop record that embeds the batch; its full end is in the
-/// unhashed diagnostics sidecar. D8 (v2) records keep the message.
+/// A panic whose message holds a local path, and a session error carrying an
+/// OS error message with one, reach neither the published pods, nor
+/// update.json's stop kinds, nor a stop record that embeds the batch; their
+/// full ends are in the unhashed diagnostics sidecar. A live tripwire and one
+/// rebuilt from disk read the same kinds and counts. D8 (v2) records keep the
+/// text.
 #[test]
 fn a_v3_panic_message_stays_out_of_hashed_records() {
     for version_three in [true, false] {
         let scratch = Scratch::new("panic");
         let local = scratch.0.file_name().unwrap().to_str().unwrap().to_owned();
-        let message = format!("failed to read {}", scratch.join("secret").display());
+        let secret = scratch.join("secret").display().to_string();
+        let ends = [
+            GameEnd::Panic {
+                message: format!("failed to read {secret}"),
+            },
+            GameEnd::SessionError {
+                code: "io".to_owned(),
+                message: format!("No such file or directory (os error 2): {secret}"),
+            },
+        ];
         let make = |root: &Path| {
             let config = config(root, 1, HostLossPolicy::AbandonTouchedBatch);
             if version_three {
@@ -1065,33 +1075,55 @@ fn a_v3_panic_message_stays_out_of_hashed_records() {
                 config
             }
         };
-        // A completed batch whose first attempt panicked.
-        let root = scratch.join("completed");
-        let pilot = Provider(Arc::new(PanicOnce(AtomicBool::new(false), message.clone())));
-        drop(publish(make(&root), &pilot, 1));
-        let hashed = files_containing(&root.join("updates"), &local);
-        let sidecar = files_containing(&root.join("diagnostics"), &local);
-        if version_three {
-            assert!(hashed.is_empty(), "{hashed:?}");
-            assert_eq!(sidecar.len(), 1, "{sidecar:?}");
-        } else {
-            // D8 keeps the message in its pods and in update.json's stop kinds.
-            assert_eq!(hashed, ["update-0000/pods.json", "update-0000/update.json"]);
-        }
-        // A stopped batch: every attempt of a game panics.
-        let root = scratch.join("stopped");
-        let mut driver = TrainingDriver::open(make(&root), rows(), 1234).unwrap();
-        let outcome = driver
-            .run_next_update(&pool(), &Provider(Arc::new(AlwaysPanic(message.clone()))))
+        for (index, end) in ends.iter().enumerate() {
+            // A completed batch whose first attempt halted with `end`.
+            let root = scratch.join(&format!("completed-{index}"));
+            let pilot = Provider(Arc::new(HaltOnce(AtomicBool::new(false), end.clone())));
+            let driver = publish(make(&root), &pilot, 1);
+            let live = format!("{:?}", driver.tripwire);
+            drop(driver);
+            let rebuilt = rebuild_tripwire(
+                &root,
+                None,
+                read_json::<RunConfig>(&root.join("run.json"))
+                    .unwrap()
+                    .tripwire_window_games,
+                None,
+            )
             .unwrap();
-        assert!(matches!(outcome, RunOutcome::Stopped { .. }), "{outcome:?}");
-        drop(driver);
-        let hashed = files_containing(&root.join("stops"), &local);
-        if version_three {
-            assert!(hashed.is_empty(), "{hashed:?}");
-            assert!(!files_containing(&root.join("diagnostics"), &local).is_empty());
-        } else {
-            assert_eq!(hashed, ["stop-0000.json"]);
+            assert_eq!(format!("{rebuilt:?}"), live, "{index}");
+            let hashed = files_containing(&root.join("updates"), &local);
+            if version_three {
+                assert!(hashed.is_empty(), "{index}: {hashed:?}");
+                assert!(!live.contains(&local), "{index}: {live}");
+                assert_eq!(
+                    files_containing(&root.join("diagnostics"), &local).len(),
+                    1,
+                    "{index}"
+                );
+            } else {
+                // D8 keeps the text in its pods and in update.json's stop kinds.
+                assert_eq!(
+                    hashed,
+                    ["update-0000/pods.json", "update-0000/update.json"],
+                    "{index}"
+                );
+            }
+            // A stopped batch: every attempt of a game halts with `end`.
+            let root = scratch.join(&format!("stopped-{index}"));
+            let mut driver = TrainingDriver::open(make(&root), rows(), 1234).unwrap();
+            let outcome = driver
+                .run_next_update(&pool(), &Provider(Arc::new(AlwaysHalt(end.clone()))))
+                .unwrap();
+            assert!(matches!(outcome, RunOutcome::Stopped { .. }), "{outcome:?}");
+            drop(driver);
+            let hashed = files_containing(&root.join("stops"), &local);
+            if version_three {
+                assert!(hashed.is_empty(), "{index}: {hashed:?}");
+                assert!(!files_containing(&root.join("diagnostics"), &local).is_empty());
+            } else {
+                assert_eq!(hashed, ["stop-0000.json"], "{index}");
+            }
         }
     }
 }

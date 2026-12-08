@@ -2929,14 +2929,18 @@ fn join_collected_pod(
     })
 }
 
-/// #1161 finding 5 (round 2): the end a v3 run keeps. Free diagnostic text
-/// that can quote host-dependent content becomes its fixed class: a panic
-/// payload, a session error's message, and an encoder refusal's text (its
-/// stop kind is its code). Every other terminal reason (caps, the watchdog)
-/// is engine protocol text that the census stop kinds key on, and a natural
-/// end's game-over reason stays too. Stop kinds derived from a reduced end
-/// name its class ("panic: panic", "session error <code>: session_error").
-fn host_free_end(end: &GameEnd) -> GameEnd {
+/// #1161 finding 5 (round 2): the one reduction of a v3 pod end, applied by
+/// every path that takes in v3 pod ends (the driver's intake and the
+/// tripwire's rebuild from disk; any census or baseline reader of v3 pods
+/// must use it too). Free diagnostic text that can quote host-dependent
+/// content becomes its fixed class: a panic payload, a session error's
+/// message, and an encoder refusal's text (its stop kind is its code). Every
+/// other terminal reason (caps, the watchdog) is engine protocol text that
+/// the census stop kinds key on, and a natural end's game-over reason stays
+/// too. Stop kinds derived from a reduced end name its class ("panic:
+/// panic", "session error <code>: session_error"): every v3 panic shares one
+/// kind and session errors are keyed by code. D8 (v2) ends are never reduced.
+pub fn host_free_end_v1(end: &GameEnd) -> GameEnd {
     match end {
         GameEnd::Panic { .. } => GameEnd::Panic {
             message: "panic".to_owned(),
@@ -2961,7 +2965,7 @@ fn host_free_end(end: &GameEnd) -> GameEnd {
 }
 
 /// The pod record a run hashes: for v3, every attempt's end is
-/// [`host_free_end`]; v2 (D8) records are unchanged.
+/// [`host_free_end_v1`]; v2 (D8) records are unchanged.
 fn hashed_pod(pod: &PodRecord, v3: bool) -> std::borrow::Cow<'_, PodRecord> {
     if !v3 {
         return std::borrow::Cow::Borrowed(pod);
@@ -2972,7 +2976,7 @@ fn hashed_pod(pod: &PodRecord, v3: bool) -> std::borrow::Cow<'_, PodRecord> {
         .iter_mut()
         .flat_map(|game| game.attempts.iter_mut())
     {
-        attempt.end = host_free_end(&attempt.end);
+        attempt.end = host_free_end_v1(&attempt.end);
     }
     std::borrow::Cow::Owned(pod)
 }
@@ -3009,7 +3013,7 @@ fn write_pod_diagnostics(
     let mut lines = String::new();
     for game in &pod.games {
         for attempt in &game.attempts {
-            if host_free_end(&attempt.end) == attempt.end {
+            if host_free_end_v1(&attempt.end) == attempt.end {
                 continue;
             }
             let line = AttemptDiagnosticLine {
