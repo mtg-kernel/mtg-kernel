@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -616,7 +617,8 @@ class RetentionTests(unittest.TestCase):
             kept = arm.read_bytes()
             arm.unlink()
             doc = retention.plan(chain_path)  # made with no arm: plain, so 63 is planned for deletion
-            self.assertEqual(doc['arm_lag'], {'chain_path': chain_path.as_posix(), 'status': retention.LAG_PLAIN})
+            self.assertEqual(doc['arm_lag'], {'chain_path': chain_path.resolve().as_posix(),
+                                              'status': retention.LAG_PLAIN})
             self.assertIn(63, {c['boundary'] for c in doc['checkpoints']})
             arm.write_bytes(kept)
             log = Path(tmp) / 'log.jsonl'
@@ -627,6 +629,38 @@ class RetentionTests(unittest.TestCase):
             again = retention.plan(chain_path)  # the lag arm back: 63 is kept, and the plan applies
             self.assertNotIn(63, {c['boundary'] for c in again['checkpoints']})
             retention.apply(again, log)
+
+    def test_r8_a_plan_names_its_chain_by_an_absolute_path(self):
+        """Round 8 item 3: a plan made from a relative manifest path records the absolute, resolved one, so apply
+        from another directory checks this chain; a plan naming a relative path is refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            chain_path = make_chain(tmp, 'X', segments=4, per_segment=64, complete_last=False, lag=True)
+            here = os.getcwd()
+            os.chdir(tmp)
+            try:
+                doc = retention.plan(chain_path.name)
+            finally:
+                os.chdir(here)
+            self.assertEqual(doc['arm_lag']['chain_path'], chain_path.resolve().as_posix())
+            relative = dict(doc, arm_lag=dict(doc['arm_lag'], chain_path=chain_path.name))
+            with self.assertRaisesRegex(SystemExit, 'relative path'):
+                retention.apply(relative, Path(tmp) / 'log.jsonl')
+            self.assertFalse((Path(tmp) / 'log.jsonl').exists())
+            self.assertEqual(retention.apply(doc, Path(tmp) / 'log.jsonl'), len(doc['checkpoints']))
+
+    def test_r8_a_plan_without_the_arm_record_is_refused(self):
+        """Round 8 item 4: a plan document without the arm record (made before this version) is refused, also for
+        a plain chain under a chain.json, before the log or any file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            chain_path = make_chain(tmp, 'X', segments=4, per_segment=64, complete_last=False)
+            shutil.copyfile(chain_path, Path(tmp) / 'chain.json')  # a standard-layout manifest above the files
+            doc = retention.plan(chain_path)
+            old = {k: v for k, v in doc.items() if k != 'arm_lag'}
+            files = [Path(c['path']) for c in doc['checkpoints']]
+            with self.assertRaisesRegex(SystemExit, 'made before this version'):
+                retention.apply(old, Path(tmp) / 'log.jsonl')
+            self.assertFalse((Path(tmp) / 'log.jsonl').exists())
+            self.assertTrue(files and all(f.exists() for f in files))
 
     def test_replay_refuses_history_relative_opponents(self):
         with tempfile.TemporaryDirectory() as tmp:

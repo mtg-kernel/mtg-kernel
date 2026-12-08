@@ -3848,13 +3848,18 @@ def replay_chain_ok(rdir):
     rdir = Path(rdir)
     man_path = rdir.parent.parent / 'chain.json'
     bound = rdir / REPLAY_CHAIN
-    if bound.exists():
+    if bound.exists():  # one read of the manifest: the bytes digested are the bytes that decide the arm
         doc = read(bound)
-        require(Path(doc['path']).as_posix() == man_path.as_posix() and man_path.exists()
-                and sha(man_path) == doc['sha256'], f'{rdir}: the chain changed since this replay was staged')
-    # With or without CHAIN.json only a plain arm runs; a folder under no chain manifest has no arm (plain, as
-    # main runs it).
-    status = retention.manifest_arm_lag(man_path) if man_path.exists() else retention.LAG_PLAIN
+        try:
+            with open(man_path, 'rb') as f:
+                data = f.read()
+        except OSError:
+            raise Stop(f'{rdir}: the chain this replay was staged for has no readable manifest')
+        require(Path(doc['path']).as_posix() == man_path.as_posix() and sha256(data).hexdigest() == doc['sha256'],
+                f'{rdir}: the chain changed since this replay was staged')
+        status = retention.arm_lag(json.loads(data.decode('utf-8')))
+    else:  # an unbound (legacy) replay: a folder under no chain manifest has no arm (plain, as main runs it)
+        status = retention.manifest_arm_lag(man_path) if man_path.exists() else retention.LAG_PLAIN
     if status != retention.LAG_PLAIN:
         raise SystemExit(f'{retention.LAG_REPLAY_REFUSED} (the staged replay {rdir.name})')
 
@@ -3897,7 +3902,11 @@ def select_endpoint(plan, plan_path, info, boundary, budget):
             # replay (and an endpoint without its predecessor) as it would for a fresh selection.
             spec = retention.select(info['chain'], info['records'], ledger_at(info['records'], boundary),
                                     retention.snapshots(info['path']))
-            require(spec['endpoint_boundary'] == boundary and spec['replay'] is None,
+            kind = 'weights' if spec.get('weights_snapshot') else 'checkpoint'
+            saved = sel.get('spec') or {}
+            require(spec['endpoint_boundary'] == boundary and spec['replay'] is None and sel.get('kind') == kind
+                    and saved.get('checkpoint') == spec['checkpoint']
+                    and saved.get('weights_snapshot') == spec.get('weights_snapshot'),
                     f'{info["name"]}: the saved selection of {boundary} no longer stands')
         return sel
     if boundary == 0:

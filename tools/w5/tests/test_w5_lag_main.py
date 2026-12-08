@@ -270,8 +270,7 @@ class LagEndpointReplay(unittest.TestCase):
         self.assertNotIn(rec[4]['checkpoint']['path'], keep)
 
     def test_an_old_format_plan_refuses_on_a_lag_chain(self):
-        """A plan document without the arm record (written before it) counts as made under a plain arm: apply
-        refuses it on this lag-arm chain before the log or any file."""
+        """A plan document without the arm record (written before it) is refused before the log or any file."""
         rec = {r['boundary']: r for r in self.info()['records']}
         seven = Path(rec[7]['checkpoint']['path'])  # 8's predecessor, kept
         self.assertTrue(seven.exists())
@@ -280,11 +279,60 @@ class LagEndpointReplay(unittest.TestCase):
             'trajectories': []}
         log = self.node.t / 'old-plan.jsonl'
         before = self.tree()
-        with self.assertRaisesRegex(SystemExit, 'applies only to a plain chain'):
+        with self.assertRaisesRegex(SystemExit, 'made before this version'):
             retention.apply(old, log)
         self.assertEqual(self.tree(), before)
         self.assertFalse(log.exists())
         self.assertTrue(seven.exists())
+
+    def test_r8_a_saved_selection_needs_the_same_artifact(self):
+        """Round 8 item 1: a saved checkpoint selection whose checkpoint is gone is refused even when a weights
+        snapshot of the same boundary now stands beside the intact predecessor: a fresh select gives another
+        artifact."""
+        info = self.info()
+        sel = chains.select_endpoint(self.plan, self.path, info, 8, {'headroom': 10**12})
+        self.assertEqual(sel['kind'], 'checkpoint')
+        rec = {r['boundary']: r for r in info['records']}
+        snap = self.node.t / 'snap-8.bin'
+        snap.write_bytes(b'weights')
+        retention.snapshot_index_path(self.man_path).write_text(json.dumps(
+            {'boundary': 8, 'path': snap.as_posix(), 'sha256': chains.sha(snap), 'parameters_sha256': 'p',
+             'cut_from_state_sha256': rec[8]['after_state_sha256']}) + '\n')
+        self.assertEqual(chains.select_endpoint(self.plan, self.path, self.info(), 8, {'headroom': 10**12}), sel)
+        Path(rec[8]['checkpoint']['path']).unlink()
+        with self.assertRaisesRegex(chains.Stop, 'no longer stands'):
+            chains.select_endpoint(self.plan, self.path, self.info(), 8, {'headroom': 10**12})
+
+    def test_r8_a_bound_replay_reads_its_manifest_once(self):
+        """Round 8 item 2: a bound replay digests and decides from one read of the manifest. A manifest removed
+        right after a digest is taken cannot turn the decision plain; a bound replay whose manifest is gone
+        refuses."""
+        rdir = self.man_path.parent / 'replay' / 'b000000005'
+        jwrite(rdir / 'spec.json', {'endpoint_boundary': 5, 'replay': {'updates': 5}})
+        jwrite(rdir / 'config.json', {'iterations': []})
+        jwrite(rdir / chains.REPLAY_CHAIN, {'path': self.man_path.as_posix(), 'sha256': chains.sha(self.man_path)})
+        kept = self.man_path.read_bytes()
+        real_sha = chains.sha
+
+        def digest_then_remove(path):
+            out = real_sha(path)
+            if Path(path) == self.man_path:
+                self.man_path.unlink()  # gone after its digest
+            return out
+        args = mock.Mock(plan=str(self.path), dir=str(rdir))
+        with mock.patch.object(chains, 'sha', digest_then_remove), \
+                mock.patch.object(chains, 'run_trainer', return_value=(0, False)) as trainer, \
+                self.assertRaisesRegex(SystemExit, 'not supported in this release'):
+            chains.replay_cmd(args)
+        trainer.assert_not_called()
+        self.assertFalse((rdir / 'REPLAY.lock').exists())
+        if self.man_path.exists():
+            self.man_path.unlink()
+        with mock.patch.object(chains, 'run_trainer') as trainer, \
+                self.assertRaisesRegex(chains.Stop, 'no readable manifest'):
+            chains.replay_cmd(args)
+        trainer.assert_not_called()
+        self.man_path.write_bytes(kept)
 
     def test_a_kept_lag_endpoint_is_selected_as_before(self):
         info = self.info()

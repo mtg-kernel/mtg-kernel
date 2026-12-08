@@ -1406,7 +1406,7 @@ def plan(chain_path, snapshot_from=None, cache=None):
         if cache is not None and not found:
             cache.swept.add(s)
     out = {'schema': 'w5-retention-plan/v1', 'chain': chain['chain'], 'arm': chain['arm'], 'latest': latest,
-           'arm_lag': {'chain_path': Path(chain_path).as_posix(), 'status': lag_status_made},
+           'arm_lag': {'chain_path': Path(chain_path).resolve().as_posix(), 'status': lag_status_made},
            'snapshot_from': snapshot_from, 'checkpoints': checkpoints, 'trajectories': trajectories,
            'bytes': sum(c['bytes'] for c in checkpoints) + sum(t['bytes'] for t in trajectories)}
     if guarded(chain):  # absent otherwise: an ordinary plan keeps its bytes
@@ -1421,33 +1421,14 @@ def plan(chain_path, snapshot_from=None, cache=None):
     return out
 
 
-def plan_chains(plan_doc):
-    """The manifests (`chain.json`) of the chains a plan without the arm record touches, read-only: its carried
-    chain directory's, and the nearest `chain.json` above each listed file. A listed file under no manifest
-    refuses (its chain's arm cannot be checked)."""
-    found, seen = set(), {}
-    if plan_doc.get('own_dir') and (Path(plan_doc['own_dir']) / 'chain.json').is_file():
-        found.add(Path(plan_doc['own_dir']) / 'chain.json')
-    for kind in ('checkpoints', 'trajectories'):
-        for item in plan_doc.get(kind) or []:
-            for parent in Path(item['path']).parents:
-                if parent not in seen:
-                    seen[parent] = (parent / 'chain.json').is_file()
-                if seen[parent]:
-                    found.add(parent / 'chain.json')
-                    break
-            else:
-                raise SystemExit(f"stop: a plan without the arm record lists {item['path']}, under no chain "
-                                 'manifest: plan again')
-    return sorted(found)
-
-
 def apply(plan_doc, log_path, hold=None):
     """Deletes (or moves under `hold`, same volume) every planned file, appending one log line per file.
     Checkpoints are regenerable by replay against their recorded hashes; trajectories by recollection."""
     done, touched = 0, []
     made = plan_doc.get('arm_lag')
     if made is not None:  # the arm decision the plan was made under still holds, before the log or any file moves
+        if not Path(made['chain_path']).is_absolute():
+            raise SystemExit(f"stop: the plan names its chain by a relative path ({made['chain_path']}): plan again")
         now = manifest_arm_lag(made['chain_path'])
         if now != made['status']:
             raise SystemExit(f"stop: the plan was made with the chain's arm {made['status']}, now {now}: plan again")
@@ -1472,12 +1453,8 @@ def apply(plan_doc, log_path, hold=None):
                    if not unlinked_inside(Path(hold) / Path(i['path']).relative_to(Path(i['path']).anchor), hold)]
             if bad:
                 raise SystemExit(f'stop: a hold destination has a link in its path: {bad[:3]}')
-    if made is None:  # a plan written before the record: made under a plain arm, so its chain's arm must be plain
-        for chain_path in plan_chains(plan_doc):  # read-only, after the path checks and before the log or any file
-            now = manifest_arm_lag(chain_path)
-            if now != LAG_PLAIN:
-                raise SystemExit(f"stop: a plan without the arm record applies only to a plain chain; "
-                                 f"{chain_path}'s arm is {now}: plan again")
+    if made is None:  # after the path checks, before the log or any file
+        raise SystemExit('stop: the plan has no arm record: made before this version: plan again')
     try:
         with open(log_path, 'a', encoding='utf-8') as log:
             for kind in ('checkpoints', 'trajectories'):
