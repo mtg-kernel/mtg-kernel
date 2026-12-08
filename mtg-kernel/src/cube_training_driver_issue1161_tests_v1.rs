@@ -1463,3 +1463,40 @@ fn a_stored_checkpoint_that_fails_validation_is_damage() {
         "{error:?}"
     );
 }
+
+/// Round 3 (PR CI at 0470504cc): main's refusal order. As in the eternal
+/// kill-recovery test, a published update's committed stop is rewritten with
+/// extra whitespace and its ledger copy torn, and the run is reopened with a
+/// plan that differs from the saved one. D8 rolls the stop forward (the
+/// ledger copy restored byte for byte) and refuses on the stop before the
+/// run-pin, plan and tripwire-mode comparison; L3 refuses on the stop,
+/// read-only, also before that comparison.
+#[test]
+fn a_stopped_run_refuses_on_its_stop_before_the_plan_comparison() {
+    for policy in [
+        HostLossPolicy::AbandonTouchedBatch,
+        HostLossPolicy::ReplayInterruptedBatch,
+    ] {
+        let scratch = Scratch::new("stop-order");
+        let root = scratch.join("b1");
+        drop(publish(config(&root, 2, policy), &natural(), 2));
+        let mut stop = json_bytes(&tripwire_stop(1)).unwrap();
+        stop.extend_from_slice(b"  \n");
+        commit_file(&root.join("updates/update-0001"), "stop.json", &stop);
+        fs::create_dir_all(root.join("stops")).unwrap();
+        fs::write(root.join("stops/stop-0000.json"), b"{").unwrap();
+        // A plan that differs from the saved one: three updates, not two.
+        let changed = config(&root, 3, policy);
+        assert_eq!(
+            TrainingDriver::open(changed, rows(), 1234).err(),
+            Some(TrainingDriverError::StoppedWithoutResolution),
+            "{policy:?}"
+        );
+        let ledger = fs::read(root.join("stops/stop-0000.json")).unwrap();
+        if policy == HostLossPolicy::AbandonTouchedBatch {
+            assert_eq!(ledger, stop);
+        } else {
+            assert_eq!(ledger, b"{");
+        }
+    }
+}

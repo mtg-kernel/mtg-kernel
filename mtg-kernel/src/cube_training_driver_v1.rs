@@ -2386,6 +2386,8 @@ struct PlannedStore {
     /// The bytes of every file recovery or open plans to write.
     planned: BTreeMap<PathBuf, Vec<u8>>,
     recovery: Vec<RecoveryStep>,
+    /// Whether recovery writes a stop's ledger copy (a run that holds a stop).
+    ledger_copies: bool,
     /// Open's own writes, in order: path, bytes, and whether it replaces.
     writes: Vec<(PathBuf, Vec<u8>, bool)>,
     /// The published batches after recovery: index, `updates/<name>`.
@@ -2400,6 +2402,7 @@ impl PlannedStore {
             renamed: BTreeMap::new(),
             planned: BTreeMap::new(),
             recovery: Vec::new(),
+            ledger_copies: false,
             writes: Vec::new(),
             published: Vec::new(),
         }
@@ -2690,6 +2693,7 @@ impl PlannedStore {
                     replace,
                 });
                 self.recovery.push(RecoveryStep::Verify { path, digest });
+                self.ledger_copies = true;
             }
         }
         Ok(())
@@ -3753,16 +3757,29 @@ impl TrainingDriver {
         // writes are skipped; nothing in the builder's directory is written.
         let read_only = config.open_intent == OpenIntent::ReadCompletedBuilder;
         let mut store = PlannedStore::new(&config.root, config.runtime_host.as_deref());
-        if !read_only {
-            store.plan_recovery(replay_uncommitted_batch)?;
-        }
         let run_path = config.root.join("run.json");
+        // Main's refusal order (#1161 round 3, PR CI): a resumed run's plan is
+        // compared before recovery, as before the receipt was published.
         if resume_receipt.is_some() {
             let saved: RunConfig = store.read_json(&run_path)?;
             if config.segment == Segment::PickPhase && config.boundary.is_none() {
                 config.boundary = saved.boundary.clone();
             }
             check_run_plan(&saved, &config)?;
+        }
+        let mut recovered = false;
+        if !read_only {
+            store.plan_recovery(replay_uncommitted_batch)?;
+            // Main's refusal order (#1161 round 3, PR CI): a run that holds a
+            // stop refuses on it right after recovery, before the run-pin,
+            // plan and tripwire-mode comparison and every later check. D8
+            // first rolls a committed stop forward (residual 1); L3 has
+            // already refused any stop, read-only, in check_resume.
+            if store.ledger_copies || !stop_paths(&config.root)?.is_empty() {
+                store.apply_recovery()?;
+                recovered = true;
+                check_stop_ledger(&config.root)?;
+            }
         }
         let indices = store.plan_published()?;
         if config.segment == Segment::PickPhase {
@@ -3999,7 +4016,7 @@ impl TrainingDriver {
             Some(receipt) => Some(RunnerMarker::open(&config.root, Some(receipt))?),
             None => None,
         };
-        if !read_only {
+        if !read_only && !recovered {
             store.apply_recovery()?;
         }
         check_stop_ledger(&config.root)?;
