@@ -1163,18 +1163,10 @@ pub(super) enum Settled {
 /// | absent | absent | `Fresh` (a provisional record is discarded) | "no recorded preparation host" |
 /// | absent | present in any form | B1's clearing advice | prepare B1 first |
 /// | this host | any | B1's clearing advice ("already prepared") | `Committed` |
-pub(super) fn settle_first_preparation(
-    root: &Path,
-    lineage: u64,
-    requested: &str,
-    machine: &str,
-    b1_prepare: bool,
-) -> ResultBox<Settled> {
-    settle_with_replacement(root, lineage, requested, machine, b1_prepare, None)
-}
-
-/// [`settle_first_preparation`] with the lineage's latest signed replacement
-/// host (PR4), which stands in front of the committed record once one exists.
+///
+/// PR4: `replacement` is the lineage's latest signed replacement host, which
+/// stands in front of the committed record once one exists (no replacement:
+/// the committed record alone, as in PR2).
 pub(super) fn settle_with_replacement(
     root: &Path,
     lineage: u64,
