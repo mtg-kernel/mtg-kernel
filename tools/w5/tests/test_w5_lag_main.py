@@ -201,6 +201,25 @@ class LagEndpointReplay(unittest.TestCase):
         self.assertFalse((self.man_path.parent / 'replay').exists())
         self.assertFalse((self.man_path.parent / 'SELECTED.json').exists())
 
+    def test_rows_without_lag_still_make_a_lag_chain(self):
+        """Index rows written without `lag` (by main's indexer) do not make a lag chain's replay possible: the chain's
+        configs decide, and select_endpoint refuses before it writes anything."""
+        cache = retention.index_path(self.man_path)
+        rows = [json.loads(line) for line in cache.read_text(encoding='utf-8').splitlines()]
+        self.assertTrue(all(r.get('lag') for r in rows))
+        with open(cache, 'w', encoding='utf-8', newline='\n') as f:
+            for row in rows:
+                row.pop('lag', None)
+                f.write(json.dumps(row) + '\n')
+        info = self.info()
+        self.assertFalse(any('lag' in r for r in info['records']))
+        before = self.tree()
+        with mock.patch.object(chains, 'launch_replay') as launch, \
+                self.assertRaisesRegex(SystemExit, 'not supported in this release'):
+            chains.select_endpoint(self.plan, self.path, info, 5, {'headroom': 10**12})
+        launch.assert_not_called()
+        self.assertEqual(self.tree(), before)
+
     def test_a_kept_lag_endpoint_is_selected_as_before(self):
         info = self.info()
         sel = chains.select_endpoint(self.plan, self.path, info, 8, {'headroom': 10**12})

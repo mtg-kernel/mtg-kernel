@@ -1,4 +1,6 @@
 """W5 tools: the w5-xact-v1 mirror and the retention, budget and selection rules, on synthetic chain trees."""
+import contextlib
+import io
 import json
 import shutil
 import subprocess
@@ -365,6 +367,115 @@ class RetentionTests(unittest.TestCase):
             self.assertNotIn('endpoint_input_checkpoint', receipt)
             manifest = retention.prune_manifest(chain, records, 65, receipt)
             self.assertNotIn('behaviour_predecessor', manifest['keep'])
+
+    def test_the_lag_rule_is_chain_level(self):
+        """Review round 4: whether a chain is a lag chain is decided from its segment configs (or its arm's base),
+        not from index rows, for selection, PRUNE and replay configs. Boundary 1 (whose predecessor is the parent),
+        rows written without `lag`, and a chain that turns the lag on part way are all lag chains: endpoint replay is
+        refused and kept endpoints keep their predecessors."""
+        with tempfile.TemporaryDirectory() as tmp:
+            chain_path = make_chain(tmp, 'X', segments=4, per_segment=64, complete_last=False, lag=True)
+            chain, records = retention.index(chain_path)
+            by_boundary = {r['boundary']: r for r in records}
+            self.assertTrue(retention.chain_lagged(chain))
+            # Boundary 1 stands alone when intact (its predecessor is the parent), keeps no predecessor in the PRUNE
+            # manifest, and a replay receipt for it is refused.
+            self.assertIsNone(retention.select(chain, records, r_usec=1_000)['replay'])
+            manifest = retention.prune_manifest(chain, records, 1)
+            self.assertEqual([k['boundary'] for k in manifest['keep']['selected_checkpoint']], [1])
+            self.assertNotIn('behaviour_predecessor', manifest['keep'])
+            receipt = {'equal': True, 'endpoint_boundary': 1, 'endpoint_checkpoint': by_boundary[1]['checkpoint'],
+                       'endpoint_after_state_sha256': by_boundary[1]['after_state_sha256']}
+            with self.assertRaisesRegex(SystemExit, 'not supported in this release'):
+                retention.prune_manifest(chain, records, 1, receipt)
+            one = Path(by_boundary[1]['checkpoint']['path'])
+            good = one.read_bytes()
+            one.write_bytes(b'corrupt in place')
+            with self.assertRaisesRegex(SystemExit, 'not supported in this release'):
+                retention.select(chain, records, r_usec=1_000)
+            one.write_bytes(good)
+
+            # Rows written without `lag` (as main's indexer wrote them) change no selection or PRUNE decision (the
+            # rolling plan above them reads rows; it ran first here, keeping 63 and 127 beside 64 and 128).
+            retention.apply(retention.plan(chain_path), Path(tmp) / 'log.jsonl')
+            cache = retention.index_path(chain_path)
+            rows = [json.loads(line) for line in cache.read_text(encoding='utf-8').splitlines()]
+            with open(cache, 'w', encoding='utf-8', newline='\n') as f:
+                for row in rows:
+                    row.pop('lag', None)
+                    f.write(json.dumps(row) + '\n')
+            chain, records = retention.index(chain_path)
+            self.assertFalse(any('lag' in r for r in records))
+            with self.assertRaisesRegex(SystemExit, 'not supported in this release'):
+                retention.select(chain, records, r_usec=100_000)
+            self.assertIsNone(retention.select(chain, records, r_usec=64_000)['replay'])
+            self.assertEqual([k['boundary'] for k in
+                              retention.prune_manifest(chain, records, 64)['keep']['behaviour_predecessor']], [63])
+            Path(by_boundary[63]['checkpoint']['path']).unlink()  # 64 is no longer paired: refused, not replayed
+            with self.assertRaisesRegex(SystemExit, 'not supported in this release'):
+                retention.select(chain, records, r_usec=64_000)
+            with self.assertRaisesRegex(SystemExit, 'behaviour predecessor is not on disk'):
+                retention.prune_manifest(chain, records, 64)
+
+            # A chain that turns the lag on at segment 2: a replay config of any range, an L0-to-L1 one included, is
+            # refused (main's check read only the first segment of the range).
+            mixed = make_chain(Path(tmp) / 'mixed', 'X', segments=4, per_segment=64, complete_last=False)
+            for s in (2, 3):
+                path = Path(tmp) / 'mixed' / f'X-seg{s:03d}.json'
+                path.write_text(json.dumps(dict(json.loads(path.read_text()), collection_policy_lag_v1=1)))
+            chain = retention.load_chain(mixed)
+            self.assertTrue(retention.chain_lagged(chain))
+            _, mixed_records = retention.index(mixed)
+            by_b = {r['boundary']: r for r in mixed_records}
+            for start in (64, 0):
+                spec = {'endpoint_boundary': 150, 'replay': {
+                    'chain': chain['chain'], 'updates': 150 - start, 'expected': [],
+                    'from': {'boundary': start, 'checkpoint': by_b[start]['checkpoint'] if start else None}}}
+                with self.assertRaisesRegex(SystemExit, 'not supported in this release'):
+                    retention.replay_config(chain, spec, Path(tmp) / 'r150')
+            # Without the lag anywhere the same range replays as on main.
+            plain = make_chain(Path(tmp) / 'plain', 'X', segments=4, per_segment=64, complete_last=False)
+            retention.apply(retention.plan(plain), Path(tmp) / 'plain.jsonl')
+            pchain, plain_records = retention.index(plain)
+            self.assertFalse(retention.chain_lagged(pchain))
+            spec = retention.select(pchain, plain_records, r_usec=100_000)
+            self.assertEqual(spec['replay']['from']['boundary'], 64)
+            self.assertEqual(len(retention.replay_config(pchain, spec, Path(tmp) / 'rp')['iterations']), 36)
+
+    def test_a_refused_lag_request_takes_no_lock_and_appends_no_rows(self):
+        """The command line decides a lag chain's refusal from its configs before the writable indexer: select,
+        replay-config and prune-manifest with a replay receipt leave no index lock, index file or output; a lag
+        chain's kept-endpoint select reads a read-only index and writes nothing either."""
+        with tempfile.TemporaryDirectory() as tmp:
+            chain_path = make_chain(tmp, 'X', segments=2, per_segment=64, complete_last=False, lag=True)
+            (Path(tmp) / 'X-seg000' / 'iterations' / '000004' /
+                 'attempt-000000' / 'update' / 'checkpoint.json').unlink()  # boundary 5 needs a replay
+
+            def tree():
+                return sorted(p.as_posix() for p in Path(tmp).rglob('*'))
+            before = tree()
+            spec = Path(tmp) / 'spec.json'
+            spec.write_text(json.dumps({'endpoint_boundary': 5, 'replay': {
+                'chain': 'c', 'updates': 5, 'expected': [], 'from': {'boundary': 0, 'checkpoint': None}}}))
+            receipt = Path(tmp) / 'receipt.json'
+            receipt.write_text(json.dumps({'equal': True, 'endpoint_boundary': 5}))
+            before = tree()
+            out = io.StringIO()
+            for argv in (['select', str(chain_path), '5000'],
+                         ['replay-config', str(chain_path), str(spec), str(Path(tmp) / 'cfg.json'),
+                          str(Path(tmp) / 'native')],
+                         ['prune-manifest', str(chain_path), '5', str(Path(tmp) / 'prune.json'), '--replay-receipt',
+                          str(receipt)]):
+                with self.subTest(argv[0]), self.assertRaisesRegex(SystemExit, 'not supported in this release'), \
+                        contextlib.redirect_stdout(out):
+                    retention.main(argv)
+                self.assertEqual(tree(), before)
+            self.assertFalse(retention.index_path(chain_path).exists())
+            self.assertFalse(Path(chain_path).with_suffix('.index.lock').exists())
+            with contextlib.redirect_stdout(out):
+                retention.main(['select', str(chain_path), '4000'])  # kept 4 beside 3: read-only, selected
+            self.assertIn('"endpoint_boundary": 4', out.getvalue())
+            self.assertEqual(tree(), before)
 
     def test_replay_refuses_history_relative_opponents(self):
         with tempfile.TemporaryDirectory() as tmp:
