@@ -23,7 +23,7 @@ pub use m5::{
 #[path = "cube_training_resume_v1.rs"]
 mod resume;
 pub use resume::ResumeAuthorization;
-use resume::{check_resume, RunLock, RunnerMarker};
+use resume::{check_resume, durable_receipts, refuse_stops, RunLock, RunnerMarker};
 
 use crate::cube_draft_v1::{uniform_index, CubePool, GameEnd, SEATS};
 use crate::cube_learned_seat_v1::{
@@ -1924,6 +1924,22 @@ fn batch_has_stop(
     Ok(false)
 }
 
+/// #1161 round 4 item 2: the batches the stop ledger holds a readable record
+/// for. A torn record names none; a failed read is an error.
+fn ledgered_batches(root: &Path) -> Result<std::collections::BTreeSet<u64>, TrainingDriverError> {
+    let mut batches = std::collections::BTreeSet::new();
+    for path in stop_paths(root)? {
+        match read_json::<StopRecord>(&path) {
+            Ok(stop) => {
+                batches.insert(stop.batch_index);
+            }
+            Err(TrainingDriverError::Io(message)) => return Err(TrainingDriverError::Io(message)),
+            Err(_) => {}
+        }
+    }
+    Ok(batches)
+}
+
 fn ledger_path_for_kind(
     root: &Path,
     stop: &StopRecord,
@@ -2443,8 +2459,6 @@ struct PlannedStore {
     /// The bytes of every file recovery or open plans to write.
     planned: BTreeMap<PathBuf, Vec<u8>>,
     recovery: Vec<RecoveryStep>,
-    /// Whether recovery writes a stop's ledger copy (a run that holds a stop).
-    ledger_copies: bool,
     /// Every ledger record the plan resolved a committed stop to, in order.
     ledger_writes: Vec<PlannedLedgerWrite>,
     /// Open's own writes, in order: path, bytes, and whether it replaces.
@@ -2461,7 +2475,6 @@ impl PlannedStore {
             renamed: BTreeMap::new(),
             planned: BTreeMap::new(),
             recovery: Vec::new(),
-            ledger_copies: false,
             ledger_writes: Vec::new(),
             writes: Vec::new(),
             published: Vec::new(),
@@ -2613,23 +2626,7 @@ impl PlannedStore {
                 .ok_or_else(|| invalid("invalid pending update name"))?;
             if let Some(commit) = read_commit(&directory, update, false, self.host.as_deref())? {
                 check_sampled_commit(sampled, &commit)?;
-                let destination = updates.join(&name);
-                let rename = if destination.try_exists()? {
-                    if fs::read(destination.join("commit.json"))?
-                        != fs::read(directory.join("commit.json"))?
-                    {
-                        return Err(invalid("pending and published commits differ"));
-                    }
-                    false
-                } else {
-                    self.renamed.insert(destination.clone(), directory.clone());
-                    true
-                };
-                self.recovery.push(RecoveryStep::Publish {
-                    pending: directory,
-                    destination: destination.clone(),
-                    rename,
-                });
+                let destination = self.plan_publish(directory, &name)?;
                 self.plan_mirrors(&destination, update)?;
                 handled.insert(destination);
                 continue;
@@ -2658,9 +2655,107 @@ impl PlannedStore {
         Ok(())
     }
 
+    /// A committed pending batch's publication, planned: renamed into
+    /// `updates/` under its own name, or dropped when `updates/` already holds
+    /// the same commit. Returns its `updates/` path.
+    fn plan_publish(
+        &mut self,
+        directory: PathBuf,
+        name: &str,
+    ) -> Result<PathBuf, TrainingDriverError> {
+        let destination = self.root.join("updates").join(name);
+        let rename = if destination.try_exists()? {
+            if fs::read(destination.join("commit.json"))?
+                != fs::read(directory.join("commit.json"))?
+            {
+                return Err(invalid("pending and published commits differ"));
+            }
+            false
+        } else {
+            self.renamed.insert(destination.clone(), directory.clone());
+            true
+        };
+        self.recovery.push(RecoveryStep::Publish {
+            pending: directory,
+            destination: destination.clone(),
+            rename,
+        });
+        Ok(destination)
+    }
+
+    /// #1161 round 4 item 2: D8's outstanding stops, planned read-only and
+    /// checked as recovery checks them. A stop is outstanding when a
+    /// committed stop's ledger copy is missing or differs, or when a committed
+    /// pending batch holds a stop, committed or in the ledger, for its own
+    /// batch. Each such batch's publication is finished as the runner
+    /// finishes it, in its order: the rename, the batch's own league and
+    /// pilot-path mirrors, then its stop's ledger copy and readback. Nothing
+    /// is planned for any other batch. Returns whether a stop is outstanding.
+    fn plan_stops(&mut self) -> Result<bool, TrainingDriverError> {
+        let root = self.root.clone();
+        let sampled = run_samples_pilot_path(&root)?;
+        let ledgered = ledgered_batches(&root)?;
+        let mut handled = std::collections::BTreeSet::new();
+        for directory in update_directories(&root.join("pending"))? {
+            // A name that is not update-<index> holds no committed batch
+            // (recovery refuses it later, when nothing is stopped).
+            let Some(name) = directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Some(update) = name
+                .strip_prefix("update-")
+                .and_then(|value| value.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let Some(commit) = read_commit(&directory, update, false, self.host.as_deref())? else {
+                continue;
+            };
+            if !commit.files.contains_key("stop.json") && !ledgered.contains(&update) {
+                continue;
+            }
+            check_sampled_commit(sampled, &commit)?;
+            let destination = self.plan_publish(directory, &name)?;
+            self.plan_index_mirrors(&destination, update)?;
+            self.plan_ledger_copy(&destination, update)?;
+            handled.insert(destination);
+        }
+        for directory in update_directories(&root.join("updates"))? {
+            if handled.contains(&directory) {
+                continue;
+            }
+            let Ok(update) = index_from_update_path(&directory) else {
+                continue;
+            };
+            let Some((record, bytes, _)) = staged_stop_copy(&directory, update)? else {
+                continue;
+            };
+            if self.ledger_copy_current(&record, &bytes)? {
+                continue;
+            }
+            self.plan_index_mirrors(&directory, update)?;
+            self.plan_ledger_copy(&directory, update)?;
+        }
+        Ok(!self.recovery.is_empty())
+    }
+
     /// The mirrors and ledger copy of the published batch `directory`
     /// (its `updates/` path), planned as recovery restores them.
     fn plan_mirrors(&mut self, directory: &Path, update: u64) -> Result<(), TrainingDriverError> {
+        self.plan_index_mirrors(directory, update)?;
+        self.plan_ledger_copy(directory, update)
+    }
+
+    /// The league and pilot-path mirrors of the published batch `directory`.
+    fn plan_index_mirrors(
+        &mut self,
+        directory: &Path,
+        update: u64,
+    ) -> Result<(), TrainingDriverError> {
         let root = self.root.clone();
         let source = self.resolve(directory);
         // The league mirror is immutable: absent, or exactly the staged snapshot.
@@ -2699,8 +2794,19 @@ impl PlannedStore {
                 });
             }
         }
-        // The stop's ledger copy, as `published_stop` writes it, resolved
-        // against the copies already planned and the ledger on disk.
+        Ok(())
+    }
+
+    /// The ledger copy of the published batch `directory`'s committed stop,
+    /// as `published_stop` writes it, resolved against the copies already
+    /// planned and the ledger on disk, then read back against its commit.
+    fn plan_ledger_copy(
+        &mut self,
+        directory: &Path,
+        update: u64,
+    ) -> Result<(), TrainingDriverError> {
+        let root = self.root.clone();
+        let source = self.resolve(directory);
         if let Some((record, bytes, digest)) = staged_stop_copy(&source, update)? {
             let (path, replace) = match self.ledger_target(&record)? {
                 Some(path) => (path, true),
@@ -2735,10 +2841,21 @@ impl PlannedStore {
                     replace,
                 });
                 self.recovery.push(RecoveryStep::Verify { path, digest });
-                self.ledger_copies = true;
             }
         }
         Ok(())
+    }
+
+    /// Whether a committed stop's ledger copy holds exactly its bytes.
+    fn ledger_copy_current(
+        &self,
+        record: &StopRecord,
+        bytes: &[u8],
+    ) -> Result<bool, TrainingDriverError> {
+        Ok(match self.ledger_target(record)? {
+            Some(path) => self.read(&path)?.as_deref() == Some(bytes),
+            None => false,
+        })
     }
 
     /// #1161 round 4 item 3: the ledger record a committed stop's copy goes
@@ -3677,26 +3794,20 @@ impl TrainingDriver {
                 "open_existing_pick_phase requires a prepared pick-phase run",
             ));
         }
-        let journal = config.root.join("pick-boundary.json");
-        let record: BoundaryRecord = read_json(&journal)?;
-        record.checkpoint.validate()?;
+        // The staged journal is read before the lock, so a missing one
+        // refuses before anything is created. #1161 round 4 item 2: its
+        // checks (validation, the layout comparison, the model it restores)
+        // run under the lock, after the stop classification, in
+        // `open_from_state`, which restores the model into this template.
+        read_json::<BoundaryRecord>(&config.root.join("pick-boundary.json"))?;
         let template =
             ModelV1::initialise_v1(rows.rows(), rows.table_width(), rows.dense_width(), 0)
                 .map_err(|error| TrainingDriverError::Update(error.to_string()))?;
-        if record.checkpoint.parameter_layout_sha256 != model_layout_pin(&template) {
-            return Err(invalid(
-                "pick-phase initial checkpoint parameter layout differs from model",
-            ));
-        }
-        let (model, optimizer) = record
-            .checkpoint
-            .model
-            .restore(template, record.checkpoint.head_updates)
-            .map_err(TrainingDriverError::Update)?;
+        let optimizer = Optimizer::new(&template);
         Self::open_from_state(
             config,
             rows,
-            model,
+            template,
             optimizer,
             Vec::new(),
             Vec::new(),
@@ -3709,8 +3820,8 @@ impl TrainingDriver {
     fn open_from_state(
         mut config: RunConfig,
         rows: Arc<ModelCardRowsV1>,
-        initial_model: ModelV1,
-        initial_optimizer: Optimizer,
+        mut initial_model: ModelV1,
+        mut initial_optimizer: Optimizer,
         initial_lineage: Vec<LineageSegment>,
         initial_league: Vec<LeagueEntry>,
         builder_boundary: Option<PickInheritance<'_>>,
@@ -3753,6 +3864,15 @@ impl TrainingDriver {
         // #1161 round 4 item 1: no links anywhere in the store, checked
         // before open reads anything else in it.
         refuse_store_links(&config.root)?;
+        // #1161 round 4 item 2: the durable receipts are validated, and then
+        // the stop state is classified once, before any comparison of plan,
+        // pin, range or tripwire and before any recovery step, on every entry
+        // point. Only a run that holds no stop continues; D8 first finishes
+        // the publication of a batch whose stop is outstanding, and nothing
+        // else (residual 1).
+        let receipts = durable_receipts(&config.root)?;
+        let read_only = config.open_intent == OpenIntent::ReadCompletedBuilder;
+        refuse_stops(&config, read_only)?;
         let initial_path = config.root.join("initial/checkpoint.json");
         if verify_initial_checkpoint {
             if config.segment == Segment::BuilderOnly && initial_path.try_exists()? {
@@ -3781,9 +3901,22 @@ impl TrainingDriver {
                     ));
                 }
             } else if config.segment == Segment::PickPhase {
+                // A prepared pick phase (`open_existing_pick_phase`, the only
+                // caller here): its journal's checkpoint is validated, its
+                // layout compared and its model restored into the template.
                 let journal = config.root.join("pick-boundary.json");
                 let record: BoundaryRecord = read_json(&journal)?;
                 record.checkpoint.validate()?;
+                if record.checkpoint.parameter_layout_sha256 != model_layout_pin(&initial_model) {
+                    return Err(invalid(
+                        "pick-phase initial checkpoint parameter layout differs from model",
+                    ));
+                }
+                (initial_model, initial_optimizer) = record
+                    .checkpoint
+                    .model
+                    .restore(initial_model, record.checkpoint.head_updates)
+                    .map_err(TrainingDriverError::Update)?;
                 if record.config.boundary.is_none()
                     || record.checkpoint.boundary != record.config.boundary
                     || record.checkpoint.segment != Segment::PickPhase
@@ -3821,7 +3954,7 @@ impl TrainingDriver {
                 }
             }
         }
-        let resume_receipt = check_resume(&config, &run_lock)?;
+        let resume_receipt = check_resume(&config, &run_lock, receipts)?;
         let replay_uncommitted_batch =
             if config.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch {
                 resume_receipt.as_ref().map(|receipt| receipt.batch_index)
@@ -3836,10 +3969,10 @@ impl TrainingDriver {
         // published and no pending state is removed until the plan passes.
         //
         // Round 20 finding 1: a completed builder opened as a pick phase's
-        // predecessor is read-only. Its preflight requires no marker and no
-        // pending batch, so there is nothing to recover, and recovery's repair
-        // writes are skipped; nothing in the builder's directory is written.
-        let read_only = config.open_intent == OpenIntent::ReadCompletedBuilder;
+        // predecessor is read-only (`read_only` above). Its preflight requires
+        // no marker and no pending batch, so there is nothing to recover, and
+        // recovery's repair writes are skipped; nothing in the builder's
+        // directory is written.
         let mut store = PlannedStore::new(&config.root, config.runtime_host.as_deref());
         let run_path = config.root.join("run.json");
         // Main's refusal order (#1161 round 3, PR CI): a resumed run's plan is
@@ -3851,19 +3984,8 @@ impl TrainingDriver {
             }
             check_run_plan(&saved, &config)?;
         }
-        let mut recovered = false;
         if !read_only {
             store.plan_recovery(replay_uncommitted_batch)?;
-            // Main's refusal order (#1161 round 3, PR CI): a run that holds a
-            // stop refuses on it right after recovery, before the run-pin,
-            // plan and tripwire-mode comparison and every later check. D8
-            // first rolls a committed stop forward (residual 1); L3 has
-            // already refused any stop, read-only, in check_resume.
-            if store.ledger_copies || !stop_paths(&config.root)?.is_empty() {
-                store.apply_recovery()?;
-                recovered = true;
-                check_stop_ledger(&config.root)?;
-            }
         }
         let indices = store.plan_published()?;
         if config.segment == Segment::PickPhase {
@@ -4094,13 +4216,14 @@ impl TrainingDriver {
             }
         }
         // The plan has passed: the first write. The receipt and marker, then
-        // recovery, then (a stopped run refuses here, after rolling its
-        // committed stop forward) open's own writes, all as planned.
+        // recovery, then open's own writes, all as planned. (A stopped run
+        // was refused before the comparisons, by `refuse_stops`; the ledger
+        // check after recovery stays as a guard.)
         let runner = match resume_receipt {
             Some(receipt) => Some(RunnerMarker::open(&config.root, Some(receipt))?),
             None => None,
         };
-        if !read_only && !recovered {
+        if !read_only {
             store.apply_recovery()?;
         }
         check_stop_ledger(&config.root)?;

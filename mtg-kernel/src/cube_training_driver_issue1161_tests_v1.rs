@@ -1711,3 +1711,128 @@ fn a_link_anywhere_in_a_store_is_damage() {
     unlink_directory(&nested);
     drop(TrainingDriver::open(d8(&root), rows(), 1234).expect("reopens once the link is gone"));
 }
+
+/// A pick-phase run `test/k1` of `updates` updates under `policy`.
+fn pick_config(root: &Path, updates: u64, policy: HostLossPolicy) -> RunConfig {
+    let mut config = config(root, updates, policy);
+    config.run = "k1".to_owned();
+    config.segment = Segment::PickPhase;
+    config.train_sets = Segment::PickPhase.train_sets();
+    config
+}
+
+/// Round 4 item 2 (finding 1): a prepared pick phase classifies its stop
+/// first. Its last update's committed stop is rewritten with extra
+/// whitespace and its ledger copy torn, and `open_existing_pick_phase`
+/// reopens it with a changed update range. D8 rolls the stop forward (the
+/// ledger copy restored byte for byte) and refuses on it; L3 refuses on it
+/// read-only. Neither reaches the boundary journal's plan comparison.
+#[test]
+fn a_stopped_pick_phase_refuses_on_its_stop_before_the_plan_comparison() {
+    for policy in [
+        HostLossPolicy::AbandonTouchedBatch,
+        HostLossPolicy::ReplayInterruptedBatch,
+    ] {
+        let scratch = Scratch::new("pick-stop");
+        let builder = publish(config(&scratch.join("b1"), 1, policy), &natural(), 1);
+        let root = scratch.join("k1");
+        let mut picks =
+            TrainingDriver::start_pick_phase(&builder, pick_config(&root, 2, policy)).unwrap();
+        for update in 0..2 {
+            assert_eq!(
+                picks.run_next_update(&pool(), &natural()),
+                Ok(RunOutcome::Published { update })
+            );
+        }
+        drop(picks);
+        drop(builder);
+        let mut stop = json_bytes(&tripwire_stop(1)).unwrap();
+        stop.extend_from_slice(b"  \n");
+        commit_file(&root.join("updates/update-0001"), "stop.json", &stop);
+        fs::create_dir_all(root.join("stops")).unwrap();
+        fs::write(root.join("stops/stop-0000.json"), b"{").unwrap();
+        // A plan that differs from the staged one: three updates, not two.
+        assert_eq!(
+            TrainingDriver::open_existing_pick_phase(pick_config(&root, 3, policy), rows()).err(),
+            Some(TrainingDriverError::StoppedWithoutResolution),
+            "{policy:?}"
+        );
+        let ledger = fs::read(root.join("stops/stop-0000.json")).unwrap();
+        if policy == HostLossPolicy::AbandonTouchedBatch {
+            assert_eq!(ledger, stop);
+        } else {
+            assert_eq!(ledger, b"{");
+        }
+    }
+}
+
+/// Round 4 item 2 (finding 5): a stop refuses before any repair it does not
+/// need. A clean D8 store with a ledger-only stop and a missing league mirror
+/// is refused with no write. With a committed stop outstanding in pending
+/// batch 1 instead, D8 finishes batch 1's publication only (its rename and
+/// its ledger copy) and refuses, and batch 0's missing mirror stays missing.
+/// A committed pending batch whose stop is in the ledger (main's I/O stop
+/// during publication) still has its publication finished before the
+/// refusal, as on main.
+#[test]
+fn a_stop_refuses_before_any_unrelated_repair() {
+    let scratch = Scratch::new("stop-first");
+    let d8 = |root: &Path| config(root, 2, HostLossPolicy::AbandonTouchedBatch);
+    let stage_pending = |root: &Path| {
+        let batch = root.join("pending/update-0001");
+        fs::create_dir_all(root.join("pending")).unwrap();
+        fs::rename(root.join("updates/update-0001"), &batch).unwrap();
+        batch
+    };
+
+    // Ledger-only: nothing is outstanding.
+    let root = scratch.join("ledger-only");
+    drop(publish(d8(&root), &natural(), 2));
+    let (mirror, _) = stage_league_snapshot(&root, 0);
+    assert!(!mirror.exists());
+    fs::create_dir_all(root.join("stops")).unwrap();
+    let ledgered = json_bytes(&tripwire_stop(2)).unwrap();
+    fs::write(root.join("stops/stop-0000.json"), &ledgered).unwrap();
+    assert_eq!(
+        refused(&root, d8(&root)),
+        TrainingDriverError::StoppedWithoutResolution
+    );
+    assert!(!mirror.exists());
+
+    // A committed stop outstanding in pending batch 1.
+    let root = scratch.join("outstanding");
+    drop(publish(d8(&root), &natural(), 2));
+    let (mirror, _) = stage_league_snapshot(&root, 0);
+    let batch = stage_pending(&root);
+    let stop = json_bytes(&tripwire_stop(1)).unwrap();
+    commit_file(&batch, "stop.json", &stop);
+    fs::write(root.join(MARKER), b"null\n").unwrap();
+    assert_eq!(
+        TrainingDriver::open(d8(&root), rows(), 1234).err(),
+        Some(TrainingDriverError::StoppedWithoutResolution)
+    );
+    assert!(!batch.exists());
+    assert!(root.join("updates/update-0001/stop.json").is_file());
+    assert_eq!(fs::read(root.join("stops/stop-0000.json")).unwrap(), stop);
+    assert!(!mirror.exists(), "batch 0's mirror is no part of batch 1");
+
+    // A committed pending batch whose publication logged its stop.
+    let root = scratch.join("ledgered");
+    drop(publish(d8(&root), &natural(), 2));
+    let batch = stage_pending(&root);
+    let mut io_stop = tripwire_stop(1);
+    io_stop.kind = "io_error".to_owned();
+    io_stop.firing = None;
+    fs::create_dir_all(root.join("stops")).unwrap();
+    fs::write(
+        root.join("stops/stop-0000.json"),
+        json_bytes(&io_stop).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        TrainingDriver::open(d8(&root), rows(), 1234).err(),
+        Some(TrainingDriverError::StoppedWithoutResolution)
+    );
+    assert!(!batch.exists());
+    assert!(root.join("updates/update-0001/commit.json").is_file());
+}
