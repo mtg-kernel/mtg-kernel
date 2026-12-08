@@ -1,7 +1,7 @@
 use super::{
     as_external, check_sampled_commit, check_stop_ledger, damaged, external_io,
-    index_from_update_path, invalid, json_bytes, ledger_path_for_kind, plan_recovery,
-    proof_mismatch, proof_unneeded, publish_bytes, publish_fresh_bytes, published_stage_target,
+    index_from_update_path, invalid, json_bytes, ledger_path_for_kind, proof_mismatch,
+    proof_unneeded, publish_bytes, publish_fresh_bytes, published_stage_target,
     published_update_indices, read_commit, read_json, record_process_death, replace_bytes,
     run_samples_pilot_path, sha256_hex, stop_paths, store_directory, sync_directory,
     sync_parent_chain, update_directories, update_name, HostLossPolicy, RunConfig, StopRecord,
@@ -327,9 +327,9 @@ pub(super) fn check_resume(
     for commit in &pending_commits {
         check_sampled_commit(sampled, commit)?;
     }
-    // #1161 finding 2: recovery is planned against its destinations before the
-    // receipt is published or the interrupted batch is deleted.
-    plan_recovery(config, next)?;
+    // #1161 finding 2: open plans recovery against its destinations, after
+    // this check and before the receipt is published or any pending state is
+    // deleted (`PlannedStore`).
     // #1161 finding 3 (round 2): every durable receipt is read and validated
     // before the already-used decision, so a damaged one is damage, never a
     // used entry.

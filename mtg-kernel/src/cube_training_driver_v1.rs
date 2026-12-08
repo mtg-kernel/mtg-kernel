@@ -1939,10 +1939,15 @@ fn write_stop_diagnostic(
     publish_fresh_bytes(root, &path, format!("{diagnostic}\n").as_bytes())
 }
 
-fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), TrainingDriverError> {
+/// A batch directory's committed stop record, checked against its commit:
+/// the record, its bytes and their digest. Nothing is written.
+fn staged_stop_copy(
+    directory: &Path,
+    update: u64,
+) -> Result<Option<(StopRecord, Vec<u8>, String)>, TrainingDriverError> {
     let path = directory.join("stop.json");
     if !path.try_exists()? {
-        return Ok(());
+        return Ok(None);
     }
     let commit: CommitManifest = read_json(&directory.join("commit.json"))?;
     let bytes = fs::read(path)?;
@@ -1954,6 +1959,13 @@ fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), Trai
     {
         return Err(damaged("published stop differs from commit.json"));
     }
+    Ok(Some((record, bytes, digest)))
+}
+
+fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), TrainingDriverError> {
+    let Some((record, bytes, digest)) = staged_stop_copy(directory, update)? else {
+        return Ok(());
+    };
     let paths = stop_paths(root)?;
     let target = match ledger_path_for_kind(root, &record)? {
         Some(path) => Some(path),
@@ -2198,9 +2210,28 @@ fn restore_update_pilot_path(
     update: u64,
     host: Option<&str>,
 ) -> Result<(), TrainingDriverError> {
+    let Some((dest, bytes)) = staged_pilot_mirror(root, update_dir, update, host)? else {
+        return Ok(());
+    };
+    create_directory_durably(root, &root.join("pilot_path"))?;
+    if dest.try_exists()? && fs::read(&dest)? == bytes {
+        return Ok(());
+    }
+    replace_bytes(root, &dest, &bytes)
+}
+
+/// The pilot-path mirror a batch directory's committed sidecar restores, with
+/// its bytes, checked (strict, host-free, pinned by the commit) as the restore
+/// checks them; nothing is written.
+fn staged_pilot_mirror(
+    root: &Path,
+    update_dir: &Path,
+    update: u64,
+    host: Option<&str>,
+) -> Result<Option<(PathBuf, Vec<u8>)>, TrainingDriverError> {
     let source = update_dir.join("pilot_path.json");
     if !source.try_exists()? {
-        return Ok(());
+        return Ok(None);
     }
     let bytes = fs::read(&source)?;
     refuse_host_text("pilot_path.json", &bytes, host)?;
@@ -2210,13 +2241,10 @@ fn restore_update_pilot_path(
             "published pilot_path.json differs from commit.json",
         ));
     }
-    let dir = root.join("pilot_path");
-    create_directory_durably(root, &dir)?;
-    let dest = dir.join(format!("{}.json", update_name(update)));
-    if dest.try_exists()? && fs::read(&dest)? == bytes {
-        return Ok(());
-    }
-    replace_bytes(root, &dest, &bytes)
+    let dest = root
+        .join("pilot_path")
+        .join(format!("{}.json", update_name(update)));
+    Ok(Some((dest, bytes)))
 }
 
 /// D11.7 item 3: a sampled run pins `pilot_path.json` in every commit.
@@ -2235,69 +2263,427 @@ fn check_sampled_commit(sampled: bool, commit: &CommitManifest) -> Result<(), Tr
     Ok(())
 }
 
+/// One step of recovery, planned read-only and applied only after open's
+/// whole plan has passed (#1161 round 2, findings 1 and 2).
+enum RecoveryStep {
+    /// A committed pending batch is published: renamed into `updates/`, or
+    /// dropped when `updates/` already holds the same commit.
+    Publish {
+        pending: PathBuf,
+        destination: PathBuf,
+        rename: bool,
+    },
+    /// An unfinished pending batch is discarded (replayed, or already ledgered).
+    Discard(PathBuf),
+    /// A mirror or ledger copy is written: published once, or replaced.
+    Write {
+        path: PathBuf,
+        bytes: Vec<u8>,
+        replace: bool,
+    },
+    /// A ledger copy written by the previous step is read back against its
+    /// commit digest.
+    Verify { path: PathBuf, digest: String },
+}
+
+/// #1161 round 2, findings 1 and 2: the store as open will leave it, planned
+/// read-only before open's first write, on every entry point.
+///
+/// Every read open makes goes through it: it sees recovery's renames (a
+/// committed pending batch is read from `pending/` under its `updates/` name)
+/// and every file recovery or open plans to write. Every check open performs
+/// therefore runs, and can refuse, before anything is written. Only then are
+/// recovery's steps and open's own writes applied, in the order planned.
+struct PlannedStore {
+    root: PathBuf,
+    host: Option<String>,
+    /// `updates/<name>` -> the pending directory it is read from until
+    /// recovery renames it.
+    renamed: BTreeMap<PathBuf, PathBuf>,
+    /// The bytes of every file recovery or open plans to write.
+    planned: BTreeMap<PathBuf, Vec<u8>>,
+    recovery: Vec<RecoveryStep>,
+    /// Open's own writes, in order: path, bytes, and whether it replaces.
+    writes: Vec<(PathBuf, Vec<u8>, bool)>,
+    /// The published batches after recovery: index, `updates/<name>`.
+    published: Vec<(u64, PathBuf)>,
+}
+
+impl PlannedStore {
+    fn new(root: &Path, host: Option<&str>) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            host: host.map(str::to_owned),
+            renamed: BTreeMap::new(),
+            planned: BTreeMap::new(),
+            recovery: Vec::new(),
+            writes: Vec::new(),
+            published: Vec::new(),
+        }
+    }
+
+    /// Where `path` is read from now.
+    fn resolve(&self, path: &Path) -> PathBuf {
+        for (destination, pending) in &self.renamed {
+            if let Ok(rest) = path.strip_prefix(destination) {
+                return pending.join(rest);
+            }
+        }
+        path.to_path_buf()
+    }
+
+    fn exists(&self, path: &Path) -> Result<bool, TrainingDriverError> {
+        if self.planned.contains_key(path) {
+            return Ok(true);
+        }
+        Ok(self.resolve(path).try_exists()?)
+    }
+
+    /// The bytes `path` will hold; None if it will not exist. A failed read is
+    /// an error, never "absent" (refinement 6).
+    fn read(&self, path: &Path) -> Result<Option<Vec<u8>>, TrainingDriverError> {
+        if let Some(bytes) = self.planned.get(path) {
+            return Ok(Some(bytes.clone()));
+        }
+        match fs::read(self.resolve(path)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// `read_json` through the plan.
+    fn read_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &Path,
+    ) -> Result<T, TrainingDriverError> {
+        match self.read(path)? {
+            Some(bytes) => m5::strict_from_slice(&bytes).map_err(as_damage),
+            None => Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()),
+        }
+    }
+
+    /// `publish_bytes`, planned: an absent file is planned; an equal one needs
+    /// nothing; a different one is refused exactly as `publish_bytes` refuses.
+    fn publish(&mut self, path: PathBuf, bytes: Vec<u8>) -> Result<(), TrainingDriverError> {
+        match self.read(&path)? {
+            Some(existing) if existing == bytes => Ok(()),
+            Some(_) => Err(invalid(format!(
+                "immutable file differs: {}",
+                path.display()
+            ))),
+            None => {
+                self.planned.insert(path.clone(), bytes.clone());
+                self.writes.push((path, bytes, false));
+                Ok(())
+            }
+        }
+    }
+
+    /// `replace_bytes`, planned.
+    fn replace(&mut self, path: PathBuf, bytes: Vec<u8>) {
+        self.planned.insert(path.clone(), bytes.clone());
+        self.writes.push((path, bytes, true));
+    }
+
+    /// `persist_gate`, planned.
+    fn plan_gate(
+        &mut self,
+        saved: &mut RunConfig,
+        pin: &PilotPin,
+    ) -> Result<(), TrainingDriverError> {
+        let switch = saved
+            .pilot
+            .switch
+            .as_mut()
+            .ok_or_else(|| invalid("the run has no pilot switch"))?;
+        if switch.gate.as_ref().is_some_and(|fixed| fixed != pin) {
+            return Err(invalid("the gate pin is already fixed"));
+        }
+        let fix = switch.gate.is_none();
+        self.publish(self.root.join("gate-pin.json"), json_bytes(pin)?)?;
+        if fix {
+            if let Some(switch) = saved.pilot.switch.as_mut() {
+                switch.gate = Some(pin.clone());
+            }
+            self.replace(self.root.join("run.json"), json_bytes(saved)?);
+        }
+        Ok(())
+    }
+
+    /// Recovery, planned: every check it makes, in its order, against the
+    /// mirrors and ledger copies it would write (the plan sees each one it
+    /// has already planned).
+    fn plan_recovery(
+        &mut self,
+        replay_uncommitted_batch: Option<u64>,
+    ) -> Result<(), TrainingDriverError> {
+        let root = self.root.clone();
+        let pending = root.join("pending");
+        let updates = root.join("updates");
+        let sampled = run_samples_pilot_path(&root)?;
+        let mut handled = std::collections::BTreeSet::new();
+        let mut new_ledger = 0;
+        for directory in update_directories(&pending)? {
+            let name = directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| invalid("invalid pending update name"))?
+                .to_owned();
+            let update = name
+                .strip_prefix("update-")
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(|| invalid("invalid pending update name"))?;
+            if let Some(commit) = read_commit(&directory, update, false, self.host.as_deref())? {
+                check_sampled_commit(sampled, &commit)?;
+                let destination = updates.join(&name);
+                let rename = if destination.try_exists()? {
+                    if fs::read(destination.join("commit.json"))?
+                        != fs::read(directory.join("commit.json"))?
+                    {
+                        return Err(invalid("pending and published commits differ"));
+                    }
+                    false
+                } else {
+                    self.renamed.insert(destination.clone(), directory.clone());
+                    true
+                };
+                self.recovery.push(RecoveryStep::Publish {
+                    pending: directory,
+                    destination: destination.clone(),
+                    rename,
+                });
+                self.plan_mirrors(&destination, update, &mut new_ledger)?;
+                handled.insert(destination);
+                continue;
+            }
+            if ledger_path_for_update(&root, update)?.is_none() {
+                if replay_uncommitted_batch != Some(update) {
+                    return Err(invalid("unfinished batch has no stop ledger record"));
+                }
+                // D11.6 item 4: replay only a batch that has no commit file.
+                if directory.join("commit.json").try_exists()? {
+                    return Err(invalid(
+                        "an unfinished batch holds a damaged commit.json; replay refused",
+                    ));
+                }
+            }
+            self.recovery.push(RecoveryStep::Discard(directory));
+        }
+        // Sorted, so repair writes happen in the same order on every platform.
+        for directory in update_directories(&updates)? {
+            if handled.contains(&directory) {
+                continue;
+            }
+            let update = index_from_update_path(&directory)?;
+            self.plan_mirrors(&directory, update, &mut new_ledger)?;
+        }
+        Ok(())
+    }
+
+    /// The mirrors and ledger copy of the published batch `directory`
+    /// (its `updates/` path), planned as recovery restores them.
+    fn plan_mirrors(
+        &mut self,
+        directory: &Path,
+        update: u64,
+        new_ledger: &mut usize,
+    ) -> Result<(), TrainingDriverError> {
+        let root = self.root.clone();
+        let source = self.resolve(directory);
+        // The league mirror is immutable: absent, or exactly the staged snapshot.
+        if let Some((destination, bytes)) = staged_league_snapshot(&root, &source)? {
+            match self.read(&destination)? {
+                Some(existing) if existing == bytes => {}
+                Some(_) => {
+                    return Err(damaged(
+                        "a league mirror differs from its committed snapshot",
+                    ));
+                }
+                None => {
+                    self.planned.insert(destination.clone(), bytes.clone());
+                    self.recovery.push(RecoveryStep::Write {
+                        path: destination,
+                        bytes,
+                        replace: false,
+                    });
+                }
+            }
+        }
+        // The pilot-path mirror is an index copy: a readable stale one is
+        // replaced; an unreadable one refuses here.
+        if let Some((destination, bytes)) =
+            staged_pilot_mirror(&root, &source, update, self.host.as_deref())?
+        {
+            if self.read(&destination)?.as_ref() != Some(&bytes) {
+                self.planned.insert(destination.clone(), bytes.clone());
+                self.recovery.push(RecoveryStep::Write {
+                    path: destination,
+                    bytes,
+                    replace: true,
+                });
+            }
+        }
+        // The stop's ledger copy, as `published_stop` writes it.
+        if let Some((record, bytes, digest)) = staged_stop_copy(&source, update)? {
+            let paths = stop_paths(&root)?;
+            let mut target = ledger_path_for_kind(&root, &record)?;
+            if target.is_none() {
+                for path in &paths {
+                    if self.planned.contains_key(path) {
+                        continue;
+                    }
+                    match read_json::<StopRecord>(path) {
+                        Ok(_) => {}
+                        Err(TrainingDriverError::Io(message)) => {
+                            return Err(TrainingDriverError::Io(message));
+                        }
+                        Err(_) => {
+                            target = Some(path.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+            let (path, replace) = match target {
+                Some(path) => (path, true),
+                None => {
+                    let path = stop_directory(&root)
+                        .join(format!("stop-{:04}.json", paths.len() + *new_ledger));
+                    *new_ledger += 1;
+                    (path, false)
+                }
+            };
+            if self.read(&path)?.as_ref() != Some(&bytes) {
+                self.planned.insert(path.clone(), bytes.clone());
+                self.recovery.push(RecoveryStep::Write {
+                    path: path.clone(),
+                    bytes,
+                    replace,
+                });
+                self.recovery.push(RecoveryStep::Verify { path, digest });
+            }
+        }
+        Ok(())
+    }
+
+    /// The published batches after recovery, validated as
+    /// `published_update_indices` validates them.
+    fn plan_published(&mut self) -> Result<Vec<u64>, TrainingDriverError> {
+        let mut entries = Vec::new();
+        for path in update_directories(&self.root.join("updates"))? {
+            entries.push((index_from_update_path(&path)?, path));
+        }
+        for destination in self.renamed.keys() {
+            entries.push((index_from_update_path(destination)?, destination.clone()));
+        }
+        entries.sort_by_key(|(index, _)| *index);
+        let sampled = run_samples_pilot_path(&self.root)?;
+        for (position, (index, path)) in entries.iter().enumerate() {
+            if *index != position as u64 {
+                return Err(damaged("published updates are not contiguous from zero"));
+            }
+            let commit = read_commit(
+                &self.resolve(path),
+                *index,
+                position + 1 < entries.len(),
+                self.host.as_deref(),
+            )?
+            .ok_or_else(|| damaged("published update has an invalid commit"))?;
+            check_sampled_commit(sampled, &commit)?;
+        }
+        let indices = entries.iter().map(|(index, _)| *index).collect();
+        self.published = entries;
+        Ok(indices)
+    }
+
+    /// `name` in the published batch `update`, by its `updates/` path.
+    fn batch_file(&self, update: u64, name: &str) -> Result<PathBuf, TrainingDriverError> {
+        self.published
+            .iter()
+            .find(|(index, _)| *index == update)
+            .map(|(_, directory)| directory.join(name))
+            .ok_or_else(|| invalid("published update is missing"))
+    }
+
+    /// The published batches and the directories their files are read from now.
+    fn published_sources(&self) -> Vec<(u64, PathBuf)> {
+        self.published
+            .iter()
+            .map(|(index, directory)| (*index, self.resolve(directory)))
+            .collect()
+    }
+
+    /// Recovery's steps, in order: the first writes of an open.
+    fn apply_recovery(&self) -> Result<(), TrainingDriverError> {
+        let root = &self.root;
+        let pending = root.join("pending");
+        let updates = root.join("updates");
+        create_directory_durably(root, &pending)?;
+        create_directory_durably(root, &updates)?;
+        for step in &self.recovery {
+            match step {
+                RecoveryStep::Publish {
+                    pending: directory,
+                    destination,
+                    rename,
+                } => {
+                    if *rename {
+                        fs::rename(directory, destination)?;
+                    } else {
+                        fs::remove_dir_all(directory)?;
+                    }
+                    sync_directory(&pending)?;
+                    sync_directory(&updates)?;
+                }
+                RecoveryStep::Discard(directory) => {
+                    fs::remove_dir_all(directory)?;
+                    sync_directory(&pending)?;
+                }
+                RecoveryStep::Write {
+                    path,
+                    bytes,
+                    replace,
+                } => {
+                    if *replace {
+                        replace_bytes(root, path, bytes)?;
+                    } else {
+                        publish_bytes(root, path, bytes)?;
+                    }
+                }
+                RecoveryStep::Verify { path, digest } => {
+                    if sha256_hex(&fs::read(path)?) != *digest {
+                        return Err(damaged("stop ledger copy differs from commit.json"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Open's own writes, in the order planned.
+    fn apply_writes(&self) -> Result<(), TrainingDriverError> {
+        for (path, bytes, replace) in &self.writes {
+            if *replace {
+                replace_bytes(&self.root, path, bytes)?;
+            } else {
+                publish_bytes(&self.root, path, bytes)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Recovery alone, planned and then applied (unit tests).
+#[cfg(test)]
 fn recover(
     root: &Path,
     replay_uncommitted_batch: Option<u64>,
     host: Option<&str>,
 ) -> Result<(), TrainingDriverError> {
-    let pending = root.join("pending");
-    let updates = root.join("updates");
-    create_directory_durably(root, &pending)?;
-    create_directory_durably(root, &updates)?;
-    let sampled = run_samples_pilot_path(root)?;
-    for directory in update_directories(&pending)? {
-        let name = directory
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| invalid("invalid pending update name"))?;
-        let update = name
-            .strip_prefix("update-")
-            .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(|| invalid("invalid pending update name"))?;
-        if let Some(commit) = read_commit(&directory, update, false, host)? {
-            check_sampled_commit(sampled, &commit)?;
-            let destination = updates.join(name);
-            if destination.try_exists()? {
-                if fs::read(destination.join("commit.json"))?
-                    != fs::read(directory.join("commit.json"))?
-                {
-                    return Err(invalid("pending and published commits differ"));
-                }
-                fs::remove_dir_all(&directory)?;
-            } else {
-                fs::rename(&directory, &destination)?;
-            }
-            sync_directory(&pending)?;
-            sync_directory(&updates)?;
-            restore_update_league_snapshot(root, &destination)?;
-            restore_update_pilot_path(root, &destination, update, host)?;
-            published_stop(root, &destination, update)?;
-            continue;
-        }
-        if ledger_path_for_update(root, update)?.is_none() {
-            if replay_uncommitted_batch != Some(update) {
-                return Err(invalid("unfinished batch has no stop ledger record"));
-            }
-            // D11.6 item 4: replay only a batch that has no commit file.
-            if directory.join("commit.json").try_exists()? {
-                return Err(invalid(
-                    "an unfinished batch holds a damaged commit.json; replay refused",
-                ));
-            }
-        }
-        fs::remove_dir_all(&directory)?;
-        sync_directory(&pending)?;
-    }
-    // Sorted, so repair writes happen in the same order on every platform.
-    for directory in update_directories(&updates)? {
-        let update = index_from_update_path(&directory)?;
-        restore_update_league_snapshot(root, &directory)?;
-        restore_update_pilot_path(root, &directory, update, host)?;
-        if directory.join("stop.json").try_exists()? {
-            published_stop(root, &directory, update)?;
-        }
-    }
-    Ok(())
+    let mut store = PlannedStore::new(root, host);
+    store.plan_recovery(replay_uncommitted_batch)?;
+    store.apply_recovery()
 }
 
 fn index_from_update_path(path: &Path) -> Result<u64, TrainingDriverError> {
@@ -2347,14 +2733,24 @@ fn rebuild_tripwire(
     window_sizes: Vec<u64>,
     host: Option<&str>,
 ) -> Result<TripwireTracker, TrainingDriverError> {
+    let batches: Vec<(u64, PathBuf)> = published_update_indices(root, host)?
+        .into_iter()
+        .map(|update| (update, root.join("updates").join(update_name(update))))
+        .collect();
+    tripwire_from(&batches, baseline, window_sizes)
+}
+
+/// The tripwire state of the published batches `batches` (index, the
+/// directory its pods are read from), in order.
+fn tripwire_from(
+    batches: &[(u64, PathBuf)],
+    baseline: Option<&CensusRates>,
+    window_sizes: Vec<u64>,
+) -> Result<TripwireTracker, TrainingDriverError> {
     let mut tracker = TripwireTracker::new(window_sizes);
-    for update in published_update_indices(root, host)? {
-        let pods = read_pods(
-            &root
-                .join("updates")
-                .join(update_name(update))
-                .join("pods.json"),
-        )?;
+    for (update, directory) in batches {
+        let update = *update;
+        let pods = read_pods(&directory.join("pods.json"))?;
         if pods.len() != PODS_PER_UPDATE as usize {
             return Err(invalid("published update does not contain exactly 16 pods"));
         }
@@ -2476,85 +2872,6 @@ fn league_snapshot_for(
         return Err(invalid("league snapshot differs from its pin"));
     }
     Ok(checkpoint)
-}
-
-/// #1161 finding 2: recovery planned read-only against the destinations it
-/// writes and the state a resumed run reads first, so a resume that would fail
-/// there is refused before its receipt is published or any pending state is
-/// deleted, and the same entry can be retried once the store is repaired:
-/// - every league mirror recovery restores is absent or holds exactly its
-///   committed snapshot;
-/// - every league snapshot the head checkpoint names (the active snapshots a
-///   batch loads) exists, or recovery restores it, and matches its pin;
-/// - under L3, the void watchdog record of the batch to replay is canonical.
-fn plan_recovery(config: &RunConfig, next: u64) -> Result<(), TrainingDriverError> {
-    let root = &config.root;
-    let host = config.runtime_host.as_deref();
-    // The batch directories recovery keeps or publishes, by batch number. A
-    // published copy wins: recovery removes a pending copy whose commit equals
-    // it, and check_resume has already refused one whose commit differs.
-    let mut batches = BTreeMap::new();
-    for path in update_directories(&root.join("updates"))? {
-        batches.insert(index_from_update_path(&path)?, path);
-    }
-    for path in update_directories(&root.join("pending"))? {
-        let batch = index_from_update_path(&path)?;
-        if batches.contains_key(&batch) {
-            continue;
-        }
-        if read_commit(&path, batch, false, host)?.is_some() {
-            batches.insert(batch, path);
-        }
-    }
-    let mut staged = BTreeMap::new();
-    for directory in batches.values() {
-        if let Some((destination, bytes)) = staged_league_snapshot(root, directory)? {
-            match fs::read(&destination) {
-                Ok(existing) if existing != bytes => {
-                    return Err(damaged(
-                        "a league mirror differs from its committed snapshot",
-                    ));
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-            staged.insert(destination, bytes);
-        }
-    }
-    let head = match batches.values().next_back() {
-        Some(directory) => directory.join("checkpoint.json"),
-        None => root.join("initial").join("checkpoint.json"),
-    };
-    let head = match fs::read(&head) {
-        Ok(bytes) => Some(m5::strict_from_slice::<Checkpoint>(&bytes).map_err(as_damage)?),
-        // A builder that never wrote its initial checkpoint writes it at open.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    // A head or active snapshot that fails these checks is store damage.
-    if let Some(head) = head {
-        head.validate().map_err(as_damage)?;
-        for entry in &head.league {
-            let path = root.join(&entry.path);
-            let bytes = match staged.get(&path) {
-                Some(bytes) => bytes.clone(),
-                None => match fs::read(&path) {
-                    Ok(bytes) => bytes,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        return Err(damaged("an active league snapshot is missing"));
-                    }
-                    Err(error) => return Err(error.into()),
-                },
-            };
-            league_snapshot_for(entry, &config.metadata.parameter_layout_sha256, &bytes)
-                .map_err(as_damage)?;
-        }
-    }
-    if config.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch {
-        void_execution(root, next)?;
-    }
-    Ok(())
 }
 
 pub fn prune_checkpoint(path: &Path) -> Result<(), TrainingDriverError> {
@@ -3296,29 +3613,31 @@ impl TrainingDriver {
             } else {
                 None
             };
-        let run_path = config.root.join("run.json");
-        let mut runner = None;
-        if let Some(receipt) = resume_receipt {
-            let saved: RunConfig = read_json(&run_path)?;
-            if config.segment == Segment::PickPhase && config.boundary.is_none() {
-                config.boundary = saved.boundary.clone();
-            }
-            check_run_plan(&saved, &config)?;
-            runner = Some(RunnerMarker::open(&config.root, Some(receipt))?);
-        }
+        // #1161 round 2, findings 1 and 2: open's reads come first. Every check
+        // open performs runs here against the planned store (recovery's
+        // renames, and every mirror, ledger copy and file recovery or open
+        // would write), on every entry point, the clean reopen included, and
+        // any of them can refuse before the first write: no receipt is
+        // published and no pending state is removed until the plan passes.
+        //
         // Round 20 finding 1: a completed builder opened as a pick phase's
         // predecessor is read-only. Its preflight requires no marker and no
         // pending batch, so there is nothing to recover, and recovery's repair
         // writes are skipped; nothing in the builder's directory is written.
-        if config.open_intent != OpenIntent::ReadCompletedBuilder {
-            recover(
-                &config.root,
-                replay_uncommitted_batch,
-                config.runtime_host.as_deref(),
-            )?;
+        let read_only = config.open_intent == OpenIntent::ReadCompletedBuilder;
+        let mut store = PlannedStore::new(&config.root, config.runtime_host.as_deref());
+        if !read_only {
+            store.plan_recovery(replay_uncommitted_batch)?;
         }
-        check_stop_ledger(&config.root)?;
-        let indices = published_update_indices(&config.root, config.runtime_host.as_deref())?;
+        let run_path = config.root.join("run.json");
+        if resume_receipt.is_some() {
+            let saved: RunConfig = store.read_json(&run_path)?;
+            if config.segment == Segment::PickPhase && config.boundary.is_none() {
+                config.boundary = saved.boundary.clone();
+            }
+            check_run_plan(&saved, &config)?;
+        }
+        let indices = store.plan_published()?;
         if config.segment == Segment::PickPhase {
             let boundary_source = if let Some((boundary, builder_root, league)) = builder_boundary {
                 // Round 21 finding 1: exactly the bytes `verified_league`
@@ -3326,7 +3645,7 @@ impl TrainingDriver {
                 for (path, bytes) in &league {
                     let destination = config.root.join(path);
                     if builder_root.join(path) != destination {
-                        publish_bytes(&config.root, &destination, bytes)?;
+                        store.publish(destination, bytes.clone())?;
                     }
                 }
                 Some(boundary)
@@ -3334,8 +3653,8 @@ impl TrainingDriver {
                 None
             };
             let journal = config.root.join("pick-boundary.json");
-            let record = if journal.try_exists()? {
-                read_json::<BoundaryRecord>(&journal)?
+            let record = if store.exists(&journal)? {
+                store.read_json::<BoundaryRecord>(&journal)?
             } else {
                 let source = boundary_source
                     .clone()
@@ -3354,7 +3673,7 @@ impl TrainingDriver {
                     config: config.clone(),
                     checkpoint,
                 };
-                publish_bytes(&config.root, &journal, &json_bytes(&record)?)?;
+                store.publish(journal.clone(), json_bytes(&record)?)?;
                 record
             };
             record.checkpoint.validate()?;
@@ -3375,23 +3694,19 @@ impl TrainingDriver {
             }
             config.boundary = record.config.boundary.clone();
             check_run_plan(&record.config, &config)?;
-            publish_bytes(
-                &config.root,
-                &initial_path,
-                &json_bytes(&record.checkpoint)?,
-            )?;
-            if !run_path.try_exists()? {
-                publish_bytes(&config.root, &run_path, &json_bytes(&record.config)?)?;
+            store.publish(initial_path.clone(), json_bytes(&record.checkpoint)?)?;
+            if !store.exists(&run_path)? {
+                store.publish(run_path.clone(), json_bytes(&record.config)?)?;
             }
         } else if config.boundary.is_some() {
             return Err(invalid("builder-only run has a pick phase boundary"));
         }
-        if run_path.try_exists()? {
-            let mut saved: RunConfig = read_json(&run_path)?;
+        if store.exists(&run_path)? {
+            let mut saved: RunConfig = store.read_json(&run_path)?;
             check_run_plan(&saved, &config)?;
             let gate_path = config.root.join("gate-pin.json");
-            let durable_gate = if gate_path.try_exists()? {
-                Some(read_json::<PilotPin>(&gate_path)?)
+            let durable_gate = if store.exists(&gate_path)? {
+                Some(store.read_json::<PilotPin>(&gate_path)?)
             } else {
                 None
             };
@@ -3420,46 +3735,31 @@ impl TrainingDriver {
                 }
                 config.pilot.switch.as_mut().unwrap().gate = Some(gate.clone());
                 if let Some(&last) = indices.last() {
-                    let receipt: UpdateReceipt = read_json(
-                        &config
-                            .root
-                            .join("updates")
-                            .join(update_name(last))
-                            .join("update.json"),
-                    )?;
+                    let receipt: UpdateReceipt =
+                        store.read_json(&store.batch_file(last, "update.json")?)?;
                     check_published_pilot(&config.pilot, last, &receipt.pilot)?;
                 }
-                persist_gate(&mut saved, &config.root, &gate)?;
+                store.plan_gate(&mut saved, &gate)?;
             }
         } else {
-            publish_bytes(&config.root, &run_path, &json_bytes(&config)?)?;
+            store.publish(run_path.clone(), json_bytes(&config)?)?;
             if let Some(gate) = config
                 .pilot
                 .switch
                 .as_ref()
                 .and_then(|switch| switch.gate.as_ref())
             {
-                publish_bytes(
-                    &config.root,
-                    &config.root.join("gate-pin.json"),
-                    &json_bytes(gate)?,
-                )?;
+                store.publish(config.root.join("gate-pin.json"), json_bytes(gate)?)?;
             }
         }
 
-        let (mut checkpoint, new_initial) = if let Some(update) = indices.last() {
+        let (mut checkpoint, new_initial) = if let Some(&update) = indices.last() {
             (
-                read_json::<Checkpoint>(
-                    &config
-                        .root
-                        .join("updates")
-                        .join(update_name(*update))
-                        .join("checkpoint.json"),
-                )?,
+                store.read_json::<Checkpoint>(&store.batch_file(update, "checkpoint.json")?)?,
                 false,
             )
-        } else if initial_path.try_exists()? {
-            (read_json::<Checkpoint>(&initial_path)?, false)
+        } else if store.exists(&initial_path)? {
+            (store.read_json::<Checkpoint>(&initial_path)?, false)
         } else {
             (
                 Checkpoint::new(
@@ -3494,20 +3794,16 @@ impl TrainingDriver {
         }
         if new_initial {
             if checkpoint.league.is_empty() {
-                let entry = write_league_snapshot(&config.root, &checkpoint)?;
+                let entry = league_entry(&config.root, &checkpoint)?;
+                store.publish(config.root.join(&entry.path), json_bytes(&checkpoint)?)?;
                 checkpoint.league.push(entry);
                 checkpoint.refresh_pin()?;
             }
-            publish_bytes(&config.root, &initial_path, &json_bytes(&checkpoint)?)?;
+            store.publish(initial_path.clone(), json_bytes(&checkpoint)?)?;
         }
         if let Some(&last) = indices.last() {
-            let receipt: UpdateReceipt = read_json(
-                &config
-                    .root
-                    .join("updates")
-                    .join(update_name(last))
-                    .join("update.json"),
-            )?;
+            let receipt: UpdateReceipt =
+                store.read_json(&store.batch_file(last, "update.json")?)?;
             if receipt.after_state_sha256 != checkpoint.state_sha256
                 || receipt.checkpoint_number != checkpoint.update
                 || checkpoint.update != last + 1
@@ -3521,29 +3817,47 @@ impl TrainingDriver {
             check_published_pilot(&config.pilot, last, &receipt.pilot)?;
         }
         let next_update = indices.last().map_or(0, |update| update + 1);
-        let tripwire = rebuild_tripwire(
-            &config.root,
+        let tripwire = tripwire_from(
+            &store.published_sources(),
             census_rates.as_ref(),
             config.tripwire_window_games.clone(),
-            config.runtime_host.as_deref(),
         )?;
         if tripwire.firing.is_some() && !indices.is_empty() {
             let last = *indices.last().unwrap();
-            if !config
-                .root
-                .join("updates")
-                .join(update_name(last))
-                .join("stop.json")
-                .try_exists()?
-            {
+            if !store.exists(&store.batch_file(last, "stop.json")?)? {
                 return Err(invalid("a published tripwire firing has no stop record"));
             }
+        }
+        // #1161 finding 2: what the next batch reads first is part of the plan:
+        // every league snapshot the head names (restored or written above, or
+        // already present), and under L3 the void record of the batch to replay.
+        for entry in &checkpoint.league {
+            let bytes = store
+                .read(&config.root.join(&entry.path))?
+                .ok_or_else(|| damaged("an active league snapshot is missing"))?;
+            league_snapshot_for(entry, &layout, &bytes).map_err(as_damage)?;
+        }
+        if config.host_loss_policy == HostLossPolicy::ReplayInterruptedBatch {
+            void_execution(&config.root, next_update)?;
         }
         let (model, optimizer) = checkpoint
             .model
             .restore(initial_model, checkpoint.head_updates)
             .map_err(TrainingDriverError::Update)?;
         let model = Snapshot::new(model, rows.clone()).map_err(TrainingDriverError::Update)?;
+
+        // The plan has passed: the first write. The receipt and marker, then
+        // recovery, then (a stopped run refuses here, after rolling its
+        // committed stop forward) open's own writes, all as planned.
+        let runner = match resume_receipt {
+            Some(receipt) => Some(RunnerMarker::open(&config.root, Some(receipt))?),
+            None => None,
+        };
+        if !read_only {
+            store.apply_recovery()?;
+        }
+        check_stop_ledger(&config.root)?;
+        store.apply_writes()?;
         let runner = match runner {
             Some(mut runner) => {
                 runner.finish_batch();
@@ -3551,9 +3865,7 @@ impl TrainingDriver {
             }
             // A read-only predecessor open publishes no runner marker, so a
             // crash during a pick phase's preparation leaves the builder as it was.
-            None if config.open_intent == OpenIntent::ReadCompletedBuilder => {
-                RunnerMarker::read_only(&config.root)
-            }
+            None if read_only => RunnerMarker::read_only(&config.root),
             None => RunnerMarker::open(&config.root, None)?,
         };
         Ok(Self {
