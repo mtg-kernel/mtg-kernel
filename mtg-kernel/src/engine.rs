@@ -6720,7 +6720,15 @@ fn validate_storm_batch_v1(
             },
             _ => None,
         });
-    if waiting.is_some_and(|waiting| waiting.iter().any(|copy| !distinct.contains(copy))) {
+    // The copies still waiting for new targets are exactly the batch's
+    // unanswered suffix, in creation order (round 3): none skipped or
+    // repeated.
+    if waiting.is_some_and(|waiting| {
+        copies
+            .len()
+            .checked_sub(waiting.len())
+            .is_none_or(|start| copies[start..] != waiting[..])
+    }) {
         return Err(STORM_TRIGGER_BINDING_MISMATCH);
     }
     if state.stack.iter().any(|row| {
@@ -49990,6 +49998,62 @@ mod tests {
                 assert!(
                     validate_storm_cast_receipts_v1(&serde_round_trip(&altered)).is_err(),
                     "{bounce}: {case}"
+                );
+            }
+        }
+    }
+
+    /// Review of PR #1165 round 2, finding 3. At the first retarget prompt of
+    /// the second cast's three-copy batch, the copies waiting are exactly the
+    /// batch's unanswered suffix in creation order. Dropping the middle copy,
+    /// repeating a copy or reordering them is refused, so no copy loses its
+    /// target choice.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_retarget_queue_is_the_exact_unanswered_suffix() {
+        use crate::effect::{EffectTargetSelectionPurpose, PendingEffectChoice};
+        use crate::eternal_cards_v1::e3::E3ChoiceKindV1;
+
+        for fixture in brain_freeze_recasts_v1() {
+            let bounce = fixture.bounce;
+            let mut prompt = fixture.three_rows.clone();
+            drive_storm_v1(&mut prompt, bounce, &|state: &GameState| {
+                state.engine.pending_effect.is_some()
+            });
+            assert!(validate_storm_cast_receipts_v1(&prompt).is_ok(), "{bounce}");
+            let altered = |edit: &dyn Fn(&mut Vec<StackItemId>)| {
+                let mut state = prompt.clone();
+                let Some(PendingEffectChoice::SelectTargets {
+                    purpose: EffectTargetSelectionPurpose::EternalV1 { choice },
+                    ..
+                }) = state
+                    .engine
+                    .pending_effect
+                    .as_mut()
+                    .and_then(|pending| pending.choice.as_mut())
+                else {
+                    panic!("{bounce}: the first retarget prompt");
+                };
+                let E3ChoiceKindV1::RetargetCopyV1 { rest, .. } = &mut choice.kind else {
+                    panic!("{bounce}: not a retarget prompt");
+                };
+                assert_eq!(rest.len(), 2, "{bounce}");
+                edit(rest);
+                state
+            };
+            let cases: [(&str, &dyn Fn(&mut Vec<StackItemId>)); 3] = [
+                ("the middle copy skipped", &|rest| {
+                    rest.remove(0);
+                }),
+                ("a copy repeated", &|rest| rest[1] = rest[0]),
+                ("the copies reordered", &|rest| rest.reverse()),
+            ];
+            for (case, edit) in cases {
+                let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(&altered(edit)))
+                    .expect_err(case);
+                assert!(
+                    refusal.contains(STORM_TRIGGER_BINDING_MISMATCH),
+                    "{bounce}, {case}: {refusal}"
                 );
             }
         }
