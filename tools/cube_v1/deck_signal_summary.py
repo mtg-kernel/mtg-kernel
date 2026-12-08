@@ -36,8 +36,19 @@ resamples, draw ``t`` of resample ``b`` is deck ``seed(["bootstrap", "deck-signa
 mod n``, the statistic recomputed on the resampled ``(d_i, v_i)`` with the fit held at the
 full data. No pass or fail; the halt rate is reported.
 
+D12 (D11.4; M5 PR4): `--calibration EXEC_DIR` reads one execution of the M5 calibration ring
+(`cube_training_launcher_v1 m5-calibrate`): its receipt `execution.json`, whose digests pin
+`games.jsonl` (part B lines with v3 attribution, schema `mtg-kernel-m5-calibration-game/v1`),
+`pilot_path.json` and, when the ring stopped, `stop.json`. It reports the planned, observed,
+completed, halted (by stop kind, charged and uncharged) and missing counts and the halt share over
+the 1,024 planned games, and the Gate 4 Q8 record. A3 (Opus review of PR1): the interruption is
+taken only from the execution's own stop record, so a rate rule that fires on the last game voids
+the ring even with every planned game observed; an execution 0 with a watchdog halt is void until
+its rerun.
+
 Usage:
   deck_signal_summary.py --games GAMES.jsonl [--record RUN.json] --out SUMMARY.json
+  deck_signal_summary.py --calibration EXEC_DIR --out SUMMARY.json
 """
 
 from __future__ import annotations
@@ -59,6 +70,10 @@ import b_census_summary as bcs  # noqa: E402
 from deal import MASK  # noqa: E402
 
 GAME_LINE_SCHEMA = "cube_deck_signal_game/v1"
+CALIBRATION_LINE_SCHEMA = "mtg-kernel-m5-calibration-game/v1"
+CALIBRATION_EXECUTION_SCHEMA = "mtg-kernel-m5-calibration-execution/v1"
+CALIBRATION_STOP_SCHEMA = "mtg-kernel-m5-calibration-stop/v1"
+LINE_SCHEMAS = (GAME_LINE_SCHEMA, CALIBRATION_LINE_SCHEMA)
 RESAMPLES = 10_000
 THRESHOLD = 0.55
 HALT_FAILURE_SHARE = 0.05
@@ -129,11 +144,23 @@ def read_lines(path: Path) -> list[dict[str, Any]]:
         for number, text in enumerate(handle, 1):
             if not text.strip():
                 continue
-            row = json.loads(text)
-            if row.get("schema") != GAME_LINE_SCHEMA:
-                raise ValueError(f"{path}:{number}: schema {row.get('schema')!r} is not {GAME_LINE_SCHEMA}")
+            row = json.loads(text, object_pairs_hook=_unique_members)
+            if row.get("schema") not in LINE_SCHEMAS:
+                raise ValueError(f"{path}:{number}: schema {row.get('schema')!r} is not one of {LINE_SCHEMAS}")
             rows.append(row)
+    if len({row["schema"] for row in rows}) > 1:
+        raise ValueError(f"{path}: lines mix schemas")
     return rows
+
+
+def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """The one strict reader's rule: no duplicate member names."""
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON member name {key!r}")
+        out[key] = value
+    return out
 
 
 def check_rows(rows: Sequence[dict[str, Any]]) -> str:
@@ -402,6 +429,21 @@ class Q8Sizing:
                    "read_candidates": [self.k2_updates]},
         }
 
+    def dose_ordinals(self) -> list[dict[str, Any]]:
+        """Rulings 4 and 6 (M5 rulings, 2026-12-08 02:11Z): the lineage's dose ordinal map, a pure function
+        of this record. Zero-based ordinals within dose-m5/v<n> in B1, K1, K2 order and by checkpoint
+        within each phase, each endpoint once, labelled b1-<u>, k1-<u> and k2-<u>. Seeds never depend on
+        an ordinal."""
+        marks = [("b1", u) for u in self.b1_marks] + [("k1", u) for u in self.k1_marks] + [
+            ("k2", u) for u in self.k2_marks]
+        return [{"ordinal": ordinal, "phase": phase, "update": update, "label": f"{phase}-{update}"}
+                for ordinal, (phase, update) in enumerate(marks)]
+
+    @property
+    def b1_referral_ordinal(self) -> int:
+        """D11.5 item 2 and ruling 6: the B1 referral is reported on B1's last ordinal (checkpoint U_B1)."""
+        return max(mark["ordinal"] for mark in self.dose_ordinals() if mark["phase"] == "b1")
+
     def to_record(self) -> dict[str, Any]:
         """The Gate 4 record: exact rationals as strings, integer sizes and dose steps."""
         return {
@@ -562,6 +604,95 @@ def summarise_b(rows: Sequence[dict[str, Any]], resamples: int = RESAMPLES) -> d
 
 
 # ---------------------------------------------------------------------------
+# D12: one execution of the M5 calibration ring
+# ---------------------------------------------------------------------------
+
+CALIBRATION_FILES = ("games.jsonl", "pilot_path.json", "stop.json")
+CALIBRATION_ENTRIES = ("execution.json", "games.jsonl", "timing.jsonl", "pilot_path.json", "stop.json",
+                       "stop.error.txt", "diagnostics.jsonl")
+
+
+def _strict_json(raw: bytes, what: str) -> Any:
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_members)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{what}: {exc}") from exc
+
+
+def calibration_summary(exec_dir: Path, resamples: int = RESAMPLES) -> dict[str, Any]:
+    """D11.4's D12 report of one ring execution and its Q8 record (None when void). The interruption
+    comes only from the execution's own stop record (A3)."""
+    exec_dir = Path(exec_dir)
+    names = {path.name for path in exec_dir.iterdir()}
+    if not names <= set(CALIBRATION_ENTRIES):
+        raise ValueError(f"{exec_dir}: unexpected entries {sorted(names - set(CALIBRATION_ENTRIES))}")
+    if "stop.error.txt" in names and "stop.json" not in names:
+        raise ValueError(f"{exec_dir}: stop.error.txt without stop.json")
+    receipt = _strict_json((exec_dir / "execution.json").read_bytes(), "execution.json")
+    if receipt.get("schema") != CALIBRATION_EXECUTION_SCHEMA:
+        raise ValueError(f"{exec_dir}: execution.json is not a calibration receipt")
+    files = receipt["files"]
+    want = {"games.jsonl", "pilot_path.json"} | ({"stop.json"} if receipt["stop"] is not None else set())
+    if set(files) != want or not want <= names or ("stop.json" in names) != ("stop.json" in want):
+        raise ValueError(f"{exec_dir}: the receipt's files differ from the execution's")
+    for name, digest in files.items():
+        if hashlib.sha256((exec_dir / name).read_bytes()).hexdigest() != digest:
+            raise ValueError(f"{exec_dir}/{name} differs from its receipt")
+    rows = read_lines(exec_dir / "games.jsonl") if (exec_dir / "games.jsonl").stat().st_size else []
+    for expected, row in enumerate(rows):
+        if (row["schema"] != CALIBRATION_LINE_SCHEMA or row["index"] != expected or row["run"] != receipt["run"]
+                or row["execution"] != receipt["execution"]):
+            raise ValueError(f"{exec_dir}: line {expected} is not this execution's game {expected}")
+    planned = EXPECTED_GAMES["B"]
+    observed = len(rows)
+    if receipt["planned_games"] != planned or receipt["observed_games"] != observed:
+        raise ValueError(f"{exec_dir}: the receipt's game counts differ from games.jsonl")
+    stop = None
+    if receipt["stop"] is not None:
+        stop = _strict_json((exec_dir / "stop.json").read_bytes(), "stop.json")
+        if (stop.get("schema") != CALIBRATION_STOP_SCHEMA or stop["kind"] != receipt["stop"]
+                or stop["run"] != receipt["run"] or stop["execution"] != receipt["execution"]
+                or stop["observed_games"] != observed):
+            raise ValueError(f"{exec_dir}: stop.json does not belong to this execution")
+    # A3: only this execution's own stop record interrupts the ring; a watchdog halt in execution 0
+    # voids it until its rerun.
+    if stop is not None:
+        interruption: str | None = stop["kind"]
+    elif receipt["watchdog_halts"]:
+        interruption = "watchdog_rerun_pending"
+    else:
+        interruption = None
+    halted_rows = [row for row in rows if halted(row)]
+    counts = common(rows) if rows else {"halted_by_stop_kind": {}, "stop_kind_mismatches": []}
+    charged = sum(1 for row in halted_rows if culprit_seat(row) is not None)
+    complete = observed == planned
+    summary = summarise(rows, resamples) if complete else None
+    draw_spread = summary["treatments"]["draw"]["sigma_d"] if summary is not None else None
+    q8 = q8_sizing(draw_spread, observed=observed, halted=len(halted_rows), interruption=interruption)
+    return {
+        "schema": "mtg-kernel-m5-calibration-summary/v1",
+        "namespace": receipt["namespace"],
+        "run": receipt["run"],
+        "execution": receipt["execution"],
+        "planned": planned,
+        "observed": observed,
+        "missing": planned - observed,
+        "completed": observed - len(halted_rows),
+        "halted": len(halted_rows),
+        "halted_by_stop_kind": counts["halted_by_stop_kind"],
+        "stop_kind_mismatches": counts["stop_kind_mismatches"],
+        "halts_charged_to_a_deck": charged,
+        "halts_uncharged": len(halted_rows) - charged,
+        "halt_share": _exact(Fraction(len(halted_rows), planned)),
+        "interruption": interruption,
+        "stop": stop,
+        "void": q8 is None,
+        "q8": q8.to_record() if q8 is not None else None,
+        "summary": summary,
+    }
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -581,10 +712,22 @@ def summarise(rows: Sequence[dict[str, Any]], resamples: int = RESAMPLES) -> dic
 
 def main(argv: Iterable[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--games", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--games", type=Path)
+    source.add_argument("--calibration", type=Path)
     parser.add_argument("--record", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.calibration is not None:
+        if args.record is not None:
+            raise SystemExit("--record belongs to --games")
+        report = calibration_summary(args.calibration)
+        if args.out.exists():
+            raise SystemExit(f"{args.out} exists; the summary is written fresh")
+        args.out.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+        print(json.dumps({"run": report["run"], "execution": report["execution"], "observed": report["observed"],
+                          "interruption": report["interruption"], "void": report["void"]}))
+        return 0
     rows = read_lines(args.games)
     summary = summarise(rows)
     summary["games_file_sha256"] = hashlib.sha256(args.games.read_bytes()).hexdigest()

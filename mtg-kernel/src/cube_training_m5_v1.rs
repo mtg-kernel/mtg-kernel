@@ -166,6 +166,27 @@ m5_entry!(ResumeEntry {
     last_published_update: u64,
     resume_batch: u64,
 });
+// PR4 (M5 rulings, 2026-12-08 02:11Z item 3): D12 run `v<n>` and its Full-mode
+// binding, before the ring's execution 0.
+m5_entry!(CalibrationEntry {
+    run: String,
+    tripwire: TripwireMode,
+});
+// PR4 (item 5): a dose-m5 read set's binding, before its execution 0 (D0.3b
+// entry 6's analogue): the set, its plan_set_sha256, units, reservation,
+// predecessor, retired ranges, panel digest and Full-mode binding.
+m5_entry!(ReadSetEntry {
+    namespace: String,
+    run: String,
+    set: String,
+    plan_set_sha256: String,
+    units: [u64; 2],
+    reserved: [u64; 2],
+    replaces: Option<String>,
+    retired: Vec<[u64; 2]>,
+    panel_sha256: Option<String>,
+    tripwire: TripwireMode,
+});
 
 /// Decodes `entry` with its kind's `deny_unknown_fields` schema and renders only
 /// those known fields as canonical compact JSON (sorted keys).
@@ -218,6 +239,8 @@ fn canonical_m5_entry(kind: &str, entry: &Value) -> Result<String, TrainingDrive
         "restart" => render::<RestartEntry>(entry),
         "training_run" => render::<TrainingRunEntry>(entry),
         "resume" => render::<ResumeEntry>(entry),
+        "m5_calibration" => render::<CalibrationEntry>(entry),
+        "m5_read_set" => render::<ReadSetEntry>(entry),
         _ => Err(invalid(format!("unknown M5 manifest entry kind {kind}"))),
     }
 }
@@ -753,6 +776,61 @@ impl M5Sizing {
                 read_candidates: vec![self.k2_updates],
             },
         }
+    }
+
+    /// Rulings 4 and 6: the lineage's dose ordinal map, a pure function of its
+    /// pinned Q8 record. Ordinals are zero-based within the lineage's
+    /// `dose-m5/v<n>`, in B1, K1, K2 order and by checkpoint within each phase,
+    /// each endpoint once, labelled `b1-<u>`, `k1-<u>` and `k2-<u>`. Seeds never
+    /// depend on an ordinal.
+    pub fn dose_ordinals(&self) -> Vec<DoseMark> {
+        [M5Phase::B1, M5Phase::K1, M5Phase::K2]
+            .into_iter()
+            .flat_map(|phase| {
+                self.marks(phase)
+                    .dose_reads
+                    .into_iter()
+                    .map(move |update| (phase, update))
+            })
+            .enumerate()
+            .map(|(ordinal, (phase, update))| DoseMark {
+                ordinal: ordinal as u64,
+                phase,
+                update,
+            })
+            .collect()
+    }
+
+    /// Ruling 6 and D11.5 item 2: the B1 referral is reported on B1's last
+    /// ordinal, the read of checkpoint `U_B1`.
+    pub fn b1_referral_ordinal(&self) -> u64 {
+        self.dose_ordinals()
+            .iter()
+            .filter(|mark| mark.phase == M5Phase::B1)
+            .map(|mark| mark.ordinal)
+            .max()
+            .expect("B1 always has its endpoint mark")
+    }
+}
+
+/// One dose mark of a lineage (rulings 4 and 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DoseMark {
+    pub ordinal: u64,
+    pub phase: M5Phase,
+    /// The phase's checkpoint (its update count) the mark reads.
+    pub update: u64,
+}
+
+impl DoseMark {
+    /// The read plan's mark label: `b1-<u>`, `k1-<u>` or `k2-<u>`.
+    pub fn label(&self) -> String {
+        let phase = match self.phase {
+            M5Phase::B1 => "b1",
+            M5Phase::K1 => "k1",
+            M5Phase::K2 => "k2",
+        };
+        format!("{phase}-{}", self.update)
     }
 }
 

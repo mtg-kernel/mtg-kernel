@@ -334,6 +334,24 @@ def _expired(records: dict[int, dict[str, Any]]) -> list[list[int]]:
             for a in g["attempts"] if a["stop_kind"] == WATCHDOG_STOP_KIND]
 
 
+READ_TRIPWIRE_SCHEMA = "mtg-kernel-cube-read-tripwire/v1"
+
+
+def _interruption(exec_dir: Path, what: str) -> str:
+    """Why an interrupted execution is void. An M5 read whose Full-mode A2.5 window fired after its games
+    ended (M5 rulings, 2026-12-08 item 4) names the rule and game from its typed exec-<e>/tripwire.json."""
+    path = exec_dir / "tripwire.json"
+    if not path.exists():
+        return f"{what}; the read restarts in its restart set"
+    doc = _load(path)
+    if not isinstance(doc, dict) or doc.get("schema") != READ_TRIPWIRE_SCHEMA:
+        raise SetError(f"{path} is not a read tripwire record")
+    rule = doc["firing"]["rule"]
+    named = rule.get("stop_kind", rule.get("card", rule.get("target")))
+    return (f"{what} by a Full-mode A2.5 firing ({rule['target']} {named!r}) at logical game {doc['game']} "
+            f"(pod {doc['pod_index']}, game {doc['pod_game']}); the read is void (A6.7)")
+
+
 def choose_plan_execution(set_dir: Path, man: dict[str, Any]) -> dict[str, Any]:
     """Section 7. Returns {execution, records, expired: {e: games}, void: None or a reason}."""
     set_dir = Path(set_dir)
@@ -343,7 +361,7 @@ def choose_plan_execution(set_dir: Path, man: dict[str, Any]) -> dict[str, Any]:
     expired0 = _expired(e0["records"])
     out = {"execution": 0, "records": e0["records"], "expired": {"0": expired0}, "void": None}
     if e0["receipt"]["ended"] == "interrupted":
-        out["void"] = "execution 0 was interrupted; the read restarts in its restart set"
+        out["void"] = _interruption(set_dir / "exec-0", "execution 0 was interrupted")
         return out
     if e0["receipt"]["ended"] == "watchdog_stop":
         raise SetError("only the rerun (e = 1) may end watchdog_stop")
@@ -366,7 +384,7 @@ def choose_plan_execution(set_dir: Path, man: dict[str, Any]) -> dict[str, Any]:
     out["expired"]["1"] = expired1
     ended = e1["receipt"]["ended"]
     if ended == "interrupted":
-        out["void"] = "the rerun was interrupted; the read restarts in its restart set"
+        out["void"] = _interruption(set_dir / "exec-1", "the rerun was interrupted")
     elif ended == "watchdog_stop":
         same = any(g in expired0 for g in expired1)
         out["void"] = ("hang: the rerun expired on the same game (A6.7 restart)" if same
@@ -813,12 +831,55 @@ def _unpack_shakedown_manifest(
     return manifest, expected_sha, repo, branch
 
 
+class M5ManifestSpec(tuple):
+    """The pinned M5-MANIFEST.md that binds dose-m5 sets: (path or bytes, sha256). It stands where a D8
+    set takes its D0.3b shakedown manifest."""
+
+    def __new__(cls, manifest: Path | bytes, sha256: str) -> "M5ManifestSpec":
+        return super().__new__(cls, (manifest, sha256))
+
+
+def m5_manifest_entries(spec: M5ManifestSpec) -> list[dict[str, Any]]:
+    """The entries of a pinned M5-MANIFEST.md (D0's entry syntax; the launcher checks its signatures)."""
+    source, expected = spec
+    raw = source if isinstance(source, bytes) else Path(source).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise SetError("M5-MANIFEST.md differs from its pin")
+    return _parse_shakedown_manifest_entries(raw)
+
+
+def verify_m5_read_binding(spec: M5ManifestSpec | None, man: dict[str, Any]) -> dict[str, Any] | None:
+    """D11.5 and D11.8 (M5 rulings, 2026-12-08 02:11Z item 5): a dose-m5 set is bound by its m5_read_set
+    entry, equal to its manifest, and dose-m5 v<n> with n >= 2 belongs to restart lineage n, which needs
+    its restart entry. Returns the set's entry, or None when no manifest is given for a v1 set."""
+    n = read_plans.run_number(man["run"])
+    where = f"{man['namespace']}/{man['run']}/{man['set']}"
+    if spec is None:
+        if n >= 2:
+            raise SetError(f"{where}: dose-m5 restart run {man['run']} requires the pinned M5-MANIFEST.md "
+                           "with its lineage's restart entry")
+        return None
+    entries = m5_manifest_entries(spec)
+    if n >= 2 and not any(e.get("kind") == "restart" and e.get("lineage") == n for e in entries):
+        raise SetError(f"{where}: M5-MANIFEST.md has no restart entry for lineage {n}")
+    found = [e for e in entries if e.get("kind") == "m5_read_set" and e.get("namespace") == man["namespace"]
+             and e.get("run") == man["run"] and e.get("set") == man["set"]]
+    if len(found) != 1:
+        raise SetError(f"{where}: M5-MANIFEST.md needs exactly one m5_read_set entry for the set")
+    entry = found[0]
+    for key in ("plan_set_sha256", "units", "reserved", "replaces", "retired", "panel_sha256"):
+        if entry.get(key) != man[key]:
+            raise SetError(f"{where}: the m5_read_set entry's {key} differs from the set manifest")
+    return entry
+
+
 def verify_d8_v3_against_root(root: Path, man: dict[str, Any], *,
                               shakedown_manifest: ShakedownManifestSpec | None = None) -> None:
     """Enforce READ-PLAN-v3 Change 1 (Q2.1, Q2.2, New 1, New 2) against existing sets under
-    `root/<namespace>/` and the D0.3b-pinned shakedown manifest."""
+    `root/<namespace>/` and the D0.3b-pinned shakedown manifest. dose-m5 (D11.5, D11.8) takes the same
+    on-disk rules, with its pinned M5-MANIFEST.md ([`M5ManifestSpec`]) in place of D0.3b's."""
     ns = man["namespace"]
-    if ns not in read_plans.D8_RESTART_NAMESPACES:
+    if ns not in read_plans.RESTART_NAMESPACES:
         return
     try:
         read_plans.check_d8_v3_manifest_shape(man)
@@ -829,7 +890,14 @@ def verify_d8_v3_against_root(root: Path, man: dict[str, Any], *,
 
     # Every D8 restart run (v2+) must be explicitly authorized in the D0.3b-pinned shakedown manifest.
     restart_auth: dict[str, Any] | None = None
-    if n >= 2:
+    if ns in read_plans.M5_RESTART_NAMESPACES:
+        spec = shakedown_manifest if isinstance(shakedown_manifest, M5ManifestSpec) else None
+        if shakedown_manifest is not None and spec is None:
+            raise SetError(f"{ns}/{man['run']}/{man['set']}: a dose-m5 set is bound by M5-MANIFEST.md")
+        verify_m5_read_binding(spec, man)
+        # D11.5 item 4: a restart lineage trains B1 again from update 0, so every ordinal is read again.
+        restart_auth = {"restart_kind": "amendment"} if n >= 2 else None
+    elif n >= 2:
         if shakedown_manifest is None:
             raise SetError(
                 f"{ns}/{man['run']}/{man['set']}: D8 restart run {man['run']} requires a "
@@ -891,7 +959,7 @@ def verify_d8_v3_against_root(root: Path, man: dict[str, Any], *,
                 f"got {man['units'][0]}"
             )
     if man["replaces"] is None:
-        if ns == "dose-d8" and n >= 2 and man["set"] != "prep-panel":
+        if ns in read_plans.DOSE_NAMESPACES and n >= 2 and man["set"] != "prep-panel":
             base_name, _ = _set_base_and_k(man["set"])
             is_full_restart = restart_auth is not None and restart_auth.get("restart_kind") == "amendment"
             same_kind_earlier = [
@@ -1701,6 +1769,12 @@ def resolve_pinned_panel(man: dict[str, Any], pinned_panel: str | None,
                          shakedown_manifest: ShakedownManifestSpec | None) -> str:
     """Resolve the pinned panel digest for a dose or d13 set (Q2.4)."""
     run = man["run"]
+    if isinstance(shakedown_manifest, M5ManifestSpec):
+        entry = verify_m5_read_binding(shakedown_manifest, man)
+        resolved = entry["panel_sha256"] if entry is not None else None
+        if resolved is None or (pinned_panel is not None and pinned_panel != resolved):
+            raise SetError(f"{man['namespace']}/{run}/{man['set']}: its m5_read_set entry pins no matching panel")
+        return resolved
     if shakedown_manifest is not None:
         sm_src, sm_sha, sm_repo, sm_branch = _unpack_shakedown_manifest(shakedown_manifest)
         panels = load_shakedown_manifest_panels(sm_src, sm_sha, manifest_repo=sm_repo, lead_branch=sm_branch)
@@ -1725,7 +1799,7 @@ def verify_set_restarts(opened_set: dict[str, Any], *, n_b: int | None = None, n
     man = opened_set["manifest"]
     set_dir = Path(opened_set["set_dir"])
     root = set_dir.parents[2]
-    if man["namespace"] in read_plans.D8_RESTART_NAMESPACES:
+    if man["namespace"] in read_plans.RESTART_NAMESPACES:
         verify_d8_v3_against_root(root, man, shakedown_manifest=shakedown_manifest)
         if man["prep_set"] is not None:
             prep_path, _, _ = man["prep_set"].rpartition("/exec-")
@@ -1832,7 +1906,7 @@ def verify_panel(root: Path, namespace: str, pinned: str, *, pool_doc: Any, cons
         raise SetError(f"prep-panel run {prep_man['run']!r} differs from expected run {run!r}")
     if prep_man["panel_sha256"] is not None:
         raise SetError("the stage-1 prep-panel set runs with panel_sha256 null")
-    if namespace in read_plans.D8_RESTART_NAMESPACES:
+    if namespace in read_plans.RESTART_NAMESPACES:
         verify_d8_v3_against_root(Path(root), prep_man, shakedown_manifest=shakedown_manifest)
     accepted = accept_prep_set(prep_dir, prep_man)
     family = prep_man["family"]
@@ -1864,7 +1938,7 @@ def check_prep_dose_set(set_dir: Path, pinned_panel: str | None = None, *, pool:
     set_dir = Path(set_dir)
     man = load_manifest(set_dir)
     root = set_dir.parents[2]
-    if man["namespace"] in read_plans.D8_RESTART_NAMESPACES:
+    if man["namespace"] in read_plans.RESTART_NAMESPACES:
         verify_d8_v3_against_root(root, man, shakedown_manifest=shakedown_manifest)
     resolved_panel = resolve_pinned_panel(man, pinned_panel, shakedown_manifest)
     if man["panel_sha256"] != resolved_panel:
@@ -1959,7 +2033,7 @@ def open_plan_set(set_dir: Path, declaration_sha: str, *, pool: tuple[Any, str] 
                 f"live common-opponent set {man['namespace']}/{man['run']}/{man['set']} requires "
                 "pinned card_index and cube_table"
             )
-    if man["namespace"] in read_plans.D8_RESTART_NAMESPACES:
+    if man["namespace"] in read_plans.RESTART_NAMESPACES:
         verify_d8_v3_against_root(root, man, shakedown_manifest=shakedown_manifest)
     plans = load_entries(set_dir, man)
     outputs: dict[str, tuple[dict[str, Any], str]] = {}
@@ -1970,7 +2044,7 @@ def open_plan_set(set_dir: Path, declaration_sha: str, *, pool: tuple[Any, str] 
         prep_path, _, exec_name = man["prep_set"].rpartition("/exec-")
         prep_dir = root / prep_path
         prep_man = load_manifest(prep_dir)
-        if man["namespace"] in read_plans.D8_RESTART_NAMESPACES:
+        if man["namespace"] in read_plans.RESTART_NAMESPACES:
             verify_d8_v3_against_root(root, prep_man, shakedown_manifest=shakedown_manifest)
             if prep_man["run"] != man["run"]:
                 raise SetError(f"prep_set run {prep_man['run']!r} differs from plan set run {man['run']!r}")

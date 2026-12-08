@@ -62,11 +62,19 @@
 //! it. No manifest entry names a host, so none enters a hashed byte.
 
 use super::d9::{D9Binding, SupervisedD9Pilot};
+
+// PR4: D12's ring and the dose-m5 read stages, which reuse this module's
+// admission, pins and pilots.
+#[path = "calibrate.rs"]
+pub(super) mod calibrate;
+#[path = "reads.rs"]
+pub(super) mod reads;
 use super::{
     advance, predecessor_plan, refuse_host_bytes, set_table_metadata, strict_json,
     valid_lead_branch, value_names_host, verify_run_bytes, Args, Baseline, Mode, Pinned, ResultBox,
     TablePins, Tables,
 };
+pub(super) use calibrate::calibration_run_number;
 use mtg_kernel::cube_pilot_adapter_v1::{D9ExportV1, D9PilotConfig};
 use mtg_kernel::cube_pod_runner_v1::{seed, PodPins, SeedPart, DEFAULT_WATCHDOG_SECONDS};
 use mtg_kernel::cube_read_plan_v1::sha256_hex;
@@ -114,6 +122,16 @@ pub(super) struct M5Inputs {
     baseline: Option<Baseline>,
     #[serde(default)]
     initial_checkpoint: Option<Pinned>,
+    /// PR4, read stages only: the countersigned A6 declaration the dose-m5
+    /// set manifests name by `declaration_sha256`.
+    #[serde(default)]
+    read_declaration: Option<Pinned>,
+    /// PR4, read stages only: the dealer pool and constants documents, when
+    /// the plans pin them (`inputs.pool_sha256`, `inputs.constants_sha256`).
+    #[serde(default)]
+    read_pool: Option<Pinned>,
+    #[serde(default)]
+    read_constants: Option<Pinned>,
 }
 
 /// Ruling 1: one record binds the source commit, crate tree, profile, fence and
@@ -141,6 +159,14 @@ pub(super) struct Admitted {
     manifest_dir: PathBuf,
     /// Each hashed entry's signed note, read once and digest-checked at admission.
     notes: BTreeMap<u64, Vec<u8>>,
+}
+
+impl Admitted {
+    /// Tests: the D15 ordered pool admission loaded.
+    #[cfg(test)]
+    pub(super) fn pool(&self) -> &mtg_kernel::cube_draft_v1::CubePool {
+        &self.tables.pool
+    }
 }
 
 fn lower_hex(text: &str, len: usize) -> bool {
@@ -1455,6 +1481,9 @@ pub(super) fn launch(
             // Every refusal goes through the classifier.
             result.map_err(|error| classify(args, machine_host().ok().as_deref(), error))
         }
+        // PR4: D12 and the dose-m5 reads have their own plan and apply steps.
+        Mode::Calibrate => calibrate::launch(args, pilots, output),
+        Mode::Prep | Mode::Read => reads::launch(args, pilots, output),
         Mode::D8 => Err("the D8 launcher takes D8 inputs".into()),
     }
 }

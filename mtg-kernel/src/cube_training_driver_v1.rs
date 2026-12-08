@@ -10,15 +10,16 @@ use model::update_model;
 mod tripwire;
 use tripwire::{tripwire_window_sizes, CensusRates, TripwireTracker};
 pub use tripwire::{
-    CensusBaselineFiles, CensusBaselinePin, CensusEvidence, CensusInspect,
+    CensusBaselineFiles, CensusBaselinePin, CensusEvidence, CensusInspect, ReadFiring, ReadWindow,
     CENSUS_ELIGIBLE_SCHEMA_V2, M5_CENSUS_DRAFTED_BLOCKS, M5_CENSUS_DRAFTED_GAMES,
 };
 #[path = "cube_training_m5_v1.rs"]
 mod m5;
 pub use m5::{
     m5_pilot_config_sha256, m5_run_id, m5_run_phase, m5_strict_json, strict_from_slice,
-    verify_m5_manifest_bytes, M5Phase, M5RunBinding, M5Sizing, M4_SMOKE_LABEL, M4_SMOKE_NAMESPACE,
-    M4_SMOKE_UPDATES, M5_K2_UPDATES, M5_LABEL, M5_NAMESPACE, M5_PILOT_SAMPLE_DENOM,
+    verify_m5_manifest_bytes, DoseMark, M5Phase, M5RunBinding, M5Sizing, M4_SMOKE_LABEL,
+    M4_SMOKE_NAMESPACE, M4_SMOKE_UPDATES, M5_K2_UPDATES, M5_LABEL, M5_NAMESPACE,
+    M5_PILOT_SAMPLE_DENOM,
 };
 #[path = "cube_training_resume_v1.rs"]
 mod resume;
@@ -1270,7 +1271,7 @@ fn update_name(update: u64) -> String {
 
 /// Directory sync is a no-op on Windows, which has no portable handle for it, so
 /// power-loss durability of a rename there rests on the filesystem.
-fn sync_directory(path: &Path) -> Result<(), TrainingDriverError> {
+pub(crate) fn sync_directory(path: &Path) -> Result<(), TrainingDriverError> {
     #[cfg(test)]
     sync_log::record(path);
     #[cfg(unix)]
@@ -1307,7 +1308,10 @@ mod sync_log {
 /// directory is no proof that its entry is durable, after a crash or a failed
 /// sync). The run root's own parent chain is synced when open takes the lock
 /// ([`sync_parent_chain`]).
-fn create_directory_durably(root: &Path, directory: &Path) -> Result<(), TrainingDriverError> {
+pub(crate) fn create_directory_durably(
+    root: &Path,
+    directory: &Path,
+) -> Result<(), TrainingDriverError> {
     let relative = directory
         .strip_prefix(root)
         .map_err(|_| invalid("a store directory lies outside its run root"))?;
@@ -1321,6 +1325,21 @@ fn create_directory_durably(root: &Path, directory: &Path) -> Result<(), Trainin
         }
     }
     Ok(())
+}
+
+/// M5 PR4: [`create_directory_durably`] for the launcher's calibration and
+/// read stages, which follow #1161's v3 rules in their own folders.
+pub fn create_store_directory_durably(
+    root: &Path,
+    directory: &Path,
+) -> Result<(), TrainingDriverError> {
+    create_directory_durably(root, directory)
+}
+
+/// M5 PR4: the store's own directory sync (fsync on Unix, a documented no-op
+/// on Windows; #1161 ruling 2), for the launcher's calibration and read stages.
+pub fn sync_store_directory(path: &Path) -> Result<(), TrainingDriverError> {
+    sync_directory(path)
 }
 
 /// #1161 finding 4 (round 2): syncs every ancestor of the run root, outermost

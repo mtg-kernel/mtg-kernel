@@ -4525,3 +4525,7 @@ fn m5_a_records_repository_failure_is_external_through_the_real_conversion() {
 // PR3: the D9 learned pilot in supervised workers and its M5 wiring.
 #[path = "d9_tests.rs"]
 mod d9_tests;
+
+// PR4: D12's calibration stage, the dose ordinal map and the read stages.
+#[path = "pr4_tests.rs"]
+mod pr4_tests;

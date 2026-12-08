@@ -162,6 +162,12 @@ impl ClientSwiss {
                 episode: u64::from(table.game),
             })
             .collect();
+        // Client pods sample no pilot path, so no game carries a contribution.
+        let hook = |game: &PodGameRecord,
+                    timings: &[AttemptTiming],
+                    _: Option<&super::GameSampleContribution>| {
+            on_game_complete(game, timings)
+        };
         let options = ExecOptions {
             namespace: CLIENT_NAMESPACE,
             run: &self.run,
@@ -173,7 +179,7 @@ impl ClientSwiss {
             stop_on_watchdog: true,
             record_version: PodRecordVersion::V3,
             pilot_sample_denom: 0,
-            on_game_complete: Some(on_game_complete),
+            on_game_complete: Some(&hook),
         };
         let results = execute_game_tasks_with_options(&tasks, decks, pilot, &options)?;
         if results.first_watchdog_stop.is_some() {

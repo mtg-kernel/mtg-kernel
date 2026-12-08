@@ -221,6 +221,15 @@ def _u64(value: Any, label: str) -> int:
 
 
 D8_RESTART_NAMESPACES = ("dose-d8", "read-d8-aa")
+# D11.5 and D11.8 extend RP v3's run, reservation and restart rules to dose-m5 (M5 rulings,
+# 2026-12-08 02:11Z item 5). dose-m5 v<n> belongs to training lineage n; its binding is the
+# M5-MANIFEST.md, not D0.3b's shakedown manifest, so D8_RESTART_NAMESPACES stays D8's own.
+M5_RESTART_NAMESPACES = ("dose-m5",)
+RESTART_NAMESPACES = D8_RESTART_NAMESPACES + M5_RESTART_NAMESPACES
+DOSE_NAMESPACES = ("dose-d8", "dose-m5")
+# Ruling 4: four marks in each of B1, K1 and K2, zero-based ordinals 0 to 11.
+M5_LAST_DOSE_ORDINAL = 11
+DOSE_SET_RE = re.compile(r"^(?:prep-)?dose-(0|[1-9]\d*)$")
 RUN_RE = re.compile(r"^v([1-9]\d*)$")
 QUALIFIED_SET_RE = re.compile(r"^(v[1-9]\d*)/(.+)$")
 RESTART_SUFFIX_RE = re.compile(r"^(.+)-restart-([1-9]\d*)$")
@@ -234,17 +243,19 @@ def run_number(run: str) -> int:
 
 
 def check_run(namespace: str, run: str) -> str:
-    """Validate `run` per READ-PLAN-v3 Change 1: v<n> in dose-d8 and read-d8-aa; v1 everywhere else."""
+    """Validate `run` per READ-PLAN-v3 Change 1: v<n> in dose-d8, read-d8-aa and (D11.5) dose-m5; v1
+    everywhere else."""
     n = run_number(run)
-    if namespace not in D8_RESTART_NAMESPACES and n != 1:
+    if namespace not in RESTART_NAMESPACES and n != 1:
         raise PlanError(f"namespace {namespace!r} keeps v2 rules and requires run {RUN!r}, got {run!r}")
     return run
 
 
 def check_d8_v3_manifest_shape(man: dict[str, Any]) -> None:
-    """Manifest-level checks for READ-PLAN-v3 Changes 1 and 2 (only in dose-d8 and read-d8-aa)."""
+    """Manifest-level checks for READ-PLAN-v3 Changes 1 and 2 (in dose-d8 and read-d8-aa, and in dose-m5
+    under D11.5 and D11.8)."""
     ns = man["namespace"]
-    if ns not in D8_RESTART_NAMESPACES:
+    if ns not in RESTART_NAMESPACES:
         return
     run = check_run(ns, man["run"])
     n = run_number(run)
@@ -255,10 +266,22 @@ def check_d8_v3_manifest_shape(man: dict[str, Any]) -> None:
         raise PlanError(
             f"{ns}/{run}/{set_name}: v3 requires non-null reserved equal to full units {units}, got {reserved!r}"
         )
-    if ns == "dose-d8":
+    if ns in DOSE_NAMESPACES:
         want_units = [32 * (n - 1), 32 * n]
         if units != want_units:
             raise PlanError(f"{ns}/{run}/{set_name}: expected units {want_units} for run {run}, got {units}")
+        if ns == "dose-m5":
+            base = RESTART_SUFFIX_RE.fullmatch(set_name)
+            base_name = base.group(1) if base else set_name
+            dose = DOSE_SET_RE.fullmatch(base_name)
+            prefix = "prep-dose-" if man["kind"] == "prep" else "dose-"
+            if base_name == "prep-panel":
+                if man["kind"] != "prep":
+                    raise PlanError(f"{ns}/{run}/{set_name}: prep-panel is a prep set")
+            elif (dose is None or not base_name.startswith(prefix)
+                  or int(dose.group(1)) > M5_LAST_DOSE_ORDINAL):
+                raise PlanError(f"{ns}/{run}/{set_name}: dose-m5 sets are prep-panel, prep-dose-<k> and dose-<k> "
+                                f"with k in 0..{M5_LAST_DOSE_ORDINAL}")
     else:
         if units[1] - units[0] != 4:
             raise PlanError(f"{ns}/{run}/{set_name}: read-d8-aa reserves 4 pairs, got units {units}")
@@ -302,6 +325,16 @@ def check_d8_v3_manifest_shape(man: dict[str, Any]) -> None:
             raise PlanError(
                 f"{ns}/{run}/{set_name}: replaced set {replaces!r} must be in an earlier run than {run}"
             )
+        if ns in M5_RESTART_NAMESPACES:
+            # The Rust validator's rules for a replacement (validate_d8_set), which the dose-m5 parity
+            # cases hold both validators to: an earlier restart index of the same base, k below n, and
+            # retired ranges ordered, disjoint and below the set's units.
+            pred = RESTART_SUFFIX_RE.fullmatch(qm.group(2))
+            pred_base, pred_k = (pred.group(1), int(pred.group(2))) if pred else (qm.group(2), 0)
+            ranges_ok = all(isinstance(r, list) and len(r) == 2 for r in retired) and all(
+                r[1] <= units[0] for r in retired) and all(a[1] < b[0] for a, b in zip(retired, retired[1:]))
+            if k >= n or pred_base != base_name or pred_k >= k or not ranges_ok:
+                raise PlanError(f"{ns}/{run}/{set_name}: invalid dose-m5 predecessor or retired ranges")
 
 
 # ---------------------------------------------------------------------------------------------

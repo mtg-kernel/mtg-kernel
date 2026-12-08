@@ -366,6 +366,8 @@ fn load_verification(args: &Args, loaded: &LoadedPool) -> Fallible<RuntimeVerifi
         declaration_bytes,
         pinned_panel_sha256: args.get("--panel-pin").map(str::to_owned),
         shakedown_manifest,
+        // The pod runner is the D8/uniform reader; it never runs M5 reads.
+        m5_restart_authorized: false,
     })
 }
 
@@ -419,6 +421,15 @@ fn run_worker_plan(args: &Args, loaded: &LoadedPool) -> Fallible<()> {
     )
     .map_err(|e| e.to_string())?;
 
+    // #1161 v3 rules: the reduced ends' full text goes to the optional,
+    // unhashed diagnostics sidecar first; a failure keeps the pod's outcome.
+    if let Some(exec_dir) = out_path.parent().and_then(Path::parent) {
+        let _ = mtg_kernel::cube_read_plan_v1::write_read_diagnostics(
+            exec_dir,
+            plan.pod_index,
+            &output.diagnostics,
+        );
+    }
     let record_text = to_canonical_pretty_json(&output.record).map_err(|e| e.to_string())?;
     let mut rec_file =
         File::create_new(&out_path).map_err(|e| format!("{}: {e}", out_path.display()))?;
