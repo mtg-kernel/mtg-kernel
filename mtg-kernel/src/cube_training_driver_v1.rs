@@ -2809,15 +2809,6 @@ fn league_entry(root: &Path, checkpoint: &Checkpoint) -> Result<LeagueEntry, Tra
     })
 }
 
-fn write_league_snapshot(
-    root: &Path,
-    checkpoint: &Checkpoint,
-) -> Result<LeagueEntry, TrainingDriverError> {
-    let entry = league_entry(root, checkpoint)?;
-    publish_bytes(root, &root.join(&entry.path), &json_bytes(checkpoint)?)?;
-    Ok(entry)
-}
-
 fn restore_update_league_snapshot(root: &Path, update: &Path) -> Result<(), TrainingDriverError> {
     match staged_league_snapshot(root, update)? {
         Some((destination, bytes)) => publish_bytes(root, &destination, &bytes),
