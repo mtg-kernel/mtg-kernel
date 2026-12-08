@@ -25,7 +25,7 @@ mod resume;
 pub use resume::ResumeAuthorization;
 use resume::{check_resume, RunLock, RunnerMarker};
 
-use crate::cube_draft_v1::{uniform_index, CubePool, SEATS};
+use crate::cube_draft_v1::{uniform_index, CubePool, GameEnd, SEATS};
 use crate::cube_learned_seat_v1::{
     LearnedSeatBuilder, LearnedSeatPicker, ModelSeatForward, SeatForward,
 };
@@ -2565,7 +2565,113 @@ fn join_collected_pod(
     })
 }
 
-fn stop_from_failure(run: &str, update: u64, failure: BatchFailure) -> StopRecord {
+/// #1161 finding 5 (round 2): the end a v3 hashed record carries. Free
+/// diagnostic text that can quote host-dependent content becomes its fixed
+/// class: a panic payload, a session error's message, and a terminal reply's
+/// reason (an encoder refusal's text among them). The codes and the
+/// classification stay: they are the protocol's class names, and every stop
+/// kind is derived from them. A natural end keeps its game-over reason.
+fn host_free_end(end: &GameEnd) -> GameEnd {
+    match end {
+        GameEnd::Panic { .. } => GameEnd::Panic {
+            message: "panic".to_owned(),
+        },
+        GameEnd::SessionError { code, .. } => GameEnd::SessionError {
+            code: code.clone(),
+            message: "session_error".to_owned(),
+        },
+        GameEnd::Terminal {
+            code,
+            classification,
+            ..
+        } => GameEnd::Terminal {
+            code: code.clone(),
+            classification: classification.clone(),
+            reason: classification.clone(),
+        },
+        GameEnd::Natural { .. } | GameEnd::DecisionCap => end.clone(),
+    }
+}
+
+/// The pod record a run hashes: for v3, every attempt's end is
+/// [`host_free_end`]; v2 (D8) records are unchanged.
+fn hashed_pod(pod: &PodRecord, v3: bool) -> std::borrow::Cow<'_, PodRecord> {
+    if !v3 {
+        return std::borrow::Cow::Borrowed(pod);
+    }
+    let mut pod = pod.clone();
+    for attempt in pod
+        .games
+        .iter_mut()
+        .flat_map(|game| game.attempts.iter_mut())
+    {
+        attempt.end = host_free_end(&attempt.end);
+    }
+    std::borrow::Cow::Owned(pod)
+}
+
+/// `pod` as the JSON value a stop or void record embeds.
+fn hashed_pod_value(pod: &PodRecord, v3: bool) -> Result<Value, TrainingDriverError> {
+    Ok(serde_json::to_value(hashed_pod(pod, v3).as_ref())?)
+}
+
+#[derive(Serialize)]
+struct AttemptDiagnosticLine<'a> {
+    schema: &'static str,
+    update: u64,
+    execution: u8,
+    pod_index: u64,
+    game: u32,
+    attempt: u8,
+    end: &'a GameEnd,
+}
+
+/// Schema of the unhashed per-pod diagnostics sidecar (#1161 finding 5).
+pub const ATTEMPT_DIAGNOSTICS_SCHEMA_V1: &str = "mtg-kernel-cube-training-attempt-diagnostics/v1";
+
+/// #1161 finding 5 (round 2): the unhashed sidecar of `pod`'s full attempt
+/// ends whose hashed form differs (v3 only), one canonical JSON line each:
+/// `diagnostics/update-NNNN/pod-NNNNNN.execution-E.jsonl`. Nothing is written
+/// when no end was reduced.
+fn write_pod_diagnostics(
+    root: &Path,
+    update: u64,
+    execution: u8,
+    pod: &PodRecord,
+) -> Result<(), TrainingDriverError> {
+    let mut lines = String::new();
+    for game in &pod.games {
+        for attempt in &game.attempts {
+            if host_free_end(&attempt.end) == attempt.end {
+                continue;
+            }
+            let line = AttemptDiagnosticLine {
+                schema: ATTEMPT_DIAGNOSTICS_SCHEMA_V1,
+                update,
+                execution,
+                pod_index: pod.pod_index,
+                game: game.game,
+                attempt: attempt.attempt,
+                end: &attempt.end,
+            };
+            lines.push_str(&to_canonical_compact_json(&line).map_err(TrainingDriverError::Pod)?);
+            lines.push('\n');
+        }
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let path = root
+        .join("diagnostics")
+        .join(update_name(update))
+        .join(format!(
+            "pod-{:06}.execution-{execution}.jsonl",
+            pod.pod_index
+        ));
+    replace_bytes(root, &path, lines.as_bytes())
+}
+
+fn stop_from_failure(run: &str, update: u64, failure: BatchFailure, v3: bool) -> StopRecord {
     let pod = *failure.pod;
     let stop = pod.stop.clone();
     let attempts = stop
@@ -2603,7 +2709,7 @@ fn stop_from_failure(run: &str, update: u64, failure: BatchFailure) -> StopRecor
         error: None,
         batch: batch
             .iter()
-            .map(|pod| serde_json::to_value(pod).expect("pod json"))
+            .map(|pod| hashed_pod_value(pod, v3).expect("pod json"))
             .collect(),
     }
 }
@@ -3853,7 +3959,9 @@ impl TrainingDriver {
                     .join("partial");
                 create_directory_durably(&self.config.root, &pending)
                     .map_err(CollectFailure::Error)?;
-                let bytes = json_bytes(&out.record).map_err(CollectFailure::Error)?;
+                let v3 = self.config.pod_record_version.is_v3();
+                let bytes = json_bytes(hashed_pod(&out.record, v3).as_ref())
+                    .map_err(CollectFailure::Error)?;
                 write_synced(
                     &pending.join(format!("pod-{:06}.json", out.record.pod_index)),
                     &bytes,
@@ -3871,6 +3979,10 @@ impl TrainingDriver {
                         &out.timings,
                     )
                     .map_err(CollectFailure::Error)?;
+                    // #1161 finding 5: the full ends the hashed row reduced,
+                    // failing closed like the timing sidecar.
+                    write_pod_diagnostics(&self.config.root, update, execution, &out.record)
+                        .map_err(CollectFailure::Error)?;
                 }
                 if let (Some(agg), Some(pod_sample)) = (pilot_sample.as_mut(), &out.pilot_sample) {
                     agg.merge_from(pod_sample);
@@ -3924,7 +4036,7 @@ impl TrainingDriver {
             },
             |pods| {
                 pods.iter()
-                    .map(|pod| serde_json::to_value(pod).map_err(TrainingDriverError::from))
+                    .map(|pod| hashed_pod_value(pod, self.config.pod_record_version.is_v3()))
                     .collect()
             },
         )?;
@@ -4121,9 +4233,21 @@ impl TrainingDriver {
                             .any(|attempt| is_watchdog_end(&attempt.end))
                             .then_some((failure.pod.pod_index, game.game))
                     });
+                    let v3 = self.config.pod_record_version.is_v3();
+                    if v3 {
+                        // #1161 finding 5: the stopped pod's full ends, before
+                        // the hashed record reduces them. Diagnostics only: a
+                        // failed write never replaces the stop.
+                        let _ = write_pod_diagnostics(
+                            &self.config.root,
+                            update,
+                            execution,
+                            &failure.pod,
+                        );
+                    }
                     if first_watchdog.is_none() && watchdog_game.is_some() {
                         first_watchdog = watchdog_game;
-                        let mut record = stop_from_failure(&self.config.run, update, failure);
+                        let mut record = stop_from_failure(&self.config.run, update, failure, v3);
                         record.kind = "watchdog_void".to_owned();
                         apply_first_watchdog(&mut record, first_watchdog);
                         let bytes = json_bytes(&record)?;
@@ -4139,7 +4263,7 @@ impl TrainingDriver {
                         void_execution = Some(bytes);
                         continue;
                     }
-                    let mut stop = stop_from_failure(&self.config.run, update, failure);
+                    let mut stop = stop_from_failure(&self.config.run, update, failure, v3);
                     apply_first_watchdog(&mut stop, first_watchdog);
                     if let Some((second_pod, second_game)) = watchdog_game {
                         let hang = first_watchdog == Some((second_pod, second_game));
@@ -4250,7 +4374,13 @@ impl TrainingDriver {
             workers: self.config.workers,
         };
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        serde_json::to_writer(&mut encoder, &pods)?;
+        let v3 = self.config.pod_record_version.is_v3();
+        if v3 {
+            let hashed: Vec<_> = pods.iter().map(|pod| hashed_pod(pod, v3)).collect();
+            serde_json::to_writer(&mut encoder, &hashed)?;
+        } else {
+            serde_json::to_writer(&mut encoder, &pods)?;
+        }
         let pod_bytes = encoder.finish()?;
         write_synced(&pending.join("pods.json"), &pod_bytes)?;
         write_synced(&pending.join("checkpoint.json"), &json_bytes(&checkpoint)?)?;
@@ -4288,7 +4418,7 @@ impl TrainingDriver {
                 error: None,
                 batch: pods
                     .iter()
-                    .map(|pod| serde_json::to_value(pod).expect("pod json"))
+                    .map(|pod| hashed_pod_value(pod, v3).expect("pod json"))
                     .collect(),
             };
             write_synced(&pending.join("stop.json"), &json_bytes(&stop)?)?;
