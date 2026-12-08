@@ -6545,8 +6545,9 @@ fn validate_storm_placement_v1(
 /// each a copy of that cast's spell in one stack incarnation, the receipt's
 /// when the receipt names the spell. Only what the history keeps is read:
 /// a completed batch needs no live copy or trigger, and an infoset export's
-/// templates (tombstones) name nothing to compare.
-fn validate_storm_records_v1(state: &GameState) -> Result<(), &'static str> {
+/// templates (tombstones) name nothing to compare. A refusal names the spell
+/// of the record's cast marker, or no object when the marker is not a cast.
+fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'static str)> {
     let history = &state.engine.event_history;
     let kinds = [
         EventKindV1::StormTriggerPlacedV1,
@@ -6561,11 +6562,12 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), &'static str> {
         let marker = usize::try_from(cast)
             .ok()
             .filter(|&marker| marker < at)
-            .ok_or(STORM_RECORD_INVALID)?;
+            .ok_or((ObjectId(0), STORM_RECORD_INVALID))?;
         let Some(CommittedEvent::SpellCast { spell, .. }) = history.get(marker) else {
-            return Err(STORM_RECORD_INVALID);
+            return Err((ObjectId(0), STORM_RECORD_INVALID));
         };
-        let (_, receipt) = storm_cast_receipt(state, marker).ok_or(STORM_CAST_RECEIPT_REQUIRED)?;
+        let (_, receipt) =
+            storm_cast_receipt(state, marker).ok_or((*spell, STORM_CAST_RECEIPT_REQUIRED))?;
         Ok((*spell, *receipt))
     };
     let mut placed: std::collections::BTreeMap<u32, StackItemId> = Default::default();
@@ -6575,14 +6577,14 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), &'static str> {
     for (at, event) in history.of_kinds_v2(&kinds) {
         match event {
             CommittedEvent::StormTriggerPlacedV1 { trigger, cast } => {
-                cast_before(*cast, at)?;
+                let (spell, _) = cast_before(*cast, at)?;
                 if *trigger == StackItemId::default()
                     || trigger.0 > state.engine.next_stack_item_id
                     || batch_casts.contains(cast)
                     || placed.insert(*cast, *trigger).is_some()
                     || !placed_triggers.insert(*trigger)
                 {
-                    return Err(STORM_RECORD_INVALID);
+                    return Err((spell, STORM_RECORD_INVALID));
                 }
             }
             CommittedEvent::StormCopiesCreatedV1 {
@@ -6591,14 +6593,15 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), &'static str> {
                 copies,
             } => {
                 let (spell, receipt) = cast_before(*cast, at)?;
+                let invalid = (spell, STORM_RECORD_INVALID);
                 if placed.get(cast).is_some_and(|placed| placed != trigger)
                     || (placed_triggers.contains(trigger) && placed.get(cast) != Some(trigger))
                     || !batch_casts.insert(*cast)
                     || !batch_triggers.insert(*trigger)
                 {
-                    return Err(STORM_RECORD_INVALID);
+                    return Err(invalid);
                 }
-                let first = at.checked_sub(copies.len()).ok_or(STORM_RECORD_INVALID)?;
+                let first = at.checked_sub(copies.len()).ok_or(invalid)?;
                 let mut generation =
                     (receipt.spell == spell).then_some(receipt.stack_zone_change_count);
                 for (offset, copy) in copies.iter().enumerate() {
@@ -6608,10 +6611,10 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), &'static str> {
                         ..
                     }) = history.get(first + offset)
                     else {
-                        return Err(STORM_RECORD_INVALID);
+                        return Err(invalid);
                     };
                     if stack_item_id != copy || origin.parent_was_copy {
-                        return Err(STORM_RECORD_INVALID);
+                        return Err(invalid);
                     }
                     // An infoset export names an unlinkable history reference
                     // by its own template (a tombstone per reference): the
@@ -6629,7 +6632,7 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), &'static str> {
                         || *generation.get_or_insert(origin.parent_stack_zone_change_count)
                             != origin.parent_stack_zone_change_count
                     {
-                        return Err(STORM_RECORD_INVALID);
+                        return Err(invalid);
                     }
                 }
             }
@@ -6822,8 +6825,8 @@ fn unguarded_invalid_storm_cast_receipt_v1(state: &GameState) -> Option<(ObjectI
             checked_original_storm_cast_receipt(state, binding)?;
             Ok(())
         };
-    if let Err(reason) = validate_storm_records_v1(state) {
-        return Some((ObjectId(0), reason));
+    if let Err(refusal) = validate_storm_records_v1(state) {
+        return Some(refusal);
     }
     // One Storm trigger per cast, placed or still waiting to be placed.
     let mut bound_casts = std::collections::BTreeSet::new();
@@ -52738,6 +52741,7 @@ mod tests {
     /// stack order or place a copy's damage after it ceased.
     #[test]
     fn cast_receipt_restore_checks_sibling_copy_departures() {
+        const STORM_RECORDS: [&str; 2] = ["StormTriggerPlacedV1", "StormCopiesCreatedV1"];
         let mut cases = vec![(bolt_with_two_ceased_sibling_copies(), false)];
         // FDN builds alone cannot place Weather the Storm's trigger, as the
         // merge base's Storm tests there show.
@@ -52755,7 +52759,32 @@ mod tests {
             assert_restores(&state);
             let mut recordless = state.clone();
             assert_eq!(strip_history_events(&mut recordless, &NEW_COPY_RECORDS), 4);
+            // Storm's placement and batch records (#1165) came after the copy
+            // records, and the batch names them: a build without copy
+            // records wrote neither.
+            let mixed = recordless.clone();
+            assert_eq!(
+                strip_history_events(&mut recordless, &STORM_RECORDS),
+                if uses_storm { 2 } else { 0 }
+            );
             assert_restores(&recordless);
+            if uses_storm {
+                // No build writes this mix: a batch record whose copies have
+                // no creation records. It is refused for the cast's spell.
+                let weather = state
+                    .objects
+                    .get(first)
+                    .spell_copy_origin
+                    .as_ref()
+                    .map(|origin| origin.parent)
+                    .unwrap();
+                let mut restored = serde_round_trip(&mixed);
+                assert_eq!(
+                    validate_storm_cast_receipts_v1(&restored).unwrap_err(),
+                    format!("{STORM_RECORD_INVALID}: source {weather:?}")
+                );
+                assert_restore_halts(&mut restored, weather);
+            }
             let mut exchanged = state.clone();
             assert_eq!(exchange_copy_records(&mut exchanged, first, second), 4);
             if uses_storm {
@@ -52799,6 +52828,24 @@ mod tests {
             let mut unissued = state.clone();
             let beyond = state.engine.next_stack_item_id + 1;
             assert_eq!(set_copy_record_stack_ids(&mut unissued, second, beyond), 2);
+            if uses_storm {
+                // The Storm batch record names the copy too, so it moves with
+                // the copy's own records.
+                let (_, id, _) = spell_copy_creation_v1(&state, second).unwrap().unwrap();
+                let history = &mut unissued.engine.event_history;
+                let mut renamed = 0;
+                for at in 0..history.len() {
+                    if let Some(CommittedEvent::StormCopiesCreatedV1 { copies, .. }) =
+                        history.get_mut(at)
+                    {
+                        for copy in copies.iter_mut().filter(|copy| **copy == id) {
+                            *copy = StackItemId(beyond);
+                            renamed += 1;
+                        }
+                    }
+                }
+                assert_eq!(renamed, 1);
+            }
             let mut unissued = serde_round_trip(&unissued);
             assert!(issue_and_step_for_test(&mut unissued.clone(), Action::Pass)
                 .unwrap_err()
