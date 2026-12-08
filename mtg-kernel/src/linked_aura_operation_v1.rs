@@ -1849,6 +1849,13 @@ fn replay_general_input_v1(
     if matches!(operation, OperationV1::Step(_) | OperationV1::Advance) {
         crate::engine::check_restored_world_v1(original)
             .map_err(|(_, error)| format!("entry operation's original world: {error}"))?;
+        // The top-level entries check Storm bindings apart from the cast
+        // receipts: so does a nested world restored from a save, after its
+        // range check and before its replay (review of PR #1165, finding 5).
+        if original.restored_cast_receipts_v1.0 {
+            crate::engine::validate_storm_cast_receipts_v1(original)
+                .map_err(|error| format!("entry operation's original world: {error}"))?;
+        }
     }
     crate::effect::validate_pending_effect_choice(original)?;
     // Before staging, so the staged world inherits the history's chain.

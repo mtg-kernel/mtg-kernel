@@ -517,6 +517,149 @@ fn flat_v9_cr_c_checkpoint_original_world_is_checked_before_its_replay() {
     );
 }
 
+/// A linked operation's origin digest of `world`, in the version of the
+/// digest `recorded`, as `redigest_checkpoint_v1` recomputes it.
+fn origin_digest_like_v1(world: &GameState, recorded: &str) -> String {
+    if recorded.starts_with("v2:") {
+        let history = &world.engine.event_history;
+        let mut digest = Sha256::new();
+        digest.update(b"mtg-kernel/linked-aura-origin/v2");
+        digest.update(u64::try_from(history.len()).unwrap().to_le_bytes());
+        digest.update(history.chain_digest_v2());
+        history.omitted_v2(|| digest.update(serde_json::to_vec(world).unwrap()));
+        format!("v2:{:x}", digest.finalize())
+    } else {
+        format!("{:x}", Sha256::digest(serde_json::to_vec(world).unwrap()))
+    }
+}
+
+/// Review of PR #1165, finding 5 (#1135). Weather the Storm is countered
+/// while its Storm trigger waits, and Aether Vial then puts Meddling Mage
+/// onto the battlefield. The Mage's naming checkpoint keeps the world its
+/// entry started from, with the trigger still on the stack below the Vial
+/// ability and its producer gone. Restored from a save, that nested world's
+/// Storm bindings are checked after its range check and before its replay:
+/// with the trigger's producer identity altered there (and the operation's
+/// origin digest recomputed), the checkpoint is refused for the nested
+/// world's Storm binding, not by the comparison after a replay.
+#[test]
+fn flat_v9_cr_c_checkpoint_original_world_storm_binding_is_checked_before_its_replay() {
+    use crate::effect::EffectOp;
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    use crate::event::CommittedEvent;
+    use crate::state::Target;
+
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut state = ready_v1(actor);
+    let weather = put(&mut state, actor, "Weather the Storm", Zone::Hand);
+    let counter = put(&mut state, opponent, "Counterspell", Zone::Hand);
+    let vial = put(&mut state, actor, "Aether Vial", Zone::Battlefield);
+    state.objects.get_mut(vial).counters.charge = 2;
+    let mage = put(&mut state, actor, "Meddling Mage", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    add_mana_v1(&mut state, opponent, &[(ManaColor::U, 2)]);
+    assert!(matches!(
+        engine::advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&weather)
+    ));
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(weather)).unwrap();
+    // P1 counters Weather the Storm; its Storm trigger stays on the stack.
+    drive_v1(&mut state, |state, decision| match decision {
+        Decision::OrderTriggers { pending, .. } => {
+            Some(Action::OrderTriggers((0..pending.len()).collect()))
+        }
+        Decision::CastSpellOrPass {
+            player,
+            castable_spells,
+            ..
+        } if *player == opponent && castable_spells.contains(&counter) => {
+            Some(Action::CastSpell(counter))
+        }
+        Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Object(weather))),
+        Decision::CastSpellOrPass { .. } if state.objects.get(weather).zone == Zone::Stack => {
+            Some(Action::Pass)
+        }
+        _ => None,
+    });
+    assert_eq!(state.objects.get(weather).zone, Zone::Graveyard);
+    assert!(matches!(
+        state.stack.as_slice(),
+        [row] if matches!(row.inline_effect, Some(EffectOp::CreateStormCopies { .. }))
+    ));
+    engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(vial, 0)).unwrap();
+    drive_v1(&mut state, |state, decision| {
+        if state
+            .engine
+            .linked_aura_operation_v1
+            .pending_meddling_mage_v1
+            .is_some()
+        {
+            return None;
+        }
+        match decision {
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(mage)) =>
+            {
+                Some(Action::ChooseEffectTarget(Target::Object(mage)))
+            }
+            Decision::CastSpellOrPass { .. } => Some(Action::Pass),
+            other => panic!("before the Mage's naming checkpoint: {other:?}"),
+        }
+    });
+    let restore = |state: &GameState| -> GameState {
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+    };
+    let live = state.clone();
+    crate::linked_aura_operation_v1::validate(&restore(&live)).unwrap();
+
+    let mut altered = live.clone();
+    let pending = altered
+        .engine
+        .linked_aura_operation_v1
+        .pending_meddling_mage_v1
+        .as_mut()
+        .expect("the Mage's naming checkpoint");
+    let at = usize::try_from(
+        pending
+            .operation_history_index
+            .expect("the Mage's started operation"),
+    )
+    .unwrap();
+    let trigger = pending
+        .original
+        .stack
+        .iter_mut()
+        .find(|row| matches!(row.inline_effect, Some(EffectOp::CreateStormCopies { .. })))
+        .expect("the Storm trigger waits in the nested world");
+    let Some(EffectOp::CreateStormCopies { binding }) = &mut trigger.inline_effect else {
+        unreachable!();
+    };
+    binding.producing_stack_item.0 += 1000;
+    let world = (*pending.original).clone();
+    let CommittedEvent::MeddlingMageEntryV1 { journal } = &mut altered.engine.event_history[at]
+    else {
+        panic!("the Mage's started operation is journaled at {at}");
+    };
+    match journal.as_mut() {
+        JournalV1::Started {
+            original_sha256, ..
+        }
+        | JournalV1::StartedWithNamesV2 {
+            original_sha256, ..
+        } => *original_sha256 = origin_digest_like_v1(&world, original_sha256),
+        other => panic!("not a started operation: {other:?}"),
+    }
+    let restored = restore(&altered);
+    // The game's own Storm trigger is unaltered: only the nested world's is.
+    engine::validate_storm_cast_receipts_v1(&restored).unwrap();
+    let error = crate::linked_aura_operation_v1::validate(&restored).unwrap_err();
+    assert!(
+        error.contains("entry operation's original world: Storm"),
+        "{error}"
+    );
+}
+
 /// B38: Tinker's unknown entrant binds as a one-card decision-local library;
 /// moving it to any depth among the unknown Forests leaves the copy menu's
 /// tensors and pairing byte-identical.
