@@ -2714,9 +2714,13 @@ mod tests {
     const MATRIX_FIRST: ObjectId = ObjectId(5);
     const MATRIX_SPELL: ObjectId = ObjectId(11);
 
+    /// A world with no terminal and an empty meter, built at the signed
+    /// bound whatever bound the caller runs under (its opening plays the
+    /// engine to the first decision).
     fn matrix_world() -> GameState {
-        let mut state = opening_state();
+        let mut state = with_bound_v1(STEP_BOUND_V1, opening_state);
         state.engine.event_history.take_step_budget_v1();
+        assert_eq!(state.engine.halted, None);
         state
     }
 

@@ -1653,7 +1653,8 @@ fn step_bound_a_crossing_in_a_resolving_scope_names_the_resolving_source_both_se
 ///   on the driver's world);
 /// - in a frame opened inside a resolving item's scope, as the resume
 ///   owners' check opens it;
-/// - (round 5) in the admission reissue of the world restored from bytes.
+/// - (round 5) in the admission reissue of the world restored from bytes
+///   (a world the 104.4b draw ended refuses the answer before any work).
 ///
 /// At `f2ce76e09` the replay's source made it the bound halt.
 #[test]
@@ -1722,12 +1723,19 @@ fn step_bound_a_natural_result_keeps_precedence_over_a_crossing_in_a_metered_fra
                 let answered = step(&mut restored, action.clone());
                 (answered, work_exceeded_v1(&restored))
             });
-            assert!(crossed, "{name}: the reissue crossed");
-            assert_eq!(
-                answered,
-                Ok(()),
-                "{name}: the crossed reissue ends the interval"
-            );
+            if name == "draw" {
+                // `step` refuses a world a mandatory loop drew (104.4b)
+                // before any reissue or charge.
+                assert!(!crossed, "{name}: nothing ran");
+                assert!(answered.is_err(), "{name}: the drawn world refuses");
+            } else {
+                assert!(crossed, "{name}: the reissue crossed");
+                assert_eq!(
+                    answered,
+                    Ok(()),
+                    "{name}: the crossed reissue ends the interval"
+                );
+            }
             assert_eq!(
                 crate::engine::check_game_over(&restored),
                 Some(over.clone()),
