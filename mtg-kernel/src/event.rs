@@ -2390,6 +2390,40 @@ pub enum CommittedEvent {
         copy: ObjectId,
         stack_item_id: StackItemId,
     },
+    /// A Storm trigger made its copies (702.40a): its own stack identity,
+    /// the `SpellCast` marker of the cast it is bound to
+    /// (`StormCopyBindingV1::spell_cast_event_index`), and the copies' stack
+    /// identities in creation order. Written once per Storm trigger, right
+    /// after the copies' `SpellCopyCreatedV1` records, so restore can tell
+    /// the batch a resolving trigger made and refuse a second trigger for a
+    /// cast whose batch was already made (#1151, review of PR #1165).
+    /// Bookkeeping: appended without a step charge.
+    StormCopiesCreatedV1 {
+        trigger: StackItemId,
+        cast: u32,
+        copies: Vec<StackItemId>,
+    },
+    /// A Storm trigger was put on the stack (702.40a): its stack identity,
+    /// the `SpellCast` marker of the cast it is bound to, and the number of
+    /// copies that cast entitles it to. Written once, when the trigger is
+    /// placed, so restore can tell which trigger each cast's Storm trigger
+    /// is, whatever its number after a rebuild, and how many copies its
+    /// batch must hold (#1151, review of PR #1165 rounds 2 and 3).
+    /// Bookkeeping: appended without a step charge.
+    StormTriggerPlacedV1 {
+        trigger: StackItemId,
+        cast: u32,
+        entitled: u16,
+    },
+    /// A Storm copy's targets were finalized: chosen anew, kept by its
+    /// controller, or kept because it had no other legal target. Written
+    /// once per copy of a targeted Storm spell's batch, in the batch's
+    /// order, so restore can tell which copy a retarget prompt must offer
+    /// next (#1151, review of PR #1165 round 3). Bookkeeping: appended
+    /// without a step charge.
+    StormCopyTargetsFinalizedV1 {
+        copy: StackItemId,
+    },
 }
 
 pub use crate::fixed_source_damage_v3::OutcomeV3 as FixedDamageOutcomeV3;

@@ -1754,6 +1754,125 @@ fn spell_copy_positions_export_and_restore() {
     check(&state, "a ceased copy after the stack resolved");
 }
 
+/// #1165 round 4: a targeted Storm spell's records. P0 casts Lightning
+/// Bolt, then Brain Freeze at P1; its Storm trigger's placement record
+/// entitles it to one copy, which keeps its target (its finalization
+/// record) and ceases. Both viewers' exports in every mode, with Brain
+/// Freeze waiting and after the stack resolved, keep the entitlement and
+/// the finalization record naming the batch's copy, restore, and import.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn storm_copy_finalizations_export_and_restore() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::event::CommittedEvent;
+    use crate::event_history_v1::EventKindV1;
+    use crate::mana::ManaColor;
+    use crate::state::{Target, Zone};
+
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    let lists = [
+        vec![id("Lightning Bolt"), id("Brain Freeze"), id("Island")],
+        vec![id("Island"), id("Island"), id("Island")],
+    ];
+    let template = import_template();
+    let mut state = copy_game(&lists, &ALTERNATE_THREE);
+    let freeze = hand_card(&state, PlayerId::P0, id("Brain Freeze"));
+    let bolt = hand_card(&state, PlayerId::P0, id("Lightning Bolt"));
+    let pool = &mut state.players[0].mana_pool;
+    pool[ManaColor::R.pool_index()] = 1;
+    pool[ManaColor::U.pool_index()] = 1;
+    pool[ManaColor::C.pool_index()] = 1;
+    for spell in [bolt, freeze] {
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        issue_and_step_for_test(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+    }
+    let copies = |state: &crate::state::GameState| -> Vec<crate::ids::ObjectId> {
+        state
+            .objects
+            .iter()
+            .filter(|(_, object)| {
+                object
+                    .spell_copy_origin
+                    .is_some_and(|origin| origin.parent == freeze)
+            })
+            .map(|(id, _)| id)
+            .collect()
+    };
+    // The copy keeps its target, resolves and ceases.
+    loop {
+        let decision = advance_until_decision(&mut state);
+        let made = copies(&state);
+        if made.len() == 1 && !state.stack.iter().any(|row| made.contains(&row.source)) {
+            break;
+        }
+        let action = match decision {
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::ChooseEffectTargets {
+                can_finish: true, ..
+            } => Action::FinishEffectSelection,
+            other => panic!("unexpected decision while the copy resolves: {other:?}"),
+        };
+        issue_and_step_for_test(&mut state, action).unwrap();
+    }
+    assert_eq!(state.stack.last().unwrap().source, freeze);
+    let records = |state: &crate::state::GameState| {
+        let mut entitled = Vec::new();
+        let mut batches = Vec::new();
+        let mut finalized = Vec::new();
+        for (_, event) in state.engine.event_history.of_kinds_v2(&[
+            EventKindV1::StormTriggerPlacedV1,
+            EventKindV1::StormCopiesCreatedV1,
+            EventKindV1::StormCopyTargetsFinalizedV1,
+        ]) {
+            match event {
+                CommittedEvent::StormTriggerPlacedV1 { entitled: e, .. } => entitled.push(*e),
+                CommittedEvent::StormCopiesCreatedV1 { copies, .. } => batches.push(copies.clone()),
+                CommittedEvent::StormCopyTargetsFinalizedV1 { copy } => finalized.push(*copy),
+                _ => unreachable!(),
+            }
+        }
+        (entitled, batches, finalized)
+    };
+    let (entitled, batches, finalized) = records(&state);
+    assert_eq!(entitled, [1]);
+    assert_eq!((batches.len(), batches[0].len()), (1, 1));
+    assert_eq!(finalized, batches[0]);
+    let check = |state: &crate::state::GameState, at: &str| {
+        for (mode, export) in EXPORT_MODES {
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                let at = format!("{at}, {mode}, viewer {viewer:?}");
+                let exported = export(&token_input(state, viewer, &lists))
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                let mut restored: crate::state::GameState =
+                    serde_json::from_slice(&serde_json::to_vec(&exported.state).unwrap()).unwrap();
+                let (entitled, batches, finalized) = records(&restored);
+                assert_eq!(entitled, [1], "{at}: the entitlement is exported");
+                assert_eq!(batches.len(), 1, "{at}");
+                assert_eq!(finalized, batches[0], "{at}: the finalization is exported");
+                restored.restored_cast_receipts_v1.0 = true;
+                crate::engine::validate_storm_cast_receipts_v1(&restored)
+                    .unwrap_or_else(|error| panic!("{at}: the Storm records restore: {error}"));
+                crate::engine::validate_restored_cast_receipts_v1(&mut restored)
+                    .unwrap_or_else(|error| panic!("{at}: the export restores: {error:?}"));
+                import_and_resume(&template, state, &exported, viewer, &at);
+            }
+        }
+    };
+    check(&state, "a finalized, ceased copy, its parent waits");
+    pass_until_stack_empty(&mut state);
+    assert_eq!(state.objects.get(freeze).zone, Zone::Graveyard);
+    check(&state, "a finalized, ceased copy after the stack resolved");
+}
+
 /// #1065 round 10: P0 casts Lightning Bolt at P1 and copies it twice. V
 /// tracks no copy a producer makes, so while the copies wait the export
 /// refuses for both viewers in every mode (`live_copy_refusal`). After they

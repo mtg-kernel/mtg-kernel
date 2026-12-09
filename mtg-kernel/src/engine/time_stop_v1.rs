@@ -80,6 +80,11 @@ impl WorldV1 {
             .ok_or("end-turn original history is absent")?
             .to_vec()
             .into();
+        // A saved world is read like a restored game: its seats, printings
+        // and object references must lie inside its own tables before any
+        // replay reads them (#1152). A world the engine captured always does.
+        super::restore_value_ranges::validate(&original)
+            .map_err(|(_, error)| format!("end-turn saved world: {error}"))?;
         Ok(original)
     }
 }
