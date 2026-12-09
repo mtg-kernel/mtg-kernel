@@ -1514,11 +1514,12 @@ fn step_bound_combined_retained_journal_validation_crosses_at_its_charge_live_an
 /// crossing in a metered frame, as it does at a driver's entry (`drive`
 /// snapshots it before any charge).
 /// - A halt set inside a driver call after its entry (as a discard commit
-///   sets one directly), then a crossing in a newly metered frame: the
-///   advance's own saved-state checks on the driver's world. The resume
-///   owners' check and the loan resumes open the same frame
-///   (`validate_metered_on_driver_world_v1`); this fixture's journals are
-///   reached through the advance's checks.
+///   sets one directly), then a crossing in a metered frame on the driver's
+///   world: the frame every new boundary opens
+///   (`validate_metered_on_driver_world_v1`), here over this fixture's
+///   journals. The resume owners' check opens it on a halted world after a
+///   halting discard; the advance's own checks stop at an existing halt
+///   before theirs.
 /// - A world restored from bytes with an earlier halt, answered: the
 ///   admission reissues its decision on a copy, with no driver entry before
 ///   it, and the reissue's first validation crosses.
@@ -1527,7 +1528,9 @@ fn step_bound_combined_retained_journal_validation_crosses_at_its_charge_live_an
 /// the bound halt.
 #[test]
 fn step_bound_an_earlier_halt_keeps_precedence_over_a_crossing_in_a_metered_frame_both_seats() {
-    use crate::step_bound_v1::{enter_driver_world_v1, with_bound_v1};
+    use crate::step_bound_v1::{
+        enter_driver_world_v1, validate_metered_on_driver_world_v1, with_bound_v1, StopV1,
+    };
     for player in [PlayerId::P0, PlayerId::P1] {
         let (state, _, _) = retained_journals(player);
         let earlier = (
@@ -1540,17 +1543,21 @@ fn step_bound_an_earlier_halt_keeps_precedence_over_a_crossing_in_a_metered_fram
         };
 
         // A halt inside the driver call, then a crossing at the first charge
-        // of the advance's own checks.
+        // of a metered frame on the driver's world.
         let mut world = state.clone();
         world.engine.event_history.take_step_budget_v1();
         world.engine.halted = Some(earlier);
         // (the crossing is read under the bound it crossed)
         let (decision, crossed) = with_bound_v1(0, || {
             let mut world = enter_driver_world_v1(&mut world);
-            let decision = crate::engine::advance_without_linked_aura_v1(&mut world);
+            let decision = match validate_metered_on_driver_world_v1(&mut world, validate) {
+                Err(StopV1::Crossed(crossed)) => crossed.settle_decision(&mut world),
+                Err(StopV1::Refused(refusal)) => panic!("refused: {refusal}"),
+                Ok(()) => panic!("the frame did not cross"),
+            };
             (decision, crate::step_bound_v1::work_exceeded_v1(&world))
         });
-        assert!(crossed, "the advance's own checks crossed");
+        assert!(crossed, "the frame crossed");
         assert_eq!(decision, kept);
         assert_eq!(world.engine.halted, Some(earlier));
 
