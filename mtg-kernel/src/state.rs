@@ -1420,6 +1420,19 @@ pub(crate) fn stack_target_contract_for_storm_snapshot(
         && stack_target_contract_shape(state, spec, target_index, target, contract, true)
 }
 
+/// A Storm cast record's target (`e3.storm_casts`, round 8 of PR #1165):
+/// the structural checks with historical targets, as a full native Storm
+/// snapshot keeps them, since the cast's targets may have moved on since.
+pub(crate) fn stack_target_contract_for_storm_cast_record(
+    state: &GameState,
+    spec: TargetSpec,
+    target_index: usize,
+    target: Target,
+    contract: StackTargetContractV4,
+) -> bool {
+    stack_target_contract_shape(state, spec, target_index, target, contract, true)
+}
+
 pub(crate) fn stack_target_contract_for_sampled_snapshot(
     state: &GameState,
     item: &StackItem,
@@ -1697,7 +1710,9 @@ fn stack_target_contract_shape(
         ..
     } = contract
     else {
-        return true;
+        // A player target names a seat of this game (round 8 of PR #1165).
+        return !matches!(contract, StackTargetContractV4::Player(player)
+            if player.index() >= state.players.len());
     };
     state.objects.try_get(object).is_some_and(|live| {
         (live.card_def == card_def

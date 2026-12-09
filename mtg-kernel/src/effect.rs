@@ -18746,12 +18746,16 @@ fn drive_resumable_in_departure_scope_v1(
                 if cfg!(feature = "eternal-fixtures")
                     && crate::eternal_cards_v1::e3::targeted_storm(&binding) =>
             {
-                if crate::eternal_cards_v1::e3::storm_copies(
+                let suspended = crate::eternal_cards_v1::e3::storm_copies(
                     state,
                     &mut continuation,
                     binding,
                     path,
-                )? {
+                )?;
+                // Round 8 (audit finding 10): a crossing inside the copies'
+                // retargets ends the program here.
+                crate::step_bound_v1::crossed_native_v1(state)?;
+                if suspended {
                     state.engine.pending_effect = Some(continuation);
                     return Ok(ResumableProgress::Suspended);
                 }

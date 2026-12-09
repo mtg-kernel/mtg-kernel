@@ -1037,10 +1037,12 @@ fn step_bound_time_stop_journal_replays_are_charged_to_the_interval_both_seats()
     }
 }
 
-/// Time Stop's journal keeps the worlds its end-turn disposal replays, and
-/// the range check does not read inside them. A saved world whose top spell
-/// names an object outside that world stops the replay partway. Restore
-/// refuses the game with the backstop's own reason instead.
+/// Time Stop's journal keeps the worlds its end-turn disposal replays. A
+/// saved world whose top spell names an object outside that world is refused
+/// by the range check on the decoded world (#1152), before the replay reads
+/// the spell: the journal check returns the refusal instead of stopping
+/// partway (`objects.get` on the absent object), and restore refuses the
+/// game with the range check's reason, not the backstop's.
 #[test]
 fn restore_refuses_time_stop_world_whose_spell_is_outside_it() {
     let player = PlayerId::P0;
@@ -1087,11 +1089,15 @@ fn restore_refuses_time_stop_world_whose_spell_is_outside_it() {
     item.source = absent;
     journal.original.bytes = serde_json::to_vec(&world).unwrap();
 
-    let error = step(&mut restore(&altered), Action::Pass).unwrap_err();
+    let outside = "end-turn saved world: saved stack row names an object outside the game";
+    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| validate(&altered)));
     assert!(
-        error.contains("restore validation stopped on an inconsistent saved game"),
-        "{error}"
+        matches!(&checked, Ok(Err(error)) if error == outside),
+        "the journal check stopped partway or accepted the world: {:?}",
+        checked.as_ref().map_err(|_| "it stopped partway")
     );
+    let error = step(&mut restore(&altered), Action::Pass).unwrap_err();
+    assert!(error.contains(outside), "{error}");
     assert!(matches!(
         advance_until_decision(&mut restore(&altered)),
         Decision::Halted { .. }

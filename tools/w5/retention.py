@@ -20,6 +20,14 @@ Rules (frozen in the design):
 - Full states: X chains keep every boundary b with b % 64 == 0. C chains keep b % 4096 == 0, and b % 64 == 0
   within the most recent 4,096 updates. Every other checkpoint is pruned once its segment and the next one are
   complete (a live segment resumes from its own checkpoints and the next segment's source).
+- Lag (mtg-kernel `collection_policy_lag_v1`, off in every chain until a signed declaration): a run from state b
+  (a resume or a continuation) plays its first batch on state b - 1, the input b's update recorded. Every rule
+  here that keeps b's full state keeps b - 1's too (`behaviour_predecessors`). Whether a chain runs the lag is
+  decided by one authority, the arm file its plan pins and that arm's base, each read through its pin (`arm_lag`):
+  a pinned file that is unreadable or differs from its pin counts as the lag (fail closed); unpinned chain files
+  (index rows, segment configs) decide nothing. Endpoint replay of a lag chain is
+  not supported in this release (LAG_REPLAY_REFUSED): select, replay_config and prune_manifest refuse it before
+  anything is written, so a lag endpoint is a kept one.
 - Trajectories (`collect/episode-*.json` and their EX1/W5 search-target sidecars `collect/ex1-*.json`): kept for
   the most recent 64 complete segments (rolling).
 - Projection (C chain): R-hat(t) = CPU(t) + rate(last 24 h, or since launch) x (7 days - t).
@@ -256,11 +264,14 @@ def scan(chain, known, own_dir=None, *, refuse_gap=None):
             if carried:
                 own_files(seg['root'], doc['checkpoint']['path'], own_dir=own_dir)
             ledger = receipt.get('chain_ledger') or {}
-            new.append({'update': seg['offset'] + i, 'boundary': seg['offset'] + i + 1, 'segment': s, 'iteration': i,
-                        'after_state_sha256': doc['after_state_sha256'], 'checkpoint': doc['checkpoint'],
-                        'state': state_pin(doc),
-                        'ledger_usec': ledger.get('usec'), 'unix_seconds': ledger.get('unix_seconds'),
-                        'instance': ledger.get('instance')})
+            rec = {'update': seg['offset'] + i, 'boundary': seg['offset'] + i + 1, 'segment': s, 'iteration': i,
+                   'after_state_sha256': doc['after_state_sha256'], 'checkpoint': doc['checkpoint'],
+                   'state': state_pin(doc),
+                   'ledger_usec': ledger.get('usec'), 'unix_seconds': ledger.get('unix_seconds'),
+                   'instance': ledger.get('instance')}
+            if receipt.get('collection_policy_lag_v1'):
+                rec['lag'] = 1  # a run from this state plays its first batch on the one before (absent otherwise)
+            new.append(rec)
     return new
 
 
@@ -1137,6 +1148,98 @@ class IndexCache:
             self.active = self._keep(self.active)
 
 
+LAG_REPLAY_REFUSED = ('stop: endpoint replay of a collection_policy_lag_v1 chain is not supported in this release; '
+                      'use a kept endpoint (a boundary whose state and behaviour predecessor are on disk)')
+LAG, LAG_UNKNOWN, LAG_PLAIN = 'lag', 'unknown', 'plain'  # arm_lag results
+
+
+def arm_lag(chain, absent=None, seen=None):
+    """Whether a chain runs `collection_policy_lag_v1`, from its single authority: the arm file its plan pins
+    (`arm_file` in the manifest), read through that pin each time, and the base the arm names, through its own pin.
+    LAG when either names `collection_policy_lag_v1` of 1 or more, LAG_PLAIN when they match their pins and do not,
+    LAG_UNKNOWN when one is unreadable or differs from its pin. A manifest without an arm pin, or whose arm file is
+    absent, gives no evidence: LAG_PLAIN, main's behaviour (a lag chain whose arm file was deleted is out of scope:
+    its driver cannot run it either). Index row flags and segment configs decide nothing. Read-only. `absent`
+    replaces that result for a pinned arm file that is gone (arm_lag_recorded: LAG_UNKNOWN); `seen` (a list)
+    receives each pin whose bytes matched, the arm's then the base's."""
+    absent = LAG_PLAIN if absent is None else absent
+    pin = chain.get('arm_file')
+    if pin is None:
+        return LAG_PLAIN
+    if not (isinstance(pin, dict) and isinstance(pin.get('path'), str)):
+        return LAG_UNKNOWN
+    docs = []
+    try:
+        for item in (pin, None):
+            if item is None:
+                item = docs[0].get('base') if isinstance(docs[0], dict) else None
+                if item is None:
+                    break
+                if not (isinstance(item, dict) and isinstance(item.get('path'), str)):
+                    return LAG_UNKNOWN
+            # One open and one read: the bytes hashed are the bytes parsed.
+            try:
+                with open(item['path'], 'rb') as f:
+                    data = f.read()
+            except FileNotFoundError:
+                if item is pin:
+                    return absent  # the arm file absent: no evidence (main's behaviour) unless told otherwise
+                return LAG_UNKNOWN  # the arm names a base that is gone
+            if hashlib.sha256(data).hexdigest() != item.get('sha256'):
+                return LAG_UNKNOWN
+            if seen is not None:
+                seen.append({'path': item['path'], 'sha256': item['sha256']})
+            docs.append(json.loads(data.decode('utf-8')))
+    except (OSError, ValueError):
+        return LAG_UNKNOWN
+    if not all(isinstance(d, dict) for d in docs):
+        return LAG_UNKNOWN
+    values = [d.get('collection_policy_lag_v1') for d in docs]
+    if any(v is not None and not (type(v) is int and v >= 0) for v in values):
+        return LAG_UNKNOWN
+    return LAG if any(v and v >= 1 for v in values) else LAG_PLAIN
+
+
+def arm_lag_record(chain):
+    """The arm decision of a chain and the pins it was read through, to recheck later (arm_lag_recorded): the arm's
+    and the base's (None when absent or not read)."""
+    seen = []
+    status = arm_lag(chain, seen=seen)
+    return {'status': status, 'arm': seen[0] if seen else None, 'base': seen[1] if len(seen) > 1 else None}
+
+
+def arm_lag_recorded(record):
+    """arm_lag again through the pins an arm_lag_record names: a recorded-absent arm stays plain (main's
+    behaviour); a recorded arm that is now gone is LAG_UNKNOWN, and so is a base other than the recorded one."""
+    if record.get('arm') is None:
+        return LAG_PLAIN
+    seen = []
+    status = arm_lag({'arm_file': record['arm']}, absent=LAG_UNKNOWN, seen=seen)
+    if status != LAG_UNKNOWN and (seen[1] if len(seen) > 1 else None) != record.get('base'):
+        return LAG_UNKNOWN
+    return status
+
+
+def manifest_arm_lag(chain_path):
+    """arm_lag of the manifest at `chain_path`, read directly (no index, no lock, no segment config)."""
+    return arm_lag(read(chain_path))
+
+
+def refuse_lag_replay(status, what=''):
+    """LAG_REPLAY_REFUSED unless arm_lag is LAG_PLAIN: endpoint replay and replay-based prunes refuse a lag chain and
+    a chain whose pinned arm or base cannot be read or checked, before anything is written."""
+    if status != LAG_PLAIN:
+        extra = ' (the pinned arm or base cannot be read or differs from its pin)' if status == LAG_UNKNOWN else ''
+        raise SystemExit(f'{LAG_REPLAY_REFUSED}{extra}{what}')
+
+
+def behaviour_predecessors(boundaries, lag):
+    """Under `collection_policy_lag_v1` (`lag`: arm_lag is not LAG_PLAIN) a run from state b plays its first batch on
+    state b - 1: the boundaries b - 1 of the given boundaries, kept wherever b is. The parent (b - 1 = 0) is outside
+    the chain's files and is never listed. Without the lag: none."""
+    return {b - 1 for b in boundaries if b >= 2} if lag else set()
+
+
 def keeps_full_state(arm, boundary, latest):
     """Whether boundary b keeps its full train state under the arm's strides."""
     if boundary % FULL_STRIDE:
@@ -1241,6 +1344,8 @@ def plan(chain_path, snapshot_from=None, cache=None):
     segment are complete, it is not the latest, and, inside the snapshot window (boundary at or past
     `snapshot_from`), its weights-only snapshot exists. Trajectories of complete segments older than the 64 most
     recent are pruned. With an `IndexCache` the same plan reads only its active records and unswept segments."""
+    lag_status_made = manifest_arm_lag(chain_path)  # decided read-only, before the indexer
+    lag = lag_status_made != LAG_PLAIN
     chain, records = index(chain_path) if cache is None else cache.refresh()
     candidates = records if cache is None else cache.active
     have = snapshots(chain_path)
@@ -1273,15 +1378,32 @@ def plan(chain_path, snapshot_from=None, cache=None):
     # boundaries; the others' files survive unless their boundary is pruned too. A cache's are kept by position.
     view = isinstance(candidates, IndexView)
     prunable, pruned, others = (array('q'), Boundaries(), array('q')) if view else ([], set(), [])
+    prunable_boundaries, lag_kept = [], []  # collection_policy_lag_v1: the kept candidates on disk
     for j, rec in enumerate(candidates):
         s = rec['segment']
         keep = keeps_full_state(chain['arm'], rec['boundary'], latest) or rec['boundary'] == latest or (
             snapshot_from is not None and rec['boundary'] >= snapshot_from and not verified(rec['boundary']))
         if keep or not (complete[s] and s + 1 < len(segs) and complete[s + 1]):
             others.append(j if view else rec)
+            if lag and state_present(rec['checkpoint'], rec.get('state')):
+                lag_kept.append(rec['boundary'])
             continue
         prunable.append(j if view else rec)
+        prunable_boundaries.append(rec['boundary'])
         pruned.add(rec['boundary'])
+    # On a lag chain (arm_lag LAG, or LAG_UNKNOWN) a kept state on disk keeps its behaviour predecessor (a run from b
+    # plays its first batch on b - 1): those boundaries go back among the kept candidates. Without the lag nothing
+    # changes.
+    needed = behaviour_predecessors((b for b in lag_kept if b not in pruned), lag)
+    # A weights snapshot is an endpoint select can choose: on a lag chain it stands only beside its predecessor's
+    # full state, so every snapshot boundary keeps that too.
+    needed |= behaviour_predecessors(have, lag)
+    if needed and any(b in needed for b in prunable_boundaries):
+        back = [i for i, b in enumerate(prunable_boundaries) if b in needed]
+        others.extend(prunable[i] for i in back)
+        left = [i for i, b in enumerate(prunable_boundaries) if b not in needed]
+        prunable = array('q', (prunable[i] for i in left)) if view else [prunable[i] for i in left]
+        pruned = Boundaries(prunable_boundaries[i] for i in left) if view else {prunable_boundaries[i] for i in left}
     surviving = {Path(p['path']).as_posix() for r in (candidates.pick(others) if view else others)
                  if r['boundary'] not in pruned for p in record_parts(r)}
     seen, gone = set(), []
@@ -1309,6 +1431,7 @@ def plan(chain_path, snapshot_from=None, cache=None):
         if cache is not None and not found:
             cache.swept.add(s)
     out = {'schema': 'w5-retention-plan/v1', 'chain': chain['chain'], 'arm': chain['arm'], 'latest': latest,
+           'arm_lag': {'chain_path': Path(chain_path).resolve().as_posix(), 'status': lag_status_made},
            'snapshot_from': snapshot_from, 'checkpoints': checkpoints, 'trajectories': trajectories,
            'bytes': sum(c['bytes'] for c in checkpoints) + sum(t['bytes'] for t in trajectories)}
     if guarded(chain):  # absent otherwise: an ordinary plan keeps its bytes
@@ -1327,6 +1450,13 @@ def apply(plan_doc, log_path, hold=None):
     """Deletes (or moves under `hold`, same volume) every planned file, appending one log line per file.
     Checkpoints are regenerable by replay against their recorded hashes; trajectories by recollection."""
     done, touched = 0, []
+    made = plan_doc.get('arm_lag')
+    if made is not None:  # the arm decision the plan was made under still holds, before the log or any file moves
+        if not Path(made['chain_path']).is_absolute():
+            raise SystemExit(f"stop: the plan names its chain by a relative path ({made['chain_path']}): plan again")
+        now = manifest_arm_lag(made['chain_path'])
+        if now != made['status']:
+            raise SystemExit(f"stop: the plan was made with the chain's arm {made['status']}, now {now}: plan again")
     if plan_doc.get('own_dir'):  # a carried chain's plan: every path link-free and inside its chain directory
         stray = [i['path'] for kind in ('checkpoints', 'trajectories') for i in plan_doc[kind]
                  if not unlinked_inside(i['path'], plan_doc['own_dir'])]
@@ -1348,6 +1478,8 @@ def apply(plan_doc, log_path, hold=None):
                    if not unlinked_inside(Path(hold) / Path(i['path']).relative_to(Path(i['path']).anchor), hold)]
             if bad:
                 raise SystemExit(f'stop: a hold destination has a link in its path: {bad[:3]}')
+    if made is None:  # after the path checks, before the log or any file
+        raise SystemExit('stop: the plan has no arm record: made before this version: plan again')
     try:
         with open(log_path, 'a', encoding='utf-8') as log:
             for kind in ('checkpoints', 'trajectories'):
@@ -1454,18 +1586,27 @@ def decide(x_chain, x_records, c_chain, c_records, c_ended, x_running_s=None, no
 def select(chain, records, r_usec, weights=None):
     """The endpoint (first boundary at or past R): its checkpoint if still on disk, else its weights-only snapshot
     (`weights`: boundary to snapshot record), else the replay spec from the nearest kept full state at or before
-    it."""
+    it. Under `collection_policy_lag_v1` the endpoint stands only with its behaviour predecessor intact too (a run
+    from it plays its first batch there), and an endpoint that would need a replay is refused (LAG_REPLAY_REFUSED)
+    before anything is written."""
     hit = first_at_or_past(records, r_usec)
     if not hit:
         raise SystemExit('stop: no boundary reaches R yet')
     endpoint = hit['boundary']
+    status = arm_lag(chain)  # the single authority
+    lag = status != LAG_PLAIN
     by_boundary = records.lookup('boundary') if isinstance(records, IndexView) else {r['boundary']: r for r in records}
-    if state_intact(hit['checkpoint'], hit.get('state')):
+    paired = all(by_boundary.get(p) is not None and state_intact(by_boundary[p]['checkpoint'],
+                                                                 by_boundary[p].get('state'))
+                 for p in behaviour_predecessors({endpoint}, lag))
+    if paired and state_intact(hit['checkpoint'], hit.get('state')):
         return {'endpoint_boundary': endpoint, 'r_usec': r_usec, 'checkpoint': hit['checkpoint'], 'replay': None}
     snap = (weights or {}).get(endpoint)
-    if snap and sha(snap['path']) == snap['sha256'] and snap['cut_from_state_sha256'] == hit['after_state_sha256']:
+    if paired and snap and sha(snap['path']) == snap['sha256'] and \
+            snap['cut_from_state_sha256'] == hit['after_state_sha256']:
         return {'endpoint_boundary': endpoint, 'r_usec': r_usec, 'checkpoint': hit['checkpoint'],
                 'weights_snapshot': {k: snap[k] for k in ('path', 'sha256', 'parameters_sha256')}, 'replay': None}
+    refuse_lag_replay(status, f' (endpoint {endpoint})')
     start, first = None, chain_start(chain)  # the chain's start: 0 (its parent) or a carried chain's B (its record)
     for b in range(endpoint - 1, first - 1, -1):
         if b == first:
@@ -1486,7 +1627,9 @@ def replay_config(chain, spec, out_dir):
     its source, the global update offset of its first update, and no ledger. Opponent assignments that name the
     run's own history (`initial`, `completed_iteration`) resolve against a segment's source and iteration
     indices, so a replay that slices them is refused; every segment crossed must share one opponent roster and
-    one source import."""
+    one source import. A `collection_policy_lag_v1` chain's replay (arm_lag not LAG_PLAIN) is refused
+    (LAG_REPLAY_REFUSED) before anything is written."""
+    refuse_lag_replay(arm_lag(chain))
     replay = spec['replay']
     first = replay['from']['boundary']
     last = spec['endpoint_boundary']
@@ -1552,9 +1695,16 @@ def prune_manifest(chain, records, selected_boundary, replay_receipt=None, weigh
     """ARTIFACT-LAW PRUNE manifest after the pair's endpoint is fixed: every full state and every weights-only
     snapshot on disk except the selected endpoint's; receipts (complete.json, update.json, ledgers, the snapshot
     index) are kept. The endpoint is kept as its full state when one is on disk, else its weights-only snapshot,
-    else its verified replay (the replayed checkpoint, outside the chain's trees)."""
+    else its verified replay (the replayed checkpoint, outside the chain's trees). Under `collection_policy_lag_v1`
+    the endpoint kept as its full state or snapshot keeps its behaviour predecessor's full state beside it
+    (`behaviour_predecessor`), and a selection without it, or by a replay (LAG_REPLAY_REFUSED), is refused."""
     prune, keep = [], []
     weights = weights or {}
+    status = arm_lag(chain)
+    lag = status != LAG_PLAIN
+    if replay_receipt is not None:  # boundary 1 included
+        refuse_lag_replay(status)
+    predecessors = behaviour_predecessors({selected_boundary}, lag)
     if replay_receipt is not None:
         if not (replay_receipt.get('equal') and replay_receipt.get('endpoint_boundary') == selected_boundary
                 and replay_receipt.get('endpoint_checkpoint')):
@@ -1577,6 +1727,12 @@ def prune_manifest(chain, records, selected_boundary, replay_receipt=None, weigh
                 item['part'] = part['part']
             keep.append(item)
     full_prune = []
+    for before in predecessors:
+        rec_before = next((r for r in records if r['boundary'] == before), None)
+        if rec_before is None or not state_intact(rec_before['checkpoint'], rec_before.get('state')):
+            raise SystemExit("stop: the selected lag endpoint's behaviour predecessor is not on disk; select a kept "
+                             'endpoint')
+    kept_predecessor = []
     for rec in records:
         parts = [p for p in record_parts(rec) if Path(p['path']).exists()]
         if not parts:
@@ -1584,14 +1740,15 @@ def prune_manifest(chain, records, selected_boundary, replay_receipt=None, weigh
         # The endpoint's full state is kept only when every file still matches its pin (as selection requires).
         intact = rec['boundary'] == selected_boundary and not keep and state_intact(rec['checkpoint'],
                                                                                     rec.get('state'))
+        predecessor = rec['boundary'] in predecessors  # intact: checked above
         for part in parts:
             item = {'boundary': rec['boundary'], 'kind': 'full', 'path': part['path'], 'sha256': part['sha256'],
                     'bytes': Path(part['path']).stat().st_size}
             if part['part'] != 'checkpoint':
                 item['part'] = part['part']
-            (keep if intact else full_prune).append(item)
-    # A file the kept endpoint uses is never pruned, and no file is listed twice.
-    kept_paths, seen = {k['path'] for k in keep}, set()
+            (keep if intact else kept_predecessor if predecessor else full_prune).append(item)
+    # A file the kept endpoint (or its behaviour predecessor) uses is never pruned, and no file is listed twice.
+    kept_paths, seen = {k['path'] for k in keep + kept_predecessor}, set()
     for item in full_prune:
         if item['path'] not in kept_paths and item['path'] not in seen:
             seen.add(item['path'])
@@ -1610,11 +1767,12 @@ def prune_manifest(chain, records, selected_boundary, replay_receipt=None, weigh
     if not keep and selected_boundary != chain_start(chain):
         raise SystemExit('stop: the selected endpoint is not on disk (replay it first)')
     by_kind = {k: sum(p['bytes'] for p in prune if p['kind'] == k) for k in ('full', 'weights')}
+    kept = {'selected_checkpoint': keep, 'receipts': 'every complete.json, update.json, ledger and the snapshot index'}
+    if kept_predecessor:  # absent otherwise: manifests without the lag keep their shape
+        kept['behaviour_predecessor'] = kept_predecessor
     return {'schema': 'artifact-prune-manifest/v1', 'lane': 'w5', 'chain': chain['chain'], 'arm': chain['arm'],
             'reason': 'W5 section 2.2: the pair endpoint is fixed; non-selected full states and snapshots pruned',
-            'keep': {'selected_checkpoint': keep,
-                     'receipts': 'every complete.json, update.json, ledger and the snapshot index'},
-            'prune': prune, 'prune_bytes': sum(p['bytes'] for p in prune), 'prune_bytes_by_kind': by_kind}
+            'keep': kept, 'prune': prune, 'prune_bytes': sum(p['bytes'] for p in prune), 'prune_bytes_by_kind': by_kind}
 
 
 def tree_bytes(root):
@@ -1847,10 +2005,14 @@ def main(argv=None):
         out['snapshot_bytes'] = size
         out['snapshot_bytes_measured'] = measured
     elif a.cmd == 'select':
-        chain, records = index(a.chain)
+        # A lag (or undecided) chain is read without the lock or any append (a read-only index), decided read-only
+        # first: its selection writes nothing.
+        plain = manifest_arm_lag(a.chain) == LAG_PLAIN
+        chain, records = index(a.chain) if plain else IndexCache(a.chain, read_only=True).refresh()
         out = select(chain, records, a.r_usec, snapshots(a.chain))
     elif a.cmd == 'replay-config':
         chain = load_chain(a.chain)
+        refuse_lag_replay(arm_lag(chain))  # read-only, before any check that writes
         if guarded(chain):
             carried_output_unlinked(a.out, a.output_dir)
         write(a.out, replay_config(chain, read(a.spec), a.output_dir))
@@ -1858,7 +2020,10 @@ def main(argv=None):
     elif a.cmd == 'verify-replay':
         out = verify_replay(read(a.spec), a.replay_root)
     elif a.cmd == 'prune-manifest':
-        chain, records = index(a.chain)
+        status = manifest_arm_lag(a.chain)  # read-only, before the index lock
+        if a.replay_receipt:
+            refuse_lag_replay(status)
+        chain, records = index(a.chain) if status == LAG_PLAIN else IndexCache(a.chain, read_only=True).refresh()
         out = prune_manifest(chain, records, a.boundary, read(a.replay_receipt) if a.replay_receipt else None,
                              snapshots(a.chain))
         if guarded(chain):

@@ -1226,15 +1226,52 @@ impl PolicySurfaceV5 {
     /// For the active scan step `decision`, whether `[include: false,
     /// include: true]` each keep a legal completion of the aggregate
     /// declaration. These are the answers `apply` accepts.
+    ///
+    /// It reads `state` and installs nothing, but it exposes the cached
+    /// scan's answers, so it first runs the checks `next_decision` and
+    /// `apply` run before they expose or take a cached answer (#1137):
+    /// - a crossed interval or a recorded terminal admits no answer, and the
+    ///   cached scan is not read;
+    /// - the scan's environment binding: a scan bound to an exact surface
+    ///   hash is checked against `state` as `apply` checks it. A scan bound
+    ///   to an owned environment revision is checked by its owner, which
+    ///   alone holds the revision (the session's issued-origin proofs check
+    ///   it before every projection that asks);
+    /// - the range check, Storm's bindings and the cached cast receipt
+    ///   check, here without recording that they passed.
     pub fn feasible_scan_answers(
         &self,
         state: &GameState,
         decision: &PolicyDecisionV5,
     ) -> Result<[bool; 2], String> {
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return Err("the interval crossed its step bound: no cached scan answers".into());
+        }
+        if matches!(
+            state.engine.event_history.issuance_v1(),
+            crate::step_bound_v1::IssuanceV1::Terminal(_)
+        ) {
+            return Err("a terminal is on record: no cached scan answers".into());
+        }
         let scan = self.scan.as_ref().ok_or("no active policy combat scan")?;
         if policy_decision_for_scan(scan)? != *decision {
             return Err("decision is not the active policy combat scan step".to_string());
         }
+        if matches!(
+            scan,
+            CombatScanV5::Attackers {
+                binding: CombatScanBindingV5::ExactSurfaceHash(_),
+                ..
+            } | CombatScanV5::Blockers {
+                binding: CombatScanBindingV5::ExactSurfaceHash(_),
+                ..
+            }
+        ) {
+            scan.validate_binding(state, &self.inner, EnvironmentBindingModeV5::Exact)?;
+        }
+        engine::restore_preflight_v1(state).map_err(|(_, error)| error)?;
+        engine::validate_storm_cast_receipts_v1(state)?;
+        engine::check_cached_cast_receipts_v1(state).map_err(|(_, error)| error)?;
         Ok([false, true].map(|include| {
             scan.answer_keeps_a_legal_completion(state, &self.inner, include)
                 .is_ok()
@@ -2746,6 +2783,100 @@ mod tests {
         }
     }
 
+    /// #1137: `feasible_scan_answers` answers from the cached scan only
+    /// after the checks `next_decision` runs before exposing it. A restored
+    /// game whose cast receipt check fails (a card marked on the stack with
+    /// no spell row) gets no answers, as its next decision halts; the same
+    /// game unaltered gets them. The scan is bound to an owned revision, so
+    /// the altered game passes the binding check and reaches the receipt
+    /// check (an exact-hash scan refuses it as stale first).
+    #[test]
+    fn feasible_scan_answers_refuse_a_restored_game_the_receipt_check_refuses() {
+        let (mut state, _) = attacker_state(2);
+        let mut surface = PolicySurfaceV5::new();
+        let decision = surface.next_decision_owned(&mut state, 5).unwrap();
+        assert!(matches!(
+            decision,
+            PolicyDecisionV5::AttackerInclusion { .. }
+        ));
+        let restore = |state: &GameState| -> GameState {
+            serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+        };
+        let answers = surface.feasible_scan_answers(&state, &decision).unwrap();
+        assert_eq!(
+            surface
+                .feasible_scan_answers(&restore(&state), &decision)
+                .unwrap(),
+            answers
+        );
+
+        let mut altered = state.clone();
+        let card_def = card_id_by_name("Lightning Bolt").unwrap();
+        let stray = altered.objects.push(GameObject {
+            card_def,
+            name: "Lightning Bolt".to_string(),
+            owner: PlayerId::P1,
+            controller: PlayerId::P1,
+            zone: Zone::Stack,
+            tapped: false,
+            summoning_sick: false,
+            damage: 0,
+            counters: Counters::default(),
+            attachments: Vec::new(),
+            v4: ObjectStateV4::from_card_def(card_def),
+            spell_copy_origin: None,
+            plotted_turn: None,
+            zone_change_count: 0,
+        });
+        let mut restored = restore(&altered);
+        let reason = "physical stack source has no spell row";
+        assert_eq!(
+            crate::engine::validate_cached_cast_receipts_v1(&mut restored.clone()),
+            Err((stray, reason.to_string()))
+        );
+        assert_eq!(
+            surface.feasible_scan_answers(&restored, &decision),
+            Err(reason.to_string())
+        );
+        assert_eq!(
+            surface
+                .clone()
+                .next_decision_owned(&mut restored, 5)
+                .unwrap(),
+            PolicyDecisionV5::Surface(SurfaceDecision::Decision(Decision::Halted {
+                mechanic: crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                source: stray,
+            }))
+        );
+    }
+
+    /// Review of PR #1165, advisory made a fix: the feasibility query checks
+    /// the environment binding `apply` checks. An exact-hash scan over a
+    /// changed state is stale for both, and the query refuses it with
+    /// `apply`'s own reason, without changing the state or the scan.
+    #[test]
+    fn feasible_scan_answers_refuse_a_stale_exact_hash_scan_as_apply_does() {
+        let (mut state, _) = attacker_state(2);
+        let mut surface = PolicySurfaceV5::new();
+        let decision = surface.next_decision(&mut state).unwrap();
+        let actions = legal_action_candidates_v5(&decision, &state).unwrap();
+        assert!(surface.feasible_scan_answers(&state, &decision).is_ok());
+        state.players[1].life -= 1;
+        let stale = "stale policy combat scan environment binding".to_string();
+        let scan = surface.scan.clone();
+        assert_eq!(
+            surface.feasible_scan_answers(&state, &decision),
+            Err(stale.clone())
+        );
+        assert_eq!(surface.scan, scan);
+        assert_eq!(
+            surface
+                .clone()
+                .apply(&mut state.clone(), actions[1].policy_action.clone()),
+            Err(stale)
+        );
+    }
+
     #[test]
     fn external_state_staleness_is_sanitized_nonmutating_and_retryable_after_restore() {
         reset_test_exact_surface_hash_calls();
@@ -3075,10 +3206,21 @@ mod tests {
                 PolicyDecisionV5::AttackerInclusion { .. }
             ));
             let scan = surface.scan.clone();
+            let origin = scan
+                .as_ref()
+                .map(|scan| policy_decision_for_scan(scan).unwrap())
+                .unwrap();
+            assert!(surface.feasible_scan_answers(&state, &origin).is_ok());
             let mut budget = state.engine.event_history.step_budget_v1();
             budget.steps = STEP_BOUND_V1 + 1;
             budget.halt_source = Some(candidates[2]);
             state.engine.event_history.set_step_budget_v1(budget);
+            // Review of PR #1165, finding 6: the feasibility query reads no
+            // cached scan once the interval crossed, nor after the driver
+            // returned the crossing's terminal.
+            late_reads_v1::take();
+            assert!(surface.feasible_scan_answers(&state, &origin).is_err());
+            assert!(late_reads_v1::take().is_empty(), "{owned:?}");
             let halt = || {
                 PolicyDecisionV5::Surface(SurfaceDecision::Decision(Decision::Halted {
                     mechanic: UnsupportedMechanic::StepBoundExceeded,
@@ -3094,6 +3236,19 @@ mod tests {
                     "work after the crossing ({owned:?}, query {query_index}): {late:?}"
                 );
                 assert_eq!(decision, Ok(halt()), "{owned:?}, query {query_index}");
+                assert!(
+                    matches!(
+                        state.engine.event_history.issuance_v1(),
+                        crate::step_bound_v1::IssuanceV1::Terminal(_)
+                    ),
+                    "{owned:?}, query {query_index}"
+                );
+                late_reads_v1::take();
+                assert!(
+                    surface.feasible_scan_answers(&state, &origin).is_err(),
+                    "{owned:?}, query {query_index}"
+                );
+                assert!(late_reads_v1::take().is_empty(), "{owned:?}");
             }
             assert_eq!(surface.scan, scan, "{owned:?}");
         }

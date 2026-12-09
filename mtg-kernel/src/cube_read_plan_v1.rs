@@ -20,7 +20,13 @@
 //!   with `ended = "interrupted"`.
 
 mod attestation;
+mod panel;
 mod shakedown;
+pub use panel::{
+    assemble_dose_panel, assemble_dose_panel_from, dose_panel_draft_entry, extract_card_ids,
+    validate_deal_constants, validate_dealer_pool, verify_dose_panel, DealSources, PanelDealer,
+    PanelPrepEvidence, PanelUnitOutput, COMMON_DEAL_KEY, MAX_DECK_SIZE,
+};
 pub use shakedown::shakedown_entry_values;
 use shakedown::RestartKind;
 
@@ -35,20 +41,21 @@ use crate::cube_owner_view_v1::{
 use crate::cube_pod_runner_v1::{
     build_seed_for_chair, collect_halts_and_stop, execute_game_tasks_with_options, expect_array,
     expect_bool, expect_object_keys, expect_opt_str, expect_opt_u64, expect_str, expect_u64,
-    is_sha256_hex, is_valid_token, seed, seed_keyed, validate_pod_record_json, AttemptRecord,
-    AttemptTiming, BuilderKind, BuilderPin, BuilderRef, ChairRecord, ChairRole, DealtOrigin,
-    DeckRecord, DeckSource, ExecOptions, GameCompleteHook, GameRole, GameTask, JsonParser,
-    OrderedJson, PairedBuildKind, PairedBuildRecord, PilotInfo, PilotKind, PodCaps, PodGameRecord,
-    PodPilotSample, PodPins, PodRecord, PodRecordVersion, PodRunnerError, PodSeeds, PodStatus,
-    PodUse, SeatKind, SeatRef, SeatRule, SeedPart, StopAttemptReport, StopReport, A2_GAME_CAPS,
-    A2_MAX_STACK_OBJECTS, DEFAULT_WATCHDOG_SECONDS, READ_MAX_REPLAYS, WATCHDOG_STOP_KIND,
+    is_pilot_sample_game, is_sha256_hex, is_valid_token, seed, seed_keyed,
+    validate_pod_record_json, AttemptRecord, AttemptTiming, BuilderKind, BuilderPin, BuilderRef,
+    ChairRecord, ChairRole, DealtOrigin, DeckRecord, DeckSource, ExecOptions, GameCompleteHook,
+    GameRole, GameSampleContribution, GameTask, JsonParser, OrderedJson, PairedBuildKind,
+    PairedBuildRecord, PilotInfo, PilotKind, PodCaps, PodGameRecord, PodPilotSample, PodPins,
+    PodRecord, PodRecordVersion, PodRunnerError, PodSeeds, PodStatus, PodUse, SeatKind, SeatRef,
+    SeatRule, SeedPart, StopAttemptReport, StopReport, A2_GAME_CAPS, A2_MAX_STACK_OBJECTS,
+    DEFAULT_WATCHDOG_SECONDS, READ_MAX_REPLAYS, WATCHDOG_STOP_KIND,
 };
 use crate::cube_seat_v1::{
     canonical_deck, run_seat_draft, BuildRows, DecisionKind, DecisionRow, GamePilot, SeatBuilder,
     SeatPicker, StatedSeatBuilder, UniformFourStepBuilder, UniformSeatPicker,
     M4_INTERFACES_VERSION, UNIFORM_SAMPLER_ID,
 };
-use crate::cube_training_driver_v1::CubeTableV1;
+use crate::cube_training_driver_v1::{CubeTableV1, ReadWindow, TripwireFiring};
 use crate::state::SplitMix64;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -59,6 +66,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -936,6 +944,50 @@ pub struct RuntimeVerification {
     pub pinned_panel_sha256: Option<String>,
     /// Required for dose-d8 and read-d8-aa runs after v1.
     pub shakedown_manifest: Option<ShakedownManifestPin>,
+    /// Required for every dose-m5 execution, v1 included (PR4 round A2 finding
+    /// 5): set only by the M5 launcher, after admission has verified the set's
+    /// `m5_read_set` entry and, for a restart lineage, its signed restart entry.
+    pub m5_binding: Option<M5BindingContext>,
+}
+
+/// The M5 context of one dose-m5 set, verified by the M5 launcher before its
+/// execution: the set it binds and whether its lineage is a signed restart.
+/// The generic launch guard checks it names exactly the set being executed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M5BindingContext {
+    pub run: String,
+    pub set: String,
+    pub plan_set_sha256: String,
+    /// `v<n>` with n >= 2: the lineage's signed restart entry was verified.
+    pub restart_authorized: bool,
+    /// PR4 round B2 (Neon advisory): the deep provenance check of the set's
+    /// pinned panel, which only [`verified_m5_panel`] makes; a dose-m5 set with
+    /// a panel executes only with it (None for a set without a panel).
+    pub verified_panel: Option<VerifiedM5Panel>,
+}
+
+/// PR4 round B2 (Neon advisory): proof that a dose-m5 panel passed the deep
+/// provenance check ([`verify_m5_panel_pin`]: its seeds, pools, opponents and
+/// games rebuilt from its accepted prep-panel evidence and the dealer's
+/// documents, and compared whole). Only [`verified_m5_panel`] makes one, so
+/// every library caller that executes a dose-m5 set with a panel has made
+/// that check, never the digest check alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedM5Panel {
+    panel_sha256: String,
+}
+
+impl VerifiedM5Panel {
+    /// The panel digest the check verified.
+    pub fn panel_sha256(&self) -> &str {
+        &self.panel_sha256
+    }
+}
+
+/// The M5 dose namespace: v3 records, sample denominator 16, and the M5
+/// launcher's own bindings, acceptance and history rules (PR4).
+pub fn m5_namespace(namespace: &str) -> bool {
+    namespace == "dose-m5"
 }
 
 // ---------------------------------------------------------------------------
@@ -948,6 +1000,32 @@ fn plan_err(msg: impl Into<String>) -> PodRunnerError {
 
 fn d8_namespace(namespace: &str) -> bool {
     matches!(namespace, "dose-d8" | "read-d8-aa")
+}
+
+/// RP v3's run, reservation and restart rules (changes 1 and 2): D8's two
+/// namespaces, and `dose-m5`, to which D11.5 and D11.8 extend them (M5
+/// rulings, 2026-12-08 02:11Z item 5). The D0.3b shakedown-manifest binding
+/// stays D8's own ([`d8_namespace`]); a dose-m5 set is bound by its
+/// M5-MANIFEST.md entry, which the M5 launcher checks.
+fn restart_namespace(namespace: &str) -> bool {
+    d8_namespace(namespace) || namespace == "dose-m5"
+}
+
+/// The dose namespaces, whose run `v<n>` owns the panel units
+/// `[32(n - 1), 32n)`.
+fn dose_namespace(namespace: &str) -> bool {
+    matches!(namespace, "dose-d8" | "dose-m5")
+}
+
+/// The highest dose ordinal of a namespace: D8 reads four marks in `b1`; M5
+/// reads four in each of B1, K1 and K2 (ruling 4: zero-based ordinals in B1,
+/// K1, K2 order, four per phase for every f in [0.5, 4]).
+fn last_dose_ordinal(namespace: &str) -> u64 {
+    if namespace == "dose-m5" {
+        11
+    } else {
+        3
+    }
 }
 
 fn positive_decimal(text: &str) -> Option<u64> {
@@ -964,7 +1042,7 @@ fn d8_run_number(run: &str) -> Option<u64> {
 fn valid_read_run(namespace: &str, run: &str) -> bool {
     match namespace {
         "test" => is_valid_token(run),
-        ns if d8_namespace(ns) => d8_run_number(run).is_some(),
+        ns if restart_namespace(ns) => d8_run_number(run).is_some(),
         _ => run == "v1",
     }
 }
@@ -975,7 +1053,7 @@ fn dose_panel_range(run: &str) -> Option<[u64; 2]> {
 }
 
 fn validate_dose_unit(namespace: &str, run: &str, unit: u64) -> Result<(), PodRunnerError> {
-    if namespace == "dose-d8"
+    if dose_namespace(namespace)
         && !dose_panel_range(run).is_some_and(|[first, end]| (first..end).contains(&unit))
     {
         return Err(plan_err(format!(
@@ -3148,11 +3226,11 @@ fn validate_d8_set(
         ),
         None => (set, None),
     };
-    if namespace == "dose-d8" {
+    if dose_namespace(namespace) {
         if Some(units) != dose_panel_range(run) {
-            return Err(plan_err(
-                "dose-d8 set must use its run's entire panel range",
-            ));
+            return Err(plan_err(format!(
+                "{namespace} set must use its run's entire panel range"
+            )));
         }
         let prefix = if kind == ManifestKind::Prep {
             "prep-dose-"
@@ -3162,9 +3240,14 @@ fn validate_d8_set(
         let stage_one = kind == ManifestKind::Prep && set == "prep-panel";
         let is_dose = base
             .strip_prefix(prefix)
-            .is_some_and(|ordinal| matches!(ordinal, "0" | "1" | "2" | "3"));
+            .and_then(|ordinal| {
+                (ordinal == "0")
+                    .then_some(0)
+                    .or_else(|| positive_decimal(ordinal))
+            })
+            .is_some_and(|ordinal| ordinal <= last_dose_ordinal(namespace));
         if !stage_one && !is_dose {
-            return Err(plan_err("invalid dose-d8 set name"));
+            return Err(plan_err(format!("invalid {namespace} set name")));
         }
     } else if kind != ManifestKind::Plans
         || base != "fixed"
@@ -3324,7 +3407,7 @@ pub fn parse_and_validate_manifest_json(json_text: &str) -> Result<SetManifest, 
         retired.push(parse_range(r_val, &format!("manifest.retired[{idx}]"))?);
     }
 
-    if d8_namespace(&namespace) {
+    if restart_namespace(&namespace) {
         validate_d8_set(
             &namespace,
             &run,
@@ -3664,7 +3747,7 @@ pub fn parse_and_validate_panel_json(json_text: &str) -> Result<PanelDocument, P
     if units[0] >= units[1] {
         return Err(plan_err("panel.units: expected first < end"));
     }
-    let expected = if namespace == "dose-d8" {
+    let expected = if dose_namespace(&namespace) {
         dose_panel_range(&run)
     } else {
         Some([0, PANEL_UNITS_END])
@@ -3776,13 +3859,184 @@ pub fn parse_and_validate_panel_json(json_text: &str) -> Result<PanelDocument, P
 }
 
 /// Strictly parses and validates a plan-set `execution.json` receipt.
+/// Whether a receipt object names a platform (every layout but v3's).
+fn receipt_has_platform(root: &OrderedJson) -> bool {
+    matches!(root, OrderedJson::Object(entries) if entries.iter().any(|(key, _)| key == "platform"))
+}
+
+/// A dose-m5 plan receipt as written: no platform (v3).
+#[derive(Serialize)]
+struct PlanExecutionReceiptV3<'a> {
+    execution: u64,
+    plan_set_sha256: &'a str,
+    binary: &'a str,
+    ended: PlanExecutionEnded,
+    records: &'a [ExecutionRecordEntry],
+}
+
+/// A dose-m5 prep receipt as written: no platform (v3).
+#[derive(Serialize)]
+struct PrepExecutionReceiptV3<'a> {
+    execution: u64,
+    plan_set_sha256: &'a str,
+    binary: &'a str,
+    ended: PrepExecutionEnded,
+    outputs: &'a [PrepOutputEntry],
+}
+
+/// A plan receipt's canonical text. PR4 round A2 (advisory): a dose-m5
+/// receipt carries no PID, host or platform; its platform is its manifest
+/// execution entry's, outside the receipt.
+pub fn plan_execution_receipt_text(
+    receipt: &PlanExecutionReceipt,
+    m5: bool,
+) -> Result<String, PodRunnerError> {
+    if m5 {
+        to_canonical_pretty_json(&PlanExecutionReceiptV3 {
+            execution: receipt.execution,
+            plan_set_sha256: &receipt.plan_set_sha256,
+            binary: &receipt.binary,
+            ended: receipt.ended,
+            records: &receipt.records,
+        })
+    } else {
+        to_canonical_pretty_json(receipt)
+    }
+}
+
+/// [`plan_execution_receipt_text`] for a prep receipt.
+fn prep_execution_receipt_text(
+    receipt: &PrepExecutionReceipt,
+    m5: bool,
+) -> Result<String, PodRunnerError> {
+    if m5 {
+        to_canonical_pretty_json(&PrepExecutionReceiptV3 {
+            execution: receipt.execution,
+            plan_set_sha256: &receipt.plan_set_sha256,
+            binary: &receipt.binary,
+            ended: receipt.ended,
+            outputs: &receipt.outputs,
+        })
+    } else {
+        to_canonical_pretty_json(receipt)
+    }
+}
+
+/// PR4 round A4 item A (review item 3): a receipt's layout by its keys, never by
+/// a value: a dose-m5 receipt has no `platform` key at all (an empty value is
+/// not its layout), and every other receipt names its platform.
+fn receipt_layout_ok(text: &str, m5: bool) -> Result<bool, PodRunnerError> {
+    let root = JsonParser::new(text).parse_root().map_err(plan_err)?;
+    Ok(receipt_has_platform(&root) != m5)
+}
+
+/// Whether `path` is a regular file by its own metadata (a link, a folder or a
+/// FIFO is not), checked before it is opened (PR4 round A4 item A, review item
+/// 5). A failed lookup is an error.
+fn regular_file(path: &Path) -> Result<bool, PodRunnerError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.file_type().is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(PodRunnerError::Io(format!("{}: {error}", path.display()))),
+    }
+}
+
+/// [`regular_file`], refused when not.
+fn require_regular_file(path: &Path) -> Result<(), PodRunnerError> {
+    if regular_file(path)? {
+        Ok(())
+    } else {
+        Err(plan_err(format!(
+            "{} is not a regular file",
+            path.display()
+        )))
+    }
+}
+
+/// PR4 round B2 (Neon finding 5, advisory 1): the bytes of `path`, opened only
+/// once its own metadata shows a regular file, so a link, a folder or a FIFO
+/// is refused before any open, alike on every platform. A failed lookup,
+/// absence included, is an I/O error, as a failed read was.
+fn read_regular(path: &Path) -> Result<Vec<u8>, PodRunnerError> {
+    let io = |error: std::io::Error| PodRunnerError::Io(format!("{}: {error}", path.display()));
+    if !fs::symlink_metadata(path)
+        .map_err(io)?
+        .file_type()
+        .is_file()
+    {
+        return Err(plan_err(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    fs::read(path).map_err(io)
+}
+
+/// [`read_regular`] of a UTF-8 text: an invalid one is an I/O error, as a
+/// failed `read_to_string` was (PR4 round B3: one read path).
+fn read_regular_text(path: &Path) -> Result<String, PodRunnerError> {
+    String::from_utf8(read_regular(path)?)
+        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", path.display())))
+}
+
+/// [`read_regular`] of a file that may be absent: None when its own metadata
+/// shows nothing at `path`.
+fn read_regular_if_present(path: &Path) -> Result<Option<Vec<u8>>, PodRunnerError> {
+    if !entry_present(path)? {
+        return Ok(None);
+    }
+    read_regular(path).map(Some)
+}
+
+/// PR4 round B2 (Neon finding 5): whether execution directory `exec_dir` holds
+/// a receipt, probed only once `exec_dir` is a directory by its own metadata.
+/// Anything else standing at `exec-<e>` (a regular file, a link, a FIFO) is
+/// refused on every platform: probing `exec-<e>/execution.json` through a file
+/// failed with ENOTDIR on Linux but read as absent on Windows. An absent
+/// `exec_dir` holds none.
+fn exec_receipt_present(exec_dir: &Path) -> Result<bool, PodRunnerError> {
+    Ok(exec_slot_present(exec_dir)? && entry_present(&exec_dir.join("execution.json"))?)
+}
+
+/// PR4 round B4 (Neon advisory): whether execution slot `exec_dir` is
+/// present, by its own metadata: absent is false, a directory true, and
+/// anything else (a regular file, a link, dangling or not, a FIFO) refused,
+/// before any probe through the slot (read_sets.py's `_exec_slot_present`).
+fn exec_slot_present(exec_dir: &Path) -> Result<bool, PodRunnerError> {
+    match fs::symlink_metadata(exec_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(PodRunnerError::Io(format!(
+            "{}: {error}",
+            exec_dir.display()
+        ))),
+        Ok(metadata) if !metadata.file_type().is_dir() => Err(plan_err(format!(
+            "{} is not a directory",
+            exec_dir.display()
+        ))),
+        Ok(_) => Ok(true),
+    }
+}
+
+/// A receipt's platform against its manifest entry: a dose-m5 receipt names
+/// none (v3), every other receipt names its entry's.
+fn receipt_platform_ok(receipt: &str, entry: &str, m5: bool) -> bool {
+    if m5 {
+        receipt.is_empty()
+    } else {
+        receipt == entry
+    }
+}
+
 pub fn parse_and_validate_plan_execution_receipt_json(
     json_text: &str,
 ) -> Result<PlanExecutionReceipt, PodRunnerError> {
     let root = JsonParser::new(json_text).parse_root().map_err(plan_err)?;
-    let top = expect_object_keys(
-        &root,
-        "execution",
+    // PR4 round A2 (advisory): a v3 (dose-m5) receipt names no platform; the
+    // platform is its manifest execution entry's. Older receipts keep it.
+    let v3 = !receipt_has_platform(&root);
+    let keys: &[&str] = if v3 {
+        &["execution", "plan_set_sha256", "binary", "ended", "records"]
+    } else {
         &[
             "execution",
             "plan_set_sha256",
@@ -3790,9 +4044,10 @@ pub fn parse_and_validate_plan_execution_receipt_json(
             "platform",
             "ended",
             "records",
-        ],
-    )
-    .map_err(plan_err)?;
+        ]
+    };
+    let top = expect_object_keys(&root, "execution", keys).map_err(plan_err)?;
+    let shift = usize::from(!v3);
     let execution = expect_u64(&top[0].1, "execution.execution").map_err(plan_err)?;
     let plan_set_sha256 = expect_sha256(&top[1].1, "execution.plan_set_sha256")
         .map_err(plan_err)?
@@ -3800,16 +4055,20 @@ pub fn parse_and_validate_plan_execution_receipt_json(
     let binary = expect_sha256(&top[2].1, "execution.binary")
         .map_err(plan_err)?
         .to_owned();
-    let platform = expect_str(&top[3].1, "execution.platform")
-        .map_err(plan_err)?
-        .to_owned();
-    let ended = match expect_str(&top[4].1, "execution.ended").map_err(plan_err)? {
+    let platform = if v3 {
+        String::new()
+    } else {
+        expect_str(&top[3].1, "execution.platform")
+            .map_err(plan_err)?
+            .to_owned()
+    };
+    let ended = match expect_str(&top[3 + shift].1, "execution.ended").map_err(plan_err)? {
         "complete" => PlanExecutionEnded::Complete,
         "watchdog_stop" => PlanExecutionEnded::WatchdogStop,
         "interrupted" => PlanExecutionEnded::Interrupted,
         other => return Err(plan_err(format!("execution.ended: invalid {other:?}"))),
     };
-    let rec_arr = expect_array(&top[5].1, "execution.records").map_err(plan_err)?;
+    let rec_arr = expect_array(&top[4 + shift].1, "execution.records").map_err(plan_err)?;
     let mut records = Vec::with_capacity(rec_arr.len());
     for (idx, item) in rec_arr.iter().enumerate() {
         let rp = format!("execution.records[{idx}]");
@@ -3845,9 +4104,11 @@ pub fn parse_and_validate_prep_execution_receipt_json(
     json_text: &str,
 ) -> Result<PrepExecutionReceipt, PodRunnerError> {
     let root = JsonParser::new(json_text).parse_root().map_err(plan_err)?;
-    let top = expect_object_keys(
-        &root,
-        "execution",
+    // PR4 round A2 (advisory): a v3 (dose-m5) prep receipt names no platform.
+    let v3 = !receipt_has_platform(&root);
+    let keys: &[&str] = if v3 {
+        &["execution", "plan_set_sha256", "binary", "ended", "outputs"]
+    } else {
         &[
             "execution",
             "plan_set_sha256",
@@ -3855,9 +4116,10 @@ pub fn parse_and_validate_prep_execution_receipt_json(
             "platform",
             "ended",
             "outputs",
-        ],
-    )
-    .map_err(plan_err)?;
+        ]
+    };
+    let top = expect_object_keys(&root, "execution", keys).map_err(plan_err)?;
+    let shift = usize::from(!v3);
     let execution = expect_u64(&top[0].1, "execution.execution").map_err(plan_err)?;
     let plan_set_sha256 = expect_sha256(&top[1].1, "execution.plan_set_sha256")
         .map_err(plan_err)?
@@ -3865,15 +4127,19 @@ pub fn parse_and_validate_prep_execution_receipt_json(
     let binary = expect_sha256(&top[2].1, "execution.binary")
         .map_err(plan_err)?
         .to_owned();
-    let platform = expect_str(&top[3].1, "execution.platform")
-        .map_err(plan_err)?
-        .to_owned();
-    let ended = match expect_str(&top[4].1, "execution.ended").map_err(plan_err)? {
+    let platform = if v3 {
+        String::new()
+    } else {
+        expect_str(&top[3].1, "execution.platform")
+            .map_err(plan_err)?
+            .to_owned()
+    };
+    let ended = match expect_str(&top[3 + shift].1, "execution.ended").map_err(plan_err)? {
         "complete" => PrepExecutionEnded::Complete,
         "interrupted" => PrepExecutionEnded::Interrupted,
         other => return Err(plan_err(format!("execution.ended: invalid {other:?}"))),
     };
-    let out_arr = expect_array(&top[5].1, "execution.outputs").map_err(plan_err)?;
+    let out_arr = expect_array(&top[4 + shift].1, "execution.outputs").map_err(plan_err)?;
     let mut outputs = Vec::with_capacity(out_arr.len());
     for (idx, item) in out_arr.iter().enumerate() {
         let op = format!("execution.outputs[{idx}]");
@@ -3920,6 +4186,35 @@ fn verify_d8_launch(
             plan_err("D8 restart requires the pinned shakedown manifest and records repository")
         })?;
         Some(shakedown::authorize_restart(manifest, pin)?)
+    } else if m5_namespace(&manifest.namespace) {
+        // PR4 round A2 finding 5: every dose-m5 execution, v1 included, runs
+        // only under the M5 launcher's verified context for exactly this set.
+        let bound = verification.m5_binding.as_ref().is_some_and(|context| {
+            context.run == manifest.run
+                && context.set == manifest.set
+                && context.plan_set_sha256 == manifest.plan_set_sha256
+        });
+        if !bound {
+            return Err(plan_err(
+                "a dose-m5 set runs only under the M5 launcher's verified m5_read_set binding for it",
+            ));
+        }
+        if manifest.run == "v1" {
+            None
+        } else {
+            // D11.5 item 4: a restart lineage trains B1 again from update 0,
+            // so every ordinal is read again on its fresh panel.
+            if !verification
+                .m5_binding
+                .as_ref()
+                .is_some_and(|context| context.restart_authorized)
+            {
+                return Err(plan_err(
+                    "a dose-m5 restart run needs its lineage's signed restart entry and its m5_read_set entry",
+                ));
+            }
+            Some(RestartKind::Amendment)
+        }
     } else {
         None
     };
@@ -3931,7 +4226,7 @@ fn verify_d8_history(
     manifest: &SetManifest,
     restart_kind: Option<RestartKind>,
 ) -> Result<(), PodRunnerError> {
-    if !d8_namespace(&manifest.namespace) {
+    if !restart_namespace(&manifest.namespace) {
         return Ok(());
     }
     let set_dir = fs::canonicalize(set_dir)
@@ -3991,7 +4286,7 @@ fn verify_d8_history(
                 "D8 replacement must name the latest set of its family and kind",
             ));
         }
-        if manifest.namespace == "dose-d8" {
+        if dose_namespace(&manifest.namespace) {
             let expected = 1 + earlier
                 .iter()
                 .filter(matching)
@@ -4012,7 +4307,7 @@ fn verify_d8_history(
                 "D8 retired ranges must equal the predecessor's unused units {unused:?}"
             )));
         }
-    } else if manifest.namespace == "dose-d8" && base != "prep-panel" {
+    } else if dose_namespace(&manifest.namespace) && base != "prep-panel" {
         if let Some((_, path, prior)) = latest {
             if d8_set_status(path, prior)? == D8SetStatus::Interrupted {
                 return Err(plan_err("the latest interrupted dose set must be replaced"));
@@ -4045,7 +4340,7 @@ fn read_d8_history(
     run_number: u64,
 ) -> Result<Vec<(u64, PathBuf, SetManifest)>, PodRunnerError> {
     let mut earlier = Vec::new();
-    let dose_restart = current.namespace == "dose-d8" && current.replaces.is_some();
+    let dose_restart = dose_namespace(&current.namespace) && current.replaces.is_some();
     let current_name = d8_set_name(&current.set);
     for entry in read_dir_if_present(namespace_dir)? {
         let name = entry.file_name();
@@ -4055,13 +4350,19 @@ fn read_d8_history(
         };
         for entry in read_dir_if_present(&entry.path())? {
             let path = entry.path();
-            let text = match fs::read_to_string(path.join("manifest.json")) {
-                Ok(text) => text,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(PodRunnerError::Io(format!("{}: {error}", path.display())))
-                }
-            };
+            // PR4 round B4 (Neon advisory): a set is a folder (a link
+            // followed, as read_sets.py's is_dir() follows one), so a stray
+            // file in v<n>/ is passed over on every platform: probing
+            // `<file>/manifest.json` failed with ENOTDIR on Linux but read as
+            // absent on Windows.
+            if !path.is_dir() {
+                continue;
+            }
+            // PR4 round B3: present by its own metadata, then the one read path.
+            if !entry_present(&path.join("manifest.json"))? {
+                continue;
+            }
+            let text = read_regular_text(&path.join("manifest.json"))?;
             let manifest = parse_and_validate_manifest_json(&text)?;
             if manifest.namespace != current.namespace
                 || manifest.run != name
@@ -4156,6 +4457,11 @@ fn d8_started_units(
     for execution in d8_exec_indices(set_dir, manifest)? {
         let directory = set_dir.join(format!("exec-{execution}"));
         if manifest.kind == ManifestKind::Prep {
+            // PR4 round B4 (Neon advisory): the slot by its own metadata
+            // before any marker probe through it.
+            if !exec_slot_present(&directory)? {
+                continue;
+            }
             for unit in manifest.units[0]..manifest.units[1] {
                 if valid_prep_marker(&directory, unit).is_some() {
                     started.insert(unit);
@@ -4163,9 +4469,29 @@ fn d8_started_units(
             }
             continue;
         }
-        if let Ok(bytes) = fs::read(directory.join("execution.json")) {
-            // A receipt may be partial after host loss. Only its visible integer pod ids count.
-            if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+        // PR4 round B3: the slot by its own metadata before its receipt.
+        let receipt = if exec_receipt_present(&directory)? {
+            Some(read_regular(&directory.join("execution.json"))?)
+        } else {
+            None
+        };
+        if let Some(bytes) = receipt {
+            // PR4 round A2 finding 9: an M5 receipt is published atomically,
+            // so it is read strictly; it is whole or absent.
+            if m5_namespace(&manifest.namespace) {
+                let text = std::str::from_utf8(&bytes).map_err(|error| {
+                    plan_err(format!("exec-{execution}/execution.json: {error}"))
+                })?;
+                let receipt = parse_and_validate_plan_execution_receipt_json(text)?;
+                started.extend(
+                    receipt
+                        .records
+                        .iter()
+                        .map(|entry| unit_for_pod(entry.pod_index)),
+                );
+            }
+            // A D8 receipt may be partial after host loss. Only its visible integer pod ids count.
+            else if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
                 if let Some(records) = value["records"].as_array() {
                     started.extend(
                         records
@@ -4176,14 +4502,21 @@ fn d8_started_units(
                 }
             }
         }
-        for (folder, suffix) in [
-            (directory.join("records"), ".json"),
-            (directory.join("timing"), ".jsonl"),
+        // PR4 round B5: records/ and timing/ under a slot now absent or a
+        // directory by its own metadata; the supervisor journal folder by its
+        // own metadata first, as a slot (read_sets.py's d8_started_units).
+        for (folder, suffix, own_slot) in [
+            (directory.join("records"), ".json", false),
+            (directory.join("timing"), ".jsonl", false),
             (
                 set_dir.join(format!(".supervisor-exec-{execution}")),
                 ".journal.jsonl",
+                true,
             ),
         ] {
+            if own_slot && !exec_slot_present(&folder)? {
+                continue;
+            }
             for entry in read_dir_if_present(&folder)? {
                 let name = entry.file_name();
                 if let Some(pod) = name
@@ -4198,6 +4531,16 @@ fn d8_started_units(
         }
     }
     Ok(started)
+}
+
+/// PR4 round B4: the units started in any execution of the set at
+/// `set_dir`, its manifest read through the one read path, as the D8 restart
+/// rules count them (read_sets.py's d8_started_units, for the shared
+/// conformance suite).
+pub fn d8_started_units_of(set_dir: &Path) -> Result<BTreeSet<u64>, PodRunnerError> {
+    let manifest =
+        parse_and_validate_manifest_json(&read_regular_text(&set_dir.join("manifest.json"))?)?;
+    d8_started_units(set_dir, &manifest)
 }
 
 fn d8_unused_reserved_ranges(
@@ -4232,16 +4575,16 @@ fn receipt_watchdogs(
             "exec-{}/records/pod-{}.json",
             receipt.execution, entry.pod_index
         ));
-        let bytes = fs::read(&path)
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", path.display())))?;
+        let bytes = read_regular(&path)?;
         if sha256_hex(&bytes) != entry.sha256 {
             return Err(plan_err(format!(
                 "{} differs from its receipt",
                 path.display()
             )));
         }
-        let record: Value =
-            serde_json::from_slice(&bytes).map_err(|error| plan_err(error.to_string()))?;
+        // PR4 round A2 finding 9: the one strict reader.
+        let record: Value = crate::cube_training_driver_v1::strict_from_slice(&bytes)
+            .map_err(|error| plan_err(format!("{}: {error}", path.display())))?;
         let games = record["games"]
             .as_array()
             .ok_or_else(|| plan_err("pod record lacks games"))?;
@@ -4280,11 +4623,23 @@ fn receipt_watchdogs(
     Ok(expired)
 }
 
+/// M5 reads (D11.7 item 3): v3 records and sample denominator 16.
+pub const M5_READ_OPTIONS: ReadPlanSetOptions = ReadPlanSetOptions {
+    record_version: PodRecordVersion::V3,
+    pilot_sample_denom: crate::cube_training_driver_v1::M5_PILOT_SAMPLE_DENOM,
+};
+
 fn d8_set_status(set_dir: &Path, manifest: &SetManifest) -> Result<D8SetStatus, PodRunnerError> {
     use D8SetStatus::{Complete, InfrastructureFailure, Interrupted, Pending};
 
+    // PR4 round A3 item 1: a dose-m5 set's history is its one classification.
+    if m5_namespace(&manifest.namespace) {
+        return m5_history_status(set_dir, manifest);
+    }
     let executions = d8_exec_indices(set_dir, manifest)?;
     let receipt_path = |e| set_dir.join(format!("exec-{e}/execution.json"));
+    // PR4 round B3: each slot by its own metadata before its receipt.
+    let receipt_present = |e| exec_receipt_present(&set_dir.join(format!("exec-{e}")));
     if manifest.kind == ManifestKind::Prep {
         if accept_prep_execution(set_dir).is_ok() {
             return Ok(Complete);
@@ -4294,15 +4649,12 @@ fn d8_set_status(set_dir: &Path, manifest: &SetManifest) -> Result<D8SetStatus, 
         }
         for e in executions {
             let path = receipt_path(e);
-            match fs::read_to_string(&path) {
-                Ok(text) => {
-                    parse_and_validate_prep_execution_receipt_json(&text)
-                        .map_err(|error| plan_err(format!("{}: {error}", path.display())))?;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(PodRunnerError::Io(format!("{}: {error}", path.display())))
-                }
+            if receipt_present(e)? {
+                let bytes = read_regular(&path)?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|error| plan_err(format!("{}: {error}", path.display())))?;
+                parse_and_validate_prep_execution_receipt_json(text)
+                    .map_err(|error| plan_err(format!("{}: {error}", path.display())))?;
             }
         }
         return Ok(Interrupted);
@@ -4311,12 +4663,11 @@ fn d8_set_status(set_dir: &Path, manifest: &SetManifest) -> Result<D8SetStatus, 
     if !executions.contains(&0) {
         return Ok(Pending);
     }
-    if !receipt_path(0)
-        .try_exists()
-        .map_err(|error| PodRunnerError::Io(error.to_string()))?
-    {
+    if !receipt_present(0)? {
         return Ok(Interrupted);
     }
+    // A dose-m5 set returned above, through its one classification (PR4
+    // round A2 finding 7's M5 acceptance rule inside it).
     let e0 = accept_plan_execution(set_dir, 0)?;
     match e0.ended {
         PlanExecutionEnded::Interrupted => return Ok(Interrupted),
@@ -4330,10 +4681,7 @@ fn d8_set_status(set_dir: &Path, manifest: &SetManifest) -> Result<D8SetStatus, 
     if !executions.contains(&1) {
         return Ok(Pending);
     }
-    if !receipt_path(1)
-        .try_exists()
-        .map_err(|error| PodRunnerError::Io(error.to_string()))?
-    {
+    if !receipt_present(1)? {
         return Ok(Interrupted);
     }
     let e1 = accept_plan_execution(set_dir, 1)?;
@@ -4431,8 +4779,7 @@ fn load_and_verify_panel(
         .map(|(base, _)| run_dir.join(format!("{base}-panel/panel.json")))
         .filter(|path| path.exists())
         .unwrap_or_else(|| run_dir.join("panel/panel.json"));
-    let raw = fs::read(&panel_path)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", panel_path.display())))?;
+    let raw = read_regular(&panel_path)?;
     let actual_digest = sha256_hex(&raw);
     if actual_digest != *expected_digest {
         return Err(plan_err(format!(
@@ -4446,6 +4793,22 @@ fn load_and_verify_panel(
         return Err(plan_err(
             "panel.json namespace/run disagrees with set manifest",
         ));
+    }
+    // PR4 round A3 item 4: a dose-m5 panel stands on accepted prep-panel
+    // evidence, never on its digest alone. Round B2 (Neon advisory): and on
+    // the deep provenance check, whose proof the execution's binding carries,
+    // whoever calls (the launcher makes it; a caller without it is refused).
+    if m5_namespace(&manifest.namespace) {
+        let verified = verification
+            .m5_binding
+            .as_ref()
+            .and_then(|binding| binding.verified_panel.as_ref());
+        if verified.map(VerifiedM5Panel::panel_sha256) != Some(expected_digest.as_str()) {
+            return Err(plan_err(
+                "a dose-m5 panel is used only after its deep provenance check (verified_m5_panel)",
+            ));
+        }
+        check_panel_prep_evidence(run_dir, &panel)?;
     }
     verify_runtime_pins(&panel.pins, Some(&panel.inputs), &verification.pins)?;
     Ok(Some(panel))
@@ -4592,7 +4955,12 @@ fn prep_marker_path(exec_dir: &Path, unit: u64) -> PathBuf {
 }
 
 fn valid_prep_marker(exec_dir: &Path, unit: u64) -> Option<String> {
-    let text = fs::read_to_string(prep_marker_path(exec_dir, unit)).ok()?;
+    // PR4 round A4 item A: by its own metadata before any open.
+    let path = prep_marker_path(exec_dir, unit);
+    if !regular_file(&path).ok()? {
+        return None;
+    }
+    let text = read_regular_text(&path).ok()?;
     let json = JsonParser::new(&text).parse_root().ok()?;
     let marker = expect_object_keys(&json, "marker", &["unit", "files"]).ok()?;
     if expect_u64(&marker[0].1, "marker.unit").ok()? != unit {
@@ -4607,7 +4975,10 @@ fn valid_prep_marker(exec_dir: &Path, unit: u64) -> Option<String> {
     if expect_str(&file[0].1, "marker.file.file").ok()? != expected {
         return None;
     }
-    let bytes = fs::read(exec_dir.join(expected)).ok()?;
+    if !regular_file(&exec_dir.join(&expected)).ok()? {
+        return None;
+    }
+    let bytes = read_regular(&exec_dir.join(expected)).ok()?;
     (sha256_hex(&bytes) == digest).then(|| digest.to_owned())
 }
 
@@ -4617,10 +4988,7 @@ fn check_prep_identity(
     unit: u64,
     digest: &str,
 ) -> Result<(), PodRunnerError> {
-    let entries = fs::read_dir(set_dir)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", set_dir.display())))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| PodRunnerError::Io(error.to_string()))?;
+    for entry in read_dir_if_present(set_dir)? {
         let name = entry.file_name();
         let Some(other) = name.to_str().and_then(|name| {
             let suffix = name.strip_prefix("exec-")?;
@@ -4632,7 +5000,11 @@ fn check_prep_identity(
         }) else {
             continue;
         };
+        // PR4 round B4 (Neon class B): each other attempt is a directory by
+        // its own metadata (exec_slot_present: anything else refused) before
+        // valid_prep_marker probes its marker and output through it.
         if other != execution
+            && exec_slot_present(&entry.path())?
             && valid_prep_marker(&entry.path(), unit).is_some_and(|previous| previous != digest)
         {
             return Err(plan_err(format!(
@@ -4645,36 +5017,42 @@ fn check_prep_identity(
 
 fn check_prep_retry(previous: &Path, claim_ended: bool) -> Result<(), PodRunnerError> {
     let receipt = previous.join("execution.json");
-    match fs::read_to_string(&receipt) {
-        Ok(text) => {
-            if parse_and_validate_prep_execution_receipt_json(&text)?.ended
-                != PrepExecutionEnded::Interrupted
-            {
-                return Err(plan_err(
-                    "prep_retry requires an absent or interrupted prior receipt",
-                ));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(PodRunnerError::Io(format!(
-                "{}: {error}",
-                receipt.display()
-            )))
+    // PR4 round B3 (Neon finding 3): the previous execution's slot is a
+    // directory by its own metadata before its receipt is probed, alike on
+    // every platform, and a link there is never followed.
+    if exec_receipt_present(previous)? {
+        let bytes = read_regular(&receipt)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|error| plan_err(format!("{}: {error}", receipt.display())))?;
+        if parse_and_validate_prep_execution_receipt_json(text)?.ended
+            != PrepExecutionEnded::Interrupted
+        {
+            return Err(plan_err(
+                "prep_retry requires an absent or interrupted prior receipt",
+            ));
         }
     }
     if claim_ended {
         return Ok(());
     }
-    let elapsed =
-        |path: &Path| -> Option<Duration> { path.metadata().ok()?.modified().ok()?.elapsed().ok() };
+    // PR4 round B5 (Neon class B): every age by its own metadata, no link
+    // followed.
+    let elapsed = |path: &Path| -> Option<Duration> {
+        fs::symlink_metadata(path)
+            .ok()?
+            .modified()
+            .ok()?
+            .elapsed()
+            .ok()
+    };
     let done = previous.join("done");
     let mut idle = elapsed(&previous.join("started.json")).or_else(|| elapsed(previous));
-    if done.exists() {
-        for item in fs::read_dir(&done).map_err(|error| PodRunnerError::Io(error.to_string()))? {
-            let path = item
-                .map_err(|error| PodRunnerError::Io(error.to_string()))?
-                .path();
+    // PR4 round B5: done/ by its own metadata first (exec_slot_present: an
+    // absent done/ holds no marker, anything but a directory is refused),
+    // then its names; each marker's age is read from its metadata only.
+    if exec_slot_present(&done)? {
+        for item in read_dir_if_present(&done)? {
+            let path = item.path();
             if path.extension().is_some_and(|ext| ext == "json") {
                 let age = elapsed(&path).unwrap_or_default();
                 idle = Some(idle.map_or(age, |prior| prior.min(age)));
@@ -4725,13 +5103,26 @@ pub fn run_prep_set_execution_with_ended_claim(
     ended_claim: Option<&str>,
 ) -> Result<PrepExecutionReceipt, PodRunnerError> {
     let manifest_path = set_dir.join("manifest.json");
-    let manifest_text = fs::read_to_string(&manifest_path)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", manifest_path.display())))?;
+    let manifest_text = read_regular_text(&manifest_path)?;
     let manifest = parse_and_validate_manifest_json(&manifest_text)?;
     if manifest.kind != ManifestKind::Prep {
         return Err(plan_err(
             "run_prep_set_execution requires manifest kind=\"prep\"",
         ));
+    }
+    // PR4 round A2 finding 6: a dose-m5 prep set covers every planned unit,
+    // as a dose-d8 one does (a manifest check, before the declaration's).
+    let m5 = m5_namespace(&manifest.namespace);
+    if dose_namespace(&manifest.namespace)
+        && (manifest.plans.len() as u64 != manifest.units[1] - manifest.units[0]
+            || !(manifest.units[0]..manifest.units[1]).zip(&manifest.plans).all(|(expected, entry)| {
+                matches!(entry, ManifestEntry::Unit(entry) if entry.unit == expected)
+            }))
+    {
+        return Err(plan_err(format!(
+            "{} prep requests must cover every reserved unit",
+            manifest.namespace
+        )));
     }
     verify_declaration(&manifest, verification)?;
     verify_d8_launch(set_dir, &manifest, verification)?;
@@ -4782,13 +5173,9 @@ pub fn run_prep_set_execution_with_ended_claim(
         )));
     }
 
-    if manifest.namespace == "dose-d8"
-        && (manifest.plans.len() as u64 != manifest.units[1] - manifest.units[0]
-            || !(manifest.units[0]..manifest.units[1]).zip(&manifest.plans).all(|(expected, entry)| {
-                matches!(entry, ManifestEntry::Unit(entry) if entry.unit == expected)
-            }))
-    {
-        return Err(plan_err("dose-d8 prep requests must cover every reserved unit"));
+    if m5 {
+        // PR4 round A2 finding 2: classified before any write.
+        check_fresh_execution(set_dir, execution)?;
     }
 
     // Validate all unit requests up front before writing any output.
@@ -4798,8 +5185,7 @@ pub fn run_prep_set_execution_with_ended_claim(
             return Err(plan_err("prep manifest contains non-unit entry"));
         };
         let req_path = set_dir.join(&unit_entry.file);
-        let req_bytes = fs::read(&req_path)
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", req_path.display())))?;
+        let req_bytes = read_regular(&req_path)?;
         let req_sha = sha256_hex(&req_bytes);
         if req_sha != unit_entry.sha256 {
             return Err(plan_err(format!(
@@ -4846,21 +5232,37 @@ pub fn run_prep_set_execution_with_ended_claim(
         validated_units.push((unit_entry.clone(), req, out_path));
     }
 
-    fs::create_dir_all(&prep_dir)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", prep_dir.display())))?;
-
-    fs::create_dir_all(&done_dir)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", done_dir.display())))?;
+    for dir in [&prep_dir, &done_dir] {
+        if m5 {
+            // PR4 round A2 finding 9: each new entry is durable in its parent.
+            crate::cube_training_driver_v1::create_directory_durably(set_dir, dir)
+                .map_err(|error| PodRunnerError::Io(format!("{}: {error}", dir.display())))?;
+        } else {
+            fs::create_dir_all(dir)
+                .map_err(|error| PodRunnerError::Io(format!("{}: {error}", dir.display())))?;
+        }
+    }
 
     #[derive(Serialize)]
     struct PrepStarted<'a> {
         pid: u32,
         claim_id: Option<&'a str>,
     }
-    let started = to_canonical_pretty_json(&PrepStarted {
-        pid: std::process::id(),
-        claim_id: exec_entry.claim_id.as_deref(),
-    })?;
+    #[derive(Serialize)]
+    struct PrepStartedV3<'a> {
+        claim_id: Option<&'a str>,
+    }
+    // PR4 round A2 (advisory): no PID in a dose-m5 execution's files.
+    let started = if m5 {
+        to_canonical_pretty_json(&PrepStartedV3 {
+            claim_id: exec_entry.claim_id.as_deref(),
+        })?
+    } else {
+        to_canonical_pretty_json(&PrepStarted {
+            pid: std::process::id(),
+            claim_id: exec_entry.claim_id.as_deref(),
+        })?
+    };
     write_new_bytes(&exec_dir.join("started.json"), started.as_bytes())?;
 
     let mut outputs = Vec::with_capacity(validated_units.len());
@@ -4913,7 +5315,12 @@ pub fn run_prep_set_execution_with_ended_claim(
         execution,
         plan_set_sha256: manifest.plan_set_sha256.clone(),
         binary: exec_entry.binary.clone(),
-        platform: exec_entry.platform.clone(),
+        // PR4 round A2 (advisory): a dose-m5 receipt names no platform.
+        platform: if m5 {
+            String::new()
+        } else {
+            exec_entry.platform.clone()
+        },
         ended: if interrupted {
             PrepExecutionEnded::Interrupted
         } else {
@@ -4921,8 +5328,18 @@ pub fn run_prep_set_execution_with_ended_claim(
         },
         outputs,
     };
-    let receipt_text = to_canonical_pretty_json(&receipt)?;
-    write_new_bytes(&receipt_path, receipt_text.as_bytes())?;
+    let receipt_text = prep_execution_receipt_text(&receipt, m5)?;
+    if m5 {
+        // PR4 round A2 finding 9: the outputs, markers and folders are synced,
+        // then the receipt is published atomically.
+        for dir in [&prep_dir, &done_dir, &exec_dir] {
+            crate::cube_training_driver_v1::sync_directory(dir)
+                .map_err(|error| PodRunnerError::Io(format!("{}: {error}", dir.display())))?;
+        }
+        publish_receipt_atomically(&receipt_path, receipt_text.as_bytes())?;
+    } else {
+        write_new_bytes(&receipt_path, receipt_text.as_bytes())?;
+    }
     Ok(receipt)
 }
 
@@ -4934,22 +5351,113 @@ pub struct AcceptedPrepExecution {
     pub output_bytes_by_unit: BTreeMap<u64, Vec<u8>>,
 }
 
+/// PR4 round A4 item A: a prep set's requests as `read_sets.py`'s
+/// `load_entries` reads them: `requests/` holds exactly the files the manifest
+/// lists, each a regular file hashing to its entry and a valid request.
+fn read_prep_requests(
+    set_dir: &Path,
+    manifest: &SetManifest,
+) -> Result<BTreeMap<u64, (PrepRequest, String)>, PodRunnerError> {
+    let mut listed = BTreeSet::new();
+    for entry in &manifest.plans {
+        let ManifestEntry::Unit(unit) = entry else {
+            return Err(plan_err("prep manifest contains non-unit entry"));
+        };
+        listed.insert(unit.file.clone());
+    }
+    let present: BTreeSet<String> = read_dir_if_present(&set_dir.join("requests"))?
+        .iter()
+        .map(|entry| format!("requests/{}", entry.file_name().to_string_lossy()))
+        .collect();
+    if present != listed {
+        return Err(plan_err(
+            "requests/ holds other files than the manifest lists",
+        ));
+    }
+    let mut requests = BTreeMap::new();
+    for entry in &manifest.plans {
+        let ManifestEntry::Unit(unit) = entry else {
+            continue;
+        };
+        let path = set_dir.join(&unit.file);
+        let bytes = read_regular(&path)?;
+        if sha256_hex(&bytes) != unit.sha256 {
+            return Err(plan_err(format!(
+                "{} does not hash to its manifest entry",
+                unit.file
+            )));
+        }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|error| plan_err(format!("{}: {error}", unit.file)))?;
+        let request = parse_and_validate_prep_request_json(text)?;
+        requests.insert(unit.unit, (request, unit.sha256.clone()));
+    }
+    Ok(requests)
+}
+
+/// PR4 round A4 item A: `read_plans.check_prep_result`'s answer rule: the
+/// result's draft is on its request's draft seed, and its builds are the
+/// request's, in order, each on its derived build stream and holding 40
+/// cards in canonical order.
+fn check_prep_result_answers(
+    result: &PrepResult,
+    request: &PrepRequest,
+) -> Result<(), PodRunnerError> {
+    let draft_seed = request
+        .seeds
+        .draft_seed
+        .ok_or_else(|| plan_err("a prep request names its draft seed"))?;
+    if result.draft.draft_seed != draft_seed {
+        return Err(plan_err(
+            "the prep result's draft is not on its request's draft seed",
+        ));
+    }
+    if result.builds.len() != request.builds.len() {
+        return Err(plan_err("prep result has one build per requested build"));
+    }
+    for (index, (got, want)) in result.builds.iter().zip(&request.builds).enumerate() {
+        if got.chair != want.chair
+            || got.build != want.build
+            || got.builder != want.builder
+            || got.row != want.row
+        {
+            return Err(plan_err(format!(
+                "prep result build {index} differs from its request"
+            )));
+        }
+        let derived = build_seed_for_chair(draft_seed, usize::from(want.chair), want.build);
+        if got.build_seed != derived {
+            return Err(plan_err(format!(
+                "prep result build {index} is not on its derived build stream"
+            )));
+        }
+        if got.cards.len() != DECK_CARDS as usize || !got.cards.is_sorted() {
+            return Err(plan_err(format!(
+                "prep result build {index} holds {DECK_CARDS} cards in canonical order"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_one_prep_execution(
     set_dir: &Path,
     manifest: &SetManifest,
     exec_entry: &ManifestExecutionEntry,
 ) -> Result<Option<AcceptedPrepExecution>, PodRunnerError> {
+    let requests = read_prep_requests(set_dir, manifest)?;
     let exec_dir = set_dir.join(format!("exec-{}", exec_entry.execution));
     let receipt_path = exec_dir.join("execution.json");
-    if !receipt_path.exists() {
+    if !exec_receipt_present(&exec_dir)? {
         return Ok(None);
     }
-    let receipt_text = fs::read_to_string(&receipt_path)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", receipt_path.display())))?;
+    let receipt_text = read_regular_text(&receipt_path)?;
     let receipt = parse_and_validate_prep_execution_receipt_json(&receipt_text)?;
+    let m5 = m5_namespace(&manifest.namespace);
     if receipt.execution != exec_entry.execution
         || receipt.binary != exec_entry.binary
-        || receipt.platform != exec_entry.platform
+        || !receipt_platform_ok(&receipt.platform, &exec_entry.platform, m5)
+        || !receipt_layout_ok(&receipt_text, m5)?
         || receipt.plan_set_sha256 != manifest.plan_set_sha256
     {
         return Err(plan_err(format!(
@@ -5006,8 +5514,8 @@ fn validate_one_prep_execution(
         let file_name = format!("unit-{}.json", out.unit);
         expected_files.insert(file_name.clone());
         let file_path = prep_dir.join(&file_name);
-        let bytes = fs::read(&file_path)
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", file_path.display())))?;
+        require_regular_file(&prep_marker_path(&exec_dir, out.unit))?;
+        let bytes = read_regular(&file_path)?;
         let digest = sha256_hex(&bytes);
         if digest != out.sha256 {
             return Err(plan_err(format!(
@@ -5030,16 +5538,24 @@ fn validate_one_prep_execution(
                 exec_entry.execution, parsed.request_sha256
             )));
         }
+        // PR4 round A4 item A (review item 3): the whole result against its
+        // request, as read_sets.py checks it.
+        let (request, _) = requests
+            .get(&out.unit)
+            .ok_or_else(|| plan_err(format!("unit {} has no request", out.unit)))?;
+        check_prep_result_answers(&parsed, request).map_err(|error| {
+            plan_err(format!(
+                "exec-{}: {file_name}: {error}",
+                exec_entry.execution
+            ))
+        })?;
         output_bytes.insert(out.unit, bytes);
     }
 
     // Check `prep/` holds exact listed files (no extra files).
+    // PR4 round B4: through read_dir_if_present, as read_sets.py lists prep/.
     let mut actual_files = BTreeSet::new();
-    for dir_entry in fs::read_dir(&prep_dir)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", prep_dir.display())))?
-    {
-        let dir_entry = dir_entry
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", prep_dir.display())))?;
+    for dir_entry in read_dir_if_present(&prep_dir)? {
         let name = dir_entry
             .file_name()
             .into_string()
@@ -5066,13 +5582,34 @@ fn validate_one_prep_execution(
 /// failure otherwise).
 pub fn accept_prep_execution(set_dir: &Path) -> Result<AcceptedPrepExecution, PodRunnerError> {
     let manifest_path = set_dir.join("manifest.json");
-    let manifest_text = fs::read_to_string(&manifest_path)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", manifest_path.display())))?;
+    let manifest_text = read_regular_text(&manifest_path)?;
     let manifest = parse_and_validate_manifest_json(&manifest_text)?;
     if manifest.kind != ManifestKind::Prep {
         return Err(plan_err(
             "accept_prep_execution requires manifest kind=\"prep\"",
         ));
+    }
+    // PR4 round A4 item A: the requests first, exactly as listed and hashed.
+    read_prep_requests(set_dir, &manifest)?;
+
+    // PR4 round B2 (Neon finding 3): every attempt, found by name whatever its
+    // type, is reconciled: the attempts are exec-0, exec-1, ... without gaps,
+    // and each has a manifest entry, so an unmanifested attempt, with a
+    // receipt or without, is refused (`read_sets.accept_prep_set`).
+    let attempts = attempted_by_name(set_dir)?;
+    if attempts.iter().copied().ne(0..attempts.len() as u64) {
+        return Err(plan_err(
+            "prep execution directories are exec-0, exec-1, ... without gaps",
+        ));
+    }
+    if attempts.len() > manifest.executions.len() {
+        return Err(plan_err("a prep execution directory has no manifest entry"));
+    }
+    // PR4 round B3 (Neon finding 4): each attempt's slot is a directory by its
+    // own metadata, or the set is refused at once, never passed over for a
+    // later execution (read_sets.accept_prep_set).
+    for execution in &attempts {
+        exec_receipt_present(&set_dir.join(format!("exec-{execution}")))?;
     }
 
     // Check marked units across every attempt, even one without a receipt.
@@ -5131,6 +5668,9 @@ struct JournalGameLine<'a> {
     kind: &'static str,
     game: &'a PodGameRecord,
     timings: &'a [AttemptTiming],
+    /// M5 ruling 5: a preselected game's pilot-path contribution, in the same
+    /// append as the game; `null` for every other game.
+    sample: Option<&'a GameSampleContribution>,
 }
 
 /// Durable append-only per-pod progress journal written outside `records/` so
@@ -5174,15 +5714,20 @@ impl PodProgressJournal {
         self.append_line(&line)
     }
 
+    /// Appends one finalized game with its timings and, for a preselected
+    /// pilot-path game, its sample contribution, in one durable line (M5
+    /// ruling 5).
     pub fn record_game(
         &self,
         game: &PodGameRecord,
         timings: &[AttemptTiming],
+        sample: Option<&GameSampleContribution>,
     ) -> Result<(), String> {
         let line = to_canonical_compact_json(&JournalGameLine {
             kind: "game",
             game,
             timings,
+            sample,
         })
         .map_err(|e| e.to_string())?;
         self.append_line(&line)
@@ -5408,10 +5953,13 @@ pub struct ReadPlanRunOptions<'a> {
 /// Result of executing a single [`ReadPlanV1`] pod.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadPlanPodOutput {
+    /// The record as hashed: for v3, every end reduced ([`hashed_read_record`]).
     pub record: PodRecord,
     pub timings: Vec<AttemptTiming>,
     pub watchdog_stopped: bool,
     pub pilot_sample: Option<PodPilotSample>,
+    /// The full ends of the reduced v3 attempts, for the unhashed sidecar.
+    pub diagnostics: Vec<ReadAttemptDiagnostic>,
 }
 
 /// Executes one validated [`ReadPlanV1`] pod: redrafts and rebuilds (refusing
@@ -5477,13 +6025,15 @@ pub fn execute_read_plan_v1(
         .collect();
 
     let journal_opt = options.journal;
-    let hook_closure =
-        move |game: &PodGameRecord, timings: &[AttemptTiming]| -> Result<(), String> {
-            if let Some(journal) = journal_opt {
-                journal.record_game(game, timings)?;
-            }
-            Ok(())
-        };
+    let hook_closure = move |game: &PodGameRecord,
+                             timings: &[AttemptTiming],
+                             sample: Option<&GameSampleContribution>|
+          -> Result<(), String> {
+        if let Some(journal) = journal_opt {
+            journal.record_game(game, timings, sample)?;
+        }
+        Ok(())
+    };
     let on_game_complete: Option<&GameCompleteHook<'_>> = if journal_opt.is_some() {
         Some(&hook_closure)
     } else {
@@ -5506,30 +6056,59 @@ pub fn execute_read_plan_v1(
     };
     let exec_out = execute_game_tasks_with_options(&tasks, &built_decks, pilot, &exec_opts)?;
 
-    let (halts, status, stop, watchdog_stopped) =
-        if let Some(stop_idx) = exec_out.first_watchdog_stop {
-            let (halts, _, _) = collect_halts_and_stop(&exec_out.games, false);
-            let expired = &exec_out.games[stop_idx];
-            let a0 = &expired.attempts[0];
-            let stop_report = StopReport {
-                game: expired.game,
-                pairing: expired.pairing,
-                decks: expired.decks,
-                attempts: vec![StopAttemptReport {
-                    deal_seed: a0.deal_seed,
-                    stop_kind: WATCHDOG_STOP_KIND.to_owned(),
-                    last_action_source: None,
-                }],
-            };
-            (halts, PodStatus::Stopped, Some(stop_report), true)
-        } else {
-            let (halts, status, stop) = collect_halts_and_stop(&exec_out.games, false);
-            (halts, status, stop, false)
+    let (record, diagnostics, watchdog_stopped) = finished_read_pod_record(
+        plan,
+        header,
+        exec_out.games,
+        exec_out.first_watchdog_stop,
+        options.record_version,
+        options.execution,
+    );
+
+    Ok(ReadPlanPodOutput {
+        record,
+        timings: exec_out.timings,
+        watchdog_stopped,
+        pilot_sample: exec_out.pilot_sample,
+        diagnostics,
+    })
+}
+
+/// A finished read pod's record as hashed, from its header and games: the
+/// worker's own construction, which the supervisor repeats when a worker dies
+/// after its last game is journaled (PR4 round A2 finding 4), so both give the
+/// same bytes. `first_watchdog_stop` is the rerun's first expired game.
+fn finished_read_pod_record(
+    plan: &ReadPlanV1,
+    header: PodJournalHeader,
+    games: Vec<PodGameRecord>,
+    first_watchdog_stop: Option<usize>,
+    record_version: PodRecordVersion,
+    execution: u64,
+) -> (PodRecord, Vec<ReadAttemptDiagnostic>, bool) {
+    let (halts, status, stop, watchdog_stopped) = if let Some(stop_idx) = first_watchdog_stop {
+        let (halts, _, _) = collect_halts_and_stop(&games, false);
+        let expired = &games[stop_idx];
+        let a0 = &expired.attempts[0];
+        let stop_report = StopReport {
+            game: expired.game,
+            pairing: expired.pairing,
+            decks: expired.decks,
+            attempts: vec![StopAttemptReport {
+                deal_seed: a0.deal_seed,
+                stop_kind: WATCHDOG_STOP_KIND.to_owned(),
+                last_action_source: None,
+            }],
         };
+        (halts, PodStatus::Stopped, Some(stop_report), true)
+    } else {
+        let (halts, status, stop) = collect_halts_and_stop(&games, false);
+        (halts, status, stop, false)
+    };
 
     let record = PodRecord {
-        schema: options.record_version.schema_str(),
-        interfaces: options.record_version.interfaces_str(),
+        schema: record_version.schema_str(),
+        interfaces: record_version.interfaces_str(),
         pod_use: plan.pod_use,
         namespace: plan.namespace.clone(),
         run: plan.run.clone(),
@@ -5541,19 +6120,88 @@ pub fn execute_read_plan_v1(
         draft: Some(header.draft),
         chairs: header.chairs,
         decks: header.decks,
-        games: exec_out.games,
+        games,
         paired_builds: plan.paired_builds.clone(),
         halts,
         status,
         stop,
     };
+    let (record, diagnostics) = hashed_read_record(record, execution);
+    (record, diagnostics, watchdog_stopped)
+}
 
-    Ok(ReadPlanPodOutput {
-        record,
-        timings: exec_out.timings,
-        watchdog_stopped,
-        pilot_sample: exec_out.pilot_sample,
-    })
+/// Schema of a read pod's unhashed diagnostics sidecar line (#1161 v3 rules,
+/// M5 PR4): the full end of one attempt whose hashed end was reduced.
+pub const READ_ATTEMPT_DIAGNOSTICS_SCHEMA_V1: &str = "mtg-kernel-cube-read-attempt-diagnostics/v1";
+
+/// One reduced attempt's full end, for `exec-<e>/diagnostics/pod-<pod_index:06>.jsonl`.
+/// The sidecar is outside every receipt and digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadAttemptDiagnostic {
+    pub schema: &'static str,
+    pub execution: u64,
+    pub pod_index: u64,
+    pub game: u32,
+    pub attempt: u8,
+    pub end: GameEnd,
+}
+
+/// #1161 v3 rules for reads: a v3 read record is hashed by its execution
+/// receipt, so every attempt end passes through the one reduction,
+/// [`crate::cube_training_driver_v1::host_free_end_v1`], and the full end of
+/// each reduced attempt is returned for the unhashed diagnostics sidecar. A
+/// v2 (D8) record is returned unchanged, with no diagnostics.
+pub fn hashed_read_record(
+    mut record: PodRecord,
+    execution: u64,
+) -> (PodRecord, Vec<ReadAttemptDiagnostic>) {
+    let mut diagnostics = Vec::new();
+    if record.schema != crate::cube_pod_runner_v1::POD_RECORD_SCHEMA_V3 {
+        return (record, diagnostics);
+    }
+    for game in &mut record.games {
+        for attempt in &mut game.attempts {
+            let reduced = crate::cube_training_driver_v1::host_free_end_v1(&attempt.end);
+            if reduced != attempt.end {
+                let end = std::mem::replace(&mut attempt.end, reduced);
+                diagnostics.push(ReadAttemptDiagnostic {
+                    schema: READ_ATTEMPT_DIAGNOSTICS_SCHEMA_V1,
+                    execution,
+                    pod_index: record.pod_index,
+                    game: game.game,
+                    attempt: attempt.attempt,
+                    end,
+                });
+            }
+        }
+    }
+    (record, diagnostics)
+}
+
+/// The unhashed diagnostics sidecar of a read pod.
+pub fn read_diagnostics_path(exec_dir: &Path, pod_index: u64) -> PathBuf {
+    exec_dir
+        .join("diagnostics")
+        .join(format!("pod-{pod_index:06}.jsonl"))
+}
+
+/// Writes a read pod's diagnostics sidecar, if it has any line. The sidecar
+/// is optional by #1161 ruling 6: a failure here is reported to the caller,
+/// which keeps the pod's outcome.
+pub fn write_read_diagnostics(
+    exec_dir: &Path,
+    pod_index: u64,
+    diagnostics: &[ReadAttemptDiagnostic],
+) -> Result<(), PodRunnerError> {
+    if diagnostics.is_empty() {
+        return Ok(());
+    }
+    let mut text = String::new();
+    for line in diagnostics {
+        text.push_str(&to_canonical_compact_json(line)?);
+        text.push('\n');
+    }
+    write_new_bytes(&read_diagnostics_path(exec_dir, pod_index), text.as_bytes())
 }
 
 /// Synthesizes a valid stopped [`PodRecord`] (and matching timing entries) from
@@ -5585,151 +6233,280 @@ pub fn finalize_stopped_record_from_journal_with_version(
     fallback_header: Option<PodJournalHeader>,
     record_version: PodRecordVersion,
 ) -> Result<(PodRecord, Vec<AttemptTiming>), PodRunnerError> {
-    let expected_v3 = record_version == PodRecordVersion::V3;
-    let mut header: Option<PodJournalHeader> = None;
-    let mut completed_by_game: BTreeMap<u32, (PodGameRecord, Vec<AttemptTiming>)> = BTreeMap::new();
+    let stopped = finalize_stopped_pod_from_journal(
+        plan,
+        journal_path,
+        fallback_header,
+        ReadPlanSetOptions {
+            record_version,
+            pilot_sample_denom: 0,
+        },
+        0,
+    )?;
+    Ok((stopped.record, stopped.timings))
+}
 
-    if journal_path.exists() {
-        let raw = fs::read_to_string(journal_path)
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", journal_path.display())))?;
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            // Tolerate a truncated trailing line caused by abrupt process death.
-            let Ok(parsed) = JsonParser::new(trimmed).parse_root() else {
-                break;
-            };
-            let OrderedJson::Object(ref entries) = parsed else {
-                break;
-            };
-            let Some((_, OrderedJson::Str(kind))) = entries.first() else {
-                break;
-            };
-            match kind.as_str() {
-                "header" => {
-                    let Ok(h) = expect_object_keys(
-                        &parsed,
-                        "journal.header",
-                        &["kind", "draft", "chairs", "decks"],
-                    ) else {
-                        break;
-                    };
-                    let Ok(draft) = parse_draft_record(&h[1].1, "journal.header.draft") else {
-                        break;
-                    };
-                    let Ok(chairs_arr) = expect_array(&h[2].1, "journal.header.chairs") else {
-                        break;
-                    };
-                    let Ok(chairs) = chairs_arr
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| parse_chair_record(v, &format!("journal.header.chairs[{i}]")))
-                        .collect::<Result<Vec<_>, _>>()
-                    else {
-                        break;
-                    };
-                    let Ok(decks_arr) = expect_array(&h[3].1, "journal.header.decks") else {
-                        break;
-                    };
-                    let Ok(decks) = decks_arr
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| parse_deck_record(v, &format!("journal.header.decks[{i}]")))
-                        .collect::<Result<Vec<_>, _>>()
-                    else {
-                        break;
-                    };
-                    header = Some(PodJournalHeader {
-                        draft,
-                        chairs,
-                        decks,
-                    });
+/// A read pod finalized from its durable journal after its worker died (M5
+/// ruling 5): its record over the longest contiguous finalized prefix, its
+/// timings, the prefix's pilot-path aggregate (`total_games` is the prefix
+/// length, zero for a death before game 0), and the full ends of the record's
+/// reduced v3 attempts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalizedStoppedPod {
+    /// The record as hashed: for v3, every end reduced.
+    pub record: PodRecord,
+    pub timings: Vec<AttemptTiming>,
+    /// `Some` exactly when `pilot_sample_denom > 0`.
+    pub pilot_sample: Option<PodPilotSample>,
+    pub diagnostics: Vec<ReadAttemptDiagnostic>,
+    /// PR4 round A2 finding 4: the journal shows the pod finished (every
+    /// planned game, or the rerun's first expiry), so its worker died while
+    /// publishing. The record is then the worker's own finished record, never
+    /// a stop that invents an attempt on a finished game, and the supervisor
+    /// records the publication failure as exactly that.
+    pub finished: bool,
+}
+
+/// One journaled game: its record, timings and pilot-path contribution.
+type JournaledGame = (
+    PodGameRecord,
+    Vec<AttemptTiming>,
+    Option<GameSampleContribution>,
+);
+
+/// A pod journal read back: its header, if one was written, and its
+/// finalized games by id.
+struct PodJournal {
+    header: Option<PodJournalHeader>,
+    games: BTreeMap<u32, JournaledGame>,
+}
+
+/// Reads a pod journal (PR4 round A2 finding 11). Records are the bytes up
+/// to each newline, and each is parsed strictly; only a final fragment without
+/// its newline (a torn tail, from a death mid-append) is ignored. A damaged
+/// complete record is an error, so it never silently drops the rows after it,
+/// and a torn multibyte character in the tail never hides the rows before
+/// it. A game row takes the current layout, or, in a v2 (D8) journal, the
+/// pre-PR4 layout without `sample`.
+fn read_pod_journal(journal_path: &Path, expected_v3: bool) -> Result<PodJournal, PodRunnerError> {
+    let mut journal = PodJournal {
+        header: None,
+        games: BTreeMap::new(),
+    };
+    let Some(bytes) = read_regular_if_present(journal_path)? else {
+        return Ok(journal);
+    };
+    let complete = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |end| end + 1);
+    let damaged = |row: usize, detail: &dyn std::fmt::Display| {
+        plan_err(format!(
+            "{} row {row} is damaged: {detail}",
+            journal_path.display()
+        ))
+    };
+    for (row, record) in bytes[..complete]
+        .split_inclusive(|byte| *byte == b'\n')
+        .enumerate()
+    {
+        let line = &record[..record.len() - 1];
+        let text = std::str::from_utf8(line).map_err(|error| damaged(row, &error))?;
+        let parsed = JsonParser::new(text)
+            .parse_root()
+            .map_err(|error| damaged(row, &error))?;
+        let kind = match &parsed {
+            OrderedJson::Object(entries) => match entries.first() {
+                Some((key, OrderedJson::Str(kind))) if key == "kind" => kind.clone(),
+                _ => return Err(damaged(row, &"it does not start with its kind")),
+            },
+            _ => return Err(damaged(row, &"it is not an object")),
+        };
+        match kind.as_str() {
+            "header" => {
+                if row != 0 {
+                    return Err(damaged(row, &"a header after the first row"));
                 }
-                "game" => {
-                    let Ok(g) =
-                        expect_object_keys(&parsed, "journal.game", &["kind", "game", "timings"])
-                    else {
-                        break;
-                    };
-                    let game = parse_pod_game_record(&g[1].1, "journal.game.game", expected_v3)
-                        .map_err(|err| {
-                            plan_err(format!(
-                                "journal game record failed v{} validation: {err}",
-                                if expected_v3 { 3 } else { 2 }
-                            ))
-                        })?;
-                    let Ok(t_arr) = expect_array(&g[2].1, "journal.game.timings") else {
-                        break;
-                    };
-                    let Ok(timings) = t_arr
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            parse_attempt_timing(v, &format!("journal.game.timings[{i}]"))
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                    else {
-                        break;
-                    };
-                    completed_by_game.insert(game.game, (game, timings));
-                }
-                _ => break,
+                let h = expect_object_keys(
+                    &parsed,
+                    "journal.header",
+                    &["kind", "draft", "chairs", "decks"],
+                )
+                .map_err(|error| damaged(row, &error))?;
+                let draft = parse_draft_record(&h[1].1, "journal.header.draft")
+                    .map_err(|error| damaged(row, &error))?;
+                let chairs = expect_array(&h[2].1, "journal.header.chairs")
+                    .map_err(|error| damaged(row, &error))?
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| parse_chair_record(v, &format!("journal.header.chairs[{i}]")))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| damaged(row, &error))?;
+                let decks = expect_array(&h[3].1, "journal.header.decks")
+                    .map_err(|error| damaged(row, &error))?
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| parse_deck_record(v, &format!("journal.header.decks[{i}]")))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| damaged(row, &error))?;
+                journal.header = Some(PodJournalHeader {
+                    draft,
+                    chairs,
+                    decks,
+                });
             }
+            "game" => {
+                if journal.header.is_none() {
+                    return Err(damaged(row, &"a game row before the header"));
+                }
+                let sampled_layout =
+                    matches!(&parsed, OrderedJson::Object(entries) if entries.len() == 4);
+                if expected_v3 && !sampled_layout {
+                    return Err(damaged(row, &"a v3 game row carries its sample"));
+                }
+                let keys: &[&str] = if sampled_layout {
+                    &["kind", "game", "timings", "sample"]
+                } else {
+                    &["kind", "game", "timings"]
+                };
+                let g = expect_object_keys(&parsed, "journal.game", keys)
+                    .map_err(|error| damaged(row, &error))?;
+                let game = parse_pod_game_record(&g[1].1, "journal.game.game", expected_v3)
+                    .map_err(|error| damaged(row, &error))?;
+                let timings = expect_array(&g[2].1, "journal.game.timings")
+                    .map_err(|error| damaged(row, &error))?
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| parse_attempt_timing(v, &format!("journal.game.timings[{i}]")))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| damaged(row, &error))?;
+                let sample = match g.get(3).map(|(_, value)| value) {
+                    None | Some(OrderedJson::Null) => None,
+                    Some(value) => {
+                        let value =
+                            ordered_to_value(value).map_err(|error| damaged(row, &error))?;
+                        Some(
+                            serde_json::from_value::<GameSampleContribution>(value)
+                                .map_err(|error| damaged(row, &error))?,
+                        )
+                    }
+                };
+                let id = game.game;
+                if journal.games.insert(id, (game, timings, sample)).is_some() {
+                    return Err(damaged(row, &format!("game {id} is journaled twice")));
+                }
+            }
+            other => return Err(damaged(row, &format!("unknown row kind {other:?}"))),
         }
     }
+    Ok(journal)
+}
 
-    let resolved_header = header
+/// [`finalize_stopped_record_from_journal_with_version`] with the pilot-path
+/// sidecar of ruling 5: each prefix game's journaled contribution must match
+/// its logical preselection under `set_options.pilot_sample_denom`, and the
+/// prefix is summed in logical `(game, attempt)` order. A death before the pod
+/// finished interrupts its next planned game: that attempt stays only in
+/// `stop.attempts`, with a null source. A journal that shows the pod finished
+/// gives the worker's own finished record ([`FinalizedStoppedPod::finished`]).
+pub fn finalize_stopped_pod_from_journal(
+    plan: &ReadPlanV1,
+    journal_path: &Path,
+    fallback_header: Option<PodJournalHeader>,
+    set_options: ReadPlanSetOptions,
+    execution: u64,
+) -> Result<FinalizedStoppedPod, PodRunnerError> {
+    let record_version = set_options.record_version;
+    let journal = read_pod_journal(journal_path, record_version == PodRecordVersion::V3)?;
+    let mut completed_by_game = journal.games;
+    let resolved_header = journal
+        .header
         .or(fallback_header)
         .ok_or_else(|| plan_err("cannot finalize stopped record: journal has no header"))?;
 
-    // Collect the longest contiguous prefix `0..k` of `plan.games`.
-    let mut prefix_games = Vec::new();
-    let mut prefix_timings = Vec::new();
+    // The longest contiguous prefix `0..k` of `plan.games`.
+    let denom = set_options.pilot_sample_denom;
+    let mut prefix: Vec<JournaledGame> = Vec::new();
     for planned in &plan.games {
-        if let Some((game_rec, game_timings)) = completed_by_game.remove(&planned.game) {
-            prefix_games.push(game_rec);
-            prefix_timings.extend(game_timings);
-        } else {
+        let Some(journaled) = completed_by_game.remove(&planned.game) else {
             break;
+        };
+        // Ruling 5: a journaled contribution exists exactly for a preselected
+        // game, so the sidecar is the prefix's own sum, never a guess.
+        let preselected = is_pilot_sample_game(
+            &plan.namespace,
+            &plan.run,
+            plan.pod_index,
+            journaled.0.game,
+            denom,
+        )?;
+        if preselected != journaled.2.is_some() {
+            return Err(plan_err(format!(
+                "journal game {} has a pilot-path sample that disagrees with its preselection at 1/{denom}",
+                journaled.0.game
+            )));
         }
+        prefix.push(journaled);
+    }
+    // The rerun (execution 1) stops at its first expiry, so a journal that
+    // holds one shows a finished pod, like one that holds every planned game.
+    let first_watchdog_stop = (execution == 1)
+        .then(|| {
+            prefix.iter().position(|(game, _, _)| {
+                game.attempts
+                    .iter()
+                    .any(|attempt| crate::cube_pod_runner_v1::is_watchdog_end(&attempt.end))
+            })
+        })
+        .flatten();
+    if let Some(stop) = first_watchdog_stop {
+        prefix.truncate(stop + 1);
+    }
+    let finished = first_watchdog_stop.is_some() || prefix.len() == plan.games.len();
+    let mut pilot_sample = (denom > 0).then(PodPilotSample::default);
+    let mut prefix_games = Vec::with_capacity(prefix.len());
+    let mut prefix_timings = Vec::new();
+    for (game, timings, sample) in prefix {
+        if let Some(aggregate) = pilot_sample.as_mut() {
+            aggregate.add_game(sample.as_ref());
+        }
+        prefix_games.push(game);
+        prefix_timings.extend(timings);
+    }
+    if finished {
+        let (record, diagnostics, _) = finished_read_pod_record(
+            plan,
+            resolved_header,
+            prefix_games,
+            first_watchdog_stop,
+            record_version,
+            execution,
+        );
+        return Ok(FinalizedStoppedPod {
+            record,
+            timings: prefix_timings,
+            pilot_sample,
+            diagnostics,
+            finished: true,
+        });
     }
 
+    // The death interrupted the next planned game.
     let (halts, _, _) = collect_halts_and_stop(&prefix_games, false);
-    let target_idx = if prefix_games.len() < plan.games.len() {
-        prefix_games.len()
-    } else {
-        plan.games.len().saturating_sub(1)
+    let target = &plan.games[prefix_games.len()];
+    let stop_report = StopReport {
+        game: target.game,
+        pairing: target.pairing,
+        decks: target.decks,
+        attempts: vec![StopAttemptReport {
+            deal_seed: target.game_seed,
+            stop_kind: "process_death".to_owned(),
+            last_action_source: None,
+        }],
     };
-    let stop_report = if let Some(target) = plan.games.get(target_idx) {
-        StopReport {
-            game: target.game,
-            pairing: target.pairing,
-            decks: target.decks,
-            attempts: vec![StopAttemptReport {
-                deal_seed: target.game_seed,
-                stop_kind: "process_death".to_owned(),
-                last_action_source: None,
-            }],
-        }
-    } else {
-        StopReport {
-            game: 0,
-            pairing: None,
-            decks: [0, 0],
-            attempts: vec![StopAttemptReport {
-                deal_seed: 0,
-                stop_kind: "process_death".to_owned(),
-                last_action_source: None,
-            }],
-        }
-    };
-
-    let version = record_version;
     let record = PodRecord {
-        schema: version.schema_str(),
-        interfaces: version.interfaces_str(),
+        schema: record_version.schema_str(),
+        interfaces: record_version.interfaces_str(),
         pod_use: plan.pod_use,
         namespace: plan.namespace.clone(),
         run: plan.run.clone(),
@@ -5747,8 +6524,15 @@ pub fn finalize_stopped_record_from_journal_with_version(
         status: PodStatus::Stopped,
         stop: Some(stop_report),
     };
+    let (record, diagnostics) = hashed_read_record(record, execution);
 
-    Ok((record, prefix_timings))
+    Ok(FinalizedStoppedPod {
+        record,
+        timings: prefix_timings,
+        pilot_sample,
+        diagnostics,
+        finished: false,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -5766,6 +6550,7 @@ fn preflight_plan_set_execution(
     execution: u64,
     verification: &RuntimeVerification,
     seats: &dyn SeatFactory,
+    set_options: ReadPlanSetOptions,
 ) -> Result<ValidatedPlanSet, PodRunnerError> {
     if execution > 1 {
         return Err(plan_err(format!(
@@ -5773,14 +6558,37 @@ fn preflight_plan_set_execution(
         )));
     }
     let manifest_path = set_dir.join("manifest.json");
-    let manifest_text = fs::read_to_string(&manifest_path)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", manifest_path.display())))?;
+    let manifest_text = read_regular_text(&manifest_path)?;
     let manifest = parse_and_validate_manifest_json(&manifest_text)?;
     if manifest.kind != ManifestKind::Plans {
         return Err(plan_err(
             "plan set execution requires manifest kind=\"plans\"",
         ));
     }
+    // PR4 round A3 item 1: a dose-m5 execution launches only when the one
+    // classification names it the set's next execution (under the set's lock;
+    // an attempt folder, even empty, is evidence that it already ran).
+    if m5_namespace(&manifest.namespace) {
+        match m5_read_status(set_dir)? {
+            M5ReadStatus::Pending { execution: next, .. } if next == execution => {}
+            standing => {
+                return Err(plan_err(format!(
+                    "dose-m5 execution {execution} cannot launch: the set stands {}; an execution never replays as itself",
+                    serde_json::to_string(&standing).map_err(|error| plan_err(error.to_string()))?
+                )))
+            }
+        }
+    }
+    // PR4 round A2 finding 6: an M5 (v3) plan set with prep plays only the
+    // outputs of its named, accepted prep execution, as `read_sets.py`
+    // requires (resolved first: a read-only check of other sets).
+    let prep_outputs = if m5_namespace(&manifest.namespace)
+        || (set_options.record_version.is_v3() && manifest.prep_set.is_some())
+    {
+        Some(accepted_prep_outputs(set_dir, &manifest)?)
+    } else {
+        None
+    };
     verify_declaration(&manifest, verification)?;
     verify_d8_launch(set_dir, &manifest, verification)?;
 
@@ -5804,14 +6612,30 @@ fn preflight_plan_set_execution(
     }
 
     if execution == 1 {
-        let e0 = accept_plan_execution(set_dir, 0)?;
+        // M5 reads (v3) accept execution 0 under their own rules: exact
+        // listings and the record and sidecar pairs.
+        let e0 = if set_options.record_version.is_v3() {
+            accept_m5_plan_execution(set_dir, 0, set_options)?
+        } else {
+            accept_plan_execution(set_dir, 0)?
+        };
+        // Execution 0's platform is its manifest entry's (a v3 receipt names
+        // none, and acceptance checked a v2 receipt's against it).
         if e0.plan_set_sha256 != manifest.plan_set_sha256
             || e0.binary != exec_entry.binary
-            || e0.platform != exec_entry.platform
+            || manifest.executions[0].platform != exec_entry.platform
         {
             return Err(plan_err(
                 "execution 1 must match execution 0's plan_set_sha256, binary, and platform",
             ));
+        }
+        // PR4 round A2 finding 3: an M5 rerun follows only a complete
+        // execution 0 that a watchdog halt voided; an interruption is final.
+        if set_options.record_version.is_v3() && e0.ended != PlanExecutionEnded::Complete {
+            return Err(plan_err(format!(
+                "execution 1 (watchdog_rerun) follows only a complete execution 0 voided by a watchdog halt; execution 0 ended {:?}, which is final",
+                e0.ended
+            )));
         }
         let e0_watchdogs = receipt_watchdogs(set_dir, &e0)?;
         if e0_watchdogs.is_empty() {
@@ -5836,9 +6660,14 @@ fn preflight_plan_set_execution(
             exec_dir.join("execution.json").display()
         )));
     }
+    if set_options.record_version.is_v3() {
+        // PR4 round A2 finding 2: classified under the set's lock, before
+        // any write.
+        check_fresh_execution(set_dir, execution)?;
+    }
 
     let unit_range = manifest.units[0]..manifest.units[1];
-    if d8_namespace(&manifest.namespace) {
+    if restart_namespace(&manifest.namespace) {
         let pods_per_unit = if manifest.namespace == "read-d8-aa" {
             2
         } else {
@@ -5862,8 +6691,7 @@ fn preflight_plan_set_execution(
             return Err(plan_err("plan manifest contains non-pod entry"));
         };
         let plan_path = set_dir.join(&pod_entry.file);
-        let plan_bytes = fs::read(&plan_path)
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", plan_path.display())))?;
+        let plan_bytes = read_regular(&plan_path)?;
         let plan_sha = sha256_hex(&plan_bytes);
         if plan_sha != pod_entry.sha256 {
             return Err(plan_err(format!(
@@ -5875,7 +6703,7 @@ fn preflight_plan_set_execution(
             .map_err(|error| plan_err(format!("{}: invalid UTF-8: {error}", pod_entry.file)))?;
         let plan = parse_and_validate_read_plan_json(plan_text)?;
         if plan.pod_index != pod_entry.pod_index
-            || (d8_namespace(&manifest.namespace) && !unit_range.contains(&plan.unit))
+            || (restart_namespace(&manifest.namespace) && !unit_range.contains(&plan.unit))
             || plan.namespace != manifest.namespace
             || plan.run != manifest.run
             || plan.family.as_str() != manifest.family
@@ -5886,6 +6714,10 @@ fn preflight_plan_set_execution(
             )));
         }
         verify_runtime_pins(&plan.pins, Some(&plan.inputs), &verification.pins)?;
+        if let Some(outputs) = &prep_outputs {
+            check_plan_against_its_prep_unit(&plan, outputs)
+                .map_err(|error| plan_err(format!("{}: {error}", pod_entry.file)))?;
+        }
         if let Some(ref panel_doc) = panel {
             verify_plan_against_panel(&plan, panel_doc)?;
         }
@@ -5895,11 +6727,23 @@ fn preflight_plan_set_execution(
         let timing_path = exec_dir
             .join("timing")
             .join(format!("pod-{}.jsonl", pod_entry.pod_index));
-        if rec_path.exists() || timing_path.exists() {
-            return Err(plan_err(format!(
-                "output already exists for pod {}; refusing to overwrite",
-                pod_entry.pod_index
-            )));
+        let outputs = [
+            rec_path,
+            timing_path,
+            read_pilot_path_path(&exec_dir, pod_entry.pod_index),
+            read_diagnostics_path(&exec_dir, pod_entry.pod_index),
+        ];
+        for output in &outputs {
+            // Refinement 6: a failed lookup is an error, never "absent".
+            if output
+                .try_exists()
+                .map_err(|error| PodRunnerError::Io(format!("{}: {error}", output.display())))?
+            {
+                return Err(plan_err(format!(
+                    "output already exists for pod {}; refusing to overwrite",
+                    pod_entry.pod_index
+                )));
+            }
         }
         plan.preflight_seats(seats)?;
         validated_plans.push((pod_entry.clone(), plan_path, plan));
@@ -5910,6 +6754,291 @@ fn preflight_plan_set_execution(
         exec_entry,
         plans: validated_plans,
     })
+}
+
+/// PR4 round A2 finding 2, with round A3 item 1: execution `e` starts only
+/// from nothing. An attempt folder, `exec-<e>/` or its journal folder
+/// `.supervisor-exec-<e>/`, even an empty one, is evidence under the set's
+/// lock that the execution already started: it never replays as itself, and a
+/// leftover journal is never read as a new process death. Its files stay as
+/// the evidence for the set's restart.
+fn check_fresh_execution(set_dir: &Path, execution: u64) -> Result<(), PodRunnerError> {
+    if execution_attempted(set_dir, execution)? {
+        return Err(plan_err(format!(
+            "exec-{execution} already started and was interrupted before its receipt (its attempt folder, even an empty one, stays for the set's restart); an execution never replays as itself"
+        )));
+    }
+    Ok(())
+}
+
+/// PR4 round A4 item C (review item 4): the executions declared or attempted,
+/// an attempt being any entry named `exec-<e>` or `.supervisor-exec-<e>`
+/// whatever its type (enumerated by name before any type filter).
+fn attempt_indices(
+    set_dir: &Path,
+    manifest: &SetManifest,
+) -> Result<BTreeSet<u64>, PodRunnerError> {
+    let mut indices = attempted_by_name(set_dir)?;
+    indices.extend(manifest.executions.iter().map(|entry| entry.execution));
+    Ok(indices)
+}
+
+/// PR4 round B2 (Neon finding 3): the executions attempted, by name alone:
+/// every entry of `set_dir` named `exec-<e>` or `.supervisor-exec-<e>`,
+/// dotfiles included, whatever its type and with no link followed, `<e>` a
+/// decimal u64; no other name is an attempt (`read_sets._attempted_by_name`).
+fn attempted_by_name(set_dir: &Path) -> Result<BTreeSet<u64>, PodRunnerError> {
+    let mut indices = BTreeSet::new();
+    for entry in read_dir_if_present(set_dir)? {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let name = name.strip_prefix(".supervisor-").unwrap_or(&name);
+        if let Some(execution) = name.strip_prefix("exec-").and_then(decimal_index) {
+            indices.insert(execution);
+        }
+    }
+    Ok(indices)
+}
+
+/// PR4 round A3 item 1: whether execution `e` of the set was attempted: an
+/// entry named `exec-<e>` or `.supervisor-exec-<e>` exists, even an empty
+/// folder. A failed lookup is an error, never "absent".
+pub fn execution_attempted(set_dir: &Path, execution: u64) -> Result<bool, PodRunnerError> {
+    for name in [
+        format!("exec-{execution}"),
+        format!(".supervisor-exec-{execution}"),
+    ] {
+        if entry_present(&set_dir.join(name))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `path` names an entry, by its own metadata (a symlink counts); a
+/// failed lookup is an error.
+fn entry_present(path: &Path) -> Result<bool, PodRunnerError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(PodRunnerError::Io(format!("{}: {error}", path.display()))),
+    }
+}
+
+/// An accepted prep execution's output of one unit: its digest and result.
+type AcceptedPrepOutputs = BTreeMap<u64, (String, PrepResult)>;
+
+/// PR4 round A3 item 4: a plan reads its own unit's accepted prep output, by
+/// digest and by content: `prep_sha256` is the output digest of `plan.unit`,
+/// and the plan's draft seed, pools and every built deck (by chair and row:
+/// its build index, builder and cards) are that result's. Digest membership in
+/// the whole set is never enough.
+fn check_plan_against_its_prep_unit(
+    plan: &ReadPlanV1,
+    outputs: &AcceptedPrepOutputs,
+) -> Result<(), PodRunnerError> {
+    let (sha256, result) = outputs.get(&plan.unit).ok_or_else(|| {
+        plan_err(format!(
+            "unit {} has no output in the set's accepted prep execution",
+            plan.unit
+        ))
+    })?;
+    let differs = |what: &str| {
+        plan_err(format!(
+            "its {what} differs from unit {}'s accepted prep output",
+            plan.unit
+        ))
+    };
+    if plan.prep_sha256.as_deref() != Some(sha256.as_str()) {
+        return Err(differs("prep_sha256"));
+    }
+    if plan.seeds.draft_seed != Some(result.draft.draft_seed) {
+        return Err(differs("draft seed"));
+    }
+    if plan.pools.as_ref() != Some(&result.draft.pools) {
+        return Err(differs("pools"));
+    }
+    for deck in plan
+        .decks
+        .iter()
+        .filter(|deck| deck.source == DeckSource::Build)
+    {
+        let built = result
+            .builds
+            .iter()
+            .find(|build| Some(build.chair) == deck.chair && build.row == deck.row);
+        let same = built.is_some_and(|build| {
+            deck.build == Some(build.build)
+                && deck.builder == build.builder
+                && deck.cards.as_ref() == Some(&build.cards)
+        });
+        if !same {
+            return Err(differs(&format!("built deck {}", deck.deck)));
+        }
+    }
+    Ok(())
+}
+
+/// PR4 round A2 finding 6, with round A3 item 4: the outputs, by unit, of a
+/// plan set's named prep execution, which must be the accepted execution of a
+/// prep set of the same namespace and run at the named path (as `read_sets.py`
+/// requires).
+fn accepted_prep_outputs(
+    set_dir: &Path,
+    manifest: &SetManifest,
+) -> Result<AcceptedPrepOutputs, PodRunnerError> {
+    let named = manifest
+        .prep_set
+        .as_deref()
+        .ok_or_else(|| plan_err("a plan set with prep names its accepted prep execution"))?;
+    let (prep_path, exec_name) = named
+        .rsplit_once("/exec-")
+        .ok_or_else(|| plan_err(format!("prep_set {named:?} names no execution")))?;
+    let root = set_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .ok_or_else(|| plan_err("the plan set has no read root"))?;
+    let prep_dir = root.join(prep_path);
+    let manifest_path = prep_dir.join("manifest.json");
+    let prep_manifest = parse_and_validate_manifest_json(&read_regular_text(&manifest_path)?)?;
+    let at_path = format!(
+        "{}/{}/{}",
+        prep_manifest.namespace, prep_manifest.run, prep_manifest.set
+    );
+    if prep_manifest.kind != ManifestKind::Prep
+        || prep_manifest.namespace != manifest.namespace
+        || prep_manifest.run != manifest.run
+        || at_path != prep_path
+    {
+        return Err(plan_err(format!(
+            "prep_set {named:?} is not a prep set of {}/{}",
+            manifest.namespace, manifest.run
+        )));
+    }
+    let accepted = accept_prep_execution(&prep_dir)?;
+    if decimal_index(exec_name) != Some(accepted.execution) {
+        return Err(plan_err(format!(
+            "prep_set names exec-{exec_name}, but the accepted prep execution is {}",
+            accepted.execution
+        )));
+    }
+    let mut outputs = AcceptedPrepOutputs::new();
+    for output in &accepted.receipt.outputs {
+        let bytes = accepted
+            .output_bytes_by_unit
+            .get(&output.unit)
+            .ok_or_else(|| plan_err(format!("prep unit {} has no accepted bytes", output.unit)))?;
+        let text = std::str::from_utf8(bytes)
+            .map_err(|error| plan_err(format!("prep unit {}: {error}", output.unit)))?;
+        let result = parse_and_validate_prep_result_json(text)?;
+        outputs.insert(output.unit, (output.sha256.clone(), result));
+    }
+    Ok(outputs)
+}
+
+/// PR4 round A3 item 4, with round A4 item B: Gate 4's panel pin of a dose-m5
+/// run stands only on the panel its accepted prep-panel execution assembles.
+/// `<run_dir>/panel/panel.json` is a regular file hashing to the pin whose
+/// bytes are exactly those [`assemble_dose_panel`] rebuilds from the accepted
+/// execution of `<run_dir>/prep-panel` with the panel's own pins and the
+/// dealer's documents: every draft's seeds and pools, every dealt opponent and
+/// every game ([`verify_dose_panel`], `read_sets.py`'s `verify_panel`). A pin
+/// taken before prep-panel completed, or on anything else, is refused.
+/// [`verify_m5_panel_pin`], as the proof a dose-m5 execution's binding
+/// carries (PR4 round B2).
+pub fn verified_m5_panel(
+    run_dir: &Path,
+    digest: &str,
+    dealer: &PanelDealer<'_>,
+) -> Result<VerifiedM5Panel, PodRunnerError> {
+    verify_m5_panel_pin(run_dir, digest, dealer)?;
+    Ok(VerifiedM5Panel {
+        panel_sha256: digest.to_owned(),
+    })
+}
+
+pub fn verify_m5_panel_pin(
+    run_dir: &Path,
+    digest: &str,
+    dealer: &PanelDealer<'_>,
+) -> Result<PanelDocument, PodRunnerError> {
+    let panel = verify_dose_panel(run_dir, digest, dealer)?;
+    if !m5_namespace(&panel.namespace) {
+        return Err(plan_err(format!(
+            "{}'s panel is not a dose-m5 panel",
+            run_dir.display()
+        )));
+    }
+    Ok(panel)
+}
+
+/// The prep-panel evidence binding of a dose-m5 panel that a plan set's
+/// execution reads (its plan set, execution, units, outputs, seeds and
+/// pools); the launcher has verified the whole panel by [`verify_m5_panel_pin`]
+/// before any read stage runs.
+fn check_panel_prep_evidence(run_dir: &Path, panel: &PanelDocument) -> Result<(), PodRunnerError> {
+    let prep_dir = run_dir.join("prep-panel");
+    let prep_manifest = read_set_manifest(&prep_dir)?;
+    if prep_manifest.kind != ManifestKind::Prep
+        || prep_manifest.namespace != panel.namespace
+        || prep_manifest.run != panel.run
+        || prep_manifest.set != "prep-panel"
+        || prep_manifest.panel_sha256.is_some()
+    {
+        return Err(plan_err(format!(
+            "{}/{}'s panel names no stage-1 prep-panel set of its run",
+            panel.namespace, panel.run
+        )));
+    }
+    let accepted = accept_prep_execution(&prep_dir)?;
+    let mut outputs: Vec<PanelPrepOutput> = accepted
+        .receipt
+        .outputs
+        .iter()
+        .map(|output| PanelPrepOutput {
+            unit: output.unit,
+            sha256: output.sha256.clone(),
+        })
+        .collect();
+    outputs.sort_by_key(|output| output.unit);
+    let units: Vec<u64> = panel.drafts.iter().map(|draft| draft.unit).collect();
+    if panel.prep_set_sha256 != prep_manifest.plan_set_sha256
+        || panel.prep_execution != accepted.execution
+        || panel.units != prep_manifest.units
+        || panel.prep_outputs != outputs
+        || units != (prep_manifest.units[0]..prep_manifest.units[1]).collect::<Vec<u64>>()
+    {
+        return Err(plan_err(format!(
+            "{}/{}'s panel.json does not bind the accepted prep-panel execution (its plan set, execution, units and outputs)",
+            panel.namespace, panel.run
+        )));
+    }
+    for draft in &panel.drafts {
+        let bytes = accepted
+            .output_bytes_by_unit
+            .get(&draft.unit)
+            .ok_or_else(|| plan_err(format!("prep-panel unit {} has no output", draft.unit)))?;
+        let text = std::str::from_utf8(bytes)
+            .map_err(|error| plan_err(format!("prep-panel unit {}: {error}", draft.unit)))?;
+        let result = parse_and_validate_prep_result_json(text)?;
+        if draft.seeds.draft_seed != Some(result.draft.draft_seed)
+            || draft.pools != result.draft.pools
+        {
+            return Err(plan_err(format!(
+                "{}/{}'s panel draft of unit {} differs from its accepted prep-panel result",
+                panel.namespace, panel.run, draft.unit
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A set's `manifest.json`, read and validated.
+fn read_set_manifest(set_dir: &Path) -> Result<SetManifest, PodRunnerError> {
+    let path = set_dir.join("manifest.json");
+    let text = read_regular_text(&path)?;
+    parse_and_validate_manifest_json(&text)
 }
 
 /// Options controlling record schema version and pilot-path sampling for
@@ -5965,6 +7094,16 @@ pub fn write_read_pilot_path_sidecar(
         fs::create_dir_all(parent)
             .map_err(|error| PodRunnerError::Io(format!("{}: {error}", parent.display())))?;
     }
+    let text = read_pilot_path_sidecar_text(plan, sample_denom, sample)?;
+    write_new_bytes(path, text.as_bytes())
+}
+
+/// The canonical bytes of a read pod's pilot-path sidecar.
+pub fn read_pilot_path_sidecar_text(
+    plan: &ReadPlanV1,
+    sample_denom: u64,
+    sample: &PodPilotSample,
+) -> Result<String, PodRunnerError> {
     let sidecar = ReadPilotPathSidecar {
         schema: crate::cube_pod_runner_v1::PILOT_PATH_SCHEMA_V1.to_owned(),
         namespace: plan.namespace.clone(),
@@ -6000,8 +7139,7 @@ pub fn write_read_pilot_path_sidecar(
             .map(|(k, &v)| (k.to_string(), v))
             .collect(),
     };
-    let text = to_canonical_pretty_json(&sidecar)?;
-    write_new_bytes(path, text.as_bytes())
+    to_canonical_pretty_json(&sidecar)
 }
 
 /// Runs a complete plan-set execution in `set_dir/exec-<execution>/`, writing
@@ -6046,25 +7184,45 @@ pub fn run_plan_set_execution_with_options(
     watchdog_override: Option<Duration>,
     set_options: ReadPlanSetOptions,
 ) -> Result<PlanExecutionReceipt, PodRunnerError> {
-    let preflight = preflight_plan_set_execution(set_dir, execution, verification, seats)?;
+    run_plan_set_execution_with_window(
+        pool,
+        set_dir,
+        execution,
+        seats,
+        pilot,
+        verification,
+        workers,
+        watchdog_override,
+        set_options,
+        None,
+    )
+}
+
+/// [`run_plan_set_execution_with_options`] with an M5 read's Full-mode A2.5
+/// window, decided after the execution's games end ([`decide_read_window`]).
+#[allow(clippy::too_many_arguments)]
+pub fn run_plan_set_execution_with_window(
+    pool: &CubePool,
+    set_dir: &Path,
+    execution: u64,
+    seats: &dyn SeatFactory,
+    pilot: &(dyn GamePilot + Sync),
+    verification: &RuntimeVerification,
+    workers: usize,
+    watchdog_override: Option<Duration>,
+    set_options: ReadPlanSetOptions,
+    window: Option<ReadWindow>,
+) -> Result<PlanExecutionReceipt, PodRunnerError> {
+    let preflight =
+        preflight_plan_set_execution(set_dir, execution, verification, seats, set_options)?;
+    check_window_plan(&preflight, window.as_ref())?;
     let exec_dir = set_dir.join(format!("exec-{execution}"));
-    let records_dir = exec_dir.join("records");
-    let timing_dir = exec_dir.join("timing");
-    let pilot_path_dir = exec_dir.join("pilot_path");
-    fs::create_dir_all(&records_dir)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", records_dir.display())))?;
-    fs::create_dir_all(&timing_dir)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", timing_dir.display())))?;
-    if set_options.pilot_sample_denom > 0 {
-        fs::create_dir_all(&pilot_path_dir).map_err(|error| {
-            PodRunnerError::Io(format!("{}: {error}", pilot_path_dir.display()))
-        })?;
-    }
+    create_exec_dirs(set_dir, &exec_dir, set_options)?;
 
     let mut records = Vec::with_capacity(preflight.plans.len());
     let mut ended = PlanExecutionEnded::Complete;
 
-    for (pod_entry, _, plan) in &preflight.plans {
+    for (_, _, plan) in &preflight.plans {
         let run_opts = ReadPlanRunOptions {
             execution,
             workers,
@@ -6075,49 +7233,444 @@ pub fn run_plan_set_execution_with_options(
             pilot_sample_denom: set_options.pilot_sample_denom,
         };
         let out = execute_read_plan_v1(pool, plan, seats, pilot, &run_opts)?;
-        let record_text = to_canonical_pretty_json(&out.record)?;
-        let record_sha = sha256_hex(record_text.as_bytes());
-        let record_path = records_dir.join(format!("pod-{}.json", pod_entry.pod_index));
-        let timing_path = timing_dir.join(format!("pod-{}.jsonl", pod_entry.pod_index));
-        write_new_bytes(&record_path, record_text.as_bytes())?;
-        write_timing_jsonl(&timing_path, &out.timings)?;
-        if set_options.pilot_sample_denom > 0 {
-            let sample = out.pilot_sample.as_ref().ok_or_else(|| {
-                plan_err(format!(
-                    "read pod {} missing required pilot_path sample for denom {}",
-                    pod_entry.pod_index, set_options.pilot_sample_denom
-                ))
-            })?;
-            let sidecar_path = pilot_path_dir.join(format!("pod-{:06}.json", pod_entry.pod_index));
-            write_read_pilot_path_sidecar(
-                &sidecar_path,
-                plan,
-                set_options.pilot_sample_denom,
-                sample,
-            )?;
-        }
-        records.push(ExecutionRecordEntry {
-            pod_index: pod_entry.pod_index,
-            sha256: record_sha,
-            status: out.record.status,
-        });
+        let entry = write_read_pod_outputs(
+            &exec_dir,
+            plan,
+            set_options,
+            ReadPodOutputs {
+                record: &out.record,
+                timings: &out.timings,
+                pilot_sample: out.pilot_sample.as_ref(),
+                diagnostics: &out.diagnostics,
+            },
+        )?;
+        records.push(entry);
         if out.watchdog_stopped {
             ended = PlanExecutionEnded::WatchdogStop;
             break;
         }
     }
 
+    finish_plan_set_execution(
+        &exec_dir,
+        &preflight,
+        execution,
+        records,
+        ended,
+        set_options,
+        window,
+    )
+}
+
+/// A read pod's outputs for [`write_read_pod_outputs`].
+pub struct ReadPodOutputs<'a> {
+    /// The record as hashed (v3 ends reduced).
+    pub record: &'a PodRecord,
+    pub timings: &'a [AttemptTiming],
+    pub pilot_sample: Option<&'a PodPilotSample>,
+    pub diagnostics: &'a [ReadAttemptDiagnostic],
+}
+
+/// The sidecar path of a read pod (`m4-interfaces/v3` section 4).
+pub fn read_pilot_path_path(exec_dir: &Path, pod_index: u64) -> PathBuf {
+    exec_dir
+        .join("pilot_path")
+        .join(format!("pod-{pod_index:06}.json"))
+}
+
+/// Writes one read pod's outputs (M5 ruling 5 and #1161's v3 rules): the
+/// optional diagnostics sidecar first, whose failure keeps the pod's outcome;
+/// then, when sampling is on, the pilot-path sidecar; then the record and its
+/// timing. Each file is created new and synced, and the sidecar and record are
+/// checked against each other, so the receipt written later publishes them as
+/// a pair.
+pub fn write_read_pod_outputs(
+    exec_dir: &Path,
+    plan: &ReadPlanV1,
+    set_options: ReadPlanSetOptions,
+    outputs: ReadPodOutputs<'_>,
+) -> Result<ExecutionRecordEntry, PodRunnerError> {
+    let pod_index = plan.pod_index;
+    let _ = write_read_diagnostics(exec_dir, pod_index, outputs.diagnostics);
+    let record_text = to_canonical_pretty_json(outputs.record)?;
+    let denom = set_options.pilot_sample_denom;
+    if denom > 0 {
+        let sample = outputs.pilot_sample.ok_or_else(|| {
+            plan_err(format!(
+                "read pod {pod_index} missing required pilot_path sample for denom {denom}"
+            ))
+        })?;
+        write_read_pilot_path_sidecar(
+            &read_pilot_path_path(exec_dir, pod_index),
+            plan,
+            denom,
+            sample,
+        )?;
+    }
+    write_new_bytes(
+        &exec_dir
+            .join("records")
+            .join(format!("pod-{pod_index}.json")),
+        record_text.as_bytes(),
+    )?;
+    write_timing_jsonl(
+        &exec_dir
+            .join("timing")
+            .join(format!("pod-{pod_index}.jsonl")),
+        outputs.timings,
+    )?;
+    if denom > 0 {
+        validate_read_pod_pair(exec_dir, pod_index, record_text.as_bytes(), denom)?;
+    }
+    Ok(ExecutionRecordEntry {
+        pod_index,
+        sha256: sha256_hex(record_text.as_bytes()),
+        status: outputs.record.status,
+    })
+}
+
+/// Creates `exec-<e>/records`, `timing` and, when sampling is on,
+/// `pilot_path`. A v3 (M5) set creates them durably under the set directory
+/// (#1161 finding 4); a v2 (D8) set is unchanged.
+fn create_exec_dirs(
+    set_dir: &Path,
+    exec_dir: &Path,
+    set_options: ReadPlanSetOptions,
+) -> Result<(), PodRunnerError> {
+    let mut dirs = vec![exec_dir.join("records"), exec_dir.join("timing")];
+    if set_options.pilot_sample_denom > 0 {
+        dirs.push(exec_dir.join("pilot_path"));
+    }
+    for dir in &dirs {
+        if set_options.record_version.is_v3() {
+            crate::cube_training_driver_v1::create_directory_durably(set_dir, dir)
+                .map_err(|error| PodRunnerError::Io(format!("{}: {error}", dir.display())))?;
+        } else {
+            fs::create_dir_all(dir)
+                .map_err(|error| PodRunnerError::Io(format!("{}: {error}", dir.display())))?;
+        }
+    }
+    Ok(())
+}
+
+/// A window, when given, plans exactly the set's games and has none yet.
+fn check_window_plan(
+    preflight: &ValidatedPlanSet,
+    window: Option<&ReadWindow>,
+) -> Result<(), PodRunnerError> {
+    let Some(window) = window else {
+        return Ok(());
+    };
+    let planned: u64 = preflight
+        .plans
+        .iter()
+        .map(|(_, _, plan)| plan.games.len() as u64)
+        .sum();
+    if window.planned() != planned || window.games() != 0 {
+        return Err(plan_err(format!(
+            "the read window plans {} games, the set {planned}",
+            window.planned()
+        )));
+    }
+    Ok(())
+}
+
+/// Schema of `exec-<e>/tripwire.json`, an M5 read's Full-mode firing.
+pub const READ_TRIPWIRE_SCHEMA_V1: &str = "mtg-kernel-cube-read-tripwire/v1";
+
+/// A read's Full-mode A2.5 firing (M5 rulings, 2026-12-08 02:11Z item 4): the
+/// training rule record and the game it fired at, as the zero-based logical
+/// game of the read and as its pod and game. The execution ends
+/// `"interrupted"` and the read is void.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadTripwireRecord {
+    pub schema: String,
+    pub namespace: String,
+    pub run: String,
+    pub set: String,
+    pub execution: u64,
+    pub planned_games: u64,
+    pub observed_games: u64,
+    pub game: u64,
+    pub pod_index: u64,
+    pub pod_game: u32,
+    pub firing: TripwireFiring,
+}
+
+/// The path of an execution's read firing.
+pub fn read_tripwire_path(exec_dir: &Path) -> PathBuf {
+    exec_dir.join("tripwire.json")
+}
+
+/// Decides an M5 read's window after its games end: only for a complete
+/// execution that holds no watchdog halt (one that does is void until its
+/// rerun, and never enters a window). Every record is read back against its
+/// receipt digest and added in logical order. A firing is written as
+/// `exec-<e>/tripwire.json` and the execution ends `"interrupted"`.
+fn decide_read_window(
+    exec_dir: &Path,
+    manifest: &SetManifest,
+    execution: u64,
+    records: &[ExecutionRecordEntry],
+    ended: PlanExecutionEnded,
+    window: Option<ReadWindow>,
+) -> Result<PlanExecutionEnded, PodRunnerError> {
+    let Some(mut window) = window else {
+        return Ok(ended);
+    };
+    if ended != PlanExecutionEnded::Complete {
+        return Ok(ended);
+    }
+    let mut pods = Vec::with_capacity(records.len());
+    for entry in records {
+        let path = exec_dir
+            .join("records")
+            .join(format!("pod-{}.json", entry.pod_index));
+        let bytes = read_regular(&path)?;
+        if sha256_hex(&bytes) != entry.sha256 {
+            return Err(plan_err(format!(
+                "{} differs from its receipt",
+                path.display()
+            )));
+        }
+        let pod: Value = crate::cube_training_driver_v1::strict_from_slice(&bytes)
+            .map_err(|error| plan_err(format!("{}: {error}", path.display())))?;
+        pods.push((entry.pod_index, pod));
+    }
+    let watchdog = pods.iter().any(|(_, pod)| {
+        pod["games"].as_array().is_some_and(|games| {
+            games.iter().any(|game| {
+                game["attempts"].as_array().is_some_and(|attempts| {
+                    attempts
+                        .iter()
+                        .any(|attempt| attempt["stop_kind"] == WATCHDOG_STOP_KIND)
+                })
+            })
+        })
+    });
+    if watchdog {
+        return Ok(ended);
+    }
+    let mut order = Vec::new();
+    for (pod_index, pod) in &pods {
+        for game in pod["games"].as_array().into_iter().flatten() {
+            let id = game["game"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or_else(|| plan_err("a read game has no id"))?;
+            order.push((*pod_index, id));
+        }
+        window
+            .add_pod_json(pod)
+            .map_err(|error| plan_err(format!("pod {pod_index}: {error}")))?;
+    }
+    let Some(firing) = window.firing() else {
+        return Ok(ended);
+    };
+    let (pod_index, pod_game) = usize::try_from(firing.game)
+        .ok()
+        .and_then(|game| order.get(game).copied())
+        .ok_or_else(|| plan_err("the read window fired outside the read"))?;
+    let record = ReadTripwireRecord {
+        schema: READ_TRIPWIRE_SCHEMA_V1.to_owned(),
+        namespace: manifest.namespace.clone(),
+        run: manifest.run.clone(),
+        set: manifest.set.clone(),
+        execution,
+        planned_games: window.planned(),
+        observed_games: window.games(),
+        game: firing.game,
+        pod_index,
+        pod_game,
+        firing: firing.firing,
+    };
+    let text = to_canonical_pretty_json(&record)?;
+    write_new_bytes(&read_tripwire_path(exec_dir), text.as_bytes())?;
+    Ok(PlanExecutionEnded::Interrupted)
+}
+
+/// Ends an execution: decides an M5 read's window, makes a v3 set's new
+/// entries durable, then writes `execution.json` last.
+fn finish_plan_set_execution(
+    exec_dir: &Path,
+    preflight: &ValidatedPlanSet,
+    execution: u64,
+    records: Vec<ExecutionRecordEntry>,
+    ended: PlanExecutionEnded,
+    set_options: ReadPlanSetOptions,
+    window: Option<ReadWindow>,
+) -> Result<PlanExecutionReceipt, PodRunnerError> {
+    let ended = decide_read_window(
+        exec_dir,
+        &preflight.manifest,
+        execution,
+        &records,
+        ended,
+        window,
+    )?;
+    let v3 = set_options.record_version.is_v3();
+    let sync = |dir: &Path| {
+        crate::cube_training_driver_v1::sync_directory(dir)
+            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", dir.display())))
+    };
+    if v3 {
+        for dir in ["records", "timing", "pilot_path", "diagnostics"] {
+            let dir = exec_dir.join(dir);
+            if dir
+                .try_exists()
+                .map_err(|error| PodRunnerError::Io(format!("{}: {error}", dir.display())))?
+            {
+                sync(&dir)?;
+            }
+        }
+        sync(exec_dir)?;
+    }
+    let m5 = m5_namespace(&preflight.manifest.namespace);
     let receipt = PlanExecutionReceipt {
         execution,
         plan_set_sha256: preflight.manifest.plan_set_sha256.clone(),
         binary: preflight.exec_entry.binary.clone(),
-        platform: preflight.exec_entry.platform.clone(),
+        // PR4 round A2 (advisory): a dose-m5 receipt names no platform.
+        platform: if m5 {
+            String::new()
+        } else {
+            preflight.exec_entry.platform.clone()
+        },
         ended,
         records,
     };
-    let receipt_text = to_canonical_pretty_json(&receipt)?;
-    write_new_bytes(&exec_dir.join("execution.json"), receipt_text.as_bytes())?;
+    let receipt_text = plan_execution_receipt_text(&receipt, m5)?;
+    if v3 {
+        // PR4 round A2 finding 9: staged, then linked under its final name.
+        publish_receipt_atomically(&exec_dir.join("execution.json"), receipt_text.as_bytes())?;
+    } else {
+        write_new_bytes(&exec_dir.join("execution.json"), receipt_text.as_bytes())?;
+    }
     Ok(receipt)
+}
+
+/// PR4 round A2 finding 9: a receipt appears whole or not at all. It is
+/// written to a staging file, synced, and linked under its final name (never
+/// replacing one), and the folder is synced, by the store's durable
+/// publication.
+pub fn publish_receipt_atomically(path: &Path, bytes: &[u8]) -> Result<(), PodRunnerError> {
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let io =
+        |error: &dyn std::fmt::Display| PodRunnerError::Io(format!("{}: {error}", path.display()));
+    let parent = path
+        .parent()
+        .ok_or_else(|| plan_err(format!("{} has no folder", path.display())))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| plan_err(format!("{} has no name", path.display())))?;
+    let captured = crate::durable_publication_v1::capture_existing_publication_parent_v1(parent)
+        .map_err(|error| io(&error))?;
+    let stage = format!(
+        ".{}.tmp-{}-{}",
+        name.to_string_lossy(),
+        std::process::id(),
+        STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    crate::durable_publication_v1::publish_new_bytes_v1(&captured, stage, name, bytes)
+        .map_err(|error| io(&error))?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct PairRecordView {
+    namespace: String,
+    run: String,
+    pod_index: u64,
+    pilot: PilotInfo,
+    games: Vec<PairGameView>,
+}
+
+#[derive(Deserialize)]
+struct PairGameView {
+    game: u32,
+    attempts: Vec<serde::de::IgnoredAny>,
+}
+
+/// M5 ruling 5 and `m4-interfaces/v3` section 4: a read pod's pilot-path
+/// sidecar is present, in its exact canonical bytes, and agrees with the
+/// record it is published with: the same namespace, run and pilot, the
+/// execution's denominator, `total_games` equal to the record's games,
+/// exactly the record's preselected games and their attempts, and the
+/// conservation identity. A missing or disagreeing sidecar is refused.
+pub fn validate_read_pod_pair(
+    exec_dir: &Path,
+    pod_index: u64,
+    record_bytes: &[u8],
+    sample_denom: u64,
+) -> Result<(), PodRunnerError> {
+    let path = read_pilot_path_path(exec_dir, pod_index);
+    let Some(bytes) = read_regular_if_present(&path)? else {
+        return Err(plan_err(format!(
+            "read pod {pod_index} has no pilot-path sidecar; an M5 read publishes the record and its sidecar as a pair"
+        )));
+    };
+    validate_read_pod_pair_bytes(pod_index, record_bytes, &bytes, sample_denom)
+}
+
+/// [`validate_read_pod_pair`] on the sidecar's bytes, in memory (PR4 round A3
+/// item 2: a recovered pair is checked before any evidence is removed).
+pub fn validate_read_pod_pair_bytes(
+    pod_index: u64,
+    record_bytes: &[u8],
+    bytes: &[u8],
+    sample_denom: u64,
+) -> Result<(), PodRunnerError> {
+    let strict = |what: &str, error: crate::cube_training_driver_v1::TrainingDriverError| {
+        plan_err(format!("read pod {pod_index}'s {what}: {error}"))
+    };
+    let sidecar: ReadPilotPathSidecar = crate::cube_training_driver_v1::strict_from_slice(bytes)
+        .map_err(|error| strict("pilot-path sidecar", error))?;
+    if to_canonical_pretty_json(&sidecar)?.as_bytes() != bytes {
+        return Err(plan_err(format!(
+            "read pod {pod_index}'s pilot-path sidecar is not in canonical form"
+        )));
+    }
+    let record: PairRecordView = crate::cube_training_driver_v1::strict_from_slice(record_bytes)
+        .map_err(|error| strict("record", error))?;
+    let mut sampled_games = 0u64;
+    let mut sampled_attempts = 0u64;
+    for game in &record.games {
+        if is_pilot_sample_game(
+            &record.namespace,
+            &record.run,
+            record.pod_index,
+            game.game,
+            sample_denom,
+        )? {
+            sampled_games += 1;
+            sampled_attempts += game.attempts.len() as u64;
+        }
+    }
+    // PR4 round A3 item 5: checked accumulation; an overflow disagrees.
+    let chosen = sidecar
+        .chosen_by_card
+        .values()
+        .try_fold(0u64, |sum, &count| sum.checked_add(count));
+    let agrees = sidecar.schema == crate::cube_pod_runner_v1::PILOT_PATH_SCHEMA_V1
+        && record.pod_index == pod_index
+        && sidecar.namespace == record.namespace
+        && sidecar.run == record.run
+        && sidecar.segment.is_none()
+        && sidecar.update.is_none()
+        && sidecar.pilot == record.pilot
+        && sidecar.sample_denom == sample_denom
+        && sidecar.total_games == record.games.len() as u64
+        && sidecar.sampled_games == sampled_games
+        && sidecar.sampled_attempts == sampled_attempts
+        && chosen.and_then(|chosen| chosen.checked_add(sidecar.chosen_null))
+            == Some(sidecar.sampled_decisions);
+    if !agrees {
+        return Err(plan_err(format!(
+            "read pod {pod_index}'s pilot-path sidecar disagrees with its record"
+        )));
+    }
+    Ok(())
 }
 
 /// Outcome of one supervised worker invocation.
@@ -6141,9 +7694,84 @@ pub trait PodWorkerLauncher {
     ) -> Result<SupervisedPodOutcome, PodRunnerError>;
 }
 
-/// OS subprocess launcher for D5's supervisor: spawns a child command per pod,
-/// monitors its exit status, and reports [`SupervisedPodOutcome::ProcessDied`]
-/// whenever the child exits non-zero or dies without writing the final record.
+/// PR4 round A2 finding 4: the exit status of a pod worker that refused its
+/// pod, or failed a validation or an I/O step, after writing its typed
+/// [`PodWorkerFailure`] beside its journal. None of these is a process death.
+pub const POD_WORKER_TYPED_FAILURE_EXIT: i32 = 3;
+
+/// Schema of a pod worker's typed failure report.
+pub const POD_WORKER_FAILURE_SCHEMA_V1: &str = "mtg-kernel-cube-pod-worker-failure/v1";
+
+/// How a pod worker failed without dying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PodWorkerFailureKind {
+    /// It refused its pod before play (admission, snapshot or plan checks).
+    Refused,
+    /// A validation step failed.
+    Invalid,
+    /// An I/O step failed.
+    Io,
+}
+
+/// A pod worker's typed failure, written beside its journal (outside every
+/// receipt and digest) before it exits [`POD_WORKER_TYPED_FAILURE_EXIT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PodWorkerFailure {
+    pub schema: String,
+    pub pod_index: u64,
+    pub kind: PodWorkerFailureKind,
+    pub message: String,
+}
+
+/// Where a pod worker writes its typed failure: `<journal>.failure.json`.
+pub fn pod_worker_failure_path(journal_path: &Path) -> PathBuf {
+    let mut name = journal_path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(".failure.json");
+    journal_path.with_file_name(name)
+}
+
+/// Writes a pod worker's typed failure (created new and synced).
+pub fn write_pod_worker_failure(
+    journal_path: &Path,
+    pod_index: u64,
+    kind: PodWorkerFailureKind,
+    message: &str,
+) -> Result<(), PodRunnerError> {
+    let failure = PodWorkerFailure {
+        schema: POD_WORKER_FAILURE_SCHEMA_V1.to_owned(),
+        pod_index,
+        kind,
+        message: message.to_owned(),
+    };
+    write_new_bytes(
+        &pod_worker_failure_path(journal_path),
+        to_canonical_pretty_json(&failure)?.as_bytes(),
+    )
+}
+
+/// A worker's typed failure report, if it is whole and names its pod (PR4
+/// round A3 item 2: the exit status alone makes the failure typed).
+fn read_pod_worker_failure(journal_path: &Path, pod_index: u64) -> Option<PodWorkerFailure> {
+    let bytes = read_regular_if_present(&pod_worker_failure_path(journal_path))
+        .ok()
+        .flatten()?;
+    let failure: PodWorkerFailure =
+        crate::cube_training_driver_v1::strict_from_slice(&bytes).ok()?;
+    (failure.schema == POD_WORKER_FAILURE_SCHEMA_V1 && failure.pod_index == pod_index)
+        .then_some(failure)
+}
+
+/// OS subprocess launcher for D5's supervisor: spawns a child command per pod
+/// and monitors its exit status. A child that exits
+/// [`POD_WORKER_TYPED_FAILURE_EXIT`] is a typed error, with or without its
+/// report (PR4 round A2 finding 4, round A3 item 2); any other non-zero exit is
+/// [`SupervisedPodOutcome::ProcessDied`]; a successful exit without the final
+/// record is a typed protocol error, not a death.
 pub struct CommandPodWorkerLauncher<F>
 where
     F: Fn(&Path, &Path, &Path, &Path, u64) -> Command,
@@ -6178,13 +7806,44 @@ where
         let status = cmd
             .status()
             .map_err(|error| PodRunnerError::Io(format!("spawn worker failed: {error}")))?;
-        if !status.success() || !record_path.exists() {
+        // PR4 round A3 item 2: the typed exit is authoritative on its own; its
+        // report only adds the kind and message, and a missing or torn report
+        // never turns it into a death.
+        if status.code() == Some(POD_WORKER_TYPED_FAILURE_EXIT) {
+            return Err(match read_pod_worker_failure(journal_path, plan.pod_index) {
+                Some(failure) => {
+                    let message = format!(
+                        "pod {} worker failed ({:?}): {}",
+                        plan.pod_index, failure.kind, failure.message
+                    );
+                    match failure.kind {
+                        PodWorkerFailureKind::Io => PodRunnerError::Io(message),
+                        PodWorkerFailureKind::Refused | PodWorkerFailureKind::Invalid => {
+                            plan_err(message)
+                        }
+                    }
+                }
+                None => plan_err(format!(
+                    "pod {} worker exited with its typed failure status; its report is unreadable, every file is kept",
+                    plan.pod_index
+                )),
+            });
+        }
+        if !status.success() {
             return Ok(SupervisedPodOutcome::ProcessDied {
                 reason: format!("worker exited with {status}"),
             });
         }
-        let bytes = fs::read(record_path)
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", record_path.display())))?;
+        if !record_path
+            .try_exists()
+            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", record_path.display())))?
+        {
+            return Err(plan_err(format!(
+                "pod {} worker exited successfully without its record",
+                plan.pod_index
+            )));
+        }
+        let bytes = read_regular(record_path)?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|error| plan_err(format!("worker record invalid UTF-8: {error}")))?;
         validate_pod_record_json(text).map_err(plan_err)?;
@@ -6259,101 +7918,945 @@ pub fn supervise_plan_set_execution_with_options(
     launcher: &dyn PodWorkerLauncher,
     set_options: ReadPlanSetOptions,
 ) -> Result<PlanExecutionReceipt, PodRunnerError> {
-    let preflight = preflight_plan_set_execution(set_dir, execution, verification, seats)?;
-    let exec_dir = set_dir.join(format!("exec-{execution}"));
-    let records_dir = exec_dir.join("records");
-    let timing_dir = exec_dir.join("timing");
-    let journal_dir = set_dir.join(format!(".supervisor-exec-{execution}"));
-    fs::create_dir_all(&records_dir)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", records_dir.display())))?;
-    fs::create_dir_all(&timing_dir)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", timing_dir.display())))?;
-    if set_options.pilot_sample_denom > 0 {
-        let pilot_path_dir = exec_dir.join("pilot_path");
-        fs::create_dir_all(&pilot_path_dir).map_err(|error| {
-            PodRunnerError::Io(format!("{}: {error}", pilot_path_dir.display()))
-        })?;
+    supervise_plan_set_execution_with_window(
+        pool,
+        set_dir,
+        execution,
+        seats,
+        verification,
+        launcher,
+        set_options,
+        None,
+    )
+}
+
+/// Removes a dying worker's partial output, if present; any other failure is
+/// an error, never "absent".
+fn remove_partial(path: &Path) -> Result<(), PodRunnerError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(PodRunnerError::Io(format!("{}: {error}", path.display()))),
     }
-    fs::create_dir_all(&journal_dir)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", journal_dir.display())))?;
+}
+
+/// Schema of `exec-<e>/interruption.json`: an execution interrupted by a
+/// pod whose worker died after its last journaled game, while publishing.
+pub const READ_INTERRUPTION_SCHEMA_V1: &str = "mtg-kernel-cube-read-interruption/v1";
+
+/// PR4 round A2 finding 4: why an execution was interrupted after a pod had
+/// finished. The pod's record is the worker's own finished record, from its
+/// journal; no attempt is invented on a finished game. No free text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadInterruptionRecord {
+    pub schema: String,
+    pub namespace: String,
+    pub run: String,
+    pub set: String,
+    pub execution: u64,
+    /// `publication_failure`.
+    pub kind: String,
+    pub pod_index: u64,
+    /// The finished pod's games, all journaled.
+    pub pod_games: u64,
+}
+
+/// The path of an execution's interruption record.
+pub fn read_interruption_path(exec_dir: &Path) -> PathBuf {
+    exec_dir.join("interruption.json")
+}
+
+/// PR4 round A2 findings 4 and 12: a worker's published record is checked
+/// against the supervisor's own validated plan (identity, seeds, pins, pilot,
+/// caps, paired builds, and its games as a prefix of the plan's, all of them
+/// when complete), never only against the worker's report of it.
+fn check_read_record_against_plan(
+    record_bytes: &[u8],
+    plan: &ReadPlanV1,
+) -> Result<(), PodRunnerError> {
+    let record: Value = crate::cube_training_driver_v1::strict_from_slice(record_bytes)
+        .map_err(|error| plan_err(format!("pod {} record: {error}", plan.pod_index)))?;
+    let fail = |what: &str| {
+        plan_err(format!(
+            "pod {} record differs from the supervisor's plan in {what}",
+            plan.pod_index
+        ))
+    };
+    fn value<T: Serialize>(field: &T, pod: u64) -> Result<Value, PodRunnerError> {
+        serde_json::to_value(field).map_err(|error| plan_err(format!("pod {pod}: {error}")))
+    }
+    let pod = plan.pod_index;
+    let expected = [
+        ("use", value(&plan.pod_use, pod)?),
+        ("namespace", Value::from(plan.namespace.clone())),
+        ("run", Value::from(plan.run.clone())),
+        ("pod_index", Value::from(plan.pod_index)),
+        ("seeds", value(&plan.seeds, pod)?),
+        ("pins", value(&plan.pins, pod)?),
+        ("pilot", value(&plan.pilot, pod)?),
+        ("caps", value(&plan.caps, pod)?),
+        ("paired_builds", value(&plan.paired_builds, pod)?),
+    ];
+    for (key, want) in &expected {
+        if record.get(*key) != Some(want) {
+            return Err(fail(key));
+        }
+    }
+    let games = record["games"]
+        .as_array()
+        .ok_or_else(|| fail("its games"))?;
+    if games.len() > plan.games.len()
+        || (record["status"] == "complete" && games.len() != plan.games.len())
+    {
+        return Err(fail("its game count"));
+    }
+    for (game, planned) in games.iter().zip(&plan.games) {
+        let planned = value(planned, pod)?;
+        for key in [
+            "game",
+            "group",
+            "role",
+            "pairing",
+            "decks",
+            "chairs",
+            "game_seed",
+            "episode",
+        ] {
+            if game.get(key) != planned.get(key) {
+                return Err(fail(&format!("game {}'s {key}", planned["game"])));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// PR4 round A3 item 2: a pod recovered from its journal, checked in memory as
+/// it will be published: its record against the supervisor's plan (the normal
+/// plan comparison every published record gets) and, when sampling is on, its
+/// pilot-path sidecar against that record.
+fn check_recovered_read_pod(
+    plan: &ReadPlanV1,
+    set_options: ReadPlanSetOptions,
+    recovered: &FinalizedStoppedPod,
+) -> Result<(), PodRunnerError> {
+    let record_text = to_canonical_pretty_json(&recovered.record)?;
+    check_read_record_against_plan(record_text.as_bytes(), plan)?;
+    let denom = set_options.pilot_sample_denom;
+    if denom > 0 {
+        let sample = recovered.pilot_sample.as_ref().ok_or_else(|| {
+            plan_err(format!(
+                "recovered pod {} has no pilot-path sample",
+                plan.pod_index
+            ))
+        })?;
+        let sidecar = read_pilot_path_sidecar_text(plan, denom, sample)?;
+        validate_read_pod_pair_bytes(
+            plan.pod_index,
+            record_text.as_bytes(),
+            sidecar.as_bytes(),
+            denom,
+        )?;
+    }
+    Ok(())
+}
+
+/// [`supervise_plan_set_execution_with_options`] with an M5 read's Full-mode
+/// A2.5 window ([`decide_read_window`]). A pod whose worker completed must
+/// have published its record (checked against the supervisor's plan) and,
+/// when sampling is on, its sidecar as a pair. A worker's typed failure is
+/// returned as that error, with every file kept (PR4 round A2 finding 4). A
+/// pod whose worker died is finalized from its journal (M5 ruling 5), and the
+/// recovery is planned before any partial output is removed: the stopped
+/// record and the sidecar of its finalized prefix are written as a pair, or,
+/// when the journal shows the pod finished, its own finished record and an
+/// `interruption.json` naming the publication failure. Either way the
+/// execution ends `"interrupted"`. The journal folder is removed only after
+/// the receipt is published.
+#[allow(clippy::too_many_arguments)]
+pub fn supervise_plan_set_execution_with_window(
+    pool: &CubePool,
+    set_dir: &Path,
+    execution: u64,
+    seats: &dyn SeatFactory,
+    verification: &RuntimeVerification,
+    launcher: &dyn PodWorkerLauncher,
+    set_options: ReadPlanSetOptions,
+    window: Option<ReadWindow>,
+) -> Result<PlanExecutionReceipt, PodRunnerError> {
+    let preflight =
+        preflight_plan_set_execution(set_dir, execution, verification, seats, set_options)?;
+    check_window_plan(&preflight, window.as_ref())?;
+    let v3 = set_options.record_version.is_v3();
+    let exec_dir = set_dir.join(format!("exec-{execution}"));
+    let journal_dir = set_dir.join(format!(".supervisor-exec-{execution}"));
+    create_exec_dirs(set_dir, &exec_dir, set_options)?;
+    if v3 {
+        // PR4 round A2 finding 9: the journal folder's entry is durable too.
+        crate::cube_training_driver_v1::create_directory_durably(set_dir, &journal_dir)
+            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", journal_dir.display())))?;
+    } else {
+        fs::create_dir_all(&journal_dir)
+            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", journal_dir.display())))?;
+    }
 
     let mut records = Vec::with_capacity(preflight.plans.len());
     let mut ended = PlanExecutionEnded::Complete;
+    let denom = set_options.pilot_sample_denom;
 
     for (pod_entry, plan_path, plan) in &preflight.plans {
-        let record_path = records_dir.join(format!("pod-{}.json", pod_entry.pod_index));
-        let timing_path = timing_dir.join(format!("pod-{}.jsonl", pod_entry.pod_index));
+        let record_path = exec_dir
+            .join("records")
+            .join(format!("pod-{}.json", pod_entry.pod_index));
+        let timing_path = exec_dir
+            .join("timing")
+            .join(format!("pod-{}.jsonl", pod_entry.pod_index));
         let journal_path = journal_dir.join(format!("pod-{}.journal.jsonl", pod_entry.pod_index));
 
-        match launcher.run_pod(
+        // A typed worker failure returns here, every file kept.
+        let outcome = launcher.run_pod(
             plan,
             plan_path,
             &record_path,
             &timing_path,
             &journal_path,
             execution,
-        )? {
+        )?;
+        match outcome {
+            SupervisedPodOutcome::Complete(entry)
+            | SupervisedPodOutcome::WatchdogStopped(entry)
+                if denom > 0 =>
+            {
+                let bytes = read_regular(&record_path)?;
+                if sha256_hex(&bytes) != entry.sha256 || entry.pod_index != pod_entry.pod_index {
+                    return Err(plan_err(format!(
+                        "pod {} record differs from its worker's report",
+                        pod_entry.pod_index
+                    )));
+                }
+                check_read_record_against_plan(&bytes, plan)?;
+                validate_read_pod_pair(&exec_dir, entry.pod_index, &bytes, denom)?;
+                let stopped = entry.status == PodStatus::Stopped;
+                if !v3 {
+                    let _ = fs::remove_file(&journal_path);
+                }
+                records.push(entry);
+                if stopped {
+                    ended = PlanExecutionEnded::WatchdogStop;
+                    break;
+                }
+            }
             SupervisedPodOutcome::Complete(entry) => {
-                let _ = fs::remove_file(&journal_path);
+                if !v3 {
+                    let _ = fs::remove_file(&journal_path);
+                }
                 records.push(entry);
             }
             SupervisedPodOutcome::WatchdogStopped(entry) => {
-                let _ = fs::remove_file(&journal_path);
+                if !v3 {
+                    let _ = fs::remove_file(&journal_path);
+                }
                 records.push(entry);
                 ended = PlanExecutionEnded::WatchdogStop;
                 break;
             }
             SupervisedPodOutcome::ProcessDied { .. } => {
-                // Remove any partial unfinalized files the dying worker left.
-                if record_path.exists() {
-                    let _ = fs::remove_file(&record_path);
-                }
-                if timing_path.exists() {
-                    let _ = fs::remove_file(&timing_path);
-                }
-                let stale_pilot_path = exec_dir
-                    .join("pilot_path")
-                    .join(format!("pod-{:06}.json", pod_entry.pod_index));
-                if stale_pilot_path.exists() {
-                    let _ = fs::remove_file(&stale_pilot_path);
-                }
+                // Validate before removing anything: the recovery is planned
+                // from the journal first, so a damaged journal keeps every file.
                 let fallback_header = prepare_read_plan_decks(pool, plan, seats)
                     .ok()
                     .map(|(header, _)| header);
-                let (stopped_record, timings) = finalize_stopped_record_from_journal_with_version(
+                let recovered = finalize_stopped_pod_from_journal(
                     plan,
                     &journal_path,
                     fallback_header,
-                    set_options.record_version,
+                    set_options,
+                    execution,
                 )?;
-                let record_text = to_canonical_pretty_json(&stopped_record)?;
-                let record_sha = sha256_hex(record_text.as_bytes());
-                write_new_bytes(&record_path, record_text.as_bytes())?;
-                write_timing_jsonl(&timing_path, &timings)?;
-                records.push(ExecutionRecordEntry {
-                    pod_index: pod_entry.pod_index,
-                    sha256: record_sha,
-                    status: PodStatus::Stopped,
-                });
+                // PR4 round A3 item 2: the reconstructed record against the
+                // supervisor's own plan, and its pair, in memory, before any
+                // evidence is removed; a journal of other games keeps every file.
+                check_recovered_read_pod(plan, set_options, &recovered)?;
+                // Then the dying worker's partial unfinalized files go.
+                remove_partial(&record_path)?;
+                remove_partial(&timing_path)?;
+                remove_partial(&read_pilot_path_path(&exec_dir, pod_entry.pod_index))?;
+                remove_partial(&read_diagnostics_path(&exec_dir, pod_entry.pod_index))?;
+                let entry = write_read_pod_outputs(
+                    &exec_dir,
+                    plan,
+                    set_options,
+                    ReadPodOutputs {
+                        record: &recovered.record,
+                        timings: &recovered.timings,
+                        pilot_sample: recovered.pilot_sample.as_ref(),
+                        diagnostics: &recovered.diagnostics,
+                    },
+                )?;
+                if recovered.finished {
+                    let record = ReadInterruptionRecord {
+                        schema: READ_INTERRUPTION_SCHEMA_V1.to_owned(),
+                        namespace: preflight.manifest.namespace.clone(),
+                        run: preflight.manifest.run.clone(),
+                        set: preflight.manifest.set.clone(),
+                        execution,
+                        kind: "publication_failure".to_owned(),
+                        pod_index: pod_entry.pod_index,
+                        pod_games: recovered.record.games.len() as u64,
+                    };
+                    write_new_bytes(
+                        &read_interruption_path(&exec_dir),
+                        to_canonical_pretty_json(&record)?.as_bytes(),
+                    )?;
+                }
+                records.push(entry);
                 ended = PlanExecutionEnded::Interrupted;
                 break;
             }
         }
     }
 
-    let _ = fs::remove_dir_all(&journal_dir);
-
-    let receipt = PlanExecutionReceipt {
+    if !v3 {
+        let _ = fs::remove_dir_all(&journal_dir);
+    }
+    let receipt = finish_plan_set_execution(
+        &exec_dir,
+        &preflight,
         execution,
-        plan_set_sha256: preflight.manifest.plan_set_sha256.clone(),
-        binary: preflight.exec_entry.binary.clone(),
-        platform: preflight.exec_entry.platform.clone(),
-        ended,
         records,
-    };
-    let receipt_text = to_canonical_pretty_json(&receipt)?;
-    write_new_bytes(&exec_dir.join("execution.json"), receipt_text.as_bytes())?;
+        ended,
+        set_options,
+        window,
+    )?;
+    if v3 {
+        // PR4 round A2 finding 9: the journals stay until the receipt is
+        // published; they are then fully reflected in it.
+        fs::remove_dir_all(&journal_dir)
+            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", journal_dir.display())))?;
+        crate::cube_training_driver_v1::sync_directory(set_dir)
+            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", set_dir.display())))?;
+    }
     Ok(receipt)
+}
+
+/// The M5 acceptance of a plan-set execution (#1161's exact listings and M5
+/// ruling 5), on top of [`accept_plan_execution`]: `exec-<e>/` holds exactly
+/// its receipt, `records/`, `timing/`, `pilot_path/` when sampling is on, and
+/// optionally `diagnostics/` and `tripwire.json`. Every record has its timing
+/// and, when sampling is on, its validated sidecar; an orphan or misnamed file
+/// in any of these folders is refused, and a missing diagnostics sidecar is
+/// not. `tripwire.json` is typed, belongs to this execution, and appears
+/// exactly when the execution ended `"interrupted"` with every pod complete.
+pub fn accept_m5_plan_execution(
+    set_dir: &Path,
+    execution: u64,
+    set_options: ReadPlanSetOptions,
+) -> Result<PlanExecutionReceipt, PodRunnerError> {
+    let receipt = accept_plan_execution(set_dir, execution)?;
+    let exec_dir = set_dir.join(format!("exec-{execution}"));
+    let names = |dir: &Path| -> Result<BTreeMap<String, fs::FileType>, PodRunnerError> {
+        let mut names = BTreeMap::new();
+        for entry in read_dir_if_present(dir)? {
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| plan_err(format!("non-UTF-8 name in {}", dir.display())))?;
+            let kind = entry
+                .file_type()
+                .map_err(|error| PodRunnerError::Io(format!("{}: {error}", dir.display())))?;
+            names.insert(name, kind);
+        }
+        Ok(names)
+    };
+    let pods: Vec<u64> = receipt
+        .records
+        .iter()
+        .map(|entry| entry.pod_index)
+        .collect();
+    let denom = set_options.pilot_sample_denom;
+    for (name, kind) in names(&exec_dir)? {
+        let directory = match name.as_str() {
+            "records" | "timing" | "diagnostics" => true,
+            "pilot_path" if denom > 0 => true,
+            "execution.json" | "tripwire.json" | "interruption.json" => false,
+            // PR4 round A3 item 6: the shared publisher's known debris, its
+            // staging name for the receipt, beside the complete receipt that
+            // `accept_plan_execution` verified above (#1162's rule).
+            _ if crate::cube_training_driver_v1::published_stage_target(&name)
+                == Some("execution.json") =>
+            {
+                false
+            }
+            _ => {
+                return Err(plan_err(format!(
+                    "exec-{execution}: unexpected entry {name:?}"
+                )))
+            }
+        };
+        // PR4 round A4 item A (review item 5): by the entry's own type, a
+        // folder is a folder and every other entry a regular file (never a
+        // link or a FIFO).
+        if (directory && !kind.is_dir()) || (!directory && !kind.is_file()) {
+            return Err(plan_err(format!(
+                "exec-{execution}: {name:?} has the wrong file type"
+            )));
+        }
+    }
+    let exact = |dir: &str, want: BTreeSet<String>, optional: bool| -> Result<(), PodRunnerError> {
+        let have = names(&exec_dir.join(dir))?;
+        for (name, kind) in &have {
+            if !want.contains(name) || !kind.is_file() {
+                return Err(plan_err(format!(
+                    "exec-{execution}/{dir}: unexpected entry {name:?}"
+                )));
+            }
+        }
+        if !optional && have.len() != want.len() {
+            return Err(plan_err(format!(
+                "exec-{execution}/{dir}: missing entries for the receipt's pods"
+            )));
+        }
+        Ok(())
+    };
+    exact(
+        "timing",
+        pods.iter().map(|pod| format!("pod-{pod}.jsonl")).collect(),
+        false,
+    )?;
+    exact(
+        "diagnostics",
+        pods.iter()
+            .map(|pod| format!("pod-{pod:06}.jsonl"))
+            .collect(),
+        true,
+    )?;
+    if denom > 0 {
+        exact(
+            "pilot_path",
+            pods.iter()
+                .map(|pod| format!("pod-{pod:06}.json"))
+                .collect(),
+            false,
+        )?;
+        for entry in &receipt.records {
+            let path = exec_dir
+                .join("records")
+                .join(format!("pod-{}.json", entry.pod_index));
+            let bytes = read_regular(&path)?;
+            validate_read_pod_pair(&exec_dir, entry.pod_index, &bytes, denom)?;
+        }
+    }
+    // PR4 round A2 finding 7: an interrupted execution names exactly one
+    // cause, reconciled with its plans: a process death in its last pod (from
+    // that pod's stopped record), a tripwire firing, or a publication failure.
+    let manifest_text = read_regular_text(&set_dir.join("manifest.json"))?;
+    let manifest = parse_and_validate_manifest_json(&manifest_text)?;
+    let read_optional = |path: PathBuf| -> Result<Option<Vec<u8>>, PodRunnerError> {
+        read_regular_if_present(&path)
+    };
+    let tripwire = read_optional(read_tripwire_path(&exec_dir))?;
+    let interruption = read_optional(read_interruption_path(&exec_dir))?;
+    let last = match receipt.records.last() {
+        Some(entry) => {
+            let path = exec_dir
+                .join("records")
+                .join(format!("pod-{}.json", entry.pod_index));
+            let bytes = read_regular(&path)?;
+            let record: Value = crate::cube_training_driver_v1::strict_from_slice(&bytes)
+                .map_err(|error| plan_err(format!("{}: {error}", path.display())))?;
+            Some((entry.pod_index, record))
+        }
+        None => None,
+    };
+    let last_stop_kind = |record: &Value| {
+        (record["status"] == "stopped")
+            .then(|| {
+                record["stop"]["attempts"][0]["stop_kind"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .flatten()
+    };
+    let died = last
+        .as_ref()
+        .is_some_and(|(_, record)| last_stop_kind(record).as_deref() == Some("process_death"));
+    let refuse = |what: &str| plan_err(format!("exec-{execution}: {what}"));
+    match receipt.ended {
+        PlanExecutionEnded::Interrupted => match (died, tripwire, interruption) {
+            (true, None, None) => {}
+            (false, Some(bytes), None) => {
+                let record: ReadTripwireRecord =
+                    crate::cube_training_driver_v1::strict_from_slice(&bytes)
+                        .map_err(|error| plan_err(format!("tripwire.json: {error}")))?;
+                // The window is decided only after every planned game, so the
+                // receipt covers every planned pod, complete, and the firing
+                // names its place in the complete planned game sequence.
+                let sequence = planned_game_sequence(set_dir, &manifest)?;
+                let planned = sequence.len() as u64;
+                let pods_in_order: Vec<u64> = manifest
+                    .plans
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        ManifestEntry::Pod(pod) => Some(pod.pod_index),
+                        ManifestEntry::Unit(_) => None,
+                    })
+                    .collect();
+                let all_complete = receipt
+                    .records
+                    .iter()
+                    .all(|entry| entry.status == PodStatus::Complete);
+                let placed = usize::try_from(record.game)
+                    .ok()
+                    .and_then(|game| sequence.get(game))
+                    == Some(&(record.pod_index, record.pod_game));
+                if !all_complete
+                    || pods != pods_in_order
+                    || record.schema != READ_TRIPWIRE_SCHEMA_V1
+                    || record.namespace != manifest.namespace
+                    || record.run != manifest.run
+                    || record.set != manifest.set
+                    || record.execution != execution
+                    || record.planned_games != planned
+                    || record.observed_games != planned
+                    || !placed
+                    || to_canonical_pretty_json(&record)?.as_bytes() != bytes.as_slice()
+                {
+                    return Err(refuse(
+                        "tripwire.json does not belong to this execution's complete planned games",
+                    ));
+                }
+            }
+            (false, None, Some(bytes)) => {
+                let record: ReadInterruptionRecord =
+                    crate::cube_training_driver_v1::strict_from_slice(&bytes)
+                        .map_err(|error| plan_err(format!("interruption.json: {error}")))?;
+                let (last_pod, last_record) = last
+                    .as_ref()
+                    .ok_or_else(|| refuse("interruption.json names no published pod"))?;
+                let games = last_record["games"].as_array().map_or(0, Vec::len) as u64;
+                let planned_games = planned_pod_games(set_dir, &manifest, *last_pod)?;
+                let finished = (last_record["status"] == "complete" && games == planned_games)
+                    || (execution == 1
+                        && last_stop_kind(last_record).as_deref() == Some(WATCHDOG_STOP_KIND));
+                if !finished
+                    || record.schema != READ_INTERRUPTION_SCHEMA_V1
+                    || record.namespace != manifest.namespace
+                    || record.run != manifest.run
+                    || record.set != manifest.set
+                    || record.execution != execution
+                    || record.kind != "publication_failure"
+                    || record.pod_index != *last_pod
+                    || record.pod_games != games
+                    || to_canonical_pretty_json(&record)?.as_bytes() != bytes.as_slice()
+                {
+                    return Err(refuse(
+                        "interruption.json does not name this execution's finished last pod",
+                    ));
+                }
+            }
+            _ => {
+                return Err(refuse(
+                    "an interrupted execution names exactly one cause: a process death in its last pod, its tripwire firing, or a publication failure",
+                ))
+            }
+        },
+        PlanExecutionEnded::Complete | PlanExecutionEnded::WatchdogStop => {
+            if tripwire.is_some() || interruption.is_some() {
+                return Err(refuse(&format!(
+                    "it names an interruption although it ended {:?}",
+                    receipt.ended
+                )));
+            }
+        }
+    }
+    Ok(receipt)
+}
+
+/// PR4 round A3 item 1: the one classification of an execution of a dose-m5
+/// set. Launch (preflight), restart history and reporting all read executions
+/// through it, and `read_sets.py`'s `m5_execution_state` is its twin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum M5ExecutionState {
+    /// No `executions[e]` in the manifest and no attempt folder.
+    Absent,
+    /// `executions[e]` in the manifest and no attempt folder.
+    Declared,
+    /// An attempt folder, `exec-<e>/` or `.supervisor-exec-<e>/`, exists, even
+    /// an empty one, and no receipt is published (a publisher staging name
+    /// alone is no receipt).
+    Started,
+    /// A published, accepted receipt that ended `interrupted` by a process
+    /// death in its last pod or by a publication failure (`interruption.json`).
+    /// For a prep set: a published receipt that ended `interrupted`.
+    Interrupted,
+    /// A published, accepted receipt that ended `complete` with no watchdog
+    /// halt (for a prep set: its complete, accepted receipt).
+    Published,
+    /// A published, accepted receipt voided by watchdog halts: execution 0
+    /// ended `complete` with halts, or the rerun ended `watchdog_stop`.
+    VoidByWatchdog { expired_games: Vec<[u64; 2]> },
+    /// A published, accepted receipt that ended `interrupted` with its typed
+    /// `tripwire.json`.
+    VoidByTripwire,
+}
+
+/// The state of execution `execution` of the dose-m5 plan set in `set_dir`
+/// ([`M5ExecutionState`]). A published receipt is read under the one M5
+/// acceptance rule; one it refuses is an error, never a state.
+pub fn m5_execution_state(
+    set_dir: &Path,
+    execution: u64,
+) -> Result<M5ExecutionState, PodRunnerError> {
+    let manifest = read_set_manifest(set_dir)?;
+    m5_execution_state_of(set_dir, &manifest, execution)
+}
+
+fn m5_execution_state_of(
+    set_dir: &Path,
+    manifest: &SetManifest,
+    execution: u64,
+) -> Result<M5ExecutionState, PodRunnerError> {
+    use M5ExecutionState::{
+        Absent, Declared, Interrupted, Published, Started, VoidByTripwire, VoidByWatchdog,
+    };
+    if !execution_attempted(set_dir, execution)? {
+        let declared =
+            usize::try_from(execution).is_ok_and(|index| index < manifest.executions.len());
+        return Ok(if declared { Declared } else { Absent });
+    }
+    let exec_dir = set_dir.join(format!("exec-{execution}"));
+    if !exec_receipt_present(&exec_dir)? {
+        return Ok(Started);
+    }
+    let receipt = accept_m5_plan_execution(set_dir, execution, M5_READ_OPTIONS)?;
+    let expired_games = receipt_watchdogs(set_dir, &receipt)?;
+    Ok(match receipt.ended {
+        PlanExecutionEnded::Interrupted if entry_present(&read_tripwire_path(&exec_dir))? => {
+            VoidByTripwire
+        }
+        PlanExecutionEnded::Interrupted => Interrupted,
+        PlanExecutionEnded::WatchdogStop if execution == 0 => {
+            return Err(plan_err(
+                "only the rerun (execution 1) may end watchdog_stop",
+            ))
+        }
+        // PR4 round A4 item C: the rerun ends at its first expiry, so it holds
+        // exactly that one.
+        PlanExecutionEnded::WatchdogStop if expired_games.len() != 1 => {
+            return Err(plan_err(
+                "a watchdog rerun ends at its first expiry: it holds exactly one",
+            ))
+        }
+        PlanExecutionEnded::WatchdogStop => VoidByWatchdog { expired_games },
+        PlanExecutionEnded::Complete if expired_games.is_empty() => Published,
+        PlanExecutionEnded::Complete if execution == 0 => VoidByWatchdog { expired_games },
+        PlanExecutionEnded::Complete => {
+            return Err(plan_err(
+                "a rerun that meets a watchdog expiry stops at once",
+            ))
+        }
+    })
+}
+
+/// Why a dose-m5 read is void (PR4 round A3 item 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum M5VoidCause {
+    /// The execution started and never published its receipt.
+    Unpublished,
+    /// A process death or a publication failure interrupted it.
+    Interrupted,
+    /// Its Full-mode window fired (A6.7).
+    Tripwire,
+    /// The rerun expired on a game execution 0 expired on (A6.7 restart).
+    Hang,
+    /// The rerun expired on another game: a void infrastructure failure.
+    InfrastructureFailure,
+}
+
+/// A dose-m5 plan set's standing (PR4 round A2 finding 3, round A3 item 1),
+/// from [`M5ExecutionState`]: the rule launch, restart history and reporting
+/// apply, and `read_sets.py`'s `m5_read_status` is its twin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "standing", rename_all = "snake_case")]
+pub enum M5ReadStatus {
+    /// `execution` launches next: execution 0 before any attempt, or the rerun
+    /// after execution 0's watchdog halts `expired_games` voided it.
+    Pending {
+        execution: u64,
+        expired_games: Vec<[u64; 2]>,
+    },
+    /// The read stands on this execution.
+    Read { execution: u64 },
+    /// The read is void.
+    Void { execution: u64, cause: M5VoidCause },
+}
+
+/// The standing of the dose-m5 plan set in `set_dir`. Execution 0 never ends
+/// `watchdog_stop`; a started execution with no receipt, an interrupted one and
+/// a firing are void; a complete execution 0 with watchdog halts awaits its
+/// rerun while the rerun is absent or only declared, and the rerun stands only
+/// if it completes without one. Any attempt of an execution beyond what this
+/// allows (execution 1 beside a final execution 0, or any execution 2) is an
+/// error, as is a rerun entry that is not execution 0's.
+pub fn m5_read_status(set_dir: &Path) -> Result<M5ReadStatus, PodRunnerError> {
+    use M5ExecutionState as S;
+    let manifest = read_set_manifest(set_dir)?;
+    if manifest.kind != ManifestKind::Plans {
+        return Err(plan_err("a read standing needs a plan set"));
+    }
+    if let Some(beyond) = attempt_indices(set_dir, &manifest)?
+        .into_iter()
+        .find(|&execution| execution > 1)
+    {
+        return Err(plan_err(format!(
+            "dose-m5 execution {beyond} is forbidden (never e >= 2)"
+        )));
+    }
+    let first = m5_execution_state_of(set_dir, &manifest, 0)?;
+    let rerun = m5_execution_state_of(set_dir, &manifest, 1)?;
+    let alone = |status: M5ReadStatus| {
+        if rerun == S::Absent {
+            Ok(status)
+        } else {
+            Err(plan_err(
+                "execution 1 exists although no watchdog halt voided a complete execution 0",
+            ))
+        }
+    };
+    let void = |execution, cause| M5ReadStatus::Void { execution, cause };
+    match first {
+        S::Absent | S::Declared => alone(M5ReadStatus::Pending {
+            execution: 0,
+            expired_games: Vec::new(),
+        }),
+        S::Started => alone(void(0, M5VoidCause::Unpublished)),
+        S::Interrupted => alone(void(0, M5VoidCause::Interrupted)),
+        S::VoidByTripwire => alone(void(0, M5VoidCause::Tripwire)),
+        S::Published => alone(M5ReadStatus::Read { execution: 0 }),
+        S::VoidByWatchdog {
+            expired_games: expired0,
+        } => {
+            if rerun != S::Absent {
+                check_rerun_entry(&manifest, &expired0)?;
+            }
+            Ok(match rerun {
+                S::Absent | S::Declared => M5ReadStatus::Pending {
+                    execution: 1,
+                    expired_games: expired0,
+                },
+                S::Started => void(1, M5VoidCause::Unpublished),
+                S::Interrupted => void(1, M5VoidCause::Interrupted),
+                S::VoidByTripwire => void(1, M5VoidCause::Tripwire),
+                S::Published => M5ReadStatus::Read { execution: 1 },
+                S::VoidByWatchdog {
+                    expired_games: expired1,
+                } => void(
+                    1,
+                    if expired1.iter().any(|game| expired0.contains(game)) {
+                        M5VoidCause::Hang
+                    } else {
+                        M5VoidCause::InfrastructureFailure
+                    },
+                ),
+            })
+        }
+    }
+}
+
+/// The rerun's manifest entry: execution 0's binary and platform, listing
+/// execution 0's expired games.
+fn check_rerun_entry(manifest: &SetManifest, expired0: &[[u64; 2]]) -> Result<(), PodRunnerError> {
+    let [first, rerun] = manifest.executions.as_slice() else {
+        return Err(plan_err(
+            "execution 1 was attempted without its manifest entry",
+        ));
+    };
+    if rerun.binary != first.binary || rerun.platform != first.platform {
+        return Err(plan_err(
+            "the watchdog rerun uses another binary or platform",
+        ));
+    }
+    if rerun.expired_games != expired0 {
+        return Err(plan_err(
+            "the rerun's manifest entry does not list execution 0's expired games",
+        ));
+    }
+    Ok(())
+}
+
+/// The state of execution `execution` of the dose-m5 prep set in `set_dir`
+/// (PR4 round A3 item 1): absent, declared, started (an attempt folder, no
+/// receipt), interrupted (its receipt, in the platform-free M5 layout, ended
+/// `interrupted`) or published (its complete receipt, accepted whole).
+pub fn m5_prep_execution_state(
+    set_dir: &Path,
+    execution: u64,
+) -> Result<M5ExecutionState, PodRunnerError> {
+    let manifest = read_set_manifest(set_dir)?;
+    m5_prep_execution_state_of(set_dir, &manifest, execution)
+}
+
+fn m5_prep_execution_state_of(
+    set_dir: &Path,
+    manifest: &SetManifest,
+    execution: u64,
+) -> Result<M5ExecutionState, PodRunnerError> {
+    if manifest.kind != ManifestKind::Prep {
+        return Err(plan_err("a prep execution state needs a prep set"));
+    }
+    let entry = usize::try_from(execution)
+        .ok()
+        .and_then(|index| manifest.executions.get(index));
+    if !execution_attempted(set_dir, execution)? {
+        return Ok(if entry.is_some() {
+            M5ExecutionState::Declared
+        } else {
+            M5ExecutionState::Absent
+        });
+    }
+    let path = set_dir.join(format!("exec-{execution}/execution.json"));
+    if !exec_receipt_present(&set_dir.join(format!("exec-{execution}")))? {
+        return Ok(M5ExecutionState::Started);
+    }
+    let entry = entry.ok_or_else(|| {
+        plan_err(format!(
+            "prep exec-{execution} has a receipt but no manifest entry"
+        ))
+    })?;
+    let bytes = read_regular(&path)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| plan_err(format!("{}: {error}", path.display())))?;
+    let receipt = parse_and_validate_prep_execution_receipt_json(text)
+        .map_err(|error| plan_err(format!("{}: {error}", path.display())))?;
+    if receipt.execution != execution
+        || receipt.binary != entry.binary
+        || !receipt_platform_ok(&receipt.platform, &entry.platform, true)
+        || !receipt_layout_ok(text, true)?
+        || receipt.plan_set_sha256 != manifest.plan_set_sha256
+    {
+        return Err(plan_err(format!(
+            "prep exec-{execution}: its receipt disagrees with the manifest"
+        )));
+    }
+    match receipt.ended {
+        PrepExecutionEnded::Interrupted => Ok(M5ExecutionState::Interrupted),
+        PrepExecutionEnded::Complete => {
+            validate_one_prep_execution(set_dir, manifest, entry)?.ok_or_else(|| {
+                plan_err(format!(
+                    "prep exec-{execution}'s complete receipt is not accepted"
+                ))
+            })?;
+            Ok(M5ExecutionState::Published)
+        }
+    }
+}
+
+/// PR4 round A3 item 1: the restart history of the dose-m5 set in `set_dir`
+/// by the one classification, by name: `pending`, `complete`, `interrupted`
+/// or `infrastructure_failure` (`read_sets.py`'s `m5_history_status` gives the
+/// same names; the conformance suite compares them).
+pub fn m5_restart_history(set_dir: &Path) -> Result<&'static str, PodRunnerError> {
+    let manifest = read_set_manifest(set_dir)?;
+    Ok(match m5_history_status(set_dir, &manifest)? {
+        D8SetStatus::Pending => "pending",
+        D8SetStatus::Complete => "complete",
+        D8SetStatus::Interrupted => "interrupted",
+        D8SetStatus::InfrastructureFailure => "infrastructure_failure",
+    })
+}
+
+/// PR4 round A3 item 1: restart history of a dose-m5 set by the one
+/// classification. A plan set maps its standing: pending is pending, a read is
+/// complete, a rerun that expired on another game is an infrastructure failure,
+/// and every other void (unpublished, interrupted, a firing, a hang) is an
+/// interruption that a restart set replaces. A prep set is complete when an
+/// execution is published, pending while nothing started (and prep-panel,
+/// which is never replaced, stays pending), and interrupted otherwise.
+fn m5_history_status(
+    set_dir: &Path,
+    manifest: &SetManifest,
+) -> Result<D8SetStatus, PodRunnerError> {
+    if manifest.kind == ManifestKind::Prep {
+        // PR4 round A4 item C (review item 4): every attempt is classified, and
+        // a published one counts only once all of them reconcile
+        // (`accept_prep_execution`: one accepted execution, byte-identical
+        // marked outputs across every attempt).
+        let (mut started, mut published) = (false, false);
+        for execution in attempt_indices(set_dir, manifest)? {
+            match m5_prep_execution_state_of(set_dir, manifest, execution)? {
+                M5ExecutionState::Published => published = true,
+                M5ExecutionState::Absent | M5ExecutionState::Declared => {}
+                _ => started = true,
+            }
+        }
+        if published {
+            accept_prep_execution(set_dir)?;
+            return Ok(D8SetStatus::Complete);
+        }
+        return Ok(if started && !manifest.is_prep_panel() {
+            D8SetStatus::Interrupted
+        } else {
+            D8SetStatus::Pending
+        });
+    }
+    Ok(match m5_read_status(set_dir)? {
+        M5ReadStatus::Pending { .. } => D8SetStatus::Pending,
+        M5ReadStatus::Read { .. } => D8SetStatus::Complete,
+        M5ReadStatus::Void {
+            cause: M5VoidCause::InfrastructureFailure,
+            ..
+        } => D8SetStatus::InfrastructureFailure,
+        M5ReadStatus::Void { .. } => D8SetStatus::Interrupted,
+    })
+}
+
+/// The complete planned game sequence of a plan set: `(pod_index, game)` for
+/// every game of every planned pod, pods in manifest order, games in plan
+/// order. Every plan is read back against its manifest digest.
+fn planned_game_sequence(
+    set_dir: &Path,
+    manifest: &SetManifest,
+) -> Result<Vec<(u64, u32)>, PodRunnerError> {
+    let mut sequence = Vec::new();
+    for entry in &manifest.plans {
+        let ManifestEntry::Pod(pod) = entry else {
+            return Err(plan_err("plan manifest contains non-pod entry"));
+        };
+        let plan = read_listed_plan(set_dir, pod)?;
+        sequence.extend(plan.games.iter().map(|game| (pod.pod_index, game.game)));
+    }
+    Ok(sequence)
+}
+
+/// The planned game count of pod `pod_index` of a plan set.
+fn planned_pod_games(
+    set_dir: &Path,
+    manifest: &SetManifest,
+    pod_index: u64,
+) -> Result<u64, PodRunnerError> {
+    let pod = manifest
+        .plans
+        .iter()
+        .find_map(|entry| match entry {
+            ManifestEntry::Pod(pod) if pod.pod_index == pod_index => Some(pod),
+            _ => None,
+        })
+        .ok_or_else(|| plan_err(format!("pod {pod_index} is not in the manifest")))?;
+    Ok(read_listed_plan(set_dir, pod)?.games.len() as u64)
+}
+
+/// A manifest-listed plan, read and checked against its digest.
+fn read_listed_plan(set_dir: &Path, pod: &ManifestPodEntry) -> Result<ReadPlanV1, PodRunnerError> {
+    let path = set_dir.join(&pod.file);
+    let bytes = read_regular(&path)?;
+    if sha256_hex(&bytes) != pod.sha256 {
+        return Err(plan_err(format!("{} differs from its manifest", pod.file)));
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| plan_err(format!("{}: invalid UTF-8: {error}", pod.file)))?;
+    parse_and_validate_read_plan_json(text)
 }
 
 /// Validates a plan-set execution directory `exec-<execution>/` under all six
@@ -6365,8 +8868,7 @@ pub fn accept_plan_execution(
     if execution > 1 {
         return Err(plan_err("plan execution must be 0 or 1"));
     }
-    let manifest_text = fs::read_to_string(set_dir.join("manifest.json"))
-        .map_err(|error| PodRunnerError::Io(format!("manifest.json: {error}")))?;
+    let manifest_text = read_regular_text(&set_dir.join("manifest.json"))?;
     let manifest = parse_and_validate_manifest_json(&manifest_text)?;
     if manifest.kind != ManifestKind::Plans {
         return Err(plan_err(
@@ -6380,13 +8882,20 @@ pub fn accept_plan_execution(
 
     let exec_dir = set_dir.join(format!("exec-{execution}"));
     let receipt_path = exec_dir.join("execution.json");
-    let receipt_text = fs::read_to_string(&receipt_path)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", receipt_path.display())))?;
+    // PR4 round B4 (Neon advisory): the slot by its own metadata before any
+    // probe through it, also when called directly (read_sets.py's
+    // _plan_receipt).
+    if !exec_receipt_present(&exec_dir)? {
+        return Err(plan_err(format!("exec-{execution} has no execution.json")));
+    }
+    let receipt_text = read_regular_text(&receipt_path)?;
     let receipt = parse_and_validate_plan_execution_receipt_json(&receipt_text)?;
+    let m5 = m5_namespace(&manifest.namespace);
 
     if receipt.execution != exec_entry.execution
         || receipt.binary != exec_entry.binary
-        || receipt.platform != exec_entry.platform
+        || !receipt_platform_ok(&receipt.platform, &exec_entry.platform, m5)
+        || !receipt_layout_ok(&receipt_text, m5)?
         || receipt.plan_set_sha256 != manifest.plan_set_sha256
     {
         return Err(plan_err(format!(
@@ -6429,8 +8938,7 @@ pub fn accept_plan_execution(
         let file_name = format!("pod-{}.json", rec.pod_index);
         expected_files.insert(file_name.clone());
         let file_path = records_dir.join(&file_name);
-        let bytes = fs::read(&file_path)
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", file_path.display())))?;
+        let bytes = read_regular(&file_path)?;
         let digest = sha256_hex(&bytes);
         if digest != rec.sha256 {
             return Err(plan_err(format!(
@@ -6487,5 +8995,13 @@ pub fn accept_plan_execution(
     Ok(receipt)
 }
 
+#[cfg(test)]
+mod m5_a2_api_tests;
+#[cfg(test)]
+mod m5_a3_api_tests;
+#[cfg(test)]
+mod m5_a3_tests;
+#[cfg(test)]
+mod m5_tests;
 #[cfg(test)]
 mod tests;

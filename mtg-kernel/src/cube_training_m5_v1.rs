@@ -166,6 +166,41 @@ m5_entry!(ResumeEntry {
     last_published_update: u64,
     resume_batch: u64,
 });
+// PR4 (M5 rulings, 2026-12-08 02:11Z item 3): D12 run `v<n>` and its Full-mode
+// binding, before the ring's execution 0. Round A2 finding 1 (ruling 2): it
+// binds the seven-field pin and config digest of the pilot that plays it.
+m5_entry!(CalibrationEntry {
+    run: String,
+    tripwire: TripwireMode,
+    pilot: PilotPin,
+    config_sha256: String,
+});
+// PR4 (item 5): a dose-m5 read set's binding, before its execution 0 (D0.3b
+// entry 6's analogue): the set, its plan_set_sha256, units, reservation,
+// predecessor, retired ranges, panel digest and Full-mode binding. Round A2
+// finding 1 (ruling 2): and the seven-field pin and config digest of the
+// pilot that plays the read.
+m5_entry!(ReadSetEntry {
+    namespace: String,
+    run: String,
+    set: String,
+    plan_set_sha256: String,
+    units: [u64; 2],
+    reserved: [u64; 2],
+    replaces: Option<String>,
+    retired: Vec<[u64; 2]>,
+    panel_sha256: Option<String>,
+    tripwire: TripwireMode,
+    pilot: PilotPin,
+    config_sha256: String,
+});
+// PR4 part B (lead addendum, 2026-12-08 04:38Z item 1), with round A2 finding
+// 6: Gate 4's frozen panel of `dose-m5/v<n>`, pinned once when its prep-panel
+// completes, before `b<n>` trains.
+m5_entry!(PanelEntry {
+    run: String,
+    panel_sha256: String,
+});
 
 /// Decodes `entry` with its kind's `deny_unknown_fields` schema and renders only
 /// those known fields as canonical compact JSON (sorted keys).
@@ -218,8 +253,87 @@ fn canonical_m5_entry(kind: &str, entry: &Value) -> Result<String, TrainingDrive
         "restart" => render::<RestartEntry>(entry),
         "training_run" => render::<TrainingRunEntry>(entry),
         "resume" => render::<ResumeEntry>(entry),
+        "m5_calibration" => render_checked::<CalibrationEntry>(entry, |binding| {
+            check_digest(
+                &binding.config_sha256,
+                "an m5_calibration entry's config_sha256",
+            )
+        }),
+        "m5_read_set" => render_checked::<ReadSetEntry>(entry, |binding| {
+            check_digest(
+                &binding.config_sha256,
+                "an m5_read_set entry's config_sha256",
+            )
+        }),
+        "m5_panel" => render_checked::<PanelEntry>(entry, |panel| {
+            if m5_lineage_run(&panel.run).is_none() {
+                return Err(invalid("an m5_panel entry names a dose-m5 run v<n>"));
+            }
+            check_digest(&panel.panel_sha256, "an m5_panel entry's panel_sha256")
+        }),
         _ => Err(invalid(format!("unknown M5 manifest entry kind {kind}"))),
     }
+}
+
+/// A 64-digit lowercase hex digest field.
+fn check_digest(digest: &str, what: &str) -> Result<(), TrainingDriverError> {
+    if is_sha256_hex(digest) {
+        Ok(())
+    } else {
+        Err(invalid(format!("{what} is not a sha256 digest")))
+    }
+}
+
+/// Lineage `n` of a dose-m5 or calibration run `v<n>`, n >= 1.
+pub fn m5_lineage_run(run: &str) -> Option<u64> {
+    let digits = run.strip_prefix('v')?;
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|&n: &u64| n >= 1)
+}
+
+/// The panel digest Gate 4 pinned for `dose-m5/<run>` (its one `m5_panel`
+/// entry), if any.
+pub fn m5_panel_digest(entries: &[Value], run: &str) -> Option<String> {
+    entries
+        .iter()
+        .find(|entry| entry["kind"] == "m5_panel" && entry["run"] == run)
+        .and_then(|entry| entry["panel_sha256"].as_str())
+        .map(str::to_owned)
+}
+
+/// The 04:38Z addendum item 1 and round A2 finding 6: a dose-m5 run's panel is
+/// pinned once, by one `m5_panel` entry, and every `m5_read_set` entry of that
+/// run that carries a panel digest comes after that entry and carries exactly
+/// its digest.
+fn check_m5_panels(entries: &[Value]) -> Result<(), TrainingDriverError> {
+    let mut panels: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for entry in entries {
+        let run = entry["run"].as_str().unwrap_or_default();
+        match entry["kind"].as_str() {
+            Some("m5_panel") => {
+                let digest = entry["panel_sha256"].as_str().unwrap_or_default();
+                if panels.insert(run.to_owned(), digest.to_owned()).is_some() {
+                    return Err(invalid(format!(
+                        "dose-m5/{run}'s panel is pinned twice; one m5_panel entry pins it once"
+                    )));
+                }
+            }
+            Some("m5_read_set") => {
+                if let Some(digest) = entry["panel_sha256"].as_str() {
+                    if panels.get(run).map(String::as_str) != Some(digest) {
+                        return Err(invalid(format!(
+                            "m5_read_set entry {} carries a panel digest that no earlier m5_panel entry of dose-m5/{run} pins",
+                            entry["seq"]
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Ruling 3, refinement 3: an M5 manifest's pinned bytes are host-free by
@@ -270,6 +384,7 @@ pub fn verify_m5_manifest_bytes(bytes: &[u8]) -> Result<Vec<Value>, TrainingDriv
             "an M5 manifest holds only canonical entries, with no prose",
         ));
     }
+    check_m5_panels(&entries)?;
     Ok(entries)
 }
 
@@ -753,6 +868,61 @@ impl M5Sizing {
                 read_candidates: vec![self.k2_updates],
             },
         }
+    }
+
+    /// Rulings 4 and 6: the lineage's dose ordinal map, a pure function of its
+    /// pinned Q8 record. Ordinals are zero-based within the lineage's
+    /// `dose-m5/v<n>`, in B1, K1, K2 order and by checkpoint within each phase,
+    /// each endpoint once, labelled `b1-<u>`, `k1-<u>` and `k2-<u>`. Seeds never
+    /// depend on an ordinal.
+    pub fn dose_ordinals(&self) -> Vec<DoseMark> {
+        [M5Phase::B1, M5Phase::K1, M5Phase::K2]
+            .into_iter()
+            .flat_map(|phase| {
+                self.marks(phase)
+                    .dose_reads
+                    .into_iter()
+                    .map(move |update| (phase, update))
+            })
+            .enumerate()
+            .map(|(ordinal, (phase, update))| DoseMark {
+                ordinal: ordinal as u64,
+                phase,
+                update,
+            })
+            .collect()
+    }
+
+    /// Ruling 6 and D11.5 item 2: the B1 referral is reported on B1's last
+    /// ordinal, the read of checkpoint `U_B1`.
+    pub fn b1_referral_ordinal(&self) -> u64 {
+        self.dose_ordinals()
+            .iter()
+            .filter(|mark| mark.phase == M5Phase::B1)
+            .map(|mark| mark.ordinal)
+            .max()
+            .expect("B1 always has its endpoint mark")
+    }
+}
+
+/// One dose mark of a lineage (rulings 4 and 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DoseMark {
+    pub ordinal: u64,
+    pub phase: M5Phase,
+    /// The phase's checkpoint (its update count) the mark reads.
+    pub update: u64,
+}
+
+impl DoseMark {
+    /// The read plan's mark label: `b1-<u>`, `k1-<u>` or `k2-<u>`.
+    pub fn label(&self) -> String {
+        let phase = match self.phase {
+            M5Phase::B1 => "b1",
+            M5Phase::K1 => "k1",
+            M5Phase::K2 => "k2",
+        };
+        format!("{phase}-{}", self.update)
     }
 }
 

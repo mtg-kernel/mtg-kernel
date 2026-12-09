@@ -33,7 +33,6 @@ use crate::state::SplitMix64;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -499,7 +498,9 @@ pub fn load_real_checkpoint_v1(
     table: &CubeTableV1,
     threads: usize,
 ) -> Result<(CheckpointHeader, LearnedCheckpointSeats), String> {
-    let raw_bytes = fs::read(path)
+    // PR4 round B3 (Neon finding 2): by its own metadata first; a link, a
+    // folder or a FIFO is refused before any open.
+    let raw_bytes = crate::cube_training_driver_v1::read_regular_file_v1(path)
         .map_err(|err| format!("failed to read checkpoint {}: {err}", path.display()))?;
     let raw_text = std::str::from_utf8(&raw_bytes)
         .map_err(|err| format!("checkpoint {} is not valid UTF-8: {err}", path.display()))?;

@@ -91,6 +91,7 @@ unchanged. Name the root so that it does not start with `box` (the first plan's 
 the two plans' roots, scratch roots and byte caps apart (each guard counts its own root only).
 
     w5box.py layout [--cores-per-box 2] [--offbox-cores-per-domain 2] [--out LAYOUT.json]
+    w5box.py layout --grant 2-13,18-29 [--out LAYOUT.json]      one box of exactly those CPUs (whole cores)
     w5box.py host-class
     w5box.py run --plan PLAN.json --chain CHAIN [--qualification LABEL --max-wall-seconds S]
     w5box.py pause|resume|kill|refill --plan PLAN.json --chain CHAIN [--payload JSON]
@@ -337,6 +338,16 @@ def parse_cpu_list(text: str) -> list[int]:
     return sorted(set(cpus))
 
 
+def parse_grant(text: str) -> list[int]:
+    """A `--grant` CPU list: comma-separated CPUs and ascending ranges of non-negative integers, nothing else."""
+    require(re.fullmatch(r"\d+(-\d+)?(,\d+(-\d+)?)*", text.strip()) is not None, f"Bad CPU list {text!r}")
+    for part in text.strip().split(","):
+        if "-" in part:
+            lo, hi = part.split("-")
+            require(int(lo) <= int(hi), f"Bad CPU range {part!r}")
+    return parse_cpu_list(text)
+
+
 def format_cpu_list(cpus) -> str:
     cpus = sorted(set(cpus))
     runs, start = [], None
@@ -406,10 +417,54 @@ def compute_layout(topology: dict, cores_per_box: int, offbox_cores_per_domain: 
             "boxes": slots, "offbox_cpus": sorted(offbox), "positions_sha256": sha256_bytes(canonical(positions))}
 
 
+def compute_grant_layout(topology: dict, grant: list[int]) -> dict:
+    """One box of exactly the CPUs in `grant` (an explicit CPU set, which may cross L3 domains): every physical
+    core it touches must lie wholly inside it (SMT-complete), and all its cores have the same number of threads.
+    Every other online CPU is off the box. The layout names the grant (`grant`, canonical CPU list) so that
+    `detect_plan_layout` rebuilds it from the live topology."""
+    grant = sorted(set(grant))
+    require(grant, "The grant names no CPU")
+    online = set(topology["online"])
+    missing = [cpu for cpu in grant if cpu not in online]
+    require(not missing, f"The grant names CPUs that are not online: {format_cpu_list(missing)}")
+    chosen, split = [], []
+    for domain in topology["domains"]:
+        for core in domain:
+            inside = [cpu for cpu in core if cpu in grant]
+            if inside and len(inside) != len(core):
+                split.append(core)
+            elif inside:
+                chosen.append(list(core))
+    require(not split, "The grant splits physical cores (it must hold every SMT sibling of each core it names): "
+            + "; ".join(format_cpu_list(core) for core in split))
+    threads = {len(core) for core in chosen}
+    require(len(threads) == 1, "The grant would mix SMT and non-SMT cores")
+    cpus = sorted(cpu for core in chosen for cpu in core)
+    require(cpus == grant, "The grant does not match whole cores of this host")
+    offbox = sorted(online - set(grant))
+    slot = {"cores": chosen, "cpus": cpus, "slot": 0}
+    positions = {"boxes": [cpus], "offbox": offbox}
+    return {"schema": LAYOUT_SCHEMA, "cores_per_box": len(chosen), "offbox_cores_per_domain": None,
+            "threads_per_core": threads.pop(), "boxes": [slot], "offbox_cpus": offbox,
+            "positions_sha256": sha256_bytes(canonical(positions)), "grant": format_cpu_list(grant)}
+
+
+def layout_identity(layout: dict) -> dict:
+    """The fields a plan's layout and the detected one must share: LAYOUT_KEYS, and `grant` when the layout has
+    one (a layout without it is compared exactly as before)."""
+    identity = {k: layout.get(k) for k in LAYOUT_KEYS}
+    if layout.get("grant") is not None:
+        identity["grant"] = layout["grant"]
+    return identity
+
+
 def detect_plan_layout(frozen: dict, topo: dict | None = None) -> dict:
-    """Recomputes the host layout against `frozen`; hybrid topologies filter to `frozen['threads_per_core']`."""
+    """Recomputes the host layout against `frozen`; hybrid topologies filter to `frozen['threads_per_core']`. A
+    grant layout (`frozen['grant']`) is rebuilt from its CPU list (compute_grant_layout)."""
     if topo is None:
         topo = read_topology()
+    if frozen.get("grant") is not None:
+        return compute_grant_layout(topo, parse_cpu_list(frozen["grant"]))
     mixed = len({len(core) for domain in topo["domains"] for core in domain}) > 1
     return compute_layout(topo, frozen["cores_per_box"], frozen["offbox_cores_per_domain"],
                           len(frozen["boxes"]), frozen.get("threads_per_core") if mixed else None)
@@ -787,7 +842,7 @@ def check_pins(plan: dict, chain: str, spec: dict, layout: dict, detected_class:
     require(detected_class == plan["host_class"],
             f"Host class {detected_class} differs from the plan's {plan['host_class']}")
     frozen = plan["layout"]
-    require({k: frozen.get(k) for k in LAYOUT_KEYS} == {k: layout[k] for k in LAYOUT_KEYS},
+    require(layout_identity(frozen) == layout_identity(layout),
             "The plan's box layout differs from the layout detected on this host")
     require(0 <= spec["box_slot"] < len(layout["boxes"]), "Chain box slot is not in the layout")
     slots = plan_box_slots(plan)
@@ -1636,10 +1691,12 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("layout")
-    p.add_argument("--cores-per-box", type=int, default=2)
-    p.add_argument("--offbox-cores-per-domain", type=int, default=2)
+    p.add_argument("--cores-per-box", type=int, default=None, help="default 2")
+    p.add_argument("--offbox-cores-per-domain", type=int, default=None, help="default 2")
     p.add_argument("--boxes", type=int, default=None)
     p.add_argument("--threads-per-core", type=int, default=None)
+    p.add_argument("--grant", default=None, metavar="CPUS",
+                   help="one box of exactly these CPUs (a CPU list such as 2-13,18-29; whole cores, any L3 domains)")
     p.add_argument("--out", type=Path, default=None)
     sub.add_parser("host-class")
     p = sub.add_parser("run")
@@ -1670,8 +1727,16 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "layout":
-            layout = compute_layout(read_topology(), args.cores_per_box, args.offbox_cores_per_domain, args.boxes,
-                                    args.threads_per_core)
+            if args.grant is not None:
+                require(all(v is None for v in (args.cores_per_box, args.offbox_cores_per_domain, args.boxes,
+                                                args.threads_per_core)),
+                        "--grant takes no other box shape option")
+                layout = compute_grant_layout(read_topology(), parse_grant(args.grant))
+            else:
+                layout = compute_layout(read_topology(),
+                                        2 if args.cores_per_box is None else args.cores_per_box,
+                                        2 if args.offbox_cores_per_domain is None else args.offbox_cores_per_domain,
+                                        args.boxes, args.threads_per_core)
             text = json.dumps(dict(layout, host_class=host_class()), indent=2) + "\n"
             if args.out:
                 args.out.write_text(text, encoding="utf-8", newline="\n")
@@ -1688,7 +1753,7 @@ def main(argv=None) -> int:
             chain_spec(plan, args.chain)
             frozen = plan["layout"]
             layout = detect_plan_layout(frozen)
-            require({k: frozen.get(k) for k in LAYOUT_KEYS} == {k: layout[k] for k in LAYOUT_KEYS},
+            require(layout_identity(frozen) == layout_identity(layout),
                     "The plan's box layout differs from the layout detected on this host")
             print(json.dumps(recover_chain(plan, plan_sha, args.chain, layout, host_class())))
             return 0
@@ -1698,7 +1763,7 @@ def main(argv=None) -> int:
             frozen = plan["layout"]
             layout = detect_plan_layout(frozen)
             require(host_class() == plan["host_class"], "Host class differs from the plan's")
-            require({k: frozen.get(k) for k in LAYOUT_KEYS} == {k: layout[k] for k in LAYOUT_KEYS},
+            require(layout_identity(frozen) == layout_identity(layout),
                     "The plan's box layout differs from the layout detected on this host")
             require(0 <= args.slot < len(layout["boxes"]), "Box slot is not in the layout")
             slots = plan_box_slots(plan)

@@ -48,6 +48,7 @@ use mtg_kernel::cube_read_plan_v1::{
 };
 #[path = "cube_pod_runner/worker.rs"]
 mod worker;
+use mtg_kernel::cube_training_driver_v1::read_regular_file_v1;
 use mtg_kernel::cube_worker_liveness_v1::LIVENESS;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -181,8 +182,11 @@ fn parse_older(text: &str) -> Fallible<[usize; 2]> {
     Ok([a, b])
 }
 
-fn read_bytes(path: &str) -> Fallible<Vec<u8>> {
-    std::fs::read(path).map_err(|error| format!("{path}: {error}"))
+/// PR4 round B4: every input through the library's one read path (a regular
+/// file by its own metadata before any open).
+fn read_bytes(path: impl AsRef<Path>) -> Fallible<Vec<u8>> {
+    let path = path.as_ref();
+    read_regular_file_v1(path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 fn utf8(path: &str, bytes: &[u8]) -> Fallible<String> {
@@ -306,8 +310,7 @@ fn load_verification(args: &Args, loaded: &LoadedPool) -> Fallible<RuntimeVerifi
         .get("--prep-set")
         .or_else(|| args.get("--plan-set"))
         .ok_or("missing read set")?;
-    let manifest =
-        std::fs::read(Path::new(dir).join("manifest.json")).map_err(|e| e.to_string())?;
+    let manifest = read_bytes(Path::new(dir).join("manifest.json"))?;
     #[derive(serde::Deserialize)]
     struct Namespace {
         namespace: String,
@@ -366,6 +369,8 @@ fn load_verification(args: &Args, loaded: &LoadedPool) -> Fallible<RuntimeVerifi
         declaration_bytes,
         pinned_panel_sha256: args.get("--panel-pin").map(str::to_owned),
         shakedown_manifest,
+        // The pod runner is the D8/uniform reader; it never runs M5 reads.
+        m5_binding: None,
     })
 }
 
@@ -380,8 +385,7 @@ fn run_worker_plan(args: &Args, loaded: &LoadedPool) -> Fallible<()> {
     let workers = args.number("--workers")?.unwrap_or(1).max(1) as usize;
     let host = args.get("--host").unwrap_or("local");
 
-    let plan_text =
-        std::fs::read_to_string(plan_path).map_err(|error| format!("{plan_path}: {error}"))?;
+    let plan_text = utf8(plan_path, &read_bytes(plan_path)?)?;
     let plan = parse_and_validate_read_plan_json(&plan_text).map_err(|e| e.to_string())?;
     check_d8_pool(&plan.namespace, args)?;
     if args.get("--ordered-pool").is_some()
@@ -419,6 +423,15 @@ fn run_worker_plan(args: &Args, loaded: &LoadedPool) -> Fallible<()> {
     )
     .map_err(|e| e.to_string())?;
 
+    // #1161 v3 rules: the reduced ends' full text goes to the optional,
+    // unhashed diagnostics sidecar first; a failure keeps the pod's outcome.
+    if let Some(exec_dir) = out_path.parent().and_then(Path::parent) {
+        let _ = mtg_kernel::cube_read_plan_v1::write_read_diagnostics(
+            exec_dir,
+            plan.pod_index,
+            &output.diagnostics,
+        );
+    }
     let record_text = to_canonical_pretty_json(&output.record).map_err(|e| e.to_string())?;
     let mut rec_file =
         File::create_new(&out_path).map_err(|e| format!("{}: {e}", out_path.display()))?;

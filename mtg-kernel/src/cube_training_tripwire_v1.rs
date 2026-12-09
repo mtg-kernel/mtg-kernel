@@ -11,7 +11,6 @@ use crate::cube_read_plan_v1::sha256_hex;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 const MIN_GAMES: u64 = 5;
@@ -86,7 +85,9 @@ struct CensusManifest {
 }
 
 fn pinned_bytes(path: &Path, pin: &str, artifact: &str) -> Result<Vec<u8>, TrainingDriverError> {
-    let bytes = fs::read(path)?;
+    // PR4 round B3 (Neon finding 1): by its own metadata first; a link, a
+    // folder or a FIFO is refused before any open.
+    let bytes = super::read_regular_file_v1(path)?;
     if sha256_hex(&bytes) != pin {
         return Err(invalid(format!(
             "census-b {artifact} digest differs from its pin"
@@ -566,6 +567,183 @@ impl TripwireTracker {
     }
 }
 
+/// An M5 read's Full-mode A2.5 window (D0.17 "Reads, each with its own pinned
+/// mode"; M5 rulings, 2026-12-08 02:11Z item 4). A read is one window of its
+/// planned games in logical order, decided after the execution's games end,
+/// with the training update's own tracker: a count rule fires at the game
+/// where its count is met, and a rate rule only when the window closes, on the
+/// read's last planned game. Ends are reduced with [`super::host_free_end_v1`]
+/// first, so a read's stop kinds are the v3 census kinds. No game is cancelled
+/// early; a firing voids the read.
+#[derive(Debug, Clone)]
+pub struct ReadWindow {
+    tracker: TripwireTracker,
+    rates: CensusRates,
+    planned: u64,
+    /// The logical game (zero-based, within the read) whose addition fired.
+    firing_game: Option<u64>,
+}
+
+/// A read window's firing: the training rule record and the logical game of
+/// the read at which it fired.
+#[derive(Debug, Clone)]
+pub struct ReadFiring {
+    pub game: u64,
+    pub firing: TripwireFiring,
+}
+
+impl ReadWindow {
+    /// A Full-mode window of `planned_games` games against the verified census.
+    pub fn full(
+        evidence: &CensusEvidence,
+        planned_games: u64,
+    ) -> Result<Self, TrainingDriverError> {
+        if planned_games == 0 {
+            return Err(invalid("a read window plans at least one game"));
+        }
+        Ok(Self {
+            tracker: TripwireTracker::new(vec![planned_games]),
+            rates: evidence.rates.clone(),
+            planned: planned_games,
+            firing_game: None,
+        })
+    }
+
+    /// The games added so far.
+    pub fn games(&self) -> u64 {
+        self.tracker.games()
+    }
+
+    /// The read's planned games: the window's size.
+    pub fn planned(&self) -> u64 {
+        self.planned
+    }
+
+    /// Adds every game of a read pod record read back from its bytes (its
+    /// decks' cards and its attempts' ends, halts and sources), as
+    /// [`TripwireTracker::add_pod_json`] does for a published training pod.
+    pub fn add_pod_json(&mut self, pod: &Value) -> Result<(), TrainingDriverError> {
+        #[derive(Deserialize)]
+        struct Deck {
+            cards: Vec<u16>,
+        }
+        #[derive(Deserialize)]
+        struct Game {
+            decks: [usize; 2],
+            attempts: Vec<ReplayAttempt>,
+        }
+        #[derive(Deserialize)]
+        struct ReadPod {
+            schema: String,
+            decks: Vec<Deck>,
+            games: Vec<Game>,
+        }
+        let pod: ReadPod = serde_json::from_value(pod.clone())?;
+        if pod.schema != crate::cube_pod_runner_v1::POD_RECORD_SCHEMA_V3 {
+            return Err(invalid("an M5 read window takes v3 pod records only"));
+        }
+        for game in pod.games {
+            let [a, b] = game.decks;
+            let (Some(a), Some(b)) = (pod.decks.get(a), pod.decks.get(b)) else {
+                return Err(invalid("a read game names a missing deck"));
+            };
+            if game.attempts.is_empty()
+                || game
+                    .attempts
+                    .iter()
+                    .any(|attempt| attempt.halted == matches!(attempt.end, GameEnd::Natural { .. }))
+            {
+                return Err(invalid(
+                    "a read game has missing or inconsistent attempt records",
+                ));
+            }
+            self.add_game(
+                a.cards.iter().chain(&b.cards).copied(),
+                game.attempts
+                    .iter()
+                    .filter(|attempt| attempt.halted)
+                    .map(|attempt| (&attempt.end, attempt.last_action_source)),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Adds the next game in logical order: the cards of both its decks, and
+    /// each halted attempt's end and source card.
+    pub fn add_game<'a>(
+        &mut self,
+        cards: impl IntoIterator<Item = u16>,
+        halted: impl IntoIterator<Item = (&'a GameEnd, Option<u16>)>,
+    ) -> Result<(), TrainingDriverError> {
+        if self.tracker.games() >= self.planned {
+            return Err(invalid("a read window takes no game beyond its plan"));
+        }
+        let reduced: Vec<(GameEnd, Option<u16>)> = halted
+            .into_iter()
+            .map(|(end, source)| (super::host_free_end_v1(end), source))
+            .collect();
+        let fired = self.tracker.firing.is_some();
+        self.tracker.add_game(
+            cards,
+            reduced.iter().map(|(end, source)| (end, *source)),
+            Some(&self.rates),
+        );
+        if !fired && self.tracker.firing.is_some() {
+            self.firing_game = Some(self.tracker.games() - 1);
+        }
+        Ok(())
+    }
+
+    /// Adds every game of a read pod record, in its order.
+    pub fn add_pod(&mut self, pod: &PodRecord) -> Result<(), TrainingDriverError> {
+        for game in &pod.games {
+            let mut cards = Vec::new();
+            for &deck in &game.decks {
+                let deck = pod
+                    .decks
+                    .get(deck as usize)
+                    .ok_or_else(|| invalid("a read game names a missing deck"))?;
+                cards.extend(deck.cards.iter().copied());
+            }
+            self.add_game(
+                cards,
+                game.attempts
+                    .iter()
+                    .filter(|attempt| attempt.halted)
+                    .map(|attempt| (&attempt.end, attempt.last_action_source)),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Unit tests across the crate: a Full-mode window against fixture stop-kind
+    /// rates `(kind, games, total)`, without census files.
+    #[cfg(test)]
+    pub(crate) fn for_test(planned_games: u64, stop_kinds: &[(&str, u64, u64)]) -> Self {
+        Self {
+            tracker: TripwireTracker::new(vec![planned_games]),
+            rates: CensusRates {
+                stop_kinds: stop_kinds
+                    .iter()
+                    .map(|&(kind, games, total)| (kind.to_owned(), Rate { games, total }))
+                    .collect(),
+                cards: BTreeMap::new(),
+            },
+            planned: planned_games,
+            firing_game: None,
+        }
+    }
+
+    /// The first firing, if any, with the logical game it fired at.
+    pub fn firing(&self) -> Option<ReadFiring> {
+        let firing = self.tracker.firing.clone()?;
+        Some(ReadFiring {
+            game: self.firing_game?,
+            firing,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,6 +1090,89 @@ mod tests {
         assert_eq!(
             tracker.games(),
             crate::cube_pod_runner_v1::TRAINING_POD_GAMES as u64
+        );
+    }
+
+    fn read_window(planned: u64) -> ReadWindow {
+        let rates = baseline();
+        ReadWindow {
+            tracker: TripwireTracker::new(vec![planned]),
+            rates,
+            planned,
+            firing_game: None,
+        }
+    }
+
+    fn read_games(
+        window: &mut ReadWindow,
+        games: u64,
+        halt_games: u64,
+        end: &GameEnd,
+        source: Option<u16>,
+    ) {
+        for i in 0..games {
+            let halts = (i < halt_games).then_some((end, source));
+            window.add_game([], halts).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_read_window_fires_a_count_rule_at_the_game_that_meets_it() {
+        // M5 rulings 2026-12-08 item 4: an unseen stop kind fires at its fifth
+        // game, wherever that falls in the read; the read is not cut short.
+        let mut window = read_window(1024);
+        read_games(&mut window, 10, 0, &GameEnd::DecisionCap, None);
+        read_games(&mut window, 5, 5, &terminal("unseen"), None);
+        let firing = window.firing().unwrap();
+        assert_eq!(firing.game, 14);
+        assert_eq!(firing.firing.games, 5);
+        read_games(&mut window, 1009, 0, &GameEnd::DecisionCap, None);
+        assert_eq!(window.games(), 1024);
+        assert_eq!(window.firing().unwrap().game, 14);
+        assert!(window.add_game([], []).is_err());
+    }
+
+    #[test]
+    fn a_read_window_decides_rate_rules_on_its_last_planned_game() {
+        // A3: a rate rule closes with the window, so a firing can leave every
+        // planned game observed. "known" has baseline 5/2000; 11 of 1,024
+        // halted games exceed both thresholds only once the window closes.
+        let mut window = read_window(1024);
+        read_games(&mut window, 1023, 11, &terminal("known"), None);
+        assert!(window.firing().is_none());
+        read_games(&mut window, 1, 0, &terminal("known"), None);
+        let firing = window.firing().unwrap();
+        assert_eq!(firing.game, 1023);
+        assert_eq!(window.games(), 1024);
+        assert!(matches!(
+            firing.firing.rule,
+            TripwireRule::StopKind { ref stop_kind, rate_threshold_bits: Some(_), .. } if stop_kind == "known"
+        ));
+        // A window that never closes decides no rate rule.
+        let mut short = read_window(1024);
+        read_games(&mut short, 1000, 11, &terminal("known"), None);
+        assert!(short.firing().is_none());
+    }
+
+    #[test]
+    fn a_read_window_reduces_v3_ends_before_its_stop_kinds() {
+        // #1161 ruling 5: every v3 panic is one kind, whatever its message.
+        let mut window = read_window(1024);
+        for message in ["at C:\\Users\\a.rs", "at /home/b.rs", "x", "y", "z"] {
+            let panic = GameEnd::Panic {
+                message: message.into(),
+            };
+            window.add_game([], [(&panic, None)]).unwrap();
+        }
+        let firing = window.firing().unwrap();
+        assert_eq!(firing.game, 4);
+        assert_eq!(
+            firing.firing.rule,
+            TripwireRule::StopKind {
+                stop_kind: "panic: panic".into(),
+                min_games: 5,
+                rate_threshold_bits: None,
+            }
         );
     }
 }

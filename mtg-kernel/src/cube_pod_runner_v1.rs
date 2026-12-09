@@ -116,6 +116,30 @@ impl PodPilotSample {
         self.sampled_attempts = self.sampled_attempts.saturating_add(other.sampled_attempts);
         self.counts.merge_from(&other.counts);
     }
+
+    /// Adds one finalized logical game, in logical order: every game counts in
+    /// `total_games`, and a preselected game adds its own contribution (M5
+    /// ruling 5: a crash-finalized read pod's sidecar is the sum of its
+    /// finalized prefix, game by game).
+    pub fn add_game(&mut self, contribution: Option<&GameSampleContribution>) {
+        self.total_games = self.total_games.saturating_add(1);
+        if let Some(contribution) = contribution {
+            self.sampled_games = self.sampled_games.saturating_add(1);
+            self.sampled_attempts = self.sampled_attempts.saturating_add(contribution.attempts);
+            self.counts.merge_from(&contribution.counts);
+        }
+    }
+}
+
+/// One finalized game's pilot-path contribution: its sampled attempts and their
+/// counts. Only a preselected game (`is_pilot_sample_game`) has one. M5 ruling
+/// 5 journals it in the same append as the game, so a crash-finalized read pod
+/// rebuilds its sidecar from exactly its finalized prefix.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GameSampleContribution {
+    pub attempts: u64,
+    pub counts: PilotSampleCounts,
 }
 /// Reserved namespace for human-client pods (`m4-interfaces/v2` change 1).
 pub const CLIENT_NAMESPACE: &str = "client-pods";
@@ -1167,8 +1191,11 @@ pub(crate) struct GameTask {
     pub(crate) episode: u64,
 }
 
-pub(crate) type GameCompleteHook<'a> =
-    dyn Fn(&PodGameRecord, &[AttemptTiming]) -> Result<(), String> + Sync + 'a;
+/// Called once per finalized game, with its timings and, for a preselected
+/// pilot-path game, its sample contribution (M5 ruling 5).
+pub(crate) type GameCompleteHook<'a> = dyn Fn(&PodGameRecord, &[AttemptTiming], Option<&GameSampleContribution>) -> Result<(), String>
+    + Sync
+    + 'a;
 
 pub(crate) struct ExecOptions<'a, 'b> {
     pub(crate) namespace: &'a str,
@@ -1215,9 +1242,8 @@ struct ExecContext<'a, 'b> {
 struct GameExecOutput {
     record: PodGameRecord,
     timings: Vec<AttemptTiming>,
-    sampled: bool,
-    sample_attempts: u64,
-    sample_counts: PilotSampleCounts,
+    /// A preselected game's pilot-path contribution; `None` for any other game.
+    contribution: Option<GameSampleContribution>,
 }
 
 fn play_game_task(
@@ -1404,15 +1430,17 @@ fn play_game_task(
         attempts,
         scores: final_scores,
     };
+    let contribution = sampled.then_some(GameSampleContribution {
+        attempts: sample_attempts,
+        counts: sample_counts,
+    });
     if let Some(hook) = ctx.on_game_complete {
-        hook(&record, &timings).map_err(PodRunnerError::Io)?;
+        hook(&record, &timings, contribution.as_ref()).map_err(PodRunnerError::Io)?;
     }
     Ok(GameExecOutput {
         record,
         timings,
-        sampled,
-        sample_attempts,
-        sample_counts,
+        contribution,
     })
 }
 
@@ -1501,6 +1529,143 @@ pub(crate) fn execute_game_tasks_with_options(
     options: &ExecOptions<'_, '_>,
 ) -> Result<ExecOutput, PodRunnerError> {
     execute_game_tasks(tasks, built_decks, pilot, options, None)
+}
+
+/// One game of D12's calibration ring: the dealt decks of session players 0
+/// and 1 (indices into the ring's decks), the deal's game seed and episode,
+/// and an arm label per player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingGame {
+    pub game: u32,
+    pub decks: [u32; 2],
+    pub game_seed: u64,
+    pub episode: u64,
+    pub arms: [String; 2],
+}
+
+/// A finalized ring game: its record, timings and pilot-path contribution.
+pub type FinalizedRingGame = (
+    PodGameRecord,
+    Vec<AttemptTiming>,
+    Option<GameSampleContribution>,
+);
+
+/// How a ring execution ended (D12; M5 rulings, 2026-12-08 02:11Z item 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingOutcome {
+    /// Every game that finalized, by its position in the ring's games.
+    pub finalized: Vec<Option<FinalizedRingGame>>,
+    /// With `stop_on_watchdog`: the first game whose attempt expired.
+    pub first_watchdog_stop: Option<usize>,
+    /// An attempt worker died: the game it was playing and its exit.
+    pub process_death: Option<(u32, String)>,
+}
+
+/// Plays D12's ring games with the pod runner's own attempt loop: read caps
+/// (A2.1, `max_replays` 0), the per-decision watchdog, `m4-interfaces/v3`
+/// attribution and pilot-path preselection of `(namespace, run, 0, game)`.
+/// Every game that finalizes is kept, so a worker death leaves exactly the
+/// games that ended before it; the death itself plays no further game.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_ring_games(
+    namespace: &str,
+    run: &str,
+    games: &[RingGame],
+    decks: &[Deck],
+    pilot: &(dyn GamePilot + Sync),
+    workers: usize,
+    host: &str,
+    stop_on_watchdog: bool,
+    pilot_sample_denom: u64,
+    watchdog_override: Option<Duration>,
+) -> Result<RingOutcome, PodRunnerError> {
+    let tasks: Vec<GameTask> = games
+        .iter()
+        .map(|game| GameTask {
+            game: game.game,
+            group: 0,
+            role: GameRole::Reference,
+            pairing: None,
+            decks: game.decks,
+            chairs: [None, None],
+            seats: [0, 1],
+            arms: game.arms.clone(),
+            seat_rule: SeatRule::Schedule,
+            game_seed: game.game_seed,
+            episode: game.episode,
+        })
+        .collect();
+    let position: BTreeMap<u32, usize> = games
+        .iter()
+        .enumerate()
+        .map(|(index, game)| (game.game, index))
+        .collect();
+    if position.len() != games.len() {
+        return Err(PodRunnerError::InvalidPlan(
+            "ring games must have distinct ids".to_owned(),
+        ));
+    }
+    // PR4 round A2 (advisory): a deck id outside the ring is a typed error,
+    // never an index.
+    if let Some(game) = games
+        .iter()
+        .find(|game| game.decks.iter().any(|&deck| deck as usize >= decks.len()))
+    {
+        return Err(PodRunnerError::InvalidPlan(format!(
+            "ring game {} names a deck outside the ring's {} decks",
+            game.game,
+            decks.len()
+        )));
+    }
+    let finalized: Mutex<Vec<Option<FinalizedRingGame>>> = Mutex::new(vec![None; games.len()]);
+    let hook = |record: &PodGameRecord,
+                timings: &[AttemptTiming],
+                sample: Option<&GameSampleContribution>|
+     -> Result<(), String> {
+        let index = position
+            .get(&record.game)
+            .copied()
+            .ok_or("a ring game finalized outside the ring")?;
+        finalized.lock().expect("ring results lock")[index] =
+            Some((record.clone(), timings.to_vec(), sample.cloned()));
+        Ok(())
+    };
+    let options = ExecOptions {
+        namespace,
+        run,
+        pod_index: 0,
+        caps: PodCaps::read_a2(),
+        watchdog_override,
+        workers,
+        host,
+        stop_on_watchdog,
+        record_version: PodRecordVersion::V3,
+        pilot_sample_denom,
+        on_game_complete: Some(&hook),
+    };
+    let result = execute_game_tasks_with_options(&tasks, decks, pilot, &options);
+    let mut finalized = finalized.into_inner().expect("ring results lock");
+    match result {
+        Ok(out) => {
+            if let Some(stop) = out.first_watchdog_stop {
+                // Games after the first expiry are not part of the execution.
+                for slot in finalized.iter_mut().skip(stop + 1) {
+                    *slot = None;
+                }
+            }
+            Ok(RingOutcome {
+                finalized,
+                first_watchdog_stop: out.first_watchdog_stop,
+                process_death: None,
+            })
+        }
+        Err(PodRunnerError::ProcessDeath { game, exit, .. }) => Ok(RingOutcome {
+            finalized,
+            first_watchdog_stop: None,
+            process_death: Some((game, exit)),
+        }),
+        Err(error) => Err(error),
+    }
 }
 
 fn execute_game_tasks(
@@ -1630,12 +1795,7 @@ fn execute_game_tasks(
                 PodRunnerError::Thread(format!("missing result for game {index} before watchdog"))
             })??;
             if let Some(agg) = pilot_sample.as_mut() {
-                agg.total_games += 1;
-                if out.sampled {
-                    agg.sampled_games += 1;
-                    agg.sampled_attempts += out.sample_attempts;
-                    agg.counts.merge_from(&out.sample_counts);
-                }
+                agg.add_game(out.contribution.as_ref());
             }
             games.push(out.record);
             timings.extend(out.timings);
@@ -1654,12 +1814,7 @@ fn execute_game_tasks(
         let out = slot
             .ok_or_else(|| PodRunnerError::Thread(format!("missing result for game {index}")))??;
         if let Some(agg) = pilot_sample.as_mut() {
-            agg.total_games += 1;
-            if out.sampled {
-                agg.sampled_games += 1;
-                agg.sampled_attempts += out.sample_attempts;
-                agg.counts.merge_from(&out.sample_counts);
-            }
+            agg.add_game(out.contribution.as_ref());
         }
         games.push(out.record);
         timings.extend(out.timings);

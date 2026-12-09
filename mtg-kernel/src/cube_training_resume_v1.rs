@@ -2,10 +2,10 @@ use super::{
     as_external, check_sampled_commit, check_stop_ledger, damaged, external_io,
     index_from_update_path, invalid, is_link, json_bytes, ledger_path_for_kind, open_no_follow,
     proof_mismatch, proof_unneeded, publish_bytes, publish_fresh_bytes, published_stage_target,
-    published_update_indices, read_commit, read_json, record_process_death, replace_bytes,
-    run_samples_pilot_path, sha256_hex, stop_paths, store_directory, sync_directory,
-    sync_parent_chain, unlinked_entry, update_directories, update_name, HostLossPolicy,
-    PlannedStore, RunConfig, StopRecord, TrainingDriverError,
+    published_update_indices, read_commit, read_directory_v1, read_json, read_regular_file_v1,
+    record_process_death, replace_bytes, run_samples_pilot_path, sha256_hex, stop_paths,
+    store_directory, sync_directory, sync_parent_chain, unlinked_entry, update_directories,
+    update_name, HostLossPolicy, PlannedStore, RunConfig, StopRecord, TrainingDriverError,
 };
 #[path = "cube_training_manifest_v1.rs"]
 mod manifest;
@@ -109,7 +109,7 @@ impl ResumeAuthorization {
             RecordsManifest::Shakedown
         };
         // Refinement 8 (origin): the resume manifest is an admitted input.
-        let manifest = fs::read(&self.manifest).map_err(external_io)?;
+        let manifest = read_regular_file_v1(&self.manifest).map_err(external_io)?;
         let digest = sha256_hex(&manifest);
         if digest != self.manifest_sha256 {
             return Err(proof_mismatch(
@@ -267,7 +267,7 @@ pub(super) fn check_resume(
         // the proof would be spent before recovery refuses the conflict.
         // Reconcile by batch number, whatever the directory spelling (D0 and D8
         // stores keep theirs; L3 has already required canonical names).
-        let pending_commit = fs::read(path.join("commit.json"))?;
+        let pending_commit = read_regular_file_v1(path.join("commit.json"))?;
         // Before any receipt: a published copy of the same batch must share the
         // pending copy's directory name (recovery then reuses the published copy
         // when the commits are equal) and its commit.
@@ -278,7 +278,7 @@ pub(super) fn check_resume(
                 ));
             }
             if published.join("commit.json").try_exists()?
-                && fs::read(published.join("commit.json"))? != pending_commit
+                && read_regular_file_v1(published.join("commit.json"))? != pending_commit
             {
                 return Err(damaged("pending and published commits differ"));
             }
@@ -431,7 +431,7 @@ pub(super) fn durable_receipts(root: &Path) -> Result<Vec<ResumeReceipt>, Traini
     if !store_directory(&directory)? {
         return Ok(Vec::new());
     }
-    let mut names = fs::read_dir(&directory)?
+    let mut names = read_directory_v1(&directory)?
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<Result<Vec<_>, _>>()?;
     names.sort();

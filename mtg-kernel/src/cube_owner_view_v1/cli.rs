@@ -16,6 +16,7 @@ use crate::cube_owner_view_v1::{
     cube_pool_from_ordered_ids, load_real_checkpoint_v1, render_owner_view_page, resolve_page_spec,
     FixtureCheckpointFile, HeadUpdates, Segment, StandInCheckpoint, SHAKEDOWN_PAGE_SPECS,
 };
+use crate::cube_training_driver_v1::read_regular_file_v1;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -226,9 +227,18 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
+/// PR4 round B4: a CLI input's UTF-8 text through the one read path
+/// ([`read_regular_file_v1`]: a regular file by its own metadata).
+fn read_input_text(path: &Path, what: &str) -> Fallible<String> {
+    let bytes = read_regular_file_v1(path)
+        .map_err(|err| format!("failed to read {what}{}: {err}", path.display()))?;
+    String::from_utf8(bytes)
+        .map_err(|err| format!("failed to read {what}{}: {err}", path.display()))
+}
+
 fn load_ordered_pool(path: &Path, expected_sha256: Option<&str>) -> Fallible<(CubePool, String)> {
-    let raw_bytes =
-        fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    let raw_bytes = read_regular_file_v1(path)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     let text = std::str::from_utf8(&raw_bytes)
         .map_err(|err| format!("ordered pool {} is not valid UTF-8: {err}", path.display()))?;
     let ids: Vec<u16> = serde_json::from_str(text)
@@ -252,16 +262,14 @@ fn load_card_index(
 ) -> Fallible<CardIndexV1> {
     let index = match source {
         CardIndexSource::IdsJson(path) => {
-            let text = fs::read_to_string(path)
-                .map_err(|err| format!("failed to read card index {}: {err}", path.display()))?;
+            let text = read_input_text(path, "card index ")?;
             let ids: Vec<u16> = serde_json::from_str(&text)
                 .map_err(|err| format!("failed to parse card index {}: {err}", path.display()))?;
             CardIndexV1::from_ids(ids)
                 .map_err(|err| format!("invalid card index {}: {err}", path.display()))?
         }
         CardIndexSource::CubeListJson(path) => {
-            let text = fs::read_to_string(path)
-                .map_err(|err| format!("failed to read cube list {}: {err}", path.display()))?;
+            let text = read_input_text(path, "cube list ")?;
             CardIndexV1::full_v1(&text)
                 .map_err(|err| format!("invalid cube list {}: {err}", path.display()))?
         }
@@ -403,8 +411,7 @@ pub fn run_cli_args(args: &[String]) -> Fallible<()> {
             out_json,
         } => {
             let _page_spec = resolve_page_spec(&run_id).map_err(|err| err.to_string())?;
-            let ckpt_text = fs::read_to_string(&checkpoint_path)
-                .map_err(|err| format!("failed to read {}: {err}", checkpoint_path.display()))?;
+            let ckpt_text = read_input_text(&checkpoint_path, "")?;
             let fixture = FixtureCheckpointFile::from_json_str(&ckpt_text).map_err(|err| {
                 format!(
                     "invalid fixture checkpoint {}: {err}",

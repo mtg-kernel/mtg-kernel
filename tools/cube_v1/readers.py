@@ -40,6 +40,7 @@ from typing import Any, Callable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import deal  # noqa: E402
+import deck_signal_summary as dss  # noqa: E402
 import pod_record  # noqa: E402
 import read_plans  # noqa: E402
 import read_sets  # noqa: E402
@@ -230,7 +231,8 @@ def verify_countersigned_a6(a6_source: Path | bytes, expected_sha256: str) -> di
         raise ReadError("expected A6 sha256 must be a lowercase sha256 hex string")
     if isinstance(a6_source, (str, Path)):
         try:
-            raw = Path(a6_source).read_bytes()
+            # PR4 round B4 (Neon class A 3): the one read path.
+            raw = pod_record.read_regular(a6_source)
         except OSError as exc:
             raise ReadError(f"cannot read countersigned A6 file {a6_source}: {exc}") from exc
     elif isinstance(a6_source, bytes):
@@ -370,10 +372,11 @@ def validate_declaration(doc: Any) -> dict[str, Any]:
 
 
 def load_declaration(path: str | Path) -> tuple[dict[str, Any], str]:
-    data = Path(path).read_bytes()
+    # PR4 round B4 (Neon class A 3): the one read path.
+    data = pod_record.read_regular(path)
     try:
-        doc = json.loads(data.decode("utf-8"), parse_float=Decimal)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        doc = read_plans.strict_loads(data, parse_float=Decimal)
+    except ValueError as exc:
         raise DeclarationError(f"declaration is not UTF-8 JSON: {exc}") from exc
     return validate_declaration(doc), hashlib.sha256(data).hexdigest()
 
@@ -1193,7 +1196,9 @@ def _dose_provenance(namespace: str, section: dict[str, Any], sets: list[dict[st
         "mark": mark0,
         "panel_pairing_note": "marks on different panels are not paired",
     }
-    if shakedown_manifest is not None:
+    if isinstance(shakedown_manifest, read_sets.M5ManifestSpec):
+        prov["m5_manifest_sha256"] = shakedown_manifest[1]
+    elif shakedown_manifest is not None:
         prov["shakedown_manifest_sha256"] = shakedown_manifest[1]
     return prov
 
@@ -1206,7 +1211,8 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
              shakedown_manifest: read_sets.ShakedownManifestSpec | None = None) -> dict[str, Any]:
     """One read's report. `sets` are read_sets.open_plan_set results: one set, or for a gate's look 2
     the look-1 and look-2 sets. For dose and D13 the look is the mark ordinal (D13 may take one set
-    per pilot)."""
+    per pilot). For dose-m5, the B1 referral (D11.5 item 2) is reported on the lineage's B1 final mark,
+    derived from its pinned Q8 record in M5-MANIFEST.md (ruling 6; PR4 round A2 finding 10)."""
     if read not in READS:
         raise ReadError(f"unknown read {read!r}")
     family = READ_FAMILY[read]
@@ -1433,6 +1439,10 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
         report["provenance"] = _dose_provenance(
             namespace, section, sets, plans, d0_sha256, shakedown_manifest
         )
+        if namespace == "dose-m5":
+            final = lineage_b1_final_mark(shakedown_manifest, sets[0]["manifest"]["run"])
+            report["referral"] = dose_referral(raw["current_minus_initial"],
+                                               next(iter(plans.values()))["mark"], final["label"])
         if look == 0:
             timing0 = sets[0].get("timing")
             basic_ids0 = sets[0].get("basic_ids")
@@ -1481,6 +1491,54 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
         else:
             report["verdict"] = None
     return report
+
+
+def lineage_b1_final_mark(spec: Any, run: str) -> dict[str, Any]:
+    """The B1 final mark of dose-m5 run v<n>'s lineage, from its pinned Q8 record: lineage 1's is the
+    m5_sizing entry's; a restart lineage's is its restart entry's own record when it has one, else the
+    m5_sizing entry's (as the launcher's lineage_plan sizes it)."""
+    if not isinstance(spec, read_sets.M5ManifestSpec):
+        raise ReadError("a dose-m5 read takes its pinned M5-MANIFEST.md, whose Q8 record places the B1 referral")
+    entries = read_sets.m5_manifest_entries(spec)
+    lineage = read_plans.run_number(run)
+    sizing = [e for e in entries if e.get("kind") == "m5_sizing"]
+    if len(sizing) != 1:
+        raise ReadError("M5-MANIFEST.md needs exactly one m5_sizing entry (Gate 4's Q8 record)")
+    record = sizing[0].get("q8")
+    if lineage >= 2:
+        restarts = [e for e in entries if e.get("kind") == "restart" and e.get("lineage") == lineage]
+        if len(restarts) != 1:
+            raise ReadError(f"M5-MANIFEST.md needs exactly one restart entry for lineage {lineage}")
+        record = restarts[0].get("q8", record)
+    try:
+        return dss.b1_final_mark(record)
+    except ValueError as exc:
+        raise ReadError(f"lineage {lineage}'s Q8 record: {exc}") from exc
+
+
+def dose_referral(raw_stat: dict[str, dict[str, Any]], mark: dict[str, Any],
+                  b1_final_label: str | None) -> dict[str, Any]:
+    """D11.5 item 2 (SC condition 12) and M5 ruling 6: B1's final dose-m5 read refers the design back to
+    the research lead when BOTH signed halt completions have their 95% upper percentile strictly below 0,
+    whether the drop interval is defined or not (an undefined drop cannot suppress referral). Report only:
+    K1 continues as declared. `raw_stat` maps each scoring to its bootstrap block (exact Fractions)."""
+    def upper(scoring: str) -> Fraction | None:
+        interval = raw_stat[scoring]["interval"]
+        return None if interval is None else interval[1]
+    lower_completion, upper_completion = upper("lower"), upper("upper")
+    both_below = (lower_completion is not None and upper_completion is not None
+                  and lower_completion < 0 and upper_completion < 0)
+    b1_final = b1_final_label is not None and mark.get("label") == b1_final_label
+    return {
+        "rule": "D11.5 item 2: B1's final read refers when both completion upper percentiles are below 0",
+        "mark": mark,
+        "b1_final": b1_final,
+        "drop_interval_defined": raw_stat["drop"]["interval"] is not None,
+        "upper_95_lower_completion": _num(lower_completion),
+        "upper_95_upper_completion": _num(upper_completion),
+        "both_completion_uppers_below_zero": both_below,
+        "refer_to_lead": b1_final and both_below,
+    }
 
 
 def _c_diagnostics(unit_list: list[list[tuple[list, list]]]) -> dict[str, Any]:
@@ -1588,8 +1646,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--constants", type=Path)
     parser.add_argument("--card-index", type=Path)
     parser.add_argument("--cube-table", type=Path)
+    parser.add_argument("--m5-manifest", type=Path, help="M5-MANIFEST.md binding dose-m5 sets (D11.5, D11.8)")
+    parser.add_argument("--m5-manifest-sha256", help="sha256 pin for --m5-manifest")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
+    if (args.m5_manifest is None) != (args.m5_manifest_sha256 is None):
+        raise ReadError("--m5-manifest and --m5-manifest-sha256 must be given together")
+    if args.m5_manifest is not None and args.shakedown_manifest is not None:
+        raise ReadError("a read takes the D0.3b shakedown manifest or M5-MANIFEST.md, not both")
     if (args.shakedown_manifest is None) != (args.shakedown_manifest_sha256 is None):
         raise ReadError("--shakedown-manifest and --shakedown-manifest-sha256 must be given together")
     if args.manifest_repo is not None and args.shakedown_manifest is None:
@@ -1600,6 +1664,8 @@ def main(argv: list[str] | None = None) -> int:
         (args.shakedown_manifest, args.shakedown_manifest_sha256, args.manifest_repo, args.lead_branch)
         if args.shakedown_manifest else None
     )
+    if args.m5_manifest is not None:
+        sm = read_sets.M5ManifestSpec(args.m5_manifest, args.m5_manifest_sha256)
     declaration, decl_sha = load_declaration(args.declaration)
     pool = read_plans.load_json(args.pool) if args.pool else None
     constants = read_plans.load_json(args.constants) if args.constants else None
