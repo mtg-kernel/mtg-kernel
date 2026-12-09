@@ -3060,8 +3060,8 @@ pub(crate) fn targeted_storm(binding: &crate::effect::StormCopyBindingV1) -> boo
 
 /// Whether Storm copies of the printing `card_def` choose new targets in the
 /// retarget flow (`storm_copies`): a Storm spell with a target. Restore
-/// reads it from a batch's copy creation records (round 5), so it depends on
-/// the printing alone.
+/// reads the printing from the batch's cast receipt (round 6), so this
+/// depends on the printing alone.
 pub(crate) fn targeted_storm_printing(card_def: u16) -> bool {
     CARD_DEFS
         .get(usize::from(card_def))
@@ -3149,6 +3149,11 @@ fn finalize_storm_copy_targets(
     target: Option<Target>,
 ) -> Result<(), String> {
     crate::engine::finish_spell_copy_targets(state, copy, target)?;
+    // A crossing ends the interval at its charge: nothing is read or written
+    // after it (rounds 6 and 7).
+    if step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     let recorded = state
         .engine
         .event_history
@@ -3157,9 +3162,7 @@ fn finalize_storm_copy_targets(
             matches!(event, CommittedEvent::StormCopiesCreatedV1 { copies, .. }
                 if copies.contains(&copy))
         });
-    // A crossing ends the interval at its charge: nothing is written after
-    // it (round 6).
-    if recorded && step_bound_v1::crossed_v1(state).is_ok() {
+    if recorded {
         state
             .engine
             .event_history

@@ -6578,8 +6578,57 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
         EventKindV1::StormCopiesCreatedV1,
         EventKindV1::StormCopyTargetsFinalizedV1,
     ];
-    if !history.has_any(&kinds) {
+    // A pending Storm retarget step is checked whether or not the history
+    // holds Storm records (round 7): a save with none can still carry one.
+    let pending = state.engine.pending_effect.as_ref();
+    let retarget = pending.and_then(storm_retarget_step_v1);
+    if !history.has_any(&kinds) && retarget.is_none() {
         return Ok(());
+    }
+    // The printing a cast's receipt names, checked as the trigger's own
+    // receipt check does (`checked_original_storm_cast_receipt`): a receipt
+    // an infoset export projected is first given back its spell, as a
+    // generation-0 to 1 cast, and then checked by `checked_printing` like any
+    // other (round 7). The printing must be a Storm card: one whose
+    // definition places a Storm trigger. A concealed or malformed receipt
+    // names none.
+    let cast_printing = |spell: ObjectId,
+                         receipt: &crate::cast_identity_v1::ReceiptV1,
+                         receipt_at: usize|
+     -> Option<u16> {
+        let owner = state.objects.try_get(spell)?.owner;
+        let receipt = if is_infoset_cast_tombstone(state, receipt, spell, owner) {
+            crate::cast_identity_v1::ReceiptV1 {
+                spell,
+                origin_zone_change_count: 0,
+                stack_zone_change_count: 1,
+                ..*receipt
+            }
+        } else {
+            *receipt
+        };
+        let printing =
+            crate::cast_identity_v1::checked_printing(state, receipt_at, &receipt, owner)
+                .ok()
+                .flatten()?;
+        storm_printing_v1(printing).then_some(printing)
+    };
+    // Stack identities that cast receipts and copy creations hold: no Storm
+    // trigger may be one of them (round 7).
+    let mut issued_elsewhere = std::collections::BTreeSet::new();
+    for (_, event) in history.of_kinds_v2(&[
+        EventKindV1::PublishedCastIdentityV1,
+        EventKindV1::SpellCopyCreatedV1,
+    ]) {
+        match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                issued_elsewhere.insert(receipt.stack_item_id);
+            }
+            CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. } => {
+                issued_elsewhere.insert(*stack_item_id);
+            }
+            _ => {}
+        }
     }
     // The spell of the cast marker `cast`, before `at`, and its receipt. A
     // marker without its receipt reports the missing receipt.
@@ -6614,9 +6663,15 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
                 cast,
                 entitled,
             } => {
-                let (spell, _, _) = cast_before(*cast, at)?;
+                let (spell, receipt, receipt_at) = cast_before(*cast, at)?;
+                // A receipt that does not check out is the receipt
+                // mismatch the trigger's own check reports.
+                if cast_printing(spell, &receipt, receipt_at).is_none() {
+                    return Err((spell, STORM_CAST_RECEIPT_MISMATCH));
+                }
                 if *trigger == StackItemId::default()
                     || trigger.0 > state.engine.next_stack_item_id
+                    || issued_elsewhere.contains(trigger)
                     || batches.contains_key(cast)
                     || placed.insert(*cast, (*trigger, *entitled)).is_some()
                     || !placed_triggers.insert(*trigger)
@@ -6633,38 +6688,17 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
                 let invalid = (spell, STORM_RECORD_INVALID);
                 // Placed or not, the trigger is an issued, nonzero identity
                 // (round 6).
-                if *trigger == StackItemId::default() || trigger.0 > state.engine.next_stack_item_id
+                if *trigger == StackItemId::default()
+                    || trigger.0 > state.engine.next_stack_item_id
+                    || issued_elsewhere.contains(trigger)
                 {
                     return Err(invalid);
                 }
-                // The cast's printing, from its receipt (round 6): every
-                // copy is a copy of it, and it alone decides whether the
-                // copies enter the retarget flow. A receipt an infoset export
-                // projected keeps its public identity; any other receipt is
-                // checked as the trigger's own check does. A Storm spell is
-                // an instant or sorcery cast face up, so a concealed or
-                // malformed receipt names no printing and is refused.
-                let owner = state
-                    .objects
-                    .try_get(spell)
-                    .map(|object| object.owner)
-                    .ok_or(invalid)?;
-                let printing = if is_infoset_cast_tombstone(state, &receipt, spell, owner) {
-                    match receipt.public_identity {
-                        crate::cast_identity_v1::PublicIdentityV1::Known { card_def }
-                            if card_def::CARD_DEFS.get(usize::from(card_def)).is_some() =>
-                        {
-                            Some(card_def)
-                        }
-                        _ => None,
-                    }
-                } else {
-                    crate::cast_identity_v1::checked_printing(state, receipt_at, &receipt, owner)
-                        .ok()
-                        .flatten()
-                };
-                let Some(printing) = printing else {
-                    return Err(invalid);
+                // The cast's printing, from its checked receipt (rounds 6 and
+                // 7): every copy is a copy of it, and it alone decides
+                // whether the copies enter the retarget flow.
+                let Some(printing) = cast_printing(spell, &receipt, receipt_at) else {
+                    return Err((spell, STORM_CAST_RECEIPT_MISMATCH));
                 };
                 // The trigger placed for this cast made the batch, and the
                 // placement says how many copies it holds (round 4): never
@@ -6776,10 +6810,21 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
     // are the batch's. A retarget prompt or answer on any other item is
     // refused. A trigger whose cast has no batch record made its batch
     // before the records (record-less, as that build left it).
-    let pending = state.engine.pending_effect.as_ref();
-    let retarget = pending.and_then(storm_retarget_step_v1);
     let mut in_progress = None;
     if let Some((copy, rest)) = retarget {
+        // The copies a retarget step names are live copy rows on the stack:
+        // the current copy and every copy still queued (round 7).
+        let live_copy = |id: StackItemId| {
+            state.stack.iter().any(|row| {
+                row.v4.stack_item_id == id && row.kind == StackItemKind::Spell && row.is_copy
+            })
+        };
+        if !std::iter::once(copy)
+            .chain(rest.iter().copied())
+            .all(live_copy)
+        {
+            return Err((ObjectId(0), STORM_TRIGGER_BINDING_MISMATCH));
+        }
         let owner = pending.and_then(|pending| {
             let item = &pending.resolving_item;
             match &item.inline_effect {
@@ -6830,6 +6875,19 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
         }
     }
     Ok(())
+}
+
+/// Whether the printing `card_def` is a Storm card: its definition places a
+/// Storm trigger from the stack (`MaterializeStormCopies`), whatever the
+/// catalog (round 7). `e3::has_storm` names only the Eternal Storm cards, so
+/// it would not cover Weather the Storm.
+fn storm_printing_v1(card_def: u16) -> bool {
+    crate::trigger::triggers_for(card_def)
+        .iter()
+        .any(|trigger| {
+            trigger.home_zone == Zone::Stack
+                && (trigger.effect)() == EffectOp::MaterializeStormCopies
+        })
 }
 
 /// The Storm retarget step a pending continuation is at (rounds 5 and 6):
@@ -6935,6 +6993,16 @@ fn validate_storm_batch_v1(
         }
     }
     if created != distinct {
+        return Err(STORM_TRIGGER_BINDING_MISMATCH);
+    }
+    // While its trigger resolves, every copy of the batch is a live copy row
+    // on the stack: each was put above the trigger and none has resolved
+    // (round 7).
+    if !copies.iter().all(|id| {
+        state.stack.iter().any(|row| {
+            row.v4.stack_item_id == *id && row.kind == StackItemKind::Spell && row.is_copy
+        })
+    }) {
         return Err(STORM_TRIGGER_BINDING_MISMATCH);
     }
     // The resolving trigger's retarget step: its prompt, or its answered
@@ -51262,7 +51330,8 @@ mod tests {
                 validate_storm_cast_receipts_v1(&serde_round_trip(state)).expect_err(case);
             assert!(
                 refusal.contains(STORM_RECORD_INVALID)
-                    || refusal.contains(STORM_TRIGGER_BINDING_MISMATCH),
+                    || refusal.contains(STORM_TRIGGER_BINDING_MISMATCH)
+                    || refusal.contains(STORM_CAST_RECEIPT_MISMATCH),
                 "{case}: {refusal}"
             );
         };
@@ -51352,6 +51421,254 @@ mod tests {
             .push(CommittedEvent::StormCopyTargetsFinalizedV1 { copy: copies[0] })
             .unwrap();
         refused(&extra, "a finalization for Empty the Warrens' copy");
+    }
+
+    /// Review of PR #1165 round 6 (Neon), finding 1 (round 7). A cast receipt
+    /// an infoset export projected onto a generation-0 template is given back
+    /// its spell and checked like any other. Weather the Storm's completed
+    /// batch with its receipt so projected restores; with that projected
+    /// receipt's owner, controller, origin zone, cast index or stack identity
+    /// altered (zero, or another receipt's), it is refused.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_projected_receipts_are_checked_like_any_other() {
+        use crate::cast_identity_v1::ReceiptV1;
+        type ChangeV1<'a> = &'a dyn Fn(&mut ReceiptV1);
+
+        let (ceased, _) = weather_with_two_ceased_storm_copies();
+        let (_, CommittedEvent::StormTriggerPlacedV1 { cast, .. }) =
+            storm_placements_v1(&ceased)[0].clone()
+        else {
+            unreachable!();
+        };
+        let receipt_at = usize::try_from(cast).unwrap() - 1;
+        let other = ceased
+            .engine
+            .event_history
+            .iter()
+            .enumerate()
+            .find_map(|(at, event)| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if at != receipt_at => {
+                    Some(receipt.stack_item_id)
+                }
+                _ => None,
+            })
+            .expect("Lightning Bolt's receipt");
+        let edit = |state: &mut GameState, change: ChangeV1| {
+            let CommittedEvent::PublishedCastIdentityV1 { receipt } =
+                &mut state.engine.event_history[receipt_at]
+            else {
+                panic!("the cast's receipt precedes its marker");
+            };
+            change(receipt);
+        };
+        let mut projected = ceased.clone();
+        let template = push_history_template(&mut projected, PlayerId::P0);
+        edit(&mut projected, &|receipt| {
+            receipt.spell = template;
+            receipt.origin_zone_change_count = 0;
+            receipt.stack_zone_change_count = 0;
+        });
+        validate_storm_cast_receipts_v1(&serde_round_trip(&projected))
+            .unwrap_or_else(|error| panic!("a projected receipt: {error}"));
+        let cases: [(&str, ChangeV1); 6] = [
+            ("its owner", &|receipt| receipt.owner = PlayerId::P1),
+            ("its controller", &|receipt| {
+                receipt.controller = PlayerId::P1
+            }),
+            ("its origin zone", &|receipt| {
+                receipt.origin_zone = Zone::Stack
+            }),
+            ("its cast index", &|receipt| {
+                receipt.spell_cast_history_index += 1
+            }),
+            ("a zero stack identity", &|receipt| {
+                receipt.stack_item_id = StackItemId::default()
+            }),
+            ("another receipt's stack identity", &|receipt| {
+                receipt.stack_item_id = other
+            }),
+        ];
+        for (case, change) in cases {
+            let mut altered = projected.clone();
+            edit(&mut altered, change);
+            let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(&altered))
+                .expect_err(&format!("a projected receipt with {case} altered"));
+            assert!(
+                refusal.contains(STORM_CAST_RECEIPT_MISMATCH),
+                "a projected receipt with {case} altered: {refusal}"
+            );
+        }
+    }
+
+    /// Review of PR #1165 round 6 (Neon), finding 2 (round 7). A save with no
+    /// Storm records still has its retarget step checked. Brain Freeze's
+    /// legacy prompt (its records stripped) restores, and so does its answer
+    /// not yet applied; the same prompt, or that answer, on the Brain Freeze
+    /// spell instead of its Storm trigger is refused.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_retarget_steps_need_their_storm_trigger_without_records() {
+        const STORM_RECORDS: [&str; 3] = [
+            "StormTriggerPlacedV1",
+            "StormCopiesCreatedV1",
+            "StormCopyTargetsFinalizedV1",
+        ];
+        let mut legacy = brain_freeze_after_two_petals_v1();
+        drive_storm_v1(&mut legacy, "legacy prompt", &|state: &GameState| {
+            state.engine.pending_effect.is_some()
+        });
+        assert_eq!(strip_history_events(&mut legacy, &STORM_RECORDS), 2);
+        let mut between = legacy.clone();
+        issue_and_step_for_test(&mut between, Action::FinishEffectSelection).unwrap();
+        assert!(between
+            .engine
+            .pending_effect
+            .as_ref()
+            .is_some_and(|pending| pending.choice.is_none()));
+        let spell_row = legacy
+            .stack
+            .iter()
+            .find(|row| row.kind == StackItemKind::Spell && !row.is_copy)
+            .expect("Brain Freeze waits")
+            .clone();
+        for (case, state) in [("the prompt", legacy), ("the answer", between)] {
+            validate_storm_cast_receipts_v1(&serde_round_trip(&state))
+                .unwrap_or_else(|error| panic!("{case} on its trigger: {error}"));
+            let mut moved = state.clone();
+            moved.engine.pending_effect.as_mut().unwrap().resolving_item = spell_row.clone();
+            let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(&moved))
+                .expect_err(&format!("{case} on the spell"));
+            assert!(
+                refusal.contains(STORM_TRIGGER_BINDING_MISMATCH),
+                "{case} on the spell: {refusal}"
+            );
+        }
+    }
+
+    /// Review of PR #1165 round 6 (Neon), finding 3 (round 7). The copies a
+    /// retarget step names are live copy rows on the stack. The second cast's
+    /// completed batch with its last finalization removed, its Storm trigger
+    /// put back on the stack, and its third retarget prompt pending again for
+    /// the ceased third copy is refused.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_retarget_steps_name_live_copies() {
+        for fixture in brain_freeze_recasts_v1() {
+            let bounce = fixture.bounce;
+            let mut prompt = fixture.three_rows.clone();
+            drive_storm_v1(&mut prompt, bounce, &|state: &GameState| {
+                state.engine.pending_effect.is_some()
+            });
+            for _ in 0..2 {
+                issue_and_step_for_test(&mut prompt, Action::FinishEffectSelection).unwrap();
+                assert!(matches!(
+                    advance_until_decision(&mut prompt),
+                    Decision::ChooseEffectTargets { .. }
+                ));
+            }
+            let (second, _) = storm_trigger_row_v1(&fixture.three_rows, 2);
+            let mut revived = fixture.one_row.clone();
+            let last = revived
+                .engine
+                .event_history
+                .of_kinds_v2(&[EventKindV1::StormCopyTargetsFinalizedV1])
+                .map(|(at, _)| at)
+                .last()
+                .unwrap();
+            revived.engine.event_history.remove(last);
+            revived.stack.push(second);
+            revived.engine.pending_effect = prompt.engine.pending_effect.clone();
+            let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(&revived))
+                .expect_err(&format!("{bounce}: a retarget step for a ceased copy"));
+            assert!(
+                refusal.contains(STORM_TRIGGER_BINDING_MISMATCH),
+                "{bounce}: {refusal}"
+            );
+        }
+    }
+
+    /// Review of PR #1165 round 6 (Neon), advisories (round 7). A placement
+    /// record's cast must be a Storm card's, by its checked receipt, even
+    /// with no batch yet; and a Storm trigger's identity, placed or in a
+    /// batch record, is no cast receipt's and no copy's. Refused: a placement
+    /// for Lotus Petal's cast, and the second cast's completed batch with its
+    /// trigger renamed, in both records, to Lotus Petal's receipt identity or
+    /// to its own first copy's.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_placement_printings_and_trigger_identities_are_checked() {
+        let refused = |state: &GameState, case: &str| {
+            let refusal =
+                validate_storm_cast_receipts_v1(&serde_round_trip(state)).expect_err(case);
+            assert!(
+                refusal.contains(STORM_RECORD_INVALID)
+                    || refusal.contains(STORM_CAST_RECEIPT_MISMATCH),
+                "{case}: {refusal}"
+            );
+        };
+        let petal = card_id_by_name("Lotus Petal").unwrap();
+        for fixture in brain_freeze_recasts_v1() {
+            let bounce = fixture.bounce;
+            let history = &fixture.three_rows.engine.event_history;
+            let (petal_cast, petal_receipt) = history
+                .iter()
+                .enumerate()
+                .find_map(|(at, event)| match event {
+                    CommittedEvent::SpellCast { spell, .. }
+                        if fixture.three_rows.objects.get(*spell).card_def == petal =>
+                    {
+                        match history.get(at - 1) {
+                            Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => {
+                                Some((at, receipt.stack_item_id))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .expect("Lotus Petal's cast and receipt");
+            let mut petal_placed = fixture.three_rows.clone();
+            petal_placed
+                .engine
+                .event_history
+                .push(CommittedEvent::StormTriggerPlacedV1 {
+                    trigger: StackItemId(petal_placed.engine.next_stack_item_id),
+                    cast: u32::try_from(petal_cast).unwrap(),
+                    entitled: 0,
+                })
+                .unwrap();
+            refused(
+                &petal_placed,
+                &format!("{bounce}: a placement for Lotus Petal's cast"),
+            );
+
+            let (_, batch) = storm_records_v1(&fixture.one_row).pop().unwrap();
+            let CommittedEvent::StormCopiesCreatedV1 { copies, .. } = batch else {
+                unreachable!();
+            };
+            for (case, renamed) in [
+                ("Lotus Petal's receipt identity", petal_receipt),
+                ("its own first copy's identity", copies[0]),
+            ] {
+                let mut state = fixture.one_row.clone();
+                let (placed_at, _) = storm_placements_v1(&state)[1].clone();
+                let (batch_at, _) = storm_records_v1(&state).pop().unwrap();
+                for at in [placed_at, batch_at] {
+                    match &mut state.engine.event_history[at] {
+                        CommittedEvent::StormTriggerPlacedV1 { trigger, .. }
+                        | CommittedEvent::StormCopiesCreatedV1 { trigger, .. } => {
+                            *trigger = renamed;
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+                refused(
+                    &state,
+                    &format!("{bounce}: the completed batch's trigger renamed to {case}"),
+                );
+            }
+        }
     }
 
     /// Review of PR #1165 round 2, advisory made a fix: the Storm records are
