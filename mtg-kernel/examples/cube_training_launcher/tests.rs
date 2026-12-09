@@ -1136,6 +1136,14 @@ fn m5_manifest_with(
     manifest
 }
 
+/// The authorized host of `lineage` under `spec`'s admitted inputs (PR4: the
+/// latest lead-signed replacement, else the committed first-preparation host).
+fn m5_authorized(root: &Path, spec: &Value, lineage: u64) -> Option<String> {
+    let inputs: m5::M5Inputs = serde_json::from_value(spec.clone()).unwrap();
+    let admitted = m5::admit(&inputs).unwrap();
+    m5::authorized_host(root, &admitted, lineage).unwrap()
+}
+
 /// Writes `manifest` as the spec's pinned manifest and prefix.
 fn m5_use_manifest(root: &Path, spec: &mut Value, manifest: &str) {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -1236,6 +1244,9 @@ fn m5_fixture(root: &Path) -> (Args, Value) {
         "card_index_sha256":d8["card_index_sha256"],
         "build_record":build_record,"pilot_config":pilot_config,"baseline":baseline,
     });
+    // PR4 round A4 item B: the dealer documents Gate 4's panel is assembled
+    // from, which prep-panel and every B open on that panel read.
+    a3_tests::with_dealer_inputs(root, &mut spec);
     let args = m5_args(root, "m5-prepare", "b1");
     // The genesis digest does not depend on the pinned initial-state label.
     m5_write_manifest(root, &mut spec, json!({}), &"00".repeat(32));
@@ -1959,6 +1970,10 @@ fn m5_signature_fragments_and_pending_lines_never_authorize() {
     );
 }
 
+/// The host-change refusal's advice after its authorized host (PR4: ruling 3,
+/// refinements 1 to 3), spelled out here so a wording change fails the tests.
+const HOST_CHANGE: &str = "another host takes over only under a lead-signed resume host sidecar whose note binds it as the destination";
+
 #[test]
 fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
     let root = Scratch::new();
@@ -2023,8 +2038,9 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
         );
     }
 
-    // Refinement 3: PR2 refuses any host change. A resume entry carries no host
-    // text; its signed sidecar carries the evidence and names the recorded host.
+    // Refinement 3 (PR4): another host takes over only under a lead-signed host
+    // sidecar. A resume entry carries no host text; its signed sidecar carries
+    // the evidence and names the authorized host.
     let mut manifest = m5_manifest(&spec, json!({}), &state);
     append_entry(
         &mut manifest,
@@ -2051,9 +2067,14 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
         |_| Ok(()),
     )
     .unwrap());
-    assert_eq!(
-        m5::authorized_host(&plain, 1).unwrap().as_deref(),
-        Some(machine.as_str())
+    // Round B2 (Neon finding 1): once the host is committed, the lineage's
+    // resume entry 6 needs its sidecar; without one no host is authorized.
+    let error = m5::authorized_host(&plain, &admitted_now().1, 1)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("resume entry 6 of lineage 1 needs its signed host sidecar"),
+        "{error}"
     );
     assert!(!m5::provisional_host_path(&plain, 1).exists());
     let resume_args = Args::parse(&[
@@ -2080,12 +2101,22 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
     // A signed sidecar naming the recorded host passes every host check (and
     // stops later, at the missing training_run entry).
     write_host_sidecar(&root.0, 6, &machine, true);
+    assert_eq!(
+        m5::authorized_host(&plain, &admitted_now().1, 1)
+            .unwrap()
+            .as_deref(),
+        Some(machine.as_str())
+    );
     let error = resume_error();
     assert!(error.contains("missing training_run entry"), "{error}");
-    // A signed sidecar naming any other host is refused: no host change in PR2.
+    // PR4: a signed sidecar naming another host makes that host the lineage's
+    // authorized host, so this machine is refused, naming the replacement.
     write_host_sidecar(&root.0, 6, "replacement-host", true);
     let error = resume_error();
-    assert!(error.contains("refuses any host change"), "{error}");
+    assert!(
+        error.contains("authorized host is replacement-host"),
+        "{error}"
+    );
     // Unsigned, or absent, the sidecar is refused before the driver.
     write_host_sidecar(&root.0, 6, &machine, false);
     assert!(resume_error().contains("signature line"));
@@ -2111,7 +2142,9 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
             "{extra}: {error}"
         );
     }
-    // A lineage committed to another host refuses this machine and creates nothing.
+    // A lineage committed to another host refuses this machine and creates
+    // nothing (resume entry 6 has a signed sidecar again, for that host).
+    write_host_sidecar(&root.0, 6, "another-host", true);
     let elsewhere = root.0.join("elsewhere");
     fs::create_dir_all(&elsewhere).unwrap();
     assert_eq!(
@@ -2132,7 +2165,7 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
     .to_string();
     // Round 16 finding 1: a lineage committed to another host is a host
     // change, refused as such (never "clear and rerun" on this machine).
-    assert!(error.contains("refuses any host change"), "{error}");
+    assert!(error.contains(HOST_CHANGE), "{error}");
     assert!(!error.contains("clear"), "{error}");
     assert!(!elsewhere.join("b1").exists());
 }
@@ -2309,11 +2342,11 @@ fn m5_interrupted_first_preparation_retries_on_any_host() {
     let machine = m5::machine_host().unwrap();
     m5::write_provisional_host(&root.0, 1, "another-host").unwrap();
     assert!(m5::provisional_host_path(&root.0, 1).is_file());
-    assert_eq!(m5::authorized_host(&root.0, 1).unwrap(), None);
+    assert_eq!(m5_authorized(&root.0, &spec, 1), None);
     let prepared = m5_launch(&args, &spec).unwrap().pop().unwrap();
     assert_eq!(prepared["status"], "prepared");
     assert_eq!(
-        m5::authorized_host(&root.0, 1).unwrap().as_deref(),
+        m5_authorized(&root.0, &spec, 1).as_deref(),
         Some(machine.as_str())
     );
     assert!(!m5::provisional_host_path(&root.0, 1).exists());
@@ -2325,7 +2358,7 @@ fn m5_interrupted_first_preparation_retries_on_any_host() {
         "another-host"
     );
     let error = m5_launch(&args, &spec).unwrap_err().to_string();
-    assert!(error.contains("refuses any host change"), "{error}");
+    assert!(error.contains(HOST_CHANGE), "{error}");
     assert!(!other.0.join("b1").exists());
 }
 
@@ -2401,7 +2434,7 @@ fn write_host_sidecar(manifest_dir: &Path, seq: u64, host: &str, signed: bool) {
     let note = write_pin(
         manifest_dir,
         &format!("resume-{seq}.note.md"),
-        format!("Host claim renewed.\n{line}\n").as_bytes(),
+        format!("Host claim renewed.\nDestination host: {host}\n{line}\n").as_bytes(),
     );
     let mut sidecar = json!({"schema":"mtg-kernel-m5-resume-host/v1","entry_seq":seq,
         "host":host,"host_loss_evidence":"the claim lapsed and was renewed"});
@@ -2556,6 +2589,9 @@ fn m5_resume_receipts_through_admission_on_two_hosts_match() {
             "resume",
             json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0}),
         );
+        // PR4 round A3 item 4: B1 opens, resumed too, only on Gate 4's pin and its
+        // evidence (appended last, so the entries above keep their numbers).
+        a3_tests::append_panel_pin(&root.0, &mut manifest, "v1");
         fs::write(&path, &manifest).unwrap();
         fixture_git(&repo, &["add", "--", relative]);
         fixture_git(&repo, &["commit", "-qm", "Record the claim renewal"]);
@@ -2576,13 +2612,18 @@ fn m5_resume_receipts_through_admission_on_two_hosts_match() {
         ])
         .unwrap();
         // The receipt is published when the driver opens. P1 then plays only
-        // through its certified export, in a supervised D9 worker (PR3). This
-        // test binary is no launcher, so that worker exits before it is ready,
-        // and the run ends on a process-death stop before any game.
+        // through its certified export, in a supervised D9 worker (PR3). PR4:
+        // the worker is a stable scripted one that answers ready and exits 41
+        // in its first game, so the run ends on that process-death stop and
+        // never relies on how libtest answers the worker flag.
+        pr4_tests::use_scripted_d9_worker(&spec, "die-in-game");
         let receipts = m5_launch_writes(&resume_args, &spec).unwrap();
+        pr4_tests::clear_scripted_d9_worker();
         let exit = receipts.last().unwrap();
         assert_eq!(exit["event"], "exit", "{exit}");
         assert_eq!(exit["stop_kind"], "process_death", "{exit}");
+        let death = fs::read_to_string(root.0.join("b1/stops/stop-0000.error.txt")).unwrap();
+        assert_eq!(worker::failure_exit_code(&death), Some(41), "{death}");
         let receipt = fs::read(root.0.join("b1/resumes/entry-00000000000000000007.json")).unwrap();
         assert!(!String::from_utf8_lossy(&receipt).contains(host));
         results.push((
@@ -2961,10 +3002,7 @@ fn m5_first_preparation_states_follow_the_table() {
             m5_set_host(Some("host-b"));
             let again = m5_launch(&args, &spec).unwrap().pop().unwrap();
             assert_eq!(again["run_json_sha256"], first["run_json_sha256"], "{step}");
-            assert_eq!(
-                m5::authorized_host(&root.0, 1).unwrap().as_deref(),
-                Some("host-b")
-            );
+            assert_eq!(m5_authorized(&root.0, &spec, 1).as_deref(), Some("host-b"));
             assert!(!provisional.exists(), "{step}");
             continue;
         }
@@ -2988,10 +3026,7 @@ fn m5_first_preparation_states_follow_the_table() {
             );
             let advice = error.to_string();
             if expected == AuthorizedElsewhere {
-                assert!(
-                    advice.contains("refuses any host change"),
-                    "{step}: {advice}"
-                );
+                assert!(advice.contains(HOST_CHANGE), "{step}: {advice}");
                 assert!(!advice.contains("clear"), "{step}: {advice}");
             } else {
                 assert!(
@@ -3021,7 +3056,7 @@ fn m5_first_preparation_states_follow_the_table() {
         m5_set_host(Some(rerun_host));
         let again = m5_launch(&args, &spec).unwrap().pop().unwrap();
         assert_eq!(
-            m5::authorized_host(&root.0, 1).unwrap().as_deref(),
+            m5_authorized(&root.0, &spec, 1).as_deref(),
             Some(rerun_host),
             "{step}"
         );
@@ -3540,9 +3575,7 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
     let restore = |run: &str| {
         format!("have the lead restore or fix the named input or tool, then rerun {run}; nothing is cleared")
     };
-    let change = |host: &str| {
-        format!("the lineage's authorized host is {host}; PR2 refuses any host change")
-    };
+    let change = |host: &str| format!("the lineage's authorized host is {host}; {HOST_CHANGE}");
     let resolve = |run: &str| {
         format!("have the lead resolve the store error, then rerun {run}; nothing is cleared")
     };
@@ -3905,6 +3938,8 @@ fn m5_interrupted_run_without_proof_gets_signed_resume_advice() {
     );
     m5_use_manifest(&root.0, &mut training, &manifest);
     training["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    // PR4 round A3 item 4: B1 opens only on Gate 4's pin and its evidence.
+    a3_tests::pin_panel(&root.0, &mut training, "v1");
     fs::write(root.0.join("b1/runner-active.json"), b"null\n").unwrap();
     // Round 22 finding 3: a refusal, so the snapshot helper checks it.
     let error = m5_launch(&m5_args(&root.0, "m5-run", "b1"), &training).unwrap_err();
@@ -3976,6 +4011,8 @@ fn m5_damaged_pending_commit_gets_the_phase_advice() {
     );
     m5_use_manifest(&root.0, &mut training, &manifest);
     training["manifest_prefix_sha256"] = json!(prepared["prefix_sha256"]);
+    // PR4 round A3 item 4: B1 opens only on Gate 4's pin and its evidence.
+    a3_tests::pin_panel(&root.0, &mut training, "v1");
     fs::write(root.0.join("b1/runner-active.json"), b"null\n").unwrap();
     let pending = root.0.join("b1/pending/update-0000");
     fs::create_dir_all(&pending).unwrap();
@@ -4129,6 +4166,9 @@ fn m5_an_unneeded_resume_entry_is_a_usage_refusal() {
         "resume",
         json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0}),
     );
+    // PR4 round A3 item 4: B1 opens, resumed too, only on Gate 4's pin and its
+    // evidence (appended last, so the entries above keep their numbers).
+    a3_tests::append_panel_pin(&root.0, &mut manifest, "v1");
     fs::write(&path, &manifest).unwrap();
     fixture_git(&repo, &["add", "--", relative]);
     fixture_git(&repo, &["commit", "-qm", "Pin b1 and a resume"]);
@@ -4249,6 +4289,9 @@ fn m5_a_wrong_batch_resume_entry_asks_for_the_matching_entry() {
         "resume",
         json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":1}),
     );
+    // PR4 round A3 item 4: B1 opens, resumed too, only on Gate 4's pin and its
+    // evidence (appended last, so the entries above keep their numbers).
+    a3_tests::append_panel_pin(&root.0, &mut manifest, "v1");
     fs::write(&path, &manifest).unwrap();
     fixture_git(&repo, &["add", "--", relative]);
     fixture_git(
@@ -4489,6 +4532,9 @@ fn m5_a_records_repository_failure_is_external_through_the_real_conversion() {
         "resume",
         json!({"run_id":"m5-train/b1","last_published_update":0,"resume_batch":0}),
     );
+    // PR4 round A3 item 4: B1 opens, resumed too, only on Gate 4's pin and its
+    // evidence (appended last, so the entries above keep their numbers).
+    a3_tests::append_panel_pin(&root.0, &mut manifest, "v1");
     fs::write(&path, &manifest).unwrap();
     write_host_sidecar(&proof, 7, "host-a", true);
     let mut spec = spec.clone();
@@ -4516,6 +4562,11 @@ fn m5_a_records_repository_failure_is_external_through_the_real_conversion() {
         "{message}"
     );
     assert!(message.contains("external failure"), "{message}");
+    // PR2 round 27 advisory: the diagnostic is git's own rev-parse failure.
+    assert!(
+        message.contains("cannot verify resume commit using git rev-parse"),
+        "{message}"
+    );
     assert!(message.contains("nothing is cleared"), "{message}");
     assert!(!message.contains("have the lead clear"), "{message}");
     assert!(root.0.join("b1/runner-active.json").is_file());
@@ -4525,3 +4576,29 @@ fn m5_a_records_repository_failure_is_external_through_the_real_conversion() {
 // PR3: the D9 learned pilot in supervised workers and its M5 wiring.
 #[path = "d9_tests.rs"]
 mod d9_tests;
+
+// PR4: D12's calibration stage, the dose ordinal map and the read stages.
+#[path = "pr4_tests.rs"]
+mod pr4_tests;
+
+// PR4 round A3: the panel pin's evidence, the calibration rerun's
+// reconciliation, and the conformance suite shared with the Python readers.
+#[path = "a3_tests.rs"]
+mod a3_tests;
+
+// PR4 round A4: the differential mutation harness over the conformance suite,
+// and the panel's provenance.
+#[path = "a4_tests.rs"]
+mod a4_tests;
+
+// PR4 round B2: one resolver of the authorized host at every site.
+#[path = "b2_tests.rs"]
+mod b2_tests;
+
+// PR4 round B3: the execution slots by their own metadata.
+#[path = "b3_tests.rs"]
+mod b3_tests;
+
+// PR4 round B4: one read path, enforced by a scan of the whole area by tokens.
+#[path = "b4_tests.rs"]
+mod b4_tests;

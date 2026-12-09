@@ -22,6 +22,12 @@
 //! `cube_training_launcher_v1 m5-prepare|m5-run ROOT b<n>|k1|k1r<n> INPUTS.json --threads N`,
 //! and `m4-smoke ROOT smoke INPUTS.json --threads N` for D15's isolated uniform smoke.
 //! See `cube_training_launcher/m5.rs` for the M5 inputs and manifest entries.
+//!
+//! PR4: `m5-calibrate ROOT v<n> M5-INPUTS.json --threads N` runs D12's ring
+//! (`cube_training_launcher/calibrate.rs`), and `m5-prep|m5-read ROOT SET
+//! M5-INPUTS.json --execution E --threads N` run a `dose-m5` read set `SET`
+//! (`dose-m5/v<n>/<set>` under ROOT) with P1 in supervised D9 workers
+//! (`cube_training_launcher/reads.rs`).
 
 mtg_kernel::fast_global_allocator!();
 
@@ -83,6 +89,17 @@ impl PilotProvider for Supervised {
     }
 }
 
+/// PR4 round B2 (Neon finding 5, advisory 1): a launcher input (an inputs
+/// file, a pinned input, a signed note or sidecar, a store or set file) is
+/// opened only once its own metadata (lstat: a link is not followed) shows a
+/// regular file. A link, a folder or a FIFO is refused before any open, alike
+/// on every platform (a FIFO would block the open). An absent path keeps its
+/// own NotFound error. PR4 round B4: the library's one read path,
+/// `read_regular_file_v1`, which applies that check.
+pub(crate) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    mtg_kernel::cube_training_driver_v1::read_regular_file_v1(path)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pinned {
@@ -91,7 +108,7 @@ struct Pinned {
 }
 impl Pinned {
     fn read(&self) -> ResultBox<Vec<u8>> {
-        let bytes = fs::read(&self.path)?;
+        let bytes = read_regular(&self.path)?;
         if sha256_hex(&bytes) != self.sha256 {
             return Err(format!("sha256 mismatch for {}", self.path.display()).into());
         }
@@ -228,7 +245,9 @@ fn value_names_host(value: &Value, host: &str) -> bool {
 /// so the same bytes are scanned and parsed.
 fn read_table_bytes(path: &Path) -> ResultBox<Vec<u8>> {
     const CAP: u64 = 64 * 1024 * 1024;
-    let file = fs::File::open(path)?;
+    // PR4 round B4: the library's one open (a regular file by its own
+    // metadata before the open).
+    let file = mtg_kernel::cube_training_driver_v1::open_regular_file_v1(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > CAP {
         return Err("the table must be a regular file of at most 64 MiB".into());
@@ -267,14 +286,14 @@ impl TablePins<'_> {
     }
 
     fn load(&self) -> ResultBox<Tables> {
-        let source = match self.host {
-            None => CubeTableSourceV1::read_v1(&self.cube_table.path, &self.cube_table.sha256)?,
-            Some(host) => {
-                let bytes = read_table_bytes(&self.cube_table.path)?;
-                refuse_host_bytes("the cube table", &bytes, host)?;
-                CubeTableSourceV1::from_bytes_v1(&bytes, &self.cube_table.sha256)?
-            }
-        };
+        // PR4 round B3: one read of the table, by its own metadata, on both
+        // paths (D8 read it through CubeTableSourceV1::read_v1, which follows
+        // a link); in M5 the same bytes are host-scanned.
+        let bytes = read_table_bytes(&self.cube_table.path)?;
+        if let Some(host) = self.host {
+            refuse_host_bytes("the cube table", &bytes, host)?;
+        }
+        let source = CubeTableSourceV1::from_bytes_v1(&bytes, &self.cube_table.sha256)?;
         let list = self.read(self.cube_list, "the cube list")?;
         let list = std::str::from_utf8(&list)?;
         let (index, _) = CardIndexV1::provisional_v1(list, &source)?;
@@ -507,6 +526,12 @@ enum Mode {
     D8,
     M5,
     Smoke,
+    /// PR4: D12's ring.
+    Calibrate,
+    /// PR4: a dose-m5 prep set.
+    Prep,
+    /// PR4: a dose-m5 plan set.
+    Read,
 }
 
 #[derive(Clone)]
@@ -520,9 +545,35 @@ struct Args {
     resume: Option<(u64, PathBuf)>,
     typed_uniform_pilot: bool,
     fill_pod_tails: bool,
+    /// PR4: the read set's execution (`m5-prep`, `m5-read`).
+    execution: Option<u64>,
 }
 impl Args {
     fn parse(args: &[String]) -> ResultBox<Self> {
+        if let [stage, root, set, inputs, execution_flag, execution, threads_flag, threads] = args {
+            if matches!(stage.as_str(), "m5-prep" | "m5-read") {
+                let threads: usize = threads.parse()?;
+                if execution_flag != "--execution" || threads_flag != "--threads" || threads == 0 {
+                    return Err("usage: m5-prep|m5-read ROOT dose-m5/v<n>/<set> M5-INPUTS.json --execution E --threads N".into());
+                }
+                return Ok(Self {
+                    mode: if stage == "m5-prep" {
+                        Mode::Prep
+                    } else {
+                        Mode::Read
+                    },
+                    prepare: false,
+                    root: root.into(),
+                    run: set.clone(),
+                    inputs: inputs.into(),
+                    threads,
+                    resume: None,
+                    typed_uniform_pilot: false,
+                    fill_pod_tails: false,
+                    execution: Some(execution.parse()?),
+                });
+            }
+        }
         let [stage, root, run, inputs, threads_flag, threads, rest @ ..] = args else {
             return Err("usage: prepare|run ROOT b<n>|k<n> INPUTS.json --threads N [--resume-entry SEQ --records-repository PATH] [--typed-uniform-pilot] [--fill-pod-tails] | m5-prepare|m5-run ROOT b<n>|k<n>|k<n>r<m> M5-INPUTS.json --threads N [--resume-entry SEQ --records-repository PATH] (k2 waits for Gate 5) | m4-smoke ROOT RUN M5-INPUTS.json --threads N".into());
         };
@@ -533,12 +584,15 @@ impl Args {
             "m5-prepare" => (Mode::M5, true),
             "m5-run" => (Mode::M5, false),
             "m4-smoke" => (Mode::Smoke, false),
+            "m5-calibrate" => (Mode::Calibrate, false),
             _ => return Err("invalid stage, segment or thread count".into()),
         };
         let valid_run = match mode {
             Mode::D8 => parse_training_run(run).is_some(),
             Mode::M5 => mtg_kernel::cube_training_driver_v1::m5_run_phase(run).is_some(),
             Mode::Smoke => run == "smoke",
+            Mode::Calibrate => m5::calibration_run_number(run).is_some(),
+            Mode::Prep | Mode::Read => false,
         };
         if !valid_run || threads_flag != "--threads" || threads == 0 {
             return Err("invalid stage, segment or thread count".into());
@@ -577,6 +631,7 @@ impl Args {
             resume,
             typed_uniform_pilot,
             fill_pod_tails,
+            execution: None,
         })
     }
 }
@@ -597,7 +652,7 @@ fn training_entry<'a>(entries: &'a [Value], run: &str) -> ResultBox<Option<&'a V
 }
 
 fn verify_run(config: &RunConfig, entry: &Value) -> ResultBox<RunConfig> {
-    verify_run_bytes(config, entry, &fs::read(config.root.join("run.json"))?)
+    verify_run_bytes(config, entry, &read_regular(&config.root.join("run.json"))?)
 }
 
 /// `verify_run` on run.json bytes the caller has already read once.
@@ -660,7 +715,7 @@ struct CheckpointHeader {
 }
 
 fn stored_state_sha256(path: &Path) -> ResultBox<String> {
-    Ok(strict_json::<CheckpointHeader>(&fs::read(path)?)?.state_sha256)
+    Ok(strict_json::<CheckpointHeader>(&read_regular(path)?)?.state_sha256)
 }
 
 fn emit(value: Value) -> ResultBox<()> {
@@ -719,7 +774,7 @@ fn launch(args: &Args) -> ResultBox<bool> {
 }
 
 fn launch_with_pilots(args: &Args, pilots: &dyn PilotProvider) -> ResultBox<bool> {
-    let inputs: Inputs = serde_json::from_slice(&fs::read(&args.inputs)?)?;
+    let inputs: Inputs = serde_json::from_slice(&read_regular(&args.inputs)?)?;
     let data = inputs.load()?;
     let config = inputs.config(args, &data)?;
     execute(args, &inputs, data, config, pilots, emit)
@@ -842,7 +897,7 @@ fn execute(
                 &inputs.initial_state_sha256,
             )?;
             let path = builder_config.root.join("initial/checkpoint.json");
-            let stored_bytes = fs::read(&path)?;
+            let stored_bytes = read_regular(&path)?;
             let (stored, _, _) = load_checkpoint_read_only_bytes_v1(&stored_bytes, &data.table)?;
             if stored.state_sha256 != expected_initial_sha {
                 return Err("stored builder initial checkpoint state sha256 mismatch".into());
@@ -899,12 +954,12 @@ fn execute(
             return Err("prepare requires checkpoint 0".into());
         }
         output(
-            json!({"event":"exit","status":"prepared","run_id":format!("shakedown-pods/{}",args.run),"update":0,"checkpoint_state_sha256":driver.checkpoint_state_sha256(),"stop_kind":null,"run_json_sha256":sha256_hex(&fs::read(run_path)?),"tripwire":tripwire,"prefix_sha256":inputs.manifest_prefix_sha256}),
+            json!({"event":"exit","status":"prepared","run_id":format!("shakedown-pods/{}",args.run),"update":0,"checkpoint_state_sha256":driver.checkpoint_state_sha256(),"stop_kind":null,"run_json_sha256":sha256_hex(&read_regular(&run_path)?),"tripwire":tripwire,"prefix_sha256":inputs.manifest_prefix_sha256}),
         )?;
         Ok(true)
     } else {
         // Bind the entry to the record while this process holds runner.lock.
-        let persisted: RunConfig = serde_json::from_slice(&fs::read(&run_path)?)?;
+        let persisted: RunConfig = serde_json::from_slice(&read_regular(&run_path)?)?;
         verify_run(
             &RunConfig {
                 root: args.root.join(&args.run),
@@ -924,6 +979,12 @@ fn execute(
 
 fn main() -> ExitCode {
     let argv: Vec<_> = env::args().skip(1).collect();
+    // PR4: a dose-m5 read's pod worker, started by its supervisor.
+    if let [flag, rest @ ..] = argv.as_slice() {
+        if flag == m5::reads::WORKER_FLAG {
+            return m5::reads::run_worker(rest);
+        }
+    }
     if let [flag, path, interval] = argv.as_slice() {
         if flag == d9::D9_FLAG {
             return match interval
@@ -978,7 +1039,13 @@ fn failure_receipt(args: &Args, error: &dyn std::error::Error) -> Value {
         Mode::D8 => "shakedown-pods",
         Mode::M5 => mtg_kernel::cube_training_driver_v1::M5_NAMESPACE,
         Mode::Smoke => mtg_kernel::cube_training_driver_v1::M4_SMOKE_NAMESPACE,
+        Mode::Calibrate => mtg_kernel::cube_deck_signal_v1::CALIBRATION_NAMESPACE,
+        Mode::Prep | Mode::Read => "dose-m5",
     };
+    if matches!(args.mode, Mode::Calibrate | Mode::Prep | Mode::Read) {
+        // These stages own no training run directory and no stops/ ledger.
+        return json!({"event":"exit","status":"error","error":error.to_string(),"run_id":format!("{namespace}/{}",args.run)});
+    }
     let mut receipt = json!({"event":"exit","status":"error","error":error.to_string(),"run_id":format!("{namespace}/{}",args.run),"update":null,"checkpoint_state_sha256":null,"stop_kind":null});
     // D6 may have recorded the cause during open, before returning a driver.
     // Refinement 6: a failed lookup is reported in the receipt, never read as
@@ -1003,7 +1070,7 @@ fn failure_receipt(args: &Args, error: &dyn std::error::Error) -> Value {
         kind: String,
         batch_index: u64,
     }
-    let stop: Stop = match fs::read(&path)
+    let stop: Stop = match read_regular(&path)
         .map_err(|error| error.to_string())
         .and_then(|bytes| strict_json(&bytes).map_err(|error| error.to_string()))
     {

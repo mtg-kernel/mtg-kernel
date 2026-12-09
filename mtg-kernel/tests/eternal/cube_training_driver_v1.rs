@@ -646,6 +646,10 @@ fn head_updates_and_optimizer_state_cross_the_segment_boundary() {
     assert!(positions.windows(2).all(|window| window[0] < window[1]));
 }
 
+/// M5 PR4: the host `prune_checkpoint` checks the pruned update with, explicitly
+/// (PR2 round 14 advisory); these fixtures' sidecars never name it.
+const PRUNE_HOST: &str = "prune-host";
+
 #[test]
 fn pinned_league_snapshot_cannot_be_pruned() {
     let temp = TempTestDir::new("pinned");
@@ -657,7 +661,7 @@ fn pinned_league_snapshot_cannot_be_pruned() {
     .expect("open");
     let snapshot = temp.join("b1").join(&driver.league()[0].path);
     assert_eq!(
-        prune_checkpoint(&snapshot),
+        prune_checkpoint(&snapshot, PRUNE_HOST),
         Err(TrainingDriverError::PinnedCheckpoint)
     );
     assert!(snapshot.exists());
@@ -2047,7 +2051,7 @@ fn checkpoint_hash_covers_heads_lineage_league_and_pin_reasons() {
             error.to_string().contains("schema or state digest"),
             "{field}: {error}"
         );
-        let error = prune_checkpoint(&path).unwrap_err();
+        let error = prune_checkpoint(&path, PRUNE_HOST).unwrap_err();
         assert!(
             error.to_string().contains("schema or state digest"),
             "{field}: {error}"
@@ -2140,7 +2144,7 @@ fn checkpoint_sixteen_is_pinned_at_creation_and_recovered_after_copy_loss() {
         serde_json::json!(["league"])
     );
     assert_eq!(
-        prune_checkpoint(&snapshot),
+        prune_checkpoint(&snapshot, PRUNE_HOST),
         Err(TrainingDriverError::PinnedCheckpoint)
     );
     let commit = read_value(&root.join("updates/update-0015/commit.json"));
@@ -2150,7 +2154,7 @@ fn checkpoint_sixteen_is_pinned_at_creation_and_recovered_after_copy_loss() {
     drop(driver);
     fs::remove_file(&snapshot).unwrap();
     let old = root.join("updates/update-0000/checkpoint.json");
-    prune_checkpoint(&old).unwrap();
+    prune_checkpoint(&old, PRUNE_HOST).unwrap();
     assert!(!old.exists());
     assert!(old.with_file_name("checkpoint.pruned").exists());
 

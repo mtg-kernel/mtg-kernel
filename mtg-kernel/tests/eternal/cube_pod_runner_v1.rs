@@ -1758,6 +1758,7 @@ fn fixture_verification(decl_bytes: Vec<u8>, pinned_panel: Option<String>) -> Ru
         declaration_bytes: decl_bytes,
         pinned_panel_sha256: pinned_panel,
         shakedown_manifest: None,
+        m5_binding: None,
     }
 }
 
@@ -3446,7 +3447,11 @@ fn round2_watchdog_e0_complete_e1_stop_and_supervisor_process_death() {
                     .unwrap();
                 for g_idx in [0usize, 1, 2, 5] {
                     journal
-                        .record_game(&out.record.games[g_idx], &[out.timings[g_idx].clone()])
+                        .record_game(
+                            &out.record.games[g_idx],
+                            &[out.timings[g_idx].clone()],
+                            None,
+                        )
                         .unwrap();
                 }
                 // Append a truncated partial JSON line as if killed mid-write.
