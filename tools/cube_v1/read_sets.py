@@ -258,7 +258,8 @@ def load_entries(set_dir: Path, man: dict[str, Any]) -> dict[int, tuple[Any, str
     index_key = "pod_index" if man["kind"] == "plans" else "unit"
     folder = "plans" if man["kind"] == "plans" else "requests"
     listed = {e["file"] for e in man["plans"]}
-    present = {f"{folder}/{p.name}" for p in (set_dir / folder).glob("*")} if (set_dir / folder).exists() else set()
+    # PR4 round B2 (Neon advisory 2): every name, dotfiles included, as the Rust read_dir lists them.
+    present = {f"{folder}/{name}" for name in os.listdir(set_dir / folder)} if (set_dir / folder).exists() else set()
     if listed != present:
         raise SetError(f"{folder}/ holds {sorted(present - listed)} unlisted, lacks {sorted(listed - present)}")
     out = {}
@@ -328,11 +329,15 @@ def accept_prep_set(set_dir: Path, man: dict[str, Any] | None = None, *,
     first, end = man["units"]
     if units != list(range(first, end)):
         raise SetError("the prep manifest lists one request per unit of its range")
-    exec_dirs = sorted((p for p in set_dir.glob("exec-*") if p.is_dir()), key=lambda p: int(p.name[5:]))
-    if [int(p.name[5:]) for p in exec_dirs] != list(range(len(exec_dirs))):
+    # PR4 round B2 (Neon finding 3, advisory 2): every attempt, found by name whatever its type, has a manifest
+    # entry, and the attempts are exec-0, exec-1, ... without gaps, exactly as the Rust accept_prep_execution
+    # reconciles them; an unmanifested attempt, with or without a receipt, is refused.
+    attempts = _attempted_by_name(set_dir)
+    if attempts != list(range(len(attempts))):
         raise SetError("execution directories are exec-0, exec-1, ... without gaps")
-    if len(exec_dirs) > len(man["executions"]):
+    if len(attempts) > len(man["executions"]):
         raise SetError("an execution directory has no manifest entry")
+    exec_dirs = [set_dir / f"exec-{e}" for e in attempts]
     # Byte identity across every attempt: a unit's completed outputs must agree.
     completed: dict[int, dict[int, str]] = {}
     for e, exec_dir in enumerate(exec_dirs):
@@ -362,8 +367,11 @@ def accept_prep_set(set_dir: Path, man: dict[str, Any] | None = None, *,
 def _prep_receipt_problem(exec_dir: Path, man: dict[str, Any], e: int, units: list[int],
                           requests: dict[int, tuple[Any, str]]) -> str | None:
     path = exec_dir / "execution.json"
-    if not path.exists():
-        return "no receipt"
+    try:
+        if not _exec_receipt_present(exec_dir):
+            return "no receipt"
+    except SetError as exc:
+        return str(exc)
     # PR4 round A2 (advisory): a dose-m5 prep receipt names no platform; its manifest entry does.
     m5 = man["namespace"] in read_plans.M5_RESTART_NAMESPACES
     try:
@@ -381,7 +389,8 @@ def _prep_receipt_problem(exec_dir: Path, man: dict[str, Any], e: int, units: li
     listed = [o.get("unit") for o in rec["outputs"]] if isinstance(rec["outputs"], list) else None
     if listed is None or sorted(listed) != units or len(set(listed)) != len(listed):
         return "outputs do not list every unit exactly once"
-    prep_files = {p.name for p in (exec_dir / "prep").glob("*")} if (exec_dir / "prep").exists() else set()
+    # PR4 round B2 (Neon advisory 2): every name, dotfiles included, as the Rust read_dir lists them.
+    prep_files = set(os.listdir(exec_dir / "prep")) if (exec_dir / "prep").exists() else set()
     if prep_files != {f"unit-{u}.json" for u in units}:
         return "prep/ holds other files than the listed outputs"
     for out in rec["outputs"]:
@@ -553,6 +562,18 @@ def _check_tripwire_firing(firing: Any, where: str) -> dict[str, Any]:
     return firing
 
 
+def canonical_tripwire_firing(firing: Any, where: str) -> dict[str, Any]:
+    """A firing typed by _check_tripwire_firing, rebuilt in the key order the Rust TripwireFiring and
+    TripwireRule re-encode (the tag first), so a reordered firing fails a canonical comparison as in Rust
+    (PR4 round B2: shared by the read tripwire record and the calibration stop record)."""
+    _check_tripwire_firing(firing, where)
+    rule = firing["rule"]
+    canonical_rule = {"target": rule["target"]} | {
+        k: rule[k] for k in ("stop_kind", "card", "min_games", "rate_threshold_bits") if k in rule}
+    return {"window": firing["window"], "rule": canonical_rule, "games": firing["games"],
+            "denominator": firing["denominator"], "observed_rate_bits": firing["observed_rate_bits"]}
+
+
 def _canonical(path: Path, doc: dict[str, Any], where: str) -> None:
     """PR4 round A4 item A (review item 6): a pinned record is exactly its canonical bytes (the Rust
     to_canonical_pretty_json of its struct), never another encoding of the same values."""
@@ -567,14 +588,8 @@ def _read_tripwire_record(path: Path, where: str) -> dict[str, Any]:
             and all(_uint(doc[k]) for k in ("execution", "planned_games", "observed_games", "game", "pod_index"))
             and _uint(doc["pod_game"], 0xFFFFFFFF)):
         raise SetError(f"{where}: its fields are not typed")
-    _check_tripwire_firing(doc["firing"], where)
-    firing = doc["firing"]
-    rule = firing["rule"]
-    canonical_rule = {"target": rule["target"]} | {
-        k: rule[k] for k in ("stop_kind", "card", "min_games", "rate_threshold_bits") if k in rule}
-    canonical = {k: doc[k] for k in READ_TRIPWIRE_KEYS if k != "firing"} | {"firing": {
-        "window": firing["window"], "rule": canonical_rule, "games": firing["games"],
-        "denominator": firing["denominator"], "observed_rate_bits": firing["observed_rate_bits"]}}
+    canonical = {k: doc[k] for k in READ_TRIPWIRE_KEYS if k != "firing"} | {
+        "firing": canonical_tripwire_firing(doc["firing"], where)}
     _canonical(path, canonical, where)
     return doc
 
@@ -614,17 +629,44 @@ def _present(path: Path) -> bool:
     return True
 
 
+def _exec_receipt_present(exec_dir: Path) -> bool:
+    """PR4 round B2 (Neon finding 5): whether the execution directory holds a receipt, probed only once
+    exec_dir is a directory by its own metadata; anything else at exec-<e> (a regular file, a link, a FIFO)
+    is refused on every platform (the Rust exec_receipt_present's twin). An absent exec_dir holds none."""
+    try:
+        mode = os.lstat(exec_dir).st_mode
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise SetError(f"{exec_dir}: {exc}") from exc
+    if not stat.S_ISDIR(mode):
+        raise SetError(f"{exec_dir} is not a directory")
+    return _present(Path(exec_dir) / "execution.json")
+
+
+def _attempted_by_name(set_dir: Path) -> list[int]:
+    """PR4 round B2 (Neon advisory 2): the executions attempted, by name alone: every entry of set_dir named
+    exec-<e> or .supervisor-exec-<e>, dotfiles included, whatever its type and with no link followed, <e> a
+    decimal u64; no other name is an attempt (the Rust attempted_by_name's twin)."""
+    try:
+        names = os.listdir(set_dir)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise SetError(f"{set_dir}: {exc}") from exc
+    found = set()
+    for name in names:
+        m = re.fullmatch(r"(?:\.supervisor-)?exec-([0-9]+)", name)
+        if m and int(m.group(1)) <= pod_record.U64:
+            found.add(int(m.group(1)))
+    return sorted(found)
+
+
 def _attempt_indices(set_dir: Path, man: dict[str, Any]) -> list[int]:
     """PR4 round A4 item C (review item 4): the executions declared or attempted, an attempt being any entry
     named exec-<e> or .supervisor-exec-<e> whatever its type (enumerated by name before any type
     filter), the Rust attempt_indices' twin."""
-    found = {entry["execution"] for entry in man["executions"]}
-    if Path(set_dir).exists():
-        for path in Path(set_dir).iterdir():
-            m = re.fullmatch(r"(?:\.supervisor-)?exec-([0-9]+)", path.name)
-            if m:
-                found.add(int(m.group(1)))
-    return sorted(found)
+    return sorted({entry["execution"] for entry in man["executions"]} | set(_attempted_by_name(set_dir)))
 
 
 def execution_attempted(set_dir: Path, e: int) -> bool:
@@ -643,7 +685,7 @@ def m5_execution_state(set_dir: Path, man: dict[str, Any], e: int) -> dict[str, 
     if not execution_attempted(set_dir, e):
         return {"state": "declared" if e < len(man["executions"]) else "absent"}
     exec_dir = set_dir / f"exec-{e}"
-    if not _present(exec_dir / "execution.json"):
+    if not _exec_receipt_present(exec_dir):
         return {"state": "started"}
     if e >= len(man["executions"]):
         raise SetError(f"exec-{e} has a receipt but no manifest entry")
@@ -751,7 +793,7 @@ def m5_prep_execution_state(set_dir: Path, man: dict[str, Any], e: int) -> dict[
     if not execution_attempted(set_dir, e):
         return {"state": "declared" if e < len(man["executions"]) else "absent"}
     exec_dir = set_dir / f"exec-{e}"
-    if not _present(exec_dir / "execution.json"):
+    if not _exec_receipt_present(exec_dir):
         return {"state": "started"}
     if e >= len(man["executions"]):
         raise SetError(f"prep exec-{e} has a receipt but no manifest entry")
@@ -881,7 +923,7 @@ def _choose_m5_plan_execution(set_dir: Path, man: dict[str, Any]) -> dict[str, A
     e, standing = status["execution"], status["standing"]
     out: dict[str, Any] = {"execution": e, "records": {}, "expired": {}, "void": None, "standing": status}
     for i in range(e + 1):
-        if _present(set_dir / f"exec-{i}" / "execution.json"):
+        if _exec_receipt_present(set_dir / f"exec-{i}"):
             accepted = _plan_receipt(set_dir / f"exec-{i}", man, i, m5_rules=True)
             out["expired"][str(i)] = _expired(accepted["records"])
             if i == e or (standing == "pending" and i == 0):
@@ -1171,8 +1213,9 @@ def _exec_dirs_and_indices(set_dir: Path, man: dict[str, Any]) -> list[tuple[int
         for p in set_dir.iterdir():
             if not p.is_dir():
                 continue
-            m = re.fullmatch(r"(?:\.supervisor-)?exec-(\d+)", p.name)
-            if m:
+            # PR4 round B2: ASCII decimal u64 names only, as the Rust decimal_index reads them.
+            m = re.fullmatch(r"(?:\.supervisor-)?exec-([0-9]+)", p.name)
+            if m and int(m.group(1)) <= pod_record.U64:
                 e = int(m.group(1))
                 found.setdefault(e, set_dir / f"exec-{e}")
     return sorted(found.items())
@@ -1468,7 +1511,12 @@ def _m5_typed(value: Any, kind: str) -> bool:
                 and all(_m5_typed(value[k], t) for k, t in Q8_RECORD_TYPES.items()))
     if kind == "marks":
         return isinstance(value, dict) and set(value) == {"b1", "k1", "k2"} and all(
-            isinstance(v, dict) for v in value.values())
+            _m5_typed(v, "checkpoint_marks") for v in value.values())
+    if kind == "checkpoint_marks":
+        # PR4 round B2 (Neon advisory 3): the Rust CheckpointMarks, on every q8 record, referenced or not,
+        # as the Rust canonical_m5_entry decodes each entry whole.
+        return (isinstance(value, dict) and set(value) == {"dose_reads", "owner_views", "read_candidates"}
+                and all(isinstance(v, list) and all(_uint(x) for x in v) for v in value.values()))
     if kind == "lineage_run":
         return isinstance(value, str) and re.fullmatch(r"v[1-9][0-9]*", value) is not None
     raise AssertionError(kind)
@@ -1538,8 +1586,11 @@ def m5_manifest_entries(spec: M5ManifestSpec) -> list[dict[str, Any]]:
             if "note_path" in entry:
                 if entry["note_path"] != f"entry-{entry['seq']}.note.md":
                     raise SetError(f"manifest entry {entry['seq']} must name its note entry-{entry['seq']}.note.md")
+                note_path = Path(source).parent / entry["note_path"]
                 try:
-                    note = (Path(source).parent / entry["note_path"]).read_bytes()
+                    # PR4 round B2: by its own metadata first (a link, a folder or a FIFO is refused).
+                    _regular(note_path)
+                    note = note_path.read_bytes()
                 except OSError as exc:
                     raise SetError(f"the signed note {entry['note_path']} is absent ({exc})") from exc
                 if hashlib.sha256(note).hexdigest() != entry["note_sha256"]:

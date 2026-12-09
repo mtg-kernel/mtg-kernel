@@ -502,6 +502,169 @@ def plan_cases(plan_trees: dict, trees: dict, cases: list) -> None:
                "refused", "a folder with the staging name is no publisher debris")
 
 
+# ---------------------------------------------------------------------------------------------
+# PR4 round B2: rings with rows (a tripwire stop; the rerun rules of A3 item 7), prep sets with more than one
+# attempt (Neon finding 3), and file types by their own metadata (finding 5).
+
+RING_HALTS = (5, 9)
+
+
+def ring_row(execution: int, index: int, halt: bool) -> dict:
+    """One CalibrationLine in its struct's order: small, every field typed."""
+    end = ({"kind": "terminal", "code": "watchdog", "classification": "watchdog", "reason": "expired"} if halt
+           else {"kind": "natural", "winner_seat": 0, "reason": "life"})
+    return {"schema": dss.CALIBRATION_LINE_SCHEMA, "part": "B", "run": "v1", "execution": execution,
+            "index": index, "matchup": 0, "matchup_decks": [0, 1], "deal": 0, "seat": 0, "seat_decks": [0, 1],
+            "kinds": ["a", "b"], "colours": [None, None], "game_seed": index, "env_seed": index,
+            "episode": index, "decks": [[], []], "end": end, "completed": not halt,
+            "stop_kind": dss.CALIBRATION_WATCHDOG_STOP_KIND if halt else None, "driver_decisions": 0,
+            "physical_decisions": None, "policy_steps": None, "last_action_source": None,
+            "recent_action_source": None, "winner_player": None if halt else 0, "draw": False,
+            "score": None if halt else [1.0, 0.0], "first_player_seat": 0, "last_acting_seat": None,
+            "last_acting_arm": None}
+
+
+FIRING = {"window": 1, "rule": {"target": "stop_kind", "stop_kind": dss.CALIBRATION_WATCHDOG_STOP_KIND,
+                                "min_games": 2, "rate_threshold_bits": None},
+          "games": 2, "denominator": 1024, "observed_rate_bits": None}
+
+
+def ring_exec(execution: int, halts: tuple, observed: int, stop: str | None = None,
+              stop_game: int | None = None, firing: dict | None = None, *, stop_text: str | None = None,
+              sidecar_text: str | None = None, receipt_edit=None) -> dict:
+    """The files of ring execution `execution` of run v1, in the bytes the Rust writer publishes: `observed`
+    rows (a halt at each of `halts`), the sidecar of those rows, the stop record and the receipt."""
+    base = f"m5-calibration/v1/exec-{execution}"
+    rows = [ring_row(execution, i, i in halts) for i in range(observed)]
+    games = "".join(json.dumps(row, separators=(",", ":"), ensure_ascii=True) + "\n" for row in rows)
+    sampled = sum(1 for row in rows if dss.seed(["pilot-sample", "m5-calibration", "v1", 0, row["index"]])
+                  % dss.M5_SAMPLE_DENOM == 0)
+    sidecar = {"schema": dss.PILOT_PATH_SCHEMA, "namespace": "m5-calibration", "run": "v1", "segment": None,
+               "update": None, "pilot": P1_INFO, "sample_denom": dss.M5_SAMPLE_DENOM, "total_games": observed,
+               "sampled_games": sampled, "sampled_attempts": 0, "sampled_decisions": 0,
+               "sampled_refused_decisions": 0, "offered_decisions_null": 0, "offered_actions_null": 0,
+               "chosen_null": 0, "offered_decisions_by_card": {}, "offered_actions_by_card": {},
+               "chosen_by_card": {}}
+    files = {"games.jsonl": games, "pilot_path.json": sidecar_text or pretty(sidecar)}
+    if stop is not None:
+        files["stop.json"] = stop_text or pretty(
+            {"schema": dss.CALIBRATION_STOP_SCHEMA, "namespace": "m5-calibration", "run": "v1",
+             "execution": execution, "kind": stop, "game": stop_game, "observed_games": observed,
+             "firing": firing})
+    ended = ("complete" if stop is None else "watchdog_stop" if stop in ("hang", "watchdog_stop")
+             else "interrupted")
+    halted = [i for i in range(observed) if i in halts]
+    receipt = {"schema": dss.CALIBRATION_EXECUTION_SCHEMA, "namespace": "m5-calibration", "run": "v1",
+               "execution": execution, "planned_games": 1024, "observed_games": observed, "ended": ended,
+               "stop": stop, "watchdog_halts": halted,
+               "watchdog": dss._watchdog_disposition(execution, ended, stop, halted), "binary": BINARY,
+               "pilot": P1_INFO, "files": {name: sha(text) for name, text in sorted(files.items())}}
+    if receipt_edit is not None:
+        receipt = receipt_edit(receipt)
+    out = {f"{base}/{name}": text for name, text in files.items()}
+    out[f"{base}/timing.jsonl"] = ""
+    out[f"{base}/execution.json"] = pretty(receipt)
+    return out
+
+
+def swapped(doc: dict, first: str, second: str) -> dict:
+    """`doc` with members `first` and `second` in each other's place (a non-canonical order)."""
+    order = list(doc)
+    i, j = order.index(first), order.index(second)
+    order[i], order[j] = order[j], order[i]
+    return {key: doc[key] for key in order}
+
+
+def ring_rows_cases(trees: dict, cases: list) -> None:
+    trees["ring_tripwire"] = {"files": ring_exec(0, RING_HALTS, 1024, "tripwire", 1000, FIRING), "dirs": []}
+    trees["ring_rerun"] = {"files": ring_exec(0, RING_HALTS, 1024), "dirs": []}
+    admitted = {"binary": BINARY, "pilot": P1_INFO}
+
+    def case(cid: str, tree: str, execution: int, files: dict, expect: str, about: str) -> None:
+        cases.append({"id": cid, "check": "calibration", "trees": [tree],
+                      "edits": [{"op": "write", "path": path, "text": text} for path, text in sorted(files.items())],
+                      "args": {"run": "m5-calibration/v1", "run_id": "v1", "execution": execution,
+                               "admitted": admitted},
+                      "expect": expect, "about": about})
+
+    def tripwire(**kwargs) -> dict:
+        """The tripwire execution's files that its edits change (the tree holds the rest)."""
+        files = ring_exec(0, RING_HALTS, 1024, "tripwire", 1000, FIRING, **kwargs)
+        return {path: text for path, text in files.items() if text != trees["ring_tripwire"]["files"][path]}
+
+    case("E10", "ring_tripwire", 0, {}, "accepted",
+         "a ring stopped by its tripwire after every game, with its typed firing")
+    stop = {"schema": dss.CALIBRATION_STOP_SCHEMA, "namespace": "m5-calibration", "run": "v1", "execution": 0,
+            "kind": "tripwire", "game": 1000, "observed_games": 1024, "firing": FIRING}
+    case("E11", "ring_tripwire", 0, tripwire(stop_text=pretty(stop | {"firing": FIRING | {"games": "2"}})),
+         "refused", "a tripwire stop whose firing is untyped (Neon finding 4), its digest pinned")
+    case("E12", "ring_tripwire", 0,
+         tripwire(stop_text=pretty(stop | {"firing": swapped(FIRING, "window", "rule")})),
+         "refused", "a firing in another key order than its struct's (Neon finding 4), its digest pinned")
+    sidecar = json.loads(trees["ring_tripwire"]["files"]["m5-calibration/v1/exec-0/pilot_path.json"])
+    case("E13", "ring_tripwire", 0,
+         tripwire(sidecar_text=pretty(sidecar | {"pilot": swapped(P1_INFO, "kind", "pin")})),
+         "refused", "a sidecar whose pilot is in another key order (Neon finding 4), its digest pinned")
+    case("E14", "ring_tripwire", 0,
+         tripwire(receipt_edit=lambda r: r | {"files": swapped(r["files"], "games.jsonl", "stop.json")}),
+         "refused", "a receipt whose files are out of their sorted order (Neon finding 4)")
+    case("E15", "ring_tripwire", 0,
+         tripwire(receipt_edit=lambda r: r | {"pilot": swapped(r["pilot"], "kind", "decoding")}),
+         "refused", "a receipt whose pilot is in another key order (Neon finding 4)")
+    # A3 item 7, standalone: the rerun stops at its first event in logical game order (a tie to the death).
+    rerun = [
+        ("E16", (), 7, "process_death", 7, "accepted", "a rerun that died at game 7, no expiry before it"),
+        ("E17", (5,), 6, "hang", 5, "accepted", "a rerun that expired on game 5, which execution 0 halted on"),
+        ("E18", (6,), 7, "watchdog_stop", 6, "accepted", "a rerun that expired on game 6, a new expiry"),
+        ("E19", (6,), 7, "hang", 6, "refused", "a new expiry named a hang"),
+        ("E20", (5,), 8, "process_death", 8, "refused",
+         "a death after an expiry: the rerun ends at its first event, the expiry, never at a later death"),
+        ("E21", (5, 6), 7, "watchdog_stop", 6, "refused", "a rerun that went on past its first expiry"),
+        ("E22", (), 5, "process_death", 5, "accepted",
+         "a death on game 5, which execution 0 halted on: a same-game tie resolves to the death"),
+    ]
+    for cid, halts, observed, stop_kind, game, expect, about in rerun:
+        case(cid, "ring_rerun", 1, ring_exec(1, halts, observed, stop_kind, game), expect, about)
+
+
+def multi_attempt_cases(trees: dict, cases: list) -> None:
+    files = trees["prep_test"]["files"]
+    receipt = json.loads(files[f"{PREP_SET}/exec-0/execution.json"])
+    result = json.loads(files[f"{PREP_SET}/exec-0/prep/unit-0.json"])
+    other = pretty(result | {"draft": result["draft"] | {"draft_seed": result["draft"]["draft_seed"] + 1}})
+    result_sha = sha(files[f"{PREP_SET}/exec-0/prep/unit-0.json"])
+    marker = files[f"{PREP_SET}/exec-0/done/0.json"].replace(result_sha, sha(other))
+
+    def case(cid: str, edits: list, expect: object, about: str) -> None:
+        cases.append({"id": cid, "check": "prep_accept", "trees": ["prep_test"], "edits": edits,
+                      "args": {"set": PREP_SET}, "expect": expect, "about": about})
+
+    exec1 = f"{PREP_SET}/exec-1"
+    case("G05", [{"op": "mkdir", "path": exec1}], "refused",
+         "a published exec-0 beside an unmanifested attempt without a receipt (Neon finding 3)")
+    case("G06", [{"op": "write", "path": f"{exec1}/execution.json", "text": pretty(receipt | {"execution": 1})}],
+         "refused", "an unmanifested attempt with a receipt")
+    case("G07", [{"op": "write", "path": f"{exec1}/prep/unit-0.json", "text": other},
+                 {"op": "write", "path": f"{exec1}/done/0.json", "text": marker}],
+         "refused", "an unmanifested attempt whose marked output conflicts with exec-0's")
+    case("G09", [{"op": "mkdir", "path": f"{PREP_SET}/.supervisor-exec-1"}], "refused",
+         "an unmanifested attempt known by its journal folder alone (an attempt by name, whatever its type)")
+    case("G10", [{"op": "mkdir", "path": f"{PREP_SET}/exec-x"}], {"execution": 0, "outputs": {"0": result_sha}},
+         "a non-decimal exec-x name is no attempt, alike in both readers (Neon advisory 2)")
+
+
+def file_type_cases(trees: dict, cases: list) -> None:
+    dose = next(case["args"]["set"] for case in cases if case["id"] == "C01")
+    cases.append({"id": "C07", "check": "prep_history", "trees": ["prep_dose"],
+                  "edits": [{"op": "write", "path": f"{dose}/exec-0", "text": "not a directory\n"}],
+                  "args": {"set": dose}, "expect": "refused",
+                  "about": "a regular file at exec-0 is refused before its receipt is probed (Neon finding 5)"})
+    cases.append({"id": "A23", "check": "plan_standing", "trees": ["plan_published"],
+                  "edits": [{"op": "write", "path": f"{SET}/exec-1", "text": "not a directory\n"}],
+                  "args": {"set": SET}, "expect": "refused",
+                  "about": "a regular file at exec-1 beside a published exec-0 (Neon finding 5)"})
+
+
 def expected_panel_draft(doc: dict, case: dict) -> object:
     """The panel entry's digest, from the Python assembler (read_plans.py); the Rust one must equal it."""
     import tempfile
@@ -523,6 +686,9 @@ def main(argv: list[str]) -> int:
     prep_accept_cases(prep_trees, trees, cases)
     binding_cases(trees, cases)
     calibration_cases(trees, cases)
+    ring_rows_cases(trees, cases)
+    multi_attempt_cases(trees, cases)
+    file_type_cases(trees, cases)
     ids = [case["id"] for case in cases]
     assert len(ids) == len(set(ids)), ids
     # Every file text over 2 KiB is stored once, by its digest; a tree names it as {"blob": digest}.

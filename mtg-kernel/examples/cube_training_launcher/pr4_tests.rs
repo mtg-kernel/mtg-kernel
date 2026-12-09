@@ -940,7 +940,7 @@ pub(super) fn clear_scripted_d9_worker() {
 }
 
 /// A signed host sidecar for resume entry `seq` whose note is `note`.
-fn write_sidecar_with_note(manifest_dir: &Path, seq: u64, host: &str, note: &str) {
+pub(super) fn write_sidecar_with_note(manifest_dir: &Path, seq: u64, host: &str, note: &str) {
     let line = "Research lead, resume on the destination host";
     let note = write_pin(
         manifest_dir,
@@ -961,7 +961,7 @@ fn write_sidecar_with_note(manifest_dir: &Path, seq: u64, host: &str, note: &str
 /// A prepared B1 on `first`, with its training_run entry committed to a records
 /// repository on the lead branch and one resume entry (7) after it. Returns the
 /// spec pinning that manifest, the manifest's directory and the resume args.
-fn prepared_with_resume(root: &Path, first: &str) -> (Value, PathBuf, Args) {
+pub(super) fn prepared_with_resume(root: &Path, first: &str) -> (Value, PathBuf, Args) {
     m5::TEST_MACHINE_HOST.with(|machine| *machine.borrow_mut() = Some(first.to_owned()));
     let (args, mut spec) = m5_certified_fixture(root);
     let prepared = m5_launch(&args, &spec).unwrap().pop().unwrap();
@@ -1022,13 +1022,14 @@ fn m5_a_signed_replacement_host_takes_over_and_binds_only_its_destination() {
     let (spec, manifest_dir, resume_args) = prepared_with_resume(&root.0, "host-a");
     let run_json = fs::read(root.0.join("b1/run.json")).unwrap();
     m5_set_host(Some("host-b"));
-    // Refused before anything is written: no sidecar, an unsigned one, a note
-    // binding two destinations, or a destination other than the sidecar's host.
+    // Refused before anything is written: no sidecar (round B2: the missing
+    // sidecar itself, on every host), an unsigned one, a note binding two
+    // destinations, or a destination other than the sidecar's host.
     let refused = |expected: &str| {
         let error = m5_launch(&resume_args, &spec).unwrap_err().to_string();
         assert!(error.contains(expected), "{expected}: {error}");
     };
-    refused("is bound to a host other than this machine");
+    refused("resume entry 7 of lineage 1 needs its signed host sidecar");
     write_sidecar_with_note(
         &manifest_dir,
         7,

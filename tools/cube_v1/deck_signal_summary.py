@@ -819,6 +819,37 @@ def _check_counts_map(value: Any, what: str) -> None:
         raise ValueError(f"{what} is not in its canonical key order")
 
 
+PILOT_INFO_KEYS = ("kind", "pin", "decoding")
+
+
+def _canonical_pilot(pilot: Any, what: str) -> dict[str, Any]:
+    """PR4 round B2 (Neon finding 4): a pilot typed as the Rust PilotInfo and rebuilt in its struct's key
+    order, so a reordered pilot fails the canonical comparison as Rust's re-encoding does."""
+    if (not isinstance(pilot, dict) or set(pilot) != set(PILOT_INFO_KEYS)
+            or pilot["kind"] not in ("uniform", "checkpoint")
+            or not (pilot["pin"] is None or isinstance(pilot["pin"], str))
+            or not isinstance(pilot["decoding"], str)):
+        raise ValueError(f"{what}: pilot is not a typed PilotInfo")
+    return {key: pilot[key] for key in PILOT_INFO_KEYS}
+
+
+def _canonical_files(files: Any, what: str) -> dict[str, str]:
+    """PR4 round B2 (Neon finding 4): a receipt's files as the Rust BTreeMap re-encodes them, by name."""
+    if not isinstance(files, dict) or not all(isinstance(v, str) for v in files.values()):
+        raise ValueError(f"{what}: files is not a map of digests")
+    return {name: files[name] for name in sorted(files)}
+
+
+def _canonical_firing(firing: Any, what: str) -> dict[str, Any]:
+    """PR4 round B2 (Neon finding 4): a stop record's firing typed as the Rust TripwireFiring and rebuilt in
+    its key order (read_sets.canonical_tripwire_firing)."""
+    import read_sets  # local import keeps the module graph acyclic
+    try:
+        return read_sets.canonical_tripwire_firing(firing, what)
+    except read_sets.SetError as exc:
+        raise ValueError(str(exc)) from exc
+
+
 def _watchdog_disposition(execution: int, ended: str, stop: str | None, halts: list[int]) -> str:
     """The Rust launcher's watchdog_disposition: the rerun's stop, or a complete execution 0 whose halts
     void it until its one rerun, or none."""
@@ -883,7 +914,8 @@ def check_pilot_path_sidecar(side: Any, what: str) -> dict[str, Any]:
         _check_counts_map(side[key], f"{what}.{key}")
     if sum(side["chosen_by_card"].values()) + side["chosen_null"] > U64_MAX:
         raise ValueError(f"{what}: its chosen decisions overflow u64")
-    return side
+    # PR4 round B2 (Neon finding 4): the pilot in its struct's order, for the callers' canonical comparison.
+    return {**side, "pilot": _canonical_pilot(side["pilot"], what)}
 
 
 def calibration_summary(exec_dir: Path, resamples: int = RESAMPLES, *,
@@ -957,7 +989,11 @@ def _check_ring_execution(exec_dir: Path, admitted: dict[str, Any]) -> dict[str,
             or not isinstance(receipt["files"], dict)
             or not all(isinstance(v, str) for v in receipt["files"].values())):
         raise ValueError(f"{exec_dir}: execution.json's fields are not of their types")
-    _check_canonical(receipt_raw, receipt, f"{exec_dir}/execution.json")
+    # PR4 round B2 (Neon finding 4): nested objects in the order Rust re-encodes them.
+    _check_canonical(receipt_raw, {**receipt,
+                                   "pilot": _canonical_pilot(receipt["pilot"], f"{exec_dir}/execution.json"),
+                                   "files": _canonical_files(receipt["files"], f"{exec_dir}/execution.json")},
+                     f"{exec_dir}/execution.json")
     run, execution = receipt["run"], receipt["execution"]
     if (receipt["schema"] != CALIBRATION_EXECUTION_SCHEMA or receipt["namespace"] != CALIBRATION_NAMESPACE
             or exec_dir.parent.name != run or exec_dir.name != f"exec-{execution}"):
@@ -999,7 +1035,9 @@ def _check_ring_execution(exec_dir: Path, admitted: dict[str, Any]) -> dict[str,
         if (not all(isinstance(stop[k], str) for k in ("schema", "namespace", "run", "kind"))
                 or not all(_u64(stop[k]) for k in ("execution", "game", "observed_games"))):
             raise ValueError(f"{exec_dir}: stop.json's fields are not of their types")
-        _check_canonical(stop_raw, stop, f"{exec_dir}/stop.json")
+        # PR4 round B2 (Neon finding 4): the firing typed and in its struct's order.
+        firing = None if stop["firing"] is None else _canonical_firing(stop["firing"], f"{exec_dir}/stop.json")
+        _check_canonical(stop_raw, {**stop, "firing": firing}, f"{exec_dir}/stop.json")
         kind = stop["kind"]
         placed = {"process_death": observed <= stop["game"] < planned,
                   "hang": observed > 0 and stop["game"] == observed - 1,

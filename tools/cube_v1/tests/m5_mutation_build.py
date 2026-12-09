@@ -16,8 +16,11 @@ The operators, each on the case trees' files:
   an extra final newline; a tab for the first indentation.
 - separator: U+2028 and U+2029 inside line-based text (a .jsonl file's first row, a .md file's first
   signature line, heading and JSON block).
-- key: for each member of every object to depth 2 (an array is entered at its first item): the member
-  absent, its value empty ("" for a scalar, [] or {}), and its value null.
+- key: for each member of every object to depth 3 (an array is entered at its first item): the member
+  absent, its value empty ("" for a scalar, [] or {}), and its value null (round B2: depth 3, was 2).
+- order (round B2): in every such object of two or more members, its first two members swapped (nested
+  objects included, such as a receipt's files and pilot and a stop record's firing), so a reader that takes
+  any key order where the other re-encodes canonically disagrees.
 - number: each integer value (and an integer array's first item) at -1, at 2^64 (above u64) and at 0.5.
 - extra: an unknown key, and the first member duplicated, at the start of each such object.
 - type: a store file as a directory, a symlink (to a copy of its bytes outside the tree) or a FIFO, where
@@ -53,7 +56,7 @@ FIXTURES = REPO / "mtg-kernel" / "tests" / "fixtures" / "cube_v1"
 BASE = FIXTURES / "m5_conformance_cases.json"
 OUT = FIXTURES / "m5_mutation_cases.json"
 SCHEMA = "mtg-kernel-m5-mutations/v1"
-MAX_DEPTH = 2
+MAX_DEPTH = 3
 BIG_INT = "18446744073709551616"
 SEPARATORS = (("U+2028", " "), ("U+2029", " "))
 
@@ -194,6 +197,13 @@ def _member_ops(data: bytes, node: Node, where: str, depth: int) -> Iterator[tup
             yield "extra", f"duplicate key {where + '.' if where else ''}{first_key}", splice(first_start, 0, text + ",")
         else:
             yield "extra", f"unknown key in {where or '(root)'}", splice(node.start + 1, 0, '"zz_unknown":0')
+        if len(members) >= 2:
+            (key0, start0, _, value0), (key1, start1, _, value1) = members[0], members[1]
+            first = data[start0:value0.end].decode("utf-8")
+            between = data[value0.end:start1].decode("utf-8")
+            second = data[start1:value1.end].decode("utf-8")
+            yield "order", f"{where or '(root)'}: {key1} before {key0}", splice(
+                start0, value1.end - start0, second + between + first)
         for index, (key, key_start, _, value) in enumerate(members):
             path = f"{where}.{key}" if where else key
             if len(members) == 1:

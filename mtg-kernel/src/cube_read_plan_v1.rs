@@ -960,6 +960,28 @@ pub struct M5BindingContext {
     pub plan_set_sha256: String,
     /// `v<n>` with n >= 2: the lineage's signed restart entry was verified.
     pub restart_authorized: bool,
+    /// PR4 round B2 (Neon advisory): the deep provenance check of the set's
+    /// pinned panel, which only [`verified_m5_panel`] makes; a dose-m5 set with
+    /// a panel executes only with it (None for a set without a panel).
+    pub verified_panel: Option<VerifiedM5Panel>,
+}
+
+/// PR4 round B2 (Neon advisory): proof that a dose-m5 panel passed the deep
+/// provenance check ([`verify_m5_panel_pin`]: its seeds, pools, opponents and
+/// games rebuilt from its accepted prep-panel evidence and the dealer's
+/// documents, and compared whole). Only [`verified_m5_panel`] makes one, so
+/// every library caller that executes a dose-m5 set with a panel has made
+/// that check, never the digest check alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedM5Panel {
+    panel_sha256: String,
+}
+
+impl VerifiedM5Panel {
+    /// The panel digest the check verified.
+    pub fn panel_sha256(&self) -> &str {
+        &self.panel_sha256
+    }
 }
 
 /// The M5 dose namespace: v3 records, sample denominator 16, and the M5
@@ -3931,6 +3953,60 @@ fn require_regular_file(path: &Path) -> Result<(), PodRunnerError> {
     }
 }
 
+/// PR4 round B2 (Neon finding 5, advisory 1): the bytes of `path`, opened only
+/// once its own metadata shows a regular file, so a link, a folder or a FIFO
+/// is refused before any open, alike on every platform. A failed lookup,
+/// absence included, is an I/O error, as a failed read was.
+fn read_regular(path: &Path) -> Result<Vec<u8>, PodRunnerError> {
+    let io = |error: std::io::Error| PodRunnerError::Io(format!("{}: {error}", path.display()));
+    if !fs::symlink_metadata(path)
+        .map_err(io)?
+        .file_type()
+        .is_file()
+    {
+        return Err(plan_err(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    fs::read(path).map_err(io)
+}
+
+/// [`read_regular`] of a file that may be absent: None when its own metadata
+/// shows nothing at `path`.
+fn read_regular_if_present(path: &Path) -> Result<Option<Vec<u8>>, PodRunnerError> {
+    if !entry_present(path)? {
+        return Ok(None);
+    }
+    read_regular(path).map(Some)
+}
+
+/// PR4 round B2 (Neon finding 5): whether execution directory `exec_dir` holds
+/// a receipt, probed only once `exec_dir` is a directory by its own metadata.
+/// Anything else standing at `exec-<e>` (a regular file, a link, a FIFO) is
+/// refused on every platform: probing `exec-<e>/execution.json` through a file
+/// failed with ENOTDIR on Linux but read as absent on Windows. An absent
+/// `exec_dir` holds none.
+fn exec_receipt_present(exec_dir: &Path) -> Result<bool, PodRunnerError> {
+    match fs::symlink_metadata(exec_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(PodRunnerError::Io(format!(
+                "{}: {error}",
+                exec_dir.display()
+            )))
+        }
+        Ok(metadata) if !metadata.file_type().is_dir() => {
+            return Err(plan_err(format!(
+                "{} is not a directory",
+                exec_dir.display()
+            )))
+        }
+        Ok(_) => {}
+    }
+    entry_present(&exec_dir.join("execution.json"))
+}
+
 /// A receipt's platform against its manifest entry: a dose-m5 receipt names
 /// none (v3), every other receipt names its entry's.
 fn receipt_platform_ok(receipt: &str, entry: &str, m5: bool) -> bool {
@@ -4375,7 +4451,7 @@ fn d8_started_units(
             }
             continue;
         }
-        if let Ok(bytes) = fs::read(directory.join("execution.json")) {
+        if let Some(bytes) = read_regular_if_present(&directory.join("execution.json"))? {
             // PR4 round A2 finding 9: an M5 receipt is published atomically,
             // so it is read strictly; it is whole or absent.
             if m5_namespace(&manifest.namespace) {
@@ -4458,8 +4534,7 @@ fn receipt_watchdogs(
             "exec-{}/records/pod-{}.json",
             receipt.execution, entry.pod_index
         ));
-        let bytes = fs::read(&path)
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", path.display())))?;
+        let bytes = read_regular(&path)?;
         if sha256_hex(&bytes) != entry.sha256 {
             return Err(plan_err(format!(
                 "{} differs from its receipt",
@@ -4531,15 +4606,11 @@ fn d8_set_status(set_dir: &Path, manifest: &SetManifest) -> Result<D8SetStatus, 
         }
         for e in executions {
             let path = receipt_path(e);
-            match fs::read_to_string(&path) {
-                Ok(text) => {
-                    parse_and_validate_prep_execution_receipt_json(&text)
-                        .map_err(|error| plan_err(format!("{}: {error}", path.display())))?;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(PodRunnerError::Io(format!("{}: {error}", path.display())))
-                }
+            if let Some(bytes) = read_regular_if_present(&path)? {
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|error| plan_err(format!("{}: {error}", path.display())))?;
+                parse_and_validate_prep_execution_receipt_json(text)
+                    .map_err(|error| plan_err(format!("{}: {error}", path.display())))?;
             }
         }
         return Ok(Interrupted);
@@ -4688,8 +4759,19 @@ fn load_and_verify_panel(
         ));
     }
     // PR4 round A3 item 4: a dose-m5 panel stands on accepted prep-panel
-    // evidence, never on its digest alone.
+    // evidence, never on its digest alone. Round B2 (Neon advisory): and on
+    // the deep provenance check, whose proof the execution's binding carries,
+    // whoever calls (the launcher makes it; a caller without it is refused).
     if m5_namespace(&manifest.namespace) {
+        let verified = verification
+            .m5_binding
+            .as_ref()
+            .and_then(|binding| binding.verified_panel.as_ref());
+        if verified.map(VerifiedM5Panel::panel_sha256) != Some(expected_digest.as_str()) {
+            return Err(plan_err(
+                "a dose-m5 panel is used only after its deep provenance check (verified_m5_panel)",
+            ));
+        }
         check_panel_prep_evidence(run_dir, &panel)?;
     }
     verify_runtime_pins(&panel.pins, Some(&panel.inputs), &verification.pins)?;
@@ -4898,22 +4980,15 @@ fn check_prep_identity(
 
 fn check_prep_retry(previous: &Path, claim_ended: bool) -> Result<(), PodRunnerError> {
     let receipt = previous.join("execution.json");
-    match fs::read_to_string(&receipt) {
-        Ok(text) => {
-            if parse_and_validate_prep_execution_receipt_json(&text)?.ended
-                != PrepExecutionEnded::Interrupted
-            {
-                return Err(plan_err(
-                    "prep_retry requires an absent or interrupted prior receipt",
-                ));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(PodRunnerError::Io(format!(
-                "{}: {error}",
-                receipt.display()
-            )))
+    if let Some(bytes) = read_regular_if_present(&receipt)? {
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|error| plan_err(format!("{}: {error}", receipt.display())))?;
+        if parse_and_validate_prep_execution_receipt_json(text)?.ended
+            != PrepExecutionEnded::Interrupted
+        {
+            return Err(plan_err(
+                "prep_retry requires an absent or interrupted prior receipt",
+            ));
         }
     }
     if claim_ended {
@@ -5329,7 +5404,7 @@ fn validate_one_prep_execution(
     let requests = read_prep_requests(set_dir, manifest)?;
     let exec_dir = set_dir.join(format!("exec-{}", exec_entry.execution));
     let receipt_path = exec_dir.join("execution.json");
-    if !entry_present(&receipt_path)? {
+    if !exec_receipt_present(&exec_dir)? {
         return Ok(None);
     }
     require_regular_file(&receipt_path)?;
@@ -5481,6 +5556,20 @@ pub fn accept_prep_execution(set_dir: &Path) -> Result<AcceptedPrepExecution, Po
     }
     // PR4 round A4 item A: the requests first, exactly as listed and hashed.
     read_prep_requests(set_dir, &manifest)?;
+
+    // PR4 round B2 (Neon finding 3): every attempt, found by name whatever its
+    // type, is reconciled: the attempts are exec-0, exec-1, ... without gaps,
+    // and each has a manifest entry, so an unmanifested attempt, with a
+    // receipt or without, is refused (`read_sets.accept_prep_set`).
+    let attempts = attempted_by_name(set_dir)?;
+    if attempts.iter().copied().ne(0..attempts.len() as u64) {
+        return Err(plan_err(
+            "prep execution directories are exec-0, exec-1, ... without gaps",
+        ));
+    }
+    if attempts.len() > manifest.executions.len() {
+        return Err(plan_err("a prep execution directory has no manifest entry"));
+    }
 
     // Check marked units across every attempt, even one without a receipt.
     for unit in manifest.plans.iter().filter_map(|entry| match entry {
@@ -6163,15 +6252,8 @@ fn read_pod_journal(journal_path: &Path, expected_v3: bool) -> Result<PodJournal
         header: None,
         games: BTreeMap::new(),
     };
-    let bytes = match fs::read(journal_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(journal),
-        Err(error) => {
-            return Err(PodRunnerError::Io(format!(
-                "{}: {error}",
-                journal_path.display()
-            )))
-        }
+    let Some(bytes) = read_regular_if_present(journal_path)? else {
+        return Ok(journal);
     };
     let complete = bytes
         .iter()
@@ -6659,11 +6741,17 @@ fn attempt_indices(
     set_dir: &Path,
     manifest: &SetManifest,
 ) -> Result<BTreeSet<u64>, PodRunnerError> {
-    let mut indices: BTreeSet<_> = manifest
-        .executions
-        .iter()
-        .map(|entry| entry.execution)
-        .collect();
+    let mut indices = attempted_by_name(set_dir)?;
+    indices.extend(manifest.executions.iter().map(|entry| entry.execution));
+    Ok(indices)
+}
+
+/// PR4 round B2 (Neon finding 3): the executions attempted, by name alone:
+/// every entry of `set_dir` named `exec-<e>` or `.supervisor-exec-<e>`,
+/// dotfiles included, whatever its type and with no link followed, `<e>` a
+/// decimal u64; no other name is an attempt (`read_sets._attempted_by_name`).
+fn attempted_by_name(set_dir: &Path) -> Result<BTreeSet<u64>, PodRunnerError> {
+    let mut indices = BTreeSet::new();
     for entry in read_dir_if_present(set_dir)? {
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -6824,6 +6912,19 @@ fn accepted_prep_outputs(
 /// dealer's documents: every draft's seeds and pools, every dealt opponent and
 /// every game ([`verify_dose_panel`], `read_sets.py`'s `verify_panel`). A pin
 /// taken before prep-panel completed, or on anything else, is refused.
+/// [`verify_m5_panel_pin`], as the proof a dose-m5 execution's binding
+/// carries (PR4 round B2).
+pub fn verified_m5_panel(
+    run_dir: &Path,
+    digest: &str,
+    dealer: &PanelDealer<'_>,
+) -> Result<VerifiedM5Panel, PodRunnerError> {
+    verify_m5_panel_pin(run_dir, digest, dealer)?;
+    Ok(VerifiedM5Panel {
+        panel_sha256: digest.to_owned(),
+    })
+}
+
 pub fn verify_m5_panel_pin(
     run_dir: &Path,
     digest: &str,
@@ -7295,8 +7396,7 @@ fn decide_read_window(
         let path = exec_dir
             .join("records")
             .join(format!("pod-{}.json", entry.pod_index));
-        let bytes = fs::read(&path)
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", path.display())))?;
+        let bytes = read_regular(&path)?;
         if sha256_hex(&bytes) != entry.sha256 {
             return Err(plan_err(format!(
                 "{} differs from its receipt",
@@ -7474,14 +7574,10 @@ pub fn validate_read_pod_pair(
     sample_denom: u64,
 ) -> Result<(), PodRunnerError> {
     let path = read_pilot_path_path(exec_dir, pod_index);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(plan_err(format!(
-                "read pod {pod_index} has no pilot-path sidecar; an M5 read publishes the record and its sidecar as a pair"
-            )));
-        }
-        Err(error) => return Err(PodRunnerError::Io(format!("{}: {error}", path.display()))),
+    let Some(bytes) = read_regular_if_present(&path)? else {
+        return Err(plan_err(format!(
+            "read pod {pod_index} has no pilot-path sidecar; an M5 read publishes the record and its sidecar as a pair"
+        )));
     };
     validate_read_pod_pair_bytes(pod_index, record_bytes, &bytes, sample_denom)
 }
@@ -7630,7 +7726,9 @@ pub fn write_pod_worker_failure(
 /// A worker's typed failure report, if it is whole and names its pod (PR4
 /// round A3 item 2: the exit status alone makes the failure typed).
 fn read_pod_worker_failure(journal_path: &Path, pod_index: u64) -> Option<PodWorkerFailure> {
-    let bytes = fs::read(pod_worker_failure_path(journal_path)).ok()?;
+    let bytes = read_regular_if_present(&pod_worker_failure_path(journal_path))
+        .ok()
+        .flatten()?;
     let failure: PodWorkerFailure =
         crate::cube_training_driver_v1::strict_from_slice(&bytes).ok()?;
     (failure.schema == POD_WORKER_FAILURE_SCHEMA_V1 && failure.pod_index == pod_index)
@@ -7714,8 +7812,7 @@ where
                 plan.pod_index
             )));
         }
-        let bytes = fs::read(record_path)
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", record_path.display())))?;
+        let bytes = read_regular(record_path)?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|error| plan_err(format!("worker record invalid UTF-8: {error}")))?;
         validate_pod_record_json(text).map_err(plan_err)?;
@@ -7999,9 +8096,7 @@ pub fn supervise_plan_set_execution_with_window(
             | SupervisedPodOutcome::WatchdogStopped(entry)
                 if denom > 0 =>
             {
-                let bytes = fs::read(&record_path).map_err(|error| {
-                    PodRunnerError::Io(format!("{}: {error}", record_path.display()))
-                })?;
+                let bytes = read_regular(&record_path)?;
                 if sha256_hex(&bytes) != entry.sha256 || entry.pod_index != pod_entry.pod_index {
                     return Err(plan_err(format!(
                         "pod {} record differs from its worker's report",
@@ -8216,8 +8311,7 @@ pub fn accept_m5_plan_execution(
             let path = exec_dir
                 .join("records")
                 .join(format!("pod-{}.json", entry.pod_index));
-            let bytes = fs::read(&path)
-                .map_err(|error| PodRunnerError::Io(format!("{}: {error}", path.display())))?;
+            let bytes = read_regular(&path)?;
             validate_read_pod_pair(&exec_dir, entry.pod_index, &bytes, denom)?;
         }
     }
@@ -8229,11 +8323,7 @@ pub fn accept_m5_plan_execution(
         .map_err(|error| PodRunnerError::Io(format!("manifest.json: {error}")))?;
     let manifest = parse_and_validate_manifest_json(&manifest_text)?;
     let read_optional = |path: PathBuf| -> Result<Option<Vec<u8>>, PodRunnerError> {
-        match fs::read(&path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(PodRunnerError::Io(format!("{}: {error}", path.display()))),
-        }
+        read_regular_if_present(&path)
     };
     let tripwire = read_optional(read_tripwire_path(&exec_dir))?;
     let interruption = read_optional(read_interruption_path(&exec_dir))?;
@@ -8242,8 +8332,7 @@ pub fn accept_m5_plan_execution(
             let path = exec_dir
                 .join("records")
                 .join(format!("pod-{}.json", entry.pod_index));
-            let bytes = fs::read(&path)
-                .map_err(|error| PodRunnerError::Io(format!("{}: {error}", path.display())))?;
+            let bytes = read_regular(&path)?;
             let record: Value = crate::cube_training_driver_v1::strict_from_slice(&bytes)
                 .map_err(|error| plan_err(format!("{}: {error}", path.display())))?;
             Some((entry.pod_index, record))
@@ -8408,7 +8497,7 @@ fn m5_execution_state_of(
         return Ok(if declared { Declared } else { Absent });
     }
     let exec_dir = set_dir.join(format!("exec-{execution}"));
-    if !entry_present(&exec_dir.join("execution.json"))? {
+    if !exec_receipt_present(&exec_dir)? {
         return Ok(Started);
     }
     let receipt = accept_m5_plan_execution(set_dir, execution, M5_READ_OPTIONS)?;
@@ -8599,7 +8688,7 @@ fn m5_prep_execution_state_of(
         });
     }
     let path = set_dir.join(format!("exec-{execution}/execution.json"));
-    if !entry_present(&path)? {
+    if !exec_receipt_present(&set_dir.join(format!("exec-{execution}")))? {
         return Ok(M5ExecutionState::Started);
     }
     let entry = entry.ok_or_else(|| {

@@ -63,9 +63,12 @@
 //! equal the sidecar's `host`; hosts named anywhere else in the note authorize
 //! nothing (refinement 2). Every preparation, run and resume compares this
 //! machine's own name with the authorized host, and a resume's sidecar must name
-//! it. A replacement keeps the platform, binary and worker count `run.json`
-//! records. No manifest entry names a host, so none enters a hashed byte, and
-//! changing only a sidecar's host changes no pin or receipt.
+//! it. One resolver decides the authorized host at every site
+//! (`resolve_authorized_host`, round B2): once a host is committed, each resume
+//! entry of the lineage needs its valid sidecar, and one without is refused,
+//! never skipped. A replacement keeps the platform, binary and worker count
+//! `run.json` records. No manifest entry names a host, so none enters a hashed
+//! byte, and changing only a sidecar's host changes no pin or receipt.
 
 use super::d9::{D9Binding, SupervisedD9Pilot};
 
@@ -173,6 +176,12 @@ impl Admitted {
     pub(super) fn pool(&self) -> &mtg_kernel::cube_draft_v1::CubePool {
         &self.tables.pool
     }
+
+    /// The admitted manifest's entries and sidecar directory, for the one
+    /// resolver of the authorized host (round B2).
+    pub(super) fn pinned(&self) -> Pinned<'_> {
+        (&self.manifest_dir, &self.entries)
+    }
 }
 
 fn lower_hex(text: &str, len: usize) -> bool {
@@ -266,8 +275,14 @@ fn read_signed_note(entry: &Value, manifest_dir: &Path) -> ResultBox<Vec<u8>> {
     let pin = entry["note_sha256"]
         .as_str()
         .ok_or("the entry has no signed note sha256")?;
-    let bytes = fs::read(manifest_dir.join(note))
-        .map_err(|error| format!("the signed note {note} is absent: {error}"))?;
+    // Round B2: by its own metadata first (a link, a folder or a FIFO is refused).
+    let bytes = crate::read_regular(&manifest_dir.join(note)).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("the signed note {note} is absent: {error}")
+        } else {
+            format!("the signed note {note} cannot be read: {error}")
+        }
+    })?;
     if sha256_hex(&bytes) != pin {
         return Err("the signed note's sha256 differs from its entry".into());
     }
@@ -751,10 +766,14 @@ pub(super) fn read_host_sidecar(admitted: &Admitted, seq: u64) -> ResultBox<Opti
 /// [`read_host_sidecar`] beside the manifest at `manifest_dir`.
 pub(super) fn read_host_sidecar_in(manifest_dir: &Path, seq: u64) -> ResultBox<Option<String>> {
     let path = host_sidecar_path(manifest_dir, seq);
-    if !path.try_exists()? {
-        return Ok(None);
+    // Round B2: present by its own metadata (a dangling link is not absent),
+    // and read only as a regular file.
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
     }
-    let sidecar: Value = strict_json(&fs::read(&path)?)?;
+    let sidecar: Value = strict_json(&crate::read_regular(&path)?)?;
     let known = [
         "schema",
         "entry_seq",
@@ -793,18 +812,32 @@ pub(super) fn read_host_sidecar_in(manifest_dir: &Path, seq: u64) -> ResultBox<O
     Ok(Some(host.to_owned()))
 }
 
-/// Ruling 3, refinements 1 and 2 (PR4): the host named by the latest
-/// lead-signed host sidecar of the lineage's resume entries in the pinned
-/// manifest, if any. A resume entry belongs to lineage `n` by its run ID
-/// (`m5-train/b<n>`, `k1r<n>`, ...). An invalid sidecar is refused; a resume
-/// entry without one authorizes nothing (its own use is refused).
-pub(super) fn latest_signed_host(
-    manifest_dir: &Path,
-    entries: &[Value],
+/// The pinned manifest's entries and the directory of their host sidecars:
+/// what [`resolve_authorized_host`] reads.
+pub(super) type Pinned<'a> = (&'a Path, &'a [Value]);
+
+/// The admitted input a resolution failure names (round B2).
+const SIDECARS: &str = "the pinned manifest's resume host sidecars";
+
+/// Ruling 3 with refinements 1 to 3 (PR4), round B2 (Neon findings 1 and 2):
+/// the one resolver of a lineage's authorized host, which every site that
+/// decides it calls (the report's table). `committed` is the host the
+/// lineage's first preparation committed: None before that commit, and then
+/// no host is authorized. After it, the authorized host is the host of the
+/// latest lead-signed host sidecar of the lineage's resume entries in the
+/// pinned manifest, else `committed`. A resume entry belongs to lineage `n` by
+/// its run ID (`m5-train/b<n>`, `k1r<n>`, ...). Once a host is committed, every
+/// resume entry of the lineage needs its valid sidecar: one without is refused,
+/// never skipped, so an earlier host is never authorized past it.
+pub(super) fn resolve_authorized_host(
+    (manifest_dir, entries): Pinned<'_>,
     lineage: u64,
+    committed: Option<String>,
 ) -> ResultBox<Option<String>> {
+    let Some(mut authorized) = committed else {
+        return Ok(None);
+    };
     let prefix = format!("{M5_NAMESPACE}/");
-    let mut latest = None;
     for entry in entries.iter().filter(|entry| entry["kind"] == "resume") {
         let belongs = entry["run_id"]
             .as_str()
@@ -815,32 +848,36 @@ pub(super) fn latest_signed_host(
             continue;
         }
         let seq = entry["seq"].as_u64().ok_or("manifest entry has no seq")?;
-        if let Some(host) = read_host_sidecar_in(manifest_dir, seq)? {
-            check_host_name(&host)?;
-            latest = Some(host);
-        }
+        let host = read_host_sidecar_in(manifest_dir, seq)?.ok_or_else(|| {
+            format!(
+                "resume entry {seq} of lineage {lineage} needs its signed host sidecar: once a lineage's host is committed, each of its resume entries needs one"
+            )
+        })?;
+        check_host_name(&host)?;
+        authorized = host;
     }
-    Ok(latest)
+    Ok(Some(authorized))
 }
 
-/// The latest signed replacement for the lineage, read before admission from
-/// the pinned manifest of `inputs` (round 23, audit #6: a host change is
-/// decided before admission's host-dependent scans). Errors are the admitted
-/// input's.
-fn replacement_before_admission(args: &Args, lineage: u64) -> ResultBox<Option<String>> {
-    let read = || -> ResultBox<Option<String>> {
-        let inputs: M5Inputs = strict_json(&fs::read(&args.inputs)?)?;
-        let manifest = inputs.manifest.read()?;
-        let entries = verify_m5_manifest_bytes(&manifest)?;
-        let manifest_dir = inputs
-            .manifest
-            .path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        latest_signed_host(&manifest_dir, &entries, lineage)
-    };
-    read().map_err(|error| external("the M5 admitted inputs", error))
+/// The pinned manifest of `inputs`, read before admission (round 23, audit
+/// #6: a host change is decided before admission's host-dependent scans).
+fn pinned_manifest(inputs: &M5Inputs) -> ResultBox<(PathBuf, Vec<Value>)> {
+    let manifest = inputs.manifest.read()?;
+    let entries = verify_m5_manifest_bytes(&manifest)?;
+    let manifest_dir = inputs
+        .manifest
+        .path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    Ok((manifest_dir, entries))
+}
+
+/// [`pinned_manifest`] of the inputs file `args.inputs`, for the admission
+/// error site, whose inputs may not have been read.
+fn pinned_manifest_of(args: &Args) -> ResultBox<(PathBuf, Vec<Value>)> {
+    let inputs: M5Inputs = strict_json(&crate::read_regular(&args.inputs)?)?;
+    pinned_manifest(&inputs)
 }
 
 /// The lineage's committed first-preparation host record, under ROOT and outside
@@ -906,31 +943,30 @@ pub(super) enum Binding {
     Unknown,
 }
 
-/// The binding as observed now, outside any settlement (the lock-failure
-/// fallback and store errors after settlement). A signed replacement, when the
-/// caller knows it, stands in front of the committed record (PR4); without it the
-/// observation is the committed record's, which can only refuse a host change.
-fn observe_binding(root: &Path, lineage: u64, machine: &str) -> Binding {
-    observe_binding_with(root, lineage, machine, None)
-}
-
-fn observe_binding_with(
+/// The binding as observed now, outside any settlement (the error sites: the
+/// lock-failure fallback, admission, and store errors after settlement). Once a
+/// host is committed, the authorized host comes from the one resolver on
+/// `pinned` (round B2, Neon finding 2), so an authorized replacement is this
+/// host and a superseded host is another. When it cannot be resolved (no
+/// pinned manifest, or a resume entry without a valid sidecar) the binding is
+/// unknown, never the earlier host's: the advice then clears nothing.
+fn observe_binding(
     root: &Path,
     lineage: u64,
     machine: &str,
-    replacement: Option<&str>,
+    pinned: Option<Pinned<'_>>,
 ) -> Binding {
-    match recorded_prepare_host(root, lineage) {
-        Ok(None) => Binding::Absent,
-        Ok(Some(host)) => {
-            let authorized = replacement.unwrap_or(&host);
-            if authorized == machine {
-                Binding::ThisHost
-            } else {
-                Binding::OtherHost(authorized.to_owned())
-            }
-        }
-        Err(_) => Binding::Unknown,
+    let committed = match recorded_prepare_host(root, lineage) {
+        Ok(None) => return Binding::Absent,
+        Ok(Some(host)) => host,
+        Err(_) => return Binding::Unknown,
+    };
+    let authorized =
+        pinned.and_then(|pinned| resolve_authorized_host(pinned, lineage, Some(committed)).ok());
+    match authorized.flatten() {
+        Some(host) if host == machine => Binding::ThisHost,
+        Some(host) => Binding::OtherHost(host),
+        None => Binding::Unknown,
     }
 }
 
@@ -1164,16 +1200,19 @@ pub(super) enum Settled {
 /// | absent | present in any form | B1's clearing advice | prepare B1 first |
 /// | this host | any | B1's clearing advice ("already prepared") | `Committed` |
 ///
-/// PR4: `replacement` is the lineage's latest signed replacement host, which
-/// stands in front of the committed record once one exists (no replacement:
-/// the committed record alone, as in PR2).
+/// PR4, round B2: once a record is committed, the one resolver
+/// ([`resolve_authorized_host`]) reads `pinned` for the lineage's authorized
+/// host, its latest signed replacement, which stands in front of the committed
+/// record (no replacement: the committed record alone, as in PR2). A resume
+/// entry of the lineage without a valid sidecar is refused here, whatever the
+/// launch.
 pub(super) fn settle_with_replacement(
     root: &Path,
     lineage: u64,
     requested: &str,
     machine: &str,
     b1_prepare: bool,
-    replacement: Option<&str>,
+    pinned: Pinned<'_>,
 ) -> ResultBox<Settled> {
     let run = m5_run_id(M5Phase::B1, lineage);
     let unreadable = |binding: Binding| {
@@ -1193,7 +1232,8 @@ pub(super) fn settle_with_replacement(
     // finding 2): nothing is cleared.
     let committed = recorded_prepare_host(root, lineage).map_err(unreadable(Binding::Unknown))?;
     // PR4: a signed replacement authorizes its destination once B1 is committed.
-    let committed = committed.map(|host| replacement.map_or(host, str::to_owned));
+    let committed = resolve_authorized_host(pinned, lineage, committed)
+        .map_err(|error| external(SIDECARS, error))?;
     let binding = match &committed {
         None => Binding::Absent,
         Some(host) => {
@@ -1423,17 +1463,14 @@ pub(super) fn lock_preparation(root: &Path, lineage: u64) -> ResultBox<fs::File>
 
 /// Ruling 3 with refinements 1 to 3 (PR4): the authorized host is the latest
 /// lead-signed replacement of the lineage, else the host its first preparation
-/// committed. None before that commit.
+/// committed. None before that commit. Through the one resolver (round B2).
 pub(super) fn authorized_host(
     root: &Path,
     admitted: &Admitted,
     lineage: u64,
 ) -> ResultBox<Option<String>> {
     let committed = recorded_prepare_host(root, lineage)?;
-    if committed.is_none() {
-        return Ok(None);
-    }
-    Ok(latest_signed_host(&admitted.manifest_dir, &admitted.entries, lineage)?.or(committed))
+    resolve_authorized_host(admitted.pinned(), lineage, committed)
 }
 
 /// P1's pin and config digest and the census pin, read once per launch.
@@ -1632,27 +1669,37 @@ pub(super) fn launch(
 ) -> ResultBox<bool> {
     match args.mode {
         Mode::Smoke => {
-            let inputs: M5Inputs = strict_json(&fs::read(&args.inputs)?)?;
+            let inputs: M5Inputs = strict_json(&crate::read_regular(&args.inputs)?)?;
             smoke(args, &inputs, admit(&inputs)?, pilots, output)
         }
         Mode::M5 => {
             let result = (|| -> ResultBox<bool> {
                 // Refinement 8 (origin): the inputs file and admission are
                 // external; their failures never get clearing advice.
-                let inputs: M5Inputs = fs::read(&args.inputs)
+                let inputs: M5Inputs = crate::read_regular(&args.inputs)
                     .map_err(Into::into)
                     .and_then(|bytes| strict_json(&bytes))
                     .map_err(|error| external("the M5 inputs file", error))?;
                 // Round 23 (audit #6): the requested lineage's binding is checked
                 // under its lock before admission's host-dependent scans, so
                 // another host is refused as a host change naming the bound host.
-                let lock = lock_and_check_binding(args)?;
+                let lock = lock_and_check_binding(args, &inputs)?;
                 let admitted =
                     admit(&inputs).map_err(|error| external("the M5 admitted inputs", error))?;
                 execute_locked(args, &inputs, admitted, lock, pilots, output)
             })();
-            // Every refusal goes through the classifier.
-            result.map_err(|error| classify(args, machine_host().ok().as_deref(), error))
+            // Every refusal goes through the classifier, whose binding comes
+            // from the one resolver on the pinned manifest (round B2).
+            result.map_err(|error| {
+                if error.is::<InterruptedPreparation>() || error.is::<UnsafeHostName>() {
+                    return error;
+                }
+                let pinned = pinned_manifest_of(args).ok();
+                let pinned = pinned
+                    .as_ref()
+                    .map(|(dir, entries)| (dir.as_path(), entries.as_slice()));
+                classify_with(args, machine_host().ok().as_deref(), pinned, error)
+            })
         }
         // PR4: D12 and the dose-m5 reads have their own plan and apply steps.
         Mode::Calibrate => calibrate::launch(args, pilots, output),
@@ -1665,25 +1712,46 @@ pub(super) fn launch(
 /// binding before admission. Another host, or an unreadable binding, is
 /// refused here through the recovery table. None for an invalid run ID,
 /// which the plan refuses.
-fn lock_and_check_binding(args: &Args) -> ResultBox<Option<fs::File>> {
+///
+/// Round B2 (Neon finding 2): once a host is committed, the authorized host
+/// comes from the one resolver for every binding, this host's included, so a
+/// host superseded by a signed replacement is refused here, before admission,
+/// and a replacement host is this host.
+fn lock_and_check_binding(args: &Args, inputs: &M5Inputs) -> ResultBox<Option<fs::File>> {
     let Some((_, lineage)) = m5_run_phase(&args.run) else {
         return Ok(None);
     };
     let machine = machine_host()?;
     check_host_name(&machine)?;
-    let lock = take_lineage_lock(args, lineage, &machine)?;
+    let pinned = pinned_manifest(inputs);
+    let lock = take_lineage_lock(
+        args,
+        lineage,
+        &machine,
+        pinned
+            .as_ref()
+            .ok()
+            .map(|(dir, entries)| (dir.as_path(), entries.as_slice())),
+    )?;
     let builder_run = m5_run_id(M5Phase::B1, lineage);
-    let mut binding = observe_binding(&args.root, lineage, &machine);
-    if let Binding::OtherHost(_) = &binding {
-        // PR4: another committed host may have been replaced by this machine
-        // under a lead-signed sidecar of the pinned manifest.
-        let replacement = replacement_before_admission(args, lineage)?;
-        binding = observe_binding_with(&args.root, lineage, &machine, replacement.as_deref());
-    }
-    if let Binding::OtherHost(host) = &binding {
-        // The committed name's own rule comes first, as in settlement.
-        check_host_name(host)?;
-    }
+    let binding = match recorded_prepare_host(&args.root, lineage) {
+        Ok(None) => Binding::Absent,
+        Err(_) => Binding::Unknown,
+        Ok(Some(committed)) => {
+            let (dir, entries) =
+                pinned.map_err(|error| external("the M5 admitted inputs", error))?;
+            let authorized = resolve_authorized_host((&dir, &entries), lineage, Some(committed))
+                .map_err(|error| external(SIDECARS, error))?
+                .ok_or("a committed lineage has an authorized host")?;
+            // The authorized name's own rule comes first, as in settlement.
+            check_host_name(&authorized)?;
+            if authorized == machine {
+                Binding::ThisHost
+            } else {
+                Binding::OtherHost(authorized)
+            }
+        }
+    };
     match binding {
         binding @ Binding::OtherHost(_) => Err(refused(
             &args.run,
@@ -1707,9 +1775,15 @@ fn lock_and_check_binding(args: &Args) -> ResultBox<Option<fs::File>> {
 
 /// The lineage lock, or a typed refusal when it cannot be taken (round 17
 /// advisory and round 18 finding 1: lock I/O comes before settlement, so the
-/// advice takes the binding read without the lock). "Another launch is
-/// running" is not an I/O error and passes through.
-fn take_lineage_lock(args: &Args, lineage: u64, machine: &str) -> ResultBox<fs::File> {
+/// advice takes the binding read without the lock, through the one resolver on
+/// `pinned`, round B2). "Another launch is running" is not an I/O error and
+/// passes through.
+fn take_lineage_lock(
+    args: &Args,
+    lineage: u64,
+    machine: &str,
+    pinned: Option<Pinned<'_>>,
+) -> ResultBox<fs::File> {
     match lock_preparation(&args.root, lineage) {
         Ok(lock) => Ok(lock),
         Err(error)
@@ -1728,7 +1802,7 @@ fn take_lineage_lock(args: &Args, lineage: u64, machine: &str) -> ResultBox<fs::
                 } else {
                     Recovery::SignedResume
                 },
-                observe_binding(&args.root, lineage, machine),
+                observe_binding(&args.root, lineage, machine, pinned),
             ))
         }
         Err(error) => Err(error),
@@ -1808,17 +1882,13 @@ fn execute_locked(
 ) -> ResultBox<bool> {
     let result = plan(args, inputs, &admitted, lock)
         .and_then(|plan| apply(plan, args, inputs, &admitted, pilots, output));
+    // PR4, round B2: the binding observed for the advice comes from the one
+    // resolver on the admitted manifest.
     result.map_err(|error| {
-        // PR4: the binding observed for the advice includes a signed replacement.
-        let replacement = m5_run_phase(&args.run).and_then(|(_, lineage)| {
-            latest_signed_host(&admitted.manifest_dir, &admitted.entries, lineage)
-                .ok()
-                .flatten()
-        });
         classify_with(
             args,
             Some(admitted.machine_host.as_str()),
-            replacement.as_deref(),
+            Some(admitted.pinned()),
             error,
         )
     })
@@ -1842,11 +1912,13 @@ pub(super) fn classify(
     classify_with(args, machine, None, error)
 }
 
-/// [`classify`] with the lineage's signed replacement host, when known (PR4).
+/// [`classify`] with the pinned manifest, from which the one resolver takes the
+/// lineage's authorized host (PR4, round B2). Without it a committed lineage's
+/// binding is unknown.
 pub(super) fn classify_with(
     args: &Args,
     machine: Option<&str>,
-    replacement: Option<&str>,
+    pinned: Option<Pinned<'_>>,
     error: Box<dyn std::error::Error>,
 ) -> Box<dyn std::error::Error> {
     if error.is::<InterruptedPreparation>() || error.is::<UnsafeHostName>() {
@@ -1854,7 +1926,7 @@ pub(super) fn classify_with(
     }
     let lineage = m5_run_phase(&args.run).map_or(1, |(_, lineage)| lineage);
     let binding = match machine {
-        Some(machine) => observe_binding_with(&args.root, lineage, machine, replacement),
+        Some(machine) => observe_binding(&args.root, lineage, machine, pinned),
         None => Binding::Unknown,
     };
     let damage_kind = if args.prepare {
@@ -1908,7 +1980,9 @@ pub(super) fn classify_with(
 /// A store read on an M5 path: a failure is the driver's typed store I/O error,
 /// which `execute` turns into a refusal naming the lineage and the recovery.
 fn store_read(path: &Path) -> Result<Vec<u8>, TrainingDriverError> {
-    fs::read(path).map_err(store_io(path))
+    // Round B2: a store file is read only as a regular file by its own
+    // metadata; anything else is the store's I/O error.
+    crate::read_regular(path).map_err(store_io(path))
 }
 
 /// Round 14 finding 1: any lineage-store I/O failure (the lock, host records,
@@ -1935,19 +2009,25 @@ fn plan(
     }
     let lineage_lock = match lock {
         Some(lock) => lock,
-        None => take_lineage_lock(args, lineage, &admitted.machine_host)?,
+        None => take_lineage_lock(
+            args,
+            lineage,
+            &admitted.machine_host,
+            Some(admitted.pinned()),
+        )?,
     };
     let machine = admitted.machine_host.as_str();
     let builder_run = m5_run_id(M5Phase::B1, lineage);
     let b1_prepare = args.prepare && phase == M5Phase::B1;
-    let replacement = latest_signed_host(&admitted.manifest_dir, &admitted.entries, lineage)?;
+    // Round B2: the one resolver, on the admitted manifest, decides the
+    // authorized host inside the settlement.
     let settled = settle_with_replacement(
         &args.root,
         lineage,
         run,
         machine,
         b1_prepare,
-        replacement.as_deref(),
+        admitted.pinned(),
     )?;
     let authorized = match &settled {
         Settled::Committed { host } => Some(host.clone()),
@@ -2347,16 +2427,7 @@ fn apply(
         let state = driver.checkpoint_state_sha256().to_owned();
         // Round 23 (audit #4): an explicit, fallible close under the run lock,
         // before the host commit and the receipt; a failure is typed.
-        driver.close().map_err(|error| {
-            refused(
-                run,
-                run,
-                None,
-                &format!("could not close its runner marker ({error})"),
-                Recovery::LeadClears,
-                observe_binding(&args.root, lineage, machine),
-            )
-        })?;
+        close_driver(driver, args, admitted, lineage, Recovery::LeadClears)?;
         let run_json = store_read(&run_path)?;
         match &planned_run_json {
             // The receipt hashes exactly the bytes the plan scanned.
@@ -2416,21 +2487,56 @@ fn apply(
                 }
             },
         )?;
-        driver.close().map_err(|error| {
-            refused(
-                run,
-                run,
-                None,
-                &format!("could not close its runner marker ({error})"),
-                Recovery::SignedResume,
-                observe_binding(&args.root, lineage, machine),
-            )
-        })?;
+        close_driver(driver, args, admitted, lineage, Recovery::SignedResume)?;
         if let Some(receipt) = exit {
             output(receipt)?;
         }
         Ok(clean)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the driver's explicit close fails, as a store I/O error, on this
+    /// thread (round B2: the close sites' binding).
+    pub(super) static TEST_CLOSE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Round 23 (audit #4): the driver's explicit, fallible close under the run
+/// lock, the one close site of both apply paths. A failure is typed with
+/// `kind`, and its binding comes from the one resolver on the admitted manifest
+/// (round B2, Neon finding 2), so an authorized replacement host is this host.
+fn close_driver(
+    driver: TrainingDriver,
+    args: &Args,
+    admitted: &Admitted,
+    lineage: u64,
+    kind: Recovery,
+) -> ResultBox<()> {
+    #[cfg(test)]
+    let closed = if TEST_CLOSE_FAILURE.get() {
+        drop(driver);
+        Err(TrainingDriverError::Io("injected close failure".into()))
+    } else {
+        driver.close()
+    };
+    #[cfg(not(test))]
+    let closed = driver.close();
+    closed.map_err(|error| {
+        refused(
+            &args.run,
+            &args.run,
+            None,
+            &format!("could not close its runner marker ({error})"),
+            kind,
+            observe_binding(
+                &args.root,
+                lineage,
+                &admitted.machine_host,
+                Some(admitted.pinned()),
+            ),
+        )
+    })
 }
 
 /// D11.2 Gate 1 item 3: two uniform updates in `m4-smoke` on the frozen pins. Its

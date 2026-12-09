@@ -275,6 +275,20 @@ fn present(path: &Path) -> ResultBox<bool> {
     }
 }
 
+/// PR4 round B2 (Neon finding 5): an execution directory by its own metadata
+/// (a regular file, a link or a FIFO at `exec-<e>` is refused).
+fn require_directory(path: &Path) -> ResultBox<()> {
+    if fs::symlink_metadata(path)
+        .map_err(store_io(path))?
+        .file_type()
+        .is_dir()
+    {
+        Ok(())
+    } else {
+        Err(format!("{} is not a directory", path.display()).into())
+    }
+}
+
 /// What an execution of the run must be, for [`read_execution`].
 pub(crate) struct ExecutionExpectation<'a> {
     pub run: &'a str,
@@ -636,6 +650,9 @@ pub(crate) fn plan(
     let (execution, first_expired) = if !present(&exec0)? {
         (0, Vec::new())
     } else {
+        // Round B2 (Neon finding 5): its receipt is probed only once exec-0
+        // is a directory by its own metadata, alike on every platform.
+        require_directory(&exec0)?;
         if !present(&exec0.join("execution.json"))? {
             return Err(format!(
                 "{run}'s execution 0 has no receipt, so it was interrupted: the ring is void; the lead authorizes a fresh run with its own m5_calibration entry"
@@ -697,7 +714,7 @@ pub(crate) fn launch(
     pilots: &dyn PilotProvider,
     mut output: impl FnMut(Value) -> ResultBox<()>,
 ) -> ResultBox<bool> {
-    let inputs: M5Inputs = fs::read(&args.inputs)
+    let inputs: M5Inputs = crate::read_regular(&args.inputs)
         .map_err(Into::into)
         .and_then(|bytes| strict_json(&bytes))
         .map_err(|error| external("the M5 inputs file", error))?;

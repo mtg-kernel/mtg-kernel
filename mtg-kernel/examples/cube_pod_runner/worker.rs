@@ -1254,19 +1254,20 @@ for line in sys.stdin:
         }
     }
 
-    /// Where `closes_output_and_lives` notes when it closed its output.
+    /// The marker `closes_output_and_lives` writes just before it closes its
+    /// output.
     fn closed_marker() -> PathBuf {
         std::env::temp_dir().join(format!("cube-closed-output-{}.txt", std::process::id()))
     }
 
-    /// A worker that reads its request, notes the wall-clock time, closes its
-    /// output and stays alive.
+    /// A worker that reads its request, writes its marker, closes its output
+    /// and stays alive.
     fn closes_output_and_lives() -> Command {
         let mut command = python();
         command.args([
             "-u",
             "-c",
-            "import os, sys, time\nsys.stdin.readline()\nopen(sys.argv[1], 'w').write(repr(time.time()))\nos.close(1)\ntime.sleep(600)\n",
+            "import os, sys, time\nsys.stdin.readline()\nopen(sys.argv[1], 'w').write('closed')\nos.close(1)\ntime.sleep(600)\n",
         ]);
         command.arg(closed_marker());
         command
@@ -1279,7 +1280,11 @@ for line in sys.stdin:
     /// asserts the bound itself, measured from the worker's own observed
     /// close, so its interpreter startup is outside it (PR4 part B); the
     /// period leaves that startup room to close before game 0's watchdog. Its
-    /// 60 s guard only keeps a regression from hanging the suite.
+    /// 60 s guard only keeps a regression from hanging the suite. Round B2
+    /// (Neon advisory): the close is observed in this process, on its
+    /// monotonic clock (the marker appears just before the close), never by
+    /// comparing two processes' wall clocks; a late observation can only
+    /// shorten what is measured.
     #[test]
     fn a_worker_that_closes_its_output_and_lives_is_killed_in_time() {
         let _timing = timing_test_lock();
@@ -1302,17 +1307,20 @@ for line in sys.stdin:
                 action_seed: 2,
             };
             let outcome = pilot.play(&spec, &GameCaps::default());
-            let _ = done.send((outcome, std::time::SystemTime::now()));
+            let _ = done.send((outcome, Instant::now()));
         });
+        let guard = Instant::now() + Duration::from_secs(60);
+        let closed = loop {
+            if closed_marker().exists() {
+                break Instant::now();
+            }
+            assert!(Instant::now() < guard, "the worker never closed its output");
+            std::thread::sleep(Duration::from_millis(5));
+        };
         let (outcome, ended) = outcome
             .recv_timeout(Duration::from_secs(60))
             .expect("the supervisor waited on a live worker without bound");
-        let closed: f64 = std::fs::read_to_string(closed_marker())
-            .expect("the worker noted its close")
-            .parse()
-            .unwrap();
-        let since_epoch = ended.duration_since(std::time::UNIX_EPOCH).unwrap();
-        let elapsed = Duration::from_secs_f64((since_epoch.as_secs_f64() - closed).max(0.0));
+        let elapsed = ended.saturating_duration_since(closed);
         let GameEnd::SessionError { code, message } = &outcome.end else {
             panic!("{outcome:?}");
         };

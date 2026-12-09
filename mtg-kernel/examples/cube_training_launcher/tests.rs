@@ -2067,11 +2067,14 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
         |_| Ok(()),
     )
     .unwrap());
-    assert_eq!(
-        m5::authorized_host(&plain, &admitted_now().1, 1)
-            .unwrap()
-            .as_deref(),
-        Some(machine.as_str())
+    // Round B2 (Neon finding 1): once the host is committed, the lineage's
+    // resume entry 6 needs its sidecar; without one no host is authorized.
+    let error = m5::authorized_host(&plain, &admitted_now().1, 1)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("resume entry 6 of lineage 1 needs its signed host sidecar"),
+        "{error}"
     );
     assert!(!m5::provisional_host_path(&plain, 1).exists());
     let resume_args = Args::parse(&[
@@ -2098,6 +2101,12 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
     // A signed sidecar naming the recorded host passes every host check (and
     // stops later, at the missing training_run entry).
     write_host_sidecar(&root.0, 6, &machine, true);
+    assert_eq!(
+        m5::authorized_host(&plain, &admitted_now().1, 1)
+            .unwrap()
+            .as_deref(),
+        Some(machine.as_str())
+    );
     let error = resume_error();
     assert!(error.contains("missing training_run entry"), "{error}");
     // PR4: a signed sidecar naming another host makes that host the lineage's
@@ -2133,7 +2142,9 @@ fn m5_restart_checkpoint_pins_and_hosts_are_strict() {
             "{extra}: {error}"
         );
     }
-    // A lineage committed to another host refuses this machine and creates nothing.
+    // A lineage committed to another host refuses this machine and creates
+    // nothing (resume entry 6 has a signed sidecar again, for that host).
+    write_host_sidecar(&root.0, 6, "another-host", true);
     let elsewhere = root.0.join("elsewhere");
     fs::create_dir_all(&elsewhere).unwrap();
     assert_eq!(
@@ -4579,3 +4590,7 @@ mod a3_tests;
 // and the panel's provenance.
 #[path = "a4_tests.rs"]
 mod a4_tests;
+
+// PR4 round B2: one resolver of the authorized host at every site.
+#[path = "b2_tests.rs"]
+mod b2_tests;

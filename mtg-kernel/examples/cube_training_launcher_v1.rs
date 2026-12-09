@@ -89,6 +89,29 @@ impl PilotProvider for Supervised {
     }
 }
 
+/// PR4 round B2 (Neon finding 5, advisory 1): a launcher input (an inputs
+/// file, a pinned input, a signed note or sidecar, a store or set file) is
+/// opened only once its own metadata (lstat: a link is not followed) shows a
+/// regular file. A link, a folder or a FIFO is refused before any open, alike
+/// on every platform (a FIFO would block the open). An absent path keeps its
+/// own NotFound error.
+pub(crate) fn require_regular(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path)?.file_type().is_file() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ))
+    }
+}
+
+/// [`require_regular`], then the whole file.
+pub(crate) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    require_regular(path)?;
+    fs::read(path)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pinned {
@@ -97,7 +120,7 @@ struct Pinned {
 }
 impl Pinned {
     fn read(&self) -> ResultBox<Vec<u8>> {
-        let bytes = fs::read(&self.path)?;
+        let bytes = read_regular(&self.path)?;
         if sha256_hex(&bytes) != self.sha256 {
             return Err(format!("sha256 mismatch for {}", self.path.display()).into());
         }
@@ -234,6 +257,7 @@ fn value_names_host(value: &Value, host: &str) -> bool {
 /// so the same bytes are scanned and parsed.
 fn read_table_bytes(path: &Path) -> ResultBox<Vec<u8>> {
     const CAP: u64 = 64 * 1024 * 1024;
+    require_regular(path)?;
     let file = fs::File::open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > CAP {
@@ -639,7 +663,7 @@ fn training_entry<'a>(entries: &'a [Value], run: &str) -> ResultBox<Option<&'a V
 }
 
 fn verify_run(config: &RunConfig, entry: &Value) -> ResultBox<RunConfig> {
-    verify_run_bytes(config, entry, &fs::read(config.root.join("run.json"))?)
+    verify_run_bytes(config, entry, &read_regular(&config.root.join("run.json"))?)
 }
 
 /// `verify_run` on run.json bytes the caller has already read once.
@@ -702,7 +726,7 @@ struct CheckpointHeader {
 }
 
 fn stored_state_sha256(path: &Path) -> ResultBox<String> {
-    Ok(strict_json::<CheckpointHeader>(&fs::read(path)?)?.state_sha256)
+    Ok(strict_json::<CheckpointHeader>(&read_regular(path)?)?.state_sha256)
 }
 
 fn emit(value: Value) -> ResultBox<()> {
@@ -761,7 +785,7 @@ fn launch(args: &Args) -> ResultBox<bool> {
 }
 
 fn launch_with_pilots(args: &Args, pilots: &dyn PilotProvider) -> ResultBox<bool> {
-    let inputs: Inputs = serde_json::from_slice(&fs::read(&args.inputs)?)?;
+    let inputs: Inputs = serde_json::from_slice(&read_regular(&args.inputs)?)?;
     let data = inputs.load()?;
     let config = inputs.config(args, &data)?;
     execute(args, &inputs, data, config, pilots, emit)
@@ -884,7 +908,7 @@ fn execute(
                 &inputs.initial_state_sha256,
             )?;
             let path = builder_config.root.join("initial/checkpoint.json");
-            let stored_bytes = fs::read(&path)?;
+            let stored_bytes = read_regular(&path)?;
             let (stored, _, _) = load_checkpoint_read_only_bytes_v1(&stored_bytes, &data.table)?;
             if stored.state_sha256 != expected_initial_sha {
                 return Err("stored builder initial checkpoint state sha256 mismatch".into());
@@ -946,7 +970,7 @@ fn execute(
         Ok(true)
     } else {
         // Bind the entry to the record while this process holds runner.lock.
-        let persisted: RunConfig = serde_json::from_slice(&fs::read(&run_path)?)?;
+        let persisted: RunConfig = serde_json::from_slice(&read_regular(&run_path)?)?;
         verify_run(
             &RunConfig {
                 root: args.root.join(&args.run),
@@ -1057,7 +1081,7 @@ fn failure_receipt(args: &Args, error: &dyn std::error::Error) -> Value {
         kind: String,
         batch_index: u64,
     }
-    let stop: Stop = match fs::read(&path)
+    let stop: Stop = match read_regular(&path)
         .map_err(|error| error.to_string())
         .and_then(|bytes| strict_json(&bytes).map_err(|error| error.to_string()))
     {

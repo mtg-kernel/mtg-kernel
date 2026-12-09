@@ -726,6 +726,7 @@ fn m5_bound(run: &str, set: &str, plan_set_sha256: &str) -> RuntimeVerification 
             set: set.to_owned(),
             plan_set_sha256: plan_set_sha256.to_owned(),
             restart_authorized: false,
+            verified_panel: None,
         }),
         ..verification()
     }

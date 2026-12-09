@@ -40,7 +40,7 @@ use mtg_kernel::cube_read_plan_v1::{
     m5_prep_execution_state, m5_read_status, parse_and_validate_manifest_json,
     parse_and_validate_prep_request_json, parse_and_validate_read_plan_json,
     publish_receipt_atomically, run_prep_set_execution_with_ended_claim, sha256_hex,
-    supervise_plan_set_execution_with_window, verify_m5_panel_pin, write_pod_worker_failure,
+    supervise_plan_set_execution_with_window, verified_m5_panel, write_pod_worker_failure,
     write_read_pod_outputs, CheckpointSeatFactory, CommandPodWorkerLauncher, DealSources, DeckRow,
     M5BindingContext, M5ExecutionState, M5ReadStatus, ManifestEntry, ManifestKind, MarkKind,
     PanelDealer, PodProgressJournal, PodWorkerFailureKind, ReadPlanRunOptions, ReadPlanSetOptions,
@@ -288,9 +288,11 @@ fn published_checkpoint(directory: &Path) -> ResultBox<PathBuf> {
         files: std::collections::BTreeMap<String, String>,
     }
     let commit_path = directory.join("commit.json");
-    let commit: Commit = strict_json(&fs::read(&commit_path).map_err(store_io(&commit_path))?)?;
+    // Round B2 (Neon advisory 1): store files by their own metadata first.
+    let commit: Commit =
+        strict_json(&crate::read_regular(&commit_path).map_err(store_io(&commit_path))?)?;
     let path = directory.join("checkpoint.json");
-    let digest = sha256_hex(&fs::read(&path).map_err(store_io(&path))?);
+    let digest = sha256_hex(&crate::read_regular(&path).map_err(store_io(&path))?);
     if commit.files.get("checkpoint.json") != Some(&digest) {
         return Err(format!("{} differs from its commit", path.display()).into());
     }
@@ -358,10 +360,19 @@ pub(crate) fn read_context(
     )?;
     // Round A3 item 4 with round A4 item B: the pin stands only on the panel
     // its accepted prep-panel execution assembles, rebuilt and compared whole.
-    if let Some(pinned) = &pinned_panel {
-        let dealer = DealerInputs::load(inputs, admitted, "a read of a pinned panel")?;
-        verify_m5_panel_pin(&root.join(NAMESPACE).join(run), pinned, &dealer.dealer())?;
-    }
+    // Round B2 (Neon advisory): its proof travels in the binding, which the
+    // library requires for a dose-m5 set with a panel.
+    let verified_panel = match &pinned_panel {
+        Some(pinned) => {
+            let dealer = DealerInputs::load(inputs, admitted, "a read of a pinned panel")?;
+            Some(verified_m5_panel(
+                &root.join(NAMESPACE).join(run),
+                pinned,
+                &dealer.dealer(),
+            )?)
+        }
+        None => None,
+    };
     let declaration = read_input(
         admitted,
         inputs.read_declaration.as_ref(),
@@ -409,7 +420,7 @@ pub(crate) fn read_context(
             ManifestEntry::Unit(unit) => (&unit.file, &unit.sha256),
         };
         let path = set_dir.join(file);
-        let bytes = fs::read(&path).map_err(store_io(&path))?;
+        let bytes = crate::read_regular(&path).map_err(store_io(&path))?;
         if sha256_hex(&bytes) != *sha {
             return Err(format!("{} differs from the set manifest", path.display()).into());
         }
@@ -490,6 +501,7 @@ pub(crate) fn read_context(
             set: set.to_owned(),
             plan_set_sha256: manifest.plan_set_sha256.clone(),
             restart_authorized: lineage >= 2,
+            verified_panel,
         }),
     };
     Ok(ReadContext {
@@ -624,8 +636,8 @@ pub(crate) fn launch(
         parse_set(&args.run).ok_or("the read set must be dose-m5/v<n>/<set>")?;
     // Round A2 finding 12: the exact bytes admitted here are the snapshot every
     // pod worker must see.
-    let inputs_bytes =
-        fs::read(&args.inputs).map_err(|error| external("the M5 inputs file", error.into()))?;
+    let inputs_bytes = crate::read_regular(&args.inputs)
+        .map_err(|error| external("the M5 inputs file", error.into()))?;
     let inputs_sha256 = sha256_hex(&inputs_bytes);
     let inputs: M5Inputs =
         strict_json(&inputs_bytes).map_err(|error| external("the M5 inputs file", error))?;
@@ -862,7 +874,7 @@ fn play_worker_pod(snapshot: &Snapshot<'_>) -> Result<(), WorkerFailure> {
     let threads: usize = snapshot.threads.parse().map_err(|e| refused(&e))?;
     let (lineage, run, set) = parse_set(snapshot.set)
         .ok_or_else(|| refused(&"the read set must be dose-m5/v<n>/<set>"))?;
-    let inputs_bytes = fs::read(snapshot.inputs).map_err(|e| refused(&e))?;
+    let inputs_bytes = crate::read_regular(Path::new(snapshot.inputs)).map_err(|e| refused(&e))?;
     if sha256_hex(&inputs_bytes) != snapshot.inputs_sha256 {
         return Err(refused(
             &"the inputs file differs from the supervisor's admitted inputs",
@@ -885,7 +897,7 @@ fn play_worker_pod(snapshot: &Snapshot<'_>) -> Result<(), WorkerFailure> {
     if context.manifest_sha256 != snapshot.manifest_sha256 {
         return Err(refused(&"the set manifest differs from the supervisor's"));
     }
-    let plan_bytes = fs::read(snapshot.plan_path)
+    let plan_bytes = crate::read_regular(Path::new(snapshot.plan_path))
         .map_err(|e| refused(&format!("{}: {e}", snapshot.plan_path)))?;
     if sha256_hex(&plan_bytes) != snapshot.plan_sha256 {
         return Err(refused(&"the plan differs from the supervisor's"));
