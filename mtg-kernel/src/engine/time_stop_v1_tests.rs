@@ -1641,3 +1641,70 @@ fn step_bound_a_crossing_in_a_resolving_scope_names_the_resolving_source_both_se
         );
     }
 }
+
+/// #1093 round 4, ruling 1: a natural result keeps its precedence over a
+/// crossing in a metered frame. On a world whose game is over (a player has
+/// lost, or the 104.4b draw; no halt), a crossing at the first charge of the
+/// retained journals' validation (a Time Stop disposal, whose replay records
+/// its own source on its historical world, where the game is not over)
+/// settles as that result:
+/// - in the newly framed advance check (`advance_without_linked_aura_v1`
+///   on the driver's world);
+/// - in a frame opened inside a resolving item's scope, as the resume
+///   owners' check opens it.
+///
+/// At `f2ce76e09` the replay's source made it the bound halt.
+#[test]
+fn step_bound_a_natural_result_keeps_precedence_over_a_crossing_in_a_metered_frame_both_seats() {
+    use crate::step_bound_v1::{
+        enter_driver_world_v1, validate_metered_on_driver_world_v1, with_bound_v1,
+        with_resolving_source_v1, work_exceeded_v1, StopV1,
+    };
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let (state, _, _) = retained_journals(player);
+        let resolving = state.players[player.index()].battlefield[0];
+        let loss = |world: &mut GameState| world.players[player.opponent().index()].has_lost = true;
+        let draw = |world: &mut GameState| {
+            world.mandatory_loop_draw_v1 =
+                Some(crate::mandatory_loop_v1::MandatoryLoopDrawV1 { period: 2 })
+        };
+        let ends: [(&str, &dyn Fn(&mut GameState)); 2] = [("loss", &loss), ("draw", &draw)];
+        for (name, end) in ends {
+            let over_world = || {
+                let mut world = state.clone();
+                world.engine.event_history.take_step_budget_v1();
+                end(&mut world);
+                world
+            };
+            let over = crate::engine::check_game_over(&over_world()).expect("the game is over");
+
+            // The advance's own checks.
+            let mut world = over_world();
+            let (decision, crossed) = with_bound_v1(0, || {
+                let mut world = enter_driver_world_v1(&mut world);
+                let decision = crate::engine::advance_without_linked_aura_v1(&mut world);
+                (decision, work_exceeded_v1(&world))
+            });
+            assert!(crossed, "{name}: the advance's own checks crossed");
+            assert_eq!(decision, over, "{name}: the advance's own checks");
+            assert_eq!(world.engine.halted, None, "{name}");
+
+            // A frame inside a resolving item's scope.
+            let mut world = over_world();
+            let (decision, crossed) = with_bound_v1(0, || {
+                let mut world = enter_driver_world_v1(&mut world);
+                let decision = with_resolving_source_v1(&mut world, resolving, |world| {
+                    match validate_metered_on_driver_world_v1(world, validate) {
+                        Err(StopV1::Crossed(crossed)) => crossed.settle_decision(world),
+                        Err(StopV1::Refused(refusal)) => panic!("{name}: refused: {refusal}"),
+                        Ok(()) => panic!("{name}: the frame did not cross"),
+                    }
+                });
+                (decision, work_exceeded_v1(&world))
+            });
+            assert!(crossed, "{name}: the scoped frame crossed");
+            assert_eq!(decision, over, "{name}: the scoped frame");
+            assert_eq!(world.engine.halted, None, "{name}");
+        }
+    }
+}

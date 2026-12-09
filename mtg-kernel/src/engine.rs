@@ -35636,6 +35636,10 @@ fn admit_issued_offer_v1(state: &mut GameState, action: &Action) -> Result<Admis
         )
     {
         let mut staged = state.clone();
+        // The reissue is a driver's work without a driver's entry: it records
+        // an established halt first, as `drive` does, so a crossing while it
+        // replays a saved original keeps that halt (round 4, ruling 2).
+        crate::step_bound_v1::record_overrun_v1(&mut staged);
         // The reissue is this interval's own driver work, on a copy of its
         // world whose budget is carried back: a driver world (#1093).
         let reissued = crate::step_bound_v1::on_driver_copy_v1(

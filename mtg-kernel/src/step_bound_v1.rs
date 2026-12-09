@@ -459,10 +459,33 @@ pub(crate) fn record_overrun_v1(state: &mut GameState) -> Option<ObjectId> {
 }
 
 /// Charge staged native work even if its proposed game changes are discarded.
+/// A replay settles its own crossing on its own world. An earlier terminal
+/// of the world it carries to (an established halt, or the natural result)
+/// keeps precedence over the source that replay recorded, as in a
+/// validation frame (round 4, ruling 4); a bound halt this world already
+/// recorded stays the first.
 pub(crate) fn carry_replay_budget_v1(
     state: &mut GameState,
-    budget: crate::event_history_v1::StepBudgetV1,
+    mut budget: crate::event_history_v1::StepBudgetV1,
 ) -> Option<ObjectId> {
+    let recorded = state
+        .engine
+        .event_history
+        .step_budget_v1()
+        .halt_source
+        .is_some()
+        || matches!(
+            state.engine.halted,
+            Some((UnsupportedMechanic::StepBoundExceeded, _))
+        );
+    if budget.halt_source.is_some() && !recorded {
+        if let Some(halt) = state.engine.halted {
+            budget.halt_before_overrun.get_or_insert(halt);
+            budget.halt_source = None;
+        } else if crate::engine::check_game_over(state).is_some() {
+            budget.halt_source = None;
+        }
+    }
     state.engine.event_history.set_step_budget_v1(budget);
     record_overrun_v1(state)
 }
@@ -1144,11 +1167,6 @@ pub(crate) fn validate_metered_v1<T>(
 ) -> Result<T, StopV1> {
     crossed_v1(state)?;
     let mut meter = state.engine.event_history.step_budget_v1();
-    // An established halt keeps its precedence over a crossing in this
-    // frame, as at the driver's entry (round 3, ruling 2).
-    if let Some(halt) = state.engine.halted {
-        meter.halt_before_overrun.get_or_insert(halt);
-    }
     let result = validate_with_meter_v1(state, &mut meter, validate);
     state.engine.event_history.set_step_budget_v1(meter);
     match result {
@@ -1203,8 +1221,17 @@ impl<'w> DriverWorldV1<'w> {
     fn unmark(&mut self) {
         if let Some(at) = self.marked.take() {
             DRIVER_WORLDS_V1.with(|worlds| {
-                let popped = worlds.borrow_mut().pop();
-                debug_assert_eq!(popped, Some(at), "driver-world marks end in LIFO order");
+                let mut worlds = worlds.borrow_mut();
+                debug_assert_eq!(
+                    worlds.last().copied(),
+                    Some(at),
+                    "driver-world marks end in LIFO order"
+                );
+                // Its own mark, the topmost with its address, in every
+                // build: a misordered drop cannot leave a stale address.
+                if let Some(own) = worlds.iter().rposition(|&world| std::ptr::eq(world, at)) {
+                    worlds.remove(own);
+                }
             });
         }
     }
@@ -1314,6 +1341,12 @@ pub(crate) fn validate_with_meter_v1<T>(
     }
     if budget_crossed_v1(*meter).is_err() {
         return Err(RECONSTRUCTION_CROSSED_V1.into());
+    }
+    // An established halt of the validated world keeps its precedence over
+    // a crossing in this frame, as at the driver's entry (round 3, ruling 2;
+    // round 4: in every frame).
+    if let Some(halt) = world.engine.halted {
+        meter.halt_before_overrun.get_or_insert(halt);
     }
     struct Close;
     impl Drop for Close {
@@ -1472,17 +1505,21 @@ impl ReconstructionV1 {
             return Ok(());
         }
         let crossed = budget_crossed_v1(meter).is_err();
-        // Settle a crossing the replay itself did not: the saved operation's
-        // source, else the item the replay was processing, unless an earlier
-        // halt of the interval (carried in the meter) or the validated
-        // world's natural result keeps precedence.
-        if crossed
-            && meter.halt_source.is_none()
-            && meter.halt_before_overrun.is_none()
-            && crate::engine::check_game_over(state).is_none()
-        {
-            meter.halt_source =
-                Some(halt_source(replay, meter, operation_source).unwrap_or(ObjectId(0)));
+        // An earlier halt of the interval (carried in the meter) or the
+        // validated world's natural result keeps precedence over the
+        // crossing, including a source the replay recorded for it on its own
+        // historical world, which has neither (round 4, ruling 1). Otherwise
+        // settle a crossing the replay itself did not: the saved operation's
+        // source, else the item the replay was processing.
+        if crossed {
+            if meter.halt_before_overrun.is_some()
+                || crate::engine::check_game_over(state).is_some()
+            {
+                meter.halt_source = None;
+            } else if meter.halt_source.is_none() {
+                meter.halt_source =
+                    Some(halt_source(replay, meter, operation_source).unwrap_or(ObjectId(0)));
+            }
         }
         set_frame_meter_v1(state, meter);
         if crossed {
@@ -2586,6 +2623,80 @@ mod tests {
         ];
         assert_eq!(inside, expected);
         assert!(!is_driver_world_v1(&state), "every mark ends with its call");
+    }
+
+    /// #1093 round 4, ruling 4: an earlier terminal keeps its precedence at
+    /// every settle site (the report's terminal table). Terminals: an
+    /// established halt, a loss, the 104.4b draw. Sites: the driver's entry
+    /// (`drive`); `record_overrun_at` and `bound_terminal` (through
+    /// `crossed_terminal_v1`) for a terminal established before the crossing;
+    /// and a replay's carried budget (`carry_replay_budget_v1`) whose replay
+    /// recorded its own crossing source on a world without that terminal.
+    /// (Frames: the Time Stop tests' halt and natural-result cases.)
+    #[test]
+    fn an_earlier_terminal_keeps_precedence_at_every_settle_site() {
+        let kinds: [(&str, fn(&mut GameState)); 3] = [
+            ("halt", |state| {
+                state.engine.halted =
+                    Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(7)))
+            }),
+            ("loss", |state| state.players[0].has_lost = true),
+            ("draw", |state| {
+                state.mandatory_loop_draw_v1 =
+                    Some(crate::mandatory_loop_v1::MandatoryLoopDrawV1 { period: 2 })
+            }),
+        ];
+        let terminal = |state: &GameState| {
+            state
+                .engine
+                .halted
+                .map(|(mechanic, source)| Decision::Halted { mechanic, source })
+                .or_else(|| engine::check_game_over(state))
+                .expect("a terminal")
+        };
+        let cross =
+            |state: &mut GameState| while state.engine.event_history.note_step_v1().is_ok() {};
+        let world = |end: fn(&mut GameState)| {
+            let mut state = opening_state();
+            state.engine.event_history.take_step_budget_v1();
+            end(&mut state);
+            state
+        };
+        for (name, end) in kinds {
+            let expected = terminal(&world(end));
+            // The driver's entry: the terminal stands before the call.
+            let mut state = world(end);
+            let entry = with_bound_v1(2, || {
+                drive(&mut state, |state| {
+                    cross(state);
+                    pass(state).expect("the crossed pass returns a terminal")
+                })
+            });
+            assert_eq!(entry, expected, "{name}: the driver's entry");
+            // A terminal established before the crossing, at a state-aware
+            // boundary: record_overrun_at, then bound_terminal.
+            let mut state = world(end);
+            let settled = with_bound_v1(2, || {
+                assert_eq!(record_overrun_v1(&mut state), None);
+                cross(&mut state);
+                crossed_terminal_v1(&mut state)
+            });
+            assert_eq!(settled, Some(expected.clone()), "{name}: record_overrun_at");
+            // A replay's budget, carried with the source its replay recorded
+            // on a world without the terminal.
+            let mut state = world(end);
+            let mut replay = opening_state();
+            replay.engine.event_history.take_step_budget_v1();
+            let carried = with_bound_v1(2, || {
+                cross(&mut replay);
+                assert!(record_overrun_v1(&mut replay).is_some());
+                let budget = replay.engine.event_history.step_budget_v1();
+                assert!(budget.halt_source.is_some());
+                assert_eq!(carry_replay_budget_v1(&mut state, budget), None);
+                crossed_terminal_v1(&mut state)
+            });
+            assert_eq!(carried, Some(expected), "{name}: a carried replay budget");
+        }
     }
 
     /// A preview carried to an interval that already crossed writes nothing:
