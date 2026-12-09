@@ -231,7 +231,8 @@ def verify_countersigned_a6(a6_source: Path | bytes, expected_sha256: str) -> di
         raise ReadError("expected A6 sha256 must be a lowercase sha256 hex string")
     if isinstance(a6_source, (str, Path)):
         try:
-            raw = Path(a6_source).read_bytes()
+            # PR4 round B4 (Neon class A 3): the one read path.
+            raw = pod_record.read_regular(a6_source)
         except OSError as exc:
             raise ReadError(f"cannot read countersigned A6 file {a6_source}: {exc}") from exc
     elif isinstance(a6_source, bytes):
@@ -371,7 +372,8 @@ def validate_declaration(doc: Any) -> dict[str, Any]:
 
 
 def load_declaration(path: str | Path) -> tuple[dict[str, Any], str]:
-    data = Path(path).read_bytes()
+    # PR4 round B4 (Neon class A 3): the one read path.
+    data = pod_record.read_regular(path)
     try:
         doc = read_plans.strict_loads(data, parse_float=Decimal)
     except ValueError as exc:

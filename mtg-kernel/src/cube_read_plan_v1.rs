@@ -3995,23 +3995,26 @@ fn read_regular_if_present(path: &Path) -> Result<Option<Vec<u8>>, PodRunnerErro
 /// failed with ENOTDIR on Linux but read as absent on Windows. An absent
 /// `exec_dir` holds none.
 fn exec_receipt_present(exec_dir: &Path) -> Result<bool, PodRunnerError> {
+    Ok(exec_slot_present(exec_dir)? && entry_present(&exec_dir.join("execution.json"))?)
+}
+
+/// PR4 round B4 (Neon advisory): whether execution slot `exec_dir` is
+/// present, by its own metadata: absent is false, a directory true, and
+/// anything else (a regular file, a link, dangling or not, a FIFO) refused,
+/// before any probe through the slot (read_sets.py's `_exec_slot_present`).
+fn exec_slot_present(exec_dir: &Path) -> Result<bool, PodRunnerError> {
     match fs::symlink_metadata(exec_dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(PodRunnerError::Io(format!(
-                "{}: {error}",
-                exec_dir.display()
-            )))
-        }
-        Ok(metadata) if !metadata.file_type().is_dir() => {
-            return Err(plan_err(format!(
-                "{} is not a directory",
-                exec_dir.display()
-            )))
-        }
-        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(PodRunnerError::Io(format!(
+            "{}: {error}",
+            exec_dir.display()
+        ))),
+        Ok(metadata) if !metadata.file_type().is_dir() => Err(plan_err(format!(
+            "{} is not a directory",
+            exec_dir.display()
+        ))),
+        Ok(_) => Ok(true),
     }
-    entry_present(&exec_dir.join("execution.json"))
 }
 
 /// A receipt's platform against its manifest entry: a dose-m5 receipt names
@@ -4347,6 +4350,14 @@ fn read_d8_history(
         };
         for entry in read_dir_if_present(&entry.path())? {
             let path = entry.path();
+            // PR4 round B4 (Neon advisory): a set is a folder (a link
+            // followed, as read_sets.py's is_dir() follows one), so a stray
+            // file in v<n>/ is passed over on every platform: probing
+            // `<file>/manifest.json` failed with ENOTDIR on Linux but read as
+            // absent on Windows.
+            if !path.is_dir() {
+                continue;
+            }
             // PR4 round B3: present by its own metadata, then the one read path.
             if !entry_present(&path.join("manifest.json"))? {
                 continue;
@@ -4446,6 +4457,11 @@ fn d8_started_units(
     for execution in d8_exec_indices(set_dir, manifest)? {
         let directory = set_dir.join(format!("exec-{execution}"));
         if manifest.kind == ManifestKind::Prep {
+            // PR4 round B4 (Neon advisory): the slot by its own metadata
+            // before any marker probe through it.
+            if !exec_slot_present(&directory)? {
+                continue;
+            }
             for unit in manifest.units[0]..manifest.units[1] {
                 if valid_prep_marker(&directory, unit).is_some() {
                     started.insert(unit);
@@ -4508,6 +4524,16 @@ fn d8_started_units(
         }
     }
     Ok(started)
+}
+
+/// PR4 round B4: the units started in any execution of the set at
+/// `set_dir`, its manifest read through the one read path, as the D8 restart
+/// rules count them (read_sets.py's d8_started_units, for the shared
+/// conformance suite).
+pub fn d8_started_units_of(set_dir: &Path) -> Result<BTreeSet<u64>, PodRunnerError> {
+    let manifest =
+        parse_and_validate_manifest_json(&read_regular_text(&set_dir.join("manifest.json"))?)?;
+    d8_started_units(set_dir, &manifest)
 }
 
 fn d8_unused_reserved_ranges(
@@ -4955,10 +4981,7 @@ fn check_prep_identity(
     unit: u64,
     digest: &str,
 ) -> Result<(), PodRunnerError> {
-    let entries = fs::read_dir(set_dir)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", set_dir.display())))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| PodRunnerError::Io(error.to_string()))?;
+    for entry in read_dir_if_present(set_dir)? {
         let name = entry.file_name();
         let Some(other) = name.to_str().and_then(|name| {
             let suffix = name.strip_prefix("exec-")?;
@@ -4970,7 +4993,11 @@ fn check_prep_identity(
         }) else {
             continue;
         };
+        // PR4 round B4 (Neon class B): each other attempt is a directory by
+        // its own metadata (exec_slot_present: anything else refused) before
+        // valid_prep_marker probes its marker and output through it.
         if other != execution
+            && exec_slot_present(&entry.path())?
             && valid_prep_marker(&entry.path(), unit).is_some_and(|previous| previous != digest)
         {
             return Err(plan_err(format!(
@@ -5005,15 +5032,13 @@ fn check_prep_retry(previous: &Path, claim_ended: bool) -> Result<(), PodRunnerE
         |path: &Path| -> Option<Duration> { path.metadata().ok()?.modified().ok()?.elapsed().ok() };
     let done = previous.join("done");
     let mut idle = elapsed(&previous.join("started.json")).or_else(|| elapsed(previous));
-    if done.exists() {
-        for item in fs::read_dir(&done).map_err(|error| PodRunnerError::Io(error.to_string()))? {
-            let path = item
-                .map_err(|error| PodRunnerError::Io(error.to_string()))?
-                .path();
-            if path.extension().is_some_and(|ext| ext == "json") {
-                let age = elapsed(&path).unwrap_or_default();
-                idle = Some(idle.map_or(age, |prior| prior.min(age)));
-            }
+    // PR4 round B4: done/'s names through read_dir_if_present (an absent
+    // done/ lists none); each marker's age is read from its metadata only.
+    for item in read_dir_if_present(&done)? {
+        let path = item.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            let age = elapsed(&path).unwrap_or_default();
+            idle = Some(idle.map_or(age, |prior| prior.min(age)));
         }
     }
     if idle.is_none_or(|age| age < PREP_STALL) {
@@ -5510,12 +5535,9 @@ fn validate_one_prep_execution(
     }
 
     // Check `prep/` holds exact listed files (no extra files).
+    // PR4 round B4: through read_dir_if_present, as read_sets.py lists prep/.
     let mut actual_files = BTreeSet::new();
-    for dir_entry in fs::read_dir(&prep_dir)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", prep_dir.display())))?
-    {
-        let dir_entry = dir_entry
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", prep_dir.display())))?;
+    for dir_entry in read_dir_if_present(&prep_dir)? {
         let name = dir_entry
             .file_name()
             .into_string()
@@ -8842,6 +8864,12 @@ pub fn accept_plan_execution(
 
     let exec_dir = set_dir.join(format!("exec-{execution}"));
     let receipt_path = exec_dir.join("execution.json");
+    // PR4 round B4 (Neon advisory): the slot by its own metadata before any
+    // probe through it, also when called directly (read_sets.py's
+    // _plan_receipt).
+    if !exec_receipt_present(&exec_dir)? {
+        return Err(plan_err(format!("exec-{execution} has no execution.json")));
+    }
     let receipt_text = read_regular_text(&receipt_path)?;
     let receipt = parse_and_validate_plan_execution_receipt_json(&receipt_text)?;
     let m5 = m5_namespace(&manifest.namespace);

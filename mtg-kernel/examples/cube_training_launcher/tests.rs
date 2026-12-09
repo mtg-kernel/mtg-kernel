@@ -4595,6 +4595,10 @@ mod a4_tests;
 #[path = "b2_tests.rs"]
 mod b2_tests;
 
-// PR4 round B3: one read path, enforced by a source scan.
+// PR4 round B3: the execution slots by their own metadata.
 #[path = "b3_tests.rs"]
 mod b3_tests;
+
+// PR4 round B4: one read path, enforced by a scan of the whole area by tokens.
+#[path = "b4_tests.rs"]
+mod b4_tests;

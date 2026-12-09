@@ -266,7 +266,7 @@ def load_entries(set_dir: Path, man: dict[str, Any]) -> dict[int, tuple[Any, str
     folder = "plans" if man["kind"] == "plans" else "requests"
     listed = {e["file"] for e in man["plans"]}
     # PR4 round B2 (Neon advisory 2): every name, dotfiles included, as the Rust read_dir lists them.
-    present = {f"{folder}/{name}" for name in os.listdir(set_dir / folder)} if (set_dir / folder).exists() else set()
+    present = {f"{folder}/{name}" for name in _names_if_present(set_dir / folder)}
     if listed != present:
         raise SetError(f"{folder}/ holds {sorted(present - listed)} unlisted, lacks {sorted(listed - present)}")
     out = {}
@@ -401,7 +401,7 @@ def _prep_receipt_problem(exec_dir: Path, man: dict[str, Any], e: int, units: li
     if listed is None or sorted(listed) != units or len(set(listed)) != len(listed):
         return "outputs do not list every unit exactly once"
     # PR4 round B2 (Neon advisory 2): every name, dotfiles included, as the Rust read_dir lists them.
-    prep_files = set(os.listdir(exec_dir / "prep")) if (exec_dir / "prep").exists() else set()
+    prep_files = set(_names_if_present(exec_dir / "prep"))
     if prep_files != {f"unit-{u}.json" for u in units}:
         return "prep/ holds other files than the listed outputs"
     for out in rec["outputs"]:
@@ -456,7 +456,7 @@ def _m5_execution_checks(exec_dir: Path, man: dict[str, Any], e: int, rec: dict[
     record, and an interrupted execution's one cause reconciled with the planned games."""
     allowed = {"records": True, "timing": True, "pilot_path": True, "diagnostics": True,
                "execution.json": False, "tripwire.json": False, "interruption.json": False}
-    for path in exec_dir.iterdir():
+    for path in [exec_dir / name for name in _names_if_present(exec_dir)]:
         # PR4 round A3 item 6: the shared publisher's known debris, its staging name for the receipt,
         # beside the complete receipt _plan_receipt verified (#1162's rule); anything else is refused.
         want_dir = allowed.get(path.name, False if published_stage_target(path.name) == "execution.json" else None)
@@ -467,7 +467,7 @@ def _m5_execution_checks(exec_dir: Path, man: dict[str, Any], e: int, rec: dict[
     def listing(folder: str, want: set[str], optional: bool) -> None:
         # PR4 round A3 item 3 (review item 6): the Rust inventory, file types included: every entry is a
         # regular file, never a folder or a link that merely carries an expected name.
-        entries = list((exec_dir / folder).iterdir()) if (exec_dir / folder).exists() else []
+        entries = [exec_dir / folder / name for name in _names_if_present(exec_dir / folder)]
         if any(path.is_symlink() or not path.is_file() for path in entries):
             raise SetError(f"exec-{e}/{folder} holds an entry that is not a regular file")
         have = {path.name for path in entries}
@@ -640,10 +640,22 @@ def _present(path: Path) -> bool:
     return True
 
 
-def _exec_receipt_present(exec_dir: Path) -> bool:
-    """PR4 round B2 (Neon finding 5): whether the execution directory holds a receipt, probed only once
-    exec_dir is a directory by its own metadata; anything else at exec-<e> (a regular file, a link, a FIFO)
-    is refused on every platform (the Rust exec_receipt_present's twin). An absent exec_dir holds none."""
+def _names_if_present(folder: Path) -> list[str]:
+    """PR4 round B4: the names in `folder`, dotfiles included, the Rust read_dir_if_present's twin: an absent
+    folder (a dangling link included) lists none, a link to a folder is listed as that folder, and anything
+    else standing there (a regular file, a FIFO) is refused, as listing it fails on every platform."""
+    try:
+        return os.listdir(folder)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise SetError(f"{folder}: {exc}") from exc
+
+
+def _exec_slot_present(exec_dir: Path) -> bool:
+    """PR4 round B4 (Neon advisory): whether execution slot exec_dir is present, by its own metadata: absent
+    is False, a directory True, anything else (a regular file, a link, dangling or not, a FIFO) refused, as
+    the Rust exec_slot_present decides it, before any probe through the slot."""
     try:
         mode = os.lstat(exec_dir).st_mode
     except FileNotFoundError:
@@ -652,21 +664,22 @@ def _exec_receipt_present(exec_dir: Path) -> bool:
         raise SetError(f"{exec_dir}: {exc}") from exc
     if not stat.S_ISDIR(mode):
         raise SetError(f"{exec_dir} is not a directory")
-    return _present(Path(exec_dir) / "execution.json")
+    return True
+
+
+def _exec_receipt_present(exec_dir: Path) -> bool:
+    """PR4 round B2 (Neon finding 5): whether the execution directory holds a receipt, probed only once
+    exec_dir is a directory by its own metadata; anything else at exec-<e> (a regular file, a link, a FIFO)
+    is refused on every platform (the Rust exec_receipt_present's twin). An absent exec_dir holds none."""
+    return _exec_slot_present(exec_dir) and _present(Path(exec_dir) / "execution.json")
 
 
 def _attempted_by_name(set_dir: Path) -> list[int]:
     """PR4 round B2 (Neon advisory 2): the executions attempted, by name alone: every entry of set_dir named
     exec-<e> or .supervisor-exec-<e>, dotfiles included, whatever its type and with no link followed, <e> a
     decimal u64; no other name is an attempt (the Rust attempted_by_name's twin)."""
-    try:
-        names = os.listdir(set_dir)
-    except FileNotFoundError:
-        return []
-    except OSError as exc:
-        raise SetError(f"{set_dir}: {exc}") from exc
     found = set()
-    for name in names:
+    for name in _names_if_present(set_dir):
         m = re.fullmatch(r"(?:\.supervisor-)?exec-([0-9]+)", name)
         if m and int(m.group(1)) <= pod_record.U64:
             found.add(int(m.group(1)))
@@ -849,7 +862,9 @@ def _plan_receipt(exec_dir: Path, man: dict[str, Any], e: int, *, m5_rules: bool
     reads every execution under them, as the Rust m5_execution_state does) also takes the one M5 acceptance
     rule; the receipt layout follows the namespace."""
     path = exec_dir / "execution.json"
-    if not path.exists():
+    # PR4 round B4 (Neon advisory): the slot by its own metadata before any probe through it, also when
+    # called directly (the Rust accept_plan_execution).
+    if not _exec_receipt_present(exec_dir):
         raise SetError(f"exec-{e} has no execution.json")
     # PR4 round A2 (advisory): a dose-m5 receipt names no platform; its manifest entry does.
     m5 = man["namespace"] in read_plans.M5_RESTART_NAMESPACES
@@ -870,7 +885,8 @@ def _plan_receipt(exec_dir: Path, man: dict[str, Any], e: int, *, m5_rules: bool
         names.append(item["pod_index"])
     if len(set(names)) != len(names) or not set(names) <= pods:
         raise SetError(f"exec-{e}'s receipt names a pod twice or outside the manifest")
-    files = {p.name for p in (exec_dir / "records").glob("*")} if (exec_dir / "records").exists() else set()
+    # PR4 round B4: every name, dotfiles included, as the Rust read_dir_if_present lists records/.
+    files = set(_names_if_present(exec_dir / "records"))
     if files != {f"pod-{i}.json" for i in names}:
         raise SetError(f"exec-{e}/records holds other files than the receipt lists")
     records = {}
@@ -1160,8 +1176,10 @@ def discover_peer_bc_sets(sets: list[dict[str, Any]], peer_family: str, peer_ns:
     if not peer_run_dir.is_dir():
         return []
     candidates: list[tuple[Path, dict[str, Any]]] = []
-    for s_dir in sorted(peer_run_dir.iterdir()):
-        if not (s_dir / "manifest.json").exists():
+    for s_dir in [peer_run_dir / name for name in sorted(_names_if_present(peer_run_dir))]:
+        # PR4 round B4: a set is a folder whose manifest.json is present by its own metadata (as in
+        # verify_d8_v3_against_root's history); a stray file is passed over, a linked manifest refused.
+        if not s_dir.is_dir() or not _present(s_dir / "manifest.json"):
             continue
         s_man = load_manifest(s_dir)
         if (s_man["kind"] == "plans" and s_man["family"] == peer_family
@@ -1220,15 +1238,17 @@ def _exec_dirs_and_indices(set_dir: Path, man: dict[str, Any]) -> list[tuple[int
     for entry in man["executions"]:
         e = entry["execution"]
         found[e] = set_dir / f"exec-{e}"
-    if set_dir.exists():
-        for p in set_dir.iterdir():
-            if not p.is_dir():
-                continue
-            # PR4 round B2: ASCII decimal u64 names only, as the Rust decimal_index reads them.
-            m = re.fullmatch(r"(?:\.supervisor-)?exec-([0-9]+)", p.name)
-            if m and int(m.group(1)) <= pod_record.U64:
-                e = int(m.group(1))
-                found.setdefault(e, set_dir / f"exec-{e}")
+    for name in _names_if_present(set_dir):
+        # The Rust d8_exec_indices: an entry that is a folder (a link followed, as entry.path().is_dir()
+        # follows one) names an attempt; every index found, and every manifested one, is then probed by its
+        # own metadata (_exec_slot_present, _exec_receipt_present) before anything is read through it.
+        if not (set_dir / name).is_dir():
+            continue
+        # PR4 round B2: ASCII decimal u64 names only, as the Rust decimal_index reads them.
+        m = re.fullmatch(r"(?:\.supervisor-)?exec-([0-9]+)", name)
+        if m and int(m.group(1)) <= pod_record.U64:
+            e = int(m.group(1))
+            found.setdefault(e, set_dir / f"exec-{e}")
     return sorted(found.items())
 
 
@@ -1244,7 +1264,8 @@ def d8_started_units(set_dir: Path, man: dict[str, Any]) -> set[int]:
     if man["kind"] == "prep":
         units_range = range(man["units"][0], man["units"][1])
         for _, exec_dir in _exec_dirs_and_indices(set_dir, man):
-            if not exec_dir.exists():
+            # PR4 round B4 (Neon advisory): the slot by its own metadata before any marker probe.
+            if not _exec_slot_present(exec_dir):
                 continue
             for u in units_range:
                 if _valid_marker(exec_dir, u) is not None:
@@ -1252,31 +1273,24 @@ def d8_started_units(set_dir: Path, man: dict[str, Any]) -> set[int]:
         return started
 
     for e, exec_dir in _exec_dirs_and_indices(set_dir, man):
-        if exec_dir.exists():
-            receipt_path = exec_dir / "execution.json"
-            # PR4 round B3: the slot by its own metadata before its receipt (the Rust d8_started_units).
-            if _exec_receipt_present(exec_dir):
-                try:
-                    rec_doc = _load(receipt_path)
-                except SetError:
-                    rec_doc = None
-                if isinstance(rec_doc, dict):
-                    for item in rec_doc.get("records", []):
-                        if isinstance(item, dict) and type(item.get("pod_index")) is int:
-                            pid = item["pod_index"]
-                            started.add(pid // 2 if is_aa else pid)
-            for folder, pat in (("records", r"pod-(\d+)\.json"), ("timing", r"pod-(\d+)\.jsonl")):
-                sub = exec_dir / folder
-                if sub.is_dir():
-                    for p in sub.iterdir():
-                        m = re.fullmatch(pat, p.name)
-                        if m:
-                            pid = int(m.group(1))
-                            started.add(pid // 2 if is_aa else pid)
-        sup_dir = set_dir / f".supervisor-exec-{e}"
-        if sup_dir.is_dir():
-            for p in sup_dir.iterdir():
-                m = re.fullmatch(r"pod-(\d+)\.journal\.jsonl", p.name)
+        # PR4 round B4 (Neon class A 2): every slot by its own metadata, a dangling link included (refused,
+        # as the Rust d8_started_units refuses it), before its receipt or any folder under it.
+        if _exec_receipt_present(exec_dir):
+            try:
+                rec_doc = _load(exec_dir / "execution.json")
+            except SetError:
+                rec_doc = None
+            if isinstance(rec_doc, dict):
+                for item in rec_doc.get("records", []):
+                    if isinstance(item, dict) and type(item.get("pod_index")) is int:
+                        pid = item["pod_index"]
+                        started.add(pid // 2 if is_aa else pid)
+        # The Rust d8_started_units' folders, each through _names_if_present as through read_dir_if_present:
+        # exec_dir is now absent or a directory by its own metadata.
+        for folder, pat in ((exec_dir / "records", r"pod-(\d+)\.json"), (exec_dir / "timing", r"pod-(\d+)\.jsonl"),
+                            (set_dir / f".supervisor-exec-{e}", r"pod-(\d+)\.journal\.jsonl")):
+            for name in _names_if_present(folder):
+                m = re.fullmatch(pat, name)
                 if m:
                     pid = int(m.group(1))
                     started.add(pid // 2 if is_aa else pid)
@@ -1825,23 +1839,25 @@ def verify_d8_v3_against_root(root: Path, man: dict[str, Any], *,
     earlier_hwm = 0
     earlier_sets: list[tuple[int, Path, dict[str, Any]]] = []
     all_other_sets: list[tuple[int, Path, dict[str, Any]]] = []
-    if ns_dir.is_dir():
-        for run_dir in sorted(ns_dir.iterdir()):
-            rm = read_plans.RUN_RE.fullmatch(run_dir.name)
-            if not rm or not run_dir.is_dir():
+    for run_name in sorted(_names_if_present(ns_dir)):
+        run_dir = ns_dir / run_name
+        rm = read_plans.RUN_RE.fullmatch(run_name)
+        if not rm or not run_dir.is_dir():
+            continue
+        r_num = int(rm.group(1))
+        for s_dir in [run_dir / name for name in sorted(_names_if_present(run_dir))]:
+            # PR4 round B4 (Neon advisory): a set is a folder (a link followed, as the Rust is_dir() follows
+            # one) whose manifest.json is present by its own metadata; a stray file is passed over.
+            if not s_dir.is_dir() or not _present(s_dir / "manifest.json"):
                 continue
-            r_num = int(rm.group(1))
-            for s_dir in sorted(run_dir.iterdir()):
-                if not (s_dir / "manifest.json").exists():
-                    continue
-                s_man = load_manifest(s_dir)
-                if s_man["run"] == man["run"] and s_man["set"] == man["set"]:
-                    continue
-                all_other_sets.append((r_num, s_dir, s_man))
-                if r_num < n:
-                    earlier_sets.append((r_num, s_dir, s_man))
-                    if s_man["reserved"] is not None:
-                        earlier_hwm = max(earlier_hwm, s_man["reserved"][1])
+            s_man = load_manifest(s_dir)
+            if s_man["run"] == man["run"] and s_man["set"] == man["set"]:
+                continue
+            all_other_sets.append((r_num, s_dir, s_man))
+            if r_num < n:
+                earlier_sets.append((r_num, s_dir, s_man))
+                if s_man["reserved"] is not None:
+                    earlier_hwm = max(earlier_hwm, s_man["reserved"][1])
     if man["units"][0] < earlier_hwm:
         raise SetError(
             f"{ns}/{man['run']}/{man['set']}: units start at {man['units'][0]}, below namespace high-water mark {earlier_hwm}"
@@ -2733,8 +2749,9 @@ def verify_set_restarts(opened_set: dict[str, Any], *, n_b: int | None = None, n
             # Scan all sibling b_c prep manifests in the same run directory so any competing
             # earlier b_c reservation (even outside this replaces chain) advances f'.
             siblings: dict[str, dict[str, Any]] = {}
-            for s_dir in sorted(prep_dir.parent.iterdir()):
-                if not (s_dir / "manifest.json").exists():
+            for s_dir in [prep_dir.parent / name for name in sorted(_names_if_present(prep_dir.parent))]:
+                # PR4 round B4: a set is a folder whose manifest.json is present by its own metadata.
+                if not s_dir.is_dir() or not _present(s_dir / "manifest.json"):
                     continue
                 s_man = load_manifest(s_dir)
                 if s_man["kind"] == "prep" and s_man["family"] == "b_c":

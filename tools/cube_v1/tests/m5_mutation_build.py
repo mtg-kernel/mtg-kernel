@@ -97,7 +97,10 @@ def case_files(doc: dict, case: dict) -> dict[str, bytes]:
         elif edit["op"] == "remove":
             for name in [name for name in files if name == path or name.startswith(path + "/")]:
                 del files[name]
-        elif edit["op"] != "mkdir":
+        elif edit["op"] == "rename":
+            for name in [name for name in files if name == path or name.startswith(path + "/")]:
+                files[edit["to"] + name[len(path):]] = files.pop(name)
+        elif edit["op"] not in ("mkdir", "symlink"):
             raise AssertionError(edit["op"])
     return files
 
@@ -424,6 +427,10 @@ def generate(doc: dict) -> list[dict]:
     out: list[dict] = []
     seen = Seen()
     for case in case_order(doc):
+        # PR4 round B4: a case with a link edit is not mutated: its link cannot be made on every platform, and
+        # the conformance suite itself runs it where it can.
+        if any(edit["op"] == "symlink" for edit in case["edits"]):
+            continue
         for path, data in sorted(case_files(doc, case).items()):
             if (path, sha(data)) in seen.files:
                 continue

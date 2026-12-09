@@ -15,6 +15,7 @@ import json
 from pathlib import Path
 
 import b_census_summary as v1
+import pod_record
 
 
 ELIGIBLE_SCHEMA = "mtg-kernel-census-b-eligible/v2"
@@ -52,7 +53,7 @@ def summarise(rows, names=None):
 
 def read_excluded_slots(path):
     """Read launcher-confirmed missing indices as {"lost":[...], "unrun":[...]}."""
-    record = json.loads(path.read_bytes())
+    record = json.loads(pod_record.read_regular(path))
     if not isinstance(record, dict) or set(record) - {"lost", "unrun"}:
         raise ValueError("excluded slots must be an object with lost or unrun index lists")
     slots = {}
@@ -83,7 +84,7 @@ def main(argv=None):
     parser.add_argument("--markdown", type=Path)
     args = parser.parse_args(argv)
 
-    names = v1.card_names(json.loads(path.read_bytes()) for path in args.record)
+    names = v1.card_names(json.loads(pod_record.read_regular(path)) for path in args.record)
     rows = v1.read_lines(args.games)
     if args.excluded_slots is not None:
         rows = heapq.merge(rows, read_excluded_slots(args.excluded_slots), key=lambda row: row["index"])

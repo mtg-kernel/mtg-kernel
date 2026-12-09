@@ -24,7 +24,12 @@ import json
 import math
 import re
 from pathlib import Path
+import sys
 from typing import Any, Iterable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import pod_record  # noqa: E402
 
 GAME_LINE_SCHEMA = "cube_b_census_game/v1"
 PERCENTILES = (50.0, 99.0, 99.9)
@@ -107,6 +112,8 @@ def distribution(values: Iterable[int]) -> dict[str, Any]:
 
 def read_lines(paths: Iterable[Path]) -> Iterable[dict[str, Any]]:
     for path in paths:
+        # PR4 round B4: a regular file by its own metadata before the open.
+        pod_record.require_regular(path)
         with open(path, encoding="utf-8") as handle:
             for number, text in enumerate(handle, 1):
                 if not text.strip():
@@ -309,7 +316,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--markdown", type=Path)
     a = ap.parse_args(argv)
-    names = card_names(json.loads(path.read_text(encoding="utf-8")) for path in a.record)
+    names = card_names(json.loads(pod_record.read_regular(path).decode("utf-8")) for path in a.record)
     summary = summarise(read_lines(a.games), names)
     a.out.write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8", newline="\n")
     if a.markdown is not None:

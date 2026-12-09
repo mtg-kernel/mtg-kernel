@@ -218,7 +218,8 @@ fn a4_every_mutation_gets_its_verdict_from_the_rust_validators() {
                 fs::remove_dir_all(&tree).unwrap();
             }
             fs::create_dir_all(&tree).unwrap();
-            materialize(&tree, &doc, case);
+            // A mutated case has no link edit (m5_mutation_build.py leaves those out).
+            assert!(materialize(&tree, &doc, case), "{id} needs a link");
             current = id;
         }
         let path = tree.join(mutation["path"].as_str().unwrap());

@@ -593,8 +593,10 @@ fn a3_the_calibration_reader_knows_the_publishers_debris_and_checks_its_sum() {
 // folders, then edits) with an expected verdict; both run every case.
 
 /// Writes `case`'s tree under `root`: its layers in order (a file is its text
-/// or a stored blob), then its edits.
-pub(super) fn materialize(root: &Path, doc: &Value, case: &Value) {
+/// or a stored blob), then its edits; false when a link edit cannot be made
+/// here (PR4 round B4: a Windows desktop without the link privilege), and the
+/// case is skipped, as test_m5_conformance.py skips it.
+pub(super) fn materialize(root: &Path, doc: &Value, case: &Value) -> bool {
     for layer in case["trees"].as_array().unwrap() {
         let tree = &doc["trees"][layer.as_str().unwrap()];
         for dir in tree["dirs"].as_array().unwrap() {
@@ -620,9 +622,18 @@ pub(super) fn materialize(root: &Path, doc: &Value, case: &Value) {
             "mkdir" => fs::create_dir_all(&path).unwrap(),
             "remove" if path.is_dir() => fs::remove_dir_all(&path).unwrap(),
             "remove" => fs::remove_file(&path).unwrap(),
+            "rename" => fs::rename(&path, root.join(edit["to"].as_str().unwrap())).unwrap(),
+            "symlink" => {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let target = Path::new(edit["target"].as_str().unwrap());
+                if super::b3_tests::make_dir_symlink(target, &path).is_err() {
+                    return false;
+                }
+            }
             op => panic!("unknown edit {op}"),
         }
     }
+    true
 }
 
 /// The Rust validators' verdict on a materialized case.
@@ -753,6 +764,13 @@ pub(super) fn rust_verdict(root: &Path, case: &Value) -> Value {
             let text = to_canonical_pretty_json(&entry).map_err(|x| x.to_string())?;
             Ok(json!({"sha256": sha256_hex(text.as_bytes())}))
         })()),
+        // PR4 round B4: the units started in any execution of a set
+        // (read_sets.py's d8_started_units).
+        "d8_started" => refused((|| {
+            let started = mtg_kernel::cube_read_plan_v1::d8_started_units_of(&path("set"))
+                .map_err(|x| x.to_string())?;
+            Ok(json!({"started": started}))
+        })()),
         check => panic!("unknown check {check}"),
     }
 }
@@ -807,9 +825,13 @@ fn a3_the_conformance_cases_get_their_verdicts_from_the_rust_validators() {
     assert_eq!(doc["schema"], "mtg-kernel-m5-conformance/v1");
     let mut checks = std::collections::BTreeSet::new();
     let mut failures = Vec::new();
+    let mut skipped = Vec::new();
     for case in doc["cases"].as_array().unwrap() {
         let root = Scratch::new();
-        materialize(&root.0, &doc, case);
+        if !materialize(&root.0, &doc, case) {
+            skipped.push(case["id"].as_str().unwrap().to_owned());
+            continue;
+        }
         let verdict = rust_verdict(&root.0, case);
         if verdict != case["expect"] {
             failures.push(format!(
@@ -820,6 +842,9 @@ fn a3_the_conformance_cases_get_their_verdicts_from_the_rust_validators() {
         checks.insert(case["check"].as_str().unwrap().to_owned());
     }
     assert!(failures.is_empty(), "{failures:#?}");
+    if !skipped.is_empty() {
+        eprintln!("no link can be made here; skipped {skipped:?}");
+    }
     for check in [
         "plan_standing",
         "acceptance",
@@ -828,6 +853,7 @@ fn a3_the_conformance_cases_get_their_verdicts_from_the_rust_validators() {
         "calibration",
         "prep_accept",
         "panel_draft",
+        "d8_started",
     ] {
         assert!(checks.contains(check), "no {check} case");
     }

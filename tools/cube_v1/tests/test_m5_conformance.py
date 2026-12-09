@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -30,9 +31,10 @@ REFUSALS = (read_sets.SetError, read_plans.PlanError, pod_record.RecordError, Va
             IndexError, OSError)
 
 
-def materialize(root: Path, doc: dict, case: dict) -> None:
+def materialize(root: Path, doc: dict, case: dict) -> bool:
     """Writes `case`'s tree under `root`: its layers in order (a file is its text or a stored blob), then its
-    edits."""
+    edits; False when a link edit cannot be made here (PR4 round B4: a Windows desktop without the link
+    privilege), and the case is skipped, as the Rust runner skips it."""
     for layer in case["trees"]:
         tree = doc["trees"][layer]
         for folder in tree["dirs"]:
@@ -51,8 +53,17 @@ def materialize(root: Path, doc: dict, case: dict) -> None:
             path.mkdir(parents=True, exist_ok=True)
         elif edit["op"] == "remove":
             shutil.rmtree(path) if path.is_dir() else path.unlink()
+        elif edit["op"] == "rename":
+            path.rename(root / edit["to"])
+        elif edit["op"] == "symlink":
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.symlink(edit["target"], path, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                return False
         else:
             raise AssertionError(edit["op"])
+    return True
 
 
 def python_verdict(root: Path, case: dict) -> object:
@@ -94,6 +105,10 @@ def python_verdict(root: Path, case: dict) -> object:
             accepted = read_sets.accept_prep_set(root / args["set"])
             return {"execution": accepted["execution"],
                     "outputs": {str(unit): sha for unit, (_, sha) in sorted(accepted["outputs"].items())}}
+        if check == "d8_started":
+            # PR4 round B4: the units started in any execution of a set (the Rust d8_started_units_of).
+            set_dir = root / args["set"]
+            return {"started": sorted(read_sets.d8_started_units(set_dir, read_sets.load_manifest(set_dir)))}
         if check == "panel_draft":
             # PR4 round A4 item B: one unit's dose panel entry from its accepted prep result and the dealer's
             # documents, compared by the digest of its canonical bytes (the Rust dose_panel_draft_entry).
@@ -122,12 +137,13 @@ class M5ConformanceTest(unittest.TestCase):
         self.assertEqual(doc["schema"], "mtg-kernel-m5-conformance/v1")
         self.assertEqual({case["check"] for case in doc["cases"]},
                          {"plan_standing", "acceptance", "prep_history", "binding", "calibration",
-                          "prep_accept", "panel_draft"})
+                          "prep_accept", "panel_draft", "d8_started"})
         for case in doc["cases"]:
             with self.subTest(case["id"], about=case["about"]):
                 with tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
-                    materialize(root, doc, case)
+                    if not materialize(root, doc, case):
+                        self.skipTest(f"{case['id']}: no link can be made here")
                     self.assertEqual(python_verdict(root, case), case["expect"])
 
 

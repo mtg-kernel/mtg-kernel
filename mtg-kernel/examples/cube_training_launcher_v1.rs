@@ -94,22 +94,10 @@ impl PilotProvider for Supervised {
 /// opened only once its own metadata (lstat: a link is not followed) shows a
 /// regular file. A link, a folder or a FIFO is refused before any open, alike
 /// on every platform (a FIFO would block the open). An absent path keeps its
-/// own NotFound error.
-pub(crate) fn require_regular(path: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(path)?.file_type().is_file() {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{} is not a regular file", path.display()),
-        ))
-    }
-}
-
-/// [`require_regular`], then the whole file.
+/// own NotFound error. PR4 round B4: the library's one read path,
+/// `read_regular_file_v1`, which applies that check.
 pub(crate) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
-    require_regular(path)?;
-    fs::read(path)
+    mtg_kernel::cube_training_driver_v1::read_regular_file_v1(path)
 }
 
 #[derive(Deserialize)]
@@ -257,8 +245,9 @@ fn value_names_host(value: &Value, host: &str) -> bool {
 /// so the same bytes are scanned and parsed.
 fn read_table_bytes(path: &Path) -> ResultBox<Vec<u8>> {
     const CAP: u64 = 64 * 1024 * 1024;
-    require_regular(path)?;
-    let file = fs::File::open(path)?;
+    // PR4 round B4: the library's one open (a regular file by its own
+    // metadata before the open).
+    let file = mtg_kernel::cube_training_driver_v1::open_regular_file_v1(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > CAP {
         return Err("the table must be a regular file of at most 64 MiB".into());

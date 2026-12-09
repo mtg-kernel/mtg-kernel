@@ -1,90 +1,167 @@
-"""PR4 round B3 (ruling 2): every input of the readers is read through the one read path.
+"""PR4 round B4 (Neon's review of b6ca04b60): every input of the cube_v1 tools is read through the one read path.
 
-A source scan of the Python twins of the M5 launcher, read-plan and calibration readers (read_sets.py,
-deck_signal_summary.py, read_plans.py, pod_record.py): a raw read (`.read_bytes()`, `.read_text(`, `open(`)
-or listing (`os.listdir(`, `.iterdir()`, `.glob(`) fails the test unless it is one of the allowed lines below,
-each with its reason: the read path's own internals, and listings that read names only. Every input file is read
-through pod_record.read_regular or read_sets._read_regular (_load and _sha_file included), which open it only
-once its own metadata shows a regular file. The Rust scan is the launcher's b3_tests::b3_no_raw_input_read.
+A source scan of every non-test file under tools/cube_v1 (found by directory, so a new file is scanned with no
+list to update), walked by `ast`, so neither a string, a comment, a receiver nor an alias hides a read: every
+use of the name `open`, of an attribute `open`, `read_bytes`, `read_text`, `scandir`, `walk`, `glob`, `iglob`,
+`rglob`, `iterdir`, `listdir` or `fdopen` (called or not, whatever its receiver: `Path.open`, `io.open`,
+`os.open`, `codecs.open`, `os.walk`, `glob.glob`, an unbound `Path.read_bytes`), and every `from` import of one
+of those names or of `*`, fails the test unless it is allowed for its file and function, with its count and a
+reason. The read path itself: pod_record.read_regular and require_regular, read_sets._read_regular and
+_names_if_present (the Rust read_regular and read_dir_if_present's twins). The Rust scan is the launcher's
+b4_tests::b4_no_raw_input_read_outside_the_read_path.
 """
 
 from __future__ import annotations
 
+import ast
+from collections import defaultdict
 from pathlib import Path
-import re
 import unittest
 
 CUBE_V1 = Path(__file__).resolve().parent.parent
-FILES = ("read_sets.py", "deck_signal_summary.py", "read_plans.py", "pod_record.py")
-RAW = re.compile(r"\.read_bytes\(\)|\.read_text\(|(?<![\w.])open\(|os\.listdir\(|\.iterdir\(\)|\.glob\(")
+NAMES = {"open"}
+ATTRIBUTES = {"open", "read_bytes", "read_text", "scandir", "walk", "glob", "iglob", "rglob", "iterdir", "listdir",
+              "fdopen"}
 
-# (file, a fragment naming exactly one line, reason)
+# (file, function, call, count, reason)
 ALLOWED = (
-    ("pod_record.py", "    return Path(path).read_bytes()",
-     "read_regular itself: the bytes, after require_regular"),
-    ("read_sets.py", "    return Path(path).read_bytes()",
-     "_read_regular itself: the bytes, after _regular"),
-    ("deck_signal_summary.py", 'with open(path, encoding="utf-8") as handle:',
-     "read_lines' text-mode read of the census games file, after pod_record.require_regular"),
-    ("read_sets.py", "os.listdir(set_dir / folder)",
-     "names only: plans/ or requests/ compared with the manifest's files, each read by _load and _sha_file"),
-    ("read_sets.py", 'os.listdir(exec_dir / "prep")',
-     "names only: prep/ compared with the receipt's outputs, each read by _sha_file and _load"),
-    ("read_sets.py", "    for path in exec_dir.iterdir():",
-     "names and own types: an execution's entries against its allowed names, each by lstat"),
-    ("read_sets.py", "entries = list((exec_dir / folder).iterdir())",
-     "names and own types: a record folder's entries, each refused unless a regular file and no link"),
-    ("read_sets.py", "        names = os.listdir(set_dir)",
-     "names only: _attempted_by_name, the attempts by name whatever their type"),
-    ("read_sets.py", '(exec_dir / "records").glob("*")',
-     "names only: records/ compared with the receipt's pods, each read by _load"),
-    ("read_sets.py", "sorted(peer_run_dir.iterdir())",
-     "names only: a run's sets, each opened through load_manifest"),
-    ("read_sets.py", "        for p in set_dir.iterdir():",
-     "names only: the D8 attempts (the Rust d8_exec_indices), each slot probed by _exec_receipt_present"),
-    ("read_sets.py", "                    for p in sub.iterdir():",
-     "names only: the pods a D8 attempt's records/ and timing/ hold"),
-    ("read_sets.py", "            for p in sup_dir.iterdir():",
-     "names only: the pods a D8 supervisor journal folder holds"),
-    ("read_sets.py", "sorted(ns_dir.iterdir())",
-     "names only: a namespace's runs"),
-    ("read_sets.py", "sorted(run_dir.iterdir())",
-     "names only: a run's sets, each opened through load_manifest"),
-    ("read_sets.py", "sorted(prep_dir.parent.iterdir())",
-     "names only: a run's prep-panel sets, each opened through load_manifest"),
-    ("deck_signal_summary.py", "entries = list(exec_dir.iterdir())",
-     "names and own types: a ring execution's entries, each refused unless a regular file and no link, "
-     "after the execution slot itself is checked by lstat"),
-    ("read_plans.py", "paths = sorted((args.set_dir / folder).glob(",
-     "names only: the manifest builder's own plan or request files, each read by read_regular"),
+    # The read path itself.
+    ("pod_record.py", "read_regular", ".read_bytes", 1,
+     "read_regular itself: the bytes, after require_regular shows a regular file by its own metadata"),
+    ("read_sets.py", "_read_regular", ".read_bytes", 1,
+     "_read_regular itself: the bytes, after _regular shows a regular file by its own metadata"),
+    ("read_sets.py", "_names_if_present", ".listdir", 1,
+     "_names_if_present itself (the Rust read_dir_if_present): names only; an absent folder lists none, anything "
+     "but a folder or a link to one is refused; each file named is read through _read_regular, and each "
+     "execution slot is checked by _exec_slot_present before any probe through it"),
+    # Text-mode streams, each after require_regular.
+    ("deck_signal_summary.py", "read_lines", "open", 1,
+     "the deck-signal games file streamed in text mode, after pod_record.require_regular shows a regular file"),
+    ("b_census_summary.py", "read_lines", "open", 1,
+     "a census games file streamed in text mode (too large to read whole), after pod_record.require_regular "
+     "shows a regular file"),
+    # A listing after its own directory check.
+    ("deck_signal_summary.py", "_check_ring_execution", ".iterdir", 1,
+     "a ring execution's names, after os.lstat shows exec-<e> a directory; any entry that is a link or no "
+     "regular file is refused, and each file is read through pod_record.read_regular"),
+    ("read_plans.py", "main", ".glob", 1,
+     "the manifest builder's own plans/ or requests/ names, each read through pod_record.read_regular"),
+    # Pinned bytes.
+    ("deal.py", "_read_json_with_sha256", ".read_bytes", 1,
+     "the dealer CLI's pool, constants and base inputs: deal.py stays byte-identical, since the W5 runtime parity "
+     "check and its M3.3 receipt pin its sha256 (tools/w5/runtime_receipt.py M3_DEALER_SHA256, "
+     "tools/w5/tests/fixtures/cube/pins.json); it reads no M5 store"),
 )
 
 
-def raw_lines() -> list[tuple[str, int, str]]:
-    out = []
-    for name in FILES:
-        for number, line in enumerate((CUBE_V1 / name).read_text(encoding="utf-8").splitlines(), 1):
-            if line.lstrip().startswith("#"):
-                continue
-            if RAW.search(line):
-                out.append((name, number, line))
-    return out
+def scanned_files() -> list[Path]:
+    """Every .py file under tools/cube_v1, its tests/ folder (and caches) excepted."""
+    return sorted(path for path in CUBE_V1.rglob("*.py")
+                  if not {"tests", "__pycache__"} & set(path.relative_to(CUBE_V1).parts))
+
+
+class _Scan(ast.NodeVisitor):
+    def __init__(self) -> None:
+        self.where: list[str] = []
+        self.hits: list[tuple[int, str, str]] = []
+
+    def _hit(self, node: ast.AST, call: str) -> None:
+        self.hits.append((node.lineno, ".".join(self.where) or "(module)", call))
+
+    def _scope(self, node: ast.AST) -> None:
+        self.where.append(node.name)
+        self.generic_visit(node)
+        self.where.pop()
+
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _scope
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if node.id in NAMES and isinstance(node.ctx, ast.Load):
+            self._hit(node, node.id)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if node.attr in ATTRIBUTES and isinstance(node.ctx, ast.Load):
+            self._hit(node, "." + node.attr)
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        for alias in node.names:
+            if alias.name in NAMES | ATTRIBUTES or alias.name == "*":
+                self._hit(node, f"from {node.module} import {alias.name}")
+
+
+def scan_source(text: str) -> list[tuple[int, str, str]]:
+    scan = _Scan()
+    scan.visit(ast.parse(text))
+    return scan.hits
+
+
+def found_reads() -> dict[tuple[str, str, str], list[int]]:
+    found: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+    for path in scanned_files():
+        for line, where, call in scan_source(path.read_text(encoding="utf-8")):
+            found[(path.relative_to(CUBE_V1).as_posix(), where, call)].append(line)
+    return found
 
 
 class InputReadTest(unittest.TestCase):
-    def test_every_raw_read_is_an_allowed_line(self):
-        found = raw_lines()
-        unexplained = [f"{name}:{number}: {line.strip()}" for name, number, line in found
-                       if not any(name == f and fragment in line for f, fragment, _ in ALLOWED)]
-        self.assertEqual(unexplained, [], "a raw read outside the one read path")
+    def test_the_area_is_every_non_test_file(self):
+        names = {path.relative_to(CUBE_V1).as_posix() for path in scanned_files()}
+        # The files the B3 list named, and those it missed (readers.py among them).
+        for expected in ("read_sets.py", "deck_signal_summary.py", "read_plans.py", "pod_record.py", "readers.py",
+                         "pool.py", "deal.py", "b_census_summary.py", "b_census_summary_v2.py"):
+            self.assertIn(expected, names)
+        self.assertFalse(any(name.startswith("tests/") for name in names))
 
-    def test_every_allowed_line_names_exactly_one_raw_read(self):
-        found = raw_lines()
-        for name, fragment, reason in ALLOWED:
-            with self.subTest(file=name, fragment=fragment):
-                self.assertTrue(reason)
-                matches = [number for f, number, line in found if f == name and fragment in line]
-                self.assertEqual(len(matches), 1, f"{name}: {fragment!r} names {matches}")
+    def test_every_raw_read_is_allowed_with_its_count(self):
+        found = found_reads()
+        problems = []
+        for (name, where, call), lines in sorted(found.items()):
+            allowed = [entry for entry in ALLOWED if entry[:3] == (name, where, call)]
+            if not allowed:
+                problems.append(f"{name}: {where}: {call} at lines {lines}: a raw read outside the read path")
+            elif allowed[0][3] != len(lines) or not allowed[0][4]:
+                problems.append(f"{name}: {where}: {call} at lines {lines}: {len(lines)} found, "
+                                f"{allowed[0][3]} allowed")
+        for name, where, call, _, _ in ALLOWED:
+            if (name, where, call) not in found:
+                problems.append(f"{name}: {where}: {call}: allowed but not found (stale)")
+        self.assertEqual(problems, [])
+
+    def test_the_scan_reads_the_tree_not_the_text(self):
+        source = '''
+import io, os as operating_system
+from os import listdir as names_of
+from glob import *
+from pathlib import Path
+"open(p) and p.read_bytes() in a string"
+# open(p) in a comment
+def a(p):
+    with Path(p).open() as handle:
+        pass
+    io.open(p)
+    operating_system.open(p, 0)
+    reader = Path.read_bytes
+    operating_system.scandir(p)
+    operating_system.walk(p)
+    Path(p).rglob("*")
+    names_of(p)
+class B:
+    def c(self, p):
+        return list(map(open, [p]))
+'''
+        self.assertEqual(scan_source(source), [
+            (3, "(module)", "from os import listdir"),
+            (4, "(module)", "from glob import *"),
+            (9, "a", ".open"),
+            (11, "a", ".open"),
+            (12, "a", ".open"),
+            (13, "a", ".read_bytes"),
+            (14, "a", ".scandir"),
+            (15, "a", ".walk"),
+            (16, "a", ".rglob"),
+            (20, "B.c", "open"),
+        ])
 
 
 if __name__ == "__main__":

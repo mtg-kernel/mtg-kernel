@@ -188,11 +188,20 @@ def halted(row: dict[str, Any]) -> bool:
     return not row["completed"]
 
 
+def completed_score(row: dict[str, Any], seat: int) -> float:
+    """PR4 round B4 (Neon advisory): a completed game's score for ``seat``, refused when the row has none (an
+    Option in the Rust CalibrationLine), never indexed blind."""
+    score = row.get("score")
+    if not isinstance(score, list) or len(score) != 2:
+        raise ValueError(f"line {row.get('index')}: a completed game without its score")
+    return float(score[seat])
+
+
 def seat_value(row: dict[str, Any], seat: int, halt_value: float) -> float:
     """The result of ``seat`` in the game: its score when completed, else ``halt_value``."""
     if halted(row):
         return halt_value
-    return float(row["score"][seat])
+    return completed_score(row, seat)
 
 
 def common(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -682,7 +691,7 @@ def anchor_value(row: dict[str, Any], charged_value: float) -> float:
     deck, ``charged_value`` for that deck (so ``1 - charged_value`` for the other); else 0.5."""
     seat = row["seat"]
     if not halted(row):
-        return float(row["score"][seat])
+        return completed_score(row, seat)
     culprit = culprit_seat(row)
     if culprit is None:
         return 0.5
@@ -856,8 +865,14 @@ def _canonical_firing(firing: Any, what: str) -> dict[str, Any]:
 
 
 def _is_f64(value: Any) -> bool:
-    """A JSON number as serde_json reads an f64: an integer or a finite float, never a bool."""
-    return (type(value) is int) or (type(value) is float and math.isfinite(value))
+    """A JSON number as serde_json reads an f64: a finite float, or an integer that rounds to a finite f64
+    (PR4 round B4: serde_json refuses a longer one as out of range), never a bool."""
+    if type(value) is int:
+        try:
+            return math.isfinite(float(value))
+        except OverflowError:
+            return False
+    return type(value) is float and math.isfinite(value)
 
 
 def _pair(check: Any) -> Any:
@@ -931,7 +946,13 @@ def check_calibration_line(row: Any, what: str) -> dict[str, Any]:
     field of its type, an Option field absent or null, an unknown field refused."""
     if not _typed_fields(row, CALIBRATION_LINE_FIELDS, deny_unknown=True):
         raise ValueError(f"{what} is not a typed calibration line")
-    return row
+    # PR4 round B4: the row as serde holds it, an absent Option field None (in the end's variant too), so no
+    # later read of an Option field fails on a row Rust accepts.
+    end = row["end"]
+    end = {**end, **{name: None for name, _, optional in GAME_END_VARIANTS[end["kind"]]
+                     if optional and name not in end}}
+    return {**row, **{name: None for name, _, optional in CALIBRATION_LINE_FIELDS if optional and name not in row},
+            "end": end}
 
 
 def _watchdog_disposition(execution: int, ended: str, stop: str | None, halts: list[int]) -> str:
@@ -1110,7 +1131,8 @@ def _check_ring_execution(exec_dir: Path, admitted: dict[str, Any]) -> dict[str,
             raise ValueError(f"{exec_dir}: line {expected} is not this execution's game {expected}")
     planned = EXPECTED_GAMES["B"]
     observed = len(rows)
-    halts = [row["index"] for row in rows if row["stop_kind"] == CALIBRATION_WATCHDOG_STOP_KIND]
+    # PR4 round B4 (Neon class A 1): stop_kind is an Option, absent in a row Rust accepts.
+    halts = [row["index"] for row in rows if row.get("stop_kind") == CALIBRATION_WATCHDOG_STOP_KIND]
     disposition = _watchdog_disposition(execution, receipt["ended"], receipt["stop"], halts)
     if (receipt["planned_games"] != planned or receipt["observed_games"] != observed
             or receipt["watchdog_halts"] != halts or receipt["watchdog"] != disposition):

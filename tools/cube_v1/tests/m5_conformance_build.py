@@ -750,6 +750,57 @@ def prep_slot_cases(trees: dict, cases: list) -> None:
          "a complete exec-1 beside an exec-0 that left no receipt: the retry is accepted")
 
 
+# ---------------------------------------------------------------------------------------------
+# PR4 round B4: a row without its optional stop_kind (Neon class A 1), the started units of a set whose
+# manifested slot is a dangling link or no directory (class A 2 and the prep advisory), and direct acceptance
+# through a linked slot (advisory). A symlink edit is made where the platform allows one; elsewhere (a Windows
+# desktop without the link privilege) both runners skip that case alike, and CI's Linux runs it.
+
+def b4_cases(trees: dict, cases: list) -> None:
+    admitted = {"binary": BINARY, "pilot": P1_INFO}
+
+    def without_stop_kind(rows: list) -> list:
+        rows = [dict(row) for row in rows]
+        rows[1] = {k: v for k, v in rows[1].items() if k != "stop_kind"}
+        return rows
+
+    files = ring_exec(0, (), 3, "process_death", 3, row_edit=without_stop_kind)
+    cases.append({"id": "E32", "check": "calibration", "trees": ["ring_rows3"],
+                  "edits": [{"op": "write", "path": path, "text": text} for path, text in sorted(files.items())
+                            if text != trees["ring_rows3"]["files"][path]],
+                  "args": {"run": "m5-calibration/v1", "run_id": "v1", "execution": 0, "admitted": admitted},
+                  "expect": "accepted",
+                  "about": "a row without stop_kind, an Option the Rust CalibrationLine reads as null, its digest "
+                           "pinned (Neon B4 class A 1: Python indexed it)"})
+
+    def started(cid: str, layers: list, edits: list, set_dir: str, expect: object, about: str) -> None:
+        cases.append({"id": cid, "check": "d8_started", "trees": layers, "edits": edits, "args": {"set": set_dir},
+                      "expect": expect, "about": about})
+
+    declared1 = next(case for case in cases if case["id"] == "A09")["edits"]
+    started("H01", ["plan_halted"], declared1, SET, {"started": [0]},
+            "the units started in a set whose watchdog rerun is declared, not begun")
+    started("H02", ["plan_halted"], declared1 + [{"op": "symlink", "path": f"{SET}/exec-1", "target": "exec-1-gone"}],
+            SET, "refused", "a dangling link at the manifested exec-1, refused by both (Neon B4 class A 2: Python "
+                            "passed it over)")
+    started("H03", ["plan_halted"], declared1 + [{"op": "write", "path": f"{SET}/exec-1", "text": "not a directory\n"}],
+            SET, "refused", "a regular file at the manifested exec-1")
+    g11 = next(case for case in cases if case["id"] == "G11")["edits"]
+    retry = [edit for edit in g11 if edit["path"] != f"{PREP_SET}/exec-0"]
+    started("H04", ["prep_test"], retry, PREP_SET, {"started": [0]}, "both prep executions marked unit 0")
+    started("H05", ["prep_test"], g11, PREP_SET, "refused",
+            "a regular file at a manifested prep slot, refused before its markers are probed (Neon B4 advisory)")
+    started("H06", ["prep_test"], retry + [{"op": "remove", "path": f"{PREP_SET}/exec-0"},
+                                           {"op": "symlink", "path": f"{PREP_SET}/exec-0", "target": "exec-0-gone"}],
+            PREP_SET, "refused", "a dangling link at a manifested prep slot (Neon B4 advisory)")
+    cases.append({"id": "A24", "check": "acceptance", "trees": ["plan_published"],
+                  "edits": [{"op": "rename", "path": f"{SET}/exec-0", "to": f"{SET}/exec-0-elsewhere"},
+                            {"op": "symlink", "path": f"{SET}/exec-0", "target": "exec-0-elsewhere"}],
+                  "args": {"set": SET, "execution": 0}, "expect": "refused",
+                  "about": "direct acceptance through a link at exec-0 to a whole valid execution, refused, never "
+                           "followed (Neon B4 advisory)"})
+
+
 def expected_panel_draft(doc: dict, case: dict) -> object:
     """The panel entry's digest, from the Python assembler (read_plans.py); the Rust one must equal it."""
     import tempfile
@@ -777,6 +828,7 @@ def main(argv: list[str]) -> int:
     calibration_line_cases(trees, cases)
     unreferenced_q8_cases(trees, cases)
     prep_slot_cases(trees, cases)
+    b4_cases(trees, cases)
     ids = [case["id"] for case in cases]
     assert len(ids) == len(set(ids)), ids
     # Every file text over 2 KiB is stored once, by its digest; a tree names it as {"blob": digest}.

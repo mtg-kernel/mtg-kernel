@@ -613,7 +613,7 @@ impl RunConfig {
         };
         match self.open_intent {
             OpenIntent::PrepareFresh if entry(root)?.is_some() => {
-                for entry in fs::read_dir(root)? {
+                for entry in read_directory_v1(root)? {
                     if !locked || entry?.file_name() != "runner.lock" {
                         return Err(invalid("prepare requires a fresh segment directory"));
                     }
@@ -1050,15 +1050,40 @@ pub fn load_checkpoint_read_only_bytes_v1(
 /// folder or a FIFO is refused before any open, alike on every platform; an
 /// absent path keeps its own NotFound error. The census files (`tripwire`) and
 /// every checkpoint loaded by path (`load_real_checkpoint_v1` and below) go
-/// through it.
-pub fn read_regular_file_v1(path: &Path) -> std::io::Result<Vec<u8>> {
+/// through it, and since round B4 every store file the driver reads.
+pub fn read_regular_file_v1(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_regular_file_v1(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// PR4 round B4: the read path's one open. `path` is opened for reading only
+/// once its own metadata shows a regular file (as [`read_regular_file_v1`],
+/// which reads through it); an absent path keeps its NotFound error.
+pub fn open_regular_file_v1(path: impl AsRef<Path>) -> std::io::Result<File> {
+    let path = path.as_ref();
     if !fs::symlink_metadata(path)?.file_type().is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{} is not a regular file", path.display()),
         ));
     }
-    fs::read(path)
+    File::open(path)
+}
+
+/// PR4 round B4: the read path's one listing. `path` is listed only once its
+/// own metadata shows a directory, so a link (dangling or not), a file or a
+/// FIFO standing there is refused before any listing, alike on every
+/// platform; an absent path keeps its NotFound error.
+pub fn read_directory_v1(path: impl AsRef<Path>) -> std::io::Result<fs::ReadDir> {
+    let path = path.as_ref();
+    if !fs::symlink_metadata(path)?.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a directory", path.display()),
+        ));
+    }
+    fs::read_dir(path)
 }
 
 /// Loads an owner-view checkpoint against external rows from a verified D1 table.
@@ -1415,7 +1440,7 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
 
 fn publish_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), TrainingDriverError> {
     if path.try_exists()? {
-        if fs::read(path)? == bytes {
+        if read_regular_file_v1(path)? == bytes {
             return Ok(());
         }
         return Err(invalid(format!(
@@ -1676,7 +1701,7 @@ fn verified_league(
 ) -> Result<Vec<(String, Vec<u8>)>, TrainingDriverError> {
     let mut verified = Vec::new();
     for entry in league {
-        let bytes = fs::read(builder_root.join(&entry.path))?;
+        let bytes = read_regular_file_v1(builder_root.join(&entry.path))?;
         let snapshot: Checkpoint = m5::strict_from_slice(&bytes).map_err(as_damage)?;
         snapshot.validate().map_err(as_damage)?;
         // Round 23 (audit #11): exactly the canonical writer's bytes, so a valid
@@ -1911,7 +1936,7 @@ fn trimmed_root_len<T: Copy + PartialEq>(
 }
 
 fn refuse_links_under(root: &Path, directory: &Path) -> Result<(), TrainingDriverError> {
-    let mut names = fs::read_dir(directory)?
+    let mut names = read_directory_v1(directory)?
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<Result<Vec<_>, _>>()?;
     names.sort();
@@ -2049,7 +2074,7 @@ fn json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, TrainingDriverError> {
 
 /// Refinement 6: every driver JSON read refuses duplicate member names.
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, TrainingDriverError> {
-    m5::strict_from_slice(&fs::read(path)?).map_err(as_damage)
+    m5::strict_from_slice(&read_regular_file_v1(path)?).map_err(as_damage)
 }
 
 /// The first ledger record that does not parse (a torn write, repaired by
@@ -2065,11 +2090,14 @@ fn torn_stop(paths: &[PathBuf]) -> Result<Option<PathBuf>, TrainingDriverError> 
     Ok(None)
 }
 
-/// Whether `path` is a regular file (following links, as `Path::is_file`); a
-/// failed lookup other than NotFound is an error, never "absent" (refinement 6).
+/// Whether `path` is a regular file by its own metadata (PR4 round B4: no
+/// link followed): NotFound is false, and anything else standing there (a
+/// link, a folder, a FIFO) or a failed lookup is an error, never "absent"
+/// (refinement 6).
 fn regular_file(path: &Path) -> Result<bool, TrainingDriverError> {
-    match fs::metadata(path) {
-        Ok(metadata) => Ok(metadata.is_file()),
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(_) => Err(damaged(format!("{} is not a regular file", path.display()))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
@@ -2077,8 +2105,10 @@ fn regular_file(path: &Path) -> Result<bool, TrainingDriverError> {
 
 /// The digest a pruned checkpoint left in `checkpoint.pruned`, if any.
 fn pruned_digest(update: &Path) -> Result<Option<String>, TrainingDriverError> {
-    match fs::read_to_string(update.join("checkpoint.pruned")) {
-        Ok(saved) => Ok(Some(saved)),
+    match read_regular_file_v1(update.join("checkpoint.pruned")) {
+        Ok(saved) => String::from_utf8(saved)
+            .map(Some)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error).into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -2134,7 +2164,7 @@ pub fn stop_paths(root: &Path) -> Result<Vec<PathBuf>, TrainingDriverError> {
     }
     let strict = saved_records_are_v3(root)?;
     let mut entries = Vec::new();
-    for entry in fs::read_dir(&directory)? {
+    for entry in read_directory_v1(&directory)? {
         entries.push(entry?.path());
     }
     if !strict {
@@ -2327,7 +2357,7 @@ fn ledger_stop(root: &Path, stop: &StopRecord) -> Result<PathBuf, TrainingDriver
     };
     let bytes = json_bytes(stop)?;
     publish_bytes(root, &path, &bytes)?;
-    if fs::read(&path)? != bytes {
+    if read_regular_file_v1(&path)? != bytes {
         return Err(invalid("stop ledger readback differs"));
     }
     Ok(path)
@@ -2398,7 +2428,7 @@ fn staged_stop_copy(
     let commit: CommitManifest =
         m5::strict_from_slice(&read_required(&directory.join("commit.json"))?)
             .map_err(as_damage)?;
-    let bytes = fs::read(path)?;
+    let bytes = read_regular_file_v1(path)?;
     let digest = sha256_hex(&bytes);
     let record: StopRecord = m5::strict_from_slice(&bytes).map_err(as_damage)?;
     if commit.batch_index != update
@@ -2414,7 +2444,7 @@ fn staged_stop_copy(
 /// missing one is damage (the message names the file, not its path); any
 /// other failed read is a genuine I/O error.
 fn read_required(path: &Path) -> Result<Vec<u8>, TrainingDriverError> {
-    match fs::read(path) {
+    match read_regular_file_v1(path) {
         Ok(bytes) => Ok(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(damaged(format!(
             "a required store file is missing: {}",
@@ -2435,7 +2465,7 @@ fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), Trai
         None => torn_stop(&paths)?,
     };
     let target = if let Some(path) = target {
-        if fs::read(&path)? != bytes {
+        if read_regular_file_v1(&path)? != bytes {
             replace_bytes(root, &path, &bytes)?;
         }
         path
@@ -2444,7 +2474,7 @@ fn published_stop(root: &Path, directory: &Path, update: u64) -> Result<(), Trai
         publish_bytes(root, &path, &bytes)?;
         path
     };
-    if sha256_hex(&fs::read(target)?) != digest {
+    if sha256_hex(&read_regular_file_v1(target)?) != digest {
         return Err(damaged("stop ledger copy differs from commit.json"));
     }
     Ok(())
@@ -2484,7 +2514,7 @@ type VoidExecution = ((u64, u32), Vec<u8>);
 /// still parses, but would change `void_execution_sha256` and the replay
 /// copy), and this one checked buffer is what the replay hashes and copies.
 fn void_execution(root: &Path, update: u64) -> Result<Option<VoidExecution>, TrainingDriverError> {
-    let bytes = match fs::read(watchdog_path(root, update)) {
+    let bytes = match read_regular_file_v1(watchdog_path(root, update)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -2509,7 +2539,7 @@ fn read_commit(
     allow_pruned: bool,
     host: Option<&str>,
 ) -> Result<Option<CommitManifest>, TrainingDriverError> {
-    let bytes = match fs::read(path.join("commit.json")) {
+    let bytes = match read_regular_file_v1(path.join("commit.json")) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -2544,7 +2574,7 @@ fn read_commit(
         if !required.contains(&name.as_str()) && !optional.contains(&name.as_str()) {
             return Ok(None);
         }
-        let bytes = match fs::read(path.join(name)) {
+        let bytes = match read_regular_file_v1(path.join(name)) {
             Ok(bytes) => bytes,
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
@@ -2573,13 +2603,13 @@ fn read_partial_pods(directory: &Path) -> Result<Vec<Value>, TrainingDriverError
     let mut batch = Vec::new();
     let partial = directory.join("partial");
     if store_directory(&partial)? {
-        let mut files: Vec<PathBuf> = fs::read_dir(&partial)?
+        let mut files: Vec<PathBuf> = read_directory_v1(&partial)?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<Result<_, _>>()?;
         files.sort();
         let last = files.len().saturating_sub(1);
         for (index, path) in files.into_iter().enumerate() {
-            let bytes = fs::read(path)?;
+            let bytes = read_regular_file_v1(path)?;
             // The runner can die while writing the last pod, so only the last
             // row may be torn (not JSON at all). Refinement 7: any other row
             // that fails the strict reader, duplicate members included, is
@@ -2599,7 +2629,7 @@ fn update_directories(directory: &Path) -> Result<Vec<PathBuf>, TrainingDriverEr
         return Ok(Vec::new());
     }
     let mut directories = Vec::new();
-    for entry in fs::read_dir(directory)? {
+    for entry in read_directory_v1(directory)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
             directories.push(entry.path());
@@ -2677,7 +2707,7 @@ fn restore_update_pilot_path(
         return Ok(());
     };
     create_directory_durably(root, &root.join("pilot_path"))?;
-    if dest.try_exists()? && fs::read(&dest)? == bytes {
+    if dest.try_exists()? && read_regular_file_v1(&dest)? == bytes {
         return Ok(());
     }
     replace_bytes(root, &dest, &bytes)
@@ -2696,7 +2726,7 @@ fn staged_pilot_mirror(
     if !source.try_exists()? {
         return Ok(None);
     }
-    let bytes = fs::read(&source)?;
+    let bytes = read_regular_file_v1(&source)?;
     refuse_host_text("pilot_path.json", &bytes, host)?;
     let commit: CommitManifest = read_json(&update_dir.join("commit.json"))?;
     if commit.files.get("pilot_path.json") != Some(&sha256_hex(&bytes)) {
@@ -2854,7 +2884,7 @@ impl PlannedStore {
         if let Some(bytes) = self.planned.get(path) {
             return Ok(Some(bytes.clone()));
         }
-        match fs::read(self.resolve(path)) {
+        match read_regular_file_v1(self.resolve(path)) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
@@ -2888,7 +2918,7 @@ impl PlannedStore {
         }
         let real = self.resolve(path);
         match fs::symlink_metadata(&real) {
-            Ok(_) => match fs::read(&real) {
+            Ok(_) => match read_regular_file_v1(&real) {
                 Ok(existing) if existing == bytes => Ok(Destination::Equal),
                 Ok(_) => Ok(Destination::Differs),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(invalid(
@@ -3024,7 +3054,7 @@ impl PlannedStore {
             // #1161 round 6 item 3: a published copy without its commit.json
             // is damage, never an I/O error.
             if read_required(&destination.join("commit.json"))?
-                != fs::read(directory.join("commit.json"))?
+                != read_regular_file_v1(directory.join("commit.json"))?
             {
                 return Err(damaged(format!(
                     "pending and published copies of batch {update} hold different commits; both are kept"
@@ -3393,7 +3423,7 @@ impl PlannedStore {
                     }
                 }
                 RecoveryStep::Verify { path, digest } => {
-                    if sha256_hex(&fs::read(path)?) != *digest {
+                    if sha256_hex(&read_regular_file_v1(path)?) != *digest {
                         return Err(damaged("stop ledger copy differs from commit.json"));
                     }
                 }
@@ -3461,7 +3491,7 @@ fn published_update_indices(
 }
 
 fn read_pods(path: &Path) -> Result<Vec<Value>, TrainingDriverError> {
-    let file = File::open(path)?;
+    let file = open_regular_file_v1(path)?;
     let mut decoder = flate2::read::GzDecoder::new(file);
     let mut bytes = Vec::new();
     decoder.read_to_end(&mut bytes)?;
@@ -3567,7 +3597,7 @@ fn staged_league_snapshot(
     if !snapshot.try_exists()? {
         return Ok(None);
     }
-    let bytes = fs::read(snapshot)?;
+    let bytes = read_regular_file_v1(snapshot)?;
     let commit: CommitManifest = read_json(&update.join("commit.json"))?;
     if commit.files.get("league.json") != Some(&sha256_hex(&bytes)) {
         return Err(damaged("staged league snapshot differs from commit.json"));
@@ -3618,7 +3648,7 @@ pub fn prune_checkpoint(path: &Path, host: &str) -> Result<(), TrainingDriverErr
             "pruning checks the update with the run's host, which is empty",
         ));
     }
-    let bytes = fs::read(path)?;
+    let bytes = read_regular_file_v1(path)?;
     let checkpoint: Checkpoint = m5::strict_from_slice(&bytes)?;
     checkpoint.validate()?;
     if !checkpoint.pin_reasons.is_empty() {
@@ -4376,7 +4406,7 @@ impl TrainingDriver {
                     check_run_plan(&saved, &expected_cfg)?;
                 }
                 if initial_path.try_exists()?
-                    && fs::read(&initial_path)? != json_bytes(&record.checkpoint)?
+                    && read_regular_file_v1(&initial_path)? != json_bytes(&record.checkpoint)?
                 {
                     return Err(invalid(format!(
                         "immutable file differs: {}",
@@ -5322,7 +5352,7 @@ impl TrainingDriver {
             let checkpoint = league_snapshot_for(
                 entry,
                 &self.config.metadata.parameter_layout_sha256,
-                &fs::read(self.config.root.join(&entry.path))?,
+                &read_regular_file_v1(self.config.root.join(&entry.path))?,
             )?;
             let (model, _) = checkpoint
                 .model
@@ -5613,7 +5643,7 @@ impl TrainingDriver {
             .chain(void_execution.is_some().then_some("execution-0.json"));
         let files = names
             .map(|name| {
-                let bytes = fs::read(pending.join(name))?;
+                let bytes = read_regular_file_v1(pending.join(name))?;
                 // Refinement 8: the exact sidecar bytes pass the strict reader
                 // and the host scan before commit.json hashes them.
                 if name == "pilot_path.json" {
