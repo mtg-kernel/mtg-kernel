@@ -659,10 +659,10 @@ def file_type_cases(trees: dict, cases: list) -> None:
                   "edits": [{"op": "write", "path": f"{dose}/exec-0", "text": "not a directory\n"}],
                   "args": {"set": dose}, "expect": "refused",
                   "about": "a regular file at exec-0 is refused before its receipt is probed (Neon finding 5)"})
-    cases.append({"id": "A23", "check": "plan_standing", "trees": ["plan_published"],
-                  "edits": [{"op": "write", "path": f"{SET}/exec-1", "text": "not a directory\n"}],
+    cases.append({"id": "A23", "check": "plan_standing", "trees": ["plan_declared"],
+                  "edits": [{"op": "write", "path": f"{SET}/exec-0", "text": "not a directory\n"}],
                   "args": {"set": SET}, "expect": "refused",
-                  "about": "a regular file at exec-1 beside a published exec-0 (Neon finding 5)"})
+                  "about": "a regular file at a declared plan set's exec-0 (Neon finding 5)"})
 
 
 def expected_panel_draft(doc: dict, case: dict) -> object:

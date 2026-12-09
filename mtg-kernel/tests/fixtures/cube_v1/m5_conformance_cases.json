@@ -2769,12 +2769,12 @@
    "id": "A23",
    "check": "plan_standing",
    "trees": [
-    "plan_published"
+    "plan_declared"
    ],
    "edits": [
     {
      "op": "write",
-     "path": "test/v1/fx-aa-swap-d0/exec-1",
+     "path": "test/v1/fx-aa-swap-d0/exec-0",
      "text": "not a directory\n"
     }
    ],
@@ -2782,7 +2782,7 @@
     "set": "test/v1/fx-aa-swap-d0"
    },
    "expect": "refused",
-   "about": "a regular file at exec-1 beside a published exec-0 (Neon finding 5)"
+   "about": "a regular file at a declared plan set's exec-0 (Neon finding 5)"
   }
  ]
 }
