@@ -7338,14 +7338,18 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
                 let distinct: std::collections::BTreeSet<_> = named.iter().copied().collect();
                 let targeted = cfg!(feature = "eternal-fixtures")
                     && crate::eternal_cards_v1::e3::targeted_storm(&binding);
+                // Round 11: a cast placed with the records has its batch record
+                // too; and the queue is the live copies' suffix, since the
+                // flow takes copies from the front.
                 let swept = targeted
+                    && !placed.contains_key(&cast)
                     && distinct.len() == named.len()
                     && storm_copy_count_from_binding(state, binding).is_ok_and(|entitled| {
                         storm_live_copies_v1(state, binding, usize::from(entitled), &|id| {
                             distinct.contains(&id)
                         })
                         .is_some_and(|live| {
-                            named.iter().all(|id| live.contains(id))
+                            live.ends_with(&named)
                                 && live.iter().all(|id| !batch_of_copy.contains_key(id))
                         })
                     });
@@ -7528,16 +7532,6 @@ fn validate_storm_batch_v1(
     if created != distinct {
         return Err(STORM_TRIGGER_BINDING_MISMATCH);
     }
-    // While its trigger resolves, every copy of the batch is a live copy row
-    // on the stack: each was put above the trigger and none has resolved
-    // (round 7).
-    if !copies.iter().all(|id| {
-        state.stack.iter().any(|row| {
-            row.v4.stack_item_id == *id && row.kind == StackItemKind::Spell && row.is_copy
-        })
-    }) {
-        return Err(STORM_TRIGGER_BINDING_MISMATCH);
-    }
     // The resolving trigger's retarget step: its prompt, or its answered
     // prompt not yet applied (round 6).
     let waiting = state
@@ -7589,14 +7583,12 @@ fn validate_storm_batch_v1(
             .position(|copy| *copy == id)
             .is_some_and(|index| index >= finalized)
     };
+    // While its trigger resolves, the batch's copies are the cast's live
+    // copies, in the order they were made (rounds 7 to 11): each was put
+    // above the trigger and none has resolved.
     let live = storm_live_copies_v1(state, binding, copies.len(), &waiting)
         .ok_or(STORM_TRIGGER_BINDING_MISMATCH)?;
-    if live
-        .iter()
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>()
-        != distinct
-    {
+    if live.as_slice() != copies {
         return Err(STORM_TRIGGER_BINDING_MISMATCH);
     }
     Ok(())
@@ -7742,7 +7734,7 @@ fn unguarded_invalid_storm_cast_receipt_v1(state: &GameState) -> Option<(ObjectI
 }
 
 /// The recorded targets of each targeted Storm cast whose trigger still
-/// waits (round 8, audit finding 7): `e3.storm_casts` names each cast once;
+/// waits or resolves (rounds 8 and 11, audit finding 7): `e3.storm_casts` names each cast once;
 /// a waiting trigger of a targeted printing has its cast's record; the
 /// record's target spec is the printing's, and the producer's while the
 /// producer is on the stack; it holds as many targets as the spec takes, as
@@ -7756,17 +7748,11 @@ fn invalid_storm_cast_targets_v1(state: &GameState) -> Option<(ObjectId, &'stati
     if !records.iter().all(|record| items.insert(record.item)) {
         return Some((ObjectId(0), STORM_CAST_TARGETS_INVALID));
     }
-    let resolving = state
-        .engine
-        .pending_effect
-        .as_ref()
-        .map(|pending| pending.resolving_item.v4.stack_item_id);
+    // Every Storm trigger on the stack, the resolving one too (round 11).
     let live = state
         .stack
         .iter()
-        .filter(|row| {
-            row.kind == StackItemKind::TriggeredAbility && Some(row.v4.stack_item_id) != resolving
-        })
+        .filter(|row| row.kind == StackItemKind::TriggeredAbility)
         .filter_map(|row| match &row.inline_effect {
             Some(EffectOp::CreateStormCopies { binding }) => Some((row.source, *binding)),
             _ => None,
@@ -53744,6 +53730,115 @@ mod tests {
                     "{bounce}, {case}: {refusal}"
                 );
             }
+        }
+    }
+
+    /// Review of PR #1165 round 10 (Neon, 91e26f44c), finding 1 (round 11).
+    /// A record-less retarget queue is the suffix of its cast's live copies:
+    /// the flow takes copies from the front. At Brain Freeze's legacy
+    /// prompt, the queue permuted (the second copy first), or its tail
+    /// dropped, is refused.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_record_less_queues_are_the_live_copies_suffix() {
+        use crate::effect::{EffectTargetSelectionPurpose, PendingEffectChoice};
+        use crate::eternal_cards_v1::e3::E3ChoiceKindV1;
+        let legacy = brain_freeze_legacy_prompt_v1();
+        validate_storm_cast_receipts_v1(&serde_round_trip(&legacy))
+            .unwrap_or_else(|error| panic!("the legacy prompt: {error}"));
+        type QueueEditV1<'a> = &'a dyn Fn(&mut StackItemId, &mut Vec<StackItemId>);
+        let cases: [(&str, QueueEditV1); 2] = [
+            ("permuted", &|copy, rest| {
+                std::mem::swap(copy, &mut rest[0]);
+            }),
+            ("its tail dropped", &|_, rest| {
+                rest.clear();
+            }),
+        ];
+        for (case, edit) in cases {
+            let mut state = legacy.clone();
+            let Some(PendingEffectChoice::SelectTargets {
+                purpose: EffectTargetSelectionPurpose::EternalV1 { choice },
+                ..
+            }) = state
+                .engine
+                .pending_effect
+                .as_mut()
+                .and_then(|pending| pending.choice.as_mut())
+            else {
+                unreachable!();
+            };
+            let E3ChoiceKindV1::RetargetCopyV1 { copy, rest } = &mut choice.kind else {
+                unreachable!();
+            };
+            assert_eq!(rest.len(), 1);
+            edit(copy, rest);
+            let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(&state))
+                .expect_err(&format!("a queue {case}"));
+            assert!(
+                refusal.contains(STORM_TRIGGER_BINDING_MISMATCH),
+                "{case}: {refusal}"
+            );
+        }
+    }
+
+    /// Review finding 2 and the advisories (round 11). Brain Freeze's second
+    /// trigger at its first retarget prompt: with only its batch record
+    /// deleted (its cast was placed with the records), refused; with two of
+    /// its copies swapped on the stack (no longer in the order they were
+    /// made), refused; and with its live producer's target contract cleared
+    /// (the resolving trigger's cast is checked too), refused.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_resolving_batches_keep_their_record_order_and_producer() {
+        for fixture in brain_freeze_recasts_v1() {
+            let bounce = fixture.bounce;
+            let (prompt, _) = brain_freeze_prompts_v1(&fixture);
+            let refused = |state: &GameState, case: &str, reason: &str| {
+                let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(state))
+                    .expect_err(&format!("{bounce}: {case}"));
+                assert!(refusal.contains(reason), "{bounce}, {case}: {refusal}");
+            };
+            let mut unbatched = prompt.clone();
+            assert_eq!(
+                strip_history_events(&mut unbatched, &["StormCopiesCreatedV1"]),
+                1
+            );
+            refused(
+                &unbatched,
+                "its batch record deleted",
+                STORM_TRIGGER_BINDING_MISMATCH,
+            );
+
+            let mut swapped = prompt.clone();
+            let copies: Vec<usize> = swapped
+                .stack
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.is_copy)
+                .map(|(at, _)| at)
+                .collect();
+            assert_eq!(copies.len(), 3, "{bounce}");
+            swapped.stack.swap(copies[1], copies[2]);
+            refused(
+                &swapped,
+                "two copies swapped on the stack",
+                STORM_TRIGGER_BINDING_MISMATCH,
+            );
+
+            let (_, second) = storm_trigger_row_v1(&fixture.three_rows, 2);
+            let mut cleared = prompt.clone();
+            let at = cleared
+                .stack
+                .iter()
+                .position(|row| row.v4.stack_item_id == second.producing_stack_item)
+                .unwrap();
+            cleared.stack[at].v4.target_contracts.clear();
+            refused(
+                &cleared,
+                "the resolving trigger's producer's contract cleared",
+                "Storm trigger's cast lost its recorded targets",
+            );
         }
     }
 
