@@ -14424,13 +14424,17 @@ fn shuffle_after_search_move(
         crate::step_bound_v1::carry_staged_work_v1(state, staged);
         return Err("effect continuation halted".into());
     }
-    if staged.engine.halted.is_some() {
-        state.engine.halted = staged.engine.halted;
-        // The discarded move's work still counts against the interval.
-        state
-            .engine
-            .event_history
-            .set_step_budget_v1(staged.engine.event_history.step_budget_v1());
+    if let Some(halt) = staged.engine.halted {
+        // The discarded move's work still counts against the interval: its
+        // steps only (round 5). The move's halt is this operation's result,
+        // which the live world establishes as its own.
+        crate::step_bound_v1::carry_work_v1(
+            state,
+            crate::step_bound_v1::CarriedWorkV1::recorded(
+                staged.engine.event_history.step_budget_v1(),
+            ),
+        );
+        crate::step_bound_v1::establish_halt_v1(state, halt);
         return Err("library search move halted".into());
     }
     let shuffled = staged.shuffle_library(player);

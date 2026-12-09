@@ -4558,10 +4558,10 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
             &[],
         );
         // The discarded preview's work counts; a crossing there ends the commit.
-        replaced
-            .engine
-            .event_history
-            .set_step_budget_v1(previewed.meter);
+        crate::step_bound_v1::carry_work_v1(
+            &mut replaced,
+            crate::step_bound_v1::CarriedWorkV1::recorded(previewed.meter),
+        );
         if crate::step_bound_v1::carry_staged_work_v1(state, &mut replaced) {
             return;
         }
@@ -5205,11 +5205,10 @@ fn commit_with_entry_batch_and_source_color(
             &[],
         );
         // The discarded preview's work counts; a crossing there ends the commit.
-        state
-            .engine
-            .event_history
-            .set_step_budget_v1(previewed.meter);
-        if crate::step_bound_v1::work_exceeded_v1(state) {
+        if crate::step_bound_v1::carry_work_v1(
+            state,
+            crate::step_bound_v1::CarriedWorkV1::recorded(previewed.meter),
+        ) {
             return;
         }
         match previewed.plan {
@@ -6730,10 +6729,10 @@ fn direct_zone_pt_plan_v1(
         &[],
         checkpoint_triggers,
     );
-    state
-        .engine
-        .event_history
-        .set_step_budget_v1(previewed.meter);
+    crate::step_bound_v1::carry_work_v1(
+        state,
+        crate::step_bound_v1::CarriedWorkV1::recorded(previewed.meter),
+    );
     previewed.plan.map(Some)
 }
 
@@ -8226,10 +8225,10 @@ fn batch_with_aura_token_hosts_v1(
                     &attachments,
                     &[],
                 );
-                quote
-                    .engine
-                    .event_history
-                    .set_step_budget_v1(previewed.meter);
+                crate::step_bound_v1::carry_work_v1(
+                    quote,
+                    crate::step_bound_v1::CarriedWorkV1::recorded(previewed.meter),
+                );
                 crossed_v1(quote)?;
                 Ok(match previewed.plan {
                     Ok(plan) => BatchZonePreparationV1::Ready(survivors, plan),
@@ -8504,10 +8503,10 @@ fn commit_batch_survivors_native(
             &[],
         );
         // The discarded preview's work counts; a crossing there ends the batch.
-        state
-            .engine
-            .event_history
-            .set_step_budget_v1(previewed.meter);
+        crate::step_bound_v1::carry_work_v1(
+            state,
+            crate::step_bound_v1::CarriedWorkV1::recorded(previewed.meter),
+        );
         crossed_v1(state)?;
         match previewed.plan {
             Ok(plan) => Some(plan),

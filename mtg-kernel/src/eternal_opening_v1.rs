@@ -732,10 +732,13 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
         });
     }
     if let Err(error) = validate(&scene) {
-        state
-            .engine
-            .event_history
-            .set_step_budget_v1(scene.engine.event_history.step_budget_v1());
+        // The discarded scene's work counts: its steps only (round 5).
+        crate::step_bound_v1::carry_work_v1(
+            state,
+            crate::step_bound_v1::CarriedWorkV1::recorded(
+                scene.engine.event_history.step_budget_v1(),
+            ),
+        );
         return Err(error);
     }
     scene.adopt_into(state);

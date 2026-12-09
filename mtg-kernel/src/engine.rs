@@ -35651,10 +35651,13 @@ fn admit_issued_offer_v1(state: &mut GameState, action: &Action) -> Result<Admis
             *state = staged;
             return Ok(AdmissionV1::ReissueCrossed);
         }
-        state
-            .engine
-            .event_history
-            .set_step_budget_v1(staged.engine.event_history.step_budget_v1());
+        // The reissue's work counts: its steps only (round 5).
+        crate::step_bound_v1::carry_work_v1(
+            state,
+            crate::step_bound_v1::CarriedWorkV1::recorded(
+                staged.engine.event_history.step_budget_v1(),
+            ),
+        );
         if staged != *state {
             state
                 .engine
@@ -39970,10 +39973,13 @@ fn begin_cast_ex(
             return;
         }
         if let Err(source) = validate_battlefield_pt(&scene) {
-            state
-                .engine
-                .event_history
-                .set_step_budget_v1(scene.engine.event_history.step_budget_v1());
+            // The discarded scene's work counts: its steps only (round 5).
+            crate::step_bound_v1::carry_work_v1(
+                state,
+                crate::step_bound_v1::CarriedWorkV1::recorded(
+                    scene.engine.event_history.step_budget_v1(),
+                ),
+            );
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
             return;
         }

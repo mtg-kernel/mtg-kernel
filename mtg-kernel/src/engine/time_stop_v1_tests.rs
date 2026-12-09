@@ -1644,14 +1644,16 @@ fn step_bound_a_crossing_in_a_resolving_scope_names_the_resolving_source_both_se
 
 /// #1093 round 4, ruling 1: a natural result keeps its precedence over a
 /// crossing in a metered frame. On a world whose game is over (a player has
-/// lost, or the 104.4b draw; no halt), a crossing at the first charge of the
+/// lost, both have (round 5), or the 104.4b draw; no halt), a crossing at
+/// the first charge of the
 /// retained journals' validation (a Time Stop disposal, whose replay records
 /// its own source on its historical world, where the game is not over)
 /// settles as that result:
 /// - in the newly framed advance check (`advance_without_linked_aura_v1`
 ///   on the driver's world);
 /// - in a frame opened inside a resolving item's scope, as the resume
-///   owners' check opens it.
+///   owners' check opens it;
+/// - (round 5) in the admission reissue of the world restored from bytes.
 ///
 /// At `f2ce76e09` the replay's source made it the bound halt.
 #[test]
@@ -1669,7 +1671,13 @@ fn step_bound_a_natural_result_keeps_precedence_over_a_crossing_in_a_metered_fra
                 Some(crate::mandatory_loop_v1::MandatoryLoopDrawV1 { period: 2 })
         };
         type End<'a> = (&'a str, &'a dyn Fn(&mut GameState));
-        let ends: [End; 2] = [("loss", &loss), ("draw", &draw)];
+        let both_lost = |world: &mut GameState| {
+            world.players[0].has_lost = true;
+            world.players[1].has_lost = true;
+        };
+        let ends: [End; 3] = [("loss", &loss), ("both lost", &both_lost), ("draw", &draw)];
+        // The answer the restored world gives (its decision before the end).
+        let action = native_answer(&next(&mut state.clone()));
         for (name, end) in ends {
             let over_world = || {
                 let mut world = state.clone();
@@ -1706,6 +1714,26 @@ fn step_bound_a_natural_result_keeps_precedence_over_a_crossing_in_a_metered_fra
             assert!(crossed, "{name}: the scoped frame crossed");
             assert_eq!(decision, over, "{name}: the scoped frame");
             assert_eq!(world.engine.halted, None, "{name}");
+
+            // Round 5: a world restored from bytes, answered; its reissue
+            // crosses at its first charge.
+            let mut restored = restore(&over_world());
+            let (answered, crossed) = with_bound_v1(0, || {
+                let answered = step(&mut restored, action.clone());
+                (answered, work_exceeded_v1(&restored))
+            });
+            assert!(crossed, "{name}: the reissue crossed");
+            assert_eq!(
+                answered,
+                Ok(()),
+                "{name}: the crossed reissue ends the interval"
+            );
+            assert_eq!(
+                crate::engine::check_game_over(&restored),
+                Some(over.clone()),
+                "{name}"
+            );
+            assert_eq!(restored.engine.halted, None, "{name}: the reissue");
         }
     }
 }
