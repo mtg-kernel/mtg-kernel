@@ -6376,6 +6376,8 @@ fn storm_source_contract_is_structurally_valid(
         && route_is_valid
         && source.card_def == contract.card_def
         && source.owner == contract.owner
+        // The cast spell is no copy, whichever incarnation it is now (round 9).
+        && source.spell_copy_origin.is_none()
         && source.zone_change_count >= contract.zone_change_count
         && (source.zone_change_count != contract.zone_change_count
             || (source.zone == Zone::Stack
@@ -6580,6 +6582,173 @@ fn queued_triggers_v1(state: &GameState) -> impl Iterator<Item = &PendingTrigger
         )
 }
 
+/// The spells each player has cast this turn through the history record
+/// `through`: the `SpellCast` records after the last `UpkeepBegan` before
+/// it, by their controller (round 8, audit finding 9). Every turn starts at
+/// its untap step and then enters its upkeep, which records `UpkeepBegan`
+/// before any player can cast (`advance_step`); a game set up within a turn
+/// (a fixture) has none and counts from the start of its history. One
+/// function for every count Storm reads from the history (round 9): a
+/// placement's entitlement and a record-less batch's length, and a binding's
+/// frozen counts (`storm_copy_count_from_binding`).
+fn turn_casts_through_v1(state: &GameState, through: usize) -> [usize; 2] {
+    let mut casts = [0usize; 2];
+    for (at, event) in state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::SpellCast, EventKindV1::UpkeepBegan])
+    {
+        if at > through {
+            break;
+        }
+        match event {
+            CommittedEvent::UpkeepBegan { .. } => casts = [0, 0],
+            CommittedEvent::SpellCast { controller, .. } => {
+                if let Some(count) = casts.get_mut(controller.index()) {
+                    *count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    casts
+}
+
+/// A Storm cast receipt's stack identity and incarnation (round 8, audit
+/// finding 1). One function for every receipt Storm reads, recorded or not
+/// (round 9): a record's cast, a trigger's own cast, and its spell's later
+/// casts. The identity was issued, no copy creation holds it, and on the
+/// stack only its spell holds it (or a Storm trigger, which the trigger's
+/// own identity check refuses, with its reason). A receipt that names its
+/// spell (neither `projected` by an infoset export nor a template's) names a
+/// spell that is no copy, at a stack generation the spell has reached, and
+/// still on the stack as `printing` when the generations agree.
+fn storm_receipt_identity_v1(
+    state: &GameState,
+    receipt: &crate::cast_identity_v1::ReceiptV1,
+    spell: ObjectId,
+    printing: u16,
+    projected: bool,
+) -> bool {
+    let id = receipt.stack_item_id;
+    let a_copy = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
+        .any(|(_, event)| {
+            matches!(event, CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. }
+                if *stack_item_id == id)
+        });
+    let held = state
+        .stack
+        .iter()
+        .filter(|row| row.v4.stack_item_id == id)
+        .all(|row| {
+            (row.kind == StackItemKind::Spell && !row.is_copy && (projected || row.source == spell))
+                || matches!(row.inline_effect, Some(EffectOp::CreateStormCopies { .. }))
+        });
+    let generation = receipt.stack_zone_change_count;
+    let incarnation = projected
+        || is_infoset_template_v1(state, spell)
+        || state.objects.try_get(spell).is_some_and(|live| {
+            live.spell_copy_origin.is_none()
+                && generation <= live.zone_change_count
+                && (generation < live.zone_change_count
+                    || (live.zone == Zone::Stack && live.card_def == printing))
+        });
+    id != StackItemId::default()
+        && id.0 <= state.engine.next_stack_item_id
+        && !a_copy
+        && held
+        && incarnation
+}
+
+/// A Storm copy's targets, by their shape (round 9, CI at 3dc68f1b4): its
+/// target spec is its cast's printing's, with as many targets as that spec
+/// takes, each with a contract of its target's shape. Never the full stack
+/// check (`validated_stack_item_target_spec`): a copy can target its own
+/// producer (a Flusterstorm copy given the original as its new target), and
+/// that spell's check checks its resolving Storm trigger, whose batch check
+/// checks this copy again, without end. Every stack row still gets the full
+/// check at restore, once.
+fn storm_copy_targets_shaped_v1(
+    state: &GameState,
+    row: &StackItem,
+    binding: StormCopyBindingV1,
+) -> bool {
+    let Some(spec) = card_def::CARD_DEFS
+        .get(usize::from(binding.source_contract.card_def))
+        .map(|def| def.target_spec)
+    else {
+        return false;
+    };
+    let count = usize::from(target_count(spec));
+    row.v4.target_spec == Some(spec)
+        && row.targets.len() == count
+        && row.v4.target_contracts.len() == count
+        && row
+            .targets
+            .iter()
+            .zip(&row.v4.target_contracts)
+            .enumerate()
+            .all(|(index, (target, contract))| {
+                crate::state::stack_target_contract_for_storm_cast_record(
+                    state, spec, index, *target, *contract,
+                )
+            })
+}
+
+/// A Storm copy as its batch's or its queue's (rounds 8 and 9, audit finding
+/// 6). One function for the recorded batch and the record-less queue: a live
+/// copy row of `binding`'s cast whose copy object takes its parent's
+/// printing, owner and controller from the cast; the row, its source
+/// contract and its object are the cast controller's; its target spec
+/// has its spec's shape (`storm_copy_targets_shaped_v1`); and, still
+/// `waiting` for new targets in a targeted batch, it keeps the targets its
+/// cast recorded (`e3.storm_casts`).
+fn storm_copy_provenance_v1(
+    state: &GameState,
+    binding: StormCopyBindingV1,
+    id: StackItemId,
+    waiting: bool,
+) -> bool {
+    let Some(row) = state
+        .stack
+        .iter()
+        .find(|row| row.v4.stack_item_id == id && row.kind == StackItemKind::Spell && row.is_copy)
+    else {
+        return false;
+    };
+    let contract = binding.source_contract;
+    let controller = contract.controller;
+    let copy = state.objects.try_get(row.source);
+    let parent = copy
+        .and_then(|copy| copy.spell_copy_origin)
+        .is_some_and(|origin| {
+            origin.parent_card_def == contract.card_def
+                && origin.parent_owner == contract.owner
+                && origin.parent_controller == controller
+        });
+    let owned = copies_storm_cast_v1(state, row.source, binding)
+        && parent
+        && row.controller == controller
+        && row.v4.source_contract.map(|source| source.controller) == Some(controller)
+        && copy.is_some_and(|copy| copy.controller == controller)
+        && storm_copy_targets_shaped_v1(state, row, binding);
+    let targeted =
+        cfg!(feature = "eternal-fixtures") && crate::eternal_cards_v1::e3::targeted_storm(&binding);
+    let inherited = !(targeted && waiting)
+        || crate::eternal_cards_v1::e3::storm_cast_records_v1(state)
+            .iter()
+            .find(|record| record.item == binding.producing_stack_item)
+            .is_some_and(|record| {
+                row.targets == record.targets
+                    && row.v4.target_contracts == record.contracts
+                    && row.v4.target_spec == Some(record.target_spec)
+            });
+    owned && inherited
+}
+
 /// A Storm binding's entitled count, authenticated (round 8, audit finding
 /// 2): a binding that does not authenticate is refused with its receipt's
 /// reason when the receipt fails, and as a changed binding otherwise.
@@ -6740,7 +6909,6 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
     // Stack identities that cast receipts and copy creations hold: no Storm
     // trigger may be one of them (round 7), and no receipt a copy's (round 8).
     let mut issued_elsewhere = std::collections::BTreeSet::new();
-    let mut copy_ids = std::collections::BTreeSet::new();
     for (_, event) in history.of_kinds_v2(&[
         EventKindV1::PublishedCastIdentityV1,
         EventKindV1::SpellCopyCreatedV1,
@@ -6751,7 +6919,6 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
             }
             CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. } => {
                 issued_elsewhere.insert(*stack_item_id);
-                copy_ids.insert(*stack_item_id);
             }
             _ => {}
         }
@@ -6764,12 +6931,8 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
     // definition places a Storm trigger. A concealed or malformed receipt
     // names none.
     //
-    // Round 8 (audit finding 1): the receipt's stack identity was issued, no
-    // copy creation holds it, and on the stack only its spell holds it (or a
-    // Storm trigger, which its own identity check refuses). A
-    // receipt that names its spell (neither projected nor a template) names
-    // a spell that is no copy, at a stack generation the spell has reached,
-    // and still on the stack as that printing at the same generation.
+    // Its identity and incarnation are checked by the one receipt check
+    // (`storm_receipt_identity_v1`, rounds 8 and 9).
     let cast_printing = |spell: ObjectId,
                          receipt: &crate::cast_identity_v1::ReceiptV1,
                          receipt_at: usize|
@@ -6790,49 +6953,19 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
             crate::cast_identity_v1::checked_printing(state, receipt_at, &receipt, live.owner)
                 .ok()
                 .flatten()?;
-        let id = receipt.stack_item_id;
-        let identity = id != StackItemId::default()
-            && id.0 <= state.engine.next_stack_item_id
-            && !copy_ids.contains(&id)
-            && state
-                .stack
-                .iter()
-                .filter(|row| row.v4.stack_item_id == id)
-                .all(|row| {
-                    (row.kind == StackItemKind::Spell
-                        && !row.is_copy
-                        && (projected || row.source == spell))
-                        // A Storm trigger holding it is refused by the
-                        // trigger's own identity check, with its reason.
-                        || matches!(row.inline_effect, Some(EffectOp::CreateStormCopies { .. }))
-                });
-        let generation = receipt.stack_zone_change_count;
-        let incarnation = projected
-            || is_infoset_template_v1(state, spell)
-            || (live.spell_copy_origin.is_none()
-                && generation <= live.zone_change_count
-                && (generation < live.zone_change_count
-                    || (live.zone == Zone::Stack && live.card_def == printing)));
-        (storm_printing_v1(printing) && identity && incarnation).then_some(printing)
+        (storm_printing_v1(printing)
+            && storm_receipt_identity_v1(state, &receipt, spell, printing, projected))
+        .then_some(printing)
     };
     // The spells cast this turn before a cast marker (round 8, audit finding
-    // 9): the `SpellCast` records after the last `UpkeepBegan` before it.
-    // Every turn starts at its untap step and then enters its upkeep, which
-    // records `UpkeepBegan` before any player can cast (`advance_step`); a
-    // game set up within a turn (a fixture) has none, and counts from the
-    // start of its history.
-    let turn_marks: Vec<(usize, bool)> = history
-        .of_kinds_v2(&[EventKindV1::SpellCast, EventKindV1::UpkeepBegan])
-        .map(|(at, event)| (at, matches!(event, CommittedEvent::UpkeepBegan { .. })))
-        .collect();
+    // 9), by the one count (`turn_casts_through_v1`, round 9).
     let casts_before = |marker: u32| {
-        turn_marks
-            .iter()
-            .take_while(|(at, _)| u32::try_from(*at).is_ok_and(|at| at < marker))
-            .fold(
-                0usize,
-                |casts, &(_, upkeep)| if upkeep { 0 } else { casts + 1 },
-            )
+        usize::try_from(marker).map_or(usize::MAX, |marker| {
+            turn_casts_through_v1(state, marker)
+                .iter()
+                .sum::<usize>()
+                .saturating_sub(1)
+        })
     };
     let live_row = |id: StackItemId| state.stack.iter().any(|row| row.v4.stack_item_id == id);
     // The spell of the cast marker `cast`, before `at`, and its receipt. A
@@ -6894,12 +7027,16 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
                 {
                     return Err((spell, STORM_RECORD_INVALID));
                 }
-                // The entitlement is the turn's earlier casts (round 8). A
-                // trigger still on the stack is checked against its own
-                // binding instead (`validate_storm_placement_v1`), with that
-                // check's reason.
-                if !live_row(*trigger) && usize::from(*entitled) != casts_before(*cast) {
-                    return Err((spell, STORM_RECORD_INVALID));
+                // The entitlement is the turn's earlier casts (rounds 8 and
+                // 9), whether or not the trigger is still on the stack; a
+                // trigger that is keeps its own check's reason.
+                if usize::from(*entitled) != casts_before(*cast) {
+                    let reason = if live_row(*trigger) {
+                        STORM_TRIGGER_BINDING_MISMATCH
+                    } else {
+                        STORM_RECORD_INVALID
+                    };
+                    return Err((spell, reason));
                 }
             }
             CommittedEvent::StormCopiesCreatedV1 {
@@ -7148,19 +7285,16 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
             // A batch made before the records: no batch record for the
             // owner's cast, and the prompt's copy is in no recorded batch.
             // Its queue is still the owner's (round 8): a targeted Storm
-            // binding, and distinct live copies of that binding's cast, none
-            // of them in a recorded batch.
+            // binding, and distinct copies of that binding's cast, none of
+            // them in a recorded batch, each checked as a recorded batch's
+            // waiting copy is (`storm_copy_provenance_v1`, round 9).
             (None, None) => {
                 let named: Vec<StackItemId> =
                     std::iter::once(copy).chain(rest.iter().copied()).collect();
                 let distinct: std::collections::BTreeSet<_> = named.iter().copied().collect();
                 let copies_cast = named.iter().all(|id| {
                     !batch_of_copy.contains_key(id)
-                        && state.stack.iter().any(|row| {
-                            row.v4.stack_item_id == *id
-                                && row.is_copy
-                                && copies_storm_cast_v1(state, row.source, binding)
-                        })
+                        && storm_copy_provenance_v1(state, binding, *id, true)
                 });
                 if !cfg!(feature = "eternal-fixtures")
                     || !crate::eternal_cards_v1::e3::targeted_storm(&binding)
@@ -7395,35 +7529,15 @@ fn validate_storm_batch_v1(
     if targeted && finalized < copies.len() && waiting.as_deref() != copies.get(finalized..) {
         return Err(STORM_TRIGGER_BINDING_MISMATCH);
     }
-    // Each copy is its cast's controller's, as its stack row, its source
-    // contract and its object; its target spec validates; and a copy still
-    // waiting for new targets keeps the targets its cast recorded (round 8,
-    // audit finding 6).
-    let controller = binding.source_contract.controller;
-    let record = crate::eternal_cards_v1::e3::storm_cast_records_v1(state)
+    // Each copy is its cast's, as the record-less queue's are (round 8,
+    // audit finding 6; one function, round 9): a copy still waiting for new
+    // targets keeps the targets its cast recorded.
+    if !copies
         .iter()
-        .find(|record| record.item == binding.producing_stack_item);
-    for (index, id) in copies.iter().enumerate() {
-        let Some(row) = state.stack.iter().find(|row| row.v4.stack_item_id == *id) else {
-            return Err(STORM_TRIGGER_BINDING_MISMATCH);
-        };
-        let owned = row.controller == controller
-            && row.v4.source_contract.map(|contract| contract.controller) == Some(controller)
-            && state
-                .objects
-                .try_get(row.source)
-                .is_some_and(|object| object.controller == controller)
-            && validated_stack_item_target_spec(row, state).is_ok();
-        let inherited = !targeted
-            || index < finalized
-            || record.is_some_and(|record| {
-                row.targets == record.targets
-                    && row.v4.target_contracts == record.contracts
-                    && row.v4.target_spec == Some(record.target_spec)
-            });
-        if !owned || !inherited {
-            return Err(STORM_TRIGGER_BINDING_MISMATCH);
-        }
+        .enumerate()
+        .all(|(index, id)| storm_copy_provenance_v1(state, binding, *id, index >= finalized))
+    {
+        return Err(STORM_TRIGGER_BINDING_MISMATCH);
     }
     if state.stack.iter().any(|row| {
         row.kind == StackItemKind::Spell
@@ -7458,7 +7572,8 @@ fn checked_original_storm_cast_receipt(
     // A projected receipt loses only its hidden source reference and
     // generations. Use the retained binding for the projected incarnation
     // and still require every other receipt field to agree.
-    let receipt = if is_infoset_cast_tombstone(state, receipt, contract.source, contract.owner) {
+    let projected = is_infoset_cast_tombstone(state, receipt, contract.source, contract.owner);
+    let receipt = if projected {
         crate::cast_identity_v1::ReceiptV1 {
             spell: contract.source,
             origin_zone_change_count: origin.origin_zone_change_count,
@@ -7468,20 +7583,16 @@ fn checked_original_storm_cast_receipt(
     } else {
         *receipt
     };
-    // Round 8 (audit finding 1): the producer's identity was issued and is no
-    // copy's.
-    let copy_id = state
-        .engine
-        .event_history
-        .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
-        .any(|(_, event)| {
-            matches!(event, CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. }
-                if *stack_item_id == receipt.stack_item_id)
-        });
+    // The one receipt check (rounds 8 and 9).
     if receipt.spell != contract.source
         || receipt.stack_item_id != binding.producing_stack_item
-        || receipt.stack_item_id.0 > state.engine.next_stack_item_id
-        || copy_id
+        || !storm_receipt_identity_v1(
+            state,
+            &receipt,
+            contract.source,
+            contract.card_def,
+            projected,
+        )
         || receipt.stack_zone_change_count != contract.zone_change_count
         || receipt.origin_zone_change_count != origin.origin_zone_change_count
         || receipt.origin_zone != origin.origin_zone
@@ -7581,9 +7692,9 @@ fn unguarded_invalid_storm_cast_receipt_v1(state: &GameState) -> Option<(ObjectI
 /// waits (round 8, audit finding 7): `e3.storm_casts` names each cast once;
 /// a waiting trigger of a targeted printing has its cast's record; the
 /// record's target spec is the printing's, and the producer's while the
-/// producer is on the stack; it holds as many targets as the producer (or,
-/// once the producer has left, as many as the spec takes), each with a
-/// contract of its target's shape, players in range. A live producer's
+/// producer is on the stack; it holds as many targets as the spec takes, as
+/// a live producer does (round 9), each with a contract of its target's
+/// shape, players in range. A live producer's
 /// targets are not compared: Misdirection can change them after the cast,
 /// and the copies keep the cast's (#1172).
 fn invalid_storm_cast_targets_v1(state: &GameState) -> Option<(ObjectId, &'static str)> {
@@ -7626,15 +7737,16 @@ fn invalid_storm_cast_targets_v1(state: &GameState) -> Option<(ObjectId, &'stati
         let producer = state.stack.iter().find(|row| {
             row.v4.stack_item_id == binding.producing_stack_item && row.kind == StackItemKind::Spell
         });
-        let count = producer.map_or(usize::from(target_count(spec)), |producer| {
-            producer.targets.len()
-        });
+        // The count is the spec's, and a live producer holds as many (round 9).
+        let count = usize::from(target_count(spec));
         let recorded = records
             .iter()
             .find(|record| record.item == binding.producing_stack_item)
             .is_some_and(|record| {
                 record.target_spec == spec
-                    && producer.is_none_or(|producer| producer.v4.target_spec == Some(spec))
+                    && producer.is_none_or(|producer| {
+                        producer.v4.target_spec == Some(spec) && producer.targets.len() == count
+                    })
                     && record.targets.len() == count
                     && record.contracts.len() == count
                     && record
@@ -7653,6 +7765,13 @@ fn invalid_storm_cast_targets_v1(state: &GameState) -> Option<(ObjectId, &'stati
         }
     }
     None
+}
+
+// How many times the restore scan ran on this thread (tests only): it runs
+// once per restore, never per step (round 9, CI at 3dc68f1b4).
+#[cfg(test)]
+thread_local! {
+    static STORM_SCANS_V1: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The serialized names of the Storm program's ops and of its retarget
@@ -7689,6 +7808,8 @@ fn names_storm_program_v1(value: &serde_json::Value) -> bool {
 /// continuation are scanned in their serialized form, with those places
 /// taken out. A world that does not serialize is refused.
 fn misplaced_storm_program_v1(state: &GameState) -> Option<ObjectId> {
+    #[cfg(test)]
+    STORM_SCANS_V1.with(|scans| scans.set(scans.get() + 1));
     let own = |effect: &EffectOp| matches!(effect, EffectOp::CreateStormCopies { .. });
     let names = |value: Result<serde_json::Value, serde_json::Error>, field: &str, strip: bool| {
         value.map_or(true, |mut value| {
@@ -7767,6 +7888,12 @@ fn storm_copy_count_from_binding(
     }
     let event_index = checked_original_storm_cast_receipt(state, binding)?;
     let contract = binding.source_contract;
+    // The frozen counts are the turn's casts through this one, each player's
+    // (round 9, audit finding 9): the one count a placement record is
+    // checked with too.
+    if binding.casts_after_source.map(usize::from) != turn_casts_through_v1(state, event_index) {
+        return Err("Storm binding disagrees with the turn's cast history".to_string());
+    }
 
     // Remand or Reprieve permits another cast of the arena object. Each
     // subsequent marker must authenticate a strictly later stack incarnation.
@@ -7785,11 +7912,14 @@ fn storm_copy_count_from_binding(
         let Some((receipt_at, later)) = storm_cast_receipt(state, at) else {
             return Err("later Storm cast lost its publication".into());
         };
+        // Each later cast's receipt passes the one receipt check, naming
+        // the same printing (round 9, audit finding 1).
         if later.spell != contract.source
             || later.stack_zone_change_count <= latest_generation
             || later.stack_zone_change_count > current_generation
             || crate::cast_identity_v1::checked_printing(state, receipt_at, later, contract.owner)
-                .is_err()
+                != Ok(Some(contract.card_def))
+            || !storm_receipt_identity_v1(state, later, contract.source, contract.card_def, false)
         {
             return Err("later Storm cast does not identify a new incarnation".into());
         }
@@ -52930,7 +53060,8 @@ mod tests {
     /// earlier cast, restores, and entitled to 50,000 is refused. The second
     /// cast's placement dropped (a save from before it): its batch of three
     /// restores, and with the turn's first cast recorded as an upkeep
-    /// instead (two casts since) is refused.
+    /// instead (two casts since) is refused (since round 9 by the live first
+    /// trigger's own count, the same count).
     #[cfg(feature = "eternal-fixtures")]
     #[test]
     fn storm_entitlements_are_the_turns_earlier_casts() {
@@ -52971,7 +53102,16 @@ mod tests {
             legacy.engine.event_history[first_cast] = CommittedEvent::UpkeepBegan {
                 player: PlayerId::P0,
             };
-            refused(&legacy, "a batch of three after two casts this turn");
+            // The live first trigger's own count (round 9) refuses it first:
+            // the turn's first cast is gone from before its cast too.
+            let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(&legacy)).expect_err(
+                &format!("{bounce}: a batch of three after two casts this turn"),
+            );
+            assert!(
+                refusal.contains(STORM_RECORD_INVALID)
+                    || refusal.contains(STORM_TRIGGER_BINDING_MISMATCH),
+                "{bounce}: {refusal}"
+            );
         }
     }
 
@@ -52979,7 +53119,9 @@ mod tests {
     /// stack identity that no copy holds, at a stack generation its spell
     /// has reached. Weather the Storm resolved, its two copies ceased: its
     /// receipt naming an identity past the allocator, a copy's identity, or
-    /// a generation its spell has not reached, is refused.
+    /// a generation its spell has not reached, is refused; so are (round 9's
+    /// advisory) its spell's graveyard generation, and its identity held by
+    /// a live ability on the stack.
     #[cfg(feature = "eternal-fixtures")]
     #[test]
     fn storm_cast_receipts_name_issued_identities_and_reached_generations() {
@@ -52997,7 +53139,7 @@ mod tests {
         };
         let receipt_at = usize::try_from(cast).unwrap() - 1;
         type ReceiptEditV1<'a> = &'a dyn Fn(&mut crate::cast_identity_v1::ReceiptV1, &GameState);
-        let cases: [(&str, ReceiptEditV1); 3] = [
+        let cases: [(&str, ReceiptEditV1); 4] = [
             ("an identity past the allocator", &|receipt, state| {
                 receipt.stack_item_id = StackItemId(state.engine.next_stack_item_id + 1);
             }),
@@ -53011,6 +53153,10 @@ mod tests {
                         state.objects.get(receipt.spell).zone_change_count + 1;
                 },
             ),
+            ("its spell's graveyard generation", &|receipt, state| {
+                receipt.stack_zone_change_count =
+                    state.objects.get(receipt.spell).zone_change_count;
+            }),
         ];
         for (case, edit) in cases {
             let mut state = ceased.clone();
@@ -53028,6 +53174,374 @@ mod tests {
                 "{case}: {refusal}"
             );
         }
+        let CommittedEvent::PublishedCastIdentityV1 { receipt } =
+            &ceased.engine.event_history[receipt_at]
+        else {
+            panic!("Weather the Storm's receipt");
+        };
+        let mut shared = ceased.clone();
+        shared.stack.push(StackItem {
+            kind: StackItemKind::ActivatedAbility,
+            source: receipt.spell,
+            controller: receipt.controller,
+            targets: Vec::new(),
+            is_copy: false,
+            inline_effect: None,
+            discarded: Vec::new(),
+            is_flashback: false,
+            mode_chosen: 0,
+            madness_offer: false,
+            kicked: false,
+            v4: StackStateV4 {
+                stack_item_id: receipt.stack_item_id,
+                ..StackStateV4::default()
+            },
+        });
+        let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(&shared))
+            .expect_err("its identity held by a live ability");
+        assert!(
+            refusal.contains(STORM_CAST_RECEIPT_MISMATCH),
+            "a live ability: {refusal}"
+        );
+    }
+
+    /// Brain Freeze's legacy prompt (round 8's `storm_record_less_retarget_queues_are_their_triggers`):
+    /// after two Lotus Petals, at its first copy's retarget prompt, with
+    /// every Storm record stripped (a save from before them).
+    #[cfg(feature = "eternal-fixtures")]
+    fn brain_freeze_legacy_prompt_v1() -> GameState {
+        let mut legacy = brain_freeze_after_two_petals_v1();
+        drive_storm_v1(&mut legacy, "legacy prompt", &|state: &GameState| {
+            state.engine.pending_effect.is_some()
+        });
+        assert_eq!(
+            strip_history_events(
+                &mut legacy,
+                &[
+                    "StormTriggerPlacedV1",
+                    "StormCopiesCreatedV1",
+                    "StormCopyTargetsFinalizedV1",
+                ]
+            ),
+            2
+        );
+        legacy
+    }
+
+    /// Review of PR #1165 round 8 (Neon, 3dc68f1b4), finding 1 (round 9). A
+    /// live or queued Storm trigger's frozen counts are the turn's casts in
+    /// the history, by the one count a placement record is checked with.
+    /// Refused: Brain Freeze's second trigger, live, with P1's casts this
+    /// turn, its binding's frozen count and its placement's entitlement all
+    /// raised by one, with no cast behind them; and Weather the Storm's
+    /// pending trigger with P1's casts and its frozen count raised.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_live_and_queued_counts_are_the_turns_casts() {
+        let refused = |state: &GameState, case: &str| {
+            let refusal =
+                validate_storm_cast_receipts_v1(&serde_round_trip(state)).expect_err(case);
+            assert!(
+                refusal.contains(STORM_TRIGGER_BINDING_MISMATCH),
+                "{case}: {refusal}"
+            );
+        };
+        for fixture in brain_freeze_recasts_v1() {
+            let bounce = fixture.bounce;
+            let mut raised = fixture.three_rows.clone();
+            raised.players[1].spells_cast_this_turn += 1;
+            let Some(EffectOp::CreateStormCopies { binding }) = &mut raised.stack[2].inline_effect
+            else {
+                panic!("{bounce}: the second trigger");
+            };
+            binding.casts_after_source[1] += 1;
+            let (at, _) = storm_placements_v1(&raised)[1].clone();
+            let CommittedEvent::StormTriggerPlacedV1 { entitled, .. } =
+                &mut raised.engine.event_history[at]
+            else {
+                unreachable!();
+            };
+            *entitled += 1;
+            refused(
+                &raised,
+                &format!("{bounce}: a live trigger's counts raised with no cast"),
+            );
+        }
+        let mut pending = weather_pending_v1();
+        pending.players[1].spells_cast_this_turn += 1;
+        let row = pending
+            .engine
+            .pending_triggers
+            .iter_mut()
+            .find(|row| matches!(row.effect, EffectOp::CreateStormCopies { .. }))
+            .unwrap();
+        let EffectOp::CreateStormCopies { binding } = &mut row.effect else {
+            unreachable!();
+        };
+        binding.casts_after_source[1] += 1;
+        refused(&pending, "a pending trigger's counts raised with no cast");
+    }
+
+    /// Review finding 2 (round 9). A record-less retarget queue's copies are
+    /// checked as a recorded batch's are (one function). At Brain Freeze's
+    /// legacy prompt, its queued copy given to the opponent, its target spec
+    /// cleared, its target forged against its cast's record, or its object's
+    /// parent controller flipped: each refused.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_record_less_queues_check_their_copies_as_batches_do() {
+        use crate::effect::{EffectTargetSelectionPurpose, PendingEffectChoice};
+        use crate::eternal_cards_v1::e3::E3ChoiceKindV1;
+        let legacy = brain_freeze_legacy_prompt_v1();
+        validate_storm_cast_receipts_v1(&serde_round_trip(&legacy))
+            .unwrap_or_else(|error| panic!("the legacy prompt: {error}"));
+        let Some(PendingEffectChoice::SelectTargets {
+            purpose: EffectTargetSelectionPurpose::EternalV1 { choice },
+            ..
+        }) = legacy
+            .engine
+            .pending_effect
+            .as_ref()
+            .and_then(|pending| pending.choice.as_ref())
+        else {
+            panic!("the legacy retarget prompt");
+        };
+        let E3ChoiceKindV1::RetargetCopyV1 { rest, .. } = &choice.kind else {
+            panic!("a retarget prompt");
+        };
+        let queued = rest[0];
+        type CopyEditV1<'a> = &'a dyn Fn(&mut GameState, usize);
+        let cases: [(&str, CopyEditV1); 4] = [
+            ("given to the opponent", &|state, at| {
+                state.stack[at].controller = PlayerId::P1;
+                let source = state.stack[at].source;
+                state.objects.get_mut(source).controller = PlayerId::P1;
+            }),
+            ("its target spec cleared", &|state, at| {
+                state.stack[at].v4.target_spec = None;
+                state.stack[at].targets.clear();
+                state.stack[at].v4.target_contracts.clear();
+            }),
+            ("its target forged", &|state, at| {
+                let other = match state.stack[at].targets[0] {
+                    Target::Player(player) => player.opponent(),
+                    _ => PlayerId::P0,
+                };
+                state.stack[at].targets = vec![Target::Player(other)];
+                state.stack[at].v4.target_contracts = vec![StackTargetContractV4::Player(other)];
+            }),
+            ("its parent controller flipped", &|state, at| {
+                let source = state.stack[at].source;
+                let origin = state
+                    .objects
+                    .get_mut(source)
+                    .spell_copy_origin
+                    .as_mut()
+                    .unwrap();
+                origin.parent_controller = origin.parent_controller.opponent();
+            }),
+        ];
+        for (case, edit) in cases {
+            let mut state = legacy.clone();
+            let at = state
+                .stack
+                .iter()
+                .position(|row| row.v4.stack_item_id == queued)
+                .unwrap();
+            edit(&mut state, at);
+            let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(&state))
+                .expect_err(&format!("a queued copy {case}"));
+            assert!(
+                refusal.contains(STORM_TRIGGER_BINDING_MISMATCH),
+                "{case}: {refusal}"
+            );
+        }
+    }
+
+    /// Review finding 3 (round 9). A waiting targeted Storm trigger's cast
+    /// record holds as many targets as its printing's spec takes, and a live
+    /// producer as many. Brain Freeze's second cast, on the stack, with both
+    /// its own targets and its record's cleared: refused.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_cast_records_hold_the_specs_target_count() {
+        for fixture in brain_freeze_recasts_v1() {
+            let bounce = fixture.bounce;
+            let mut cleared = fixture.three_rows.clone();
+            let (_, second) = storm_trigger_row_v1(&cleared, 2);
+            let producer = cleared
+                .stack
+                .iter_mut()
+                .find(|row| row.v4.stack_item_id == second.producing_stack_item)
+                .unwrap();
+            producer.targets.clear();
+            producer.v4.target_contracts.clear();
+            let record = cleared
+                .eternal_v1
+                .as_mut()
+                .unwrap()
+                .e3
+                .as_mut()
+                .unwrap()
+                .storm_casts
+                .iter_mut()
+                .find(|record| record.item == second.producing_stack_item)
+                .unwrap();
+            record.targets.clear();
+            record.contracts.clear();
+            let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(&cleared)).expect_err(
+                &format!("{bounce}: the producer's and record's targets cleared"),
+            );
+            assert!(
+                refusal.contains("Storm trigger's cast lost its recorded targets"),
+                "{bounce}: {refusal}"
+            );
+        }
+    }
+
+    /// Review finding 4 (round 9). A Storm spell's later casts' receipts pass
+    /// the one receipt check, naming its printing, also in a save from
+    /// before the Storm records. Brain Freeze's first trigger waiting, the
+    /// second cast resolved, every Storm record replaced in place by an
+    /// unrelated record (so no index moves): it restores. The second cast's
+    /// receipt with an identity past the allocator, a copy's identity, the
+    /// spell's graveyard generation, or a concealed printing: each refused.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_later_cast_receipts_pass_the_receipt_check() {
+        use crate::cast_identity_v1::PublicIdentityV1;
+        for fixture in brain_freeze_recasts_v1() {
+            let bounce = fixture.bounce;
+            let mut legacy = fixture.one_row.clone();
+            let (_, CommittedEvent::StormTriggerPlacedV1 { cast: second, .. }) =
+                storm_placements_v1(&legacy)[1].clone()
+            else {
+                unreachable!();
+            };
+            let (_, CommittedEvent::StormCopiesCreatedV1 { copies, .. }) =
+                storm_records_v1(&legacy)[0].clone()
+            else {
+                unreachable!();
+            };
+            let records: Vec<usize> = legacy
+                .engine
+                .event_history
+                .of_kinds_v2(&[
+                    EventKindV1::StormTriggerPlacedV1,
+                    EventKindV1::StormCopiesCreatedV1,
+                    EventKindV1::StormCopyTargetsFinalizedV1,
+                ])
+                .map(|(at, _)| at)
+                .collect();
+            for at in records {
+                legacy.engine.event_history[at] = CommittedEvent::BeginningPrecombatMainV1 {
+                    active_player: PlayerId::P0,
+                };
+            }
+            validate_storm_cast_receipts_v1(&serde_round_trip(&legacy))
+                .unwrap_or_else(|error| panic!("{bounce}: record-less: {error}"));
+            let receipt_at = usize::try_from(second).unwrap() - 1;
+            type ReceiptEditV1<'a> =
+                &'a dyn Fn(&mut crate::cast_identity_v1::ReceiptV1, &GameState);
+            let cases: [(&str, ReceiptEditV1); 4] = [
+                ("an identity past the allocator", &|receipt, state| {
+                    receipt.stack_item_id = StackItemId(state.engine.next_stack_item_id + 1);
+                }),
+                ("a copy's identity", &|receipt, _| {
+                    receipt.stack_item_id = copies[0];
+                }),
+                ("the graveyard generation", &|receipt, state| {
+                    receipt.stack_zone_change_count =
+                        state.objects.get(receipt.spell).zone_change_count;
+                }),
+                ("a concealed printing", &|receipt, _| {
+                    receipt.public_identity = PublicIdentityV1::Concealed { disguised: false };
+                }),
+            ];
+            for (case, edit) in cases {
+                let mut state = legacy.clone();
+                let before = state.clone();
+                let CommittedEvent::PublishedCastIdentityV1 { receipt } =
+                    &mut state.engine.event_history[receipt_at]
+                else {
+                    panic!("{bounce}: the second cast's receipt");
+                };
+                edit(receipt, &before);
+                let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(&state))
+                    .expect_err(&format!("{bounce}: {case}"));
+                assert!(
+                    refusal.contains(STORM_TRIGGER_BINDING_MISMATCH),
+                    "{bounce}, {case}: {refusal}"
+                );
+            }
+        }
+    }
+
+    /// Review advisory (round 9): `e3::validate_selection` holds a Storm
+    /// copy's retarget prompt to its own minimum too. Brain Freeze's prompt
+    /// validates as offered, and with a minimum of one is refused.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_retarget_selection_keeps_its_minimum() {
+        use crate::effect::{EffectTargetSelectionPurpose, PendingEffectChoice};
+        let fixture = brain_freeze_recasts_v1().remove(0);
+        let (prompt, _) = brain_freeze_prompts_v1(&fixture);
+        let pending = prompt.engine.pending_effect.as_ref().unwrap();
+        let Some(PendingEffectChoice::SelectTargets {
+            player,
+            path,
+            selected,
+            legal,
+            min_targets,
+            max_targets,
+            ordered,
+            purpose: EffectTargetSelectionPurpose::EternalV1 { choice },
+            ..
+        }) = pending.choice.as_ref()
+        else {
+            panic!("a retarget prompt");
+        };
+        let validate = |min: u16| {
+            crate::eternal_cards_v1::e3::validate_selection(
+                &prompt,
+                pending,
+                choice,
+                *player,
+                path,
+                selected,
+                legal,
+                min,
+                *max_targets,
+                *ordered,
+            )
+        };
+        validate(*min_targets).unwrap();
+        let refusal = validate(1).expect_err("a minimum of one");
+        assert!(refusal.contains("prompt changed its shape"), "{refusal}");
+    }
+
+    /// CI at 3dc68f1b4 (round 9): the restore scan runs once per restore,
+    /// never per step. Brain Freeze's second trigger at its retarget prompt:
+    /// restored, its first restore check scans once; answering the prompt
+    /// and playing on to the next decision scans no more; restoring again
+    /// scans once more.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_restore_scan_runs_once_per_restore() {
+        let fixture = brain_freeze_recasts_v1().remove(0);
+        let (prompt, _) = brain_freeze_prompts_v1(&fixture);
+        let scans = || STORM_SCANS_V1.with(|scans| scans.get());
+        let before = scans();
+        let mut restored = serde_round_trip(&prompt);
+        validate_restored_cast_receipts_v1(&mut restored).unwrap();
+        assert_eq!(scans(), before + 1, "one scan for the restore");
+        validate_restored_cast_receipts_v1(&mut restored).unwrap();
+        issue_and_step_for_test(&mut restored, Action::FinishEffectSelection).unwrap();
+        advance_until_decision(&mut restored);
+        assert_eq!(scans(), before + 1, "no scan per step");
+        let mut again = serde_round_trip(&restored);
+        validate_restored_cast_receipts_v1(&mut again).unwrap();
+        assert_eq!(scans(), before + 2, "one scan for the next restore");
     }
 
     /// Audit finding 7 (round 8), with the lead's ruling. A waiting

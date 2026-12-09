@@ -649,3 +649,72 @@ fn a_storm_entitlement_counts_only_its_own_turns_casts() {
     let restored: GameState = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
     validate_storm_cast_receipts_v1(&restored).unwrap();
 }
+
+/// CI at 3dc68f1b4 (round 9): a Storm copy may target its own producer, and
+/// checking it must not check it again without end. Flusterstorm, cast at
+/// Brainstorm after Brainstorm and Consider, makes two copies; P0 gives the
+/// first copy the original Flusterstorm as its new target. At the second
+/// copy's prompt the game restores, and play goes on past it. (At
+/// 3dc68f1b4 the batch check checked the first copy's targets by the full
+/// stack check, which checks Flusterstorm, its resolving trigger, and that
+/// trigger's batch again: the stack overflowed, as in CI's
+/// `playable_snapshot_decks_finish_and_replay_through_public_sessions`.)
+#[test]
+fn a_flusterstorm_copy_aimed_at_its_own_spell_restores_and_plays_on() {
+    let mut state = world();
+    let brainstorm = put(&mut state, P0, "Brainstorm", Zone::Hand);
+    let consider = put(&mut state, P0, "Consider", Zone::Hand);
+    let flusterstorm = put(
+        &mut state,
+        P0,
+        crate::eternal_cards_v1::e3::FLUSTERSTORM,
+        Zone::Hand,
+    );
+    for _ in 0..8 {
+        put(&mut state, P0, "Island", Zone::Library);
+    }
+    state.players[0].mana_pool[ManaColor::U.pool_index()] = 3;
+    for card in [brainstorm, consider, flusterstorm] {
+        issue_and_step_for_test(&mut state, Action::CastSpell(card)).unwrap();
+        if card == flusterstorm {
+            drive_to(&mut state, |_, d| {
+                matches!(d, Decision::ChooseTargets { .. })
+            });
+            issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(brainstorm)))
+                .unwrap();
+        }
+    }
+    // Both players pass over the Storm trigger; it makes the copies and
+    // offers the first one new targets.
+    let prompt = drive_to(&mut state, |_, d| {
+        matches!(d, Decision::ChooseEffectTargets { .. })
+    });
+    let Decision::ChooseEffectTargets { legal_targets, .. } = prompt else {
+        unreachable!();
+    };
+    assert!(
+        legal_targets.contains(&Target::Object(flusterstorm)),
+        "the original Flusterstorm is a new target for its copy: {legal_targets:?}"
+    );
+    step(
+        &mut state,
+        Action::ChooseEffectTarget(Target::Object(flusterstorm)),
+    )
+    .unwrap();
+    let second = advance_until_decision(&mut state);
+    assert!(
+        matches!(second, Decision::ChooseEffectTargets { .. }),
+        "the second copy's prompt: {second:?}"
+    );
+    let restored: GameState = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    validate_storm_cast_receipts_v1(&restored).unwrap();
+    let mut restored = restored;
+    validate_restored_cast_receipts_v1(&mut restored).unwrap();
+    // The second copy keeps its target and the copies go on to resolve.
+    step(&mut state, Action::FinishEffectSelection).unwrap();
+    let next = advance_until_decision(&mut state);
+    assert!(
+        !matches!(next, Decision::Halted { .. }),
+        "play goes on: {next:?}"
+    );
+}

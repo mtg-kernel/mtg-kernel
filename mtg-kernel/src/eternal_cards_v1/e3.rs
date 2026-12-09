@@ -712,7 +712,7 @@ pub(crate) fn validate_selection(
     // A Storm copy's retarget prompt is the one `stage_copy_retargets`
     // offers (round 8, audit finding 5).
     if matches!(choice.kind, E3ChoiceKindV1::RetargetCopyV1 { .. })
-        && !storm_retarget_offered_v1(state, pending.ctx.controller, choice)
+        && (min != choice.min || !storm_retarget_offered_v1(state, pending.ctx.controller, choice))
     {
         return Err("Storm copy retarget prompt changed its shape".to_string());
     }
