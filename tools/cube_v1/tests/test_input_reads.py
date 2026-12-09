@@ -9,6 +9,11 @@ of those names or of `*`, fails the test unless it is allowed for its file and f
 reason. The read path itself: pod_record.read_regular and require_regular, read_sets._read_regular and
 _names_if_present (the Rust read_regular and read_dir_if_present's twins). The Rust scan is the launcher's
 b4_tests::b4_no_raw_input_read_outside_the_read_path.
+
+PR4 round B5 (Neon's review of fcc5278b9, class B): also `io.FileIO`, `os.fwalk`, `os.stat` and `.stat()` (each
+follows a link), any import of `fileinput` or `linecache`, and `shutil.copy*` through any name the module is
+bound to (`import shutil as sh`; `from shutil import copyfile`). Limits, by construction: a name reached through
+getattr or a string, and a read helper outside tools/cube_v1, are not seen.
 """
 
 from __future__ import annotations
@@ -21,7 +26,9 @@ import unittest
 CUBE_V1 = Path(__file__).resolve().parent.parent
 NAMES = {"open"}
 ATTRIBUTES = {"open", "read_bytes", "read_text", "scandir", "walk", "glob", "iglob", "rglob", "iterdir", "listdir",
-              "fdopen"}
+              "fdopen", "FileIO", "fwalk", "stat"}
+# Modules whose every use reads a file by name.
+READ_MODULES = {"fileinput", "linecache"}
 
 # (file, function, call, count, reason)
 ALLOWED = (
@@ -31,9 +38,11 @@ ALLOWED = (
     ("read_sets.py", "_read_regular", ".read_bytes", 1,
      "_read_regular itself: the bytes, after _regular shows a regular file by its own metadata"),
     ("read_sets.py", "_names_if_present", ".listdir", 1,
-     "_names_if_present itself (the Rust read_dir_if_present): names only; an absent folder lists none, anything "
-     "but a folder or a link to one is refused; each file named is read through _read_regular, and each "
-     "execution slot is checked by _exec_slot_present before any probe through it"),
+     "_names_if_present itself (the Rust read_dir_if_present): names only; an absent folder, a dangling link "
+     "included, lists none; a folder or a link to one lists its names; anything else is refused, as listing it "
+     "fails on every platform. A file named is read only through _read_regular, and an execution slot and a "
+     "supervisor journal folder are checked by _exec_slot_present (their own metadata) before they are listed or "
+     "probed"),
     # Text-mode streams, each after require_regular.
     ("deck_signal_summary.py", "read_lines", "open", 1,
      "the deck-signal games file streamed in text mode, after pod_record.require_regular shows a regular file"),
@@ -61,9 +70,10 @@ def scanned_files() -> list[Path]:
 
 
 class _Scan(ast.NodeVisitor):
-    def __init__(self) -> None:
+    def __init__(self, shutil_names: set[str]) -> None:
         self.where: list[str] = []
         self.hits: list[tuple[int, str, str]] = []
+        self.shutil_names = shutil_names
 
     def _hit(self, node: ast.AST, call: str) -> None:
         self.hits.append((node.lineno, ".".join(self.where) or "(module)", call))
@@ -82,17 +92,31 @@ class _Scan(ast.NodeVisitor):
     def visit_Attribute(self, node: ast.Attribute) -> None:
         if node.attr in ATTRIBUTES and isinstance(node.ctx, ast.Load):
             self._hit(node, "." + node.attr)
+        elif (node.attr.startswith("copy") and isinstance(node.value, ast.Name)
+              and node.value.id in self.shutil_names and isinstance(node.ctx, ast.Load)):
+            self._hit(node, "shutil." + node.attr)
         self.generic_visit(node)
 
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+    def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
-            if alias.name in NAMES | ATTRIBUTES or alias.name == "*":
+            if alias.name.split(".")[0] in READ_MODULES:
+                self._hit(node, f"import {alias.name}")
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        module = (node.module or "").split(".")[0]
+        for alias in node.names:
+            if (alias.name in NAMES | ATTRIBUTES or alias.name == "*" or module in READ_MODULES
+                    or (module == "shutil" and alias.name.startswith("copy"))):
                 self._hit(node, f"from {node.module} import {alias.name}")
 
 
 def scan_source(text: str) -> list[tuple[int, str, str]]:
-    scan = _Scan()
-    scan.visit(ast.parse(text))
+    tree = ast.parse(text)
+    # Every name the shutil module is bound to, wherever it is imported.
+    shutil_names = {alias.asname or alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
+                    for alias in node.names if alias.name == "shutil"}
+    scan = _Scan(shutil_names)
+    scan.visit(tree)
     return scan.hits
 
 
@@ -149,6 +173,18 @@ def a(p):
 class B:
     def c(self, p):
         return list(map(open, [p]))
+import shutil as sh
+import fileinput
+from linecache import getline
+from shutil import copyfile
+def d(p):
+    io.FileIO(p)
+    operating_system.fwalk(p)
+    operating_system.stat(p)
+    Path(p).stat()
+    Path(p).lstat()
+    sh.copy2(p, p)
+    [1].copy()
 '''
         self.assertEqual(scan_source(source), [
             (3, "(module)", "from os import listdir"),
@@ -161,6 +197,14 @@ class B:
             (15, "a", ".walk"),
             (16, "a", ".rglob"),
             (20, "B.c", "open"),
+            (22, "(module)", "import fileinput"),
+            (23, "(module)", "from linecache import getline"),
+            (24, "(module)", "from shutil import copyfile"),
+            (26, "d", ".FileIO"),
+            (27, "d", ".fwalk"),
+            (28, "d", ".stat"),
+            (29, "d", ".stat"),
+            (31, "d", "shutil.copy2"),
         ])
 
 

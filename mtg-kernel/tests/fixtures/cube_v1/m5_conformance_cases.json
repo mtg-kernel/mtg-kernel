@@ -3486,6 +3486,149 @@
    },
    "expect": "refused",
    "about": "direct acceptance through a link at exec-0 to a whole valid execution, refused, never followed (Neon B4 advisory)"
+  },
+  {
+   "id": "H07",
+   "check": "d8_started",
+   "trees": [
+    "D20"
+   ],
+   "edits": [
+    {
+     "op": "write",
+     "path": "dose-m5/v1/dose-0/exec-0/records/pod-3.json",
+     "text": "{}\n"
+    },
+    {
+     "op": "write",
+     "path": "dose-m5/v1/dose-0/exec-0/execution.json",
+     "text": "{\n  \"execution\": 0,\n  \"plan_set_sha256\": \"3131313131313131313131313131313131313131313131313131313131313131\",\n  \"binary\": \"3232323232323232323232323232323232323232323232323232323232323232\",\n  \"ended\": \"interrupted\",\n  \"records\": [\n    {\n      \"pod_index\": 3,\n      \"sha256\": \"3333333333333333333333333333333333333333333333333333333333333333\",\n      \"status\": \"complete\"\n    }\n  ]\n}\n"
+    }
+   ],
+   "args": {
+    "set": "dose-m5/v1/dose-0"
+   },
+   "expect": {
+    "started": [
+     3
+    ]
+   },
+   "about": "a dose-m5 set's interrupted execution 0, its v3 receipt read strictly"
+  },
+  {
+   "id": "H08",
+   "check": "d8_started",
+   "trees": [
+    "D20"
+   ],
+   "edits": [
+    {
+     "op": "write",
+     "path": "dose-m5/v1/dose-0/exec-0/records/pod-3.json",
+     "text": "{}\n"
+    },
+    {
+     "op": "write",
+     "path": "dose-m5/v1/dose-0/exec-0/execution.json",
+     "text": "{\n  \"execution\": 0,\n  \"plan_set_sha256\": \"3131313131313131313131313131313131313131313131313131313131313131\",\n  \"binary\": \"3232323232323232323232323232323232323232323232323232323232323232\",\n  \"ended\": \"interrupted\",\n  \"records\": [\n    {\n      \"pod_index\": 3,\n      \"sha256\": \"3333333333333333333333333333333333333333333333333333333333333333\",\n      \"status\": \"bogus\"\n    }\n  ]\n}\n"
+    }
+   ],
+   "args": {
+    "set": "dose-m5/v1/dose-0"
+   },
+   "expect": "refused",
+   "about": "a dose-m5 receipt whose record has no valid status: refused whole, never passed over (Neon B5 class A: Python swallowed it)"
+  },
+  {
+   "id": "H09",
+   "check": "d8_started",
+   "trees": [
+    "plan_halted"
+   ],
+   "edits": [
+    {
+     "op": "write",
+     "path": "test/v1/fx-aa-swap-d0/exec-0/execution.json",
+     "text": "{\n  \"execution\": 0,\n  \"plan_set_sha256\": \"5480cad11e935adafa65261742616614fa96c60876b90460d109271d5b1e68b9\",\n  \"binary\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n  \"platform\": \"test-platform-v1\",\n  \"ended\": \"complete\",\n  \"records\": null\n}\n"
+    }
+   ],
+   "args": {
+    "set": "test/v1/fx-aa-swap-d0"
+   },
+   "expect": {
+    "started": [
+     0
+    ]
+   },
+   "about": "a D8 receipt whose records are null counts none (Python raised a TypeError)"
+  },
+  {
+   "id": "H10",
+   "check": "d8_started",
+   "trees": [
+    "plan_halted"
+   ],
+   "edits": [
+    {
+     "op": "write",
+     "path": "test/v1/fx-aa-swap-d0/exec-0/execution.json",
+     "text": "{\n  \"execution\": 0,\n  \"plan_set_sha256\": \"5480cad11e935adafa65261742616614fa96c60876b90460d109271d5b1e68b9\",\n  \"binary\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n  \"platform\": \"test-platform-v1\",\n  \"ended\": \"complete\",\n  \"records\": [\n    {\n      \"pod_index\": -1,\n      \"sha256\": \"2290940e43e54d4deff45e5ecc8011851934310928ac616110c1a321db73af6b\",\n      \"status\": \"complete\"\n    }\n  ]\n}\n"
+    }
+   ],
+   "args": {
+    "set": "test/v1/fx-aa-swap-d0"
+   },
+   "expect": {
+    "started": [
+     0
+    ]
+   },
+   "about": "a D8 receipt's negative pod_index is no u64 and counts none (Python counted it)"
+  },
+  {
+   "id": "H11",
+   "check": "d8_started",
+   "trees": [
+    "plan_halted"
+   ],
+   "edits": [
+    {
+     "op": "write",
+     "path": "test/v1/fx-aa-swap-d0/exec-0/records/pod-\u0663.json",
+     "text": "{}\n"
+    }
+   ],
+   "args": {
+    "set": "test/v1/fx-aa-swap-d0"
+   },
+   "expect": {
+    "started": [
+     0
+    ]
+   },
+   "about": "a record named with a non-ASCII digit counts none (Python's \\d matched it)"
+  },
+  {
+   "id": "H12",
+   "check": "d8_started",
+   "trees": [
+    "plan_halted"
+   ],
+   "edits": [
+    {
+     "op": "remove",
+     "path": "test/v1/fx-aa-swap-d0/exec-0/execution.json"
+    },
+    {
+     "op": "mkdir",
+     "path": "test/v1/fx-aa-swap-d0/exec-0/execution.json"
+    }
+   ],
+   "args": {
+    "set": "test/v1/fx-aa-swap-d0"
+   },
+   "expect": "refused",
+   "about": "an execution.json that is a folder: refused, never passed over (Python swallowed it)"
   }
  ]
 }

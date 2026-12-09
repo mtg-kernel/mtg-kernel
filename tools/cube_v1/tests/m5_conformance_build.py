@@ -801,6 +801,42 @@ def b4_cases(trees: dict, cases: list) -> None:
                            "followed (Neon B4 advisory)"})
 
 
+# ---------------------------------------------------------------------------------------------
+# PR4 round B5 (Neon class A): d8_started on every receipt path: a dose-m5 receipt read strictly (whole or
+# refused), a D8 receipt read as serde_json's Value (records null, a negative pod_index), a non-ASCII digit in a
+# record name, and a receipt that is no regular file.
+
+def b5_cases(trees: dict, cases: list) -> None:
+    def started(cid: str, layers: list, edits: list, set_dir: str, expect: object, about: str) -> None:
+        cases.append({"id": cid, "check": "d8_started", "trees": layers, "edits": edits, "args": {"set": set_dir},
+                      "expect": expect, "about": about})
+
+    dose = "dose-m5/v1/dose-0"
+    receipt = {"execution": 0, "plan_set_sha256": hexd(0x31), "binary": hexd(0x32), "ended": "interrupted",
+               "records": [{"pod_index": 3, "sha256": hexd(0x33), "status": "complete"}]}
+    dose_files = [{"op": "write", "path": f"{dose}/exec-0/records/pod-3.json", "text": "{}\n"}]
+    started("H07", ["D20"], dose_files + [{"op": "write", "path": f"{dose}/exec-0/execution.json",
+                                          "text": pretty(receipt)}],
+            dose, {"started": [3]}, "a dose-m5 set's interrupted execution 0, its v3 receipt read strictly")
+    damaged = receipt | {"records": [receipt["records"][0] | {"status": "bogus"}]}
+    started("H08", ["D20"], dose_files + [{"op": "write", "path": f"{dose}/exec-0/execution.json",
+                                          "text": pretty(damaged)}],
+            dose, "refused", "a dose-m5 receipt whose record has no valid status: refused whole, never passed over "
+                             "(Neon B5 class A: Python swallowed it)")
+    plan = json.loads(trees["plan_halted"]["files"][f"{SET}/exec-0/execution.json"])
+    receipt_path = f"{SET}/exec-0/execution.json"
+    started("H09", ["plan_halted"], [{"op": "write", "path": receipt_path, "text": pretty(plan | {"records": None})}],
+            SET, {"started": [0]}, "a D8 receipt whose records are null counts none (Python raised a TypeError)")
+    negative = plan | {"records": [plan["records"][0] | {"pod_index": -1}]}
+    started("H10", ["plan_halted"], [{"op": "write", "path": receipt_path, "text": pretty(negative)}],
+            SET, {"started": [0]}, "a D8 receipt's negative pod_index is no u64 and counts none (Python counted it)")
+    started("H11", ["plan_halted"],
+            [{"op": "write", "path": f"{SET}/exec-0/records/pod-\u0663.json", "text": "{}\n"}],
+            SET, {"started": [0]}, "a record named with a non-ASCII digit counts none (Python's \\d matched it)")
+    started("H12", ["plan_halted"], [{"op": "remove", "path": receipt_path}, {"op": "mkdir", "path": receipt_path}],
+            SET, "refused", "an execution.json that is a folder: refused, never passed over (Python swallowed it)")
+
+
 def expected_panel_draft(doc: dict, case: dict) -> object:
     """The panel entry's digest, from the Python assembler (read_plans.py); the Rust one must equal it."""
     import tempfile
@@ -829,6 +865,7 @@ def main(argv: list[str]) -> int:
     unreferenced_q8_cases(trees, cases)
     prep_slot_cases(trees, cases)
     b4_cases(trees, cases)
+    b5_cases(trees, cases)
     ids = [case["id"] for case in cases]
     assert len(ids) == len(set(ids)), ids
     # Every file text over 2 KiB is stored once, by its digest; a tree names it as {"blob": digest}.

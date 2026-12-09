@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import stat
 from pathlib import Path
@@ -674,6 +675,79 @@ def _exec_receipt_present(exec_dir: Path) -> bool:
     return _exec_slot_present(exec_dir) and _present(Path(exec_dir) / "execution.json")
 
 
+class _MinusSigned:
+    """A JSON integer written with a minus sign, -0 included: never a u64, as both Rust readers read one (the
+    JsonParser's I64, serde_json's negative integer or -0.0)."""
+
+    __slots__ = ()
+
+
+_MINUS_SIGNED = _MinusSigned()
+
+
+def _json_int(text: str) -> Any:
+    return _MINUS_SIGNED if text.startswith("-") else int(text)
+
+
+def _json_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"number out of range: {text}")
+    return value
+
+
+def _refuse_lone_surrogates(value: Any) -> None:
+    if isinstance(value, str):
+        if any(0xD800 <= ord(c) <= 0xDFFF for c in value):
+            raise ValueError("a lone surrogate in a string")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _refuse_lone_surrogates(key)
+            _refuse_lone_surrogates(item)
+    elif isinstance(value, list):
+        for item in value:
+            _refuse_lone_surrogates(item)
+
+
+def _json_value(raw: bytes, *, later_duplicate_wins: bool) -> Any:
+    """PR4 round B5: JSON as the Rust readers read it: UTF-8 (a byte-order mark is no whitespace), no NaN or
+    infinity, no number beyond the f64 range, no lone surrogate, and a minus-signed integer never a u64. A
+    duplicate member name is refused (the Rust JsonParser) or the later one wins (serde_json's Value). Any
+    failure is a ValueError."""
+    hook = dict if later_duplicate_wins else read_plans._unique_members
+    doc = json.loads(raw.decode("utf-8"), object_pairs_hook=hook, parse_constant=read_plans._refuse_constant,
+                     parse_float=_json_float, parse_int=_json_int)
+    _refuse_lone_surrogates(doc)
+    return doc
+
+
+def _is_u64(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= pod_record.U64
+
+
+def _plan_receipt_strict(raw: bytes, what: str) -> dict[str, Any]:
+    """PR4 round B5: the Rust parse_and_validate_plan_execution_receipt_json's twin: a receipt read whole and
+    strictly, a v3 one (no platform) or an older one with its platform, every key in its frozen order and every
+    field of its type; anything else is refused."""
+    try:
+        doc = _json_value(raw, later_duplicate_wins=False)
+    except ValueError as exc:
+        raise SetError(f"{what}: {exc}") from exc
+    v3 = not (isinstance(doc, dict) and "platform" in doc)
+    rec = pod_record._object(doc, what, M5_PLAN_RECEIPT_KEYS if v3 else PLAN_RECEIPT_KEYS)
+    if (not _is_u64(rec["execution"]) or not read_plans._is_sha(rec["plan_set_sha256"])
+            or not read_plans._is_sha(rec["binary"]) or not (v3 or isinstance(rec["platform"], str))
+            or rec["ended"] not in ("complete", "watchdog_stop", "interrupted")
+            or not isinstance(rec["records"], list)):
+        raise SetError(f"{what}: a field is not of its type")
+    for index, item in enumerate(rec["records"]):
+        entry = pod_record._object(item, f"{what}.records[{index}]", RECEIPT_RECORD_KEYS)
+        if (not _is_u64(entry["pod_index"]) or not read_plans._is_sha(entry["sha256"])
+                or entry["status"] not in ("complete", "stopped")):
+            raise SetError(f"{what}.records[{index}]: a field is not of its type")
+    return rec
+
+
 def _attempted_by_name(set_dir: Path) -> list[int]:
     """PR4 round B2 (Neon advisory 2): the executions attempted, by name alone: every entry of set_dir named
     exec-<e> or .supervisor-exec-<e>, dotfiles included, whatever its type and with no link followed, <e> a
@@ -1272,26 +1346,42 @@ def d8_started_units(set_dir: Path, man: dict[str, Any]) -> set[int]:
                     started.add(u)
         return started
 
+    # The Rust m5_namespace: a dose-m5 receipt is published atomically, so it is read strictly, whole or refused.
+    m5 = man["namespace"] in read_plans.M5_RESTART_NAMESPACES
     for e, exec_dir in _exec_dirs_and_indices(set_dir, man):
         # PR4 round B4 (Neon class A 2): every slot by its own metadata, a dangling link included (refused,
         # as the Rust d8_started_units refuses it), before its receipt or any folder under it.
         if _exec_receipt_present(exec_dir):
-            try:
-                rec_doc = _load(exec_dir / "execution.json")
-            except SetError:
-                rec_doc = None
-            if isinstance(rec_doc, dict):
-                for item in rec_doc.get("records", []):
-                    if isinstance(item, dict) and type(item.get("pod_index")) is int:
-                        pid = item["pod_index"]
+            # PR4 round B5 (Neon class A): read outside any try, so a receipt that is no regular file is refused
+            # as the Rust read_regular refuses it.
+            raw = _read_regular(exec_dir / "execution.json")
+            if m5:
+                for item in _plan_receipt_strict(raw, f"exec-{e}/execution.json")["records"]:
+                    started.add(item["pod_index"] // 2 if is_aa else item["pod_index"])
+            else:
+                # A D8 receipt may be partial after host loss: only its visible u64 pod ids count, read as the
+                # Rust serde_json::from_slice::<Value> reads them (a receipt it cannot parse counts none).
+                try:
+                    doc = _json_value(raw, later_duplicate_wins=True)
+                except ValueError:
+                    doc = None
+                records = doc.get("records") if isinstance(doc, dict) else None
+                for item in records if isinstance(records, list) else ():
+                    pid = item.get("pod_index") if isinstance(item, dict) else None
+                    if _is_u64(pid):
                         started.add(pid // 2 if is_aa else pid)
-        # The Rust d8_started_units' folders, each through _names_if_present as through read_dir_if_present:
-        # exec_dir is now absent or a directory by its own metadata.
-        for folder, pat in ((exec_dir / "records", r"pod-(\d+)\.json"), (exec_dir / "timing", r"pod-(\d+)\.jsonl"),
-                            (set_dir / f".supervisor-exec-{e}", r"pod-(\d+)\.journal\.jsonl")):
+        # The Rust d8_started_units' folders: records/ and timing/ through _names_if_present (exec_dir is now
+        # absent or a directory by its own metadata), and the supervisor journal folder by its own metadata
+        # first (PR4 round B5); a name counts when its digits are ASCII and within u64, as decimal_index reads.
+        supervisor = set_dir / f".supervisor-exec-{e}"
+        for folder, pat in ((exec_dir / "records", r"pod-([0-9]+)\.json"),
+                            (exec_dir / "timing", r"pod-([0-9]+)\.jsonl"),
+                            (supervisor, r"pod-([0-9]+)\.journal\.jsonl")):
+            if folder == supervisor and not _exec_slot_present(supervisor):
+                continue
             for name in _names_if_present(folder):
                 m = re.fullmatch(pat, name)
-                if m:
+                if m and int(m.group(1)) <= pod_record.U64:
                     pid = int(m.group(1))
                     started.add(pid // 2 if is_aa else pid)
     return started

@@ -16,6 +16,20 @@
 //! `File` or `OpenOptions` fails the scan unless it is allowed for its file
 //! and function, with its count and a reason. The Python twin is
 //! `tools/cube_v1/tests/test_input_reads.py`.
+//!
+//! PR4 round B5 (Neon's review of fcc5278b9, class B): a raw identifier
+//! (`fs::r#read`) is read by its name; a qualified `<File>::open`,
+//! `.metadata()`, `Path::metadata`, `Path::read_dir` and `fs::copy` are raw
+//! reads too; a rename of `File`, `OpenOptions`, `fs` or a read function is
+//! one in any `use`; a precise-capturing `use<..>` bound is no `use`
+//! declaration; an inner `#![cfg(test)]` makes a file test code only at its
+//! top (inside an inline module, the rest of that module); and a file stays
+//! scanned when any declaration chain outside `#[cfg(test)]` reaches it.
+//! Limits, by construction: a path pasted by `macro_rules!` (`$m::$f`), a
+//! file brought in by `include!`, and a read helper outside the area are not
+//! seen (the report lists them); std's `OpenOptions` has no `Default`
+//! (`derive(Clone, Debug)` in 1.94.1), so `OpenOptions::new()` and
+//! `File::options()` are its only builders.
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,8 +39,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Tok {
-    /// An identifier or keyword (a raw identifier keeps its `r#`).
+    /// An identifier or keyword.
     Ident(String),
+    /// A raw identifier (`r#name`), by its name: never a keyword.
+    RawIdent(String),
     /// A string literal's text, escapes as written.
     Str(String),
     /// A char, byte or number literal.
@@ -135,7 +151,7 @@ pub(super) fn lex(text: &str) -> Vec<Token> {
                     j += 1;
                 }
                 out.push(Token {
-                    tok: Tok::Ident(chars[i..j].iter().collect()),
+                    tok: Tok::RawIdent(chars[i + 2..j].iter().collect()),
                     line: start,
                 });
                 i = j;
@@ -274,11 +290,25 @@ pub(super) struct FileScan {
     pub(super) test_file: bool,
 }
 
+/// A keyword or plain identifier `name` (a raw identifier is never a keyword).
 fn ident(tok: &Tok, name: &str) -> bool {
     matches!(tok, Tok::Ident(text) if text == name)
 }
 
-const FS_READS: &[&str] = &["read", "read_to_string", "read_dir", "metadata"];
+/// The name of an identifier, raw or not.
+fn name_of(tok: &Tok) -> Option<&str> {
+    match tok {
+        Tok::Ident(text) | Tok::RawIdent(text) => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+/// An identifier named `name`, raw or not.
+fn named(tok: &Tok, name: &str) -> bool {
+    name_of(tok) == Some(name)
+}
+
+const FS_READS: &[&str] = &["read", "read_to_string", "read_dir", "metadata", "copy"];
 
 /// Splits the tokens of a predicate list at its top-level commas.
 fn top_level_args(tokens: &[Tok]) -> Vec<&[Tok]> {
@@ -421,7 +451,10 @@ pub(super) fn scan_source(text: &str) -> FileScan {
         let line = tokens[k].line;
         let n1 = tokens.get(k + 1).map(|t| &t.tok);
         let n2 = tokens.get(k + 2).map(|t| &t.tok);
-        // `#![..]`: an inner attribute; `#![cfg(test)]` makes the file test code.
+        let n3 = tokens.get(k + 3).map(|t| &t.tok);
+        // `#![..]`: an inner attribute. `#![cfg(test)]` at the top of a file
+        // makes the file test code; inside a block (an inline module), only
+        // the rest of that block (PR4 round B5).
         if *tok == Tok::Punct('#') && n1 == Some(&Tok::Punct('!')) && n2 == Some(&Tok::Punct('[')) {
             let end = attribute_end(&tokens, k + 2);
             let attribute: Vec<Tok> = tokens[k + 3..end - 1]
@@ -429,9 +462,25 @@ pub(super) fn scan_source(text: &str) -> FileScan {
                 .map(|t| t.tok.clone())
                 .collect();
             if test_only_attribute(&attribute) {
-                scan.test_file = true;
-                scan.hits.clear();
-                return scan;
+                if depth == 0 {
+                    scan.test_file = true;
+                    scan.hits.clear();
+                    return scan;
+                }
+                let mut j = end;
+                let mut open = 0usize;
+                while j < tokens.len() {
+                    match tokens[j].tok {
+                        Tok::Punct('{') => open += 1,
+                        Tok::Punct('}') if open == 0 => break,
+                        Tok::Punct('}') => open -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                // The block's own `}` is read as usual.
+                k = j;
+                continue;
             }
             k = end;
             continue;
@@ -496,73 +545,96 @@ pub(super) fn scan_source(text: &str) -> FileScan {
                 call,
             })
         };
+        // A `use` declaration (not a precise-capturing `use<..>` bound),
+        // through its `;`, or up to a `{` that opens a block rather than a
+        // use group (PR4 round B5).
+        if ident(tok, "use") && n1 != Some(&Tok::Punct('<')) {
+            let mut j = k + 1;
+            let mut statement = Vec::new();
+            while j < tokens.len() && tokens[j].tok != Tok::Punct(';') {
+                if tokens[j].tok == Tok::Punct('{') && tokens[j - 1].tok != Tok::PathSep {
+                    break;
+                }
+                statement.push(tokens[j].tok.clone());
+                j += 1;
+            }
+            let fs_at = statement.iter().position(|t| named(t, "fs"));
+            if let Some(at) = fs_at {
+                if statement[at + 1..].iter().any(|t| {
+                    name_of(t).is_some_and(|name| FS_READS.contains(&name)) || *t == Tok::Punct('*')
+                }) {
+                    hit("use std::fs::<read>".to_owned());
+                }
+            }
+            // A rename: anything, in a `use` naming fs; or fs, File,
+            // OpenOptions or a read function anywhere.
+            if statement.windows(3).any(|w| {
+                ident(&w[1], "as")
+                    && !ident(&w[2], "_")
+                    && (fs_at.is_some()
+                        || name_of(&w[0]).is_some_and(|name| {
+                            matches!(name, "fs" | "File" | "OpenOptions")
+                                || FS_READS.contains(&name)
+                        }))
+            }) {
+                hit("use std::fs .. as".to_owned());
+            }
+            path_attr = None;
+            k = if tokens.get(j).is_some_and(|t| t.tok == Tok::Punct(';')) {
+                j + 1
+            } else {
+                j
+            };
+            continue;
+        }
+        if ident(tok, "type") {
+            // A type alias, through its `;`.
+            let mut j = k + 1;
+            let mut aliases_a_handle = false;
+            while j < tokens.len() && tokens[j].tok != Tok::Punct(';') {
+                aliases_a_handle |=
+                    named(&tokens[j].tok, "File") || named(&tokens[j].tok, "OpenOptions");
+                j += 1;
+            }
+            if aliases_a_handle {
+                hit("type alias of File or OpenOptions".to_owned());
+            }
+            k = j + 1;
+            continue;
+        }
+        // The raw reads. A qualified path (`<File>::open`) reads as `File::open`.
+        let (sep, target) = if n1 == Some(&Tok::Punct('>')) {
+            (n2, n3)
+        } else {
+            (n1, n2)
+        };
+        let target = target.and_then(name_of);
+        if named(tok, "fs") && n1 == Some(&Tok::PathSep) {
+            if let Some(name) = n2.and_then(name_of).filter(|name| FS_READS.contains(name)) {
+                hit(format!("fs::{name}"));
+            }
+        } else if named(tok, "File") && sep == Some(&Tok::PathSep) {
+            if let Some(name) = target.filter(|name| matches!(*name, "open" | "options")) {
+                hit(format!("File::{name}"));
+            }
+        } else if named(tok, "OpenOptions") && sep == Some(&Tok::PathSep) {
+            hit("OpenOptions::".to_owned());
+        } else if (named(tok, "Path") || named(tok, "PathBuf")) && sep == Some(&Tok::PathSep) {
+            if let Some(name) = target.filter(|name| matches!(*name, "metadata" | "read_dir")) {
+                hit(format!("{}::{name}", name_of(tok).unwrap_or_default()));
+            }
+        } else if *tok == Tok::Punct('.') && n1.and_then(name_of) == Some("read_dir") {
+            hit(".read_dir".to_owned());
+        } else if *tok == Tok::Punct('.')
+            && n1.and_then(name_of) == Some("metadata")
+            && n2 == Some(&Tok::Punct('('))
+        {
+            hit(".metadata()".to_owned());
+        }
         match tok {
-            Tok::Ident(word) if word == "use" => {
-                // A `use` statement, through its `;`.
-                let mut j = k + 1;
-                let mut statement = Vec::new();
-                while j < tokens.len() && tokens[j].tok != Tok::Punct(';') {
-                    statement.push(tokens[j].tok.clone());
-                    j += 1;
-                }
-                if let Some(at) = statement.iter().position(|t| ident(t, "fs")) {
-                    let after = &statement[at + 1..];
-                    if after.iter().any(|t| match t {
-                        Tok::Ident(name) => FS_READS.contains(&name.as_str()),
-                        Tok::Punct('*') => true,
-                        _ => false,
-                    }) {
-                        hit("use std::fs::<read>".to_owned());
-                    }
-                    if statement.windows(2).any(|pair| {
-                        ident(&pair[0], "as")
-                            && !matches!(&pair[1], Tok::Ident(name) if name == "_")
-                    }) {
-                        hit("use std::fs .. as".to_owned());
-                    }
-                }
-                path_attr = None;
-                k = j + 1;
-                continue;
-            }
-            Tok::Ident(word) if word == "type" => {
-                // A type alias, through its `;`.
-                let mut j = k + 1;
-                let mut aliases_a_handle = false;
-                while j < tokens.len() && tokens[j].tok != Tok::Punct(';') {
-                    aliases_a_handle |=
-                        ident(&tokens[j].tok, "File") || ident(&tokens[j].tok, "OpenOptions");
-                    j += 1;
-                }
-                if aliases_a_handle {
-                    hit("type alias of File or OpenOptions".to_owned());
-                }
-                k = j + 1;
-                continue;
-            }
-            Tok::Ident(word) if word == "fs" && n1 == Some(&Tok::PathSep) => {
-                if let Some(Tok::Ident(name)) = n2 {
-                    if FS_READS.contains(&name.as_str()) {
-                        hit(format!("fs::{name}"));
-                    }
-                }
-            }
-            Tok::Ident(word) if word == "File" && n1 == Some(&Tok::PathSep) => {
-                if let Some(Tok::Ident(name)) = n2 {
-                    if name == "open" || name == "options" {
-                        hit(format!("File::{name}"));
-                    }
-                }
-            }
-            Tok::Ident(word) if word == "OpenOptions" && n1 == Some(&Tok::PathSep) => {
-                hit("OpenOptions::".to_owned());
-            }
-            Tok::Punct('.') if n1.is_some_and(|t| ident(t, "read_dir")) => {
-                hit(".read_dir".to_owned());
-            }
             Tok::Ident(word) if word == "fn" => {
-                if let Some(Tok::Ident(name)) = n1 {
-                    pending = Some((name.clone(), nesting));
+                if let Some(name) = n1.and_then(name_of) {
+                    pending = Some((name.to_owned(), nesting));
                 }
             }
             Tok::Punct('(') | Tok::Punct('[') => nesting += 1,
@@ -669,47 +741,61 @@ fn module_file(crate_root: &Path, file: &Path, decl: &ModDecl) -> PathBuf {
     }
 }
 
-/// The area's test code: every file declared under `#[cfg(test)]`, every file
-/// such a file declares, and every `#![cfg(test)]` file. A declared file that
-/// does not exist fails the scan, so a wrong resolution cannot pass silently.
+/// The area's test code, by reachability from the crate roots (`src/lib.rs`
+/// and each example root): a file is production when a chain of declarations
+/// outside `#[cfg(test)]` reaches it through production files, and test code
+/// when only chains through a `#[cfg(test)]` declaration or a `#![cfg(test)]`
+/// file reach it (PR4 round B5: a file declared both ways stays scanned). A
+/// file nothing declares is scanned. Only declarations into the area are
+/// followed; one from an area file naming a file that does not exist fails
+/// the scan, so a wrong resolution cannot pass silently.
 pub(super) fn test_only_files(crate_root: &Path, files: &[PathBuf]) -> BTreeSet<PathBuf> {
-    // The crate root's declarations too, for a top-level cube module declared
-    // under #[cfg(test)] in src/lib.rs; lib.rs itself is not in the area.
-    let scans: BTreeMap<PathBuf, FileScan> = files
-        .iter()
-        .cloned()
-        .chain([crate_root.join("src").join("lib.rs")])
-        .map(|file| {
-            let scan = scan_source(&fs::read_to_string(&file).unwrap());
-            (file, scan)
-        })
+    let area: BTreeSet<&PathBuf> = files.iter().collect();
+    let lib = crate_root.join("src").join("lib.rs");
+    let examples = crate_root.join("examples");
+    let mut stack: Vec<(PathBuf, bool)> = std::iter::once(lib.clone())
+        .chain(
+            files
+                .iter()
+                .filter(|file| file.parent() == Some(examples.as_path()))
+                .cloned(),
+        )
+        .map(|root| (root, true))
         .collect();
-    let mut test_only: BTreeSet<PathBuf> = scans
-        .iter()
-        .filter(|(_, scan)| scan.test_file)
-        .map(|(file, _)| file.clone())
-        .collect();
-    loop {
-        let before = test_only.len();
-        for (file, scan) in &scans {
-            for decl in &scan.modules {
-                if decl.test_only || test_only.contains(file) {
-                    let declared = module_file(crate_root, file, decl);
-                    assert!(
-                        declared.exists(),
-                        "{} declares module {} at {}, which does not exist",
-                        file.display(),
-                        decl.name,
-                        declared.display()
-                    );
-                    test_only.insert(declared);
-                }
+    let mut scans: BTreeMap<PathBuf, FileScan> = BTreeMap::new();
+    let mut production = BTreeSet::new();
+    let mut reached = BTreeSet::new();
+    while let Some((file, chain_is_production)) = stack.pop() {
+        let newly_production = chain_is_production && production.insert(file.clone());
+        let newly_reached = reached.insert(file.clone());
+        if !newly_production && !newly_reached {
+            continue;
+        }
+        let scan = scans
+            .entry(file.clone())
+            .or_insert_with(|| scan_source(&fs::read_to_string(&file).unwrap()));
+        let file_is_production = production.contains(&file) && !scan.test_file;
+        for decl in &scan.modules {
+            let declared = module_file(crate_root, &file, decl);
+            if file != lib {
+                assert!(
+                    declared.exists(),
+                    "{} declares module {} at {}, which does not exist",
+                    file.display(),
+                    decl.name,
+                    declared.display()
+                );
+            }
+            if area.contains(&declared) {
+                stack.push((declared, file_is_production && !decl.test_only));
             }
         }
-        if test_only.len() == before {
-            return test_only;
-        }
     }
+    reached
+        .difference(&production)
+        .filter(|file| area.contains(file))
+        .cloned()
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -747,9 +833,11 @@ const ALLOWED: &[(&str, &str, &str, usize, &str)] = &[
         "read_dir_if_present",
         "fs::read_dir",
         1,
-        "the read plan's listing, names only (read_sets.py's _names_if_present): an absent folder lists none, \
-         anything but a folder or a link to one is refused; each file named is then read by read_regular, \
-         and each execution slot is checked by exec_slot_present before any probe through it",
+        "the read plan's listing, names only (read_sets.py's _names_if_present): an absent folder, a \
+         dangling link included, lists none; a folder or a link to one lists its names; anything else is \
+         refused, as listing it fails on every platform. A file named is read only through read_regular, \
+         and an execution slot, a supervisor journal folder and check_prep_retry's done/ are checked by \
+         exec_slot_present (their own metadata) before they are listed or probed",
     ),
     (
         "src/cube_draft_build_v1/card_index.rs",
@@ -774,6 +862,35 @@ const ALLOWED: &[(&str, &str, &str, usize, &str)] = &[
         1,
         "a worker heartbeat, opened read-only (non-blocking on Unix) only after symlink_metadata shows a \
          regular file; the handle is checked again and the read capped",
+    ),
+    // An opened handle's own metadata (File::metadata): no path is looked up.
+    (
+        "examples/cube_pod_runner/worker.rs",
+        "read_progress",
+        ".metadata()",
+        1,
+        "the opened heartbeat handle's own metadata (File::metadata), checked again after the open",
+    ),
+    (
+        "examples/cube_training_launcher_v1.rs",
+        "read_table_bytes",
+        ".metadata()",
+        1,
+        "the opened table handle's own metadata (File::metadata), for its size cap",
+    ),
+    (
+        "src/cube_draft_build_v1/card_index.rs",
+        "read_v1",
+        ".metadata()",
+        1,
+        "the opened table handle's own metadata (File::metadata), checked again after the open",
+    ),
+    (
+        "src/cube_training_resume_v1.rs",
+        "acquire",
+        ".metadata()",
+        1,
+        "runner.lock's opened handle's own metadata (File::metadata), to refuse a link (#1161)",
     ),
     // Outputs and locks: opened to write or to lock, their bytes never read.
     (
@@ -1012,6 +1129,25 @@ fn e(o: &mut fs::OpenOptions) { fs::read(p); }
 #[path = "elsewhere.rs"]
 mod gated;
 mod plain;
+fn f(p: &Path) -> impl Sized + use<'_> {
+    File::open(p)
+}
+fn g(p: &Path) {
+    fs::r#read(p);
+    <File>::open(p);
+    <fs::File>::options();
+    p.metadata();
+    let m = config.metadata.len();
+    Path::read_dir(p);
+    PathBuf::metadata(p);
+    fs::copy(p, q);
+}
+use File as Handle2;
+mod inner {
+    #![cfg(test)]
+    fn t() { fs::read(p); }
+}
+fn after_inner() { fs::read_to_string(p); }
 "####;
     let scan = scan_source(source);
     let hits: Vec<(usize, &str, &str)> = scan
@@ -1035,6 +1171,16 @@ mod plain;
             (26, "b", "fs::read_to_string"),
             (31, "d", "fs::read_dir"),
             (33, "e", "fs::read"),
+            (39, "f", "File::open"),
+            (42, "g", "fs::read"),
+            (43, "g", "File::open"),
+            (44, "g", "File::options"),
+            (45, "g", ".metadata()"),
+            (47, "g", "Path::read_dir"),
+            (48, "g", "PathBuf::metadata"),
+            (49, "g", "fs::copy"),
+            (51, "(module)", "use std::fs .. as"),
+            (56, "after_inner", "fs::read_to_string"),
         ]
     );
     // The inline `mod tests { .. }` is skipped as a test item, and declares no file.
@@ -1054,4 +1200,61 @@ mod plain;
         ]
     );
     assert!(scan_source("#![cfg(test)]\nfn f() { fs::read(p); }\n").test_file);
+}
+
+/// PR4 round B5 (class B): test files by reachability. A file declared both
+/// under `#[cfg(test)]` and outside it stays scanned; what only a test
+/// declaration or a test file declares is test code; a file nothing declares
+/// is scanned; an inner `#![cfg(test)]` of an inline module hides that module
+/// only.
+#[test]
+fn b4_test_files_are_found_by_reachability() {
+    let scratch = Scratch::new();
+    let root = &scratch.0;
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("src/lib.rs", "pub mod cube_a;\npub mod other;\n");
+    write(
+        "src/cube_a.rs",
+        "#[cfg(test)]\n#[path = \"cube_shared.rs\"]\nmod t;\n#[path = \"cube_shared.rs\"]\nmod p;\n\
+         #[cfg(test)]\nmod tests;\nmod inner {\n    #![cfg(test)]\n    fn x() { fs::read(q); }\n}\n\
+         fn live() { fs::read(q); }\n",
+    );
+    write("src/cube_shared.rs", "fn shared() {}\n");
+    write("src/cube_a/tests.rs", "mod deeper;\n");
+    write("src/cube_a/tests/deeper.rs", "fn deep() {}\n");
+    write("src/cube_orphan.rs", "fn orphan() {}\n");
+    write(
+        "examples/cube_pod_runner_v1.rs",
+        "#[cfg(test)]\n#[path = \"cube_pod_runner/t.rs\"]\nmod t;\n",
+    );
+    write("examples/cube_pod_runner/t.rs", "fn t() {}\n");
+    let files = area_files(root);
+    let test_only: BTreeSet<String> = test_only_files(root, &files)
+        .iter()
+        .map(|file| relative(root, file))
+        .collect();
+    assert_eq!(
+        test_only,
+        BTreeSet::from(
+            [
+                "examples/cube_pod_runner/t.rs",
+                "src/cube_a/tests.rs",
+                "src/cube_a/tests/deeper.rs"
+            ]
+            .map(str::to_owned)
+        )
+    );
+    let hits = scan_source(&fs::read_to_string(root.join("src/cube_a.rs")).unwrap()).hits;
+    assert_eq!(
+        hits,
+        vec![Hit {
+            line: 12,
+            function: "live".to_owned(),
+            call: "fs::read".to_owned()
+        }]
+    );
 }

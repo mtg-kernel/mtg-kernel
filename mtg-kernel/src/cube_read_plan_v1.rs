@@ -4502,14 +4502,21 @@ fn d8_started_units(
                 }
             }
         }
-        for (folder, suffix) in [
-            (directory.join("records"), ".json"),
-            (directory.join("timing"), ".jsonl"),
+        // PR4 round B5: records/ and timing/ under a slot now absent or a
+        // directory by its own metadata; the supervisor journal folder by its
+        // own metadata first, as a slot (read_sets.py's d8_started_units).
+        for (folder, suffix, own_slot) in [
+            (directory.join("records"), ".json", false),
+            (directory.join("timing"), ".jsonl", false),
             (
                 set_dir.join(format!(".supervisor-exec-{execution}")),
                 ".journal.jsonl",
+                true,
             ),
         ] {
+            if own_slot && !exec_slot_present(&folder)? {
+                continue;
+            }
             for entry in read_dir_if_present(&folder)? {
                 let name = entry.file_name();
                 if let Some(pod) = name
@@ -5028,17 +5035,28 @@ fn check_prep_retry(previous: &Path, claim_ended: bool) -> Result<(), PodRunnerE
     if claim_ended {
         return Ok(());
     }
-    let elapsed =
-        |path: &Path| -> Option<Duration> { path.metadata().ok()?.modified().ok()?.elapsed().ok() };
+    // PR4 round B5 (Neon class B): every age by its own metadata, no link
+    // followed.
+    let elapsed = |path: &Path| -> Option<Duration> {
+        fs::symlink_metadata(path)
+            .ok()?
+            .modified()
+            .ok()?
+            .elapsed()
+            .ok()
+    };
     let done = previous.join("done");
     let mut idle = elapsed(&previous.join("started.json")).or_else(|| elapsed(previous));
-    // PR4 round B4: done/'s names through read_dir_if_present (an absent
-    // done/ lists none); each marker's age is read from its metadata only.
-    for item in read_dir_if_present(&done)? {
-        let path = item.path();
-        if path.extension().is_some_and(|ext| ext == "json") {
-            let age = elapsed(&path).unwrap_or_default();
-            idle = Some(idle.map_or(age, |prior| prior.min(age)));
+    // PR4 round B5: done/ by its own metadata first (exec_slot_present: an
+    // absent done/ holds no marker, anything but a directory is refused),
+    // then its names; each marker's age is read from its metadata only.
+    if exec_slot_present(&done)? {
+        for item in read_dir_if_present(&done)? {
+            let path = item.path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                let age = elapsed(&path).unwrap_or_default();
+                idle = Some(idle.map_or(age, |prior| prior.min(age)));
+            }
         }
     }
     if idle.is_none_or(|age| age < PREP_STALL) {

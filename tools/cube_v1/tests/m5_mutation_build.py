@@ -302,14 +302,17 @@ def signature(role: str, data: bytes, node: Node) -> str:
 
 
 class Seen:
-    """What earlier cases already mutated: files by path and bytes, documents by structure."""
+    """What earlier cases of the same check already mutated: files by path and bytes, documents by structure.
+    PR4 round B5 (Neon class A): keyed by the check, so a file or structure an earlier check already mutated is
+    mutated again under every other check that reads it (the d8_started cases got none before)."""
 
     def __init__(self) -> None:
-        self.files: set[tuple[str, str]] = set()
-        self.documents: set[str] = set()
+        self.files: set[tuple[str, str, str]] = set()
+        self.documents: set[tuple[str, str]] = set()
+        self.check = ""
 
     def new_document(self, role: str, data: bytes, node: Node) -> bool:
-        key = signature(role, data, node)
+        key = (self.check, signature(role, data, node))
         if key in self.documents:
             return False
         self.documents.add(key)
@@ -431,10 +434,11 @@ def generate(doc: dict) -> list[dict]:
         # the conformance suite itself runs it where it can.
         if any(edit["op"] == "symlink" for edit in case["edits"]):
             continue
+        seen.check = case["check"]
         for path, data in sorted(case_files(doc, case).items()):
-            if (path, sha(data)) in seen.files:
+            if (case["check"], path, sha(data)) in seen.files:
                 continue
-            seen.files.add((path, sha(data)))
+            seen.files.add((case["check"], path, sha(data)))
             for cls, label, op in file_ops(path, data, seen):
                 entry = {"case": case["id"], "path": path, "class": cls, "label": label, **op}
                 if op["op"] in ("splice", "swap", "crlf", "utf16"):
