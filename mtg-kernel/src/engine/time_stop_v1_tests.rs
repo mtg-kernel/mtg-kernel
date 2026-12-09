@@ -1544,13 +1544,15 @@ fn step_bound_an_earlier_halt_keeps_precedence_over_a_crossing_in_a_metered_fram
         let mut world = state.clone();
         world.engine.event_history.take_step_budget_v1();
         world.engine.halted = Some(earlier);
-        let decision = with_bound_v1(0, || {
+        // (the crossing is read under the bound it crossed)
+        let (decision, crossed) = with_bound_v1(0, || {
             let mut world = enter_driver_world_v1(&mut world);
-            crate::engine::advance_without_linked_aura_v1(&mut world)
+            let decision = crate::engine::advance_without_linked_aura_v1(&mut world);
+            (decision, crate::step_bound_v1::work_exceeded_v1(&world))
         });
+        assert!(crossed, "the advance's own checks crossed");
         assert_eq!(decision, kept);
         assert_eq!(world.engine.halted, Some(earlier));
-        assert!(crate::step_bound_v1::work_exceeded_v1(&world));
 
         // A restored halted world, answered: the reissue's first validation
         // crosses.
@@ -1559,14 +1561,13 @@ fn step_bound_an_earlier_halt_keeps_precedence_over_a_crossing_in_a_metered_fram
         let mut halted = live.clone();
         halted.engine.halted = Some(earlier);
         let mut restored = restore(&halted);
-        let answered = with_bound_v1(0, || step(&mut restored, action.clone()));
-        assert_eq!(
-            answered,
-            Ok(()),
-            "the reissue crossed and the interval ended"
-        );
+        let (answered, crossed) = with_bound_v1(0, || {
+            let answered = step(&mut restored, action.clone());
+            (answered, crate::step_bound_v1::work_exceeded_v1(&restored))
+        });
+        assert!(crossed, "the reissue crossed");
+        assert_eq!(answered, Ok(()), "the crossed reissue ends the interval");
         assert_eq!(restored.engine.halted, Some(earlier));
-        assert!(crate::step_bound_v1::work_exceeded_v1(&restored));
     }
 }
 
