@@ -179,7 +179,7 @@ impl Admitted {
 
     /// The admitted manifest's entries and sidecar directory, for the one
     /// resolver of the authorized host (round B2).
-    pub(super) fn pinned(&self) -> Pinned<'_> {
+    pub(super) fn pinned(&self) -> ManifestView<'_> {
         (&self.manifest_dir, &self.entries)
     }
 }
@@ -814,7 +814,7 @@ pub(super) fn read_host_sidecar_in(manifest_dir: &Path, seq: u64) -> ResultBox<O
 
 /// The pinned manifest's entries and the directory of their host sidecars:
 /// what [`resolve_authorized_host`] reads.
-pub(super) type Pinned<'a> = (&'a Path, &'a [Value]);
+pub(super) type ManifestView<'a> = (&'a Path, &'a [Value]);
 
 /// The admitted input a resolution failure names (round B2).
 const SIDECARS: &str = "the pinned manifest's resume host sidecars";
@@ -830,7 +830,7 @@ const SIDECARS: &str = "the pinned manifest's resume host sidecars";
 /// resume entry of the lineage needs its valid sidecar: one without is refused,
 /// never skipped, so an earlier host is never authorized past it.
 pub(super) fn resolve_authorized_host(
-    (manifest_dir, entries): Pinned<'_>,
+    (manifest_dir, entries): ManifestView<'_>,
     lineage: u64,
     committed: Option<String>,
 ) -> ResultBox<Option<String>> {
@@ -954,7 +954,7 @@ fn observe_binding(
     root: &Path,
     lineage: u64,
     machine: &str,
-    pinned: Option<Pinned<'_>>,
+    pinned: Option<ManifestView<'_>>,
 ) -> Binding {
     let committed = match recorded_prepare_host(root, lineage) {
         Ok(None) => return Binding::Absent,
@@ -1212,7 +1212,7 @@ pub(super) fn settle_with_replacement(
     requested: &str,
     machine: &str,
     b1_prepare: bool,
-    pinned: Pinned<'_>,
+    pinned: ManifestView<'_>,
 ) -> ResultBox<Settled> {
     let run = m5_run_id(M5Phase::B1, lineage);
     let unreadable = |binding: Binding| {
@@ -1782,7 +1782,7 @@ fn take_lineage_lock(
     args: &Args,
     lineage: u64,
     machine: &str,
-    pinned: Option<Pinned<'_>>,
+    pinned: Option<ManifestView<'_>>,
 ) -> ResultBox<fs::File> {
     match lock_preparation(&args.root, lineage) {
         Ok(lock) => Ok(lock),
@@ -1918,7 +1918,7 @@ pub(super) fn classify(
 pub(super) fn classify_with(
     args: &Args,
     machine: Option<&str>,
-    pinned: Option<Pinned<'_>>,
+    pinned: Option<ManifestView<'_>>,
     error: Box<dyn std::error::Error>,
 ) -> Box<dyn std::error::Error> {
     if error.is::<InterruptedPreparation>() || error.is::<UnsafeHostName>() {
