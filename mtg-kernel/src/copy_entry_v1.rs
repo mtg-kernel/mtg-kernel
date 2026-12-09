@@ -1850,6 +1850,7 @@ fn event_uses_stack_item(
             trigger, copies, ..
         } => *trigger == stack_item || copies.contains(&stack_item),
         event::CommittedEvent::StormTriggerPlacedV1 { trigger, .. } => *trigger == stack_item,
+        event::CommittedEvent::StormCopyTargetsFinalizedV1 { copy } => *copy == stack_item,
         event::CommittedEvent::MiracleDrawSuspendedV1 { stack_item_id, .. }
         | event::CommittedEvent::MiracleDrawResumedV1 { stack_item_id, .. }
         | event::CommittedEvent::ResolutionDiscardWaitsV1 { stack_item_id, .. }

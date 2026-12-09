@@ -6505,9 +6505,10 @@ const STORM_RECORD_INVALID: &str = "Storm record names no matching cast, trigger
 
 /// A Storm trigger's placement record (`StormTriggerPlacedV1`, round 3). A
 /// placed trigger (`placed`, its stack identity) that has a placement record
-/// was placed for `binding`'s cast. A trigger with none, not yet placed (a
-/// pending, deferred or prospective trigger) or placed before the records,
-/// claims a cast no other trigger was placed for.
+/// was placed for `binding`'s cast, and the record's entitled count is the
+/// binding's authenticated count (round 4). A trigger with none, not yet
+/// placed (a pending, deferred or prospective trigger) or placed before the
+/// records, claims a cast no other trigger was placed for.
 fn validate_storm_placement_v1(
     state: &GameState,
     placed: Option<StackItemId>,
@@ -6520,38 +6521,62 @@ fn validate_storm_placement_v1(
         .event_history
         .of_kinds_v2(&[EventKindV1::StormTriggerPlacedV1])
     {
-        if let CommittedEvent::StormTriggerPlacedV1 { trigger, cast } = event {
+        if let CommittedEvent::StormTriggerPlacedV1 {
+            trigger,
+            cast,
+            entitled,
+        } = event
+        {
             if Some(*trigger) == placed {
-                own = Some(*cast);
+                own = Some((*cast, *entitled));
             }
             cast_taken |= *cast == binding.spell_cast_event_index;
         }
     }
     match own {
-        Some(cast) if cast != binding.spell_cast_event_index => Err(STORM_TRIGGER_BINDING_MISMATCH),
-        Some(_) => Ok(()),
+        Some((cast, entitled)) => {
+            // The recorded entitlement is the count of a binding that
+            // authenticates; one that does not is refused by its own receipt
+            // checks, with their reason.
+            if cast != binding.spell_cast_event_index
+                || storm_copy_count_from_binding(state, binding)
+                    .is_ok_and(|count| count != entitled)
+            {
+                return Err(STORM_TRIGGER_BINDING_MISMATCH);
+            }
+            Ok(())
+        }
         None if cast_taken => Err(STORM_TRIGGER_BINDING_MISMATCH),
         None => Ok(()),
     }
 }
 
 /// Every Storm record in the history, whether or not its trigger is still
-/// live (round 3). A placement record names an issued, nonzero trigger and
-/// an earlier `SpellCast` marker with its receipt; no two name one trigger or
-/// one cast, and none follows its cast's batch. A batch record names an
-/// earlier cast marker with its receipt, and the trigger placed for that
-/// cast when one was recorded; no two name one cast or one trigger. Its
-/// copies are, in order, the copy creation records written right before it,
-/// each a copy of that cast's spell in one stack incarnation, the receipt's
-/// when the receipt names the spell. Only what the history keeps is read:
-/// a completed batch needs no live copy or trigger, and an infoset export's
-/// templates (tombstones) name nothing to compare. A refusal names the spell
-/// of the record's cast marker, or no object when the marker is not a cast.
+/// live (rounds 3 and 4). Each record is checked against other records, never
+/// against a value it supplies itself:
+/// - A placement record names an issued, nonzero trigger and an earlier
+///   `SpellCast` marker with its receipt; no two name one trigger or one
+///   cast, and none follows its cast's batch.
+/// - A batch record names an earlier cast marker with its receipt and the
+///   trigger placed for that cast. Its copies are the whole run of copy
+///   creation records written right before it, in its own transaction: as
+///   many as the placement record entitles, in creation order, each a copy
+///   of that cast's spell in one stack incarnation (the receipt's when the
+///   receipt names the spell). No two batches name one cast, one trigger or
+///   one copy.
+/// - A copy's target finalization record follows its batch and names that
+///   batch's next copy not yet finalized: in batch order, once each.
+///
+/// Only what the history keeps is read: a completed batch needs no live copy
+/// or trigger, and an infoset export's templates (tombstones) name nothing
+/// to compare. A refusal names the spell of the record's cast marker, or no
+/// object when there is none.
 fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'static str)> {
     let history = &state.engine.event_history;
     let kinds = [
         EventKindV1::StormTriggerPlacedV1,
         EventKindV1::StormCopiesCreatedV1,
+        EventKindV1::StormCopyTargetsFinalizedV1,
     ];
     if !history.has_any(&kinds) {
         return Ok(());
@@ -6570,18 +6595,26 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
             storm_cast_receipt(state, marker).ok_or((*spell, STORM_CAST_RECEIPT_REQUIRED))?;
         Ok((*spell, *receipt))
     };
-    let mut placed: std::collections::BTreeMap<u32, StackItemId> = Default::default();
+    // Per cast: the trigger placed for it and the copies it entitles.
+    let mut placed: std::collections::BTreeMap<u32, (StackItemId, u16)> = Default::default();
     let mut placed_triggers = std::collections::BTreeSet::new();
-    let mut batch_casts = std::collections::BTreeSet::new();
+    // Per cast: its spell, its batch's copies and how many are finalized.
+    let mut batches: std::collections::BTreeMap<u32, (ObjectId, &[StackItemId], usize)> =
+        Default::default();
     let mut batch_triggers = std::collections::BTreeSet::new();
+    let mut batch_of_copy: std::collections::BTreeMap<StackItemId, u32> = Default::default();
     for (at, event) in history.of_kinds_v2(&kinds) {
         match event {
-            CommittedEvent::StormTriggerPlacedV1 { trigger, cast } => {
+            CommittedEvent::StormTriggerPlacedV1 {
+                trigger,
+                cast,
+                entitled,
+            } => {
                 let (spell, _) = cast_before(*cast, at)?;
                 if *trigger == StackItemId::default()
                     || trigger.0 > state.engine.next_stack_item_id
-                    || batch_casts.contains(cast)
-                    || placed.insert(*cast, *trigger).is_some()
+                    || batches.contains_key(cast)
+                    || placed.insert(*cast, (*trigger, *entitled)).is_some()
                     || !placed_triggers.insert(*trigger)
                 {
                     return Err((spell, STORM_RECORD_INVALID));
@@ -6594,14 +6627,40 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
             } => {
                 let (spell, receipt) = cast_before(*cast, at)?;
                 let invalid = (spell, STORM_RECORD_INVALID);
-                if placed.get(cast).is_some_and(|placed| placed != trigger)
-                    || (placed_triggers.contains(trigger) && placed.get(cast) != Some(trigger))
-                    || !batch_casts.insert(*cast)
-                    || !batch_triggers.insert(*trigger)
-                {
+                // The trigger placed for this cast made the batch, and the
+                // placement says how many copies it holds (round 4): never
+                // the batch record's own length. A trigger placed before the
+                // records (a save from before #1165, restored while its
+                // trigger waited) has no placement, and is named by no other
+                // cast's placement; its batch is the whole run of creation
+                // records right before the record, however many.
+                let entitled = match placed.get(cast) {
+                    Some(&(placed_trigger, entitled)) if placed_trigger == *trigger => {
+                        Some(usize::from(entitled))
+                    }
+                    None if !placed_triggers.contains(trigger) => None,
+                    _ => return Err(invalid),
+                };
+                if batches.contains_key(cast) || !batch_triggers.insert(*trigger) {
                     return Err(invalid);
                 }
-                let first = at.checked_sub(copies.len()).ok_or(invalid)?;
+                let is_creation = |index: usize| {
+                    matches!(
+                        history.get(index),
+                        Some(CommittedEvent::SpellCopyCreatedV1 { .. })
+                    )
+                };
+                let run = (0..at)
+                    .rev()
+                    .take_while(|&index| is_creation(index))
+                    .count();
+                // The whole run of creation records in the batch's
+                // transaction: exactly `entitled` of them when placed, and
+                // the saved list is that run.
+                if entitled.is_some_and(|entitled| entitled != run) || copies.len() != run {
+                    return Err(invalid);
+                }
+                let first = at - run;
                 let mut generation =
                     (receipt.spell == spell).then_some(receipt.stack_zone_change_count);
                 for (offset, copy) in copies.iter().enumerate() {
@@ -6613,7 +6672,10 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
                     else {
                         return Err(invalid);
                     };
-                    if stack_item_id != copy || origin.parent_was_copy {
+                    if stack_item_id != copy
+                        || origin.parent_was_copy
+                        || batch_of_copy.insert(*copy, *cast).is_some()
+                    {
                         return Err(invalid);
                     }
                     // An infoset export names an unlinkable history reference
@@ -6635,6 +6697,20 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
                         return Err(invalid);
                     }
                 }
+                batches.insert(*cast, (spell, copies.as_slice(), 0));
+            }
+            CommittedEvent::StormCopyTargetsFinalizedV1 { copy } => {
+                // The batch's next copy not yet finalized (round 4).
+                let Some((spell, copies, finalized)) = batch_of_copy
+                    .get(copy)
+                    .and_then(|cast| batches.get_mut(cast))
+                else {
+                    return Err((ObjectId(0), STORM_RECORD_INVALID));
+                };
+                if copies.get(*finalized) != Some(copy) {
+                    return Err((*spell, STORM_RECORD_INVALID));
+                }
+                *finalized += 1;
             }
             _ => {}
         }
@@ -6740,15 +6816,22 @@ fn validate_storm_batch_v1(
             },
             _ => None,
         });
-    // The copies still waiting for new targets are exactly the batch's
-    // unanswered suffix, in creation order (round 3): none skipped or
-    // repeated.
-    if waiting.is_some_and(|waiting| {
-        copies
-            .len()
-            .checked_sub(waiting.len())
-            .is_none_or(|start| copies[start..] != waiting[..])
-    }) {
+    // The copies still waiting for new targets are the batch's copies whose
+    // targets are not yet finalized, in creation order (round 4): the copy
+    // offered is `copies[k]`, where k counts the batch's finalization
+    // records, answered or kept automatically, never the prompt's own
+    // queue. Those records name the batch's copies in order, once each
+    // (`validate_storm_records_v1`).
+    let finalized = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::StormCopyTargetsFinalizedV1])
+        .filter(|(_, event)| {
+            matches!(event, CommittedEvent::StormCopyTargetsFinalizedV1 { copy }
+                if distinct.contains(copy))
+        })
+        .count();
+    if waiting.is_some_and(|waiting| copies.get(finalized..) != Some(waiting.as_slice())) {
         return Err(STORM_TRIGGER_BINDING_MISMATCH);
     }
     if state.stack.iter().any(|row| {
@@ -7011,13 +7094,20 @@ fn storm_copy_count_from_binding(
             return Err("Storm binding disagrees with the exact later cast history".to_string());
         }
     }
+    storm_entitled_v1(binding).map_err(str::to_string)
+}
+
+/// The copies a Storm binding entitles its trigger to: the spells cast this
+/// turn before the Storm spell, frozen at its cast (702.40a). The binding's
+/// authentication is [`storm_copy_count_from_binding`]'s.
+fn storm_entitled_v1(binding: StormCopyBindingV1) -> Result<u16, &'static str> {
     if binding.casts_after_source[binding.source_contract.controller.index()] == 0 {
-        return Err("Storm binding does not include its own cast".to_string());
+        return Err("Storm binding does not include its own cast");
     }
     binding.casts_after_source[0]
         .checked_add(binding.casts_after_source[1])
         .and_then(|casts| casts.checked_sub(1))
-        .ok_or_else(|| "Storm frozen copy count overflowed or omitted its cast".to_string())
+        .ok_or("Storm frozen copy count overflowed or omitted its cast")
 }
 
 pub(crate) fn materialize_storm_copy_binding(
@@ -27340,25 +27430,29 @@ fn push_trigger_onto_stack_in_scope(
     // the player who would have received it (including an off-turn caster).
     // Clear the pass streak without bumping `priority_round`: this is not
     // a new step, resolution or declare-attackers/blockers boundary.
-    // A Storm trigger records the cast it was placed for (round 3): the
-    // binding a restored game shows must be the one it was placed with.
-    // Written after every publication hook, which may read the history's
-    // tail, and without a step charge.
-    let placed_cast = state
+    // A Storm trigger records the cast it was placed for (round 3) and the
+    // number of copies that cast entitles it to (round 4): the binding a
+    // restored game shows must be the one it was placed with, and its batch
+    // must hold that many copies. Written after every publication hook,
+    // which may read the history's tail, and without a step charge.
+    let placed = state
         .stack
         .iter()
         .find(|row| row.v4.stack_item_id == stack_item_id)
         .and_then(|row| match &row.inline_effect {
-            Some(EffectOp::CreateStormCopies { binding }) => Some(binding.spell_cast_event_index),
+            Some(EffectOp::CreateStormCopies { binding }) => Some(*binding),
             _ => None,
         });
-    if let Some(cast) = placed_cast {
+    if let Some(binding) = placed {
         state
             .engine
             .event_history
             .push_uncharged_v1(CommittedEvent::StormTriggerPlacedV1 {
                 trigger: stack_item_id,
-                cast,
+                cast: binding.spell_cast_event_index,
+                // A binding that counts no cast of its own is refused when
+                // the trigger is checked; the record then holds 0.
+                entitled: storm_entitled_v1(binding).unwrap_or_default(),
             });
     }
     state.engine.priority_passes = [false, false];
@@ -50084,6 +50178,353 @@ mod tests {
         }
     }
 
+    /// Review of PR #1165 round 3, finding 1 (round 4). A batch's copies are
+    /// the whole run of creation records its transaction wrote, as many as
+    /// its trigger's placement entitles: never the saved list's own length.
+    /// With the second cast's three-copy batch completed, and while its
+    /// trigger resolves at the first retarget prompt, the batch record
+    /// losing its first copy or its last, emptied, or extended by another
+    /// identity is refused.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_batch_is_its_whole_creation_run_also_once_completed() {
+        type EditV1<'a> = &'a dyn Fn(&mut Vec<StackItemId>);
+        for fixture in brain_freeze_recasts_v1() {
+            let bounce = fixture.bounce;
+            let mut prompt = fixture.three_rows.clone();
+            drive_storm_v1(&mut prompt, bounce, &|state: &GameState| {
+                state.engine.pending_effect.is_some()
+            });
+            for (when, state) in [("completed", &fixture.one_row), ("resolving", &prompt)] {
+                assert!(
+                    validate_storm_cast_receipts_v1(&serde_round_trip(state)).is_ok(),
+                    "{bounce}, {when}"
+                );
+                let (at, _) = *storm_records_v1(state).last().unwrap();
+                let extra = StackItemId(state.engine.next_stack_item_id);
+                let cases: [(&str, EditV1); 4] = [
+                    ("the first copy removed", &|copies| {
+                        copies.remove(0);
+                    }),
+                    ("the last copy removed", &|copies| {
+                        copies.pop();
+                    }),
+                    ("the list emptied", &|copies| copies.clear()),
+                    ("the list extended", &|copies| copies.push(extra)),
+                ];
+                for (case, edit) in cases {
+                    let mut altered = state.clone();
+                    let CommittedEvent::StormCopiesCreatedV1 { copies, .. } =
+                        &mut altered.engine.event_history[at]
+                    else {
+                        unreachable!();
+                    };
+                    assert_eq!(copies.len(), 3, "{bounce}, {when}");
+                    edit(copies);
+                    let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(&altered))
+                        .expect_err(&format!("{bounce}, {when}: {case}"));
+                    assert!(
+                        refusal.contains(STORM_RECORD_INVALID)
+                            || refusal.contains(STORM_TRIGGER_BINDING_MISMATCH),
+                        "{bounce}, {when}, {case}: {refusal}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Review of PR #1165 round 3, finding 2 (round 4). The copy a retarget
+    /// prompt offers is the batch's first copy whose targets are not yet
+    /// finalized, counted from history, never from the prompt's own queue.
+    /// At each prompt of the second cast's three-copy batch (each answer
+    /// keeps the copy's target, as an automatic keep does), skipping ahead,
+    /// rewinding to a copy already finalized, or repeating one is refused,
+    /// also once the middle copy kept its target.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_retarget_prompt_offers_the_next_copy_not_yet_finalized() {
+        use crate::effect::{EffectTargetSelectionPurpose, PendingEffectChoice};
+        use crate::eternal_cards_v1::e3::E3ChoiceKindV1;
+
+        fn queue_v1(state: &mut GameState) -> (&mut StackItemId, &mut Vec<StackItemId>) {
+            let Some(PendingEffectChoice::SelectTargets {
+                purpose: EffectTargetSelectionPurpose::EternalV1 { choice },
+                ..
+            }) = state
+                .engine
+                .pending_effect
+                .as_mut()
+                .and_then(|pending| pending.choice.as_mut())
+            else {
+                panic!("a retarget prompt");
+            };
+            let E3ChoiceKindV1::RetargetCopyV1 { copy, rest } = &mut choice.kind else {
+                panic!("not a retarget prompt");
+            };
+            (copy, rest)
+        }
+        for fixture in brain_freeze_recasts_v1() {
+            let bounce = fixture.bounce;
+            let mut prompt = fixture.three_rows.clone();
+            drive_storm_v1(&mut prompt, bounce, &|state: &GameState| {
+                state.engine.pending_effect.is_some()
+            });
+            let (_, record) = storm_records_v1(&prompt).pop().unwrap();
+            let CommittedEvent::StormCopiesCreatedV1 { copies, .. } = record else {
+                unreachable!();
+            };
+            let [a, b, c] = copies[..] else {
+                panic!("{bounce}: three copies");
+            };
+            // The prompts for the first, second and third copy.
+            let mut prompts = vec![prompt];
+            for _ in 0..2 {
+                let mut next = prompts.last().unwrap().clone();
+                issue_and_step_for_test(&mut next, Action::FinishEffectSelection).unwrap();
+                assert!(
+                    matches!(
+                        advance_until_decision(&mut next),
+                        Decision::ChooseEffectTargets { .. }
+                    ),
+                    "{bounce}: the next retarget prompt"
+                );
+                prompts.push(next);
+            }
+            let cases = [
+                (0, "the first copy skipped", b, vec![c]),
+                (0, "the second copy offered twice", b, vec![b, c]),
+                (1, "rewound to the first copy", a, vec![b, c]),
+                (1, "the second copy skipped", c, vec![]),
+                (1, "the second copy repeated", b, vec![b]),
+                (2, "rewound to the kept middle copy", b, vec![c]),
+                (2, "rewound to the first copy", a, vec![b, c]),
+                (2, "the last copy repeated", c, vec![c]),
+            ];
+            for (k, case, copy, rest) in cases {
+                let mut state = prompts[k].clone();
+                assert!(
+                    validate_storm_cast_receipts_v1(&serde_round_trip(&state)).is_ok(),
+                    "{bounce}, prompt {k}"
+                );
+                let (current, queued) = queue_v1(&mut state);
+                assert_eq!(
+                    (*current, queued.clone()),
+                    (copies[k], copies[k + 1..].to_vec()),
+                    "{bounce}, prompt {k}"
+                );
+                *current = copy;
+                *queued = rest;
+                let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(&state))
+                    .expect_err(&format!("{bounce}, prompt {k}: {case}"));
+                assert!(
+                    refusal.contains(STORM_TRIGGER_BINDING_MISMATCH),
+                    "{bounce}, prompt {k}, {case}: {refusal}"
+                );
+            }
+        }
+    }
+
+    /// Round 4 (review of PR #1165 round 3): the records the two findings'
+    /// checks read. Each Storm trigger's placement record holds the copies
+    /// its cast entitles it to, and each copy of a targeted batch has one
+    /// target finalization record, after its batch record and in batch
+    /// order, kept copies included. Both are written identically live,
+    /// restored and after every B21 renumbering (seeds 1 to 3 and a full
+    /// reversal of the stack identities). Refused: a waiting trigger's
+    /// entitlement changed, a completed batch's entitlement changed either
+    /// way, and a finalization record naming another identity, repeated or
+    /// out of order.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_entitlement_and_copy_finalizations_are_recorded_and_checked() {
+        use crate::flat_policy_v6::tests::action_coverage::{relabeled_state_v1, renumbering_v1};
+
+        let finalized = |state: &GameState| -> Vec<(usize, StackItemId)> {
+            state
+                .engine
+                .event_history
+                .of_kinds_v2(&[EventKindV1::StormCopyTargetsFinalizedV1])
+                .map(|(at, event)| match event {
+                    CommittedEvent::StormCopyTargetsFinalizedV1 { copy } => (at, *copy),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let entitled = |state: &GameState| -> Vec<(StackItemId, u16)> {
+            storm_placements_v1(state)
+                .into_iter()
+                .map(|(_, event)| match event {
+                    CommittedEvent::StormTriggerPlacedV1 {
+                        trigger, entitled, ..
+                    } => (trigger, entitled),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let until_second_batch_done =
+            |state: &GameState| state.stack.len() == 1 && state.engine.pending_effect.is_none();
+        for fixture in brain_freeze_recasts_v1() {
+            let bounce = fixture.bounce;
+            let (first, _) = storm_trigger_row_v1(&fixture.three_rows, 0);
+            let (second, _) = storm_trigger_row_v1(&fixture.three_rows, 2);
+            // The first cast follows Lotus Petal; the second follows Lotus
+            // Petal, the first cast and the bounce.
+            assert_eq!(
+                entitled(&fixture.three_rows),
+                [(first.v4.stack_item_id, 1), (second.v4.stack_item_id, 3)],
+                "{bounce}"
+            );
+            let (batch_at, batch) = storm_records_v1(&fixture.one_row).pop().unwrap();
+            let CommittedEvent::StormCopiesCreatedV1 { copies, .. } = batch else {
+                unreachable!();
+            };
+            let done = finalized(&fixture.one_row);
+            assert_eq!(
+                done.iter().map(|(_, copy)| *copy).collect::<Vec<_>>(),
+                copies,
+                "{bounce}: each copy finalized once, in order"
+            );
+            assert!(done.iter().all(|(at, _)| *at > batch_at), "{bounce}");
+
+            // Live and restored play write the same records in the same
+            // places; the first trigger's copy is finalized last.
+            let mut ends = Vec::new();
+            for mut branch in [fixture.one_row.clone(), serde_round_trip(&fixture.one_row)] {
+                drive_storm_v1(&mut branch, bounce, &|state: &GameState| {
+                    state.stack.is_empty() && state.engine.pending_effect.is_none()
+                });
+                ends.push((
+                    storm_placements_v1(&branch),
+                    storm_records_v1(&branch),
+                    finalized(&branch),
+                ));
+            }
+            assert_eq!(ends[0], ends[1], "{bounce}: live and restored");
+            assert_eq!(ends[0].2.len(), 4, "{bounce}");
+
+            // From the first retarget prompt, play in every B21 renumbering
+            // writes the live game's records, renumbered.
+            let mut prompt = fixture.three_rows.clone();
+            drive_storm_v1(&mut prompt, bounce, &|state: &GameState| {
+                state.engine.pending_effect.is_some()
+            });
+            let mut live = prompt.clone();
+            drive_storm_v1(&mut live, bounce, &until_second_batch_done);
+            let live_records = (entitled(&live), finalized(&live));
+            let ids: Vec<u64> = renumbering_v1(&prompt, 1).1.into_keys().collect();
+            let reversal: std::collections::BTreeMap<u64, u64> =
+                ids.iter().copied().zip(ids.iter().rev().copied()).collect();
+            for (seed, full) in [(1, false), (2, false), (3, false), (1, true)] {
+                let label = format!("{bounce}, seed {seed}, full reversal {full}");
+                let (objects, mut stack_items) = renumbering_v1(&prompt, seed);
+                if full {
+                    stack_items = reversal.clone();
+                }
+                let renumber =
+                    |id: StackItemId| StackItemId(stack_items.get(&id.0).copied().unwrap_or(id.0));
+                let mut world = relabeled_state_v1(&prompt, &objects, &stack_items);
+                validate_storm_cast_receipts_v1(&world)
+                    .unwrap_or_else(|error| panic!("{label}: {error}"));
+                drive_storm_v1(&mut world, bounce, &until_second_batch_done);
+                assert_eq!(
+                    (entitled(&world), finalized(&world)),
+                    (
+                        live_records
+                            .0
+                            .iter()
+                            .map(|(trigger, count)| (renumber(*trigger), *count))
+                            .collect::<Vec<_>>(),
+                        live_records
+                            .1
+                            .iter()
+                            .map(|(at, copy)| (*at, renumber(*copy)))
+                            .collect::<Vec<_>>()
+                    ),
+                    "{label}"
+                );
+            }
+
+            let refused = |altered: &GameState, case: &str, reason: &str| {
+                let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(altered))
+                    .expect_err(&format!("{bounce}: {case}"));
+                assert!(refusal.contains(reason), "{bounce}, {case}: {refusal}");
+            };
+            let set_entitled = |state: &GameState, index: usize, count: u16| {
+                let mut altered = state.clone();
+                let (at, _) = storm_placements_v1(&altered)[index].clone();
+                let CommittedEvent::StormTriggerPlacedV1 { entitled, .. } =
+                    &mut altered.engine.event_history[at]
+                else {
+                    unreachable!();
+                };
+                *entitled = count;
+                altered
+            };
+            refused(
+                &set_entitled(&fixture.three_rows, 1, 4),
+                "a waiting trigger entitled to 4",
+                STORM_TRIGGER_BINDING_MISMATCH,
+            );
+            for count in [2, 4] {
+                refused(
+                    &set_entitled(&fixture.one_row, 1, count),
+                    &format!("a completed batch of 3 entitled to {count}"),
+                    STORM_RECORD_INVALID,
+                );
+            }
+            let mut renamed = fixture.one_row.clone();
+            let CommittedEvent::StormCopyTargetsFinalizedV1 { copy } =
+                &mut renamed.engine.event_history[done[0].0]
+            else {
+                unreachable!();
+            };
+            *copy = first.v4.stack_item_id;
+            refused(
+                &renamed,
+                "a finalization naming a trigger",
+                STORM_RECORD_INVALID,
+            );
+            let mut repeated = fixture.one_row.clone();
+            repeated
+                .engine
+                .event_history
+                .push(CommittedEvent::StormCopyTargetsFinalizedV1 { copy: copies[0] })
+                .unwrap();
+            refused(&repeated, "a copy finalized twice", STORM_RECORD_INVALID);
+            let mut reordered = fixture.one_row.clone();
+            for (at, copy) in [(done[0].0, copies[1]), (done[1].0, copies[0])] {
+                reordered.engine.event_history[at] =
+                    CommittedEvent::StormCopyTargetsFinalizedV1 { copy };
+            }
+            refused(
+                &reordered,
+                "finalizations out of batch order",
+                STORM_RECORD_INVALID,
+            );
+
+            // A trigger placed before the records (a save from before #1165,
+            // restored while it waited) has no placement record: its
+            // completed batch is the whole run of creation records before it.
+            let mut legacy = fixture.one_row.clone();
+            let (placed_at, _) = storm_placements_v1(&legacy)[1].clone();
+            legacy.engine.event_history.remove(placed_at);
+            validate_storm_cast_receipts_v1(&serde_round_trip(&legacy))
+                .unwrap_or_else(|error| panic!("{bounce}: a placement-less batch: {error}"));
+            let (at, _) = *storm_records_v1(&legacy).last().unwrap();
+            let CommittedEvent::StormCopiesCreatedV1 { copies: listed, .. } =
+                &mut legacy.engine.event_history[at]
+            else {
+                unreachable!();
+            };
+            listed.remove(0);
+            refused(
+                &legacy,
+                "a placement-less batch losing its first copy",
+                STORM_RECORD_INVALID,
+            );
+        }
+    }
+
     /// Review of PR #1165 round 2, advisory made a fix: the Storm records are
     /// bookkeeping and charge no step, so the step accounting of a Storm
     /// batch is main's: one charge per copy's creation record, none for the
@@ -50146,6 +50587,7 @@ mod tests {
                 CommittedEvent::PublishedCastIdentityV1 { .. }
                     | CommittedEvent::StormTriggerPlacedV1 { .. }
                     | CommittedEvent::StormCopiesCreatedV1 { .. }
+                    | CommittedEvent::StormCopyTargetsFinalizedV1 { .. }
             )
         });
         let (cast_markers, legacy_casts): (Vec<_>, Vec<_>) = state
@@ -52741,7 +53183,11 @@ mod tests {
     /// stack order or place a copy's damage after it ceased.
     #[test]
     fn cast_receipt_restore_checks_sibling_copy_departures() {
-        const STORM_RECORDS: [&str; 2] = ["StormTriggerPlacedV1", "StormCopiesCreatedV1"];
+        const STORM_RECORDS: [&str; 3] = [
+            "StormTriggerPlacedV1",
+            "StormCopiesCreatedV1",
+            "StormCopyTargetsFinalizedV1",
+        ];
         let mut cases = vec![(bolt_with_two_ceased_sibling_copies(), false)];
         // FDN builds alone cannot place Weather the Storm's trigger, as the
         // merge base's Storm tests there show.

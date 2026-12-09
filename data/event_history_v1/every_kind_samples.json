@@ -346,5 +346,6 @@
 {"SpellCopyCreatedV1":{"copy":84,"stack_item_id":4,"origin":{"parent":83,"parent_card_def":415,"parent_owner":0,"parent_controller":0,"parent_stack_zone_change_count":1,"parent_was_copy":false}}},
 {"SpellCopyCeasedV1":{"copy":84,"stack_item_id":4}},
 {"StormCopiesCreatedV1":{"trigger":3,"cast":7,"copies":[4,5]}},
-{"StormTriggerPlacedV1":{"trigger":3,"cast":7}}
+{"StormTriggerPlacedV1":{"trigger":3,"cast":7,"entitled":2}},
+{"StormCopyTargetsFinalizedV1":{"copy":4}}
 ]

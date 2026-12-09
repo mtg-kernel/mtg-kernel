@@ -34,9 +34,10 @@ The three appended samples for `DrakeJournalV1`, `DrakeHistoryRefV1` and
 They exercise kind indexing and value serialization, not valid gameplay or
 custody. The original 234 samples retain their order and payloads.
 
-`StormCopiesCreatedV1` and `StormTriggerPlacedV1` (appended last, in that
-order) are also hand-built from their declared fields: trigger 3, cast marker
-7 and, for the batch, copies 4 and 5.
+`StormCopiesCreatedV1`, `StormTriggerPlacedV1` and `StormCopyTargetsFinalizedV1`
+(appended last, in that order) are also hand-built from their declared
+fields: trigger 3, cast marker 7, 2 copies entitled, for the batch copies 4
+and 5, and copy 4 finalized.
 
 ## Adding a kind
 

@@ -391,11 +391,12 @@ pub enum EventKindV1 {
     SpellCopyCeasedV1,
     StormCopiesCreatedV1,
     StormTriggerPlacedV1,
+    StormCopyTargetsFinalizedV1,
 }
 
 /// Number of `CommittedEvent` variants (and of `EventKindV1` values).
-pub const EVENT_KIND_COUNT_V1: usize = 348;
-const _: () = assert!(EventKindV1::StormTriggerPlacedV1 as usize + 1 == EVENT_KIND_COUNT_V1);
+pub const EVENT_KIND_COUNT_V1: usize = 349;
+const _: () = assert!(EventKindV1::StormCopyTargetsFinalizedV1 as usize + 1 == EVENT_KIND_COUNT_V1);
 
 impl CommittedEvent {
     /// This event's kind (its variant).
@@ -857,6 +858,7 @@ impl CommittedEvent {
             Self::SpellCopyCeasedV1 { .. } => EventKindV1::SpellCopyCeasedV1,
             Self::StormCopiesCreatedV1 { .. } => EventKindV1::StormCopiesCreatedV1,
             Self::StormTriggerPlacedV1 { .. } => EventKindV1::StormTriggerPlacedV1,
+            Self::StormCopyTargetsFinalizedV1 { .. } => EventKindV1::StormCopyTargetsFinalizedV1,
         }
     }
 }

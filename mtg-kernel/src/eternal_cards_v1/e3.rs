@@ -844,7 +844,7 @@ fn try_finish_selection(
                 .first()
                 .copied()
                 .filter(|target| current.first() != Some(target));
-            crate::engine::finish_spell_copy_targets(state, *copy, target)?;
+            finalize_storm_copy_targets(state, *copy, target)?;
             stage_copy_retargets(state, continuation, rest.clone(), choice.path.clone())
         }
         E3ChoiceKindV1::DoomsdayV1 => {
@@ -3127,6 +3127,23 @@ pub(crate) fn storm_copies(
     stage_copy_retargets(state, continuation, copies, path)
 }
 
+/// Finalizes a Storm copy's targets, chosen anew or kept, and records it
+/// (`StormCopyTargetsFinalizedV1`, round 4): restore counts these records to
+/// tell which copy the next retarget prompt offers. An answered copy and one
+/// kept automatically write the same record. Bookkeeping: no step charge.
+fn finalize_storm_copy_targets(
+    state: &mut GameState,
+    copy: StackItemId,
+    target: Option<Target>,
+) -> Result<(), String> {
+    crate::engine::finish_spell_copy_targets(state, copy, target)?;
+    state
+        .engine
+        .event_history
+        .push_uncharged_v1(crate::event::CommittedEvent::StormCopyTargetsFinalizedV1 { copy });
+    Ok(())
+}
+
 /// Offers the next Storm copy a new target. Copies without another legal
 /// target keep theirs.
 fn stage_copy_retargets(
@@ -3139,7 +3156,7 @@ fn stage_copy_retargets(
         let copy = copies.remove(0);
         let candidates = crate::engine::spell_copy_retarget_candidates(state, copy);
         if candidates.is_empty() {
-            crate::engine::finish_spell_copy_targets(state, copy, None)?;
+            finalize_storm_copy_targets(state, copy, None)?;
             continue;
         }
         let bindings = candidates

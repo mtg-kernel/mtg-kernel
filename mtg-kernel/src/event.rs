@@ -2403,14 +2403,26 @@ pub enum CommittedEvent {
         cast: u32,
         copies: Vec<StackItemId>,
     },
-    /// A Storm trigger was put on the stack (702.40a): its stack identity and
-    /// the `SpellCast` marker of the cast it is bound to. Written once, when
-    /// the trigger is placed, so restore can tell which trigger each cast's
-    /// Storm trigger is, whatever its number after a rebuild (#1151, review
-    /// of PR #1165 round 2). Bookkeeping: appended without a step charge.
+    /// A Storm trigger was put on the stack (702.40a): its stack identity,
+    /// the `SpellCast` marker of the cast it is bound to, and the number of
+    /// copies that cast entitles it to. Written once, when the trigger is
+    /// placed, so restore can tell which trigger each cast's Storm trigger
+    /// is, whatever its number after a rebuild, and how many copies its
+    /// batch must hold (#1151, review of PR #1165 rounds 2 and 3).
+    /// Bookkeeping: appended without a step charge.
     StormTriggerPlacedV1 {
         trigger: StackItemId,
         cast: u32,
+        entitled: u16,
+    },
+    /// A Storm copy's targets were finalized: chosen anew, kept by its
+    /// controller, or kept because it had no other legal target. Written
+    /// once per copy of a targeted Storm spell's batch, in the batch's
+    /// order, so restore can tell which copy a retarget prompt must offer
+    /// next (#1151, review of PR #1165 round 3). Bookkeeping: appended
+    /// without a step charge.
+    StormCopyTargetsFinalizedV1 {
+        copy: StackItemId,
     },
 }
 

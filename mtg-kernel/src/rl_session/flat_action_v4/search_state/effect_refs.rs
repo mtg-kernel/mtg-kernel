@@ -2244,7 +2244,8 @@ fn conflicts_in_scope(
             | SpellResolutionOptionalCostOfferedV1 { .. }
             // Stack identities and a history index only.
             | StormCopiesCreatedV1 { .. }
-            | StormTriggerPlacedV1 { .. } => false,
+            | StormTriggerPlacedV1 { .. }
+            | StormCopyTargetsFinalizedV1 { .. } => false,
             SpellCopyCreatedV1 { copy, .. } | SpellCopyCeasedV1 { copy, .. } => s.raw(*copy),
             ThousandYearStormV1 { journal } => match journal {
                 crate::effect::thousand_year_storm_v1::JournalV1::Cast { spell, observers, .. } => s.storm_snapshot(spell) || observers.iter().any(|source| s.a(source)),
