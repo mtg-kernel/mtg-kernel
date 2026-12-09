@@ -1364,11 +1364,12 @@ fn m5_run_ids_reserve_k2_and_never_name_a_k1_restart() {
         .is_err());
     }
 
-    // k2 is admitted only as K2, which waits for Gate 5.
+    // k2 is admitted only as K2, which starts at its lineage's completed K1
+    // (PR5: refused as such first, before any pause for Gate 5).
     let root = Scratch::new();
     let (_, spec) = m5_fixture(&root.0);
     let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k2"), &spec).unwrap_err();
-    assert!(error.to_string().contains("Gate 5"), "{error}");
+    assert!(error.to_string().contains("not a completed K1"), "{error}");
     assert!(!root.0.join("k2").exists());
 }
 
@@ -3549,8 +3550,8 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
     // later never clearing a host record.
     use m5::Binding::{Absent, OtherHost, ThisHost, Unknown};
     use m5::Recovery::{
-        AuthorizedElsewhere, DropProof, Inspect, LeadClears, RecoverReceipt, ResolveStore,
-        RestoreInput, SignedResume, SupplyProof,
+        AuthorizedElsewhere, AwaitGate, DropProof, Inspect, LeadClears, RecoverReceipt,
+        ResolveStore, RestoreInput, SignedResume, SupplyProof,
     };
     let supply = |run: &str| {
         format!("have the lead supply the signed resume entry that matches {run}'s next untouched batch, then rerun; nothing is cleared")
@@ -3613,6 +3614,7 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
             SupplyProof,
             Inspect,
             RecoverReceipt,
+            AwaitGate,
         ] {
             for binding in [Absent, ThisHost, OtherHost("host-x".to_owned()), Unknown] {
                 let advice = match (&binding, kind) {
@@ -3624,6 +3626,10 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
                     (_, DropProof) => drop_proof(run),
                     (_, SupplyProof) => supply(run),
                     (_, Inspect) => inspect(run, &binding),
+                    // PR5 (rulings Q3): K2's pause clears nothing.
+                    (_, AwaitGate) => format!(
+                        "{run} starts once Gate 5's gate entry is in M5-MANIFEST.md; nothing is cleared"
+                    ),
                     (_, RecoverReceipt) => format!(
                         "{run} is prepared and its files are healthy; only writing the receipt failed: have the lead recover the receipt from the prepared files (run.json and checkpoint 0); nothing is cleared"
                     ),
@@ -3637,7 +3643,7 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
             }
         }
     }
-    assert_eq!(expected.len(), 180);
+    assert_eq!(expected.len(), 200);
     for (run, kind, binding, advice) in &expected {
         let row = format!("{run} {kind:?} {binding:?}");
         assert_eq!(
@@ -4602,3 +4608,7 @@ mod b3_tests;
 // PR4 round B4: one read path, enforced by a scan of the whole area by tokens.
 #[path = "b4_tests.rs"]
 mod b4_tests;
+
+// PR5 part A: Gate 5, K2's pause and pilot, and K2-phase reads under the gate.
+#[path = "pr5_tests.rs"]
+mod pr5_tests;

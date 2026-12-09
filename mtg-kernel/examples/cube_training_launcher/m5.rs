@@ -141,7 +141,26 @@ pub(super) struct M5Inputs {
     read_pool: Option<Pinned>,
     #[serde(default)]
     read_constants: Option<Pinned>,
+    /// PR5 (rulings Q2): the other pilots' inputs by manifest role
+    /// (`gate`), each its canonical `D9PilotConfig` and, for play, its certified
+    /// export. Inputs never admit a pilot: only its `m5_pilot` entry does, and
+    /// no binding hashes this file, so adding an entry here changes no run's
+    /// binding or resume check.
+    #[serde(default)]
+    pilots: BTreeMap<String, RoleInputs>,
 }
+
+/// PR5 (rulings Q2): one role's inputs in M5-INPUTS.json's `pilots` map.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RoleInputs {
+    config: Pinned,
+    #[serde(default)]
+    export: Option<Pinned>,
+}
+
+/// PR5: the roles the `pilots` map may name (P1 keeps its own fields).
+const INPUT_PILOT_ROLES: [&str; 1] = ["gate"];
 
 /// Ruling 1: one record binds the source commit, crate tree, profile, fence and
 /// each executable's digest by role.
@@ -374,6 +393,14 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
     if env::consts::ARCH != "x86_64" {
         return Err("M5 runs on x86-64 hosts (D11.2, LA5)".into());
     }
+    // PR5 (rulings Q2): the pilots map names only the declared roles.
+    if let Some(role) = inputs
+        .pilots
+        .keys()
+        .find(|role| !INPUT_PILOT_ROLES.contains(&role.as_str()))
+    {
+        return Err(format!("M5-INPUTS.json's pilots map names an unknown role {role:?}").into());
+    }
     // Refinement 4: every input whose digest reaches hashed bytes is scanned for
     // this machine's name on its one read, before anything is written.
     let machine = machine_host()?;
@@ -527,6 +554,15 @@ pub(super) fn admit_manifest_bytes(
             notes.insert(seq, bytes);
         }
     }
+    // PR5 (rulings Q1): Gate 5's gate entry is lead-signed (its K2 launch
+    // authorization); an entry whose signature does not hold is refused here,
+    // never read as Gate 5 absent.
+    for entry in entries
+        .iter()
+        .filter(|e| e["kind"] == "m5_pilot" && e["role"] == "gate")
+    {
+        check_lead_signature(entry, "signature_line", bound_note_of(&notes, entry)?)?;
+    }
     Ok((entries, notes))
 }
 
@@ -597,28 +633,89 @@ fn p1(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<(PilotPin, String, D9
     Ok((pin, digest, strict_json(&bytes)?))
 }
 
+/// PR5 (rulings Q1, Q2): a signed-off pilot's admitted pins, as `p1` gives
+/// P1's: the entry's seven-field pin, its config digest and the config itself.
+#[derive(Clone)]
+pub(super) struct RolePins {
+    pub(super) pin: PilotPin,
+    pub(super) config_sha256: String,
+    pub(super) config: D9PilotConfig,
+}
+
+/// Gate 5 (D11:86; rulings Q1, Q2): the gate's pins, when M5-MANIFEST.md has its
+/// signed entry (admission checked the signature); `None` when it has none.
+/// The manifest is the authority: an entry without its `pilots.gate.config`
+/// input, or with one that differs, is refused here, which only gate work
+/// reads.
+fn gate(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<Option<RolePins>> {
+    let Some(entry) = unique(&admitted.entries, "m5_pilot", |e| e["role"] == "gate")? else {
+        return Ok(None);
+    };
+    let pin: PilotPin = serde_json::from_value(entry["pin"].clone())?;
+    let file =
+        inputs.pilots.get("gate").map(|role| &role.config).ok_or(
+            "gate work needs the gate's D9PilotConfig (M5-INPUTS.json pilots.gate.config)",
+        )?;
+    let bytes = file.read()?;
+    refuse_host_bytes("the gate's D9PilotConfig", &bytes, &admitted.machine_host)?;
+    let digest = m5_pilot_config_sha256(&bytes, &pin)?;
+    if entry["config_sha256"] != digest.as_str() {
+        return Err("the gate's D9PilotConfig differs from its manifest entry".into());
+    }
+    Ok(Some(RolePins {
+        pin,
+        config_sha256: digest,
+        config: strict_json(&bytes)?,
+    }))
+}
+
 /// PR3: P1's certified export binding, when given. M2's loader must load
 /// exactly the certified pin from it under the certified config (ruling 2).
 /// Like P1's config, the pinned bytes are host-scanned before they are parsed,
 /// since the export's model paths are host-local (Astra on f8c8564d8). The
 /// export is an admitted input, so any failure is external (refinement 8).
-fn p1_export(
+pub(super) fn p1_export(
     inputs: &M5Inputs,
     admitted: &Admitted,
     config: D9PilotConfig,
 ) -> ResultBox<Option<D9Binding>> {
-    let Some(file) = &inputs.pilot_export else {
+    pilot_export(
+        inputs.pilot_export.as_ref(),
+        "P1's certified export",
+        admitted,
+        config,
+    )
+}
+
+/// PR5: the gate's certified export (`pilots.gate.export`), certified as P1's.
+pub(super) fn gate_export(
+    inputs: &M5Inputs,
+    admitted: &Admitted,
+    config: D9PilotConfig,
+) -> ResultBox<Option<D9Binding>> {
+    let file = inputs
+        .pilots
+        .get("gate")
+        .and_then(|role| role.export.as_ref());
+    pilot_export(file, "the gate's certified export", admitted, config)
+}
+
+fn pilot_export(
+    file: Option<&Pinned>,
+    what: &str,
+    admitted: &Admitted,
+    config: D9PilotConfig,
+) -> ResultBox<Option<D9Binding>> {
+    let Some(file) = file else {
         return Ok(None);
     };
     let certify = || -> ResultBox<D9Binding> {
         let bytes = file.read()?;
-        refuse_host_bytes("P1's certified export", &bytes, &admitted.machine_host)?;
+        refuse_host_bytes(what, &bytes, &admitted.machine_host)?;
         let export: D9ExportV1 = strict_json(&bytes)?;
         Ok(D9Binding::certify(config, export)?)
     };
-    certify()
-        .map(Some)
-        .map_err(|error| external("P1's certified export", error))
+    certify().map(Some).map_err(|error| external(what, error))
 }
 
 /// M5's checkpoint pilot is P1's certified export, played in supervised D9
@@ -627,7 +724,8 @@ fn p1_export(
 /// that provider refuses checkpoint pilots.
 pub(super) struct M5Pilots<'a> {
     pub(super) base: &'a dyn PilotProvider,
-    pub(super) p1: Option<D9Binding>,
+    /// The certified export the run plays: P1's, or the gate's in K2 (PR5).
+    pub(super) bound: Option<D9Binding>,
 }
 
 impl PilotProvider for M5Pilots<'_> {
@@ -640,7 +738,7 @@ impl PilotProvider for M5Pilots<'_> {
         pin: &PilotPin,
         config: &D9PilotConfig,
     ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError> {
-        let Some(binding) = &self.p1 else {
+        let Some(binding) = &self.bound else {
             return self.base.load_checkpoint(pin, config);
         };
         binding.check_load(pin, config)?;
@@ -928,6 +1026,9 @@ pub(super) enum Recovery {
     /// A completed preparation whose receipt could not be written: the files
     /// are healthy; the lead recovers the receipt; nothing is cleared.
     RecoverReceipt,
+    /// PR5 (rulings Q3): K2 without Gate 5 waits for the gate's signed entry;
+    /// nothing is cleared.
+    AwaitGate,
 }
 
 /// Refinement 8, 17:26Z: the lineage's binding as actually observed.
@@ -1012,6 +1113,9 @@ pub(super) fn recovery_advice(
         ),
         (Recovery::RecoverReceipt, _) => format!(
             "{requested} is prepared and its files are healthy; only writing the receipt failed: have the lead recover the receipt from the prepared files (run.json and checkpoint 0); nothing is cleared"
+        ),
+        (Recovery::AwaitGate, _) => format!(
+            "{requested} starts once Gate 5's gate entry is in M5-MANIFEST.md; nothing is cleared"
         ),
         (Recovery::SupplyProof, _) => format!(
             "have the lead supply the signed resume entry that matches {requested}'s next untouched batch, then rerun; nothing is cleared"
@@ -1484,6 +1588,10 @@ pub(super) struct SharedPins {
     /// Round 23 (audit #8): the census rates verified here, which the driver's
     /// open uses instead of reopening the census files.
     evidence: CensusEvidence,
+    /// PR5 (rulings Q2): Gate 5's pins, read here once but refused only for
+    /// gate work: `None` without a gate entry, its error kept for K2 and
+    /// K2-phase reads.
+    gate: Option<Result<RolePins, String>>,
 }
 
 impl SharedPins {
@@ -1493,13 +1601,29 @@ impl SharedPins {
             p1(inputs, admitted).map_err(|error| external("P1's D9PilotConfig", error))?;
         let (baseline, evidence) =
             census(inputs, admitted).map_err(|error| external("the census baseline", error))?;
+        let gate = gate(inputs, admitted)
+            .map_or_else(|error| Some(Err(error.to_string())), |pins| pins.map(Ok));
         Ok(Self {
             pin,
             pilot_config_sha256,
             pilot_config,
             baseline,
             evidence,
+            gate,
         })
+    }
+
+    /// Gate work's pins: the gate's, or a typed refusal naming why they are
+    /// unavailable (no Gate 5 entry, or its inputs).
+    pub(super) fn gate(&self) -> ResultBox<&RolePins> {
+        match &self.gate {
+            Some(Ok(pins)) => Ok(pins),
+            Some(Err(error)) => Err(external("the gate's D9PilotConfig", error.clone().into())),
+            None => Err(external(
+                "M5-MANIFEST.md",
+                "it has no signed m5_pilot gate entry (Gate 5)".into(),
+            )),
+        }
     }
 }
 
@@ -1562,7 +1686,7 @@ fn config_with(
     open_intent: OpenIntent,
     shared: &SharedPins,
 ) -> ResultBox<RunConfig> {
-    let (_, lineage) = m5_run_phase(run).ok_or("invalid M5 run id")?;
+    let (phase, lineage) = m5_run_phase(run).ok_or("invalid M5 run id")?;
     // Refinement 4, before anything is written and before any receipt.
     let authorized = authorized_host(&args.root, admitted, lineage)?;
     refuse_host_text(
@@ -1584,23 +1708,36 @@ fn config_with(
     {
         return Err("initial_checkpoint differs from the lineage's restart entry".into());
     }
+    // PR5 (D11.5 item 3; rulings Q4): K2 plays the gate from update 0, so its
+    // run.json names the gate as its initial pilot and binds the gate's config
+    // digest beside the lineage's P1 digest.
+    let (initial_pin, gate_config_sha256, pilot_config) = if phase == M5Phase::K2 {
+        let gate = shared.gate()?;
+        (
+            gate.pin.clone(),
+            Some(gate.config_sha256.clone()),
+            gate.config.clone(),
+        )
+    } else {
+        (shared.pin.clone(), None, shared.pilot_config.clone())
+    };
     let binding = M5RunBinding {
         build_record_sha256: inputs.build_record.sha256.clone(),
         pilot_config_sha256: shared.pilot_config_sha256.clone(),
-        gate_config_sha256: None,
+        gate_config_sha256,
         sizing,
         lineage,
     };
     let mut cfg = RunConfig::m5_admitted(
         args.root.join(run),
         run,
-        shared.pin.clone(),
+        initial_pin,
         binding,
         shared.baseline.clone(),
     )?;
     // PR3 (ruling 2): the config whose digest `run.json` binds, for every
     // checkpoint load.
-    cfg.pilot_configs = vec![shared.pilot_config.clone()];
+    cfg.pilot_configs = vec![pilot_config];
     cfg.workers = args.threads;
     cfg.runtime_host = Some(admitted.machine_host.clone());
     cfg.build_profile = Some(admitted.profile.clone());
@@ -1926,7 +2063,10 @@ pub(super) fn classify_with(
     pinned: Option<ManifestView<'_>>,
     error: Box<dyn std::error::Error>,
 ) -> Box<dyn std::error::Error> {
-    if error.is::<InterruptedPreparation>() || error.is::<UnsafeHostName>() {
+    if error.is::<InterruptedPreparation>()
+        || error.is::<UnsafeHostName>()
+        || error.is::<K2Paused>()
+    {
         return error;
     }
     let lineage = m5_run_phase(&args.run).map_or(1, |(_, lineage)| lineage);
@@ -1997,6 +2137,77 @@ fn store_io(path: &Path) -> impl Fn(std::io::Error) -> TrainingDriverError + '_ 
     move |error| TrainingDriverError::Io(format!("{}: {error}", path.display()))
 }
 
+/// PR5 (rulings Q3): the launcher's exit status for [`K2Paused`], so an
+/// orchestrator tells a pause from a failure (sysexits' EX_TEMPFAIL: retry once
+/// Gate 5 is recorded). The launcher's statuses: 0 success, 1 failure or
+/// refusal, 75 K2 paused at entry.
+pub(super) const K2_PAUSED_EXIT: u8 = 75;
+
+/// PR5 (D11:86, D11.5 item 3; rulings Q3): K2 started without Gate 5. It pauses
+/// cleanly at entry: nothing is written, the lineage lock included, and its
+/// advice clears nothing. B1 and K1 are never blocked by it.
+#[derive(Debug)]
+pub(super) struct K2Paused(pub(super) InterruptedPreparation);
+
+impl std::fmt::Display for K2Paused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for K2Paused {}
+
+/// PR5 (rulings Q3), K2's entry, read-only and before the lineage lock: with
+/// Gate 5's signed gate entry K2 proceeds to its plan. Without it, a K2 whose
+/// lineage's K1 is not complete is refused as such first; on a host that may
+/// run it, K2 pauses ([`K2Paused`]); a host binding that is another's or unknown
+/// keeps its own refusal.
+fn k2_entry(args: &Args, inputs: &M5Inputs, admitted: &Admitted, lineage: u64) -> ResultBox<()> {
+    if unique(&admitted.entries, "m5_pilot", |e| e["role"] == "gate")?.is_some() {
+        return Ok(());
+    }
+    let k1_run = m5_run_id(M5Phase::K1, lineage);
+    let shared = SharedPins::read(inputs, admitted)?;
+    let k1_args = Args {
+        run: k1_run.clone(),
+        resume: None,
+        ..args.clone()
+    };
+    let k1 = config_with(
+        &k1_args,
+        inputs,
+        admitted,
+        &k1_run,
+        OpenIntent::ReadCompletedBuilder,
+        &shared,
+    )?;
+    let machine = admitted.machine_host.as_str();
+    let binding = observe_binding(&args.root, lineage, machine, Some(admitted.pinned()));
+    if k1.preflight_open().is_err() {
+        return Err(refused(
+            &args.run,
+            &k1_run,
+            None,
+            "is not a completed K1: K2 starts only at its lineage's completed K1",
+            Recovery::Inspect,
+            binding,
+        ));
+    }
+    let paused = InterruptedPreparation {
+        run: args.run.clone(),
+        requested: args.run.clone(),
+        host: None,
+        state: "waits for Gate 5's signed gate pin".to_owned(),
+        recovery: effective_kind(Recovery::AwaitGate, &binding),
+        binding: binding.clone(),
+    };
+    let error: Box<dyn std::error::Error> = match binding {
+        Binding::Absent | Binding::ThisHost => Box::new(K2Paused(paused)),
+        Binding::OtherHost(_) | Binding::Unknown => Box::new(paused),
+    };
+    Err(error)
+}
+
 /// Refinement 6, plan: takes the lineage lock, then runs every check that can
 /// refuse, the driver's derivation of run.json included, and writes nothing.
 fn plan(
@@ -2008,9 +2219,7 @@ fn plan(
     let run = args.run.as_str();
     let (phase, lineage) = m5_run_phase(run).ok_or("invalid M5 run id")?;
     if phase == M5Phase::K2 {
-        return Err(
-            "K2 waits for the certified gate pin (Gate 5); this launcher admits B1 and K1".into(),
-        );
+        k2_entry(args, inputs, admitted, lineage)?;
     }
     let lineage_lock = match lock {
         Some(lock) => lock,
@@ -2215,7 +2424,49 @@ fn plan(
     };
     // K1 preparation: the predecessor's entry, verified run.json and completed
     // state, all before any write.
-    let predecessor = if args.prepare && !is_builder {
+    let predecessor = if args.prepare && phase == M5Phase::K2 {
+        // PR5 (rulings Q4): K2's predecessor is its lineage's completed K1,
+        // opened read-only with the plan its verified run.json records; K2's
+        // generated files are derived from it and scanned before any write.
+        let k1_run = m5_run_id(M5Phase::K1, lineage);
+        let k1_entry = training_entry(&admitted.entries, &k1_run)?
+            .ok_or_else(|| format!("missing {k1_run} entry"))?;
+        let k1_args = Args {
+            run: k1_run.clone(),
+            resume: None,
+            ..args.clone()
+        };
+        let mut previous = config_with(
+            &k1_args,
+            inputs,
+            admitted,
+            &k1_run,
+            OpenIntent::ReadCompletedBuilder,
+            &shared,
+        )?;
+        previous.manifest_prefix_sha256 = Some(
+            k1_entry["prefix_sha256"]
+                .as_str()
+                .ok_or_else(|| format!("missing {k1_run} prefix"))?
+                .to_owned(),
+        );
+        let saved = verify_m5_run(&previous, k1_entry, machine)?;
+        let previous = predecessor_plan(previous, saved);
+        previous.preflight_open()?;
+        TrainingDriver::check_builder_league(&previous)?;
+        let k1 = TrainingDriver::open_existing_pick_phase(previous.clone(), rows.clone())?;
+        let files = TrainingDriver::planned_continuation_files(&k1, &config)?;
+        drop(k1);
+        for (path, bytes) in files {
+            check_generated(&path, &bytes, machine)?;
+            if path == "run.json" {
+                planned_run_json = Some(bytes);
+            } else {
+                planned_files.push((path, bytes));
+            }
+        }
+        Some(previous)
+    } else if args.prepare && !is_builder {
         let builder_entry = training_entry(&admitted.entries, &builder_run)?
             .ok_or_else(|| format!("missing {builder_run} entry"))?;
         let mut previous = builder_config;
@@ -2264,11 +2515,21 @@ fn plan(
     // an export problem never masks a damaged run (Astra on f8c8564d8).
     // m5-run plays P1 only through it (lead, 2026-12-06), so a missing export is
     // refused here, before the run opens, as an admitted input's failure.
-    let p1 = p1_export(inputs, admitted, shared.pilot_config.clone())?;
+    // PR5: K2 plays the gate only through the gate's certified export.
+    let p1 = if phase == M5Phase::K2 {
+        gate_export(inputs, admitted, shared.gate()?.config.clone())?
+    } else {
+        p1_export(inputs, admitted, shared.pilot_config.clone())?
+    };
     if !args.prepare && p1.is_none() {
+        let (what, field) = if phase == M5Phase::K2 {
+            ("the gate's certified export", "pilots.gate.export")
+        } else {
+            ("P1's certified export", "pilot_export")
+        };
         return Err(external(
-            "P1's certified export",
-            "m5-run plays P1 only through it, and inputs give no pilot_export".into(),
+            what,
+            format!("m5-run plays its pilot only through it, and inputs give no {field}").into(),
         ));
     }
     // PR4 part B with round A2 finding 6 (lead addendum, 2026-12-08 04:38Z
@@ -2375,8 +2636,14 @@ fn apply(
         Ok(if is_builder {
             open_builder(config)?
         } else if let Some(previous) = predecessor {
-            let builder = open_builder(previous)?;
-            TrainingDriver::start_pick_phase(&builder, config)?
+            if m5_run_phase(run).is_some_and(|(phase, _)| phase == M5Phase::K2) {
+                // PR5: K2 continues its lineage's completed K1, opened read-only.
+                let k1 = TrainingDriver::open_existing_pick_phase(previous, rows.clone())?;
+                TrainingDriver::start_continuation(&k1, config)?
+            } else {
+                let builder = open_builder(previous)?;
+                TrainingDriver::start_pick_phase(&builder, config)?
+            }
         } else {
             TrainingDriver::open_existing_pick_phase(config, rows.clone())?
         })
@@ -2474,7 +2741,10 @@ fn apply(
         )?;
         // PR3: P1 plays only through the binding the plan certified, in
         // supervised D9 workers.
-        let pilots = M5Pilots { base: pilots, p1 };
+        let pilots = M5Pilots {
+            base: pilots,
+            bound: p1,
+        };
         // Round 24 finding 1: update receipts stream as they come; the exit is
         // held until the driver has closed (fallibly, under the run lock).
         let mut exit = None;

@@ -1110,10 +1110,46 @@ def build_manifest(kind: str, family: str, namespace: str, set_name: str, declar
     return man
 
 
+INVALID_PROBE_REASON = "invalid: every unit identical by construction in a required contrast"
+
+
+def invalid_probe(family: str, docs: list[dict[str, Any]]) -> bool:
+    """Signed A6.18 and PR5 rulings Q10-a: a D14 probe whose every unit is identical by construction in a
+    required contrast supplies no count. `docs` are the probe's plans (at admission) or its pod records (in the
+    reader), one or more per unit; both carry the chairs and the decks the games are built from.
+    - size_c: in every unit, every paired build's deck_x and deck_y are the same deck bytes, the canonical card
+      order the engine receives (equal multisets in another order shuffle differently, so they are not identical);
+    - size_a and size_a_early: in every unit, the learning chairs carry the same picker identity as the uniform
+      fixture chairs;
+    - size_b has no two-arm contrast, so it is never invalid by construction."""
+    def same_decks(doc: dict[str, Any]) -> bool:
+        cards = {deck["deck"]: deck["cards"] for deck in doc["decks"]}
+        pairs = doc["paired_builds"]
+        return bool(pairs) and all(cards.get(p["deck_x"]) is not None and cards.get(p["deck_x"]) == cards.get(p["deck_y"])
+                                   for p in pairs)
+
+    def same_pickers(doc: dict[str, Any]) -> bool:
+        learning = [c["picker"] for c in doc["chairs"] if c["role"] == "learning"]
+        fixture = [c["picker"] for c in doc["chairs"] if c["role"] != "learning"]
+        return bool(learning) and bool(fixture) and all(p == fixture[0] for p in learning + fixture)
+
+    if not docs:
+        return False
+    if family == "size_c":
+        return all(same_decks(doc) for doc in docs)
+    if family in ("size_a", "size_a_early"):
+        return all(same_pickers(doc) for doc in docs)
+    return False
+
+
 def write_set(root: Path, manifest: dict[str, Any], files: dict[str, Any], *,
               shakedown_manifest: tuple[Any, ...] | None = None) -> Path:
     """Write a set directory <root>/<namespace>/<run>/<set>/ with its manifest and files."""
     check_d8_v3_manifest_shape(manifest)
+    # PR5 (rulings Q10-a): an invalid D14 probe is refused at admission, so no game is spent on it.
+    if manifest["kind"] == "plans" and manifest["family"] in ("size_a", "size_a_early", "size_c"):
+        if invalid_probe(manifest["family"], [files[entry["file"]] for entry in manifest["plans"]]):
+            raise PlanError(f"{manifest['namespace']}/{manifest['run']}/{manifest['set']}: {INVALID_PROBE_REASON}")
     # PR4 round A2 finding 5: dose-m5 takes its history and binding checks at publication too, with its
     # pinned M5-MANIFEST.md (read_sets.M5ManifestSpec) in place of D0.3b's.
     if manifest["namespace"] in RESTART_NAMESPACES:

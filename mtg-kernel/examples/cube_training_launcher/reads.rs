@@ -28,8 +28,8 @@
 //!   Reads never take a training lineage's lock: they run while it trains.
 
 use super::{
-    admit, external, lineage_plan, p1_export, refuse_host_bytes, refuse_host_text, unique,
-    Admitted, M5Inputs, M5Pilots, SharedPins,
+    admit, external, gate_export, lineage_plan, p1_export, refuse_host_bytes, refuse_host_text,
+    unique, Admitted, M5Inputs, M5Pilots, SharedPins,
 };
 use crate::{strict_json, Args, Mode, ResultBox};
 use mtg_kernel::cube_pod_runner_v1::{
@@ -118,7 +118,7 @@ impl std::fmt::Display for K2ReadRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} is a K2-phase read: it plays the gate pilot, whose admission comes with PR5, so it is refused until then",
+            "{} is a K2-phase read: it plays the gate pilot, which M5-MANIFEST.md has not admitted (Gate 5's signed gate entry), so it is refused until then",
             self.0
         )
     }
@@ -156,7 +156,8 @@ pub(crate) struct ReadContext {
     pub verification: RuntimeVerification,
     pub evidence: CensusEvidence,
     pub planned_games: u64,
-    pub p1: crate::d9::D9Binding,
+    /// The certified export the read plays: P1's, or the gate's for K2 marks.
+    pub bound: crate::d9::D9Binding,
     pub pin: mtg_kernel::cube_training_driver_v1::PilotPin,
     pub config: mtg_kernel::cube_pilot_adapter_v1::D9PilotConfig,
 }
@@ -348,7 +349,7 @@ pub(crate) fn read_context(
     }
     // Round A3 item 3: the binding rules, as the one pure function the
     // conformance suite runs against read_sets.py.
-    let (mark, pinned_panel) = check_read_set_binding(
+    let (mark, pinned_panel, role) = check_read_set_binding(
         &admitted.entries,
         &sizing,
         lineage,
@@ -357,9 +358,16 @@ pub(crate) fn read_context(
         mode,
         &manifest,
         &shared.baseline,
-        &shared.pin,
-        &shared.pilot_config_sha256,
     )?;
+    // PR5: the bound pilot's admitted pin and config (P1's, or the gate's,
+    // whose inputs are read only for gate work).
+    let (pin, config) = match role {
+        ReadPilot::P1 => (shared.pin.clone(), shared.pilot_config.clone()),
+        ReadPilot::Gate => {
+            let gate = shared.gate()?;
+            (gate.pin.clone(), gate.config.clone())
+        }
+    };
     // Round A3 item 4 with round A4 item B: the pin stands only on the panel
     // its accepted prep-panel execution assembles, rebuilt and compared whole.
     // Round B2 (Neon advisory): its proof travels in the binding, which the
@@ -392,10 +400,10 @@ pub(crate) fn read_context(
         inputs.read_constants.as_ref(),
         "the read constants",
     )?;
-    let p1_info = PilotInfo {
+    let pilot_info = PilotInfo {
         kind: PilotKind::Checkpoint,
-        pin: Some(shared.pin.checkpoint_sha256.clone()),
-        decoding: shared.pin.decoding.clone(),
+        pin: Some(pin.checkpoint_sha256.clone()),
+        decoding: pin.decoding.clone(),
     };
     // Rulings 4 and 6, and the same-lineage comparator.
     let mut seats = CheckpointSeatFactory::default();
@@ -440,14 +448,14 @@ pub(crate) fn read_context(
                     && u64::from(plan_mark.ordinal) == mark.ordinal
             });
             if !mark_ok
-                || plan.pilot != p1_info
+                || plan.pilot != pilot_info
                 || !plan
                     .decks
                     .iter()
                     .all(|deck| pins_ok(&deck.row, deck.builder.pin.as_ref(), deck.builder.kind))
             {
                 return Err(format!(
-                    "{}: its mark, pilot or builders differ from lineage {lineage}'s map, P1 and its own checkpoints",
+                    "{}: its mark, pilot or builders differ from lineage {lineage}'s map, its bound pilot and its own checkpoints",
                     path.display()
                 )
                 .into());
@@ -475,12 +483,21 @@ pub(crate) fn read_context(
             seats.load(initial_path, &initial_state, table, threads)?;
         }
     }
-    let p1 = p1_export(inputs, admitted, shared.pilot_config.clone())?.ok_or_else(|| {
-        external(
-            "P1's certified export",
-            "a read plays P1 only through it, and inputs give no pilot_export".into(),
-        )
-    })?;
+    let bound = match role {
+        ReadPilot::P1 => p1_export(inputs, admitted, config.clone())?.ok_or_else(|| {
+            external(
+                "P1's certified export",
+                "a read plays P1 only through it, and inputs give no pilot_export".into(),
+            )
+        })?,
+        ReadPilot::Gate => gate_export(inputs, admitted, config.clone())?.ok_or_else(|| {
+            external(
+                "the gate's certified export",
+                "a K2-phase read plays the gate only through it, and inputs give no pilots.gate.export"
+                    .into(),
+            )
+        })?,
+    };
     let verification = RuntimeVerification {
         pins: RuntimePins {
             binary: admitted.launcher_sha256.clone(),
@@ -514,22 +531,31 @@ pub(crate) fn read_context(
         verification,
         evidence: shared.evidence.clone(),
         planned_games,
-        p1,
-        pin: shared.pin.clone(),
-        config: shared.pilot_config.clone(),
+        bound,
+        pin,
+        config,
     })
 }
 
+/// PR5: the pilot a dose-m5 set plays, by its mark (D11:95): K2's marks play
+/// the gate (Gate 5), every other set P1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadPilot {
+    P1,
+    Gate,
+}
+
 /// Round A3 item 3: a dose-m5 read set's binding as a pure function of the
-/// admitted entries, its lineage's sizing and the admitted census, P1 pin and
-/// config digest: the rules [`read_context`] applies, which the conformance
-/// suite runs against `read_sets.py`'s `verify_m5_read_binding`. The set's mark
-/// decides its pilot (round A2 finding 1: B1 and K1 marks and prep-panel play
-/// P1; K2's gate pilot is admitted only in PR5); its one `m5_read_set` entry,
-/// written before its execution 0, equals its manifest and binds Full mode on
-/// the census and P1's seven-field pin and config digest (item 5); and a set
-/// that reads the panel names its run's one `m5_panel` pin (part B with round
-/// A2 finding 6). Returns the mark and that pin.
+/// admitted entries, its lineage's sizing and the admitted census: the rules
+/// [`read_context`] applies, which the conformance suite runs against
+/// `read_sets.py`'s `verify_m5_read_binding`. The set's mark decides its pilot
+/// (round A2 finding 1; PR5: B1 and K1 marks and prep-panel play P1, K2's marks
+/// the gate, refused with [`K2ReadRefused`] until Gate 5's signed gate entry
+/// exists); its one `m5_read_set` entry, written before its execution 0, equals
+/// its manifest and binds Full mode on the census and that pilot's seven-field
+/// pin and config digest, as its `m5_pilot` entry records them (item 5); and a
+/// set that reads the panel names its run's one `m5_panel` pin (part B with
+/// round A2 finding 6). Returns the mark, that pin and the pilot.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_read_set_binding(
     entries: &[Value],
@@ -540,9 +566,7 @@ pub(crate) fn check_read_set_binding(
     mode: Mode,
     manifest: &SetManifest,
     baseline: &CensusBaselinePin,
-    pin: &PilotPin,
-    config_sha256: &str,
-) -> ResultBox<(Option<DoseMark>, Option<String>)> {
+) -> ResultBox<(Option<DoseMark>, Option<String>, ReadPilot)> {
     let mark = match set_ordinal(set) {
         None if set == "prep-panel" && mode == Mode::Prep => None,
         None => return Err(format!("{set} is not a dose-m5 set").into()),
@@ -554,9 +578,31 @@ pub(crate) fn check_read_set_binding(
                 .ok_or_else(|| format!("lineage {lineage} has no dose ordinal {ordinal}"))?,
         ),
     };
-    if mark.as_ref().is_some_and(|mark| mark.phase == M5Phase::K2) {
-        return Err(K2ReadRefused(format!("{NAMESPACE}/{run}/{set}")).into());
-    }
+    let role = if mark.as_ref().is_some_and(|mark| mark.phase == M5Phase::K2) {
+        ReadPilot::Gate
+    } else {
+        ReadPilot::P1
+    };
+    let role_name = match role {
+        ReadPilot::P1 => "p1",
+        ReadPilot::Gate => "gate",
+    };
+    let pilot_entry = match unique(entries, "m5_pilot", |e| e["role"] == role_name)? {
+        Some(entry) => entry,
+        None if role == ReadPilot::Gate => {
+            return Err(K2ReadRefused(format!("{NAMESPACE}/{run}/{set}")).into());
+        }
+        None => {
+            return Err(external(
+                "M5-MANIFEST.md",
+                "it has no certified P1 pin (Gate 3)".into(),
+            ))
+        }
+    };
+    let pin: PilotPin = serde_json::from_value(pilot_entry["pin"].clone())?;
+    let config_sha256 = pilot_entry["config_sha256"]
+        .as_str()
+        .ok_or("an m5_pilot entry without its config digest")?;
     let entry = unique(entries, "m5_read_set", |e| {
         e["namespace"] == NAMESPACE && e["run"] == run && e["set"] == set
     })?
@@ -576,13 +622,17 @@ pub(crate) fn check_read_set_binding(
         && entry["retired"] == json!(manifest.retired)
         && entry["panel_sha256"] == json!(manifest.panel_sha256)
         && entry["tripwire"] == serde_json::to_value(&full)?
-        && entry["pilot"] == serde_json::to_value(pin)?
+        && entry["pilot"] == serde_json::to_value(&pin)?
         && entry["config_sha256"] == config_sha256;
     if !bound {
         return Err(external(
             "M5-MANIFEST.md",
             format!(
-                "the m5_read_set entry for {NAMESPACE}/{run}/{set} differs from the set manifest, the Gate 2 census or P1's pin and config"
+                "the m5_read_set entry for {NAMESPACE}/{run}/{set} differs from the set manifest, the Gate 2 census or {}'s pin and config",
+                match role {
+                    ReadPilot::P1 => "P1",
+                    ReadPilot::Gate => "the gate",
+                }
             )
             .into(),
         ));
@@ -605,7 +655,7 @@ pub(crate) fn check_read_set_binding(
             Some(pinned)
         }
     };
-    Ok((mark, pinned_panel))
+    Ok((mark, pinned_panel, role))
 }
 
 /// Ruling 6's same-lineage comparator, structurally: in a dose set the
@@ -929,7 +979,7 @@ fn play_worker_pod(snapshot: &Snapshot<'_>) -> Result<(), WorkerFailure> {
         base: &crate::Supervised {
             typed_uniform_pilot: false,
         },
-        p1: Some(context.p1.clone()),
+        bound: Some(context.bound.clone()),
     };
     let pilot = provider
         .load_checkpoint(&context.pin, &context.config)

@@ -431,6 +431,50 @@ pub struct PickBoundary {
     pub builder_final_state_sha256: String,
 }
 
+/// PR5 (D11.5 item 3; PR5 rulings Q4): the boundary of a run that continues a
+/// completed pick phase with nothing copied or reset, only its pilot changed:
+/// K2 (`k2`, `k2r<n>`) after K1 (`k1`, `k1r<n>`) of the same lineage. `run.json`
+/// carries it as `continues`, omitted on every other run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Continuation {
+    pub run: String,
+    pub final_state_sha256: String,
+}
+
+/// The boundary a pick-phase run starts from: B1 to K1 (`boundary`, with the
+/// transfer's resets) or K1 to K2 (`continues`, unchanged state).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Inherited {
+    Pick(PickBoundary),
+    Continue(Continuation),
+}
+
+impl Inherited {
+    fn of(config: &RunConfig) -> Option<Self> {
+        match (&config.boundary, &config.continues) {
+            (Some(boundary), None) => Some(Self::Pick(boundary.clone())),
+            (None, Some(continues)) => Some(Self::Continue(continues.clone())),
+            _ => None,
+        }
+    }
+
+    /// Both fields at once, so a config never carries one boundary kind beside
+    /// the other.
+    fn set(config: &mut RunConfig, inherited: Option<Self>) {
+        (config.boundary, config.continues) = match inherited {
+            Some(Self::Pick(boundary)) => (Some(boundary), None),
+            Some(Self::Continue(continues)) => (None, Some(continues)),
+            None => (None, None),
+        };
+    }
+
+    /// Whether `config` carries a boundary of either kind (or, invalidly, both).
+    fn present(config: &RunConfig) -> bool {
+        config.boundary.is_some() || config.continues.is_some()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BoundaryRecord {
@@ -563,6 +607,10 @@ pub struct RunConfig {
     pub liveness: String,
     pub marks: CheckpointMarks,
     pub boundary: Option<PickBoundary>,
+    /// PR5: K2's boundary after K1 (omitted on every other run, so D8, B1 and
+    /// K1 `run.json` bytes are unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<Continuation>,
     /// Host-loss recovery policy (omitted on D0/D8 `run.json` for byte compatibility).
     #[serde(default, skip_serializing_if = "is_abandon_touched_batch")]
     pub host_loss_policy: HostLossPolicy,
@@ -690,6 +738,7 @@ impl RunConfig {
                 },
             },
             boundary: None,
+            continues: None,
             host_loss_policy: HostLossPolicy::AbandonTouchedBatch,
             pilot_sample_denom: 0,
             pod_record_version: PodRecordVersion::V2,
@@ -1590,6 +1639,7 @@ fn check_run_plan(saved: &RunConfig, proposed: &RunConfig) -> Result<(), Trainin
         || saved.marks != proposed.marks
         || saved.liveness != proposed.liveness
         || saved.boundary != proposed.boundary
+        || saved.continues != proposed.continues
         || saved.host_loss_policy != proposed.host_loss_policy
         || saved.pilot_sample_denom != proposed.pilot_sample_denom
         || saved.pod_record_version != proposed.pod_record_version
@@ -1687,7 +1737,7 @@ fn refuse_host_text(
 /// What a pick phase inherits from its completed builder: the boundary, the
 /// builder's run directory, and the league snapshots `verified_league` checked
 /// (relative path and exact bytes), which are the ones copied.
-type PickInheritance<'a> = (PickBoundary, &'a Path, Vec<(String, Vec<u8>)>);
+type PickInheritance<'a> = (Inherited, &'a Path, Vec<(String, Vec<u8>)>);
 
 /// Round 21 finding 1: every league snapshot `league` names, read once from
 /// `builder_root` and checked before anything is written for a pick phase:
@@ -4242,7 +4292,14 @@ impl TrainingDriver {
         config: RunConfig,
         rows: Arc<ModelCardRowsV1>,
     ) -> Result<Self, TrainingDriverError> {
-        if config.segment != Segment::PickPhase || config.open_intent != OpenIntent::Run {
+        // PR5: a completed K1 is opened read-only (`ReadCompletedBuilder`, the
+        // completed-predecessor intent) as K2's predecessor; nothing is written.
+        if config.segment != Segment::PickPhase
+            || !matches!(
+                config.open_intent,
+                OpenIntent::Run | OpenIntent::ReadCompletedBuilder
+            )
+        {
             return Err(invalid(
                 "open_existing_pick_phase requires a prepared pick-phase run",
             ));
@@ -4378,27 +4435,27 @@ impl TrainingDriver {
                     .model
                     .restore(initial_model, record.checkpoint.head_updates)
                     .map_err(TrainingDriverError::Update)?;
-                if record.config.boundary.is_none()
+                // PR5: a K1 journal names its builder boundary, a K2 journal
+                // its continuation of K1; exactly one, the requested one.
+                let staged = Inherited::of(&record.config);
+                if staged.is_none()
                     || record.checkpoint.boundary != record.config.boundary
                     || record.checkpoint.segment != Segment::PickPhase
                     || record.checkpoint.run != config.run
                     || record.checkpoint.update != 0
-                    || config
-                        .boundary
-                        .as_ref()
-                        .is_some_and(|requested| Some(requested) != record.config.boundary.as_ref())
+                    || (Inherited::present(&config) && Inherited::of(&config) != staged)
                 {
                     return Err(invalid(
                         "pick phase boundary differs from its staged checkpoint",
                     ));
                 }
                 let mut expected_cfg = config.clone();
-                expected_cfg.boundary = record.config.boundary.clone();
+                Inherited::set(&mut expected_cfg, staged.clone());
                 check_run_plan(&record.config, &expected_cfg)?;
                 let run_path = config.root.join("run.json");
                 if run_path.try_exists()? {
                     let saved: RunConfig = read_json(&run_path)?;
-                    if saved.boundary != record.config.boundary {
+                    if Inherited::of(&saved) != staged {
                         return Err(invalid(
                             "pick phase boundary differs from its staged checkpoint",
                         ));
@@ -4440,8 +4497,8 @@ impl TrainingDriver {
         // compared before recovery, as before the receipt was published.
         if resume_receipt.is_some() {
             let saved: RunConfig = store.read_json(&run_path)?;
-            if config.segment == Segment::PickPhase && config.boundary.is_none() {
-                config.boundary = saved.boundary.clone();
+            if config.segment == Segment::PickPhase && !Inherited::present(&config) {
+                Inherited::set(&mut config, Inherited::of(&saved));
             }
             check_run_plan(&saved, &config)?;
         }
@@ -4470,7 +4527,7 @@ impl TrainingDriver {
                 let source = boundary_source
                     .clone()
                     .ok_or_else(|| invalid("pick phase requires a staged builder boundary"))?;
-                config.boundary = Some(source);
+                Inherited::set(&mut config, Some(source));
                 let checkpoint = Checkpoint::new(
                     &config,
                     CubeModelState::from_model(&initial_model, &initial_optimizer),
@@ -4488,28 +4545,27 @@ impl TrainingDriver {
                 record
             };
             record.checkpoint.validate()?;
-            if record.config.boundary.is_none()
+            let staged = Inherited::of(&record.config);
+            let requested = Inherited::of(&config).or(boundary_source.clone());
+            if staged.is_none()
                 || record.checkpoint.boundary != record.config.boundary
                 || record.checkpoint.segment != Segment::PickPhase
                 || record.checkpoint.run != config.run
                 || record.checkpoint.update != 0
-                || config
-                    .boundary
-                    .as_ref()
-                    .or(boundary_source.as_ref())
-                    .is_some_and(|requested| Some(requested) != record.config.boundary.as_ref())
+                || (Inherited::present(&config) && Inherited::of(&config).is_none())
+                || requested.is_some_and(|requested| Some(requested) != staged)
             {
                 return Err(invalid(
                     "pick phase boundary differs from its staged checkpoint",
                 ));
             }
-            config.boundary = record.config.boundary.clone();
+            Inherited::set(&mut config, staged);
             check_run_plan(&record.config, &config)?;
             store.publish(initial_path.clone(), json_bytes(&record.checkpoint)?)?;
             if !store.exists(&run_path)? {
                 store.publish(run_path.clone(), json_bytes(&record.config)?)?;
             }
-        } else if config.boundary.is_some() {
+        } else if Inherited::present(&config) {
             return Err(invalid("builder-only run has a pick phase boundary"));
         }
         if store.exists(&run_path)? {
@@ -4767,15 +4823,180 @@ impl TrainingDriver {
             previous.lineage.clone(),
             previous.league.clone(),
             Some((
-                PickBoundary {
+                Inherited::Pick(PickBoundary {
                     builder_run: previous.config.run.clone(),
                     builder_final_state_sha256: previous.current_pin.clone(),
-                },
+                }),
                 &previous.config.root,
                 league,
             )),
             false,
         )
+    }
+
+    /// PR5 (D11.5 item 3; PR5 rulings Q4): K2 after the completed K1 `previous`
+    /// of the same lineage (opened read-only). Nothing is copied or reset: the
+    /// model, every Adam moment and step counter, `head_updates`, the league and
+    /// the lineage carry over unchanged, each checked against K1's final
+    /// published checkpoint; only the pilot changes, so K2's `run.json` names
+    /// the gate as its initial pilot and records `continues`.
+    pub fn start_continuation(
+        previous: &Self,
+        mut config: RunConfig,
+    ) -> Result<Self, TrainingDriverError> {
+        Self::check_continuation(previous, &mut config)?;
+        let (model, optimizer) = Self::continued_state(previous)?;
+        let league = verified_league(
+            &previous.config.root,
+            &previous.league,
+            previous.config.runtime_host.as_deref(),
+        )?;
+        Self::open_from_state(
+            config,
+            previous.rows.clone(),
+            model,
+            optimizer,
+            previous.lineage.clone(),
+            previous.league.clone(),
+            Some((
+                Inherited::Continue(Continuation {
+                    run: previous.config.run.clone(),
+                    final_state_sha256: previous.current_pin.clone(),
+                }),
+                &previous.config.root,
+                league,
+            )),
+            false,
+        )
+    }
+
+    /// The checks `start_continuation` makes before anything is written, shared
+    /// with `planned_continuation_files`: a completed pick phase and a new
+    /// pick-phase run in the same namespace and mode, equal pins, an M5 binding
+    /// that only adds the gate's config digest (or none on either side), and the
+    /// predecessor's final published checkpoint equal to the state it carries.
+    /// The M5 policy (only K2 continues, and only its own lineage's K1) is
+    /// `validate_m5`'s, on the `continues` this records.
+    fn check_continuation(
+        previous: &Self,
+        config: &mut RunConfig,
+    ) -> Result<(), TrainingDriverError> {
+        check_stop_ledger(&previous.config.root)?;
+        if previous.config.segment != Segment::PickPhase
+            || config.segment != Segment::PickPhase
+            || previous.next_update != previous.config.total_updates()
+        {
+            return Err(invalid(
+                "a continuation needs a completed pick phase and a pick-phase run",
+            ));
+        }
+        if config.namespace != previous.config.namespace
+            || config.label != previous.config.label
+            || config.run == previous.config.run
+        {
+            return Err(invalid(
+                "a continuation needs a new run id in the same namespace and run mode",
+            ));
+        }
+        if config.metadata.parameter_layout_sha256.is_empty() {
+            config.metadata.parameter_layout_sha256 =
+                previous.config.metadata.parameter_layout_sha256.clone();
+        }
+        let binding_carries = match (&previous.config.m5, &config.m5) {
+            (Some(before), Some(after)) => {
+                before.gate_config_sha256.is_none()
+                    && after.gate_config_sha256.is_some()
+                    && before.build_record_sha256 == after.build_record_sha256
+                    && before.pilot_config_sha256 == after.pilot_config_sha256
+                    && before.sizing == after.sizing
+                    && before.lineage == after.lineage
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if config.pins != previous.config.pins
+            || config.platform != previous.config.platform
+            || config.metadata != previous.config.metadata
+            || config.launch_pins != previous.config.launch_pins
+            || !binding_carries
+            || Inherited::present(config)
+        {
+            return Err(invalid("the segment boundary changed model or input pins"));
+        }
+        // Rulings Q4: what K2 carries equals K1's final published checkpoint.
+        let host = previous.config.runtime_host.as_deref();
+        let last = published_update_indices(&previous.config.root, host)?
+            .last()
+            .copied()
+            .ok_or_else(|| invalid("empty predecessor segment"))?;
+        let path = previous
+            .config
+            .root
+            .join("updates")
+            .join(update_name(last))
+            .join("checkpoint.json");
+        let published: Checkpoint = read_json(&path)?;
+        published.validate().map_err(as_damage)?;
+        let carried = previous.checkpoint()?;
+        if published.state_sha256 != previous.current_pin
+            || carried.state_sha256 != previous.current_pin
+            || json_bytes(&published.model)? != json_bytes(&carried.model)?
+            || published.head_updates != carried.head_updates
+            || published.league != carried.league
+            || published.lineage != carried.lineage
+        {
+            return Err(damaged(
+                "the predecessor's final published checkpoint differs from the state it carries",
+            ));
+        }
+        Ok(())
+    }
+
+    /// K2's initial model and optimizer: K1's final state, unchanged.
+    fn continued_state(previous: &Self) -> Result<(ModelV1, Optimizer), TrainingDriverError> {
+        let model = previous.model.model.as_ref().clone();
+        CubeModelState::from_model(&model, &previous.optimizer)
+            .restore(model, previous.head_updates())
+            .map_err(TrainingDriverError::Update)
+    }
+
+    /// Refinement 8, read-only: every generated file a fresh K2 publishes and
+    /// hashes (run.json, checkpoint 0 and the boundary journal), derived from
+    /// the completed K1 `previous` as `start_continuation` and `open_from_state`
+    /// derive them. Nothing is written.
+    pub fn planned_continuation_files(
+        previous: &Self,
+        config: &RunConfig,
+    ) -> Result<Vec<(String, Vec<u8>)>, TrainingDriverError> {
+        let mut config = config.clone();
+        Self::check_continuation(previous, &mut config)?;
+        let (model, optimizer) = Self::continued_state(previous)?;
+        derive_published_fields(&mut config, &model_layout_pin(&model))?;
+        Inherited::set(
+            &mut config,
+            Some(Inherited::Continue(Continuation {
+                run: previous.config.run.clone(),
+                final_state_sha256: previous.current_pin.clone(),
+            })),
+        );
+        let checkpoint = Checkpoint::new(
+            &config,
+            CubeModelState::from_model(&model, &optimizer),
+            previous.league.clone(),
+            0,
+            previous.lineage.clone(),
+            pin_reasons(&config, 0),
+            optimizer.head_updates,
+        )?;
+        let record = BoundaryRecord { config, checkpoint };
+        Ok(vec![
+            ("run.json".to_owned(), json_bytes(&record.config)?),
+            (
+                "initial/checkpoint.json".to_owned(),
+                json_bytes(&record.checkpoint)?,
+            ),
+            ("pick-boundary.json".to_owned(), json_bytes(&record)?),
+        ])
     }
 
     /// The pick phase's initial model and optimizer, from the completed builder.
@@ -5718,6 +5939,9 @@ mod issue1161_tests;
 #[cfg(test)]
 #[path = "cube_training_driver_pr4_tests_v1.rs"]
 mod pr4_tests;
+#[cfg(test)]
+#[path = "cube_training_driver_pr5_tests_v1.rs"]
+mod pr5_tests;
 
 #[cfg(test)]
 mod refinement7_tests {

@@ -385,16 +385,32 @@ def load_declaration(path: str | Path) -> tuple[dict[str, Any], str]:
 # Sizing (A6.18)
 
 
-def size_from_probe(values: list[Fraction | None], sizing: dict[str, Any]) -> dict[str, Any]:
-    """D14's count from a probe's drop unit statistics. n_raw = z_sum^2 s^2 / delta^2 from the exact
-    sample variance (denominator m - 1), rounded up, clamped to [floor, cap]. Zero spread, or some
-    undefined units with at least two defined, uses the cap and flags it. Fewer than two defined
-    units supply no count."""
+SIZING_VOID_INCOMPLETE = "void probe (incomplete plan or technical stop): no count"
+SIZING_VOID_FEW_UNITS = "fewer than two defined units: no count"
+
+
+def size_from_probe(values: list[Fraction | None], sizing: dict[str, Any], *, completed: bool) -> dict[str, Any]:
+    """D14's count from a probe's drop unit statistics, under signed A6.18's precedence (A6-READS-b2.md; PR5
+    rulings, 2026-12-09 Q10, which withdraw R3:49's 512 below two defined units).
+
+    1. No count, with its reason: an incomplete plan or a technical stop (process_death, hang, watchdog_stop
+       or an A2.5 firing), so `completed` is False; or fewer than two defined units.
+    2. The cap (512), with its reason: a valid completed probe with zero spread, or with some undefined units
+       and at least two defined.
+    3. Otherwise n_raw = z_sum^2 s^2 / delta^2 from the exact sample variance (denominator m - 1), rounded up
+       and clamped to [floor, cap].
+    A unit statistic that is not an exact rational (a non-finite spread cannot arise from one) is a probe
+    error."""
+    if any(v is not None and not isinstance(v, Fraction) for v in values):
+        raise ReadError("a D14 unit statistic is not an exact rational: probe error")
     defined = [v for v in values if v is not None]
     m = len(defined)
     out: dict[str, Any] = {"units_defined": m, "units_planned": len(values), "n_raw": None, "n": None, "flag": None}
+    if not completed:
+        out["flag"] = SIZING_VOID_INCOMPLETE
+        return out
     if m < 2:
-        out["flag"] = "fewer than two defined units: no count"
+        out["flag"] = SIZING_VOID_FEW_UNITS
         return out
     mean = sum(defined, Fraction(0)) / m
     variance = sum(((v - mean) ** 2 for v in defined), Fraction(0)) / (m - 1)
@@ -1203,6 +1219,22 @@ def _dose_provenance(namespace: str, section: dict[str, Any], sets: list[dict[st
     return prov
 
 
+def _add_m5_pilot_path(report: dict[str, Any], sets: list[dict[str, Any]]) -> None:
+    """D11.7 item 3 (PR5): an M5 read reports its sampled pilot-path counts per read set, summed from the
+    executed pods' sidecars (a stopped pod's prefix included), with the mandatory disclosure."""
+    m5_sets = [s for s in sets if s["manifest"]["namespace"] in read_plans.M5_RESTART_NAMESPACES
+               and s["execution"] is not None]
+    if not m5_sets:
+        return
+    import pilot_path  # local import keeps the module graph acyclic
+    try:
+        report["pilot_path"] = [pilot_path.read_set_rollup(s["set_dir"], s["manifest"], s["execution"])
+                                for s in m5_sets]
+    except (pilot_path.RollupError, read_sets.SetError) as exc:
+        raise ReadError(f"pilot-path rollup: {exc}") from exc
+    report["pilot_path_disclosure"] = pilot_path.DISCLOSURE
+
+
 def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
              sets: list[dict[str, Any]], *, a6_file: Path | bytes | None = None,
              peer_sets: list[dict[str, Any]] | None = None, expected_pilot: Any = None,
@@ -1316,6 +1348,11 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
         a2_3, a2_1_warn = _halts_and_lengths(read, records_all, plans_all, scoped_void)
         report.update(verdict="void", void=reason, next=next_step, games=g_counts,
                       a2_3=a2_3, a2_1_warning=a2_1_warn)
+        _add_m5_pilot_path(report, sets)
+        if read in SIZED_GATE:
+            # A6.18 precedence 1 (D11.8 item 4): a void probe supplies no count, never the cap.
+            report["count"] = {"units_defined": None, "units_planned": None, "n_raw": None, "n": None,
+                               "flag": SIZING_VOID_INCOMPLETE}
         if read == "dose":
             report["provenance"] = _dose_provenance(
                 namespace, section, sets, plans_all, d0_sha256, shakedown_manifest
@@ -1380,6 +1417,7 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
     a2_3, a2_1_warn = _halts_and_lengths(read, records, plans, scoped)
     report["a2_3"] = a2_3
     report["a2_1_warning"] = a2_1_warn
+    _add_m5_pilot_path(report, sets)
     all_halted = report["games"]["played"] > 0 and report["games"]["completed"] == 0
 
     def block(stats: dict[str, Callable], unit_list: list[Any]) -> dict[str, dict[str, Any]]:
@@ -1475,14 +1513,31 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
     elif read in SIZED_GATE:
         gate = declaration["reads"][SIZED_GATE[read]]
         primary = next(iter(stats))
-        report["sizing"] = {sc: size_from_probe([stats[primary](u, sc) for u in unit_list], gate["sizing"])
+        # A6.18 (PR5 rulings Q10): a probe is complete when every planned game was played; its sets are not void
+        # (a void set returned above). Halted games in a completed probe are dropped and ledgered.
+        planned = sum(len(p["games"]) for p in plans.values())
+        completed = planned > 0 and report["games"]["played"] == planned
+        report["sizing"] = {sc: size_from_probe([stats[primary](u, sc) for u in unit_list], gate["sizing"],
+                                                completed=completed)
                             for sc in SCORINGS}
+        # Rulings Q10-a: an invalid probe (every unit identical by construction in a required contrast, judged on
+        # the records' own chairs and deck bytes) supplies no count, whatever its spread.
+        if read_plans.invalid_probe(family, [records[i] for i in sorted(records)]):
+            for sc in SCORINGS:
+                report["sizing"][sc].update(n=None, n_raw=None, flag=read_plans.INVALID_PROBE_REASON)
         report["count"] = report["sizing"]["drop"]
         if read == "size_c":
             report["diagnostics"] = _c_diagnostics(unit_list)
-        report["verdict"] = "void" if all_halted else None
-        if all_halted:
-            report["void"] = "all games halted"
+        # A probe that supplies no count is void, with its reason; Gate 7 stays closed.
+        report["verdict"] = None
+        if report["count"]["n"] is None:
+            report["verdict"] = "void"
+            report["void"] = ("all games halted: " if all_halted and report["count"]["flag"] != read_plans.INVALID_PROBE_REASON
+                              else "") + report["count"]["flag"]
+            if not completed:
+                report["void"] = (f"incomplete plan: {report['games']['played']} of {planned} planned games "
+                                  "played; no count")
+            report["next"] = "technical recovery (A6.7)"
     else:
         report["drop_interval_undefined"] = any(raw[name]["drop"]["interval"] is None for name in raw)
         if all_halted:

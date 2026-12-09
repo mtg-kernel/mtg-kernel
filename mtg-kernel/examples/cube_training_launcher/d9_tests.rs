@@ -654,7 +654,7 @@ fn m5_checkpoint_loads_bind_the_run_digest_and_the_certified_export() {
 
     let pilots = m5::M5Pilots {
         base: &Fixture,
-        p1: Some(D9Binding::certify(config.clone(), export).unwrap()),
+        bound: Some(D9Binding::certify(config.clone(), export).unwrap()),
     };
     assert!(pilots.load_checkpoint(&config.pin, &config).is_ok());
     let mut negative_zero = config.clone();
@@ -666,7 +666,7 @@ fn m5_checkpoint_loads_bind_the_run_digest_and_the_certified_export() {
     assert!(pilots.load_checkpoint(&other.pin, &config).is_err());
     let without = m5::M5Pilots {
         base: &Fixture,
-        p1: None,
+        bound: None,
     };
     assert!(without.load_checkpoint(&config.pin, &config).is_err());
 }

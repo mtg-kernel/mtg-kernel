@@ -1964,21 +1964,21 @@ class D13Tests(unittest.TestCase):
 class SizingTests(unittest.TestCase):
     def test_branches(self):
         sizing = DECL["reads"]["c"]["sizing"]
-        out = readers.size_from_probe([F(1, 10), F(-1, 10), F(3, 10), F(-3, 10)], sizing)
+        out = readers.size_from_probe([F(1, 10), F(-1, 10), F(3, 10), F(-3, 10)], sizing, completed=True)
         # s^2 = 2/30 * ... computed exactly: (14/5)^2 * s^2 / (1/50)^2.
         values = [F(1, 10), F(-1, 10), F(3, 10), F(-3, 10)]
         s2 = sum(v * v for v in values) / 3
         self.assertEqual(exact(out["n_raw"]), F(14, 5) ** 2 * s2 / F(1, 50) ** 2)
         self.assertEqual((out["n"], out["flag"]), (512, "cap binds"))
-        small = readers.size_from_probe([F(1, 1000), F(-1, 1000), F(0)], sizing)
+        small = readers.size_from_probe([F(1, 1000), F(-1, 1000), F(0)], sizing, completed=True)
         self.assertEqual((small["n"], small["flag"]), (128, "floor binds"))
-        mid = readers.size_from_probe([F(1, 10), F(-1, 10)], sizing)
+        mid = readers.size_from_probe([F(1, 10), F(-1, 10)], sizing, completed=True)
         # (14/5)^2 * (1/50) / (1/50)^2 = 392 exactly; binary floating point gives 391.99999999999994.
         self.assertNotEqual((1.96 + 0.84) ** 2 * 0.02 / 0.02 ** 2, 392)
         self.assertEqual((exact(mid["n_raw"]), mid["n"], mid["flag"]), (F(392), 392, None))
-        self.assertEqual(readers.size_from_probe([F(1, 5)] * 4, sizing)["flag"], "zero spread: the cap")
-        self.assertEqual(readers.size_from_probe([F(1, 5), None, F(0)], sizing)["flag"], "some units undefined: the cap")
-        self.assertIsNone(readers.size_from_probe([F(1, 5), None], sizing)["n"])
+        self.assertEqual(readers.size_from_probe([F(1, 5)] * 4, sizing, completed=True)["flag"], "zero spread: the cap")
+        self.assertEqual(readers.size_from_probe([F(1, 5), None, F(0)], sizing, completed=True)["flag"], "some units undefined: the cap")
+        self.assertIsNone(readers.size_from_probe([F(1, 5), None], sizing, completed=True)["n"])
 
     def test_size_c_probe_report_and_no_holdout_use(self):
         def outcome(p, g, pos):

@@ -1,0 +1,290 @@
+//! M5 PR5 part A: Gate 5's signed gate entry (rulings Q1, Q2), K2's pause at
+//! entry and its pilot (Q3, Q4), and K2-phase dose reads under the gate
+//! (D11:95, D11:249).
+
+use super::pr4_tests::{
+    parity_manifest, read_fixture, read_set_binding, with_entry, with_panel_evidence,
+};
+use super::*;
+use mtg_kernel::cube_training_driver_v1::{
+    PilotPin, PilotRole, PilotSchedule, PilotSelection, RunConfig,
+};
+
+/// The gate's checkpoint pin: P1's fixture pin with another checkpoint.
+fn gate_pin() -> PilotPin {
+    PilotPin {
+        checkpoint_sha256: "99".repeat(32),
+        after_state_sha256: "98".repeat(32),
+        ..m5_p1()
+    }
+}
+
+const GATE_LINE: &str = "Research lead, K2 is authorized under the gate pilot";
+
+/// Gate 5 on `spec`: the gate's pinned `D9PilotConfig` in the inputs' pilots
+/// map and its `m5_pilot` entry, lead-signed by its fixed note when `signed`.
+/// Returns the pin and the config digest.
+fn with_gate(root: &Path, spec: &mut Value, signed: bool) -> (PilotPin, String) {
+    let pin = gate_pin();
+    let bytes = m5_pilot_config_bytes(pin.clone(), 0.0);
+    let digest = sha256_hex(&bytes);
+    spec["pilots"] = json!({"gate": {"config": write_pin(root, "gate-config.json", &bytes)}});
+    let path = spec["manifest"]["path"].as_str().unwrap().to_owned();
+    let seq = fs::read_to_string(path)
+        .unwrap()
+        .matches("## Entry ")
+        .count()
+        + 1;
+    let mut body = json!({"role":"gate","pin":pin,"config_sha256":digest});
+    if signed {
+        let note = format!("Gate 5 note.\n{GATE_LINE}\n");
+        let name = format!("entry-{seq}.note.md");
+        fs::write(root.join(&name), &note).unwrap();
+        body["signature_line"] = json!(GATE_LINE);
+        body["note_path"] = json!(name);
+        body["note_sha256"] = json!(sha256_hex(note.as_bytes()));
+    }
+    with_entry(root, spec, "m5_pilot", body);
+    (pin, digest)
+}
+
+/// What `m5::admit` and `m5::config` make of `run` on `spec`.
+fn plan_of(root: &Path, spec: &Value, run: &str) -> ResultBox<RunConfig> {
+    let inputs: m5::M5Inputs = serde_json::from_value(spec.clone())?;
+    let admitted = m5::admit(&inputs)?;
+    m5::config(
+        &m5_args(root, "m5-prepare", run),
+        &inputs,
+        &admitted,
+        run,
+        OpenIntent::PrepareFresh,
+    )
+}
+
+/// B1 prepared on host-a, and K1's directory standing as a completed K1
+/// (`complete`) or as an interrupted one, as K2's entry reads it read-only.
+fn lineage_through_k1(root: &Path, spec: &Value, complete: bool) {
+    m5_set_host(Some("host-a"));
+    m5_launch(&m5_args(root, "m5-prepare", "b1"), spec).unwrap();
+    let k1 = plan_of(root, spec, "k1").unwrap();
+    let last = k1.update_range[1] - 1;
+    let dir = root.join("k1");
+    fs::create_dir_all(dir.join(format!("updates/update-{last:04}"))).unwrap();
+    fs::write(dir.join("run.json"), b"{}").unwrap();
+    fs::write(dir.join("runner.lock"), b"").unwrap();
+    if complete {
+        fs::write(
+            dir.join(format!("updates/update-{last:04}/commit.json")),
+            b"{}",
+        )
+        .unwrap();
+    } else {
+        fs::write(dir.join("runner-active.json"), b"{}").unwrap();
+    }
+    // The lineage lock B1's preparation left: K2's pause must not create it.
+    let lock = m5::lineage_lock_path(root, 1);
+    if lock.exists() {
+        fs::remove_file(lock).unwrap();
+    }
+}
+
+/// The whole root, the lineage lock's presence included.
+fn whole(root: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+    m5_tree(root, &root.join("no-such-entry"))
+}
+
+#[test]
+fn pr5_k2_without_gate_5_pauses_at_entry_and_writes_nothing() {
+    // Rulings Q3: with K1 complete and no Gate 5, m5-prepare and m5-run of k2
+    // are K2Paused, before any write (the lineage lock included), with advice
+    // that clears nothing and the launcher's own exit status.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    lineage_through_k1(&root.0, &spec, true);
+    for stage in ["m5-prepare", "m5-run"] {
+        let before = whole(&root.0);
+        fs::write(root.0.join("m5-inputs"), spec.to_string()).unwrap();
+        let error = m5_launch_unchecked(&m5_args(&root.0, stage, "k2")).unwrap_err();
+        assert_eq!(whole(&root.0), before, "{stage}: {error}");
+        assert!(error.is::<m5::K2Paused>(), "{stage}: {error}");
+        assert_eq!(exit_status(error.as_ref()), m5::K2_PAUSED_EXIT);
+        let message = error.to_string();
+        assert!(message.contains("Gate 5"), "{message}");
+        assert!(message.contains("nothing is cleared"), "{message}");
+        assert!(!message.contains("have the lead clear"), "{message}");
+        assert!(!m5::lineage_lock_path(&root.0, 1).exists());
+        assert!(!root.0.join("k2").exists());
+    }
+    // A refusal that is no pause keeps the launcher's usual status.
+    assert_eq!(
+        exit_status(&*Box::<dyn std::error::Error>::from("refused")),
+        1
+    );
+    m5_set_host(None);
+}
+
+#[test]
+fn pr5_k2_before_k1_completes_is_refused_as_such_first() {
+    // Rulings Q3, order: an interrupted K1 is refused as such, never a pause.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    lineage_through_k1(&root.0, &spec, false);
+    let before = whole(&root.0);
+    fs::write(root.0.join("m5-inputs"), spec.to_string()).unwrap();
+    let error = m5_launch_unchecked(&m5_args(&root.0, "m5-prepare", "k2")).unwrap_err();
+    assert_eq!(whole(&root.0), before);
+    assert!(!error.is::<m5::K2Paused>(), "{error}");
+    assert_eq!(exit_status(error.as_ref()), 1);
+    assert!(error.to_string().contains("not a completed K1"), "{error}");
+    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::Inspect);
+    m5_set_host(None);
+}
+
+#[test]
+fn pr5_gate_5_is_one_signed_entry_read_only_for_gate_work() {
+    // Rulings Q1 and Q2: the gate entry is lead-signed, refused at admission
+    // otherwise (for every stage, never read as Gate 5 absent); the inputs'
+    // pilots map names only declared roles; a gate entry whose input is missing
+    // or differs refuses gate work only.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    let mut unsigned = spec.clone();
+    with_gate(&root.0, &mut unsigned, false);
+    let error = m5_b1_config_error(&root.0, &unsigned).unwrap();
+    assert!(error.contains("lead-signed"), "{error}");
+    let mut unknown = spec.clone();
+    unknown["pilots"] = json!({"gate2": {"config": spec["pilot_config"].clone()}});
+    let error = m5_b1_config_error(&root.0, &unknown).unwrap();
+    assert!(error.contains("unknown role"), "{error}");
+
+    let mut gated = spec.clone();
+    let (gate, digest) = with_gate(&root.0, &mut gated, true);
+    assert_eq!(m5_b1_config_error(&root.0, &gated), None);
+    // K2's plan plays the gate from update 0: no switch, the gate's config bound.
+    let k2 = plan_of(&root.0, &gated, "k2").unwrap();
+    assert_eq!(
+        k2.pilot,
+        PilotSchedule {
+            initial: PilotSelection::Checkpoint { pin: gate.clone() },
+            switch: None,
+        }
+    );
+    let binding = k2.m5.as_ref().unwrap();
+    assert_eq!(binding.gate_config_sha256.as_deref(), Some(digest.as_str()));
+    assert_eq!(binding.pilot_config_sha256, spec["pilot_config"]["sha256"]);
+    assert_eq!(
+        k2.checkpoint_pilot_config(&gate, PilotRole::Initial)
+            .unwrap()
+            .pin,
+        gate
+    );
+    assert!(k2
+        .checkpoint_pilot_config(&m5_p1(), PilotRole::Initial)
+        .is_err());
+    assert!(k2.preflight_open().is_ok());
+    // B1 and K1 keep P1 and bind no gate digest.
+    let k1 = plan_of(&root.0, &gated, "k1").unwrap();
+    assert_eq!(k1.m5.as_ref().unwrap().gate_config_sha256, None);
+    assert_eq!(
+        k1.pilot.initial,
+        PilotSelection::Checkpoint { pin: m5_p1() }
+    );
+    // Gate 5 recorded but its input missing, or another config: gate work only
+    // is refused.
+    let mut missing = gated.clone();
+    missing.as_object_mut().unwrap().remove("pilots");
+    assert_eq!(m5_b1_config_error(&root.0, &missing), None);
+    let error = plan_of(&root.0, &missing, "k2").unwrap_err().to_string();
+    assert!(error.contains("pilots.gate.config"), "{error}");
+    let mut other = gated.clone();
+    other["pilots"]["gate"]["config"] = spec["pilot_config"].clone();
+    assert_eq!(m5_b1_config_error(&root.0, &other), None);
+    assert!(plan_of(&root.0, &other, "k2").is_err());
+}
+
+#[test]
+fn pr5_k2_under_gate_5_needs_its_lineages_k1_and_writes_nothing_when_refused() {
+    // With Gate 5, K2 passes its entry and plans from K1's training entry:
+    // without it, a typed refusal before any write.
+    let root = Scratch::new();
+    let (_, mut spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec).unwrap();
+    with_gate(&root.0, &mut spec, true);
+    let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k2"), &spec).unwrap_err();
+    assert!(!error.is::<m5::K2Paused>(), "{error}");
+    assert!(error.to_string().contains("missing k1 entry"), "{error}");
+    assert!(!root.0.join("k2").exists());
+    m5_set_host(None);
+}
+
+#[test]
+fn pr5_k2_phase_reads_play_the_gate_under_gate_5() {
+    // D11:95 and D11:249: a K2 mark's read binds the gate's pin and config.
+    // Ordinal 8 of the S = 0.09 map is k2-64.
+    let root = Scratch::new();
+    let text = with_panel_evidence(
+        &root.0,
+        &parity_manifest(
+            "v1 dose-0 fresh",
+            &[
+                ("\"set\": \"dose-0\"", "\"set\": \"dose-8\""),
+                ("prep-dose-0/exec-0", "prep-dose-8/exec-0"),
+            ],
+        ),
+    );
+    let manifest: Value = serde_json::from_str(&text).unwrap();
+    let (args, spec) = read_fixture(&root.0, "dose-8", &text);
+    let p1 = serde_json::to_value(m5_spec_p1(&spec)).unwrap();
+    let p1_config = spec["pilot_config"]["sha256"].clone();
+    // Without Gate 5: refused as a K2-phase read.
+    let mut without = spec.clone();
+    let entry = read_set_binding(&spec, &manifest, p1.clone(), &p1_config);
+    with_entry(&root.0, &mut without, "m5_read_set", entry);
+    fs::write(&args.inputs, without.to_string()).unwrap();
+    let error = m5_launch_unchecked(&args).unwrap_err().to_string();
+    assert!(error.contains("K2-phase read"), "{error}");
+    assert!(error.contains("Gate 5"), "{error}");
+    // Under Gate 5, a binding naming P1 is refused.
+    let mut gated = spec.clone();
+    let (gate, digest) = with_gate(&root.0, &mut gated, true);
+    let mut on_p1 = gated.clone();
+    let entry = read_set_binding(&spec, &manifest, p1, &p1_config);
+    with_entry(&root.0, &mut on_p1, "m5_read_set", entry);
+    fs::write(&args.inputs, on_p1.to_string()).unwrap();
+    let error = m5_launch_unchecked(&args).unwrap_err().to_string();
+    assert!(error.contains("the gate's pin and config"), "{error}");
+    // Bound to the gate it gets past its binding (the fixture's K2 never
+    // trained, so its mark checkpoint is the next refusal).
+    let mut on_gate = gated.clone();
+    let entry = read_set_binding(
+        &spec,
+        &manifest,
+        serde_json::to_value(&gate).unwrap(),
+        &json!(digest),
+    );
+    with_entry(&root.0, &mut on_gate, "m5_read_set", entry);
+    fs::write(&args.inputs, on_gate.to_string()).unwrap();
+    let error = m5_launch_unchecked(&args).unwrap_err().to_string();
+    assert!(error.contains("commit.json"), "{error}");
+    assert!(!root.0.join("dose-m5/v1/dose-8/exec-0").exists());
+}
+
+#[test]
+fn pr5_b1_and_k1_reads_never_play_the_gate() {
+    let root = Scratch::new();
+    let text = parity_manifest("v1 dose-0 fresh", &[]);
+    let manifest: Value = serde_json::from_str(&text).unwrap();
+    let (args, mut spec) = read_fixture(&root.0, "dose-0", &text);
+    let (gate, digest) = with_gate(&root.0, &mut spec, true);
+    let entry = read_set_binding(
+        &spec,
+        &manifest,
+        serde_json::to_value(&gate).unwrap(),
+        &json!(digest),
+    );
+    with_entry(&root.0, &mut spec, "m5_read_set", entry);
+    fs::write(&args.inputs, spec.to_string()).unwrap();
+    let error = m5_launch_unchecked(&args).unwrap_err().to_string();
+    assert!(error.contains("P1's pin and config"), "{error}");
+}

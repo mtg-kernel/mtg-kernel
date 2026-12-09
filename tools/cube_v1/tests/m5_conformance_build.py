@@ -173,7 +173,53 @@ def binding_cases(trees: dict, cases: list) -> None:
          "a flagged Q8 record with the lead's signed authorization", {4: sizing_note})
     k2 = parity_manifest("v2 dose-11, the last ordinal")
     case("D15", k2, BASE + [restart, panel2, read_set_entry(k2)], "refused",
-         "a K2-phase read plays the gate pilot, admitted only in PR5", {seq: note})
+         "a K2-phase read plays the gate pilot, refused without Gate 5's signed gate entry", {seq: note})
+    gate_cases(case, v1, panel, v2, panel2, k2, restart, note)
+
+
+GATE_PIN = P1_PIN | {"checkpoint_sha256": hexd(0x51), "after_state_sha256": hexd(0x52)}
+GATE_CONFIG = hexd(0x56)
+
+
+def gate_cases(case, v1: dict, panel: dict, v2: dict, panel2: dict, k2: dict, restart: dict, note: str) -> None:
+    """PR5 (rulings Q1, Q6): Gate 5's m5_pilot gate entry is lead-signed (its K2 launch authorization) and a
+    K2 mark's read binds the gate's pin and config; every other set keeps P1's, and a P1 entry is unsigned."""
+    restart_seq = len(BASE) + 1
+    gate_seq = restart_seq + 1
+    gate, gate_note = signed({"kind": "m5_pilot", "role": "gate", "pin": GATE_PIN, "config_sha256": GATE_CONFIG},
+                             gate_seq, "Research lead, K2 is authorized under the gate pilot")
+    notes = {restart_seq: note, gate_seq: gate_note}
+    on_gate = read_set_entry(k2, pilot=GATE_PIN, config_sha256=GATE_CONFIG)
+    case("K01", k2, BASE + [restart, gate, panel2, on_gate], "bound",
+         "a K2-phase read bound to the gate's pin and config under Gate 5's signed entry", notes)
+    case("K02", k2, BASE + [restart, gate, panel2, read_set_entry(k2)], "refused",
+         "a K2-phase read that names P1's pin and config", notes)
+    unsigned = {"kind": "m5_pilot", "role": "gate", "pin": GATE_PIN, "config_sha256": GATE_CONFIG}
+    case("K03", k2, BASE + [restart, unsigned, panel2, on_gate], "refused",
+         "an unsigned gate entry is refused, never read as Gate 5 absent", {restart_seq: note})
+    pending, pending_note = signed(dict(unsigned), gate_seq, "Research lead, pending the gate's certification")
+    case("K04", k2, BASE + [restart, pending, panel2, on_gate], "refused",
+         "a gate signature line that is still pending", {restart_seq: note, gate_seq: pending_note})
+    other_note = "Gate note.\nResearch lead, something else\n"
+    off_note = dict(gate, note_sha256=sha(other_note))
+    case("K05", k2, BASE + [restart, off_note, panel2, on_gate], "refused",
+         "a gate signature line that is not a line of its signed note",
+         {restart_seq: note, gate_seq: other_note})
+    signed_p1, p1_note = signed(dict(BASE[2]), 3, "Research lead, P1 is certified")
+    case("K06", v1, BASE[:2] + [signed_p1, BASE[3], panel, read_set_entry(v1)], "refused",
+         "P1's entry carries no signature fields", {3: p1_note})
+    other_role = dict(BASE[2], role="gate2")
+    case("K07", v1, BASE + [other_role, panel, read_set_entry(v1)], "refused",
+         "an m5_pilot entry names an undeclared role")
+    v1_gate_seq = len(BASE) + 1
+    v1_gate, v1_gate_note = signed(dict(unsigned), v1_gate_seq, "Research lead, K2 is authorized under the gate")
+    case("K08", v1, BASE + [v1_gate, panel, read_set_entry(v1)], "bound",
+         "a B1 or K1 read keeps P1's binding beside Gate 5's entry", {v1_gate_seq: v1_gate_note})
+    case("K09", v1, BASE + [v1_gate, panel, read_set_entry(v1, pilot=GATE_PIN, config_sha256=GATE_CONFIG)],
+         "refused", "a B1 or K1 read bound to the gate's pin", {v1_gate_seq: v1_gate_note})
+    second, second_note = signed(dict(unsigned), gate_seq + 1, "Research lead, a second gate")
+    case("K10", k2, BASE + [restart, gate, second, panel2, on_gate], "refused",
+         "two gate entries", notes | {gate_seq + 1: second_note})
 
 
 # ---------------------------------------------------------------------------------------------

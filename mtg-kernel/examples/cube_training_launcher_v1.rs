@@ -19,7 +19,8 @@
 //! After b1 completes, prepare k1 under the same ROOT with its new prefix.
 //!
 //! M5 (D11) uses its own stages and inputs:
-//! `cube_training_launcher_v1 m5-prepare|m5-run ROOT b<n>|k1|k1r<n> INPUTS.json --threads N`,
+//! `cube_training_launcher_v1 m5-prepare|m5-run ROOT b<n>|k1|k1r<n>|k2|k2r<n> INPUTS.json --threads N`
+//! (K2 plays the gate and pauses at entry, exit status 75, until Gate 5's signed gate entry),
 //! and `m4-smoke ROOT smoke INPUTS.json --threads N` for D15's isolated uniform smoke.
 //! See `cube_training_launcher/m5.rs` for the M5 inputs and manifest entries.
 //!
@@ -575,7 +576,7 @@ impl Args {
             }
         }
         let [stage, root, run, inputs, threads_flag, threads, rest @ ..] = args else {
-            return Err("usage: prepare|run ROOT b<n>|k<n> INPUTS.json --threads N [--resume-entry SEQ --records-repository PATH] [--typed-uniform-pilot] [--fill-pod-tails] | m5-prepare|m5-run ROOT b<n>|k<n>|k<n>r<m> M5-INPUTS.json --threads N [--resume-entry SEQ --records-repository PATH] (k2 waits for Gate 5) | m4-smoke ROOT RUN M5-INPUTS.json --threads N".into());
+            return Err("usage: prepare|run ROOT b<n>|k<n> INPUTS.json --threads N [--resume-entry SEQ --records-repository PATH] [--typed-uniform-pilot] [--fill-pod-tails] | m5-prepare|m5-run ROOT b<n>|k<n>|k<n>r<m> M5-INPUTS.json --threads N [--resume-entry SEQ --records-repository PATH] (k2 plays the gate; exit 75 while it waits for Gate 5) | m4-smoke ROOT RUN M5-INPUTS.json --threads N".into());
         };
         let threads = threads.parse()?;
         let (mode, prepare) = match stage.as_str() {
@@ -1026,10 +1027,26 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
-            let _ = emit(failure_receipt(&args, e.as_ref()));
+            let mut receipt = failure_receipt(&args, e.as_ref());
+            let status = exit_status(e.as_ref());
+            if status == m5::K2_PAUSED_EXIT {
+                receipt["status"] = json!("paused");
+            }
+            let _ = emit(receipt);
             eprintln!("{e}");
-            ExitCode::FAILURE
+            ExitCode::from(status)
         }
+    }
+}
+
+/// The launcher's exit statuses: 0 success; 1 a failure or refusal; 75
+/// (`m5::K2_PAUSED_EXIT`) K2 paused at entry for Gate 5 (PR5 rulings Q3), so
+/// an orchestrator tells a pause from a failure.
+fn exit_status(error: &(dyn std::error::Error + 'static)) -> u8 {
+    if error.is::<m5::K2Paused>() {
+        m5::K2_PAUSED_EXIT
+    } else {
+        1
     }
 }
 
