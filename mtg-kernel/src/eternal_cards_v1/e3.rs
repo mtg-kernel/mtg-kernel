@@ -658,7 +658,7 @@ impl E3ChoiceV1 {
             .find(|binding| binding.object == object)
     }
 
-    fn prompt(&self) -> PendingEffectChoice {
+    pub(crate) fn prompt(&self) -> PendingEffectChoice {
         PendingEffectChoice::SelectTargets {
             player: self.player,
             path: self.path.clone(),
@@ -708,6 +708,13 @@ pub(crate) fn validate_selection(
         || pending.frames != choice.remaining
     {
         return Err("eternal choice prompt changed its shape".to_string());
+    }
+    // A Storm copy's retarget prompt is the one `stage_copy_retargets`
+    // offers (round 8, audit finding 5).
+    if matches!(choice.kind, E3ChoiceKindV1::RetargetCopyV1 { .. })
+        && !storm_retarget_offered_v1(state, pending.ctx.controller, choice)
+    {
+        return Err("Storm copy retarget prompt changed its shape".to_string());
     }
     if let E3ChoiceKindV1::E8aV1(
         crate::eternal_legacy_e8a_v1::E8aChoiceV1::VialHandToBattlefieldV1 { paid_at },
@@ -3068,6 +3075,13 @@ pub(crate) fn targeted_storm_printing(card_def: u16) -> bool {
         .is_some_and(|def| has_storm(def.name) && def.target_spec != TargetSpec::None)
 }
 
+/// The Storm cast records (`StormCastV1`) this game keeps.
+pub(crate) fn storm_cast_records_v1(state: &GameState) -> &[StormCastV1] {
+    e3(state)
+        .map(|e3| e3.storm_casts.as_slice())
+        .unwrap_or_default()
+}
+
 /// Records a Storm spell's targets as it is cast, for copies made after it
 /// has left the stack.
 pub(crate) fn note_cast(state: &mut GameState, stack_item: StackItemId) {
@@ -3132,6 +3146,7 @@ pub(crate) fn storm_copies(
         record.target_spec,
     )
     .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
+    step_bound_v1::crossed_native_v1(state)?;
     stage_copy_retargets(state, continuation, copies, path)
 }
 
@@ -3150,10 +3165,9 @@ fn finalize_storm_copy_targets(
 ) -> Result<(), String> {
     crate::engine::finish_spell_copy_targets(state, copy, target)?;
     // A crossing ends the interval at its charge: nothing is read or written
-    // after it (rounds 6 and 7).
-    if step_bound_v1::crossed_v1(state).is_err() {
-        return Ok(());
-    }
+    // after it (rounds 6 and 7), and the caller stops there too (round 8,
+    // audit finding 10).
+    step_bound_v1::crossed_native_v1(state)?;
     let recorded = state
         .engine
         .event_history
@@ -3180,36 +3194,93 @@ fn stage_copy_retargets(
     path: Vec<u16>,
 ) -> Result<bool, String> {
     while !copies.is_empty() {
+        // Nothing runs on after a crossing (round 8, audit finding 10).
+        #[cfg(test)]
+        step_bound_v1::late_reads_v1::note_if_crossed(state, "Storm copy retarget staging");
+        step_bound_v1::crossed_native_v1(state)?;
         let copy = copies.remove(0);
         let candidates = crate::engine::spell_copy_retarget_candidates(state, copy);
         if candidates.is_empty() {
             finalize_storm_copy_targets(state, copy, None)?;
             continue;
         }
-        let bindings = candidates
-            .iter()
-            .filter_map(|target| match *target {
-                Target::Object(object) => Some(bind(state, object)),
-                _ => None,
-            })
-            .collect();
-        offer(
-            continuation,
-            E3ChoiceV1 {
-                kind: E3ChoiceKindV1::RetargetCopyV1 { copy, rest: copies },
-                player: continuation.ctx.controller,
-                candidates,
-                bindings,
-                min: 0,
-                max: 1,
-                ordered: false,
-                path,
-                remaining: continuation.frames.clone(),
-            },
+        let choice = retarget_copy_choice_v1(
+            state,
+            continuation.ctx.controller,
+            copy,
+            copies,
+            candidates,
+            path,
+            continuation.frames.clone(),
         );
+        offer(continuation, choice);
         return Ok(true);
     }
     Ok(false)
+}
+
+/// The retarget prompt for a Storm copy: its trigger's controller chooses up
+/// to one of the copy's retarget candidates, unordered.
+fn retarget_copy_choice_v1(
+    state: &GameState,
+    player: PlayerId,
+    copy: StackItemId,
+    rest: Vec<StackItemId>,
+    candidates: Vec<Target>,
+    path: Vec<u16>,
+    remaining: Vec<EffectFrame>,
+) -> E3ChoiceV1 {
+    let bindings = candidates
+        .iter()
+        .filter_map(|target| match *target {
+            Target::Object(object) => Some(bind(state, object)),
+            _ => None,
+        })
+        .collect();
+    E3ChoiceV1 {
+        kind: E3ChoiceKindV1::RetargetCopyV1 { copy, rest },
+        player,
+        candidates,
+        bindings,
+        min: 0,
+        max: 1,
+        ordered: false,
+        path,
+        remaining,
+    }
+}
+
+/// Whether `choice` is the retarget prompt `stage_copy_retargets` offers the
+/// controller `player` of a resolving Storm trigger for its copy (round 8,
+/// audit finding 5): exactly that copy's candidates (some), with their
+/// bindings, up to one unordered, at the program's root, with no frames left
+/// to resume. The candidates are compared as a set: a rebuilt game can
+/// renumber their identities, and with them the order the engine lists
+/// them in (B21).
+pub(crate) fn storm_retarget_offered_v1(
+    state: &GameState,
+    player: PlayerId,
+    choice: &E3ChoiceV1,
+) -> bool {
+    let E3ChoiceKindV1::RetargetCopyV1 { copy, rest } = &choice.kind else {
+        return false;
+    };
+    let mut offered = crate::engine::spell_copy_retarget_candidates(state, *copy);
+    let mut saved = choice.candidates.clone();
+    offered.sort_by_key(target_key);
+    saved.sort_by_key(target_key);
+    !offered.is_empty()
+        && saved == offered
+        && *choice
+            == retarget_copy_choice_v1(
+                state,
+                player,
+                *copy,
+                rest.clone(),
+                choice.candidates.clone(),
+                Vec::new(),
+                Vec::new(),
+            )
 }
 
 /// Flusterstorm: "Counter target instant or sorcery spell unless its
