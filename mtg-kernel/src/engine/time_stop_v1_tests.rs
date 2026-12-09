@@ -1668,7 +1668,8 @@ fn step_bound_a_natural_result_keeps_precedence_over_a_crossing_in_a_metered_fra
             world.mandatory_loop_draw_v1 =
                 Some(crate::mandatory_loop_v1::MandatoryLoopDrawV1 { period: 2 })
         };
-        let ends: [(&str, &dyn Fn(&mut GameState)); 2] = [("loss", &loss), ("draw", &draw)];
+        type End<'a> = (&'a str, &'a dyn Fn(&mut GameState));
+        let ends: [End; 2] = [("loss", &loss), ("draw", &draw)];
         for (name, end) in ends {
             let over_world = || {
                 let mut world = state.clone();

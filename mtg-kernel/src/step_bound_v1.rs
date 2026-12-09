@@ -2635,7 +2635,8 @@ mod tests {
     /// (Frames: the Time Stop tests' halt and natural-result cases.)
     #[test]
     fn an_earlier_terminal_keeps_precedence_at_every_settle_site() {
-        let kinds: [(&str, fn(&mut GameState)); 3] = [
+        type Kind = (&'static str, fn(&mut GameState));
+        let kinds: [Kind; 3] = [
             ("halt", |state| {
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(7)))
