@@ -3055,8 +3055,16 @@ pub(crate) fn has_storm(name: &str) -> bool {
 /// Whether a Storm trigger copies a targeted spell, whose copies may choose
 /// new targets.
 pub(crate) fn targeted_storm(binding: &crate::effect::StormCopyBindingV1) -> bool {
+    targeted_storm_printing(binding.source_contract.card_def)
+}
+
+/// Whether Storm copies of the printing `card_def` choose new targets in the
+/// retarget flow (`storm_copies`): a Storm spell with a target. Restore
+/// reads it from a batch's copy creation records (round 5), so it depends on
+/// the printing alone.
+pub(crate) fn targeted_storm_printing(card_def: u16) -> bool {
     CARD_DEFS
-        .get(usize::from(binding.source_contract.card_def))
+        .get(usize::from(card_def))
         .is_some_and(|def| has_storm(def.name) && def.target_spec != TargetSpec::None)
 }
 
@@ -3131,16 +3139,30 @@ pub(crate) fn storm_copies(
 /// (`StormCopyTargetsFinalizedV1`, round 4): restore counts these records to
 /// tell which copy the next retarget prompt offers. An answered copy and one
 /// kept automatically write the same record. Bookkeeping: no step charge.
+///
+/// A copy whose batch has no batch record was made before the records
+/// existed (a save from before #1165, restored at its retarget prompt): it
+/// keeps that build's record-less convention and writes none (round 5).
 fn finalize_storm_copy_targets(
     state: &mut GameState,
     copy: StackItemId,
     target: Option<Target>,
 ) -> Result<(), String> {
     crate::engine::finish_spell_copy_targets(state, copy, target)?;
-    state
+    let recorded = state
         .engine
         .event_history
-        .push_uncharged_v1(crate::event::CommittedEvent::StormCopyTargetsFinalizedV1 { copy });
+        .of_kinds_v2(&[crate::event_history_v1::EventKindV1::StormCopiesCreatedV1])
+        .any(|(_, event)| {
+            matches!(event, CommittedEvent::StormCopiesCreatedV1 { copies, .. }
+                if copies.contains(&copy))
+        });
+    if recorded {
+        state
+            .engine
+            .event_history
+            .push_uncharged_v1(CommittedEvent::StormCopyTargetsFinalizedV1 { copy });
+    }
     Ok(())
 }
 
