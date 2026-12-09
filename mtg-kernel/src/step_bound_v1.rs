@@ -791,7 +791,7 @@ impl PreviewMeterV1 {
         budget.steps = self.steps.get();
         scratch.engine.event_history.set_step_budget_v1(budget);
         let mut scratch = DriverWorldV1::marked_if(self.driver, scratch);
-        let result = work(&mut *scratch);
+        let result = work(&mut scratch);
         self.steps
             .set(scratch.engine.event_history.step_budget_v1().steps);
         result
@@ -1279,7 +1279,7 @@ pub(crate) fn on_driver_copy_v1<T>(
     work: impl FnOnce(&mut GameState) -> T,
 ) -> T {
     let mut copy = mark_driver_copy_v1(world, copy);
-    work(&mut *copy)
+    work(&mut copy)
 }
 
 /// [`validate_metered_v1`] when `state` is a driver world: the validation of
@@ -2571,7 +2571,7 @@ mod tests {
         assert!(outside.iter().all(|&(_, marked)| !marked), "{outside:?}");
         let inside = {
             let mut driver = enter_driver_world_v1(&mut state);
-            carriers(&mut *driver)
+            carriers(&mut driver)
         };
         let expected = [
             ("staged transaction", true),
