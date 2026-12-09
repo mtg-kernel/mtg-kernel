@@ -777,7 +777,11 @@ impl PreviewMeterV1 {
     }
 
     /// Runs `work` on `scratch` from this meter's steps and keeps the steps
-    /// it spent.
+    /// it spent. Only the steps are kept: the scratch copy's own crossing
+    /// source (`halt_source`) and halt are discarded with it. A preview's
+    /// crossing ends the preview, and its owner settles that crossing at its
+    /// own source ([`Self::carry_to`], then the caller's `stop_crossed_at_v1`),
+    /// as for every discarded preview (round 3, advisory).
     pub(crate) fn run<T>(
         &self,
         scratch: &mut GameState,
@@ -786,8 +790,8 @@ impl PreviewMeterV1 {
         let mut budget = scratch.engine.event_history.step_budget_v1();
         budget.steps = self.steps.get();
         scratch.engine.event_history.set_step_budget_v1(budget);
-        let _copy = self.driver.then(|| enter_driver_world_v1(scratch));
-        let result = work(scratch);
+        let mut scratch = DriverWorldV1::marked_if(self.driver, scratch);
+        let result = work(&mut *scratch);
         self.steps
             .set(scratch.engine.event_history.step_budget_v1().steps);
         result
@@ -1140,6 +1144,11 @@ pub(crate) fn validate_metered_v1<T>(
 ) -> Result<T, StopV1> {
     crossed_v1(state)?;
     let mut meter = state.engine.event_history.step_budget_v1();
+    // An established halt keeps its precedence over a crossing in this
+    // frame, as at the driver's entry (round 3, ruling 2).
+    if let Some(halt) = state.engine.halted {
+        meter.halt_before_overrun.get_or_insert(halt);
+    }
     let result = validate_with_meter_v1(state, &mut meter, validate);
     state.engine.event_history.set_step_budget_v1(meter);
     match result {
@@ -1158,22 +1167,72 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Marks a driver world while it lives (dropped on return).
+/// A world, marked as a driver world while this guard lives (or left
+/// unmarked: [`Self::marked_if`]). The guard holds the world's exclusive
+/// borrow and is the only access to it, through `Deref`/`DerefMut`, so a
+/// marked world cannot move or be replaced while it is marked: its address
+/// on the thread's list always names it (round 3, ruling 1). Dropping the
+/// guard unmarks it; marks end in the reverse order of their start, and
+/// each drop checks that it removes its own mark. A staged world is
+/// adopted with [`Self::adopt_into`], which unmarks it first.
 #[must_use = "the driver world is marked only while this guard lives"]
-pub(crate) struct DriverWorldV1(());
+pub(crate) struct DriverWorldV1<'w> {
+    world: &'w mut GameState,
+    marked: Option<*const GameState>,
+}
 
-impl Drop for DriverWorldV1 {
-    fn drop(&mut self) {
-        DRIVER_WORLDS_V1.with(|worlds| {
-            worlds.borrow_mut().pop();
+impl<'w> DriverWorldV1<'w> {
+    /// `world`, marked as a driver world when `mark` holds.
+    pub(crate) fn marked_if(mark: bool, world: &'w mut GameState) -> Self {
+        let marked = mark.then(|| {
+            let at = std::ptr::from_ref::<GameState>(world);
+            DRIVER_WORLDS_V1.with(|worlds| worlds.borrow_mut().push(at));
+            at
         });
+        Self { world, marked }
+    }
+
+    /// Replaces `world` with this staged world (as `*world = staged`), after
+    /// unmarking it. The staged binding keeps `world`'s former value, which
+    /// its owner drops.
+    pub(crate) fn adopt_into(mut self, world: &mut GameState) {
+        self.unmark();
+        std::mem::swap(world, self.world);
+    }
+
+    fn unmark(&mut self) {
+        if let Some(at) = self.marked.take() {
+            DRIVER_WORLDS_V1.with(|worlds| {
+                let popped = worlds.borrow_mut().pop();
+                debug_assert_eq!(popped, Some(at), "driver-world marks end in LIFO order");
+            });
+        }
+    }
+}
+
+impl std::ops::Deref for DriverWorldV1<'_> {
+    type Target = GameState;
+
+    fn deref(&self) -> &GameState {
+        self.world
+    }
+}
+
+impl std::ops::DerefMut for DriverWorldV1<'_> {
+    fn deref_mut(&mut self) -> &mut GameState {
+        self.world
+    }
+}
+
+impl Drop for DriverWorldV1<'_> {
+    fn drop(&mut self) {
+        self.unmark();
     }
 }
 
 /// Marks `state` as the world of the driver call now starting.
-pub(crate) fn enter_driver_world_v1(state: &GameState) -> DriverWorldV1 {
-    DRIVER_WORLDS_V1.with(|worlds| worlds.borrow_mut().push(std::ptr::from_ref(state)));
-    DriverWorldV1(())
+pub(crate) fn enter_driver_world_v1(state: &mut GameState) -> DriverWorldV1<'_> {
+    DriverWorldV1::marked_if(true, state)
 }
 
 /// Whether `state` is a driver world: one whose step budget is its driver
@@ -1199,13 +1258,17 @@ pub(crate) fn is_driver_world_v1(state: &GameState) -> bool {
 /// ([`staged_transaction_v1`], [`try_staged_effect_v1`],
 /// [`PreviewMeterV1::run`], [`on_driver_copy_v1`]) or, where the copy is
 /// built and carried by its own site, by this guard taken where the copy is
-/// made (the copy stays in place while the guard lives, at most moving into
-/// `world` as the guard's scope ends). A copy of any other world, and a copy
-/// whose budget is not carried back (a read-only preview on a detached
-/// meter, a reconstruction or validation replay, whose budget goes to its
-/// validation frame), stays unmarked: its validations are #1170's.
-pub(crate) fn mark_driver_copy_v1(world: &GameState, copy: &GameState) -> Option<DriverWorldV1> {
-    is_driver_world_v1(world).then(|| enter_driver_world_v1(copy))
+/// made. The guard borrows the copy for as long as it is marked, and every
+/// access goes through it, so the copy cannot move while marked; it is
+/// adopted with [`DriverWorldV1::adopt_into`]. A copy of any other world,
+/// and a copy whose budget is not carried back (a read-only preview on a
+/// detached meter, a reconstruction or validation replay, whose budget goes
+/// to its validation frame), stays unmarked: its validations are #1170's.
+pub(crate) fn mark_driver_copy_v1<'w>(
+    world: &GameState,
+    copy: &'w mut GameState,
+) -> DriverWorldV1<'w> {
+    DriverWorldV1::marked_if(is_driver_world_v1(world), copy)
 }
 
 /// Runs `work` on `copy`, a copy of `world` whose budget is carried back to
@@ -1215,8 +1278,8 @@ pub(crate) fn on_driver_copy_v1<T>(
     copy: &mut GameState,
     work: impl FnOnce(&mut GameState) -> T,
 ) -> T {
-    let _copy = mark_driver_copy_v1(world, copy);
-    work(copy)
+    let mut copy = mark_driver_copy_v1(world, copy);
+    work(&mut *copy)
 }
 
 /// [`validate_metered_v1`] when `state` is a driver world: the validation of
@@ -1689,7 +1752,8 @@ pub(crate) fn drive<T: BoundHaltV1>(
 ) -> T {
     #[cfg(test)]
     let _call = unmetered_reconstructions_v1::enter();
-    let _world = enter_driver_world_v1(state);
+    let mut world = enter_driver_world_v1(state);
+    let state = &mut *world;
     let mut terminal = bound_terminal::<Decision>(state);
     let mut ran = None;
     if terminal.is_none() {
@@ -2490,8 +2554,8 @@ mod tests {
                 "site copy",
                 on_driver_copy_v1(state, &mut copy, |w| is_driver_world_v1(w)),
             ));
-            let guard = mark_driver_copy_v1(state, &copy);
-            marked.push(("site guard", is_driver_world_v1(&copy)));
+            let guard = mark_driver_copy_v1(state, &mut copy);
+            marked.push(("site guard", is_driver_world_v1(&guard)));
             drop(guard);
             marked.push(("site copy after its guard", is_driver_world_v1(&copy)));
             marked.push((
@@ -2506,8 +2570,8 @@ mod tests {
         let outside = carriers(&mut state);
         assert!(outside.iter().all(|&(_, marked)| !marked), "{outside:?}");
         let inside = {
-            let _driver = enter_driver_world_v1(&state);
-            carriers(&mut state)
+            let mut driver = enter_driver_world_v1(&mut state);
+            carriers(&mut *driver)
         };
         let expected = [
             ("staged transaction", true),

@@ -1984,7 +1984,7 @@ fn replay_general_input_v1(
     // A driver's own operation runs on its staged world as on the driver
     // world it replaces (#1093).
     let result = {
-        let _driver = driver.then(|| crate::step_bound_v1::enter_driver_world_v1(&staged));
+        let mut staged = crate::step_bound_v1::DriverWorldV1::marked_if(driver, &mut staged);
         invoke(&mut staged, operation)
     };
     // Round 23 (audit finding 8): a crossing string from the invocation is

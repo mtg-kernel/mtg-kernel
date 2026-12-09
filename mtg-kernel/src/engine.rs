@@ -35390,7 +35390,8 @@ fn action_matches_pending_activation_stage(
 pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
     #[cfg(test)]
     let _call = crate::step_bound_v1::unmetered_reconstructions_v1::enter();
-    let _world = crate::step_bound_v1::enter_driver_world_v1(state);
+    let mut world = crate::step_bound_v1::enter_driver_world_v1(state);
+    let state = &mut *world;
     if matches!(
         state.engine.halted,
         Some((UnsupportedMechanic::StepBoundExceeded, _))
@@ -39957,11 +39958,11 @@ fn begin_cast_ex(
     if state.objects.get(spell_id).zone == Zone::Graveyard
         && crate::event::has_potential_aberration_battlefield_v1(state)
     {
-        let mut scene = state.clone();
-        let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &scene);
+        let mut scene_world = state.clone();
+        let mut scene = crate::step_bound_v1::mark_driver_copy_v1(state, &mut scene_world);
         materialize_begin_cast_v1(&mut scene, player, spell_id, forced_cast_method);
         if crate::step_bound_v1::work_exceeded_v1(&scene) {
-            *state = scene;
+            scene.adopt_into(state);
             return;
         }
         if let Err(source) = validate_battlefield_pt(&scene) {
@@ -39972,7 +39973,7 @@ fn begin_cast_ex(
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
             return;
         }
-        *state = scene;
+        scene.adopt_into(state);
     } else {
         materialize_begin_cast_v1(state, player, spell_id, forced_cast_method);
     }
@@ -41326,8 +41327,8 @@ fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMeth
     let materialized = if to_zone == Zone::Graveyard
         && crate::event::has_potential_aberration_battlefield_v1(state)
     {
-        let mut scene = state.clone();
-        let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &scene);
+        let mut scene_world = state.clone();
+        let mut scene = crate::step_bound_v1::mark_driver_copy_v1(state, &mut scene_world);
         let materialized = materialize_aborted_cast_v1(&mut scene, &pending, cast_method);
         if stop_crossed_at_v1(&mut scene, pending.spell) {
             // Carry the settled source and budget from the discarded scene.
@@ -41338,7 +41339,7 @@ fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMeth
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
             return;
         }
-        *state = scene;
+        scene.adopt_into(state);
         materialized
     } else {
         let materialized = materialize_aborted_cast_v1(state, &pending, cast_method);
@@ -41589,13 +41590,13 @@ fn finish_martyr_reveal_v1(state: &mut GameState) -> Result<(), String> {
         .as_ref()
         .ok_or("Martyr activation absent")?
         .source;
-    let mut transaction = state.clone();
-    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &transaction);
+    let mut transaction_world = state.clone();
+    let mut transaction = crate::step_bound_v1::mark_driver_copy_v1(state, &mut transaction_world);
     finalize_activation(&mut transaction);
     // A crossing in the payment ends the reveal with the transaction as it
     // stood at the crossing; the boundary settles it.
     if crate::step_bound_v1::work_exceeded_v1(&transaction) {
-        *state = transaction;
+        transaction.adopt_into(state);
         return Ok(());
     }
     let item = transaction
@@ -41609,7 +41610,7 @@ fn finish_martyr_reveal_v1(state: &mut GameState) -> Result<(), String> {
     if crate::eternal_sideboard_s1d_v1::martyr::paid_count(&transaction, item)? != item.v4.x_value {
         return Err("Martyr paid reveal count changed at publication".into());
     }
-    *state = transaction;
+    transaction.adopt_into(state);
     Ok(())
 }
 
@@ -41810,14 +41811,15 @@ fn finalize_activation(state: &mut GameState) {
         // The new graveyard-count dependency can reject a final sacrifice
         // scene. Stage this one complete native payment, including real mana
         // abilities, before committing any mana, tap or sacrifice to the world.
-        let mut transaction = state.clone();
-        let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &transaction);
+        let mut transaction_world = state.clone();
+        let mut transaction =
+            crate::step_bound_v1::mark_driver_copy_v1(state, &mut transaction_world);
         let input =
             effect::fiend_artisan_v1::record_input(&mut transaction, &pending, frozen.source);
         // A crossing input receipt plans no payment: the transaction is kept
         // as it stood at the crossing.
         if crate::step_bound_v1::work_exceeded_v1(&transaction) {
-            *state = transaction;
+            transaction.adopt_into(state);
             true
         } else {
             match input {
@@ -41826,14 +41828,14 @@ fn finalize_activation(state: &mut GameState) {
                         && transaction.engine.halted.is_none() =>
                 {
                     frozen.fiend_input = index;
-                    *state = transaction;
+                    transaction.adopt_into(state);
                     true
                 }
                 _ => {
                     // The staged payment's crossing is this interval's: keep the
                     // transaction as it stood at the crossing.
                     if crate::step_bound_v1::work_exceeded_v1(&transaction) {
-                        *state = transaction;
+                        transaction.adopt_into(state);
                     }
                     false
                 }
@@ -41843,15 +41845,16 @@ fn finalize_activation(state: &mut GameState) {
         if owner.donated() {
             // The donated cost is a single sacrifice. Publish its departure
             // only with the successful native cost transaction.
-            let mut transaction = state.clone();
-            let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &transaction);
+            let mut transaction_world = state.clone();
+            let mut transaction =
+                crate::step_bound_v1::mark_driver_copy_v1(state, &mut transaction_world);
             let departure =
                 crate::fixed_source_damage_v3::capture_departure(&mut transaction, owner);
             // A crossing departure receipt plans no sacrifice payment: the
             // transaction is kept as it stood at the crossing, and the latch
             // check below ends the activation.
             if crate::step_bound_v1::work_exceeded_v1(&transaction) {
-                *state = transaction;
+                transaction.adopt_into(state);
                 true
             } else {
                 match departure {
@@ -41860,13 +41863,13 @@ fn finalize_activation(state: &mut GameState) {
                             && transaction.engine.halted.is_none() =>
                     {
                         frozen.fixed_departure = Some(index);
-                        *state = transaction;
+                        transaction.adopt_into(state);
                         true
                     }
                     _ => {
                         // As above: a crossing in the staged payment is kept.
                         if crate::step_bound_v1::work_exceeded_v1(&transaction) {
-                            *state = transaction;
+                            transaction.adopt_into(state);
                         }
                         false
                     }

@@ -294,29 +294,32 @@ fn replay(
     };
     // A driver's own operation runs on the staged world as on the driver
     // world it replaces (#1093).
-    let driver = driver.then(|| crate::step_bound_v1::enter_driver_world_v1(&staged));
-    let result: Result<_, StopV1> = match operation {
-        // The staged world continues the driver call's step budget
-        // (`step_bound_v1`): it replaces the live state with the work done.
-        OperationV1::Advance => Ok(Some(crate::engine::advance_until_decision_in_driver_v1(
-            &mut staged,
-        ))),
-        // A confirmed answer was admitted against its issued decision when
-        // it was given; its replay applies it without a second admission.
-        OperationV1::Step(action) => crate::engine::step_admitted_v1(&mut staged, action.clone())
-            .map(|()| None)
-            .map_err(StopV1::from),
-        OperationV1::EffectBatch(events) => {
-            crate::event::try_propose_and_commit_batch(&mut staged, events.clone())
-                .map(|()| None)
-                .map_err(StopV1::from)
-        }
-        OperationV1::StateBasedActions => {
-            crate::trigger::sba_fixed_point(&mut staged);
-            Ok(None)
+    let result: Result<_, StopV1> = {
+        let mut staged = crate::step_bound_v1::DriverWorldV1::marked_if(driver, &mut staged);
+        match operation {
+            // The staged world continues the driver call's step budget
+            // (`step_bound_v1`): it replaces the live state with the work done.
+            OperationV1::Advance => Ok(Some(crate::engine::advance_until_decision_in_driver_v1(
+                &mut staged,
+            ))),
+            // A confirmed answer was admitted against its issued decision when
+            // it was given; its replay applies it without a second admission.
+            OperationV1::Step(action) => {
+                crate::engine::step_admitted_v1(&mut staged, action.clone())
+                    .map(|()| None)
+                    .map_err(StopV1::from)
+            }
+            OperationV1::EffectBatch(events) => {
+                crate::event::try_propose_and_commit_batch(&mut staged, events.clone())
+                    .map(|()| None)
+                    .map_err(StopV1::from)
+            }
+            OperationV1::StateBasedActions => {
+                crate::trigger::sba_fixed_point(&mut staged);
+                Ok(None)
+            }
         }
     };
-    drop(driver);
     // The terminal world keeps the runner as it stood at the crossing.
     if let Some(terminal) = crate::step_bound_v1::crossed_terminal_at_v1(&mut staged, held_source) {
         *meter = staged.engine.event_history.step_budget_v1();

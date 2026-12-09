@@ -828,8 +828,9 @@ pub(crate) fn apply(
                 .collect::<Vec<_>>();
             // Resolve the chosen hand pile first, then its owner's ordered
             // graveyard pile. The order decision precedes either native move.
-            let mut final_state = state.clone();
-            let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &final_state);
+            let mut final_state_world = state.clone();
+            let mut final_state =
+                crate::step_bound_v1::mark_driver_copy_v1(state, &mut final_state_world);
             if state.curator_unordered_reveal_v1 {
                 for (roster, planned) in [(&hand, Zone::Hand), (&order, Zone::Graveyard)] {
                     for &binding in roster {
@@ -883,7 +884,7 @@ pub(crate) fn apply(
                 crate::step_bound_v1::carry_staged_work_v1(state, &mut final_state);
                 return Err(crossed.into_native_v1());
             }
-            *state = final_state;
+            final_state.adopt_into(state);
             Ok(false)
         }
     }

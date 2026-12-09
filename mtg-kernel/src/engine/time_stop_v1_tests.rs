@@ -1509,3 +1509,127 @@ fn step_bound_combined_retained_journal_validation_crosses_at_its_charge_live_an
         );
     }
 }
+
+/// #1093 round 3, ruling 2: an established halt keeps its precedence over a
+/// crossing in a metered frame, as it does at a driver's entry (`drive`
+/// snapshots it before any charge).
+/// - A halt set inside a driver call after its entry (as a discard commit
+///   sets one directly), then a crossing in a newly metered frame: the
+///   advance's own saved-state checks on the driver's world. The resume
+///   owners' check and the loan resumes open the same frame
+///   (`validate_metered_on_driver_world_v1`); this fixture's journals are
+///   reached through the advance's checks.
+/// - A world restored from bytes with an earlier halt, answered: the
+///   admission reissues its decision on a copy, with no driver entry before
+///   it, and the reissue's first validation crosses.
+///
+/// Both keep the earlier halt. At `043f638f5` the crossing replaced it with
+/// the bound halt.
+#[test]
+fn step_bound_an_earlier_halt_keeps_precedence_over_a_crossing_in_a_metered_frame_both_seats() {
+    use crate::step_bound_v1::{enter_driver_world_v1, with_bound_v1};
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let (state, _, _) = retained_journals(player);
+        let earlier = (
+            UnsupportedMechanic::InvalidEffectContinuation,
+            state.players[player.index()].battlefield[0],
+        );
+        let kept = Decision::Halted {
+            mechanic: earlier.0,
+            source: earlier.1,
+        };
+
+        // A halt inside the driver call, then a crossing at the first charge
+        // of the advance's own checks.
+        let mut world = state.clone();
+        world.engine.event_history.take_step_budget_v1();
+        world.engine.halted = Some(earlier);
+        let decision = with_bound_v1(0, || {
+            let mut world = enter_driver_world_v1(&mut world);
+            crate::engine::advance_without_linked_aura_v1(&mut world)
+        });
+        assert_eq!(decision, kept);
+        assert_eq!(world.engine.halted, Some(earlier));
+        assert!(crate::step_bound_v1::work_exceeded_v1(&world));
+
+        // A restored halted world, answered: the reissue's first validation
+        // crosses.
+        let mut live = state.clone();
+        let action = native_answer(&next(&mut live));
+        let mut halted = live.clone();
+        halted.engine.halted = Some(earlier);
+        let mut restored = restore(&halted);
+        let answered = with_bound_v1(0, || step(&mut restored, action.clone()));
+        assert_eq!(
+            answered,
+            Ok(()),
+            "the reissue crossed and the interval ended"
+        );
+        assert_eq!(restored.engine.halted, Some(earlier));
+        assert!(crate::step_bound_v1::work_exceeded_v1(&restored));
+    }
+}
+
+/// #1093 round 3, ruling 3: a crossing in a metered frame opened while a
+/// resolving item holds the scope (`with_resolving_source_v1`: the resume
+/// owners' check and the Tutelage and Edict loan resumes) names that item's
+/// source wherever the replay itself names none (the cleanup operations'
+/// replays), as a crossing inside a nested replay does. A Time Stop
+/// disposal's charges still name the Time Stop.
+#[test]
+fn step_bound_a_crossing_in_a_resolving_scope_names_the_resolving_source_both_seats() {
+    use crate::step_bound_v1::{
+        steps_since_decision_v1, validate_metered_v1, with_bound_v1, with_resolving_source_v1,
+        StopV1,
+    };
+    // The source a crossing at `charge` of the validation names, with the
+    // validation run inside `resolving`'s scope when given.
+    let named = |world: &GameState, charge: u64, resolving: Option<ObjectId>| -> ObjectId {
+        let mut world = world.clone();
+        world.engine.event_history.take_step_budget_v1();
+        let settle = |world: &mut GameState| match validate_metered_v1(world, validate) {
+            Err(StopV1::Crossed(crossed)) => crossed.settle_decision(world),
+            Err(StopV1::Refused(refusal)) => panic!("charge {charge}: refused: {refusal}"),
+            Ok(()) => panic!("charge {charge}: no crossing"),
+        };
+        let decision = with_bound_v1(charge - 1, || match resolving {
+            Some(source) => with_resolving_source_v1(&mut world, source, settle),
+            None => settle(&mut world),
+        });
+        match decision {
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                source,
+            } => source,
+            other => panic!("charge {charge}: {other:?}"),
+        }
+    };
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let (live, stops, _) = retained_journals(player);
+        let resolving = live.players[player.index()].battlefield[0];
+        assert!(!stops.contains(&resolving));
+        let total = {
+            let mut world = live.clone();
+            world.engine.event_history.take_step_budget_v1();
+            validate_metered_v1(&mut world, validate).unwrap();
+            steps_since_decision_v1(&world)
+        };
+        let (mut unnamed, mut disposals) = (0, 0);
+        for charge in 1..=total {
+            let plain = named(&live, charge, None);
+            let scoped = named(&live, charge, Some(resolving));
+            if plain == ObjectId(0) {
+                unnamed += 1;
+                assert_eq!(scoped, resolving, "charge {charge} of {total}");
+            } else {
+                disposals += 1;
+                assert!(stops.contains(&plain), "charge {charge}: {plain:?}");
+                assert_eq!(scoped, plain, "charge {charge} of {total}");
+            }
+        }
+        assert!(
+            unnamed > 0 && disposals > 0,
+            "{unnamed} unnamed, {disposals} named"
+        );
+    }
+}

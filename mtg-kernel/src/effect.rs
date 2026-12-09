@@ -15613,8 +15613,9 @@ fn drive_resumable_in_departure_scope_v1(
                             );
                         }
                     }
-                    let mut staged = state.clone();
-                    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &staged);
+                    let mut staged_world = state.clone();
+                    let mut staged =
+                        crate::step_bound_v1::mark_driver_copy_v1(state, &mut staged_world);
                     if let Some(binding) = selected {
                         // The search move itself is an ordinary replaceable
                         // zone change. Public reveal follows the successful
@@ -15652,7 +15653,7 @@ fn drive_resumable_in_departure_scope_v1(
                         }
                     }
                     shuffle_after_search_move(state, &mut staged, player)?;
-                    *state = staged;
+                    staged.adopt_into(state);
                     #[cfg(feature = "eternal-fixtures")]
                     crate::eternal_cube_c8c_v1::note_library_searched(state, player);
                 }
@@ -15695,8 +15696,9 @@ fn drive_resumable_in_departure_scope_v1(
                     }
                     let untapped =
                         search_to_battlefield_untapped(state, &continuation, &canonical_path)?;
-                    let mut staged = state.clone();
-                    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &staged);
+                    let mut staged_world = state.clone();
+                    let mut staged =
+                        crate::step_bound_v1::mark_driver_copy_v1(state, &mut staged_world);
                     if let Some(binding) = selected {
                         event::propose_and_commit(
                             &mut staged,
@@ -15710,7 +15712,7 @@ fn drive_resumable_in_departure_scope_v1(
                         );
                     }
                     shuffle_after_search_move(state, &mut staged, player)?;
-                    *state = staged;
+                    staged.adopt_into(state);
                     #[cfg(feature = "eternal-fixtures")]
                     crate::eternal_cube_c8c_v1::note_library_searched(state, player);
                 }
@@ -15948,8 +15950,9 @@ fn drive_resumable_in_departure_scope_v1(
                         }
                         seen.push(binding.object);
                     }
-                    let mut staged = state.clone();
-                    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &staged);
+                    let mut staged_world = state.clone();
+                    let mut staged =
+                        crate::step_bound_v1::mark_driver_copy_v1(state, &mut staged_world);
                     match destination {
                         LibrarySearchDestinationV1::FirstBattlefieldTappedRestHand => {
                             let mut shown = Vec::new();
@@ -16069,7 +16072,7 @@ fn drive_resumable_in_departure_scope_v1(
                         LibrarySearchDestinationV1::LibraryTopAfterShuffle => {}
                     }
                     if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(&staged) {
-                        *state = staged;
+                        staged.adopt_into(state);
                         return Ok(ResumableProgress::Suspended);
                     }
                     shuffle_after_search_move(state, &mut staged, player)?;
@@ -16121,7 +16124,7 @@ fn drive_resumable_in_departure_scope_v1(
                         }
                         _ => {}
                     }
-                    *state = staged;
+                    staged.adopt_into(state);
                     if fiend_artisan_v1::selected(state, &continuation.resolving_item) {
                         fiend_artisan_v1::finish(state, &continuation.resolving_item);
                     }
@@ -16164,8 +16167,9 @@ fn drive_resumable_in_departure_scope_v1(
                         }
                         seen.push(binding.object);
                     }
-                    let mut staged = state.clone();
-                    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &staged);
+                    let mut staged_world = state.clone();
+                    let mut staged =
+                        crate::step_bound_v1::mark_driver_copy_v1(state, &mut staged_world);
                     try_commit_staged_zone_change_batch_v1(
                         state,
                         &mut staged,
@@ -16205,7 +16209,7 @@ fn drive_resumable_in_departure_scope_v1(
                         crate::reveal_meaning_v3::RevealV3::SearchReveal,
                     );
                     shuffle_after_search_move(state, &mut staged, player)?;
-                    *state = staged;
+                    staged.adopt_into(state);
                     #[cfg(feature = "eternal-fixtures")]
                     crate::eternal_cube_c8c_v1::note_library_searched(state, player);
                 }
@@ -20190,13 +20194,14 @@ fn resume_library_partition_frame(
                     .get(state.objects.get(continuation.ctx.source).card_def as usize)
                     .is_some_and(|definition| definition.name == "Recruitment Officer");
             if random_bottom && ordered_rest.len() > 1 {
-                let mut projected = state.clone();
-                let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &projected);
+                let mut projected_world = state.clone();
+                let mut projected =
+                    crate::step_bound_v1::mark_driver_copy_v1(state, &mut projected_world);
                 projected.apply_scry_result(player, &expected_prefix, &[], &bottom)?;
                 projected
                     .randomize_library_bottom_v1(player, ordered_rest.len())
                     .map_err(|error| error.to_string())?;
-                *state = projected;
+                projected.adopt_into(state);
             } else if !revealed {
                 state.apply_scry_result(player, &expected_prefix, &[], &bottom)?;
             }
@@ -26704,8 +26709,8 @@ fn execute_in_departure_scope_v1(
                 ));
                 return Ok(());
             }
-            let mut staged = state.clone();
-            let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &staged);
+            let mut staged_world = state.clone();
+            let mut staged = crate::step_bound_v1::mark_driver_copy_v1(state, &mut staged_world);
             // CR 701.24c still shuffles the library if the named object has left.
             if same_incarnation {
                 let moved = event::try_propose_and_commit(
@@ -26730,7 +26735,7 @@ fn execute_in_departure_scope_v1(
                 ));
                 return Ok(());
             }
-            *state = staged;
+            staged.adopt_into(state);
         }
         EffectOp::ExileTargetLinkedToSource { object } => {
             let target_index = match *object {
@@ -31069,8 +31074,8 @@ pub(crate) fn begin_owned_lathril_v1(
     }));
     // One complete original simultaneous entry batch. Commit only a successful
     // staged world, preserving the public row on any checked replacement error.
-    let mut staged = state.clone();
-    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &staged);
+    let mut staged_world = state.clone();
+    let mut staged = crate::step_bound_v1::mark_driver_copy_v1(state, &mut staged_world);
     let result =
         with_resolving_source_v1(&mut staged, ctx.source, |staged| -> Result<(), StopV1> {
             crate::lathril_receipts_v1::record_token_begin(staged, owner.capture);
@@ -31093,7 +31098,7 @@ pub(crate) fn begin_owned_lathril_v1(
         crate::step_bound_v1::carry_staged_work_v1(state, &mut staged);
     }
     result.map_err(StopV1::into_native_v1)?;
-    *state = staged;
+    staged.adopt_into(state);
     Ok(())
 }
 
@@ -31492,8 +31497,8 @@ pub(crate) mod blasphemous_edict_v1 {
             .source_contract
             .is_some_and(|source| crate::edict_receipts_v1::is_printing(source.card_def))
             .then_some(pending.resolving_item.v4.stack_item_id);
-        let mut committed = state.clone();
-        let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &committed);
+        let mut committed_world = state.clone();
+        let mut committed = crate::step_bound_v1::mark_driver_copy_v1(state, &mut committed_world);
         let result = with_resolving_source_v1(
             &mut committed,
             pending.ctx.source,
@@ -31544,7 +31549,7 @@ pub(crate) mod blasphemous_edict_v1 {
             crate::step_bound_v1::carry_staged_work_v1(state, &mut committed);
         }
         result.map_err(StopV1::into_native_v1)?;
-        *state = committed;
+        committed.adopt_into(state);
         Ok(false)
     }
     pub(super) fn start(

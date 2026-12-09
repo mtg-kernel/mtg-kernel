@@ -516,8 +516,8 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
         .object;
     // Atomic native entry/checkpoint update. A failed entry/refusal cannot
     // consume the current choice or run an ordinary cast/priority operation.
-    let mut scene = state.clone();
-    let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &scene);
+    let mut scene_world = state.clone();
+    let mut scene = crate::step_bound_v1::mark_driver_copy_v1(state, &mut scene_world);
     let before = scene.engine.event_history.len();
     let entry = if option == 1 {
         event::propose_and_commit(
@@ -526,7 +526,7 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
         );
         if let Err(crossed) = crate::step_bound_v1::crossed_v1(&scene) {
             crossed.settle_at(&mut scene, source);
-            *state = scene;
+            scene.adopt_into(state);
             return Ok(());
         }
         if scene.engine.halted.is_some() {
@@ -555,7 +555,7 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
         .defer_crossing_v1();
     if let Err(crossed) = crate::step_bound_v1::crossed_v1(&scene) {
         crossed.settle_at(&mut scene, source);
-        *state = scene;
+        scene.adopt_into(state);
         return Ok(());
     }
     scene.leyline_opening_v1 = Some(OpeningV1 {
@@ -568,7 +568,7 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
     let source = source_at_staging_v1(&scene);
     crate::engine::record_leyline_owner_v1(&mut scene, source);
     validate(&scene)?;
-    *state = scene;
+    scene.adopt_into(state);
     Ok(())
 }
 pub(crate) fn require_legacy_absence(state: &GameState) -> Result<(), String> {

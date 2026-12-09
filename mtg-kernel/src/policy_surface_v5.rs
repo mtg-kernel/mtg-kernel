@@ -1450,6 +1450,10 @@ impl PolicySurfaceV5 {
     }
 
     pub fn apply(&mut self, state: &mut GameState, action: PolicyActionV5) -> Result<(), String> {
+        // A driver entry (#1093, round 3): its world is a driver world for the
+        // call, and so is the copy it answers on (carried back below).
+        let mut world = crate::step_bound_v1::enter_driver_world_v1(state);
+        let state = &mut *world;
         // Round 22 (A1): an interval that already crossed admits no answer.
         // Settled here, before the surface or the game is cloned and before
         // any scan step, as `engine::step` and both surfaces' `apply` do.
@@ -1457,8 +1461,9 @@ impl PolicySurfaceV5 {
         #[cfg(test)]
         crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "policy surface staging clone");
         let mut next_surface = self.clone();
-        let mut next_state = state.clone();
-        let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &next_state);
+        let mut next_state_world = state.clone();
+        let mut next_state =
+            crate::step_bound_v1::mark_driver_copy_v1(state, &mut next_state_world);
         if let Err(refusal) = next_surface.apply_in_place(
             &mut next_state,
             action,
@@ -1471,7 +1476,7 @@ impl PolicySurfaceV5 {
             return Err(refusal);
         }
         *self = next_surface;
-        *state = next_state;
+        next_state.adopt_into(state);
         Ok(())
     }
 
@@ -1482,6 +1487,9 @@ impl PolicySurfaceV5 {
         current_revision: u64,
         next_revision: u64,
     ) -> Result<(), String> {
+        // A driver entry, as `apply` (#1093, round 3).
+        let mut world = crate::step_bound_v1::enter_driver_world_v1(state);
+        let state = &mut *world;
         // Round 22 (A1): as `apply`, the crossed interval refuses first.
         crate::step_bound_v1::refuse_crossed_entry_v1(state)?;
         if current_revision.checked_add(1) != Some(next_revision) {
@@ -1490,8 +1498,9 @@ impl PolicySurfaceV5 {
         #[cfg(test)]
         crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "policy surface staging clone");
         let mut next_surface = self.clone();
-        let mut next_state = state.clone();
-        let _copy = crate::step_bound_v1::mark_driver_copy_v1(state, &next_state);
+        let mut next_state_world = state.clone();
+        let mut next_state =
+            crate::step_bound_v1::mark_driver_copy_v1(state, &mut next_state_world);
         if let Err(refusal) = next_surface.apply_in_place(
             &mut next_state,
             action,
@@ -1504,7 +1513,7 @@ impl PolicySurfaceV5 {
             return Err(refusal);
         }
         *self = next_surface;
-        *state = next_state;
+        next_state.adopt_into(state);
         Ok(())
     }
 
