@@ -104,8 +104,10 @@ fn b2_admission_and_lock_failures_on_the_replacement_host_are_its_own() {
     );
     assert!(message.contains("the M5 admitted inputs"), "{message}");
     assert!(!message.contains("host-a"), "{message}");
-    // The lineage lock cannot be taken (a directory stands at its path).
+    // The lineage lock cannot be taken (a directory stands at its path, where
+    // the earlier launches left the lock file).
     let lock = m5::lineage_lock_path(&root.0, 1);
+    fs::remove_file(&lock).unwrap();
     fs::create_dir(&lock).unwrap();
     let error = m5_launch(&resume_args, &spec).unwrap_err();
     let message = error.to_string();
