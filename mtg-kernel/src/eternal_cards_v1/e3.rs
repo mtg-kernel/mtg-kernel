@@ -3157,7 +3157,9 @@ fn finalize_storm_copy_targets(
             matches!(event, CommittedEvent::StormCopiesCreatedV1 { copies, .. }
                 if copies.contains(&copy))
         });
-    if recorded {
+    // A crossing ends the interval at its charge: nothing is written after
+    // it (round 6).
+    if recorded && step_bound_v1::crossed_v1(state).is_ok() {
         state
             .engine
             .event_history
