@@ -8415,8 +8415,8 @@
 {"id":"M08410","case":"C07","path":"dose-m5/v3/prep-dose-5-restart-1/exec-0","class":"whitespace","label":"an extra final newline","op":"splice","at":16,"cut":0,"put":"\n","sha256":"8d49004ca747331e14d54ed95a26bcaa5540403ced70475836ea0bbed6828025","expect":"refused"},
 {"id":"M08411","case":"C07","path":"dose-m5/v3/prep-dose-5-restart-1/exec-0","class":"whitespace","label":"a trailing space on the first line","op":"splice","at":15,"cut":0,"put":" ","sha256":"3dcb21f4ee1c31d87c86db10ba8685cb4aa1e63223ff4bedecb0c7ef5359499e","expect":"refused"},
 {"id":"M08412","case":"C07","path":"dose-m5/v3/prep-dose-5-restart-1/exec-0","class":"type","label":"the file as a dir","op":"dir","expect":{"states":[{"state":"started"},{"state":"absent"}],"history":"interrupted"}},
-{"id":"M08413","case":"C07","path":"dose-m5/v3/prep-dose-5-restart-1/exec-0","class":"type","label":"the file as a symlink","op":"symlink","expect":{"states":[{"state":"started"},{"state":"absent"}],"history":"interrupted"}},
-{"id":"M08414","case":"C07","path":"dose-m5/v3/prep-dose-5-restart-1/exec-0","class":"type","label":"the file as a fifo","op":"fifo","expect":{"states":[{"state":"started"},{"state":"absent"}],"history":"interrupted"}},
+{"id":"M08413","case":"C07","path":"dose-m5/v3/prep-dose-5-restart-1/exec-0","class":"type","label":"the file as a symlink","op":"symlink","expect":"refused"},
+{"id":"M08414","case":"C07","path":"dose-m5/v3/prep-dose-5-restart-1/exec-0","class":"type","label":"the file as a fifo","op":"fifo","expect":"refused"},
 {"id":"M08415","case":"A23","path":"test/v1/fx-aa-swap-d0/exec-0","class":"reencode","label":"UTF-8 byte-order mark","op":"splice","at":0,"cut":0,"put":"\ufeff","sha256":"37a857143ddf5ef2da0c5ab3af3985e69a96357912e5a7977b61594614ab065a","expect":"refused"},
 {"id":"M08416","case":"A23","path":"test/v1/fx-aa-swap-d0/exec-0","class":"reencode","label":"LF as CRLF","op":"crlf","sha256":"b0980e73caaef2dbc7b2acf951ecbb36a39ec3753a6046a3ee20fcaab4af3041","expect":"refused"},
 {"id":"M08417","case":"A23","path":"test/v1/fx-aa-swap-d0/exec-0","class":"reencode","label":"UTF-16 with its mark","op":"utf16","sha256":"35e472ea6130c7eb132114dfdc10e48c4cbad80f3924d0909d33891b4da92f9b","expect":"refused"},
@@ -8424,7 +8424,7 @@
 {"id":"M08419","case":"A23","path":"test/v1/fx-aa-swap-d0/exec-0","class":"whitespace","label":"an extra final newline","op":"splice","at":16,"cut":0,"put":"\n","sha256":"8d49004ca747331e14d54ed95a26bcaa5540403ced70475836ea0bbed6828025","expect":"refused"},
 {"id":"M08420","case":"A23","path":"test/v1/fx-aa-swap-d0/exec-0","class":"whitespace","label":"a trailing space on the first line","op":"splice","at":15,"cut":0,"put":" ","sha256":"3dcb21f4ee1c31d87c86db10ba8685cb4aa1e63223ff4bedecb0c7ef5359499e","expect":"refused"},
 {"id":"M08421","case":"A23","path":"test/v1/fx-aa-swap-d0/exec-0","class":"type","label":"the file as a dir","op":"dir","expect":{"states":[{"state":"started"},{"state":"absent"}],"standing":{"standing":"void","execution":0,"cause":"unpublished"},"history":"interrupted"}},
-{"id":"M08422","case":"A23","path":"test/v1/fx-aa-swap-d0/exec-0","class":"type","label":"the file as a symlink","op":"symlink","expect":{"states":[{"state":"started"},{"state":"absent"}],"standing":{"standing":"void","execution":0,"cause":"unpublished"},"history":"interrupted"}},
-{"id":"M08423","case":"A23","path":"test/v1/fx-aa-swap-d0/exec-0","class":"type","label":"the file as a fifo","op":"fifo","expect":{"states":[{"state":"started"},{"state":"absent"}],"standing":{"standing":"void","execution":0,"cause":"unpublished"},"history":"interrupted"}}
+{"id":"M08422","case":"A23","path":"test/v1/fx-aa-swap-d0/exec-0","class":"type","label":"the file as a symlink","op":"symlink","expect":"refused"},
+{"id":"M08423","case":"A23","path":"test/v1/fx-aa-swap-d0/exec-0","class":"type","label":"the file as a fifo","op":"fifo","expect":"refused"}
   ]
 }

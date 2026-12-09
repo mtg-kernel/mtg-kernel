@@ -25,7 +25,10 @@ The operators, each on the case trees' files:
 - extra: an unknown key, and the first member duplicated, at the start of each such object.
 - type: a store file as a directory, a symlink (to a copy of its bytes outside the tree) or a FIFO, where
   the platform allows; a symlink and a FIFO take the directory's verdict (a non-regular file is never read
-  as one). The pinned inputs read by path (M5-MANIFEST.md and its notes) take the content operators only.
+  as one). At an execution slot (a file standing at `exec-<e>` or `.supervisor-exec-<e>`, cases C07 and
+  A23), where a directory is the valid form, a symlink and a FIFO are refused instead: neither is a
+  directory by its own metadata (round B2; the Linux run found the directory's verdict wrong there). The
+  pinned inputs read by path (M5-MANIFEST.md and its notes) take the content operators only.
 
 A mutation is stored as bytes, never as an operator to re-run: a splice (offset, bytes cut, text put) of
 the file's bytes, or a whole-file "crlf"/"utf16" transcoding, each with the sha256 of its result, which both
@@ -40,6 +43,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -59,6 +63,8 @@ SCHEMA = "mtg-kernel-m5-mutations/v1"
 MAX_DEPTH = 3
 BIG_INT = "18446744073709551616"
 SEPARATORS = (("U+2028", " "), ("U+2029", " "))
+# An execution slot: a directory is its valid form (round B2).
+EXEC_SLOT = re.compile(r"(?:\.supervisor-)?exec-[0-9]+")
 
 
 def sha(data: bytes) -> str:
@@ -497,7 +503,9 @@ def verdicts(doc: dict, mutations: list[dict]) -> list[Any]:
                 conformance.materialize(tree, doc, case)
                 current = case["id"]
             if mutation["op"] in ("symlink", "fifo"):
-                out.append(dir_verdict[(case["id"], mutation["path"])])
+                name = mutation["path"].rsplit("/", 1)[-1]
+                out.append("refused" if EXEC_SLOT.fullmatch(name)
+                           else dir_verdict[(case["id"], mutation["path"])])
                 continue
             original = (tree / mutation["path"]).read_bytes()
             apply(tree, targets, mutation, original)
