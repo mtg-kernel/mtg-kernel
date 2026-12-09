@@ -18,10 +18,27 @@ fn mutations_text() -> String {
     .unwrap()
 }
 
-/// A content mutation's bytes: a splice (`at`, `cut`, `put`) or a whole-file
+/// A content mutation's bytes: a splice (`at`, `cut`, `put`), a swap of two
+/// byte ranges (`first`, `second`: round B3's order class) or a whole-file
 /// transcoding, exactly as `m5_mutation_build.py` makes them.
 fn mutated_bytes(data: &[u8], mutation: &Value) -> Vec<u8> {
     match mutation["op"].as_str().unwrap() {
+        "swap" => {
+            let range = |key: &str| {
+                let pair = mutation[key].as_array().unwrap();
+                let at = |index: usize| pair[index].as_u64().unwrap() as usize;
+                (at(0), at(1))
+            };
+            let ((a0, a1), (b0, b1)) = (range("first"), range("second"));
+            [
+                &data[..a0],
+                &data[b0..b1],
+                &data[a1..b0],
+                &data[a0..a1],
+                &data[b1..],
+            ]
+            .concat()
+        }
         "splice" => {
             let at = mutation["at"].as_u64().unwrap() as usize;
             let cut = mutation["cut"].as_u64().unwrap() as usize;
@@ -77,7 +94,7 @@ fn make_fifo(_: &Path) -> bool {
 fn apply(tree: &Path, targets: &Path, mutation: &Value, original: &[u8]) -> bool {
     let path = tree.join(mutation["path"].as_str().unwrap());
     match mutation["op"].as_str().unwrap() {
-        "splice" | "crlf" | "utf16" => {
+        "splice" | "swap" | "crlf" | "utf16" => {
             let data = mutated_bytes(original, mutation);
             assert_eq!(
                 sha256_hex(&data),

@@ -63,13 +63,16 @@ from fractions import Fraction
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import stat
 import sys
 from typing import Any, Iterable, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import b_census_summary as bcs  # noqa: E402
+import pod_record  # noqa: E402
 from deal import MASK, seed  # noqa: E402
 
 GAME_LINE_SCHEMA = "cube_deck_signal_game/v1"
@@ -143,6 +146,8 @@ def bootstrap(
 
 def read_lines(path: Path) -> list[dict[str, Any]]:
     rows = []
+    # PR4 round B3: by its own metadata before the open (pod_record.require_regular).
+    pod_record.require_regular(path)
     with open(path, encoding="utf-8") as handle:
         for number, text in enumerate(handle, 1):
             if not text.strip():
@@ -850,6 +855,85 @@ def _canonical_firing(firing: Any, what: str) -> dict[str, Any]:
         raise ValueError(str(exc)) from exc
 
 
+def _is_f64(value: Any) -> bool:
+    """A JSON number as serde_json reads an f64: an integer or a finite float, never a bool."""
+    return (type(value) is int) or (type(value) is float and math.isfinite(value))
+
+
+def _pair(check: Any) -> Any:
+    """A Rust [T; 2]: exactly two items, each checked."""
+    return lambda value: isinstance(value, list) and len(value) == 2 and all(check(item) for item in value)
+
+
+def _uint(limit: int) -> Any:
+    return lambda value: type(value) is int and 0 <= value <= limit
+
+
+def _string(value: Any) -> bool:
+    return isinstance(value, str)
+
+
+def _option(check: Any) -> Any:
+    return lambda value: value is None or check(value)
+
+
+# PR4 round B3 (Neon advisory): the Rust CalibrationLine, field by field, as serde decodes it with
+# deny_unknown_fields: (field, check, Option?). An Option field may be absent (serde's None); every other
+# field is required; an unknown field is refused.
+CALIBRATION_LINE_FIELDS = (
+    ("schema", _string, False), ("part", _string, False), ("run", _string, False),
+    ("execution", _uint(U64_MAX), False), ("index", _uint(U64_MAX), False), ("matchup", _uint(U64_MAX), False),
+    ("matchup_decks", _pair(_uint(U64_MAX)), False), ("deal", _uint(U64_MAX), False),
+    ("seat", _uint(U64_MAX), False), ("seat_decks", _pair(_uint(U64_MAX)), False),
+    ("kinds", _pair(_string), False), ("colours", _pair(_option(_string)), False),
+    ("game_seed", _uint(U64_MAX), False), ("env_seed", _uint(U64_MAX), False), ("episode", _uint(U64_MAX), False),
+    ("decks", _pair(lambda deck: isinstance(deck, list) and all(_uint(0xFFFF)(card) for card in deck)), False),
+    ("end", lambda end: _game_end(end), False), ("completed", lambda value: type(value) is bool, False),
+    ("stop_kind", _option(_string), True), ("driver_decisions", _uint(U64_MAX), False),
+    ("physical_decisions", _option(_uint(U64_MAX)), True), ("policy_steps", _option(_uint(U64_MAX)), True),
+    ("last_action_source", _option(_uint(0xFFFF)), True), ("recent_action_source", _option(_uint(0xFFFF)), True),
+    ("winner_player", _option(_uint(U64_MAX)), True), ("draw", lambda value: type(value) is bool, False),
+    ("score", _option(_pair(_is_f64)), True), ("first_player_seat", _option(_uint(0xFF)), True),
+    ("last_acting_seat", _option(_uint(0xFF)), True), ("last_acting_arm", _option(_string), True),
+)
+
+# The Rust GameEnd, internally tagged by `kind` and without deny_unknown_fields (an unknown key is ignored):
+# each variant's fields, with whether each is an Option.
+GAME_END_VARIANTS = {
+    "natural": (("winner_seat", _option(_uint(U64_MAX)), True), ("reason", _string, False)),
+    "terminal": (("code", _string, False), ("classification", _string, False), ("reason", _string, False)),
+    "session_error": (("code", _string, False), ("message", _string, False)),
+    "decision_cap": (),
+    "panic": (("message", _string, False),),
+}
+
+
+def _typed_fields(doc: Any, fields: tuple, deny_unknown: bool) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    known = {name for name, _, _ in fields}
+    if deny_unknown and any(key not in known for key in doc):
+        return False
+    return all((name in doc and check(doc[name])) or (name not in doc and optional)
+               for name, check, optional in fields)
+
+
+def _game_end(end: Any) -> bool:
+    if not isinstance(end, dict) or not isinstance(end.get("kind"), str) or end["kind"] not in GAME_END_VARIANTS:
+        return False
+    fields = GAME_END_VARIANTS[end["kind"]]
+    rest = {key: value for key, value in end.items() if key != "kind"}
+    return _typed_fields(rest, fields, deny_unknown=False)
+
+
+def check_calibration_line(row: Any, what: str) -> dict[str, Any]:
+    """PR4 round B3 (Neon advisory): a games.jsonl row typed as the Rust CalibrationLine decodes it: every
+    field of its type, an Option field absent or null, an unknown field refused."""
+    if not _typed_fields(row, CALIBRATION_LINE_FIELDS, deny_unknown=True):
+        raise ValueError(f"{what} is not a typed calibration line")
+    return row
+
+
 def _watchdog_disposition(execution: int, ended: str, stop: str | None, halts: list[int]) -> str:
     """The Rust launcher's watchdog_disposition: the rerun's stop, or a complete execution 0 whose halts
     void it until its one rerun, or none."""
@@ -971,13 +1055,16 @@ def _reconcile_rerun(exec_dir: Path, checked: dict[str, Any], first_expired: lis
 
 def _check_ring_execution(exec_dir: Path, admitted: dict[str, Any]) -> dict[str, Any]:
     """One ring execution validated whole (the Rust read_execution), before any report."""
+    # PR4 round B3: the execution slot is a directory by its own metadata, never a followed link.
+    if not stat.S_ISDIR(os.lstat(exec_dir).st_mode):
+        raise ValueError(f"{exec_dir} is not a directory")
     entries = list(exec_dir.iterdir())
     if any(path.is_symlink() or not path.is_file() for path in entries):
         raise ValueError(f"{exec_dir}: an entry is not a file")
     # PR4 round A3 item 6: the publisher's staging name for the receipt, beside the verified receipt,
     # is its known debris (#1162's rule); any other name is still refused below.
     names = {path.name for path in entries if _publisher_stage_target(path.name) != "execution.json"}
-    receipt_raw = (exec_dir / "execution.json").read_bytes()
+    receipt_raw = pod_record.read_regular(exec_dir / "execution.json")
     receipt = _keys(_strict_json(receipt_raw, "execution.json"), CALIBRATION_EXECUTION_KEYS,
                     f"{exec_dir}/execution.json")
     # PR4 round A4 item A: typed and canonical, as the Rust reader decodes and compares it.
@@ -1010,12 +1097,13 @@ def _check_ring_execution(exec_dir: Path, admitted: dict[str, Any]) -> dict[str,
             or set(receipt["files"]) != hashed:
         raise ValueError(f"{exec_dir}: its listing differs from the receipt's files")
     for name, digest in receipt["files"].items():
-        if hashlib.sha256((exec_dir / name).read_bytes()).hexdigest() != digest:
+        if hashlib.sha256(pod_record.read_regular(exec_dir / name)).hexdigest() != digest:
             raise ValueError(f"{exec_dir}/{name} differs from its receipt")
-    raw_rows = (exec_dir / "games.jsonl").read_bytes()
+    raw_rows = pod_record.read_regular(exec_dir / "games.jsonl")
     if raw_rows and not raw_rows.endswith(b"\n"):
         raise ValueError(f"{exec_dir}: games.jsonl ends inside a row")
-    rows = [_strict_json(line, "games.jsonl") for line in raw_rows.split(b"\n")[:-1]]
+    rows = [check_calibration_line(_strict_json(line, "games.jsonl"), f"{exec_dir}/games.jsonl row {index}")
+            for index, line in enumerate(raw_rows.split(b"\n")[:-1])]
     for expected, row in enumerate(rows):
         if (row["schema"] != CALIBRATION_LINE_SCHEMA or row["index"] != expected or row["run"] != run
                 or row["execution"] != execution):
@@ -1030,7 +1118,7 @@ def _check_ring_execution(exec_dir: Path, admitted: dict[str, Any]) -> dict[str,
                          "from games.jsonl")
     stop = None
     if receipt["stop"] is not None:
-        stop_raw = (exec_dir / "stop.json").read_bytes()
+        stop_raw = pod_record.read_regular(exec_dir / "stop.json")
         stop = _keys(_strict_json(stop_raw, "stop.json"), CALIBRATION_STOP_KEYS, f"{exec_dir}/stop.json")
         if (not all(isinstance(stop[k], str) for k in ("schema", "namespace", "run", "kind"))
                 or not all(_u64(stop[k]) for k in ("execution", "game", "observed_games"))):
@@ -1051,7 +1139,7 @@ def _check_ring_execution(exec_dir: Path, admitted: dict[str, Any]) -> dict[str,
             raise ValueError(f"{exec_dir}: stop.json does not belong to this execution's rows")
     elif receipt["ended"] != "complete" or observed != planned:
         raise ValueError(f"{exec_dir}: an execution without a stop record plays every game")
-    side_raw = (exec_dir / "pilot_path.json").read_bytes()
+    side_raw = pod_record.read_regular(exec_dir / "pilot_path.json")
     side = check_pilot_path_sidecar(_strict_json(side_raw, "pilot_path.json"), f"{exec_dir}/pilot_path.json")
     _check_canonical(side_raw, side, f"{exec_dir}/pilot_path.json")
     sampled = sum(1 for row in rows if seed(["pilot-sample", CALIBRATION_NAMESPACE, run, 0, row["index"]])
@@ -1144,8 +1232,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         if args.m5_manifest is None or args.m5_manifest_sha256 is None or args.build_record is None:
             raise SystemExit("--calibration reads the admitted identities: --m5-manifest, --m5-manifest-sha256 "
                              "and --build-record")
-        admitted = m5_admitted_identities(args.m5_manifest.read_bytes(), args.m5_manifest_sha256,
-                                          args.build_record.read_bytes())
+        admitted = m5_admitted_identities(pod_record.read_regular(args.m5_manifest), args.m5_manifest_sha256,
+                                          pod_record.read_regular(args.build_record))
         report = calibration_summary(args.calibration, admitted=admitted)
         if args.out.exists():
             raise SystemExit(f"{args.out} exists; the summary is written fresh")
@@ -1155,9 +1243,9 @@ def main(argv: Iterable[str] | None = None) -> int:
         return 0
     rows = read_lines(args.games)
     summary = summarise(rows)
-    summary["games_file_sha256"] = hashlib.sha256(args.games.read_bytes()).hexdigest()
+    summary["games_file_sha256"] = hashlib.sha256(pod_record.read_regular(args.games)).hexdigest()
     if args.record is not None:
-        record = _strict_json(args.record.read_bytes(), str(args.record))
+        record = _strict_json(pod_record.read_regular(args.record), str(args.record))
         if record.get("part") != summary["part"]:
             raise SystemExit(f"run record is part {record.get('part')!r}, lines are part {summary['part']!r}")
         summary["run_record"] = {

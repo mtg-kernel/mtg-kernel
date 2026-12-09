@@ -264,7 +264,9 @@ pub(crate) fn publish_panel(
     let path = dir.join("panel.json");
     match fs::symlink_metadata(&path) {
         Ok(metadata) => {
-            if !metadata.is_file() || fs::read(&path).map_err(store_io(&path))? != text.as_bytes() {
+            if !metadata.is_file()
+                || crate::read_regular(&path).map_err(store_io(&path))? != text.as_bytes()
+            {
                 return Err(format!(
                     "{} already holds another panel: Gate 4's pin is derived once",
                     path.display()
@@ -325,7 +327,7 @@ pub(crate) fn read_context(
     {
         return Err(format!("{} is not a regular file", manifest_path.display()).into());
     }
-    let manifest_bytes = fs::read(&manifest_path).map_err(store_io(&manifest_path))?;
+    let manifest_bytes = crate::read_regular(&manifest_path).map_err(store_io(&manifest_path))?;
     let manifest_sha256 = sha256_hex(&manifest_bytes);
     refuse_host_bytes("the set manifest", &manifest_bytes, &admitted.machine_host)?;
     let manifest = parse_and_validate_manifest_json(std::str::from_utf8(&manifest_bytes)?)?;

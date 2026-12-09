@@ -331,6 +331,14 @@ fn require_regular_file(path: &Path) -> ResultBox<()> {
     Ok(())
 }
 
+/// PR4 round B3: a store file through the one read path, with this module's
+/// errors: a failed lookup or read is the store's I/O error, anything but a
+/// regular file by its own metadata a refusal.
+fn read_store_file(path: &Path) -> ResultBox<Vec<u8>> {
+    require_regular_file(path)?;
+    Ok(crate::read_regular(path).map_err(store_io(path))?)
+}
+
 /// Reads and validates an earlier execution whole (round A2 finding 8),
 /// before it can authorize a rerun: the exact listing, a strict canonical
 /// receipt naming this run, execution, pilot (P1) and binary, every pinned
@@ -345,9 +353,11 @@ pub(crate) fn read_execution(
     let invalid = |what: &str| -> Box<dyn std::error::Error> {
         format!("{}: {what}", exec_dir.display()).into()
     };
+    // PR4 round B3 (Neon finding 4): the execution slot is a directory by its
+    // own metadata, so a link there is never followed.
+    require_directory(exec_dir)?;
     let path = exec_dir.join("execution.json");
-    require_regular_file(&path)?;
-    let bytes = fs::read(&path).map_err(store_io(&path))?;
+    let bytes = read_store_file(&path)?;
     let receipt: CalibrationExecution = strict_from_slice(&bytes)?;
     if receipt.schema != EXECUTION_SCHEMA
         || to_canonical_pretty_json(&receipt)?.as_bytes() != bytes.as_slice()
@@ -407,15 +417,13 @@ pub(crate) fn read_execution(
     }
     for (name, digest) in &receipt.files {
         let file = exec_dir.join(name);
-        require_regular_file(&file)?;
-        if sha256_hex(&fs::read(&file).map_err(store_io(&file))?) != *digest {
+        if sha256_hex(&read_store_file(&file)?) != *digest {
             return Err(format!("{} differs from its receipt", file.display()).into());
         }
     }
     // The rows: this execution's games, contiguous from 0.
     let games_path = exec_dir.join("games.jsonl");
-    require_regular_file(&games_path)?;
-    let games = fs::read(&games_path).map_err(store_io(&games_path))?;
+    let games = read_store_file(&games_path)?;
     let mut rows = Vec::new();
     for (index, line) in games.split_inclusive(|byte| *byte == b'\n').enumerate() {
         let line = line
@@ -497,8 +505,7 @@ pub(crate) fn read_execution(
     }
     if let Some(kind) = &receipt.stop {
         let stop_path = exec_dir.join("stop.json");
-        require_regular_file(&stop_path)?;
-        let stop_bytes = fs::read(&stop_path).map_err(store_io(&stop_path))?;
+        let stop_bytes = read_store_file(&stop_path)?;
         let stop: CalibrationStop = strict_from_slice(&stop_bytes)?;
         let placed = match kind.as_str() {
             "process_death" => stop.game >= observed && stop.game < PLANNED_GAMES,
@@ -532,8 +539,7 @@ pub(crate) fn read_execution(
     }
     // The pilot-path sidecar: the rows' own preselected sample.
     let sidecar_path = exec_dir.join("pilot_path.json");
-    require_regular_file(&sidecar_path)?;
-    let sidecar_bytes = fs::read(&sidecar_path).map_err(store_io(&sidecar_path))?;
+    let sidecar_bytes = read_store_file(&sidecar_path)?;
     let sidecar: CalibrationPilotPath = strict_from_slice(&sidecar_bytes)?;
     let mut sampled = 0u64;
     for row in &rows {

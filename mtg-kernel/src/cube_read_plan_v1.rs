@@ -3972,6 +3972,13 @@ fn read_regular(path: &Path) -> Result<Vec<u8>, PodRunnerError> {
     fs::read(path).map_err(io)
 }
 
+/// [`read_regular`] of a UTF-8 text: an invalid one is an I/O error, as a
+/// failed `read_to_string` was (PR4 round B3: one read path).
+fn read_regular_text(path: &Path) -> Result<String, PodRunnerError> {
+    String::from_utf8(read_regular(path)?)
+        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", path.display())))
+}
+
 /// [`read_regular`] of a file that may be absent: None when its own metadata
 /// shows nothing at `path`.
 fn read_regular_if_present(path: &Path) -> Result<Option<Vec<u8>>, PodRunnerError> {
@@ -4340,16 +4347,11 @@ fn read_d8_history(
         };
         for entry in read_dir_if_present(&entry.path())? {
             let path = entry.path();
-            if entry_present(&path.join("manifest.json"))? {
-                require_regular_file(&path.join("manifest.json"))?;
+            // PR4 round B3: present by its own metadata, then the one read path.
+            if !entry_present(&path.join("manifest.json"))? {
+                continue;
             }
-            let text = match fs::read_to_string(path.join("manifest.json")) {
-                Ok(text) => text,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(PodRunnerError::Io(format!("{}: {error}", path.display())))
-                }
-            };
+            let text = read_regular_text(&path.join("manifest.json"))?;
             let manifest = parse_and_validate_manifest_json(&text)?;
             if manifest.namespace != current.namespace
                 || manifest.run != name
@@ -4451,7 +4453,13 @@ fn d8_started_units(
             }
             continue;
         }
-        if let Some(bytes) = read_regular_if_present(&directory.join("execution.json"))? {
+        // PR4 round B3: the slot by its own metadata before its receipt.
+        let receipt = if exec_receipt_present(&directory)? {
+            Some(read_regular(&directory.join("execution.json"))?)
+        } else {
+            None
+        };
+        if let Some(bytes) = receipt {
             // PR4 round A2 finding 9: an M5 receipt is published atomically,
             // so it is read strictly; it is whole or absent.
             if m5_namespace(&manifest.namespace) {
@@ -4597,6 +4605,8 @@ fn d8_set_status(set_dir: &Path, manifest: &SetManifest) -> Result<D8SetStatus, 
     }
     let executions = d8_exec_indices(set_dir, manifest)?;
     let receipt_path = |e| set_dir.join(format!("exec-{e}/execution.json"));
+    // PR4 round B3: each slot by its own metadata before its receipt.
+    let receipt_present = |e| exec_receipt_present(&set_dir.join(format!("exec-{e}")));
     if manifest.kind == ManifestKind::Prep {
         if accept_prep_execution(set_dir).is_ok() {
             return Ok(Complete);
@@ -4606,7 +4616,8 @@ fn d8_set_status(set_dir: &Path, manifest: &SetManifest) -> Result<D8SetStatus, 
         }
         for e in executions {
             let path = receipt_path(e);
-            if let Some(bytes) = read_regular_if_present(&path)? {
+            if receipt_present(e)? {
+                let bytes = read_regular(&path)?;
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|error| plan_err(format!("{}: {error}", path.display())))?;
                 parse_and_validate_prep_execution_receipt_json(text)
@@ -4619,10 +4630,7 @@ fn d8_set_status(set_dir: &Path, manifest: &SetManifest) -> Result<D8SetStatus, 
     if !executions.contains(&0) {
         return Ok(Pending);
     }
-    if !receipt_path(0)
-        .try_exists()
-        .map_err(|error| PodRunnerError::Io(error.to_string()))?
-    {
+    if !receipt_present(0)? {
         return Ok(Interrupted);
     }
     // A dose-m5 set returned above, through its one classification (PR4
@@ -4640,10 +4648,7 @@ fn d8_set_status(set_dir: &Path, manifest: &SetManifest) -> Result<D8SetStatus, 
     if !executions.contains(&1) {
         return Ok(Pending);
     }
-    if !receipt_path(1)
-        .try_exists()
-        .map_err(|error| PodRunnerError::Io(error.to_string()))?
-    {
+    if !receipt_present(1)? {
         return Ok(Interrupted);
     }
     let e1 = accept_plan_execution(set_dir, 1)?;
@@ -4741,9 +4746,7 @@ fn load_and_verify_panel(
         .map(|(base, _)| run_dir.join(format!("{base}-panel/panel.json")))
         .filter(|path| path.exists())
         .unwrap_or_else(|| run_dir.join("panel/panel.json"));
-    require_regular_file(&panel_path)?;
-    let raw = fs::read(&panel_path)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", panel_path.display())))?;
+    let raw = read_regular(&panel_path)?;
     let actual_digest = sha256_hex(&raw);
     if actual_digest != *expected_digest {
         return Err(plan_err(format!(
@@ -4924,7 +4927,7 @@ fn valid_prep_marker(exec_dir: &Path, unit: u64) -> Option<String> {
     if !regular_file(&path).ok()? {
         return None;
     }
-    let text = fs::read_to_string(path).ok()?;
+    let text = read_regular_text(&path).ok()?;
     let json = JsonParser::new(&text).parse_root().ok()?;
     let marker = expect_object_keys(&json, "marker", &["unit", "files"]).ok()?;
     if expect_u64(&marker[0].1, "marker.unit").ok()? != unit {
@@ -4942,7 +4945,7 @@ fn valid_prep_marker(exec_dir: &Path, unit: u64) -> Option<String> {
     if !regular_file(&exec_dir.join(&expected)).ok()? {
         return None;
     }
-    let bytes = fs::read(exec_dir.join(expected)).ok()?;
+    let bytes = read_regular(&exec_dir.join(expected)).ok()?;
     (sha256_hex(&bytes) == digest).then(|| digest.to_owned())
 }
 
@@ -4980,7 +4983,11 @@ fn check_prep_identity(
 
 fn check_prep_retry(previous: &Path, claim_ended: bool) -> Result<(), PodRunnerError> {
     let receipt = previous.join("execution.json");
-    if let Some(bytes) = read_regular_if_present(&receipt)? {
+    // PR4 round B3 (Neon finding 3): the previous execution's slot is a
+    // directory by its own metadata before its receipt is probed, alike on
+    // every platform, and a link there is never followed.
+    if exec_receipt_present(previous)? {
+        let bytes = read_regular(&receipt)?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|error| plan_err(format!("{}: {error}", receipt.display())))?;
         if parse_and_validate_prep_execution_receipt_json(text)?.ended
@@ -5053,9 +5060,7 @@ pub fn run_prep_set_execution_with_ended_claim(
     ended_claim: Option<&str>,
 ) -> Result<PrepExecutionReceipt, PodRunnerError> {
     let manifest_path = set_dir.join("manifest.json");
-    require_regular_file(&manifest_path)?;
-    let manifest_text = fs::read_to_string(&manifest_path)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", manifest_path.display())))?;
+    let manifest_text = read_regular_text(&manifest_path)?;
     let manifest = parse_and_validate_manifest_json(&manifest_text)?;
     if manifest.kind != ManifestKind::Prep {
         return Err(plan_err(
@@ -5137,9 +5142,7 @@ pub fn run_prep_set_execution_with_ended_claim(
             return Err(plan_err("prep manifest contains non-unit entry"));
         };
         let req_path = set_dir.join(&unit_entry.file);
-        require_regular_file(&req_path)?;
-        let req_bytes = fs::read(&req_path)
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", req_path.display())))?;
+        let req_bytes = read_regular(&req_path)?;
         let req_sha = sha256_hex(&req_bytes);
         if req_sha != unit_entry.sha256 {
             return Err(plan_err(format!(
@@ -5334,9 +5337,7 @@ fn read_prep_requests(
             continue;
         };
         let path = set_dir.join(&unit.file);
-        require_regular_file(&path)?;
-        let bytes = fs::read(&path)
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", path.display())))?;
+        let bytes = read_regular(&path)?;
         if sha256_hex(&bytes) != unit.sha256 {
             return Err(plan_err(format!(
                 "{} does not hash to its manifest entry",
@@ -5407,9 +5408,7 @@ fn validate_one_prep_execution(
     if !exec_receipt_present(&exec_dir)? {
         return Ok(None);
     }
-    require_regular_file(&receipt_path)?;
-    let receipt_text = fs::read_to_string(&receipt_path)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", receipt_path.display())))?;
+    let receipt_text = read_regular_text(&receipt_path)?;
     let receipt = parse_and_validate_prep_execution_receipt_json(&receipt_text)?;
     let m5 = m5_namespace(&manifest.namespace);
     if receipt.execution != exec_entry.execution
@@ -5472,10 +5471,8 @@ fn validate_one_prep_execution(
         let file_name = format!("unit-{}.json", out.unit);
         expected_files.insert(file_name.clone());
         let file_path = prep_dir.join(&file_name);
-        require_regular_file(&file_path)?;
         require_regular_file(&prep_marker_path(&exec_dir, out.unit))?;
-        let bytes = fs::read(&file_path)
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", file_path.display())))?;
+        let bytes = read_regular(&file_path)?;
         let digest = sha256_hex(&bytes);
         if digest != out.sha256 {
             return Err(plan_err(format!(
@@ -5545,9 +5542,7 @@ fn validate_one_prep_execution(
 /// failure otherwise).
 pub fn accept_prep_execution(set_dir: &Path) -> Result<AcceptedPrepExecution, PodRunnerError> {
     let manifest_path = set_dir.join("manifest.json");
-    require_regular_file(&manifest_path)?;
-    let manifest_text = fs::read_to_string(&manifest_path)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", manifest_path.display())))?;
+    let manifest_text = read_regular_text(&manifest_path)?;
     let manifest = parse_and_validate_manifest_json(&manifest_text)?;
     if manifest.kind != ManifestKind::Prep {
         return Err(plan_err(
@@ -5569,6 +5564,12 @@ pub fn accept_prep_execution(set_dir: &Path) -> Result<AcceptedPrepExecution, Po
     }
     if attempts.len() > manifest.executions.len() {
         return Err(plan_err("a prep execution directory has no manifest entry"));
+    }
+    // PR4 round B3 (Neon finding 4): each attempt's slot is a directory by its
+    // own metadata, or the set is refused at once, never passed over for a
+    // later execution (read_sets.accept_prep_set).
+    for execution in &attempts {
+        exec_receipt_present(&set_dir.join(format!("exec-{execution}")))?;
     }
 
     // Check marked units across every attempt, even one without a receipt.
@@ -6517,9 +6518,7 @@ fn preflight_plan_set_execution(
         )));
     }
     let manifest_path = set_dir.join("manifest.json");
-    require_regular_file(&manifest_path)?;
-    let manifest_text = fs::read_to_string(&manifest_path)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", manifest_path.display())))?;
+    let manifest_text = read_regular_text(&manifest_path)?;
     let manifest = parse_and_validate_manifest_json(&manifest_text)?;
     if manifest.kind != ManifestKind::Plans {
         return Err(plan_err(
@@ -6652,9 +6651,7 @@ fn preflight_plan_set_execution(
             return Err(plan_err("plan manifest contains non-pod entry"));
         };
         let plan_path = set_dir.join(&pod_entry.file);
-        require_regular_file(&plan_path)?;
-        let plan_bytes = fs::read(&plan_path)
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", plan_path.display())))?;
+        let plan_bytes = read_regular(&plan_path)?;
         let plan_sha = sha256_hex(&plan_bytes);
         if plan_sha != pod_entry.sha256 {
             return Err(plan_err(format!(
@@ -6864,11 +6861,7 @@ fn accepted_prep_outputs(
         .ok_or_else(|| plan_err("the plan set has no read root"))?;
     let prep_dir = root.join(prep_path);
     let manifest_path = prep_dir.join("manifest.json");
-    require_regular_file(&manifest_path)?;
-    let prep_manifest = parse_and_validate_manifest_json(
-        &fs::read_to_string(&manifest_path)
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", manifest_path.display())))?,
-    )?;
+    let prep_manifest = parse_and_validate_manifest_json(&read_regular_text(&manifest_path)?)?;
     let at_path = format!(
         "{}/{}/{}",
         prep_manifest.namespace, prep_manifest.run, prep_manifest.set
@@ -7004,9 +6997,7 @@ fn check_panel_prep_evidence(run_dir: &Path, panel: &PanelDocument) -> Result<()
 /// A set's `manifest.json`, read and validated.
 fn read_set_manifest(set_dir: &Path) -> Result<SetManifest, PodRunnerError> {
     let path = set_dir.join("manifest.json");
-    require_regular_file(&path)?;
-    let text = fs::read_to_string(&path)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", path.display())))?;
+    let text = read_regular_text(&path)?;
     parse_and_validate_manifest_json(&text)
 }
 
@@ -8318,9 +8309,7 @@ pub fn accept_m5_plan_execution(
     // PR4 round A2 finding 7: an interrupted execution names exactly one
     // cause, reconciled with its plans: a process death in its last pod (from
     // that pod's stopped record), a tripwire firing, or a publication failure.
-    require_regular_file(&set_dir.join("manifest.json"))?;
-    let manifest_text = fs::read_to_string(set_dir.join("manifest.json"))
-        .map_err(|error| PodRunnerError::Io(format!("manifest.json: {error}")))?;
+    let manifest_text = read_regular_text(&set_dir.join("manifest.json"))?;
     let manifest = parse_and_validate_manifest_json(&manifest_text)?;
     let read_optional = |path: PathBuf| -> Result<Option<Vec<u8>>, PodRunnerError> {
         read_regular_if_present(&path)
@@ -8696,9 +8685,7 @@ fn m5_prep_execution_state_of(
             "prep exec-{execution} has a receipt but no manifest entry"
         ))
     })?;
-    require_regular_file(&path)?;
-    let bytes = fs::read(&path)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", path.display())))?;
+    let bytes = read_regular(&path)?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|error| plan_err(format!("{}: {error}", path.display())))?;
     let receipt = parse_and_validate_prep_execution_receipt_json(text)
@@ -8823,9 +8810,7 @@ fn planned_pod_games(
 /// A manifest-listed plan, read and checked against its digest.
 fn read_listed_plan(set_dir: &Path, pod: &ManifestPodEntry) -> Result<ReadPlanV1, PodRunnerError> {
     let path = set_dir.join(&pod.file);
-    require_regular_file(&path)?;
-    let bytes = fs::read(&path)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", path.display())))?;
+    let bytes = read_regular(&path)?;
     if sha256_hex(&bytes) != pod.sha256 {
         return Err(plan_err(format!("{} differs from its manifest", pod.file)));
     }
@@ -8843,9 +8828,7 @@ pub fn accept_plan_execution(
     if execution > 1 {
         return Err(plan_err("plan execution must be 0 or 1"));
     }
-    require_regular_file(&set_dir.join("manifest.json"))?;
-    let manifest_text = fs::read_to_string(set_dir.join("manifest.json"))
-        .map_err(|error| PodRunnerError::Io(format!("manifest.json: {error}")))?;
+    let manifest_text = read_regular_text(&set_dir.join("manifest.json"))?;
     let manifest = parse_and_validate_manifest_json(&manifest_text)?;
     if manifest.kind != ManifestKind::Plans {
         return Err(plan_err(
@@ -8859,9 +8842,7 @@ pub fn accept_plan_execution(
 
     let exec_dir = set_dir.join(format!("exec-{execution}"));
     let receipt_path = exec_dir.join("execution.json");
-    require_regular_file(&receipt_path)?;
-    let receipt_text = fs::read_to_string(&receipt_path)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", receipt_path.display())))?;
+    let receipt_text = read_regular_text(&receipt_path)?;
     let receipt = parse_and_validate_plan_execution_receipt_json(&receipt_text)?;
     let m5 = m5_namespace(&manifest.namespace);
 
@@ -8911,9 +8892,7 @@ pub fn accept_plan_execution(
         let file_name = format!("pod-{}.json", rec.pod_index);
         expected_files.insert(file_name.clone());
         let file_path = records_dir.join(&file_name);
-        require_regular_file(&file_path)?;
-        let bytes = fs::read(&file_path)
-            .map_err(|error| PodRunnerError::Io(format!("{}: {error}", file_path.display())))?;
+        let bytes = read_regular(&file_path)?;
         let digest = sha256_hex(&bytes);
         if digest != rec.sha256 {
             return Err(plan_err(format!(

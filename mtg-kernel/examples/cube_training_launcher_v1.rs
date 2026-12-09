@@ -297,14 +297,14 @@ impl TablePins<'_> {
     }
 
     fn load(&self) -> ResultBox<Tables> {
-        let source = match self.host {
-            None => CubeTableSourceV1::read_v1(&self.cube_table.path, &self.cube_table.sha256)?,
-            Some(host) => {
-                let bytes = read_table_bytes(&self.cube_table.path)?;
-                refuse_host_bytes("the cube table", &bytes, host)?;
-                CubeTableSourceV1::from_bytes_v1(&bytes, &self.cube_table.sha256)?
-            }
-        };
+        // PR4 round B3: one read of the table, by its own metadata, on both
+        // paths (D8 read it through CubeTableSourceV1::read_v1, which follows
+        // a link); in M5 the same bytes are host-scanned.
+        let bytes = read_table_bytes(&self.cube_table.path)?;
+        if let Some(host) = self.host {
+            refuse_host_bytes("the cube table", &bytes, host)?;
+        }
+        let source = CubeTableSourceV1::from_bytes_v1(&bytes, &self.cube_table.sha256)?;
         let list = self.read(self.cube_list, "the cube list")?;
         let list = std::str::from_utf8(&list)?;
         let (index, _) = CardIndexV1::provisional_v1(list, &source)?;
@@ -965,7 +965,7 @@ fn execute(
             return Err("prepare requires checkpoint 0".into());
         }
         output(
-            json!({"event":"exit","status":"prepared","run_id":format!("shakedown-pods/{}",args.run),"update":0,"checkpoint_state_sha256":driver.checkpoint_state_sha256(),"stop_kind":null,"run_json_sha256":sha256_hex(&fs::read(run_path)?),"tripwire":tripwire,"prefix_sha256":inputs.manifest_prefix_sha256}),
+            json!({"event":"exit","status":"prepared","run_id":format!("shakedown-pods/{}",args.run),"update":0,"checkpoint_state_sha256":driver.checkpoint_state_sha256(),"stop_kind":null,"run_json_sha256":sha256_hex(&read_regular(&run_path)?),"tripwire":tripwire,"prefix_sha256":inputs.manifest_prefix_sha256}),
         )?;
         Ok(true)
     } else {

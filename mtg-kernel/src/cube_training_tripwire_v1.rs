@@ -11,7 +11,6 @@ use crate::cube_read_plan_v1::sha256_hex;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 const MIN_GAMES: u64 = 5;
@@ -86,7 +85,9 @@ struct CensusManifest {
 }
 
 fn pinned_bytes(path: &Path, pin: &str, artifact: &str) -> Result<Vec<u8>, TrainingDriverError> {
-    let bytes = fs::read(path)?;
+    // PR4 round B3 (Neon finding 1): by its own metadata first; a link, a
+    // folder or a FIFO is refused before any open.
+    let bytes = super::read_regular_file_v1(path)?;
     if sha256_hex(&bytes) != pin {
         return Err(invalid(format!(
             "census-b {artifact} digest differs from its pin"

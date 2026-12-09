@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
+import stat
 import sys
 from typing import Any
 
@@ -849,10 +851,28 @@ def win_fraction(game: dict[str, Any], deck_id: int) -> float | None:
     return WIN_FRACTION[game["scores"][position]]
 
 
+class NotRegularFileError(OSError):
+    """An input path whose own metadata shows no regular file (a link, a folder, a FIFO)."""
+
+
+def require_regular(path: str | Path) -> None:
+    """PR4 round B3: an input is opened only once its own metadata (lstat: no link followed) shows a regular
+    file, so a link, a folder or a FIFO is refused before any open, as the Rust require_regular refuses it.
+    An absent path raises its own FileNotFoundError."""
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise NotRegularFileError(f"{path} is not a regular file")
+
+
+def read_regular(path: str | Path) -> bytes:
+    """PR4 round B3: the one read path of an input: require_regular, then its bytes (the Rust read_regular)."""
+    require_regular(path)
+    return Path(path).read_bytes()
+
+
 def load_records(path: str | Path) -> tuple[list[dict[str, Any]], str]:
     """Load one file holding a pod record object or a `pods.json` array of them. Returns the
     validated records and the file's sha256."""
-    data = Path(path).read_bytes()
+    data = read_regular(path)
     sha = hashlib.sha256(data).hexdigest()
     try:
         doc = _strict_loads(data)

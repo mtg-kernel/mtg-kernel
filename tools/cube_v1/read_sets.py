@@ -61,17 +61,24 @@ def _regular(path: Path) -> None:
         raise SetError(f"{path} is not a regular file")
 
 
-def _sha_file(path: Path) -> str:
+def _read_regular(path: Path) -> bytes:
+    """PR4 round B3: the one read path of a set file or input (pod_record.read_regular's rule), refused as a
+    SetError when its own metadata shows no regular file or cannot be read."""
     _regular(path)
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return Path(path).read_bytes()
+
+
+def _sha_file(path: Path) -> str:
+    return hashlib.sha256(_read_regular(path)).hexdigest()
 
 
 def _load(path: Path) -> Any:
     """PR4 round A2 finding 9: every JSON input through the one strict reader (round A4: a regular file)."""
-    _regular(path)
     try:
-        return read_plans.strict_loads(path.read_bytes())
+        return read_plans.strict_loads(_read_regular(path))
     except (OSError, ValueError) as exc:
+        if isinstance(exc, SetError):
+            raise
         raise SetError(f"{path.name}: unreadable JSON ({exc})") from exc
 
 
@@ -338,6 +345,10 @@ def accept_prep_set(set_dir: Path, man: dict[str, Any] | None = None, *,
     if len(attempts) > len(man["executions"]):
         raise SetError("an execution directory has no manifest entry")
     exec_dirs = [set_dir / f"exec-{e}" for e in attempts]
+    # PR4 round B3: each execution slot is a directory by its own metadata, or the set is refused at once,
+    # never passed over for a later execution (the Rust accept_prep_execution).
+    for exec_dir in exec_dirs:
+        _exec_receipt_present(exec_dir)
     # Byte identity across every attempt: a unit's completed outputs must agree.
     completed: dict[int, dict[int, str]] = {}
     for e, exec_dir in enumerate(exec_dirs):
@@ -471,7 +482,7 @@ def _m5_execution_checks(exec_dir: Path, man: dict[str, Any], e: int, rec: dict[
     for index in pods:
         record = records[index]
         side_path = exec_dir / "pilot_path" / f"pod-{index:06d}.json"
-        side_raw = side_path.read_bytes()
+        side_raw = _read_regular(side_path)
         # PR4 round A4 item A: typed (u64 counts) and canonical, as Rust decodes and compares it.
         try:
             side = dss.check_pilot_path_sidecar(_load(side_path), f"exec-{e} pilot_path pod {index}")
@@ -577,7 +588,7 @@ def canonical_tripwire_firing(firing: Any, where: str) -> dict[str, Any]:
 def _canonical(path: Path, doc: dict[str, Any], where: str) -> None:
     """PR4 round A4 item A (review item 6): a pinned record is exactly its canonical bytes (the Rust
     to_canonical_pretty_json of its struct), never another encoding of the same values."""
-    if (json.dumps(doc, indent=2, ensure_ascii=True) + "\n").encode("utf-8") != path.read_bytes():
+    if (json.dumps(doc, indent=2, ensure_ascii=True) + "\n").encode("utf-8") != _read_regular(path):
         raise SetError(f"{where} is not in its canonical form")
 
 
@@ -1243,7 +1254,8 @@ def d8_started_units(set_dir: Path, man: dict[str, Any]) -> set[int]:
     for e, exec_dir in _exec_dirs_and_indices(set_dir, man):
         if exec_dir.exists():
             receipt_path = exec_dir / "execution.json"
-            if receipt_path.exists():
+            # PR4 round B3: the slot by its own metadata before its receipt (the Rust d8_started_units).
+            if _exec_receipt_present(exec_dir):
                 try:
                     rec_doc = _load(receipt_path)
                 except SetError:
@@ -1342,7 +1354,8 @@ def is_d8_interrupted_set(set_dir: Path, man: dict[str, Any] | None = None) -> t
         interrupted_reason: str | None = None
         for e, exec_dir in execs:
             receipt_path = exec_dir / "execution.json"
-            if not receipt_path.exists():
+            # PR4 round B3: the slot by its own metadata before its receipt (the Rust d8_set_status).
+            if not _exec_receipt_present(exec_dir):
                 if interrupted_reason is None:
                     interrupted_reason = f"prep execution {e} left no execution.json"
                 continue
@@ -1364,7 +1377,7 @@ def is_d8_interrupted_set(set_dir: Path, man: dict[str, Any] | None = None) -> t
     exec_map = dict(execs)
     if 0 not in exec_map:
         return False, "plan set has no execution 0"
-    if not (exec_map[0] / "execution.json").exists():
+    if not _exec_receipt_present(exec_map[0]):
         return True, "execution 0 left no execution.json"
     e0 = _plan_receipt(exec_map[0], man, 0)
     ended0 = e0["receipt"]["ended"]
@@ -1376,7 +1389,7 @@ def is_d8_interrupted_set(set_dir: Path, man: dict[str, Any] | None = None) -> t
             return False, "set completed and stands on its build"
         if 1 not in exec_map:
             return False, "execution 0 holds a watchdog halt and its rerun has not started"
-        if not (exec_map[1] / "execution.json").exists():
+        if not _exec_receipt_present(exec_map[1]):
             return True, "execution 1 left no execution.json"
         e1 = _plan_receipt(exec_map[1], man, 1)
         ended1 = e1["receipt"]["ended"]
@@ -1566,7 +1579,8 @@ def m5_manifest_entries(spec: M5ManifestSpec) -> list[dict[str, Any]]:
     """The entries of a pinned M5-MANIFEST.md (D0's entry syntax), each checked against its kind's typed
     schema, with the panel pin rules (PR4 round A3 item 3; the launcher checks its signatures)."""
     source, expected = spec
-    raw = source if isinstance(source, bytes) else Path(source).read_bytes()
+    # PR4 round B3: by its own metadata first, as the Rust Pinned::read reads it.
+    raw = source if isinstance(source, bytes) else _read_regular(Path(source))
     if hashlib.sha256(raw).hexdigest() != expected:
         raise SetError("M5-MANIFEST.md differs from its pin")
     entries = [check_m5_entry(entry) for entry in _parse_shakedown_manifest_entries(raw)]
@@ -1589,8 +1603,7 @@ def m5_manifest_entries(spec: M5ManifestSpec) -> list[dict[str, Any]]:
                 note_path = Path(source).parent / entry["note_path"]
                 try:
                     # PR4 round B2: by its own metadata first (a link, a folder or a FIFO is refused).
-                    _regular(note_path)
-                    note = note_path.read_bytes()
+                    note = _read_regular(note_path)
                 except OSError as exc:
                     raise SetError(f"the signed note {entry['note_path']} is absent ({exc})") from exc
                 if hashlib.sha256(note).hexdigest() != entry["note_sha256"]:
@@ -1630,7 +1643,7 @@ def _m5_signed(spec: M5ManifestSpec, entry: dict[str, Any], where: str, field: s
     if note_path != f"entry-{entry.get('seq')}.note.md" or not isinstance(line, str):
         raise SetError(f"{where}: the restart entry names no fixed signed note and signature line")
     try:
-        note = (Path(source).parent / note_path).read_bytes()
+        note = _read_regular(Path(source).parent / note_path)
     except OSError as exc:
         raise SetError(f"{where}: the restart entry's signed note is absent ({exc})") from exc
     words = [w.lower() for w in re.split(r"[^A-Za-z0-9]", line)]
@@ -2422,7 +2435,7 @@ def load_shakedown_manifest(
         manifest_dir = None
     else:
         manifest_path = Path(manifest)
-        raw = manifest_path.read_bytes()
+        raw = _read_regular(manifest_path)
         manifest_dir = manifest_path.resolve().parent
     actual_sha = hashlib.sha256(raw).hexdigest()
     if actual_sha != expected_sha256:
@@ -2510,7 +2523,7 @@ def load_shakedown_manifest(
                 note_p = manifest_dir / note_p
             if not note_p.is_file():
                 raise SetError(f"shakedown manifest restart entry {seq} note_path {note_path!r} does not exist")
-            note_raw = note_p.read_bytes()
+            note_raw = _read_regular(note_p)
             actual_note_sha = hashlib.sha256(note_raw).hexdigest()
             if actual_note_sha != note_sha:
                 raise SetError(
@@ -2802,7 +2815,7 @@ def verify_panel(root: Path, namespace: str, pinned: str, *, pool_doc: Any, cons
                                         constants_doc=constants_doc, pool_sha256=pool_sha256,
                                         constants_sha256=constants_sha256, card_index=card_index,
                                         cube_table=cube_table)
-    if read_plans.serialize(rebuilt).encode("utf-8") != panel_path.read_bytes():
+    if read_plans.serialize(rebuilt).encode("utf-8") != _read_regular(panel_path):
         raise SetError("panel.json differs from its rebuild from the accepted prep-panel execution")
     return panel
 
@@ -2858,7 +2871,7 @@ def load_timing_side_files(set_dir: Path, execution: int, records: dict[int, dic
             raise SetError(f"missing timing side file {path.name}")
         per_game: dict[int, dict[str, Any]] = {}
         try:
-            lines = path.read_bytes().decode("utf-8").splitlines()
+            lines = _read_regular(path).decode("utf-8").splitlines()
         except (OSError, UnicodeDecodeError) as exc:
             raise SetError(f"timing/{path.name} is unreadable: {exc}") from exc
         for lineno, raw in enumerate(lines, 1):

@@ -485,7 +485,7 @@ def verify_a15_golden(path: Path | None = None, *, expected_sha256: str | None =
     want_sha = A15_GOLDEN_SHA256 if (path is None and expected_sha256 is None) else expected_sha256
     if not target.exists():
         raise PlanError(f"frozen A1.5 golden fixture is missing at {target}")
-    raw = target.read_bytes()
+    raw = pod_record.read_regular(target)
     actual_sha = hashlib.sha256(raw).hexdigest()
     if want_sha is not None and actual_sha != want_sha:
         raise PlanError(f"frozen A1.5 golden hash {actual_sha} differs from pinned {want_sha}")
@@ -1332,7 +1332,7 @@ def strict_loads(raw: bytes, *, parse_float: Any = None) -> Any:
 
 
 def load_json(path: str | Path) -> tuple[Any, str]:
-    data = Path(path).read_bytes()
+    data = pod_record.read_regular(path)
     return strict_loads(data), hashlib.sha256(data).hexdigest()
 
 
@@ -1398,7 +1398,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         folder, stem = ("plans", "pod") if spec["kind"] == "plans" else ("requests", "unit")
         paths = sorted((args.set_dir / folder).glob(f"{stem}-*.json"), key=lambda p: int(p.stem.split("-")[1]))
-        entries = [(int(p.stem.split("-")[1]), hashlib.sha256(p.read_bytes()).hexdigest()) for p in paths]
+        entries = [(int(p.stem.split("-")[1]), hashlib.sha256(pod_record.read_regular(p)).hexdigest())
+                   for p in paths]
         doc = build_manifest(spec["kind"], spec["family"], spec["namespace"], spec["set"],
                              spec["declaration_sha256"], entries, look=spec.get("look"), units=spec["units"],
                              reserved=spec.get("reserved"), pools_with=spec.get("pools_with"),

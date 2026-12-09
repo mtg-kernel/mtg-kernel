@@ -370,6 +370,26 @@ impl Drop for Scratch {
     }
 }
 
+/// PR4 round B3 (Neon finding 3): a prep retry checks its previous
+/// execution's slot by its own metadata before probing its receipt, so a
+/// regular file at exec-0 is refused alike on every platform. ee6754b39 met
+/// ENOTDIR on Linux but read no receipt on Windows, where the retry went on.
+#[test]
+fn b3_a_retry_refuses_a_previous_slot_that_is_no_directory() {
+    let scratch = Scratch::new("b3-retry");
+    let previous = scratch.0.join("exec-0");
+    fs::write(&previous, b"not a directory\n").unwrap();
+    for claim_ended in [true, false] {
+        let error = check_prep_retry(&previous, claim_ended)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is not a directory"), "{error}");
+    }
+    // An absent previous slot holds no receipt, as before.
+    fs::remove_file(&previous).unwrap();
+    assert!(check_prep_retry(&previous, true).is_ok());
+}
+
 fn sidecar(set_dir: &Path, pod: u64) -> ReadPilotPathSidecar {
     let bytes = fs::read(read_pilot_path_path(&set_dir.join("exec-0"), pod)).unwrap();
     serde_json::from_slice(&bytes).unwrap()

@@ -785,9 +785,7 @@ pub fn verify_dose_panel(
     dealer: &PanelDealer<'_>,
 ) -> Result<PanelDocument, PodRunnerError> {
     let panel_path = run_dir.join("panel").join("panel.json");
-    require_regular_file(&panel_path)?;
-    let raw = fs::read(&panel_path)
-        .map_err(|error| PodRunnerError::Io(format!("{}: {error}", panel_path.display())))?;
+    let raw = read_regular(&panel_path)?;
     if sha256_hex(&raw) != digest {
         return Err(plan_err(format!(
             "{} does not hash to the m5_panel pin {digest}",

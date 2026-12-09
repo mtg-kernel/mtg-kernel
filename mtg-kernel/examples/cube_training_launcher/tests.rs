@@ -4594,3 +4594,7 @@ mod a4_tests;
 // PR4 round B2: one resolver of the authorized host at every site.
 #[path = "b2_tests.rs"]
 mod b2_tests;
+
+// PR4 round B3: one read path, enforced by a source scan.
+#[path = "b3_tests.rs"]
+mod b3_tests;

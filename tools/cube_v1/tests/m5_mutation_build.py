@@ -16,11 +16,12 @@ The operators, each on the case trees' files:
   an extra final newline; a tab for the first indentation.
 - separator: U+2028 and U+2029 inside line-based text (a .jsonl file's first row, a .md file's first
   signature line, heading and JSON block).
-- key: for each member of every object to depth 3 (an array is entered at its first item): the member
-  absent, its value empty ("" for a scalar, [] or {}), and its value null (round B2: depth 3, was 2).
-- order (round B2): in every such object of two or more members, its first two members swapped (nested
-  objects included, such as a receipt's files and pilot and a stop record's firing), so a reader that takes
-  any key order where the other re-encodes canonically disagrees.
+- key: for each member of every object to depth 4 (an array is entered at its first item): the member
+  absent, its value empty ("" for a scalar, [] or {}), and its value null (round B2: depth 3, was 2; round
+  B3: depth 4, which reaches a q8 record's marks of each phase).
+- order (round B2, every pair since round B3): in every such object, each adjacent pair of members swapped
+  in turn (nested objects included, such as a receipt's files and pilot and a stop record's firing), so a
+  reader that takes any key order where the other re-encodes canonically disagrees.
 - number: each integer value (and an integer array's first item) at -1, at 2^64 (above u64) and at 0.5.
 - extra: an unknown key, and the first member duplicated, at the start of each such object.
 - type: a store file as a directory, a symlink (to a copy of its bytes outside the tree) or a FIFO, where
@@ -31,8 +32,9 @@ The operators, each on the case trees' files:
   pinned inputs read by path (M5-MANIFEST.md and its notes) take the content operators only.
 
 A mutation is stored as bytes, never as an operator to re-run: a splice (offset, bytes cut, text put) of
-the file's bytes, or a whole-file "crlf"/"utf16" transcoding, each with the sha256 of its result, which both
-runners check before validating; or a type swap. A content operator whose result equals the original bytes,
+the file's bytes, a swap of two byte ranges (`first` and `second`, each [start, end): the order class, round
+B3, so a large member's text is not stored), or a whole-file "crlf"/"utf16" transcoding, each with the sha256
+of its result, which both runners check before validating; or a type swap. A content operator whose result equals the original bytes,
 or a file already mutated in an earlier case (the same path and bytes), adds nothing. The expected verdict is
 the Python validators' at build time (test_m5_conformance.python_verdict).
 """
@@ -60,7 +62,7 @@ FIXTURES = REPO / "mtg-kernel" / "tests" / "fixtures" / "cube_v1"
 BASE = FIXTURES / "m5_conformance_cases.json"
 OUT = FIXTURES / "m5_mutation_cases.json"
 SCHEMA = "mtg-kernel-m5-mutations/v1"
-MAX_DEPTH = 3
+MAX_DEPTH = 4
 BIG_INT = "18446744073709551616"
 SEPARATORS = (("U+2028", " "), ("U+2029", " "))
 # An execution slot: a directory is its valid form (round B2).
@@ -203,13 +205,10 @@ def _member_ops(data: bytes, node: Node, where: str, depth: int) -> Iterator[tup
             yield "extra", f"duplicate key {where + '.' if where else ''}{first_key}", splice(first_start, 0, text + ",")
         else:
             yield "extra", f"unknown key in {where or '(root)'}", splice(node.start + 1, 0, '"zz_unknown":0')
-        if len(members) >= 2:
-            (key0, start0, _, value0), (key1, start1, _, value1) = members[0], members[1]
-            first = data[start0:value0.end].decode("utf-8")
-            between = data[value0.end:start1].decode("utf-8")
-            second = data[start1:value1.end].decode("utf-8")
-            yield "order", f"{where or '(root)'}: {key1} before {key0}", splice(
-                start0, value1.end - start0, second + between + first)
+        for pair in range(len(members) - 1):
+            (key0, start0, _, value0), (key1, start1, _, value1) = members[pair], members[pair + 1]
+            yield "order", f"{where or '(root)'}: {key1} before {key0}", {
+                "op": "swap", "first": [start0, value0.end], "second": [start1, value1.end]}
         for index, (key, key_start, _, value) in enumerate(members):
             path = f"{where}.{key}" if where else key
             if len(members) == 1:
@@ -394,6 +393,9 @@ def _markdown_ops(data: bytes, role: str, seen: Seen) -> Iterator[tuple[str, str
 
 
 def mutated_bytes(data: bytes, op: dict) -> bytes:
+    if op["op"] == "swap":
+        (a0, a1), (b0, b1) = op["first"], op["second"]
+        return data[:a0] + data[b0:b1] + data[a1:b0] + data[a0:a1] + data[b1:]
     if op["op"] == "splice":
         return data[:op["at"]] + op["put"].encode("utf-8") + data[op["at"] + op["cut"]:]
     if op["op"] == "crlf":
@@ -428,7 +430,7 @@ def generate(doc: dict) -> list[dict]:
             seen.files.add((path, sha(data)))
             for cls, label, op in file_ops(path, data, seen):
                 entry = {"case": case["id"], "path": path, "class": cls, "label": label, **op}
-                if op["op"] in ("splice", "crlf", "utf16"):
+                if op["op"] in ("splice", "swap", "crlf", "utf16"):
                     result = mutated_bytes(data, op)
                     if result == data:
                         continue
@@ -447,7 +449,7 @@ def apply(tree: Path, targets: Path, mutation: dict, original: bytes) -> bool:
     """Applies `mutation` to the materialized `tree`; False when the platform cannot make it."""
     path = tree / mutation["path"]
     op = mutation["op"]
-    if op in ("splice", "crlf", "utf16"):
+    if op in ("splice", "swap", "crlf", "utf16"):
         data = mutated_bytes(original, mutation)
         assert sha(data) == mutation["sha256"], mutation["id"]
         path.write_bytes(data)

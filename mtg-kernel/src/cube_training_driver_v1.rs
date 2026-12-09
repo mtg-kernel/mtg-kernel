@@ -1045,12 +1045,28 @@ pub fn load_checkpoint_read_only_bytes_v1(
     Ok((checkpoint, Arc::new(model), Arc::new(rows)))
 }
 
+/// PR4 round B3 (Neon findings 1 and 2): an input's bytes, read only once its
+/// own metadata (lstat: no link followed) shows a regular file, so a link, a
+/// folder or a FIFO is refused before any open, alike on every platform; an
+/// absent path keeps its own NotFound error. The census files (`tripwire`) and
+/// every checkpoint loaded by path (`load_real_checkpoint_v1` and below) go
+/// through it.
+pub fn read_regular_file_v1(path: &Path) -> std::io::Result<Vec<u8>> {
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    fs::read(path)
+}
+
 /// Loads an owner-view checkpoint against external rows from a verified D1 table.
 pub fn load_checkpoint_read_only_v1(
     path: &Path,
     table: &CubeTableV1,
 ) -> Result<LoadedCheckpointV1, TrainingDriverError> {
-    let bytes = fs::read(path)?;
+    let bytes = read_regular_file_v1(path)?;
     load_checkpoint_read_only_bytes_v1(&bytes, table)
 }
 

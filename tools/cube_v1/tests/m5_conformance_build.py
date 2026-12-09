@@ -531,11 +531,13 @@ FIRING = {"window": 1, "rule": {"target": "stop_kind", "stop_kind": dss.CALIBRAT
 
 def ring_exec(execution: int, halts: tuple, observed: int, stop: str | None = None,
               stop_game: int | None = None, firing: dict | None = None, *, stop_text: str | None = None,
-              sidecar_text: str | None = None, receipt_edit=None) -> dict:
+              sidecar_text: str | None = None, receipt_edit=None, row_edit=None) -> dict:
     """The files of ring execution `execution` of run v1, in the bytes the Rust writer publishes: `observed`
     rows (a halt at each of `halts`), the sidecar of those rows, the stop record and the receipt."""
     base = f"m5-calibration/v1/exec-{execution}"
     rows = [ring_row(execution, i, i in halts) for i in range(observed)]
+    if row_edit is not None:
+        rows = row_edit(rows)
     games = "".join(json.dumps(row, separators=(",", ":"), ensure_ascii=True) + "\n" for row in rows)
     sampled = sum(1 for row in rows if dss.seed(["pilot-sample", "m5-calibration", "v1", 0, row["index"]])
                   % dss.M5_SAMPLE_DENOM == 0)
@@ -665,6 +667,89 @@ def file_type_cases(trees: dict, cases: list) -> None:
                   "about": "a regular file at a declared plan set's exec-0 (Neon finding 5)"})
 
 
+# ---------------------------------------------------------------------------------------------
+# PR4 round B3: rows typed whole (the Rust CalibrationLine), an unreferenced q8 record, and a prep slot that is
+# no directory beside a complete retry.
+
+def calibration_line_cases(trees: dict, cases: list) -> None:
+    trees["ring_rows3"] = {"files": ring_exec(0, (), 3, "process_death", 3), "dirs": []}
+    admitted = {"binary": BINARY, "pilot": P1_INFO}
+
+    def row1(change):
+        def edit(rows: list) -> list:
+            rows = [dict(row) for row in rows]
+            rows[1] = change(dict(rows[1]))
+            return rows
+        return edit
+
+    def without(key: str):
+        return lambda row: {k: v for k, v in row.items() if k != key}
+
+    def case(cid: str, change, expect: str, about: str) -> None:
+        files = {} if change is None else ring_exec(0, (), 3, "process_death", 3, row_edit=row1(change))
+        edits = [{"op": "write", "path": path, "text": text} for path, text in sorted(files.items())
+                 if text != trees["ring_rows3"]["files"][path]]
+        cases.append({"id": cid, "check": "calibration", "trees": ["ring_rows3"], "edits": edits,
+                      "args": {"run": "m5-calibration/v1", "run_id": "v1", "execution": 0, "admitted": admitted},
+                      "expect": expect, "about": about})
+
+    case("E23", None, "accepted", "a ring a worker death stopped after three typed rows")
+    case("E24", lambda row: row | {"zz_unknown": 0}, "refused",
+         "a row with an unknown field, its digest pinned (the Rust CalibrationLine denies unknown fields)")
+    case("E25", lambda row: row | {"end": row["end"] | {"zz_unknown": 0}}, "accepted",
+         "an unknown key inside a row's end, which the Rust GameEnd ignores")
+    case("E26", without("physical_decisions"), "accepted", "a row without an Option field, which reads as null")
+    case("E27", without("part"), "refused", "a row without a required field")
+    case("E28", lambda row: row | {"decks": [[65536], []]}, "refused", "a card id above u16 in a row's deck")
+    case("E29", lambda row: row | {"score": [1, 0]}, "accepted", "integer scores, which read as f64")
+    case("E30", lambda row: row | {"end": {"kind": "decision_cap"}}, "accepted", "a decision-cap end, no fields")
+    case("E31", lambda row: row | {"end": {"kind": "natural", "winner_seat": 0}}, "refused",
+         "a natural end without its reason")
+
+
+def unreferenced_q8_cases(trees: dict, cases: list) -> None:
+    v1 = parity_manifest("v1 dose-0 fresh")
+    panel = {"kind": "m5_panel", "run": "v1", "panel_sha256": v1["panel_sha256"]}
+    seq = len(BASE) + 1
+
+    def case(cid: str, q8: dict, expect: str, about: str) -> None:
+        restart, note = signed({"kind": "restart", "lineage": 2, "initial_state_sha256": hexd(0x41), "q8": q8}, seq)
+        trees[cid] = binding_tree(v1, BASE + [restart, panel, read_set_entry(v1)], {seq: note})
+        cases.append({"id": cid, "check": "binding", "trees": [cid], "edits": [],
+                      "args": {"manifest": "M5-MANIFEST.md",
+                               "set": f"{v1['namespace']}/{v1['run']}/{v1['set']}"},
+                      "expect": expect, "about": about})
+
+    case("D20", Q8, "bound", "v1 bound beside lineage 2's restart, whose q8 record no v1 rule reads")
+    broken = json.loads(json.dumps(Q8))
+    del broken["marks"]["b1"]["read_candidates"]
+    case("D21", broken, "refused",
+         "the unreferenced restart's q8 marks lack b1's read candidates (every entry is typed whole)")
+
+
+def prep_slot_cases(trees: dict, cases: list) -> None:
+    files = trees["prep_test"]["files"]
+    man = json.loads(files[f"{PREP_SET}/manifest.json"])
+    man["executions"].append(man["executions"][0] | {"execution": 1, "reason": "prep_retry"})
+    receipt = json.loads(files[f"{PREP_SET}/exec-0/execution.json"])
+    retry = [{"op": "write", "path": f"{PREP_SET}/manifest.json", "text": pretty(man)},
+             {"op": "write", "path": f"{PREP_SET}/exec-1/execution.json", "text": pretty(receipt | {"execution": 1})}]
+    for name in ("done/0.json", "prep/unit-0.json"):
+        retry.append({"op": "write", "path": f"{PREP_SET}/exec-1/{name}", "text": files[f"{PREP_SET}/exec-0/{name}"]})
+    result_sha = sha(files[f"{PREP_SET}/exec-0/prep/unit-0.json"])
+
+    def case(cid: str, edits: list, expect: object, about: str) -> None:
+        cases.append({"id": cid, "check": "prep_accept", "trees": ["prep_test"], "edits": edits,
+                      "args": {"set": PREP_SET}, "expect": expect, "about": about})
+
+    gone = {"op": "remove", "path": f"{PREP_SET}/exec-0"}
+    case("G11", retry + [gone, {"op": "write", "path": f"{PREP_SET}/exec-0", "text": "not a directory\n"}],
+         "refused", "a complete exec-1 beside a regular file at exec-0: refused at once (Neon B3 finding 4)")
+    case("G12", retry + [gone, {"op": "mkdir", "path": f"{PREP_SET}/exec-0"}],
+         {"execution": 1, "outputs": {"0": result_sha}},
+         "a complete exec-1 beside an exec-0 that left no receipt: the retry is accepted")
+
+
 def expected_panel_draft(doc: dict, case: dict) -> object:
     """The panel entry's digest, from the Python assembler (read_plans.py); the Rust one must equal it."""
     import tempfile
@@ -689,6 +774,9 @@ def main(argv: list[str]) -> int:
     ring_rows_cases(trees, cases)
     multi_attempt_cases(trees, cases)
     file_type_cases(trees, cases)
+    calibration_line_cases(trees, cases)
+    unreferenced_q8_cases(trees, cases)
+    prep_slot_cases(trees, cases)
     ids = [case["id"] for case in cases]
     assert len(ids) == len(set(ids)), ids
     # Every file text over 2 KiB is stored once, by its digest; a tree names it as {"blob": digest}.

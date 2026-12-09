@@ -1308,7 +1308,7 @@ fn read_host_record(path: &Path, lineage: u64) -> ResultBox<Option<String>> {
         }
         Ok(_) => {}
     }
-    let record: Record = strict_json(&fs::read(path).map_err(store_io(path))?)?;
+    let record: Record = strict_json(&crate::read_regular(path).map_err(store_io(path))?)?;
     if record.schema != PREPARE_HOST_SCHEMA
         || record.run_id != format!("{M5_NAMESPACE}/{}", m5_run_id(M5Phase::B1, lineage))
         || record.host.trim().is_empty()
@@ -1894,6 +1894,18 @@ fn execute_locked(
     })
 }
 
+/// Tests: [`classify_with`] without a pinned manifest (a committed lineage's
+/// binding is then unknown). Round B3: test-only since round B2, whose launch
+/// paths all pass the manifest (CI's clippy of the example found it unused).
+#[cfg(test)]
+pub(super) fn classify(
+    args: &Args,
+    machine: Option<&str>,
+    error: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    classify_with(args, machine, None, error)
+}
+
 /// Refinement 8, the classifier, through which every M5 refusal passes. By
 /// type and origin, never by message text:
 /// - typed refusals (`InterruptedPreparation`, `UnsafeHostName`) pass through;
@@ -1904,16 +1916,9 @@ fn execute_locked(
 /// - a proof mismatch asks for the matching entry, an unneeded proof for none;
 /// - everything else, any untyped error included, gets the default row, which
 ///   names it and clears nothing.
-pub(super) fn classify(
-    args: &Args,
-    machine: Option<&str>,
-    error: Box<dyn std::error::Error>,
-) -> Box<dyn std::error::Error> {
-    classify_with(args, machine, None, error)
-}
-
-/// [`classify`] with the pinned manifest, from which the one resolver takes the
-/// lineage's authorized host (PR4, round B2). Without it a committed lineage's
+///
+/// The binding comes from the pinned manifest, through the one resolver of the
+/// lineage's authorized host (PR4, round B2); without it a committed lineage's
 /// binding is unknown.
 pub(super) fn classify_with(
     args: &Args,
