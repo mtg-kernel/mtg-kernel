@@ -17254,6 +17254,19 @@ fn drive_resumable_in_departure_scope_v1(
                 mut options,
             } => match options.len() {
                 0 => {}
+                #[cfg(feature = "popular-202612-fixtures")]
+                2 if crate::popular_w01_v1::skip_unpayable_sacrifice(
+                    &options,
+                    &continuation.ctx,
+                    state,
+                ) => {
+                    let mut option_path = path;
+                    option_path.push(0);
+                    continuation.frames.push(EffectFrame::Program {
+                        op: options.remove(0),
+                        path: option_path,
+                    });
+                }
                 1 => {
                     let mut option_path = path;
                     option_path.push(0);

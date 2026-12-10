@@ -1921,10 +1921,10 @@ fn note_spell_casts(state: &mut GameState, events: &[CommittedEvent]) {
                 casts.push(link);
             }
         }
-        if !item.is_copy
-            && item.v4.cast_method == Some(CastMethodV4::Escape)
-            && name == Some(OX_OF_AGONAS)
-        {
+        let counter_on_escape = name == Some(OX_OF_AGONAS);
+        #[cfg(feature = "popular-202612-fixtures")]
+        let counter_on_escape = counter_on_escape || crate::popular_w01_v1::escapes_with_counter(name);
+        if !item.is_copy && item.v4.cast_method == Some(CastMethodV4::Escape) && counter_on_escape {
             let link = live_link(state, spell);
             let casts = &mut e9a_state(state).escape_casts;
             if !casts.contains(&link) {
