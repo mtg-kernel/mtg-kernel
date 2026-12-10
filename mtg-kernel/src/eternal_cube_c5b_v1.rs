@@ -563,7 +563,8 @@ fn run_shuffle_source(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     if live.zone != Zone::Graveyard || live.zone_change_count != source.zone_change_count {
         return Ok(());
     }
-    let mut staged = state.clone();
+    let mut staged_world = state.clone();
+    let mut staged = crate::step_bound_v1::mark_driver_copy_v1(state, &mut staged_world);
     let Ok(shuffle_token) = staged.preflight_library_shuffle(source.owner) else {
         halt(state, ctx.source);
         return Ok(());
@@ -586,7 +587,7 @@ fn run_shuffle_source(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
         }
         return Ok(());
     }
-    *state = staged;
+    staged.adopt_into(state);
     Ok(())
 }
 

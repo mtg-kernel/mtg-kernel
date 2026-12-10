@@ -653,7 +653,8 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
     let player = window
         .current_player
         .ok_or("missing Eternal opening actor")?;
-    let mut scene = state.clone();
+    let mut scene_world = state.clone();
+    let mut scene = crate::step_bound_v1::mark_driver_copy_v1(state, &mut scene_world);
     let record = match action {
         Action::FinishEffectSelection => RecordV1::Finished(player),
         Action::ChooseEffectTarget(Target::Object(object)) => {
@@ -669,7 +670,7 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
                         ProposedEvent::zone_change(object, Zone::Battlefield),
                     ) {
                         crossed.settle_at(&mut scene, object);
-                        *state = scene;
+                        scene.adopt_into(state);
                         return Ok(());
                     }
                     if scene.engine.halted.is_some() {
@@ -694,7 +695,7 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
                     crate::eternal_vintage_v1::reveal_chancellor_from_opening(&mut scene, source)?;
                     if let Err(crossed) = crossed_v1(&scene) {
                         crossed.settle_at(&mut scene, object);
-                        *state = scene;
+                        scene.adopt_into(state);
                         return Ok(());
                     }
                     RecordV1::Revealed(source)
@@ -717,7 +718,7 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
             } else {
                 crossed.settle(&mut scene);
             }
-            *state = scene;
+            scene.adopt_into(state);
             return Ok(());
         }
     };
@@ -731,12 +732,15 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
         });
     }
     if let Err(error) = validate(&scene) {
-        state
-            .engine
-            .event_history
-            .set_step_budget_v1(scene.engine.event_history.step_budget_v1());
+        // The discarded scene's work counts: its steps only (round 5).
+        crate::step_bound_v1::carry_work_v1(
+            state,
+            crate::step_bound_v1::CarriedWorkV1::recorded(
+                scene.engine.event_history.step_budget_v1(),
+            ),
+        );
         return Err(error);
     }
-    *state = scene;
+    scene.adopt_into(state);
     Ok(())
 }

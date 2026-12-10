@@ -80,6 +80,11 @@ impl WorldV1 {
             .ok_or("end-turn original history is absent")?
             .to_vec()
             .into();
+        // A saved world is read like a restored game: its seats, printings
+        // and object references must lie inside its own tables before any
+        // replay reads them (#1152). A world the engine captured always does.
+        super::restore_value_ranges::validate(&original)
+            .map_err(|(_, error)| format!("end-turn saved world: {error}"))?;
         Ok(original)
     }
 }
@@ -146,7 +151,8 @@ fn run(state: &mut GameState, operation: OperationV1) -> Result<(), String> {
         Err(crate::step_bound_v1::StopV1::Refused(refusal)) => return Err(refusal),
     }
     let original = WorldV1::capture(state)?;
-    let mut prepared = state.clone();
+    let mut prepared_world = state.clone();
+    let mut prepared = crate::step_bound_v1::mark_driver_copy_v1(state, &mut prepared_world);
     let applied = apply(&mut prepared, &operation);
     if crate::step_bound_v1::carry_staged_work_v1(state, &mut prepared) {
         return Ok(());
@@ -171,7 +177,7 @@ fn run(state: &mut GameState, operation: OperationV1) -> Result<(), String> {
     if crate::step_bound_v1::carry_staged_work_v1(state, &mut prepared) {
         return Ok(());
     }
-    *state = prepared;
+    prepared.adopt_into(state);
     Ok(())
 }
 

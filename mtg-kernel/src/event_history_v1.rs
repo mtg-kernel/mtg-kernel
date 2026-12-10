@@ -389,11 +389,14 @@ pub enum EventKindV1 {
     SpellResolutionOptionalCostOfferedV1,
     SpellCopyCreatedV1,
     SpellCopyCeasedV1,
+    StormCopiesCreatedV1,
+    StormTriggerPlacedV1,
+    StormCopyTargetsFinalizedV1,
 }
 
 /// Number of `CommittedEvent` variants (and of `EventKindV1` values).
-pub const EVENT_KIND_COUNT_V1: usize = 346;
-const _: () = assert!(EventKindV1::SpellCopyCeasedV1 as usize + 1 == EVENT_KIND_COUNT_V1);
+pub const EVENT_KIND_COUNT_V1: usize = 349;
+const _: () = assert!(EventKindV1::StormCopyTargetsFinalizedV1 as usize + 1 == EVENT_KIND_COUNT_V1);
 
 impl CommittedEvent {
     /// This event's kind (its variant).
@@ -853,6 +856,9 @@ impl CommittedEvent {
             }
             Self::SpellCopyCreatedV1 { .. } => EventKindV1::SpellCopyCreatedV1,
             Self::SpellCopyCeasedV1 { .. } => EventKindV1::SpellCopyCeasedV1,
+            Self::StormCopiesCreatedV1 { .. } => EventKindV1::StormCopiesCreatedV1,
+            Self::StormTriggerPlacedV1 { .. } => EventKindV1::StormTriggerPlacedV1,
+            Self::StormCopyTargetsFinalizedV1 { .. } => EventKindV1::StormCopyTargetsFinalizedV1,
         }
     }
 }
@@ -1598,6 +1604,18 @@ impl EventHistoryV1 {
         #[cfg(all(test, feature = "eternal-fixtures"))]
         crate::step_bound_v1::receipt_tests_v1::observe_move(self, &charge);
         charge
+    }
+
+    /// Commits one bookkeeping event without a step charge: a record that
+    /// only witnesses work already charged (the Storm records), so the step
+    /// accounting of the interval is the same as without it.
+    #[cfg_attr(test, track_caller)]
+    pub(crate) fn push_uncharged_v1(&mut self, event: CommittedEvent) {
+        #[cfg(any(test, feature = "event-sample-harvest-v1"))]
+        sample_harvest_v1::note(&event);
+        self.settle();
+        self.counts[event.kind_v1() as usize] += 1;
+        self.events.push(event);
     }
 
     /// Inserts one committed event: a metered charge, like [`Self::push`].

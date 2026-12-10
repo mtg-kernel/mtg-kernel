@@ -1037,10 +1037,12 @@ fn step_bound_time_stop_journal_replays_are_charged_to_the_interval_both_seats()
     }
 }
 
-/// Time Stop's journal keeps the worlds its end-turn disposal replays, and
-/// the range check does not read inside them. A saved world whose top spell
-/// names an object outside that world stops the replay partway. Restore
-/// refuses the game with the backstop's own reason instead.
+/// Time Stop's journal keeps the worlds its end-turn disposal replays. A
+/// saved world whose top spell names an object outside that world is refused
+/// by the range check on the decoded world (#1152), before the replay reads
+/// the spell: the journal check returns the refusal instead of stopping
+/// partway (`objects.get` on the absent object), and restore refuses the
+/// game with the range check's reason, not the backstop's.
 #[test]
 fn restore_refuses_time_stop_world_whose_spell_is_outside_it() {
     let player = PlayerId::P0;
@@ -1087,13 +1089,665 @@ fn restore_refuses_time_stop_world_whose_spell_is_outside_it() {
     item.source = absent;
     journal.original.bytes = serde_json::to_vec(&world).unwrap();
 
-    let error = step(&mut restore(&altered), Action::Pass).unwrap_err();
+    let outside = "end-turn saved world: saved stack row names an object outside the game";
+    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| validate(&altered)));
     assert!(
-        error.contains("restore validation stopped on an inconsistent saved game"),
-        "{error}"
+        matches!(&checked, Ok(Err(error)) if error == outside),
+        "the journal check stopped partway or accepted the world: {:?}",
+        checked.as_ref().map_err(|_| "it stopped partway")
     );
+    let error = step(&mut restore(&altered), Action::Pass).unwrap_err();
+    assert!(error.contains(outside), "{error}");
     assert!(matches!(
         advance_until_decision(&mut restore(&altered)),
         Decision::Halted { .. }
     ));
+}
+
+/// #1093 fixture: several retained Time Stop journals (one Time Stop ends
+/// `player`'s turn, a second ends the opponent's), the first over a Garruk's
+/// Uprising draw trigger it disposes. Every advance's own saved-state checks
+/// (`advance_without_linked_aura_v1`) then reach `time_stop_v1::disposed`
+/// for that publication, which replays every retained journal. Returns the
+/// world at `player`'s next priority, the two Time Stops, and the world
+/// once the first Time Stop's turn has ended (its receipts alone).
+fn retained_journals(player: PlayerId) -> (GameState, [ObjectId; 2], GameState) {
+    let disposals = |s: &GameState| {
+        s.engine
+            .event_history
+            .iter()
+            .filter(|e| {
+                matches!(e, CommittedEvent::TimeStopJournalV1 { journal }
+                    if matches!(journal.operation, OperationV1::Dispose { .. }))
+            })
+            .count()
+    };
+    let mut state = ready(player);
+    cast(&mut state, player, "Garruk's Uprising", &[], 3);
+    finish(&mut state);
+    cast(&mut state, player, "Serra Angel", &[], 5);
+    until(&mut state, |s| {
+        s.stack
+            .iter()
+            .any(|r| r.kind == StackItemKind::TriggeredAbility)
+    });
+    let garruk_draw = state.stack.last().unwrap().clone();
+    let first = cast(&mut state, player, "Time Stop", &[], 6);
+    until(&mut state, |s| {
+        s.engine.time_stop_v1.is_empty() && disposals(s) == 1
+    });
+    assert!(disposed(&state, &garruk_draw).unwrap());
+    let first_only = state.clone();
+    let second = cast(&mut state, player.opponent(), "Time Stop", &[], 6);
+    until(&mut state, |s| {
+        s.engine.time_stop_v1.is_empty() && disposals(s) == 2
+    });
+    priority(&mut state, player);
+    (state, [first, second], first_only)
+}
+
+/// The answer the fixtures give a native priority or combat decision.
+fn native_answer(decision: &Decision) -> Action {
+    match decision {
+        Decision::CastSpellOrPass { .. } => Action::Pass,
+        Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+        Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+        Decision::OrderTriggers { pending, .. } => {
+            Action::OrderTriggers((0..pending.len()).collect())
+        }
+        other => panic!("unexpected native decision {other:?}"),
+    }
+}
+
+/// #1093: every validation of the retained journals that a driver call runs
+/// is charged to its interval, on each entry point that drives the world:
+/// the engine's advance and answers, the same on the world restored from
+/// bytes (its first answer reissues the decision), the same with a linked
+/// entry operation possible (each advance and answer then runs on the linked
+/// operation's staged copy, a driver world: at 0c9183453 its checks ran
+/// unframed), the harness surfaces V1 and V2, and the policy surface V5
+/// (each call tracked as a whole, its own checks included). Before #1093 the advance's own saved-state checks and
+/// each answer's pending-effect check reached `time_stop_v1::disposed` for
+/// the disposed Garruk draw outside any frame (main: 78 unmetered replays
+/// in the engine loop alone), so those replays ran on their own budgets.
+/// The policy surface's feasibility query is a read-only projection of the
+/// world (`&GameState`): it runs outside the tracked calls and opens no
+/// frame, by design. Every entry this scenario drives is pinned to no
+/// unmetered site, except the linked operation's own check of the world it
+/// stages (#1170's row B), pinned to exactly one such check per driver call,
+/// so a new unmetered path fails here. The engine-internal
+/// and nested validations this scenario does not reach (countering, turn
+/// begin, cast admission, target authentication, resumed programs and
+/// replays) are #1170's open rows.
+#[test]
+fn step_bound_retained_time_stop_journals_are_metered_on_every_driver_path_both_seats() {
+    use crate::policy_surface_v5::{PolicyActionV5, PolicyDecisionV5, PolicySurfaceV5};
+    use crate::step_bound_v1::unmetered_reconstructions_v1 as unmetered;
+    use crate::surface::{HarnessSurfaceV1, SurfaceAction, SurfaceDecision};
+    use crate::surface_v2::HarnessSurfaceV2;
+
+    let surface_answer = |decision: &SurfaceDecision| match decision {
+        SurfaceDecision::Decision(decision) => SurfaceAction::Action(native_answer(decision)),
+        SurfaceDecision::DeclareBlockersForAttacker { .. } => {
+            SurfaceAction::DeclareBlockersForAttacker(vec![])
+        }
+    };
+    // `run` inside one tracked driver call.
+    fn tracked<T>(run: impl FnOnce() -> T) -> T {
+        let _call = crate::step_bound_v1::unmetered_reconstructions_v1::enter();
+        run()
+    }
+    // A Heraldic Banner at the bottom of a library makes a linked entry
+    // operation possible: every advance and answer then runs on the linked
+    // operation's staged copy of the world, whose budget the driver world
+    // adopts or carries back.
+    let linked = |state: &GameState| {
+        let mut world = state.clone();
+        put(&mut world, PlayerId::P0, "Heraldic Banner", Zone::Library);
+        assert!(crate::linked_aura_operation_v1::needs_surrounding_operation_owner(&world));
+        world
+    };
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let (state, _, _) = retained_journals(player);
+        // The linked operation checks the world it stages before it stages
+        // it (`replay_general_input_v1`), outside any frame: #1170's open
+        // row B. One such check, as the tracker reports it.
+        unmetered::take();
+        let pre_staging = {
+            let world = linked(&state);
+            tracked(|| crate::effect::validate_pending_effect_choice(&world)).unwrap();
+            unmetered::take()
+        };
+        assert!(!pre_staging.is_empty());
+        let mut entries = Vec::new();
+
+        for (entry, mut world) in [
+            ("engine", state.clone()),
+            ("restored", restore(&state)),
+            ("engine, linked operation possible", linked(&state)),
+        ] {
+            for _ in 0..6 {
+                let decision = tracked(|| next(&mut world));
+                tracked(|| step(&mut world, native_answer(&decision))).unwrap();
+            }
+            tracked(|| next(&mut world));
+            entries.push((entry, unmetered::take()));
+        }
+        // Restored and answered at once: the answer's admission reissues the
+        // decision on a copy of the world first.
+        let decision = next(&mut state.clone());
+        let mut world = restore(&state);
+        tracked(|| step(&mut world, native_answer(&decision))).unwrap();
+        tracked(|| next(&mut world));
+        entries.push(("restored, answered before any advance", unmetered::take()));
+
+        let mut world = state.clone();
+        let mut v1 = HarnessSurfaceV1::new();
+        for _ in 0..6 {
+            let decision = tracked(|| v1.next_decision(&mut world));
+            tracked(|| v1.apply(&mut world, surface_answer(&decision))).unwrap();
+        }
+        entries.push(("surface v1", unmetered::take()));
+
+        let mut world = restore(&state);
+        let mut v2 = HarnessSurfaceV2::new();
+        for _ in 0..6 {
+            let decision = tracked(|| v2.next_decision(&mut world));
+            tracked(|| v2.apply(&mut world, surface_answer(&decision))).unwrap();
+        }
+        entries.push(("surface v2, restored", unmetered::take()));
+
+        let mut world = state.clone();
+        let mut v5 = PolicySurfaceV5::new();
+        let mut feasibility_queries = 0;
+        for _ in 0..6 {
+            let decision = tracked(|| v5.next_decision(&mut world)).unwrap();
+            let action = match &decision {
+                PolicyDecisionV5::Surface(decision) => {
+                    PolicyActionV5::Surface(surface_answer(decision))
+                }
+                PolicyDecisionV5::AttackerInclusion {
+                    player, attacker, ..
+                } => {
+                    let before = world.clone();
+                    v5.feasible_scan_answers(&world, &decision).unwrap();
+                    assert_eq!(world, before);
+                    feasibility_queries += 1;
+                    PolicyActionV5::ChooseAttackerInclusion {
+                        actor: *player,
+                        attacker: *attacker,
+                        include: false,
+                    }
+                }
+                PolicyDecisionV5::BlockerInclusion {
+                    player,
+                    attacker,
+                    blocker,
+                    ..
+                } => {
+                    let before = world.clone();
+                    v5.feasible_scan_answers(&world, &decision).unwrap();
+                    assert_eq!(world, before);
+                    feasibility_queries += 1;
+                    PolicyActionV5::ChooseBlockerInclusion {
+                        actor: *player,
+                        attacker: *attacker,
+                        blocker: *blocker,
+                        include: false,
+                    }
+                }
+                #[allow(unreachable_patterns)]
+                other => panic!("unexpected policy decision {other:?}"),
+            };
+            tracked(|| v5.apply(&mut world, action)).unwrap();
+        }
+        entries.push(("policy surface v5", unmetered::take()));
+        println!("T1093 seat {player:?} feasibility queries {feasibility_queries}");
+
+        for (entry, sites) in entries {
+            if entry == "engine, linked operation possible" {
+                // Exactly one pre-staging check per driver call (seven
+                // advances, six answers) and nothing else: every check the
+                // staged copy runs is framed.
+                let expected: Vec<String> = (0..13).flat_map(|_| pre_staging.clone()).collect();
+                assert_eq!(
+                    sites, expected,
+                    "{entry}: unmetered reconstructions inside driver calls"
+                );
+                continue;
+            }
+            assert!(
+                sites.is_empty(),
+                "{entry}: unmetered reconstructions inside driver calls: {sites:?}"
+            );
+        }
+    }
+}
+
+/// #1093: the retained journals' validation is one charge sequence of the
+/// interval, wherever the driver runs it.
+///
+/// - The validation charges every journal replay, nested ones included. The
+///   first Time Stop's journals replay exactly as they do in the world that
+///   holds only them. The second Time Stop's disposal replay then validates
+///   the original owners of its own world; the Garruk's Uprising draw the
+///   first Time Stop disposed is one of them, so that replay replays the
+///   first Time Stop's journals again, nested, before its own work. The
+///   first group fits a bound of its own work; bounded there, the full
+///   validation crosses at the next charge, the first of that nested
+///   replay of the first Time Stop's disposal, and the bound halt names that
+///   operation's source, the first Time Stop. At the validation's last
+///   charge (a cleanup operation's replay, which processes no object) the
+///   halt names no source.
+/// - One driver interval (an answer and the next advance) validates the
+///   journals at least three times: the answer's preflight, the advance's
+///   preflight and the advance's own saved-state checks, which reach them
+///   through the disposed Garruk's Uprising draw (before #1093 that third
+///   validation, and the answer's own pending-effect check, ran on their own
+///   budgets). Every charge of the interval, made the crossing, ends the
+///   call there with the bound halt, and each validation's charges name the
+///   same sources as the validation alone.
+/// - The world restored from bytes, whose answer first reissues its decision
+///   (itself two validations), gives the same terminal at the same answer
+///   charge.
+#[test]
+fn step_bound_combined_retained_journal_validation_crosses_at_its_charge_live_and_restored_both_seats(
+) {
+    use crate::step_bound_v1::{
+        steps_since_decision_v1, take_driver_counts_v1, validate_metered_v1, with_bound_v1, StopV1,
+    };
+    // A metered validation of `world` alone under `bound`: its charges, and
+    // the terminal a crossing settles with.
+    let probe = |world: &GameState, bound: Option<u64>| {
+        let mut world = world.clone();
+        world.engine.event_history.take_step_budget_v1();
+        let run = |world: &mut GameState| validate_metered_v1(world, validate);
+        let result = match bound {
+            Some(bound) => with_bound_v1(bound, || run(&mut world)),
+            None => run(&mut world),
+        };
+        let steps = steps_since_decision_v1(&world);
+        let terminal = match result {
+            Ok(()) => None,
+            Err(StopV1::Crossed(crossed)) => Some(crossed.settle_decision(&mut world)),
+            Err(StopV1::Refused(refusal)) => panic!("validation refused: {refusal}"),
+        };
+        (steps, terminal)
+    };
+    let bound_halt = |source| {
+        Some(Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source,
+        })
+    };
+    // The source each charge of a validation alone names.
+    let sources = |world: &GameState, total: u64| -> Vec<ObjectId> {
+        (1..=total)
+            .map(|charge| match probe(world, Some(charge - 1)) {
+                (
+                    steps,
+                    Some(Decision::Halted {
+                        mechanic: UnsupportedMechanic::StepBoundExceeded,
+                        source,
+                    }),
+                ) if steps == charge => source,
+                other => panic!("validation charge {charge}: {other:?}"),
+            })
+            .collect()
+    };
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let (mut live, stops, first_only) = retained_journals(player);
+        let journals = |world: &GameState| {
+            world
+                .engine
+                .event_history
+                .iter()
+                .filter(|e| matches!(e, CommittedEvent::TimeStopJournalV1 { .. }))
+                .count()
+        };
+        assert!(journals(&first_only) >= 3, "{}", journals(&first_only));
+        assert_eq!(journals(&live), 2 * journals(&first_only));
+
+        let (combined, none) = probe(&live, None);
+        assert!(none.is_none());
+        let (first, none) = probe(&first_only, None);
+        assert!(none.is_none());
+        assert!(0 < first && 2 * first < combined, "{first} of {combined}");
+        let alone = sources(&first_only, first);
+        let pattern = sources(&live, combined);
+        println!("T1093 seat {player:?} first {alone:?} combined {pattern:?} stops {stops:?}");
+        let width = usize::try_from(first).unwrap();
+        // The first group, as in the world that holds only it, then its
+        // nested replay inside the second Time Stop's disposal replay.
+        assert_eq!(pattern[..width], alone[..]);
+        assert_eq!(alone[0], stops[0]);
+        assert!(alone
+            .iter()
+            .all(|source| *source == stops[0] || *source == ObjectId(0)));
+        assert_eq!(pattern[width], stops[0]);
+        assert!(pattern[2 * width..].contains(&stops[1]));
+        assert!(pattern
+            .iter()
+            .all(|source| stops.contains(source) || *source == ObjectId(0)));
+        // The first group fits the bound of its own work; with the second
+        // group the validation crosses it at the next charge.
+        assert_eq!(probe(&first_only, Some(first)), (first, None));
+        assert_eq!(probe(&live, Some(first)), (first + 1, bound_halt(stops[0])));
+        assert_eq!(probe(&live, Some(combined)), (combined, None));
+        assert_eq!(
+            probe(&live, Some(combined - 1)),
+            (combined, bound_halt(ObjectId(0)))
+        );
+
+        // One driver interval, in memory and restored from bytes.
+        let decision = next(&mut live);
+        let action = native_answer(&decision);
+        let restored = restore(&live);
+        let interval = |world: &GameState, bound: Option<u64>| {
+            let mut world = world.clone();
+            let run = |world: &mut GameState| {
+                take_driver_counts_v1();
+                let _ = step(world, action.clone());
+                let terminal = advance_until_decision(world);
+                (terminal, take_driver_counts_v1().into_iter().sum::<u64>())
+            };
+            match bound {
+                Some(bound) => with_bound_v1(bound, || run(&mut world)),
+                None => run(&mut world),
+            }
+        };
+        let (live_next, live_cost) = interval(&live, None);
+        let (restored_next, restored_cost) = interval(&restored, None);
+        assert_eq!(live_next, restored_next);
+        assert!(
+            !matches!(live_next, Decision::Halted { .. }),
+            "{live_next:?}"
+        );
+        assert!(
+            live_cost >= 3 * combined,
+            "the answer's preflight, the advance's preflight and its own checks each \
+             validate the journals: {live_cost} < 3 x {combined}"
+        );
+        assert!(restored_cost >= live_cost + 2 * combined, "{restored_cost}");
+        let reissue = restored_cost - live_cost;
+        let mut named = Vec::new();
+        for charge in 1..=live_cost {
+            let (terminal, ended) = interval(&live, Some(charge - 1));
+            let Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                source,
+            } = terminal
+            else {
+                panic!("charge {charge} of {live_cost}: {terminal:?}");
+            };
+            assert_eq!(
+                ended, charge,
+                "charge {charge} of {live_cost} ended late or early"
+            );
+            named.push(source);
+            let (restored_terminal, restored_ended) =
+                interval(&restored, Some(charge + reissue - 1));
+            assert_eq!(
+                restored_terminal, terminal,
+                "charge {charge}: restored and in-memory answers differ"
+            );
+            assert_eq!(restored_ended, charge + reissue);
+        }
+        assert!(named
+            .iter()
+            .all(|source| stops.contains(source) || *source == ObjectId(0)));
+        // The three validations, each with the sources of the validation
+        // alone.
+        let mut validations = 0;
+        let mut at = 0;
+        while at + pattern.len() <= named.len() {
+            if named[at..at + pattern.len()] == pattern[..] {
+                validations += 1;
+                at += pattern.len();
+            } else {
+                at += 1;
+            }
+        }
+        assert!(validations >= 3, "{validations} validations in {named:?}");
+        println!(
+            "T1093 seat {player:?} combined {combined} first {first} interval {live_cost} \
+             reissue {reissue} validations {validations}"
+        );
+    }
+}
+
+/// #1093 round 3, ruling 2: an established halt keeps its precedence over a
+/// crossing in a metered frame, as it does at a driver's entry (`drive`
+/// snapshots it before any charge).
+/// - A halt set inside a driver call after its entry (as a discard commit
+///   sets one directly), then a crossing in a metered frame on the driver's
+///   world: the frame every new boundary opens
+///   (`validate_metered_on_driver_world_v1`), here over this fixture's
+///   journals. The resume owners' check opens it on a halted world after a
+///   halting discard; the advance's own checks stop at an existing halt
+///   before theirs.
+/// - A world restored from bytes with an earlier halt, answered: the
+///   admission reissues its decision on a copy, with no driver entry before
+///   it, and the reissue's first validation crosses.
+///
+/// Both keep the earlier halt. At `043f638f5` the crossing replaced it with
+/// the bound halt.
+#[test]
+fn step_bound_an_earlier_halt_keeps_precedence_over_a_crossing_in_a_metered_frame_both_seats() {
+    use crate::step_bound_v1::{
+        enter_driver_world_v1, validate_metered_on_driver_world_v1, with_bound_v1, StopV1,
+    };
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let (state, _, _) = retained_journals(player);
+        let earlier = (
+            UnsupportedMechanic::InvalidEffectContinuation,
+            state.players[player.index()].battlefield[0],
+        );
+        let kept = Decision::Halted {
+            mechanic: earlier.0,
+            source: earlier.1,
+        };
+
+        // A halt inside the driver call, then a crossing at the first charge
+        // of a metered frame on the driver's world.
+        let mut world = state.clone();
+        world.engine.event_history.take_step_budget_v1();
+        world.engine.halted = Some(earlier);
+        // (the crossing is read under the bound it crossed)
+        let (decision, crossed) = with_bound_v1(0, || {
+            let mut world = enter_driver_world_v1(&mut world);
+            let decision = match validate_metered_on_driver_world_v1(&mut world, validate) {
+                Err(StopV1::Crossed(crossed)) => crossed.settle_decision(&mut world),
+                Err(StopV1::Refused(refusal)) => panic!("refused: {refusal}"),
+                Ok(()) => panic!("the frame did not cross"),
+            };
+            (decision, crate::step_bound_v1::work_exceeded_v1(&world))
+        });
+        assert!(crossed, "the frame crossed");
+        assert_eq!(decision, kept);
+        assert_eq!(world.engine.halted, Some(earlier));
+
+        // A restored halted world, answered: the reissue's first validation
+        // crosses.
+        let mut live = state.clone();
+        let action = native_answer(&next(&mut live));
+        let mut halted = live.clone();
+        halted.engine.halted = Some(earlier);
+        let mut restored = restore(&halted);
+        let (answered, crossed) = with_bound_v1(0, || {
+            let answered = step(&mut restored, action.clone());
+            (answered, crate::step_bound_v1::work_exceeded_v1(&restored))
+        });
+        assert!(crossed, "the reissue crossed");
+        assert_eq!(answered, Ok(()), "the crossed reissue ends the interval");
+        assert_eq!(restored.engine.halted, Some(earlier));
+    }
+}
+
+/// #1093 round 3, ruling 3: a crossing in a metered frame opened while a
+/// resolving item holds the scope (`with_resolving_source_v1`: the resume
+/// owners' check and the Tutelage and Edict loan resumes) names that item's
+/// source wherever the replay itself names none (the cleanup operations'
+/// replays), as a crossing inside a nested replay does. A Time Stop
+/// disposal's charges still name the Time Stop.
+#[test]
+fn step_bound_a_crossing_in_a_resolving_scope_names_the_resolving_source_both_seats() {
+    use crate::step_bound_v1::{
+        steps_since_decision_v1, validate_metered_v1, with_bound_v1, with_resolving_source_v1,
+        StopV1,
+    };
+    // The source a crossing at `charge` of the validation names, with the
+    // validation run inside `resolving`'s scope when given.
+    let named = |world: &GameState, charge: u64, resolving: Option<ObjectId>| -> ObjectId {
+        let mut world = world.clone();
+        world.engine.event_history.take_step_budget_v1();
+        let settle = |world: &mut GameState| match validate_metered_v1(world, validate) {
+            Err(StopV1::Crossed(crossed)) => crossed.settle_decision(world),
+            Err(StopV1::Refused(refusal)) => panic!("charge {charge}: refused: {refusal}"),
+            Ok(()) => panic!("charge {charge}: no crossing"),
+        };
+        let decision = with_bound_v1(charge - 1, || match resolving {
+            Some(source) => with_resolving_source_v1(&mut world, source, settle),
+            None => settle(&mut world),
+        });
+        match decision {
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                source,
+            } => source,
+            other => panic!("charge {charge}: {other:?}"),
+        }
+    };
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let (live, stops, _) = retained_journals(player);
+        let resolving = live.players[player.index()].battlefield[0];
+        assert!(!stops.contains(&resolving));
+        let total = {
+            let mut world = live.clone();
+            world.engine.event_history.take_step_budget_v1();
+            validate_metered_v1(&mut world, validate).unwrap();
+            steps_since_decision_v1(&world)
+        };
+        let (mut unnamed, mut disposals) = (0, 0);
+        for charge in 1..=total {
+            let plain = named(&live, charge, None);
+            let scoped = named(&live, charge, Some(resolving));
+            if plain == ObjectId(0) {
+                unnamed += 1;
+                assert_eq!(scoped, resolving, "charge {charge} of {total}");
+            } else {
+                disposals += 1;
+                assert!(stops.contains(&plain), "charge {charge}: {plain:?}");
+                assert_eq!(scoped, plain, "charge {charge} of {total}");
+            }
+        }
+        assert!(
+            unnamed > 0 && disposals > 0,
+            "{unnamed} unnamed, {disposals} named"
+        );
+    }
+}
+
+/// #1093 round 4, ruling 1: a natural result keeps its precedence over a
+/// crossing in a metered frame. On a world whose game is over (a player has
+/// lost, both have (round 5), or the 104.4b draw; no halt), a crossing at
+/// the first charge of the
+/// retained journals' validation (a Time Stop disposal, whose replay records
+/// its own source on its historical world, where the game is not over)
+/// settles as that result:
+/// - in the newly framed advance check (`advance_without_linked_aura_v1`
+///   on the driver's world);
+/// - in a frame opened inside a resolving item's scope, as the resume
+///   owners' check opens it;
+/// - (round 5) in the admission reissue of the world restored from bytes
+///   (a world the 104.4b draw ended refuses the answer before any work).
+///
+/// At `f2ce76e09` the replay's source made it the bound halt.
+#[test]
+fn step_bound_a_natural_result_keeps_precedence_over_a_crossing_in_a_metered_frame_both_seats() {
+    use crate::step_bound_v1::{
+        enter_driver_world_v1, validate_metered_on_driver_world_v1, with_bound_v1,
+        with_resolving_source_v1, work_exceeded_v1, StopV1,
+    };
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let (state, _, _) = retained_journals(player);
+        let resolving = state.players[player.index()].battlefield[0];
+        let loss = |world: &mut GameState| world.players[player.opponent().index()].has_lost = true;
+        let draw = |world: &mut GameState| {
+            world.mandatory_loop_draw_v1 =
+                Some(crate::mandatory_loop_v1::MandatoryLoopDrawV1 { period: 2 })
+        };
+        type End<'a> = (&'a str, &'a dyn Fn(&mut GameState));
+        let both_lost = |world: &mut GameState| {
+            world.players[0].has_lost = true;
+            world.players[1].has_lost = true;
+        };
+        let ends: [End; 3] = [("loss", &loss), ("both lost", &both_lost), ("draw", &draw)];
+        // The answer the restored world gives (its decision before the end).
+        let action = native_answer(&next(&mut state.clone()));
+        for (name, end) in ends {
+            let over_world = || {
+                let mut world = state.clone();
+                world.engine.event_history.take_step_budget_v1();
+                end(&mut world);
+                world
+            };
+            let over = crate::engine::check_game_over(&over_world()).expect("the game is over");
+
+            // The advance's own checks.
+            let mut world = over_world();
+            let (decision, crossed) = with_bound_v1(0, || {
+                let mut world = enter_driver_world_v1(&mut world);
+                let decision = crate::engine::advance_without_linked_aura_v1(&mut world);
+                (decision, work_exceeded_v1(&world))
+            });
+            assert!(crossed, "{name}: the advance's own checks crossed");
+            assert_eq!(decision, over, "{name}: the advance's own checks");
+            assert_eq!(world.engine.halted, None, "{name}");
+
+            // A frame inside a resolving item's scope.
+            let mut world = over_world();
+            let (decision, crossed) = with_bound_v1(0, || {
+                let mut world = enter_driver_world_v1(&mut world);
+                let decision = with_resolving_source_v1(&mut world, resolving, |world| {
+                    match validate_metered_on_driver_world_v1(world, validate) {
+                        Err(StopV1::Crossed(crossed)) => crossed.settle_decision(world),
+                        Err(StopV1::Refused(refusal)) => panic!("{name}: refused: {refusal}"),
+                        Ok(()) => panic!("{name}: the frame did not cross"),
+                    }
+                });
+                (decision, work_exceeded_v1(&world))
+            });
+            assert!(crossed, "{name}: the scoped frame crossed");
+            assert_eq!(decision, over, "{name}: the scoped frame");
+            assert_eq!(world.engine.halted, None, "{name}");
+
+            // Round 5: a world restored from bytes, answered; its reissue
+            // crosses at its first charge.
+            let mut restored = restore(&over_world());
+            let (answered, crossed) = with_bound_v1(0, || {
+                let answered = step(&mut restored, action.clone());
+                (answered, work_exceeded_v1(&restored))
+            });
+            if name == "draw" {
+                // `step` refuses a world a mandatory loop drew (104.4b)
+                // before any reissue or charge.
+                assert!(!crossed, "{name}: nothing ran");
+                assert!(answered.is_err(), "{name}: the drawn world refuses");
+            } else {
+                assert!(crossed, "{name}: the reissue crossed");
+                assert_eq!(
+                    answered,
+                    Ok(()),
+                    "{name}: the crossed reissue ends the interval"
+                );
+            }
+            assert_eq!(
+                crate::engine::check_game_over(&restored),
+                Some(over.clone()),
+                "{name}"
+            );
+            assert_eq!(restored.engine.halted, None, "{name}: the reissue");
+        }
+    }
 }

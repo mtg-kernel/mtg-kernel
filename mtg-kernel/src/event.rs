@@ -2390,6 +2390,40 @@ pub enum CommittedEvent {
         copy: ObjectId,
         stack_item_id: StackItemId,
     },
+    /// A Storm trigger made its copies (702.40a): its own stack identity,
+    /// the `SpellCast` marker of the cast it is bound to
+    /// (`StormCopyBindingV1::spell_cast_event_index`), and the copies' stack
+    /// identities in creation order. Written once per Storm trigger, right
+    /// after the copies' `SpellCopyCreatedV1` records, so restore can tell
+    /// the batch a resolving trigger made and refuse a second trigger for a
+    /// cast whose batch was already made (#1151, review of PR #1165).
+    /// Bookkeeping: appended without a step charge.
+    StormCopiesCreatedV1 {
+        trigger: StackItemId,
+        cast: u32,
+        copies: Vec<StackItemId>,
+    },
+    /// A Storm trigger was put on the stack (702.40a): its stack identity,
+    /// the `SpellCast` marker of the cast it is bound to, and the number of
+    /// copies that cast entitles it to. Written once, when the trigger is
+    /// placed, so restore can tell which trigger each cast's Storm trigger
+    /// is, whatever its number after a rebuild, and how many copies its
+    /// batch must hold (#1151, review of PR #1165 rounds 2 and 3).
+    /// Bookkeeping: appended without a step charge.
+    StormTriggerPlacedV1 {
+        trigger: StackItemId,
+        cast: u32,
+        entitled: u16,
+    },
+    /// A Storm copy's targets were finalized: chosen anew, kept by its
+    /// controller, or kept because it had no other legal target. Written
+    /// once per copy of a targeted Storm spell's batch, in the batch's
+    /// order, so restore can tell which copy a retarget prompt must offer
+    /// next (#1151, review of PR #1165 round 3). Bookkeeping: appended
+    /// without a step charge.
+    StormCopyTargetsFinalizedV1 {
+        copy: StackItemId,
+    },
 }
 
 pub use crate::fixed_source_damage_v3::OutcomeV3 as FixedDamageOutcomeV3;
@@ -4501,7 +4535,8 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
     if needs_final_zone_pt_plan_v1(state, std::slice::from_ref(&event)) {
         // Replace on a private proposal scene. A refused final PT must not
         // consume a prevention shield or publish its bookkeeping either.
-        let mut replaced = state.clone();
+        let mut replaced_world = state.clone();
+        let mut replaced = crate::step_bound_v1::mark_driver_copy_v1(state, &mut replaced_world);
         let final_event = apply_replacements(&mut replaced, event);
         if crate::step_bound_v1::carry_staged_work_v1(state, &mut replaced) {
             return;
@@ -4510,7 +4545,7 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
             if let Some((_, source)) = replaced.engine.halted {
                 halt_zone_pt_v1(state, source);
             } else {
-                *state = replaced;
+                replaced.adopt_into(state);
             }
             return;
         };
@@ -4538,7 +4573,7 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
         match colors {
             Ok(true) => {}
             Ok(false) => {
-                *state = replaced;
+                replaced.adopt_into(state);
                 return;
             }
             Err(_) => {
@@ -4557,10 +4592,10 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
             &[],
         );
         // The discarded preview's work counts; a crossing there ends the commit.
-        replaced
-            .engine
-            .event_history
-            .set_step_budget_v1(previewed.meter);
+        crate::step_bound_v1::carry_work_v1(
+            &mut replaced,
+            crate::step_bound_v1::CarriedWorkV1::recorded(previewed.meter),
+        );
         if crate::step_bound_v1::carry_staged_work_v1(state, &mut replaced) {
             return;
         }
@@ -4572,7 +4607,7 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
             }
         };
         let lifelink_gain = lifelink_gain_for(&replaced, &final_event);
-        *state = replaced;
+        replaced.adopt_into(state);
         commit_with_entry_batch_and_source_color(
             state,
             final_event,
@@ -5204,11 +5239,10 @@ fn commit_with_entry_batch_and_source_color(
             &[],
         );
         // The discarded preview's work counts; a crossing there ends the commit.
-        state
-            .engine
-            .event_history
-            .set_step_budget_v1(previewed.meter);
-        if crate::step_bound_v1::work_exceeded_v1(state) {
+        if crate::step_bound_v1::carry_work_v1(
+            state,
+            crate::step_bound_v1::CarriedWorkV1::recorded(previewed.meter),
+        ) {
             return;
         }
         match previewed.plan {
@@ -6458,7 +6492,8 @@ impl FinalZonePtPlanV1 {
         // or linked return runs here. Native entry initialization is shared;
         // its private bookkeeping never escapes this discarded scene. All
         // members exist before the one layer-7 query.
-        let mut scene = original.clone();
+        let mut scene_world = original.clone();
+        let mut scene = crate::step_bound_v1::mark_driver_copy_v1(original, &mut scene_world);
         let result = Self::materialize_scene_v1(
             &mut scene,
             original,
@@ -6728,10 +6763,10 @@ fn direct_zone_pt_plan_v1(
         &[],
         checkpoint_triggers,
     );
-    state
-        .engine
-        .event_history
-        .set_step_budget_v1(previewed.meter);
+    crate::step_bound_v1::carry_work_v1(
+        state,
+        crate::step_bound_v1::CarriedWorkV1::recorded(previewed.meter),
+    );
     previewed.plan.map(Some)
 }
 
@@ -8224,10 +8259,10 @@ fn batch_with_aura_token_hosts_v1(
                     &attachments,
                     &[],
                 );
-                quote
-                    .engine
-                    .event_history
-                    .set_step_budget_v1(previewed.meter);
+                crate::step_bound_v1::carry_work_v1(
+                    quote,
+                    crate::step_bound_v1::CarriedWorkV1::recorded(previewed.meter),
+                );
                 crossed_v1(quote)?;
                 Ok(match previewed.plan {
                     Ok(plan) => BatchZonePreparationV1::Ready(survivors, plan),
@@ -8293,7 +8328,7 @@ fn run_batch_quote<T>(
         .engine
         .event_history
         .set_staged_effect_source_v1(source);
-    let result = run(quote);
+    let result = crate::step_bound_v1::on_driver_copy_v1(state, quote, run);
     crate::step_bound_v1::carry_staged_work_v1(state, quote);
     let value = result?;
     crossed_v1(state)?;
@@ -8502,10 +8537,10 @@ fn commit_batch_survivors_native(
             &[],
         );
         // The discarded preview's work counts; a crossing there ends the batch.
-        state
-            .engine
-            .event_history
-            .set_step_budget_v1(previewed.meter);
+        crate::step_bound_v1::carry_work_v1(
+            state,
+            crate::step_bound_v1::CarriedWorkV1::recorded(previewed.meter),
+        );
         crossed_v1(state)?;
         match previewed.plan {
             Ok(plan) => Some(plan),
