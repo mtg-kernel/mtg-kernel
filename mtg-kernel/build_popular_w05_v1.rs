@@ -41,6 +41,11 @@ pub(super) fn land_fields(name: &str, executable: bool) -> StandardLandFields {
         "Restless Anchorage" => {
             fields.animation = "Some(AnimationDef { until_end_of_turn: true, power: 2, toughness: 3, artifact: false, colors: &[ManaColor::W, ManaColor::U], subtypes: &[Subtype::Bird], keywords: Keywords::FLYING })".into();
         }
+        "Hidden Lair" => {
+            fields.additional_mana_ability_conditions =
+                "&[Some(ManaAbilityConditionDef::SourceEnteredThisTurnOrControlsBasicLandV1)]"
+                    .into();
+        }
         _ => {}
     }
     fields
@@ -49,7 +54,7 @@ pub(super) fn land_fields(name: &str, executable: bool) -> StandardLandFields {
 pub(super) fn primary_mana_ability_colors(name: &str) -> Option<Vec<&'static str>> {
     match name {
         "Sunbillow Verge" => Some(vec!["W"]),
-        "Great Hall of the Biblioplex" => Some(vec!["C"]),
+        "Great Hall of the Biblioplex" | "Hidden Lair" => Some(vec!["C"]),
         _ => None,
     }
 }
@@ -57,6 +62,7 @@ pub(super) fn primary_mana_ability_colors(name: &str) -> Option<Vec<&'static str
 pub(super) fn additional_mana_abilities(name: &str) -> Option<String> {
     let (colors, cost) = match name {
         "Sunbillow Verge" => ("&[ManaColor::R]", "TapSelf"),
+        "Hidden Lair" => ("&[ManaColor::U, ManaColor::B]", "TapSelf"),
         "Great Hall of the Biblioplex" => (
             "&[ManaColor::W, ManaColor::U, ManaColor::B, ManaColor::R, ManaColor::G]",
             "TapSelfPayLife(1)",

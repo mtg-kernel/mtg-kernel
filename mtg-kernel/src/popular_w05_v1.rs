@@ -324,3 +324,20 @@ pub(crate) fn pathway_entry(
     }
     Some(entry)
 }
+
+pub(crate) fn entered_this_turn_or_controls_basic_land(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+) -> bool {
+    state.objects.get(source).v4.entered_battlefield_this_turn
+        || state.players[player.index()]
+            .battlefield
+            .iter()
+            .copied()
+            .any(|id| {
+                crate::engine::object_has_type(state, id, CardType::Land)
+                    && crate::engine::effective_supertypes(state, id)
+                        .contains(&crate::card_def::Supertype::Basic)
+            })
+}

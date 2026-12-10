@@ -358,6 +358,35 @@
     "attack_trigger",
     "token_creation"
    ]
+  },
+  {
+   "name": "Hidden Lair",
+   "engine_capability": "full",
+   "mana_cost": "",
+   "mana_value": 0,
+   "colors": [],
+   "types": [
+    "Land"
+   ],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": true,
+   "produces_mana": [
+    "C",
+    "U",
+    "B"
+   ],
+   "decks": [
+    "popular-g34"
+   ],
+   "sideboard_only": false,
+   "complexity": "simple",
+   "mechanics": [
+    "mana_ability",
+    "conditional_mana"
+   ]
   }
  ]
 }

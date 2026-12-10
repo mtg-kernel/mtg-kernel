@@ -540,3 +540,29 @@ fn restless_anchorage_is_a_flying_bird_and_makes_a_map_only_when_it_attacks() {
     ));
     assert_eq!(maps(&state), 1);
 }
+
+#[test]
+fn hidden_lair_checks_entry_this_turn_or_a_controlled_basic_land() {
+    let mut state = ready();
+    put(&mut state, P1, "Island", Zone::Battlefield);
+    put(&mut state, P0, "Underground Mortuary", Zone::Battlefield);
+    let land = play(&mut state, "Hidden Lair");
+    assert!(!state.objects.get(land).tapped);
+    check_mana(&state, land, &[C, U, B]);
+    // The next player's turn is already a different turn. The opponent's
+    // basic and the controller's nonbasic Swamp must both fail the test.
+    advance_to(&mut state, P1, Step::Main1);
+    engine::step(&mut state, Action::Pass).unwrap();
+    assert!(matches!(
+        priority(&mut state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    check_mana(&state, land, &[C]);
+    let basic = put(&mut state, P0, "Forest", Zone::Battlefield);
+    check_mana(&state, land, &[C, U, B]);
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::zone_change(basic, Zone::Hand),
+    );
+    check_mana(&state, land, &[C]);
+}
