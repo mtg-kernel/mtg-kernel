@@ -9747,6 +9747,11 @@ fn legal_targets_for_controller_from_source_unframed(
     #[cfg(feature = "popular-202612-fixtures")]
     if let Some(source) = source {
         crate::popular_w02_v1::filter_targets(state, source.card_def, spec, &mut legal);
+        if spec == TargetSpec::UpToOneCardInGraveyards {
+            crate::popular_w09_v1::filter_graveyard_targets(
+                state, source.card_def, controller, &mut legal,
+            );
+        }
     }
     // The Flagbearer obligation (Standard Bearer, Coalition Honor Guard)
     // binds the whole announcement of a cast or activation, so it applies to
