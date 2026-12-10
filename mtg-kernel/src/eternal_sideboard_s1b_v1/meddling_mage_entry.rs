@@ -1030,7 +1030,7 @@ enum FaceV1 {
     Back,
 }
 
-pub(super) fn split_names(def: &CardDef) -> Option<(&'static str, &'static str)> {
+pub(crate) fn split_names(def: &CardDef) -> Option<(&'static str, &'static str)> {
     def.name.split_once(" // ").filter(|_| {
         crate::eternal_premodern_p1a_v1::statics::split_card(def.name)
             || crate::standard_cards_v1::room_cast_mana_value(
@@ -1041,7 +1041,7 @@ pub(super) fn split_names(def: &CardDef) -> Option<(&'static str, &'static str)>
     })
 }
 
-pub(super) fn alternate_spell_name(def: &CardDef) -> Option<&'static str> {
+pub(crate) fn alternate_spell_name(def: &CardDef) -> Option<&'static str> {
     if crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name) {
         return None;
     }

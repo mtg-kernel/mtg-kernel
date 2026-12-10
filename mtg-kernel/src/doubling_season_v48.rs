@@ -293,8 +293,11 @@ pub(crate) fn entry_loyalty_amount(
     state: &GameState,
     input: Option<&ReplacementInputV48>,
     controller: PlayerId,
-    amount: u16,
+    amount: impl Into<i32>,
 ) -> Result<u32, String> {
+    // Printed loyalty is u16. A spell copy can instead start with the
+    // sacrificed creature's effective power, which is an i32.
+    let amount = amount.into();
     let original =
         if requires_successor(state) || input.is_some_and(|input| !input.seasons.is_empty()) {
             let doublings = input
@@ -302,16 +305,17 @@ pub(crate) fn entry_loyalty_amount(
                 .unwrap_or_else(|| {
                     crate::standard_cards_v1::counter_modifier_doublings_v48(state, controller)
                 });
-            (0..doublings).try_fold(u32::from(amount), |amount, _| {
-                amount
-                    .checked_mul(2)
-                    .ok_or("starting loyalty modifier overflow")
-            })?
+            (0..doublings).try_fold(
+                u32::try_from(amount).map_err(|_| "negative starting loyalty")?,
+                |amount, _| {
+                    amount
+                        .checked_mul(2)
+                        .ok_or("starting loyalty modifier overflow")
+                },
+            )?
         } else {
             u32::try_from(crate::standard_cards_v1::scale_counters(
-                state,
-                controller,
-                i32::from(amount),
+                state, controller, amount,
             ))
             .map_err(|_| "negative starting loyalty")?
         };

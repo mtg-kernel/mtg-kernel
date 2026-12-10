@@ -38,6 +38,7 @@ pub(crate) fn gloom_spell_tax(
     state: &GameState,
     definition: &CardDef,
     method: CastMethodV4,
+    mode: u8,
 ) -> u32 {
     if gloom_id().is_none()
         || active_with_id(state, gloom_id(), GLOOM, None)
@@ -46,7 +47,7 @@ pub(crate) fn gloom_spell_tax(
     {
         return 0;
     }
-    gloom_matching_tax(state, form_colors(state, definition, method))
+    gloom_matching_tax(state, form_colors(state, definition, method, mode))
 }
 
 /// Gloom: "Activated abilities of white enchantments cost {3} more to

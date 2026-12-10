@@ -461,6 +461,7 @@ pub(crate) fn split_card(name: &str) -> bool {
         || name == crate::eternal_sideboard_s1a_v1::ROUGH_TUMBLE
         // Dead // Gone (Vintage Cube wave C1c).
         || name == "Dead // Gone"
+        || (cfg!(feature = "popular-202612-fixtures") && name == "Wear // Tear")
 }
 
 /// The split card spell `item`'s half: `true` for the second.
@@ -485,6 +486,12 @@ pub(crate) fn split_spell_mana_value(state: &GameState, item: &StackItem) -> Opt
     if !split_card(def.name) || item.kind != StackItemKind::Spell {
         return None;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::has_fuse(def) {
+        let mode = crate::popular_w04_v1::split_mode(state, item.source)?;
+        let cost = crate::popular_w04_v1::split_cost(def, mode)?;
+        return Some(u16::from(cost.generic) + cost.pips.len() as u16);
+    }
     // Overload (702.96) changes the cost, not the mana value (118.9c).
     if crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name) {
         return Some(def.mana_value);
@@ -506,6 +513,11 @@ fn split_spell_colors(state: &GameState, id: ObjectId) -> Option<u8> {
     let def = CARD_DEFS.get(usize::from(live.card_def))?;
     if !split_card(def.name) {
         return None;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::has_fuse(def) {
+        return crate::popular_w04_v1::split_mode(state, id)
+            .map(crate::popular_w04_v1::mode_colors);
     }
     let pending_half = state
         .engine

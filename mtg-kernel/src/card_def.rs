@@ -560,6 +560,8 @@ pub enum Subtype {
     /// token), stable id 780. A creature type.
     Pegasus = 780,
     #[cfg(feature = "popular-202612-fixtures")]
+    Nixilis = 793,
+    #[cfg(feature = "popular-202612-fixtures")]
     Kree = 794,
     #[cfg(feature = "popular-202612-fixtures")]
     Dellian = 792,
@@ -1278,6 +1280,8 @@ impl Subtype {
             774 => Subtype::Nissa,
             780 => Subtype::Pegasus,
             #[cfg(feature = "popular-202612-fixtures")]
+            793 => Subtype::Nixilis,
+            #[cfg(feature = "popular-202612-fixtures")]
             794 => Subtype::Kree,
             #[cfg(feature = "popular-202612-fixtures")]
             792 => Subtype::Dellian,
@@ -1539,6 +1543,8 @@ impl Subtype {
             Subtype::Grist => false,
             Subtype::Nissa => false,
             Subtype::Pegasus => true,
+            #[cfg(feature = "popular-202612-fixtures")]
+            Subtype::Nixilis => false,
             #[cfg(feature = "popular-202612-fixtures")]
             Subtype::Kree => true,
             #[cfg(feature = "popular-202612-fixtures")]

@@ -703,6 +703,12 @@ pub(crate) fn cast_prohibited(state: &GameState, player: PlayerId, card: ObjectI
 }
 
 pub(crate) fn mage_prohibits(state: &GameState, def: &CardDef, method: CastMethodV4) -> bool {
+    // The selected Fuse mode may have either or both names. The spell
+    // quote checks those names together with the cast origin.
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::has_fuse(def) {
+        return false;
+    }
     let Some(spell_name) = selected_spell_name(def, method) else {
         return false;
     };

@@ -11684,6 +11684,10 @@ fn viable_printed_spell_modes(
             modes.push(3 + index as u8);
         }
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::has_fuse(def) {
+        modes.retain(|&mode| crate::popular_w04_v1::split_allowed(state, spell, mode));
+    }
     // Flame of Anor: two modes only for a caster who controls a Wizard.
     #[cfg(feature = "eternal-fixtures")]
     modes.retain(|&mode| {
@@ -14292,7 +14296,10 @@ fn bargain_candidates(
         let def = card_def::CARD_DEFS
             .get(object.card_def as usize)
             .ok_or("Bargain permanent definition is missing")?;
-        if object.v4.is_token != def.is_token {
+        let is_token = def.is_token;
+        #[cfg(feature = "popular-202612-fixtures")]
+        let is_token = is_token || crate::popular_w04_v1::copy_loyalty(state, object_id).is_some();
+        if object.v4.is_token != is_token {
             return Err("Bargain token identity is inconsistent".to_string());
         }
         let eligible = match kind {
@@ -17615,6 +17622,18 @@ fn pending_cast_selected_mana_cost(
             .mode_chosen
             .map(|_| crate::eternal_cube_c9a_v1::AIRBEND_CAST_COST);
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(cost) = pending
+        .mode_chosen
+        .and_then(|mode| crate::popular_w04_v1::split_cost(def, mode))
+    {
+        return Some(static_adjusted_spell_cost(
+            cost,
+            def.types,
+            pending.controller,
+            state,
+        ));
+    }
     match pending.mode_chosen {
         Some(1) if supported_bestow(def).is_some() => supported_bestow(def).map(|b| {
             static_adjusted_spell_cost(b.cost, &[CardType::Enchantment], pending.controller, state)
@@ -19694,7 +19713,18 @@ fn available_mana_ability_choices_unreplaced_into(
         !(object.tapped || creature_summoning_sick(state, source, def))
     };
     if primary_payable {
+        #[cfg(feature = "popular-202612-fixtures")]
+        let amber_mask = crate::popular_w04_v1::amber_mask(state, player, def);
         for &color in primary.as_slice() {
+            // A zero-yield activation uses one canonical, implicit action.
+            #[cfg(feature = "popular-202612-fixtures")]
+            if let Some(mask) = amber_mask {
+                if mask == 0 && color != ManaColor::W
+                    || mask != 0 && mask & card_def::mana_color_mask(color) == 0
+                {
+                    continue;
+                }
+            }
             if crate::heraldic_banner_v1::owns_definition(object.card_def)
                 && state.players[player.index()].mana_pool[color.pool_index()]
                     .checked_add(1)
@@ -20756,6 +20786,14 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         let program = definition
             .mana_ability_program_for(choice, chosen_color)
             .expect("validated mana choice has a generated program");
+        #[cfg(feature = "popular-202612-fixtures")]
+        let program = if crate::popular_w04_v1::amber_mask(state, player, definition) == Some(0) {
+            EffectOp::TapObject {
+                object: ObjectRef::ThisSource,
+            }
+        } else {
+            program
+        };
         // Damping Sphere: a conditional yield of two or more adds one {C}
         // instead (Legacy wave S1g).
         let program = if damped
@@ -33147,6 +33185,8 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                 // on the stack after the draw (eternal wave P1a).
                 #[cfg(feature = "eternal-fixtures")]
                 crate::eternal_premodern_p1a_v1::begin_draw_step(state, p);
+                #[cfg(feature = "popular-202612-fixtures")]
+                crate::popular_w04_v1::begin_draw_step(state, p);
                 // Dredge (eternal waves E7a and E7b): the draw waits for its
                 // player's choice to dredge instead.
                 let dredge = cfg!(feature = "eternal-fixtures")
@@ -34227,6 +34267,10 @@ pub fn effective_supertypes(state: &GameState, id: ObjectId) -> &'static [card_d
     #[cfg(feature = "eternal-fixtures")]
     if let Some(supertypes) = crate::eternal_pauper_e8b_v1::ring_bearer_supertypes(state, id) {
         return supertypes;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::copy_loyalty(state, id).is_some() {
+        return &[];
     }
     // Absorbing Man copy exception (and C8b copies of it): Legendary in
     // addition to copied supertypes (Vintage Cube waves C8b/C8c).
@@ -39308,6 +39352,8 @@ pub(crate) fn copy_spell_for(
     if record_spell_copy_creation_v1(state, copy_source, copy_stack_item).is_err() {
         return None;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w04_v1::inherit_casualty_copy(state, spell, copy_source);
     state.stack.push(copy);
     if crate::extra_turn_v1::record_publication(state, copy_stack_item).is_err() {
         return None;
@@ -40751,6 +40797,7 @@ fn finish_madness_offer(
             owner,
             card,
             CastMethodV4::Madness,
+            0,
             0,
         );
     let item = state

@@ -1306,6 +1306,10 @@ fn gather_sources_for_spell_restrictions_v1(
         } else {
             Vec::new()
         };
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let Some(mask) = crate::popular_w04_v1::amber_mask(state, player, def) {
+            choices.retain(|&color| crate::card_def::mana_color_mask(color) & mask != 0);
+        }
         for color in granted_colors {
             if !choices.contains(&color) {
                 choices.push(color);

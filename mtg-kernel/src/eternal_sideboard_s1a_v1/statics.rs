@@ -281,6 +281,7 @@ pub(crate) fn cast_prohibited(
     card: ObjectId,
     method: CastMethodV4,
     x: u16,
+    _mode: u8,
 ) -> bool {
     let Some(def) = state
         .objects
@@ -328,6 +329,9 @@ pub(crate) fn cast_prohibited(
     } else {
         (usize::from(def.mana_value), def.cost.x_count)
     };
+    #[cfg(feature = "popular-202612-fixtures")]
+    let base = crate::popular_w04_v1::split_cost(def, _mode)
+        .map_or(base, |cost| usize::from(cost.generic) + cost.pips.len());
     let mana_value = base + usize::from(x) * usize::from(x_count);
     mana_value > lands_controlled_by(state, player)
 }

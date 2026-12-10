@@ -977,6 +977,12 @@ fn selected_spell_mana_costs_with_escape(
             selected.types = &[CardType::Enchantment];
         }
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(cost) = crate::popular_w04_v1::split_cost(definition, mode) {
+        // Granted escape and flashback use the chosen half's mana cost
+        // while retaining their nonmana components.
+        *selected.costs.first_mut()? = cost;
+    }
     // Spend restrictions inspect the selected spell form, not the creature
     // printed on a different face/form or the source of an activated ability.
     if second_form_spell
@@ -1024,6 +1030,7 @@ fn selected_spell_mana_costs_with_escape(
                 definition,
                 color_method,
                 player,
+                mode,
             ),
         );
         #[cfg(feature = "popular-202612-fixtures")]
@@ -1213,6 +1220,12 @@ fn selected_spell_mana_costs_for_source_grant_v1(
     {
         return None;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::has_fuse(definition)
+        && !crate::popular_w04_v1::split_allowed(state, source, mode)
+    {
+        return None;
+    }
     let granted = method == CastMethodV4::Flashback && grant.is_some();
     if let Some(grant) = grant {
         if state
@@ -1305,10 +1318,10 @@ fn selected_spell_mana_costs_for_source_grant_v1(
                     definition.object_name,
                 ))
                 .saturating_add(crate::eternal_premodern_p3a_v1::statics::chill_tax(
-                    state, definition, tax_method,
+                    state, definition, tax_method, mode,
                 ))
                 .saturating_add(crate::eternal_premodern_p3b_v1::statics::gloom_spell_tax(
-                    state, definition, tax_method,
+                    state, definition, tax_method, mode,
                 ))
                 // Kaervek's Torch: spells that target it cost {2} more
                 // (Pauper field wave Pf1c).
@@ -1655,7 +1668,9 @@ fn selected_spell_quote_branch_grant_v1(
     // Every route, including resolution-time permissions and X menus, uses
     // this quote. Evaluate cast restrictions with the selected form and X.
     #[cfg(feature = "eternal-fixtures")]
-    if crate::eternal_sideboard_s1a_v1::statics::cast_prohibited(state, player, source, method, x) {
+    if crate::eternal_sideboard_s1a_v1::statics::cast_prohibited(
+        state, player, source, method, x, mode,
+    ) {
         return None;
     }
     #[cfg(feature = "eternal-fixtures")]
@@ -2260,6 +2275,10 @@ impl PreparedSpellPaymentV1 {
         if crate::step_bound_v1::crossed_v1(state).is_err() {
             return (spent, receipts);
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if self.optional_kind == Some(super::OptionalAdditionalCostDef::Casualty(0)) {
+            crate::popular_w04_v1::note_casualty(state, source, &self.optional_objects);
+        }
         self.commit_optional(state, source);
         if crate::step_bound_v1::crossed_v1(state).is_err() {
             return (spent, receipts);
@@ -2298,6 +2317,7 @@ pub(super) fn prepare_final_spell_payment_v1(
         source,
         method,
         pending.selected_x_v59().unwrap_or(0),
+        pending.mode_chosen.unwrap_or(0),
     ) {
         return None;
     }

@@ -80,6 +80,10 @@ pub fn surgical_search_look_v1(
     state: &GameState,
     viewer: PlayerId,
 ) -> Result<Option<SurgicalSearchLookV1>, String> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(look) = crate::popular_w04_v1::vendetta_look(state, viewer)? {
+        return Ok(Some(look));
+    }
     search_look(state, viewer, ExtractionV1::Surgical)
 }
 
