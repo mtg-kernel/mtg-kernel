@@ -302,6 +302,29 @@ class PersistBoundaries(unittest.TestCase):
                     self.restart()
                     sync.assert_any_call(self.cdir)
 
+    def test_marked_wall_cut_before_unmount_settles_once_under_stop(self):
+        # No new input or admission between starts. Either settle the cut or reset to the old
+        # boundary. A reset must not leave a marked stage that the next start can resurrect.
+        with self.chain(count=3):
+            with mock.patch.object(chains, 'unmount', side_effect=InterruptedError('still mounted')), \
+                    self.assertRaisesRegex(InterruptedError, 'still mounted'):
+                self.drive()
+            self.unchanged()
+            self.assertTrue(self.mounted)
+            self.assertTrue(self.marker.exists())
+            self.stop.touch()
+            outcomes = []
+            for _ in range(2):
+                rc = self.drive()
+                self.assertTrue(self.stop.exists())
+                rows, bad = chains.read_commits(self.cdir)
+                self.assertEqual(bad, 0)
+                commits = [r['boundary'] for r in rows if r['event'] == 'commit']
+                end = chains.read(self.end)['last_valid_boundary'] if self.end.exists() else None
+                outcomes.append((rc, commits, end))
+            self.assertIn(outcomes[0], [(chains.EXIT_STOP, [4], None), (0, [4, 7], 7)])
+            self.assertEqual(outcomes[0], outcomes[1])
+
     def test_corrupt_lag_predecessor_blocks_recovery_on_either_side_of_swap(self):
         for swapped in (False, True):
             with self.subTest(swapped=swapped), self.chain(count=3):
