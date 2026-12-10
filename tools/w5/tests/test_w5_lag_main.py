@@ -96,6 +96,74 @@ class LagFollow(unittest.TestCase):
         commits = [r for r in chains.read_commits(f_node.root / 'chains' / 'c1')[0] if r['event'] == 'commit']
         self.assertEqual([r['trainer_run'] for r in commits], [0, 1, 2])  # one process ran all three
 
+    def test_sixteen_update_configs_match_the_copying_builder_and_standard_encoder(self):
+        # A short schedule repeats slots within one segment. A longer one wraps between segments.
+        for size in (3, 19):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as tmp:
+                node = Node(tmp)
+                inputs = lag_inputs(node, 'lag16', 16, 600.0, follow=True)
+                base = chains.read(inputs['arms']['C']['base'])
+                base['iterations'] = [base_doc()['iterations'][0] for _ in range(size)]
+                for i, item in enumerate(base['iterations']):
+                    for entry in item['episodes']:
+                        # Distinct registered/selected, reverse insertion order, repeated decks and escaped text.
+                        entry['episode'].update(selected=[{'mainboard': [i, 1], 'sideboard': []}],
+                                                registered=[{'label': 'A\n"B\\\u03b1', 'mainboard': [2, 3]}])
+                jwrite(inputs['arms']['C']['base'], base)
+                _, plan = chains.make_plan(jwrite(node.t / 'inputs.json', inputs))
+                node.guard(ceilings={'c1': 2})
+                self.assertEqual(node.drive(plan, 'c1'), chains.EXIT_ROOM)
+                man = chains.read(plan['chains']['c1']['manifest'])
+                self.assertEqual(len(man['segments']), 2)
+                ledger = node.root / 'state' / 'c1' / 'ledger-source.json'
+                parent = chains.read(node.b512)
+                original = json.dumps(base)
+                for s, seg in enumerate(man['segments']):
+                    expected = chains.xact.build_config(base, parent, seg['root'], man['seed_root'], 16 * s, 16,
+                                                        1, ledger_source=ledger)
+                    if s:
+                        previous = man['segments'][s - 1]['root']
+                        expected['initial_source'] = chains.next_source(previous)
+                        expected['collection_policy_lag_carry_v1'] = chains.next_carry(previous)
+                    raw = (json.dumps(expected, indent=1, sort_keys=True) + '\n').encode()
+                    self.assertEqual((chains.segment_json(expected) + '\n').encode(), raw)
+                    self.assertEqual(Path(seg['config']).read_bytes(), raw)
+                self.assertEqual(json.dumps(base), original)
+                self.assertEqual(chains.read(inputs['arms']['C']['base']), base)
+
+    def test_deck_marker_in_other_fields_keeps_the_original_bytes(self):
+        doc = base_doc()
+        episode = doc['iterations'][0]['episodes'][0]['episode']
+        episode.update(registered=[{'label': '__w5_deck_array__'}], selected=[], label='__w5_deck_array__')
+        expected = json.dumps(doc, indent=1, sort_keys=True)
+        self.assertEqual(chains.segment_json(doc), expected)
+        self.assertEqual(json.dumps(doc, indent=1, sort_keys=True), expected)
+
+    def test_failed_config_sync_and_unfinished_segment_restart(self):
+        node = Node(self.tmp.name)
+        inputs = lag_inputs(node, 'restart', 16, 600.0)
+        _, plan = chains.make_plan(jwrite(node.t / 'inputs.json', inputs))
+        arm = chains.load_arm(plan['arms']['C']['file']['path'])
+        manifest = Path(plan['chains']['c1']['manifest'])
+        ledger = node.ledger_source('c1')
+
+        def resume():
+            return chains.current_segment(arm, chains.read(manifest), manifest, ledger)
+
+        with mock.patch.object(chains.os, 'fsync', side_effect=OSError('sync failed')), \
+                self.assertRaisesRegex(OSError, 'sync failed'):
+            resume()
+        self.assertFalse((manifest.parent / 'segments' / 'seg-00000.json').exists())
+        self.assertEqual(chains.read(manifest)['segments'], [])
+        s, path, native = resume()
+        self.assertEqual(resume(), (s, path, native))
+        self.assertEqual(len(chains.read(manifest)['segments']), 1)
+        cfg = chains.read(path)
+        cfg['iterations'][0]['episodes'][0]['episode']['seed'] += 1
+        jwrite(path, cfg)
+        with self.assertRaisesRegex(chains.Stop, 'differs from the segment config'):
+            resume()
+
 
 class LagIndexCache(unittest.TestCase):
     def setUp(self):

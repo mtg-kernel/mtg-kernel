@@ -357,12 +357,12 @@ def read(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
 
 
-def write(path, doc):
+def write(path, doc, *, encode=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f'{path.name}.{os.getpid()}.{time.time_ns()}.tmp')
     with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
-        f.write(json.dumps(doc, indent=1, sort_keys=True) + '\n')
+        f.write((encode(doc) if encode else json.dumps(doc, indent=1, sort_keys=True)) + '\n')
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
@@ -1417,6 +1417,11 @@ def quarantine(native, dest_root):
     return moved
 
 
+def lag16_schedule(doc, updates):
+    """Limit the fast config path to the 16-update lag-one segments."""
+    return updates == 16 and doc.get('collection_policy_lag_v1') == 1
+
+
 def arm_config(arm, seed_root, offset, updates, native, source=None, ledger_source=None, ladder=None, carry=None):
     """The arm's segment config: EX1's construction keyed by the seed root (xact.build_config), sliced at the
     global update `offset`; `source` replaces the parent for every segment after the first. A CG arm's replaced
@@ -1432,9 +1437,11 @@ def arm_config(arm, seed_root, offset, updates, native, source=None, ledger_sour
     pregame_announcement_step_scale = arm.get('pregame_announcement_step_scale')  # absent otherwise, as keep_offset
     postboard_exposure = arm.get('postboard_exposure')  # absent otherwise, as keep_offset
     try:
-        cfg = xact.build_config(read(arm['base']['path']), parent, native, seed_root, offset,
+        base = read(arm['base']['path'])
+        cfg = xact.build_config(base, parent, native, seed_root, offset,
                                 updates, arm['workers'], x.get('budget'), x.get('coefficient'),
                                 x.get('dose', 'primary'), ledger_source,
+                                consume_iterations=lag16_schedule(base, updates),
                                 prep_workers=arm.get('preparation_workers'), keep_offset=keep_offset,
                                 pregame_advantage=pregame_advantage,
                                 pregame_announcement_step_scale=pregame_announcement_step_scale,
@@ -2579,6 +2586,38 @@ def end_at_stop(a, arm, root, cdir, man):
     return 0
 
 
+def segment_json(cfg):
+    """The same sorted, indent-one JSON as write. Large schedules repeat the same deck arrays thousands of
+    times. Format each distinct array once per config, using compact sorted JSON as an exact cache key.
+    Only the two deck fields are factored out. All other values still pass through the ordinary encoder."""
+    marker = '__w5_deck_array__'
+    cache, arrays, iterations = {}, [], []
+    for item in cfg['iterations']:
+        episodes = []
+        for entry in item['episodes']:
+            episode = entry['episode'].copy()
+            # The encoder visits lists in order and these two keys in sorted order. The array is the value
+            # of a field six levels down (config, iterations, item, episodes, entry, episode).
+            for key in ('registered', 'selected'):
+                if key in episode:
+                    decks = episode[key]
+                    compact = json.dumps(decks, sort_keys=True)
+                    if compact not in cache:
+                        cache[compact] = json.dumps(decks, indent=1, sort_keys=True).replace('\n', '\n      ')
+                    arrays.append(cache[compact])
+                    episode[key] = marker
+            episodes.append(dict(entry, episode=episode))
+        iterations.append(dict(item, episodes=episodes))
+    shell = json.dumps(dict(cfg, iterations=iterations), indent=1, sort_keys=True)
+    parts = shell.split(json.dumps(marker))
+    if len(parts) != len(arrays) + 1:  # another field or key contains the marker
+        return json.dumps(cfg, indent=1, sort_keys=True)
+    pieces = [parts[0]]
+    for array, rest in zip(arrays, parts[1:]):
+        pieces.extend((array, rest))
+    return ''.join(pieces)
+
+
 def current_segment(arm, man, man_path, ledger_source):
     """The segment to run: the manifest's last one while it is unfinished (its config re-derived and compared),
     else a new one appended."""
@@ -2602,7 +2641,9 @@ def current_segment(arm, man, man_path, ledger_source):
     if path.exists():
         require(read(path) == cfg, f'{path} differs from the segment config derived from the pins')
     else:
-        write(path, cfg)
+        # Python 3.13 and later already use the C encoder for indented JSON.
+        factor_decks = sys.version_info < (3, 13) and lag16_schedule(cfg, length)
+        write(path, cfg, encode=segment_json if factor_decks else None)
     if s == len(segs):
         require(all(seg['offset'] == start + i * length for i, seg in enumerate(segs)),
                 'manifest offsets are not contiguous')
