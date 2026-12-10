@@ -17,6 +17,9 @@ use crate::step_bound_v1::{self, BoundCrossedV1};
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AttackTokensV1 {
     TwoRedWarriors,
