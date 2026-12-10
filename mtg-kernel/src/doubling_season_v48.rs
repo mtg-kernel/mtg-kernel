@@ -725,6 +725,12 @@ pub struct TokenEntryV48 {
     pub copied_end_step_sacrifices_v1: u32,
     #[serde(default, skip_serializing_if = "copied_nightmare_false_v1")]
     pub copied_nightmare_v1: bool,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::copy_entry_v1::CreatureGrantV1::is_empty"
+    )]
+    pub creature_grant_v1: crate::copy_entry_v1::CreatureGrantV1,
 }
 
 fn copied_nightmare_false_v1(value: &bool) -> bool {
@@ -750,6 +756,8 @@ impl std::hash::Hash for TokenEntryV48 {
             std::hash::Hash::hash("copied-nightmare/v1", h);
             std::hash::Hash::hash(&self.copied_nightmare_v1, h);
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        std::hash::Hash::hash(&self.creature_grant_v1, h);
     }
 }
 
@@ -1015,6 +1023,10 @@ pub(crate) fn preflight_token_initialization(
         };
         if (init.copied_end_step_sacrifices_v1 != 0 || init.copied_nightmare_v1) && !init.copied {
             return Err("copiable token ability exceptions require a copied template".into());
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if !init.creature_grant_v1.is_empty() && !init.copied {
+            return Err("creature copy exception requires a copied template".into());
         }
         let def = CARD_DEFS
             .get(usize::from(token.token_def))

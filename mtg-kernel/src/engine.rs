@@ -34668,6 +34668,15 @@ pub fn has_effective_keyword(state: &GameState, id: ObjectId, kw: Keywords) -> b
     if printed_active && kw == Keywords::HASTE && obj.v4.copied_end_step_sacrifices_v1 != 0 {
         return true;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if printed_active
+        && crate::copy_entry_v1::creature_grant(state, id)
+            .keywords()
+            .has(kw)
+        && !crate::standard_creatures_v1::printed_keyword_removed(state, id, kw)
+    {
+        return true;
+    }
     if cfg!(feature = "eternal-fixtures")
         && printed_active
         && kw == Keywords::VIGILANCE
@@ -35078,6 +35087,13 @@ fn effective_keywords_unchecked(state: &GameState, id: ObjectId, wanted: Keyword
     if printed_active {
         let removed = crate::standard_creatures_v1::removed_printed_keywords(state, id);
         found = found | Keywords(text.keywords_for_face(text_face).0 & !removed.0);
+        #[cfg(feature = "popular-202612-fixtures")]
+        {
+            found = found
+                | Keywords(
+                    crate::copy_entry_v1::creature_grant(state, id).keywords().0 & !removed.0,
+                );
+        }
     }
     #[cfg(feature = "standard-magezero-fixtures")]
     if asks(Keywords::HASTE) && crate::standard_cards_v1::has_copied_haste(state, id) {

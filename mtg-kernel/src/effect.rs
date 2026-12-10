@@ -32011,6 +32011,8 @@ fn electroduplicate_proposal_v1(
             copied: true,
             copied_end_step_sacrifices_v1: count,
             copied_nightmare_v1: harvester_v1::copiable_nightmare(state, target)?,
+            #[cfg(feature = "popular-202612-fixtures")]
+            creature_grant_v1: crate::copy_entry_v1::creature_grant(state, target),
             ..Default::default()
         });
     }
@@ -32371,6 +32373,8 @@ fn spirit_copy_proposal_v1(
             copied: true,
             copied_end_step_sacrifices_v1: count,
             copied_nightmare_v1: harvester_v1::copiable_nightmare(state, *object)?,
+            #[cfg(feature = "popular-202612-fixtures")]
+            creature_grant_v1: crate::copy_entry_v1::creature_grant(state, *object),
             ..Default::default()
         });
     }

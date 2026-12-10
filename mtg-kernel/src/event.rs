@@ -5467,6 +5467,13 @@ fn commit_with_entry_batch_and_source_color(
         }),
         _ => None,
     };
+    // The enclosing batch freezes all its donors once, before the first entry.
+    #[cfg(feature = "popular-202612-fixtures")]
+    let creature_roster = if donated_entries.is_none() {
+        crate::copy_entry_v1::CreatureRosterV1::capture(state, std::slice::from_ref(&event))
+    } else {
+        None
+    };
     let Some(MaterializedEventV1 {
         committed,
         alesha_power_departure,
@@ -5617,6 +5624,10 @@ fn commit_with_entry_batch_and_source_color(
             crossed.settle_at(state, source);
         }
         return;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(roster) = creature_roster {
+        roster.publish(state);
     }
     #[cfg(feature = "eternal-fixtures")]
     crate::engine::note_committed_entry_choice_v1(state, decision_log_index);
@@ -7521,6 +7532,10 @@ fn materialize_event_v1(
                 state.objects.get_mut(object).v4.layer_timestamp = Some(timestamp);
             }
             state.players[t.controller.index()].battlefield.push(object);
+            #[cfg(feature = "popular-202612-fixtures")]
+            if let Some(init) = &t.initialization_v48 {
+                init.creature_grant_v1.install_on_copy(state, object);
+            }
             // The token is already on the battlefield: every entry rule
             // checks it as it exists there (614.12).
             let enters_tapped = t.entry_tapped
@@ -8678,6 +8693,8 @@ fn commit_batch_survivors_native(
         return Ok(());
     }
     crate::linked_aura_operation_v1::begin_batch(state);
+    #[cfg(feature = "popular-202612-fixtures")]
+    let creature_roster = crate::copy_entry_v1::CreatureRosterV1::capture(state, &survivors);
     #[cfg(feature = "eternal-fixtures")]
     let exile_batch = crate::eternal_cube_c6a_v1::ExileBatchV1::capture(state, &survivors);
     if cfg!(feature = "limited-fdn-fixtures") {
@@ -8788,6 +8805,12 @@ fn commit_batch_survivors_native(
         }
     }
 
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(roster) = creature_roster {
+        roster.publish(state);
+        crate::engine::stage_eternal_entry_owner_v1(state);
+        crossed_v1(state)?;
+    }
     #[cfg(feature = "eternal-fixtures")]
     exile_batch.finish(state);
     if state.engine.halted.is_none() {

@@ -2858,6 +2858,8 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
                     token.initialization_v48 = Some(crate::doubling_season_v48::TokenEntryV48 {
                         copied: true,
                         copied_nightmare_v1: copied_nightmare,
+                        #[cfg(feature = "popular-202612-fixtures")]
+                        creature_grant_v1: crate::copy_entry_v1::creature_grant(state, object),
                         haste_until_end_of_turn: true,
                         sacrifice_at_end_step: Some(source),
                         copied_end_step_sacrifices_v1: match event::copiable_token_abilities_v1(
@@ -3046,11 +3048,18 @@ pub(crate) fn try_create_token_copy_without_banner_owner(
     else {
         return Ok(None);
     };
+    #[cfg(feature = "popular-202612-fixtures")]
+    let creature_grant_v1 = crate::copy_entry_v1::creature_grant(state, original);
+    #[cfg(feature = "popular-202612-fixtures")]
+    let has_grant = !creature_grant_v1.is_empty();
+    #[cfg(not(feature = "popular-202612-fixtures"))]
+    let has_grant = false;
     if crate::doubling_season_v48::requires_successor(state)
         || (cfg!(feature = "eternal-fixtures")
             && crate::eternal_cube_c9c_v1::token_doubler_count(state, controller) > 0)
         || copied_abilities != 0
         || copied_nightmare
+        || has_grant
     {
         let (card_def, face) = if live.v4.face_down_v1.is_some() {
             let Some(anonymous) =
@@ -3072,6 +3081,8 @@ pub(crate) fn try_create_token_copy_without_banner_owner(
                 copied: true,
                 copied_end_step_sacrifices_v1: copied_abilities,
                 copied_nightmare_v1: copied_nightmare,
+                #[cfg(feature = "popular-202612-fixtures")]
+                creature_grant_v1,
                 ..Default::default()
             });
         }
@@ -5787,7 +5798,7 @@ pub(crate) fn archived_copy_printing(
                         d.name,
                         crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE
                             | crate::eternal_cube_c8b_v1::SUPERIOR_SPIDER_MAN
-                    )
+                    ) || crate::copy_entry_v1::has_creature_copy_rule(d.name)
                 }
             }))
         .then_some(card_def);

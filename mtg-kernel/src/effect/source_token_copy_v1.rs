@@ -17,6 +17,12 @@ pub enum ValuesV1 {
         copied_sacrifices: u32,
         #[serde(default, skip_serializing_if = "nightmare_false")]
         nightmare: bool,
+        #[cfg(feature = "popular-202612-fixtures")]
+        #[serde(
+            default,
+            skip_serializing_if = "crate::copy_entry_v1::CreatureGrantV1::is_empty"
+        )]
+        creature_grant_v1: crate::copy_entry_v1::CreatureGrantV1,
     },
 }
 
@@ -31,6 +37,8 @@ impl std::hash::Hash for ValuesV1 {
             face_index,
             copied_sacrifices,
             nightmare,
+            #[cfg(feature = "popular-202612-fixtures")]
+            creature_grant_v1,
         } = self
         {
             std::hash::Hash::hash(card_def, h);
@@ -40,6 +48,8 @@ impl std::hash::Hash for ValuesV1 {
                 std::hash::Hash::hash("copied-nightmare/v1", h);
                 std::hash::Hash::hash(nightmare, h);
             }
+            #[cfg(feature = "popular-202612-fixtures")]
+            std::hash::Hash::hash(creature_grant_v1, h);
         }
     }
 }
@@ -114,6 +124,8 @@ fn values(state: &GameState, source: ObjectId) -> Result<ValuesV1, String> {
         face_index: o.v4.face_index,
         copied_sacrifices: event::copiable_token_abilities_v1(state, source)?,
         nightmare: super::harvester_v1::copiable_nightmare(state, source)?,
+        #[cfg(feature = "popular-202612-fixtures")]
+        creature_grant_v1: crate::copy_entry_v1::creature_grant(state, source),
     };
     validate_values(&value)?;
     Ok(value)
@@ -313,7 +325,8 @@ pub(super) fn execute(
     let source = ctx
         .ability_source_contract
         .ok_or("copy source contract missing")?;
-    let (definition, face, copied_sacrifices, nightmare) = match original_values(state, source)? {
+    let original = original_values(state, source)?;
+    let (definition, face, copied_sacrifices, nightmare) = match original {
         ValuesV1::FaceDown => (
             card_def::card_id_by_name(crate::self_reflection_v1::ANONYMOUS_BLUEPRINT)
                 .filter(|id| crate::self_reflection_v1::anonymous_blueprint_is_exact(*id))
@@ -327,6 +340,7 @@ pub(super) fn execute(
             face_index,
             copied_sacrifices,
             nightmare,
+            ..
         } => (card_def, face_index, copied_sacrifices, nightmare),
     };
     let mut proposal = event::ProposedEvent::create_token(definition, ctx.controller);
@@ -336,6 +350,13 @@ pub(super) fn execute(
             copied: true,
             copied_end_step_sacrifices_v1: copied_sacrifices,
             copied_nightmare_v1: nightmare,
+            #[cfg(feature = "popular-202612-fixtures")]
+            creature_grant_v1: match original {
+                ValuesV1::FaceUp {
+                    creature_grant_v1, ..
+                } => creature_grant_v1,
+                ValuesV1::FaceDown => Default::default(),
+            },
             ..Default::default()
         });
     }

@@ -1122,6 +1122,8 @@ pub(crate) fn enter_as_copy(
         return;
     }
     let copied_def = original.card_def;
+    #[cfg(feature = "popular-202612-fixtures")]
+    let creature_grant = crate::copy_entry_v1::creature_grant(state, copied.object);
     let copied_prototyped =
         crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, copied.object);
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::MetamorphCopyV1;
@@ -1169,6 +1171,8 @@ pub(crate) fn enter_as_copy(
     live.v4.effective_subtype_ids = base.effective_subtype_ids;
     let own_def = record.card_def;
     vintage_state(state).copies.push(record);
+    #[cfg(feature = "popular-202612-fixtures")]
+    creature_grant.install_on_copy(state, host);
     if copied_prototyped {
         crate::eternal_pauper_pf2c_v1::note_prototyped_entry(state, host);
     }
@@ -1276,6 +1280,11 @@ pub(crate) fn retain_mage_copy_on_entry(
     // Token status is not copiable (CR 707.2). Zone initialization ordinarily
     // sets it from the card definition, which may be a token blueprint here.
     state.objects.get_mut(object).v4.is_token = false;
+    #[cfg(feature = "popular-202612-fixtures")]
+    if copy.physical.zone == Zone::Stack {
+        crate::copy_entry_v1::creature_grant(state, copy.copied.source)
+            .install_on_copy(state, object);
+    }
     if let Some(answer) = copy.entry_answer {
         crate::copy_entry_v1::install_answer(state, host, answer);
     }

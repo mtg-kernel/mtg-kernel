@@ -50,13 +50,20 @@ impl CreatureGrantV1 {
         }
     }
 
-    pub(crate) fn install_on_token(self, state: &mut GameState, object: ObjectId) {
-        if self.is_empty() {
+    pub(crate) fn install_on_copy(self, state: &mut GameState, object: ObjectId) {
+        if self.is_empty() || state.objects.get(object).zone != Zone::Battlefield {
             return;
         }
         let live = state.objects.get(object);
         let (definition, face) = (live.card_def, live.v4.face_index);
-        let mut mods = C8bCopyModsV1::default();
+        let mut mods = current_copy_mods(
+            state,
+            ObjectLinkV4 {
+                object,
+                zone_change_count: live.zone_change_count,
+            },
+        )
+        .unwrap_or_default();
         self.apply(&mut mods);
         copies::apply_copied_characteristics(state, object, definition, face, mods);
     }
@@ -149,7 +156,7 @@ fn spent(state: &GameState, host: ObjectLinkV4, from: Option<Zone>) -> u16 {
 #[serde(deny_unknown_fields)]
 pub struct CreatureOfferV1 {
     pub(crate) host: ObjectLinkV4,
-    choices: Vec<(ObjectLinkV4, CopiableValuesV1)>,
+    pub(crate) choices: Vec<(ObjectLinkV4, CopiableValuesV1)>,
 }
 
 pub(crate) struct CreatureRosterV1 {
@@ -339,7 +346,8 @@ mod tests {
     use crate::engine::{self, advance_until_decision, issue_and_step_for_test, Action, Decision};
     use crate::mana::ManaColor;
     use crate::state::Step;
-    use PlayerId::{P0, P1};
+    const P0: PlayerId = PlayerId::P0;
+    const P1: PlayerId = PlayerId::P1;
 
     fn id(name: &str) -> u16 {
         card_id_by_name(name).unwrap_or_else(|| panic!("missing {name}"))
