@@ -16,6 +16,10 @@ pub(super) fn special_for(name: &str) -> Option<Special> {
             target_spec: "TargetSpec::None",
             program: "crate::popular_w09_v1::extinction_event",
         }),
+        "Ashiok, Dream Render" => Some(Special::StandardProgram {
+            target_spec: "TargetSpec::None",
+            program: "crate::eternal_cube_c9c_v1::planeswalker_enter",
+        }),
         _ => None,
     }
 }
@@ -60,6 +64,15 @@ pub(super) fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAb
             activation_target_filter: "TargetSpecOnly",
             max_activations_per_turn: None,
         }],
+        "Ashiok, Dream Render" => &[ActivatedAbilityRecipe {
+            cost: &[AbilityCostRecipe::Loyalty(-1)],
+            effect: AbilityEffectRecipe::StandardProgram("crate::popular_w09_v1::ashiok_minus_one"),
+            activation_zone: "Battlefield",
+            sorcery_speed_only: true,
+            target_spec: "AnyPlayer",
+            activation_target_filter: "TargetSpecOnly",
+            max_activations_per_turn: None,
+        }],
         _ => &[],
     }
 }
@@ -67,6 +80,7 @@ pub(super) fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAb
 pub(super) fn trigger_recipe_for(name: &str) -> &'static str {
     match name {
         "Okiba-Gang Shinobi" => "combat_damage_player:damaged_player_discards_2",
+        "Ashiok, Dream Render" => "static:opponent_spells_and_abilities_cant_cause_their_controller_to_search_own_library;loyalty:-1_mill_target_player_4_then_exile_opposing_graveyard",
         "Culling Ritual" => "spell:destroy_nonland_mv_le_2:add_black_or_green_for_each_destroyed",
         "Extinction Event" => "spell:choose_odd_or_even:exile_creatures_of_chosen_mana_value_parity",
         "Aviary Mechanic" => "etb:may_return_another_controlled_permanent_to_owners_hand",

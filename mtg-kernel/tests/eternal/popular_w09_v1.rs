@@ -506,3 +506,188 @@ fn extinction_event_chooses_on_resolution_and_zero_is_even() {
         assert_eq!(zone(&state, noncreature), Zone::Battlefield);
     }
 }
+
+fn cast_ashiok(state: &mut GameState, controller: PlayerId, colors: [ManaColor; 2]) -> ObjectId {
+    state.active_player = controller;
+    state.priority_player = controller;
+    let ashiok = put(state, controller, "Ashiok, Dream Render", Zone::Hand);
+    pool(state, controller, &colors, 1);
+    cast(state, ashiok);
+    settled(state);
+    assert_eq!(mtg_kernel::planeswalker_v1::loyalty(state, ashiok), Some(5));
+    ashiok
+}
+
+fn opposing_ashiok(state: &mut GameState) -> ObjectId {
+    let walker = cast_ashiok(state, P1, [ManaColor::U, ManaColor::B]);
+    state.active_player = P0;
+    state.priority_player = P0;
+    walker
+}
+
+#[test]
+fn ashiok_targets_either_player_then_exiles_only_the_opponents_graveyard() {
+    for (target, color) in [(P0, ManaColor::U), (P1, ManaColor::B)] {
+        let mut state = plains();
+        let walker = cast_ashiok(&mut state, P0, [color; 2]);
+        let mine = put(&mut state, P0, "Swamp", Zone::Graveyard);
+        let theirs = put(&mut state, P1, "Forest", Zone::Graveyard);
+        let milled = state.players[target.index()].library[..4].to_vec();
+        assert!(activatable(&mut state, walker, 0));
+        act(&mut state, Action::ActivateAbility(walker, 0));
+        choose_target(&mut state, Target::Player(target));
+        next(&mut state);
+        assert_eq!(
+            mtg_kernel::planeswalker_v1::loyalty(&state, walker),
+            Some(4)
+        );
+        while let Some(decision) = settle(&mut state) {
+            let Decision::ChooseEffectTargets {
+                player,
+                legal_targets,
+                ..
+            } = decision
+            else {
+                panic!("expected mill order")
+            };
+            assert_eq!(player, target);
+            act(&mut state, Action::ChooseEffectTarget(legal_targets[0]));
+        }
+        assert_eq!(state.players[target.index()].library.len(), 16);
+        assert_eq!(zone(&state, mine), Zone::Graveyard);
+        assert_eq!(zone(&state, theirs), Zone::Exile);
+        for id in milled {
+            assert_eq!(
+                zone(&state, id),
+                if target == P0 {
+                    Zone::Graveyard
+                } else {
+                    Zone::Exile
+                }
+            );
+        }
+        assert!(!activatable(&mut state, walker, 0));
+    }
+}
+
+#[test]
+fn ashiok_prevents_self_search_but_only_mandatory_searches_still_shuffle() {
+    let mut state = plains();
+    opposing_ashiok(&mut state);
+    let original = state.players[0].library.clone();
+    let mystic = put(&mut state, P0, "Stoneforge Mystic", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 1);
+    cast(&mut state, mystic);
+    settled(&mut state);
+    assert_eq!(state.players[0].library, original);
+    let tutor = put(&mut state, P0, "Demonic Tutor", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    cast(&mut state, tutor);
+    settled(&mut state);
+    assert_ne!(state.players[0].library, original);
+    assert_eq!(state.players[0].library.len(), 20);
+    assert!(state.players[0].hand.is_empty());
+    let life_tutor = put(&mut state, P0, "Vampiric Tutor", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::B], 0);
+    cast(&mut state, life_tutor);
+    settled(&mut state);
+    assert_eq!(state.players[0].life, 18);
+    assert_eq!(state.players[0].library.len(), 20);
+}
+
+#[test]
+fn ashiok_allows_the_opponent_to_search_when_its_controller_casts_path_to_exile() {
+    let mut state = plains();
+    cast_ashiok(&mut state, P0, [ManaColor::U, ManaColor::B]);
+    let victim = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+    let path = put(&mut state, P0, "Path to Exile", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 0);
+    cast(&mut state, path);
+    choose_target(&mut state, Target::Object(victim));
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectOption { player: P1, .. })
+    ));
+    act(&mut state, Action::ChooseEffectOption(1));
+    let Some(Decision::ChooseEffectTargets {
+        player: P1,
+        legal_targets,
+        ..
+    }) = settle(&mut state)
+    else {
+        panic!("basic land")
+    };
+    let chosen = legal_targets[0];
+    act(&mut state, Action::ChooseEffectTarget(chosen));
+    settled(&mut state);
+    assert_eq!(zone(&state, victim), Zone::Exile);
+    assert_eq!(state.players[1].library.len(), 19);
+    assert_eq!(state.players[1].battlefield.len(), 1);
+    assert!(state.objects.get(state.players[1].battlefield[0]).tapped);
+}
+
+#[test]
+fn ashiok_stops_wishclaw_search_but_the_artifact_still_changes_hands() {
+    let mut state = plains();
+    opposing_ashiok(&mut state);
+    let talisman = put(&mut state, P0, "Wishclaw Talisman", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    cast(&mut state, talisman);
+    settled(&mut state);
+    pool(&mut state, P0, &[], 1);
+    act(&mut state, Action::ActivateAbility(talisman, 0));
+    settled(&mut state);
+    assert!(state.players[0].hand.is_empty());
+    assert_eq!(state.players[0].library.len(), 20);
+    assert_eq!(state.objects.get(talisman).controller, P1);
+}
+
+#[test]
+fn ashiok_allows_doomsday_to_choose_from_the_graveyard_only() {
+    let mut state = plains();
+    opposing_ashiok(&mut state);
+    let card = put(&mut state, P0, "Lightning Bolt", Zone::Graveyard);
+    let doomsday = put(&mut state, P0, "Doomsday", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::B; 3], 0);
+    cast(&mut state, doomsday);
+    settled(&mut state);
+    assert_eq!(state.players[0].library, vec![card]);
+    assert_eq!(state.players[0].life, 10);
+    assert_eq!(state.exile.len(), 20);
+}
+
+#[test]
+fn ashiok_excludes_only_the_casters_own_library_from_surgical_extraction() {
+    for owner in [P0, P1] {
+        let mut state = game(&["Island", "Llanowar Elves", "Island"]);
+        opposing_ashiok(&mut state);
+        let target = put(&mut state, owner, "Llanowar Elves", Zone::Graveyard);
+        let in_hand = put(&mut state, owner, "Llanowar Elves", Zone::Hand);
+        let in_library = state.players[owner.index()].library[1];
+        let spell = put(&mut state, P0, "Surgical Extraction", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::B], 0);
+        cast(&mut state, spell);
+        choose_target(&mut state, Target::Object(target));
+        let Some(Decision::ChooseEffectTargets { legal_targets, .. }) = settle(&mut state) else {
+            panic!("matching cards")
+        };
+        assert!(legal_targets.contains(&Target::Object(target)));
+        assert!(legal_targets.contains(&Target::Object(in_hand)));
+        assert_eq!(
+            legal_targets.contains(&Target::Object(in_library)),
+            owner != P0
+        );
+        let look = mtg_kernel::eternal_sideboard_s1a_v1::surgical_search_look_v1(&state, P0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(look.library_printings.is_empty(), owner == P0);
+        act(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(target)),
+        );
+        act(&mut state, Action::FinishEffectSelection);
+        settled(&mut state);
+        assert_eq!(zone(&state, target), Zone::Exile);
+        assert_eq!(zone(&state, in_library), Zone::Library);
+    }
+}

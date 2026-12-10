@@ -108,6 +108,25 @@
    "sideboard_only": true,
    "complexity": "moderate",
    "mechanics": ["exile", "choose_odd_or_even"]
+  },
+  {
+   "name": "Ashiok, Dream Render",
+   "engine_capability": "full",
+   "mana_cost": "{1}{U/B}{U/B}",
+   "mana_value": 3,
+   "colors": ["B", "U"],
+   "types": ["Planeswalker"],
+   "subtypes": ["Ashiok"],
+   "supertypes": ["Legendary"],
+   "power": null,
+   "toughness": null,
+   "starting_loyalty": 5,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": ["popular-g12"],
+   "sideboard_only": true,
+   "complexity": "complex",
+   "mechanics": ["planeswalker", "search_restriction", "mill", "exile_graveyard"]
   }
  ]
 }

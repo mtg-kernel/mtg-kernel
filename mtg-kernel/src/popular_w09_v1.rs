@@ -387,3 +387,105 @@ pub fn extinction_event() -> EffectOp {
         ],
     }
 }
+
+pub fn ashiok_minus_one() -> EffectOp {
+    EffectOp::Sequence(vec![
+        EffectOp::MillCards {
+            player: PlayerRef::Target(0),
+            count: 4,
+        },
+        EffectOp::ExilePlayersGraveyard {
+            player: PlayerRef::Opponent,
+        },
+    ])
+}
+
+/// Ordinary searches here ask a player to search their own library. For a
+/// multi-zone search performed by the spell's controller, pass the library
+/// owner instead. Both the searcher and library must belong to the controller.
+pub(crate) fn self_search_blocked(
+    state: &GameState,
+    controller: PlayerId,
+    player: PlayerId,
+) -> bool {
+    controller == player
+        && crate::eternal_legacy_e9a_v1::active_permanents(
+            state,
+            "Ashiok, Dream Render",
+            Some(controller.opponent()),
+        )
+        .next()
+        .is_some()
+}
+
+/// A mandatory "then shuffle" survives an impossible search. A shuffle by
+/// itself never notifies "whenever a player searches" triggers.
+pub(crate) fn shuffle_if_blocked(
+    state: &mut GameState,
+    controller: PlayerId,
+) -> Result<bool, String> {
+    if !self_search_blocked(state, controller, controller) {
+        return Ok(false);
+    }
+    state
+        .shuffle_library(controller)
+        .map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+/// Recognize typed search instructions, without treating a look, reveal,
+/// shuffle, graveyard search or search by another player as a self-search.
+fn searcher(state: &GameState, ctx: &ExecCtx, instruction: &EffectOp) -> Option<PlayerId> {
+    use crate::eternal_e5a_v1::E5aOpV1;
+    use crate::eternal_legacy_e7a_v1::E7aOpV1;
+    use crate::eternal_legacy_e8a_v1::E8aOpV1;
+    use crate::eternal_premodern_p1a_v1::P1aOpV1;
+    use crate::eternal_premodern_p1b_v1::P1bOpV1;
+    match instruction {
+        EffectOp::SearchLibraryToHand { player, .. }
+        | EffectOp::SearchLibraryToHandUpTo { player, .. }
+        | EffectOp::SearchLibraryCardsToDestination { player, .. }
+        | EffectOp::SearchLibraryToBattlefieldTapped { player, .. } => {
+            Some(ctx.resolve_player(*player, state))
+        }
+        EffectOp::StandardV1(StandardOpV1::SearchArtifactWithManaValueOneMoreThanSacrificed) => {
+            Some(ctx.controller)
+        }
+        EffectOp::StandardV1(StandardOpV1::EternalV1(leaf)) => match leaf {
+            EternalOpV1::E7aV1(E7aOpV1::GhostQuarterSearchV1 { player })
+            | EternalOpV1::E8aV1(E8aOpV1::BasicLandSearchTappedV1 { player }) => Some(*player),
+            EternalOpV1::E7aV1(E7aOpV1::EngineerSearchV1)
+            | EternalOpV1::E8aV1(E8aOpV1::RecruiterSearchV1 | E8aOpV1::StoneforgeSearchV1)
+            | EternalOpV1::P1aV1(P1aOpV1::MatronSearchV1)
+            | EternalOpV1::P1bV1(P1bOpV1::IntuitionV1 | P1bOpV1::SterlingGroveV1)
+            | EternalOpV1::E5aV1(
+                E5aOpV1::UginSearchV1 | E5aOpV1::BeseechV1 | E5aOpV1::VampiricV1,
+            ) => Some(ctx.controller),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Called before a search can expose any library cards. "May search" is
+/// represented as a search and a no-op in either order. A preceding optional
+/// payment, such as Academy Rector's exile, is a different choice and remains.
+pub(crate) fn skip_prohibited_search(
+    state: &mut GameState,
+    ctx: &ExecCtx,
+    instruction: &EffectOp,
+) -> Result<bool, String> {
+    if let EffectOp::Choice { options, .. } = instruction {
+        let search = match options.as_slice() {
+            [EffectOp::Sequence(empty), other] if empty.is_empty() => other,
+            [other, EffectOp::Sequence(empty)] if empty.is_empty() => other,
+            _ => return Ok(false),
+        };
+        return Ok(searcher(state, ctx, search)
+            .is_some_and(|player| self_search_blocked(state, ctx.controller, player)));
+    }
+    if searcher(state, ctx, instruction) == Some(ctx.controller) {
+        return shuffle_if_blocked(state, ctx.controller);
+    }
+    Ok(false)
+}
