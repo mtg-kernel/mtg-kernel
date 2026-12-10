@@ -7,7 +7,8 @@ use super::pr4_tests::{
 };
 use super::*;
 use mtg_kernel::cube_training_driver_v1::{
-    PilotPin, PilotRole, PilotSchedule, PilotSelection, RunConfig,
+    Continuation, PickBoundary, PilotPin, PilotRole, PilotSchedule, PilotSelection, PilotSwitch,
+    RunConfig,
 };
 
 /// The gate's checkpoint pin: P1's fixture pin with another checkpoint.
@@ -287,4 +288,85 @@ fn pr5_b1_and_k1_reads_never_play_the_gate() {
     fs::write(&args.inputs, spec.to_string()).unwrap();
     let error = m5_launch_unchecked(&args).unwrap_err().to_string();
     assert!(error.contains("P1's pin and config"), "{error}");
+}
+
+#[test]
+fn pr5_only_k2_continues_its_own_k1_and_binds_the_gate() {
+    // Rulings Q4 at the driver's M5 validation (`validate_m5`, which every
+    // run.json derivation runs): no M5 run switches pilots inside itself; only
+    // K2 binds the gate's config digest; only K2 carries `continues`, naming its
+    // own lineage's K1, and it carries no builder boundary.
+    let root = Scratch::new();
+    let (_, mut spec) = m5_fixture(&root.0);
+    with_gate(&root.0, &mut spec, true);
+    let mut ids = basic_land_ids().unwrap().to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let n = ids.len();
+    let rows =
+        ModelCardRowsV1::with_registry_basics_v1(ids, 1, vec![0.; n], 1, vec![0.; n]).unwrap();
+    let derives =
+        |config: &RunConfig| TrainingDriver::planned_run_json(config, &rows, 0).map(|_| ());
+    let continues = |run: &str| {
+        Some(Continuation {
+            run: run.to_owned(),
+            final_state_sha256: "ab".repeat(32),
+        })
+    };
+
+    let k2 = plan_of(&root.0, &spec, "k2").unwrap();
+    derives(&k2).unwrap();
+    let mut own = k2.clone();
+    own.continues = continues("k1");
+    derives(&own).unwrap();
+
+    let mut refused = Vec::new();
+    let mut other_lineage = k2.clone();
+    other_lineage.continues = continues("k1r2");
+    refused.push(("k2 continuing another lineage's K1", other_lineage));
+    let mut builder = k2.clone();
+    builder.continues = continues("b1");
+    refused.push(("k2 continuing a builder", builder));
+    let mut short_digest = k2.clone();
+    short_digest.continues = Some(Continuation {
+        run: "k1".to_owned(),
+        final_state_sha256: "ab".to_owned(),
+    });
+    refused.push(("k2 continuing an invalid state digest", short_digest));
+    let mut boundary = own.clone();
+    boundary.boundary = Some(PickBoundary {
+        builder_run: "b1".to_owned(),
+        builder_final_state_sha256: "cd".repeat(32),
+    });
+    refused.push(("k2 with a builder boundary", boundary));
+    let mut switch = k2.clone();
+    switch.pilot.switch = Some(PilotSwitch {
+        update: 0,
+        gate: Some(gate_pin()),
+    });
+    refused.push(("k2 with a pilot switch", switch));
+    let mut no_gate = k2.clone();
+    no_gate.m5.as_mut().unwrap().gate_config_sha256 = None;
+    refused.push(("k2 without the gate's config digest", no_gate));
+
+    for run in ["b1", "k1"] {
+        let plan = plan_of(&root.0, &spec, run).unwrap();
+        derives(&plan).unwrap();
+        let mut gate = plan.clone();
+        gate.m5.as_mut().unwrap().gate_config_sha256 = Some("ef".repeat(32));
+        refused.push(("a P1 run binding the gate's config digest", gate));
+        let mut continuing = plan.clone();
+        continuing.continues = continues("k1");
+        refused.push(("a P1 run carrying continues", continuing));
+        let mut switch = plan.clone();
+        switch.pilot.switch = Some(PilotSwitch {
+            update: 0,
+            gate: Some(gate_pin()),
+        });
+        refused.push(("a P1 run with a pilot switch", switch));
+    }
+    for (what, config) in refused {
+        let error = derives(&config).unwrap_err().to_string();
+        assert!(error.contains("one checkpoint pilot"), "{what}: {error}");
+    }
 }

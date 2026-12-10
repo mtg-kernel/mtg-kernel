@@ -463,9 +463,12 @@ pub(super) fn scan_source(text: &str) -> FileScan {
                 .collect();
             if test_only_attribute(&attribute) {
                 if depth == 0 {
+                    // PR5: the file is test code. Its module declarations are
+                    // still read, so what it declares is reached as test code
+                    // too; its hits are dropped at the end.
                     scan.test_file = true;
-                    scan.hits.clear();
-                    return scan;
+                    k = end;
+                    continue;
                 }
                 let mut j = end;
                 let mut open = 0usize;
@@ -662,6 +665,14 @@ pub(super) fn scan_source(text: &str) -> FileScan {
             _ => {}
         }
         k += 1;
+    }
+    if scan.test_file {
+        // A `#![cfg(test)]` file reads nothing in production, and everything
+        // it declares is test code.
+        scan.hits.clear();
+        for decl in &mut scan.modules {
+            decl.test_only = true;
+        }
     }
     scan
 }
@@ -1202,7 +1213,9 @@ fn after_inner() { fs::read_to_string(p); }
             },
         ]
     );
-    assert!(scan_source("#![cfg(test)]\nfn f() { fs::read(p); }\n").test_file);
+    let test_file = scan_source("#![cfg(test)]\nfn f() { fs::read(p); }\n");
+    assert!(test_file.test_file);
+    assert!(test_file.hits.is_empty());
 }
 
 /// PR5 (PR4 round B5 advisory): a file that starts with `#![cfg(test)]` is
@@ -1224,6 +1237,7 @@ fn pr5_a_cfg_test_file_declared_in_production_is_test_code() {
     );
     write("src/cube_b/sub.rs", "fn s() {}\n");
     write("src/cube_c.rs", "fn live() { fs::read(q); }\n");
+    fs::create_dir_all(root.join("examples")).unwrap();
     let files = area_files(root);
     let test_only: BTreeSet<String> = test_only_files(root, &files)
         .iter()
@@ -1232,6 +1246,18 @@ fn pr5_a_cfg_test_file_declared_in_production_is_test_code() {
     assert_eq!(
         test_only,
         BTreeSet::from(["src/cube_b.rs", "src/cube_b/sub.rs"].map(str::to_owned))
+    );
+    // The test file's hits are dropped, and its declarations are read as test
+    // code.
+    let scan = scan_source(&fs::read_to_string(root.join("src/cube_b.rs")).unwrap());
+    assert!(scan.test_file && scan.hits.is_empty());
+    assert_eq!(
+        scan.modules,
+        vec![ModDecl {
+            name: "sub".to_owned(),
+            path: None,
+            test_only: true
+        }]
     );
 }
 

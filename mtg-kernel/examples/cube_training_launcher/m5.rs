@@ -1817,6 +1817,24 @@ pub(super) fn launch(
                     .map_err(Into::into)
                     .and_then(|bytes| strict_json(&bytes))
                     .map_err(|error| external("the M5 inputs file", error))?;
+                // PR5 (rulings Q3): K2 without Gate 5 pauses at entry before
+                // any write, the lineage lock included. When the pinned
+                // manifest has no gate entry, K2 is admitted read-only here and
+                // `k2_entry` refuses it (K1 not complete, or paused) before the
+                // lock below is taken. A gate entry, valid or not, goes on to
+                // the lock and admission, which checks its signature.
+                if let Some((M5Phase::K2, lineage)) = m5_run_phase(&args.run) {
+                    let gated = pinned_manifest(&inputs).ok().map(|(_, entries)| {
+                        entries
+                            .iter()
+                            .any(|e| e["kind"] == "m5_pilot" && e["role"] == "gate")
+                    });
+                    if gated == Some(false) {
+                        let admitted = admit(&inputs)
+                            .map_err(|error| external("the M5 admitted inputs", error))?;
+                        k2_entry(args, &inputs, &admitted, lineage)?;
+                    }
+                }
                 // Round 23 (audit #6): the requested lineage's binding is checked
                 // under its lock before admission's host-dependent scans, so
                 // another host is refused as a host change naming the bound host.
@@ -2161,7 +2179,8 @@ impl std::error::Error for K2Paused {}
 /// Gate 5's signed gate entry K2 proceeds to its plan. Without it, a K2 whose
 /// lineage's K1 is not complete is refused as such first; on a host that may
 /// run it, K2 pauses ([`K2Paused`]); a host binding that is another's or unknown
-/// keeps its own refusal.
+/// keeps its own refusal. `launch` calls it before taking the lineage lock;
+/// `plan` calls it again, where only a K2 with a gate entry still arrives.
 fn k2_entry(args: &Args, inputs: &M5Inputs, admitted: &Admitted, lineage: u64) -> ResultBox<()> {
     if unique(&admitted.entries, "m5_pilot", |e| e["role"] == "gate")?.is_some() {
         return Ok(());
