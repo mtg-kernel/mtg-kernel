@@ -31,6 +31,8 @@ SUMMED = ("total_games", "sampled_games", "sampled_attempts", "sampled_decisions
           "offered_decisions_null", "offered_actions_null", "chosen_null")
 BY_CARD = ("offered_decisions_by_card", "offered_actions_by_card", "chosen_by_card")
 TRAINING_NAMESPACE = "m5-train"
+# D11.7 item 3: the M5 sample denominator, 1/16 of logical games (the Rust M5_PILOT_SAMPLE_DENOM).
+M5_SAMPLE_DENOM = 16
 TRAINING_SEGMENTS = {"b": "builder_only", "k1": "pick_phase", "k2": "pick_phase"}
 COMMIT_KEYS = {"batch_index", "files"}
 UPDATE_DIR_RE = re.compile(r"update-([0-9]{4,})")
@@ -47,12 +49,27 @@ def _add(a: int, b: int, what: str) -> int:
     return total
 
 
+def check_conserved(side: dict[str, Any], what: str) -> None:
+    """PR5 round 2 (finding 7): one sidecar on its own, before it enters any sum, so defects that cancel in a
+    total are still refused: D11.7's denominator 16, its chosen decisions (by card and null) summing to its
+    sampled decisions (the Rust validate_read_pod_pair_bytes identity), no more refused than sampled decisions,
+    no more sampled than total games, and at least one sampled attempt per sampled game."""
+    chosen = sum(side["chosen_by_card"].values()) + side["chosen_null"]
+    if side["sample_denom"] != M5_SAMPLE_DENOM:
+        raise RollupError(f"{what}: its sample denominator is {side['sample_denom']}, not D11.7's 16")
+    if (chosen != side["sampled_decisions"] or side["sampled_refused_decisions"] > side["sampled_decisions"]
+            or side["sampled_games"] > side["total_games"] or side["sampled_attempts"] < side["sampled_games"]):
+        raise RollupError(f"{what}: its counts are not conserved")
+
+
 def rollup(sidecars: Iterable[tuple[str, dict[str, Any]]], scope: dict[str, Any]) -> dict[str, Any]:
-    """The sum of typed sidecars (dss.check_pilot_path_sidecar), labelled by `scope`. All share one pilot and
-    one sample denominator; an empty input is refused, since a rollup with no source reports nothing."""
+    """The sum of typed sidecars (dss.check_pilot_path_sidecar), labelled by `scope`. Each is checked on its own
+    first (`check_conserved`); all share one pilot and the sample denominator 16; an empty input is refused,
+    since a rollup with no source reports nothing."""
     out: dict[str, Any] | None = None
     sources = 0
     for what, side in sidecars:
+        check_conserved(side, what)
         if out is None:
             out = {"schema": ROLLUP_SCHEMA, "scope": scope, "pilot": side["pilot"],
                    "sample_denom": side["sample_denom"], "sources": 0,
@@ -117,6 +134,15 @@ def _phase(run: str) -> str:
     raise RollupError(f"{run!r} is not an M5 training run id")
 
 
+def lineage_of(run: str) -> int:
+    """The restart lineage of a training run id (D11.5 item 1): b<n>, k1r<n> and k2r<n> are lineage n; k1 and k2
+    are lineage 1."""
+    m = re.fullmatch(r"b([1-9][0-9]*)|k[12]r([2-9]|[1-9][0-9]+)|(k[12])", run)
+    if m is None:
+        raise RollupError(f"{run!r} is not an M5 training run id")
+    return int(m.group(1) or m.group(2) or 1)
+
+
 def committed_sidecars(run_dir: Path, run: str) -> list[tuple[str, dict[str, Any]]]:
     """The pilot-path sidecars of a training run's committed updates, in update order. Each update folder's
     commit.json is read strictly and must list pilot_path.json with that file's digest; the sidecar names this
@@ -169,6 +195,11 @@ def training_run_rollup(run_dir: Path, run: str) -> dict[str, Any]:
 def pilot_segment_rollups(runs: dict[str, Path]) -> dict[str, dict[str, Any]]:
     """D11.7 item 3's pilot segments of one lineage's training runs ({run id: run folder}): `p1` sums B1's and
     K1's committed updates, `gate` K2's. A segment with no committed update is absent."""
+    # PR5 round 2 (finding 7): one report covers one restart lineage, never a same-build restart pooled with the
+    # lineage it replaced, even when both play the same P1 pin.
+    lineages = sorted({lineage_of(run) for run in runs})
+    if len(lineages) != 1:
+        raise RollupError(f"pilot segments cover one restart lineage; runs {sorted(runs)} span lineages {lineages}")
     groups: dict[str, list[tuple[str, dict[str, Any]]]] = {"p1": [], "gate": []}
     names: dict[str, list[str]] = {"p1": [], "gate": []}
     for run in sorted(runs):
@@ -184,6 +215,9 @@ def dose_segment_rollups(set_rollups: dict[str, dict[str, Any]], marks: dict[str
                          ) -> dict[str, dict[str, Any]]:
     """dose-m5 by pilot segment: each set's rollup ({set: rollup}) joins `p1` for a B1 or K1 mark and `gate`
     for a K2 mark ({set: its mark from the lineage's pinned Q8 map})."""
+    runs = sorted({set_rollups[name]["scope"]["run"] for name in set_rollups})
+    if len(runs) > 1:
+        raise RollupError(f"dose pilot segments cover one lineage's run; the sets span runs {runs}")
     groups: dict[str, list[tuple[str, dict[str, Any]]]] = {"p1": [], "gate": []}
     for name in sorted(set_rollups):
         role = "gate" if marks[name]["phase"] == "k2" else "p1"

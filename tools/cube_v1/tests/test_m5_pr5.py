@@ -223,14 +223,15 @@ class RollupTest(unittest.TestCase):
     def test_refusals(self):
         with self.assertRaisesRegex(pilot_path.RollupError, "pilot"):
             pilot_path.rollup([("a", sidecar()), ("b", sidecar(pilot=GATE_INFO))], {"kind": "test"})
-        with self.assertRaisesRegex(pilot_path.RollupError, "pilot"):
+        # PR5 round 2 (finding 7): each sidecar's own denominator is D11.7's 16.
+        with self.assertRaisesRegex(pilot_path.RollupError, "denominator is 8"):
             pilot_path.rollup([("a", sidecar()), ("b", sidecar(sample_denom=8))], {"kind": "test"})
         with self.assertRaisesRegex(pilot_path.RollupError, "at least one"):
             pilot_path.rollup([], {"kind": "test"})
         big = (1 << 64) - 1
         with self.assertRaisesRegex(pilot_path.RollupError, "overflows u64"):
             pilot_path.rollup([("a", sidecar(total_games=big)), ("b", sidecar())], {"kind": "test"})
-        with self.assertRaisesRegex(pilot_path.RollupError, "chosen decisions"):
+        with self.assertRaisesRegex(pilot_path.RollupError, "not conserved"):
             pilot_path.rollup([("a", sidecar(sampled_decisions=4))], {"kind": "test"})
 
 
@@ -343,8 +344,8 @@ class TrainingRollupTest(unittest.TestCase):
             pilot_path.training_run_rollup(self.root / "b5" / "missing", "b6")
 
     def test_dose_segments_follow_the_mark_phase(self):
-        rollups = {"dose-0": pilot_path.rollup([("a", sidecar())], {"kind": "read_set"}),
-                   "dose-11": pilot_path.rollup([("b", sidecar(pilot=GATE_INFO))], {"kind": "read_set"})}
+        rollups = {"dose-0": pilot_path.rollup([("a", sidecar())], {"kind": "read_set", "run": "v1"}),
+                   "dose-11": pilot_path.rollup([("b", sidecar(pilot=GATE_INFO))], {"kind": "read_set", "run": "v1"})}
         out = pilot_path.dose_segment_rollups(rollups, {"dose-0": {"phase": "b1"}, "dose-11": {"phase": "k2"}})
         self.assertEqual((out["p1"]["scope"]["sets"], out["gate"]["scope"]["sets"]), (["dose-0"], ["dose-11"]))
         self.assertEqual(out["gate"]["pilot"], GATE_INFO)

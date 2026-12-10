@@ -212,7 +212,10 @@ fn pr5_k2_carries_k1s_final_state_unchanged_and_plays_the_gate() {
     let mut driver = TrainingDriver::start_continuation(&previous, k2(&scratch)).unwrap();
     // The read-only predecessor is untouched.
     drop(previous);
-    assert_eq!(tree(&scratch.0.join("k1")), k1_before);
+    assert!(
+        tree(&scratch.0.join("k1")) == k1_before,
+        "the tree is unchanged"
+    );
     // Every planned file is published byte for byte.
     for (path, bytes) in &planned {
         assert_eq!(
@@ -320,7 +323,7 @@ fn pr5_k2_refuses_a_predecessor_whose_final_checkpoint_differs() {
             error,
             TrainingDriverError::Damaged(_) | TrainingDriverError::Invalid(_)
         ),
-        "{error}"
+        "the refusal is typed damage or invalid"
     );
     assert!(!scratch.0.join("k2").exists());
 }
@@ -434,9 +437,9 @@ fn pr5_r2_a_proof_backed_k2_reopen_checks_its_k1_first() {
         .unwrap();
     assert!(
         error.to_string().contains("inherited league snapshot"),
-        "{error}"
+        "the refusal names the inherited league snapshot"
     );
-    assert_eq!(tree(&root), before);
+    assert!(tree(&root) == before, "the tree is unchanged");
     assert!(root.join("pending/update-0001/partial").exists());
     fs::write(&inherited, &intact).unwrap();
     let mut driver = TrainingDriver::open_continuation(&previous, resumed).unwrap();

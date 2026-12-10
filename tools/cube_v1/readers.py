@@ -387,6 +387,20 @@ def load_declaration(path: str | Path) -> tuple[dict[str, Any], str]:
 
 SIZING_VOID_INCOMPLETE = "void probe (incomplete plan or technical stop): no count"
 SIZING_VOID_FEW_UNITS = "fewer than two defined units: no count"
+SIZING_VOID_BY_DROP = "the drop statistic supplies no count, so no completion does: "
+# A6.18: the first look's one-sided level 0.025 (z = 1.96), the alpha part of z_sum = 1.96 + 0.84.
+A6_FIRST_LOOK_Z = Fraction(49, 25)
+POWER_BASIS = ("approximate first-look power at the selected count, by the normal approximation A6.18 designs "
+               "to: Phi(Delta * sqrt(n) / s - 1.96); for display only, never an input to the count")
+
+
+def approximate_power(variance: Fraction, n: int, sizing: dict[str, Any]) -> float:
+    """A6.18's disclosure: the approximate first-look power at the selected count n for a positive finite
+    spread (s^2 = `variance`), Phi(Delta sqrt(n) / s - z), z = 1.96, rounded to 4 places for display. It is
+    computed after the exact count and never feeds it."""
+    from statistics import NormalDist
+    z = float(sizing["delta"]) * math.sqrt(n) / math.sqrt(float(variance)) - float(A6_FIRST_LOOK_Z)
+    return round(NormalDist().cdf(z), 4)
 
 
 def size_from_probe(values: list[Fraction | None], sizing: dict[str, Any], *, completed: bool) -> dict[str, Any]:
@@ -428,6 +442,27 @@ def size_from_probe(values: list[Fraction | None], sizing: dict[str, Any], *, co
     out["n"] = clamped
     if clamped != n:
         out["flag"] = "floor binds" if clamped > n else "cap binds"
+    return out
+
+
+def disclose_power(out: dict[str, Any], values: list[Fraction | None], sizing: dict[str, Any]) -> dict[str, Any]:
+    """PR5 round 2 (finding 6; A6.18): beside a count with a positive finite spread, the approximate power at
+    the selected count and which bound (floor or cap) it binds at, if any. Separate from the exact count."""
+    if out.get("n") is None or out.get("s_squared") is None:
+        return out
+    defined = [v for v in values if v is not None]
+    m = len(defined)
+    mean = sum(defined, Fraction(0)) / m
+    variance = sum(((v - mean) ** 2 for v in defined), Fraction(0)) / (m - 1)
+    if variance <= 0:
+        return out
+    bound = None
+    if out["n"] == sizing["cap"] and out["flag"] in ("cap binds", "some units undefined: the cap"):
+        bound = "cap"
+    elif out["flag"] == "floor binds":
+        bound = "floor"
+    out["disclosure"] = {"approximate_power": approximate_power(variance, out["n"], sizing),
+                         "bound": bound, "basis": POWER_BASIS}
     return out
 
 
@@ -1251,6 +1286,11 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
     sec_name = "c" if read == "b_prime" else read
     section = declaration["reads"][sec_name]
     namespace = section["namespace"]
+    # PR5 round 2 (finding 6): a live probe sizes only with its gate's screened constants, never with a gate
+    # section marked `test`, whose constants no signed rule checked.
+    if read in SIZED_GATE and namespace != TEST and declaration["reads"][SIZED_GATE[read]]["namespace"] == TEST:
+        raise ReadError(f"live probe {read} sizes with its gate section {SIZED_GATE[read]}, which is a test "
+                        "section with unscreened constants")
     a6_info = _require_signed(declaration, sec_name, namespace, a6_file)
     a6_pilot, a6_picker, a6_builders = _a6_expected_policies(sec_name, family, namespace, a6_info)
     if a6_pilot is not None:
@@ -1517,14 +1557,22 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
         # (a void set returned above). Halted games in a completed probe are dropped and ledgered.
         planned = sum(len(p["games"]) for p in plans.values())
         completed = planned > 0 and report["games"]["played"] == planned
-        report["sizing"] = {sc: size_from_probe([stats[primary](u, sc) for u in unit_list], gate["sizing"],
-                                                completed=completed)
+        unit_values = {sc: [stats[primary](u, sc) for u in unit_list] for sc in SCORINGS}
+        report["sizing"] = {sc: size_from_probe(unit_values[sc], gate["sizing"], completed=completed)
                             for sc in SCORINGS}
         # Rulings Q10-a: an invalid probe (every unit identical by construction in a required contrast, judged on
         # the records' own chairs and deck bytes) supplies no count, whatever its spread.
         if read_plans.invalid_probe(family, [records[i] for i in sorted(records)]):
             for sc in SCORINGS:
                 report["sizing"][sc].update(n=None, n_raw=None, flag=read_plans.INVALID_PROBE_REASON)
+        # Round 2 (finding 6; the signed December 10 erratum): eligibility is the drop statistic's, so a drop
+        # that supplies no count leaves none in either completion; their spreads and unit totals stay.
+        drop = report["sizing"]["drop"]
+        if drop["n"] is None:
+            for sc in SCORINGS[1:]:
+                report["sizing"][sc].update(n=None, n_raw=None, flag=SIZING_VOID_BY_DROP + str(drop["flag"]))
+        for sc in SCORINGS:
+            disclose_power(report["sizing"][sc], unit_values[sc], gate["sizing"])
         report["count"] = report["sizing"]["drop"]
         if read == "size_c":
             report["diagnostics"] = _c_diagnostics(unit_list)

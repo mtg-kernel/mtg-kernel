@@ -1,0 +1,372 @@
+{
+  "schema": "mtg-kernel-m5-plan-identity-cases/v1",
+  "about": "PR5 round 2 (finding 5): dose plan identities against the admitted pin and Q8 mark, read by reads.rs plan_identity_ok and read_sets.m5_plan_identity_ok.",
+  "cases": [
+    {
+      "id": "I01",
+      "pin": {
+        "checkpoint_sha256": "2121212121212121212121212121212121212121212121212121212121212121",
+        "after_state_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "card_database_sha256": "2323232323232323232323232323232323232323232323232323232323232323",
+        "table_sha256": "2424242424242424242424242424242424242424242424242424242424242424",
+        "training_math": "m3",
+        "source_binary_sha256": "2525252525252525252525252525252525252525252525252525252525252525",
+        "decoding": "sample-temp1-wide-v1"
+      },
+      "mark": {
+        "ordinal": 0,
+        "phase": "b1",
+        "update": 16,
+        "label": "b1-16"
+      },
+      "plan": {
+        "pilot": {
+          "kind": "checkpoint",
+          "pin": "2121212121212121212121212121212121212121212121212121212121212121",
+          "decoding": "sample-temp1-wide-v1"
+        },
+        "mark": {
+          "kind": "dose",
+          "label": "b1-16",
+          "ordinal": 0
+        }
+      },
+      "expect": "ok",
+      "about": "a B1 mark's plan plays P1 under its mark"
+    },
+    {
+      "id": "I02",
+      "pin": {
+        "checkpoint_sha256": "5151515151515151515151515151515151515151515151515151515151515151",
+        "after_state_sha256": "5252525252525252525252525252525252525252525252525252525252525252",
+        "card_database_sha256": "2323232323232323232323232323232323232323232323232323232323232323",
+        "table_sha256": "2424242424242424242424242424242424242424242424242424242424242424",
+        "training_math": "m3",
+        "source_binary_sha256": "2525252525252525252525252525252525252525252525252525252525252525",
+        "decoding": "sample-temp1-wide-v1"
+      },
+      "mark": {
+        "ordinal": 8,
+        "phase": "k2",
+        "update": 64,
+        "label": "k2-64"
+      },
+      "plan": {
+        "pilot": {
+          "kind": "checkpoint",
+          "pin": "2121212121212121212121212121212121212121212121212121212121212121",
+          "decoding": "sample-temp1-wide-v1"
+        },
+        "mark": {
+          "kind": "dose",
+          "label": "k2-64",
+          "ordinal": 8
+        }
+      },
+      "expect": "refused",
+      "about": "a gate-bound K2 set whose plans name P1"
+    },
+    {
+      "id": "I03",
+      "pin": {
+        "checkpoint_sha256": "5151515151515151515151515151515151515151515151515151515151515151",
+        "after_state_sha256": "5252525252525252525252525252525252525252525252525252525252525252",
+        "card_database_sha256": "2323232323232323232323232323232323232323232323232323232323232323",
+        "table_sha256": "2424242424242424242424242424242424242424242424242424242424242424",
+        "training_math": "m3",
+        "source_binary_sha256": "2525252525252525252525252525252525252525252525252525252525252525",
+        "decoding": "sample-temp1-wide-v1"
+      },
+      "mark": {
+        "ordinal": 8,
+        "phase": "k2",
+        "update": 64,
+        "label": "k2-64"
+      },
+      "plan": {
+        "pilot": {
+          "kind": "checkpoint",
+          "pin": "5151515151515151515151515151515151515151515151515151515151515151",
+          "decoding": "sample-temp1-wide-v1"
+        },
+        "mark": {
+          "kind": "dose",
+          "label": "k2-64",
+          "ordinal": 8
+        }
+      },
+      "expect": "ok",
+      "about": "a K2 mark's plan plays the gate"
+    },
+    {
+      "id": "I04",
+      "pin": {
+        "checkpoint_sha256": "2121212121212121212121212121212121212121212121212121212121212121",
+        "after_state_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "card_database_sha256": "2323232323232323232323232323232323232323232323232323232323232323",
+        "table_sha256": "2424242424242424242424242424242424242424242424242424242424242424",
+        "training_math": "m3",
+        "source_binary_sha256": "2525252525252525252525252525252525252525252525252525252525252525",
+        "decoding": "sample-temp1-wide-v1"
+      },
+      "mark": {
+        "ordinal": 0,
+        "phase": "b1",
+        "update": 16,
+        "label": "b1-16"
+      },
+      "plan": {
+        "pilot": {
+          "kind": "checkpoint",
+          "pin": "2121212121212121212121212121212121212121212121212121212121212121",
+          "decoding": "sample-temp1-v1"
+        },
+        "mark": {
+          "kind": "dose",
+          "label": "b1-16",
+          "ordinal": 0
+        }
+      },
+      "expect": "refused",
+      "about": "another decoding"
+    },
+    {
+      "id": "I05",
+      "pin": {
+        "checkpoint_sha256": "2121212121212121212121212121212121212121212121212121212121212121",
+        "after_state_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "card_database_sha256": "2323232323232323232323232323232323232323232323232323232323232323",
+        "table_sha256": "2424242424242424242424242424242424242424242424242424242424242424",
+        "training_math": "m3",
+        "source_binary_sha256": "2525252525252525252525252525252525252525252525252525252525252525",
+        "decoding": "sample-temp1-wide-v1"
+      },
+      "mark": {
+        "ordinal": 0,
+        "phase": "b1",
+        "update": 16,
+        "label": "b1-16"
+      },
+      "plan": {
+        "pilot": {
+          "kind": "checkpoint",
+          "pin": "2121212121212121212121212121212121212121212121212121212121212121",
+          "decoding": "sample-temp1-wide-v1"
+        },
+        "mark": {
+          "kind": "dose",
+          "label": "b1-32",
+          "ordinal": 0
+        }
+      },
+      "expect": "refused",
+      "about": "another mark label"
+    },
+    {
+      "id": "I06",
+      "pin": {
+        "checkpoint_sha256": "2121212121212121212121212121212121212121212121212121212121212121",
+        "after_state_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "card_database_sha256": "2323232323232323232323232323232323232323232323232323232323232323",
+        "table_sha256": "2424242424242424242424242424242424242424242424242424242424242424",
+        "training_math": "m3",
+        "source_binary_sha256": "2525252525252525252525252525252525252525252525252525252525252525",
+        "decoding": "sample-temp1-wide-v1"
+      },
+      "mark": {
+        "ordinal": 0,
+        "phase": "b1",
+        "update": 16,
+        "label": "b1-16"
+      },
+      "plan": {
+        "pilot": {
+          "kind": "checkpoint",
+          "pin": "2121212121212121212121212121212121212121212121212121212121212121",
+          "decoding": "sample-temp1-wide-v1"
+        },
+        "mark": {
+          "kind": "dose",
+          "label": "b1-16",
+          "ordinal": 1
+        }
+      },
+      "expect": "refused",
+      "about": "another mark ordinal"
+    },
+    {
+      "id": "I07",
+      "pin": {
+        "checkpoint_sha256": "2121212121212121212121212121212121212121212121212121212121212121",
+        "after_state_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "card_database_sha256": "2323232323232323232323232323232323232323232323232323232323232323",
+        "table_sha256": "2424242424242424242424242424242424242424242424242424242424242424",
+        "training_math": "m3",
+        "source_binary_sha256": "2525252525252525252525252525252525252525252525252525252525252525",
+        "decoding": "sample-temp1-wide-v1"
+      },
+      "mark": {
+        "ordinal": 0,
+        "phase": "b1",
+        "update": 16,
+        "label": "b1-16"
+      },
+      "plan": {
+        "pilot": {
+          "kind": "checkpoint",
+          "pin": "2121212121212121212121212121212121212121212121212121212121212121",
+          "decoding": "sample-temp1-wide-v1"
+        },
+        "mark": {
+          "kind": "pilot",
+          "label": "b1-16",
+          "ordinal": 0
+        }
+      },
+      "expect": "refused",
+      "about": "a pilot mark in a dose set"
+    },
+    {
+      "id": "I08",
+      "pin": {
+        "checkpoint_sha256": "2121212121212121212121212121212121212121212121212121212121212121",
+        "after_state_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "card_database_sha256": "2323232323232323232323232323232323232323232323232323232323232323",
+        "table_sha256": "2424242424242424242424242424242424242424242424242424242424242424",
+        "training_math": "m3",
+        "source_binary_sha256": "2525252525252525252525252525252525252525252525252525252525252525",
+        "decoding": "sample-temp1-wide-v1"
+      },
+      "mark": {
+        "ordinal": 0,
+        "phase": "b1",
+        "update": 16,
+        "label": "b1-16"
+      },
+      "plan": {
+        "pilot": {
+          "kind": "checkpoint",
+          "pin": "2121212121212121212121212121212121212121212121212121212121212121",
+          "decoding": "sample-temp1-wide-v1"
+        },
+        "mark": null
+      },
+      "expect": "refused",
+      "about": "no mark where the set reads one"
+    },
+    {
+      "id": "I09",
+      "pin": {
+        "checkpoint_sha256": "2121212121212121212121212121212121212121212121212121212121212121",
+        "after_state_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "card_database_sha256": "2323232323232323232323232323232323232323232323232323232323232323",
+        "table_sha256": "2424242424242424242424242424242424242424242424242424242424242424",
+        "training_math": "m3",
+        "source_binary_sha256": "2525252525252525252525252525252525252525252525252525252525252525",
+        "decoding": "sample-temp1-wide-v1"
+      },
+      "mark": null,
+      "plan": {
+        "pilot": {
+          "kind": "checkpoint",
+          "pin": "2121212121212121212121212121212121212121212121212121212121212121",
+          "decoding": "sample-temp1-wide-v1"
+        },
+        "mark": null
+      },
+      "expect": "ok",
+      "about": "a set without a mark (prep-panel) and its plan"
+    },
+    {
+      "id": "I10",
+      "pin": {
+        "checkpoint_sha256": "2121212121212121212121212121212121212121212121212121212121212121",
+        "after_state_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "card_database_sha256": "2323232323232323232323232323232323232323232323232323232323232323",
+        "table_sha256": "2424242424242424242424242424242424242424242424242424242424242424",
+        "training_math": "m3",
+        "source_binary_sha256": "2525252525252525252525252525252525252525252525252525252525252525",
+        "decoding": "sample-temp1-wide-v1"
+      },
+      "mark": null,
+      "plan": {
+        "pilot": {
+          "kind": "checkpoint",
+          "pin": "2121212121212121212121212121212121212121212121212121212121212121",
+          "decoding": "sample-temp1-wide-v1"
+        },
+        "mark": {
+          "kind": "dose",
+          "label": "b1-16",
+          "ordinal": 0
+        }
+      },
+      "expect": "refused",
+      "about": "a mark in a set without one"
+    },
+    {
+      "id": "I11",
+      "pin": {
+        "checkpoint_sha256": "2121212121212121212121212121212121212121212121212121212121212121",
+        "after_state_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "card_database_sha256": "2323232323232323232323232323232323232323232323232323232323232323",
+        "table_sha256": "2424242424242424242424242424242424242424242424242424242424242424",
+        "training_math": "m3",
+        "source_binary_sha256": "2525252525252525252525252525252525252525252525252525252525252525",
+        "decoding": "sample-temp1-wide-v1"
+      },
+      "mark": {
+        "ordinal": 0,
+        "phase": "b1",
+        "update": 16,
+        "label": "b1-16"
+      },
+      "plan": {
+        "pilot": {
+          "kind": "uniform",
+          "pin": null,
+          "decoding": "sample-temp1-wide-v1"
+        },
+        "mark": {
+          "kind": "dose",
+          "label": "b1-16",
+          "ordinal": 0
+        }
+      },
+      "expect": "refused",
+      "about": "the uniform pilot"
+    },
+    {
+      "id": "I12",
+      "pin": {
+        "checkpoint_sha256": "2121212121212121212121212121212121212121212121212121212121212121",
+        "after_state_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "card_database_sha256": "2323232323232323232323232323232323232323232323232323232323232323",
+        "table_sha256": "2424242424242424242424242424242424242424242424242424242424242424",
+        "training_math": "m3",
+        "source_binary_sha256": "2525252525252525252525252525252525252525252525252525252525252525",
+        "decoding": "sample-temp1-wide-v1"
+      },
+      "mark": {
+        "ordinal": 8,
+        "phase": "k2",
+        "update": 64,
+        "label": "k2-64"
+      },
+      "plan": {
+        "pilot": {
+          "kind": "checkpoint",
+          "pin": "2121212121212121212121212121212121212121212121212121212121212121",
+          "decoding": "sample-temp1-wide-v1"
+        },
+        "mark": {
+          "kind": "dose",
+          "label": "k2-64",
+          "ordinal": 8
+        }
+      },
+      "expect": "ok",
+      "about": "the identity check alone: the pin names the bound role's (the binding picks the role)"
+    }
+  ]
+}

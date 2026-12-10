@@ -1369,7 +1369,10 @@ fn m5_run_ids_reserve_k2_and_never_name_a_k1_restart() {
     let root = Scratch::new();
     let (_, spec) = m5_fixture(&root.0);
     let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k2"), &spec).unwrap_err();
-    assert!(error.to_string().contains("not a completed K1"), "{error}");
+    assert!(
+        error.to_string().contains("not a completed K1"),
+        "k2 is refused as no completed K1"
+    );
     assert!(!root.0.join("k2").exists());
 }
 

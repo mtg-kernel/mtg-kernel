@@ -43,9 +43,9 @@ use mtg_kernel::cube_read_plan_v1::{
     supervise_plan_set_execution_with_window, verified_m5_panel, write_pod_worker_failure,
     write_read_pod_outputs, CheckpointSeatFactory, CommandPodWorkerLauncher, DealSources, DeckRow,
     M5BindingContext, M5ExecutionState, M5ReadStatus, ManifestEntry, ManifestKind, MarkKind,
-    PanelDealer, PodProgressJournal, PodWorkerFailureKind, ReadPlanRunOptions, ReadPlanSetOptions,
-    ReadPlanV1, ReadPodOutputs, RuntimePins, RuntimeVerification, SetManifest, M5_READ_OPTIONS,
-    POD_WORKER_TYPED_FAILURE_EXIT,
+    PanelDealer, PlanMark, PodProgressJournal, PodWorkerFailureKind, ReadPlanRunOptions,
+    ReadPlanSetOptions, ReadPlanV1, ReadPodOutputs, RuntimePins, RuntimeVerification, SetManifest,
+    M5_READ_OPTIONS, POD_WORKER_TYPED_FAILURE_EXIT,
 };
 use mtg_kernel::cube_training_driver_v1::{
     m5_panel_digest, m5_run_id, CensusBaselinePin, CensusEvidence, DoseMark, M5Phase, M5Sizing,
@@ -442,12 +442,7 @@ pub(crate) fn read_context(
             let Some((mark, _, _, _)) = &dose else {
                 return Err("a dose plan set reads a mark".into());
             };
-            let mark_ok = plan.mark.as_ref().is_some_and(|plan_mark| {
-                plan_mark.kind == MarkKind::Dose
-                    && plan_mark.label == mark.label()
-                    && u64::from(plan_mark.ordinal) == mark.ordinal
-            });
-            if !mark_ok
+            if !plan_identity_ok(&plan.pilot, plan.mark.as_ref(), &pin, Some(mark))
                 || plan.pilot != pilot_info
                 || !plan
                     .decks
@@ -535,6 +530,35 @@ pub(crate) fn read_context(
         pin,
         config,
     })
+}
+
+/// PR5 round 2 (finding 5): a dose plan's identity against its admitted
+/// binding, for every plan whatever the others say: it plays the bound role's
+/// pilot (its checkpoint and decoding), and its mark is the set's Q8 mark
+/// (kind dose, label and ordinal); a set without a mark (prep-panel) has plans
+/// of no mark. `read_sets.py`'s `m5_plan_identity_ok` is its twin, and both
+/// give `m5_plan_identity_cases.json` the same verdicts.
+pub(crate) fn plan_identity_ok(
+    plan_pilot: &PilotInfo,
+    plan_mark: Option<&PlanMark>,
+    pin: &PilotPin,
+    mark: Option<&DoseMark>,
+) -> bool {
+    let pilot = PilotInfo {
+        kind: PilotKind::Checkpoint,
+        pin: Some(pin.checkpoint_sha256.clone()),
+        decoding: pin.decoding.clone(),
+    };
+    let mark_ok = match (mark, plan_mark) {
+        (Some(mark), Some(plan)) => {
+            plan.kind == MarkKind::Dose
+                && plan.label == mark.label()
+                && u64::from(plan.ordinal) == mark.ordinal
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    mark_ok && *plan_pilot == pilot
 }
 
 /// PR5: the pilot a dose-m5 set plays, by its mark (D11:95): K2's marks play

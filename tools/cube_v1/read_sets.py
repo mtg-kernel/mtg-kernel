@@ -1724,7 +1724,16 @@ def m5_manifest_entries(spec: M5ManifestSpec) -> list[dict[str, Any]]:
         raise SetError("M5-MANIFEST.md holds only canonical entries, with no prose")
     if not entries or entries[0]["kind"] != "d11_signed" or not _valid_lead_branch(entries[0]["lead_branch"]):
         raise SetError("M5-MANIFEST.md must begin with d11_signed and a valid lead_branch")
-    if not isinstance(source, bytes):
+    # PR5 round 2 (finding 4): a signed entry (Gate 5's gate entry, a restart, a signed sizing note) is admitted
+    # only with its note, which lies beside the manifest file; bytes alone cannot verify it, so they are refused,
+    # never read as signed (the Rust launcher always reads the notes beside its pinned manifest).
+    if isinstance(source, bytes):
+        signed = [e["seq"] for e in entries if any(k in e for k in ("note_path", "signature_line"))
+                  or (e["kind"] == "m5_pilot" and e["role"] in M5_SIGNED_PILOT_ROLES)]
+        if signed:
+            raise SetError(f"M5-MANIFEST.md entries {signed} are signed: their notes are verified only beside the "
+                           "manifest file, so pass its path, not its bytes")
+    else:
         for entry in entries:
             if "note_path" in entry:
                 if entry["note_path"] != f"entry-{entry['seq']}.note.md":
@@ -1811,6 +1820,37 @@ def _m5_set_mark(entries: list[dict[str, Any]], lineage: int, set_name: str) -> 
     if not digits.isdigit() or (digits != "0" and digits.startswith("0")) or int(digits) >= len(marks):
         raise SetError(f"{set_name} is not a dose-m5 set of lineage {lineage}")
     return marks[int(digits)]
+
+
+def m5_plan_identity_ok(pin: dict[str, Any], mark: dict[str, Any] | None, plan: Any) -> bool:
+    """PR5 round 2 (finding 5), the Rust reads.rs plan_identity_ok: a dose plan plays the bound role's pilot (its
+    checkpoint and decoding) and carries the set's Q8 mark (kind dose, label and ordinal), or no mark for a set
+    without one. The shared cases are m5_plan_identity_cases.json."""
+    if not isinstance(plan, dict):
+        return False
+    pilot = {"kind": "checkpoint", "pin": pin["checkpoint_sha256"], "decoding": pin["decoding"]}
+    got = plan.get("mark")
+    if mark is None:
+        mark_ok = got is None
+    else:
+        mark_ok = (isinstance(got, dict) and list(got) == ["kind", "label", "ordinal"] and got["kind"] == "dose"
+                   and got["label"] == mark["label"] and type(got["ordinal"]) is int
+                   and got["ordinal"] == mark["ordinal"])
+    return mark_ok and plan.get("pilot") == pilot
+
+
+def check_m5_plan_identities(spec: M5ManifestSpec | None, man: dict[str, Any], plans: Iterable[Any]) -> None:
+    """PR5 round 2 (finding 5): every plan of an M5 dose plan set, at publication and at reading, plays its
+    admitted binding's pilot and carries its Q8 mark, even when all the plans agree with each other."""
+    if man["kind"] != "plans" or man["namespace"] not in read_plans.M5_RESTART_NAMESPACES:
+        return
+    entry = verify_m5_read_binding(spec, man)
+    mark = _m5_set_mark(m5_manifest_entries(spec), read_plans.run_number(man["run"]), man["set"])
+    for plan in plans:
+        if not m5_plan_identity_ok(entry["pilot"], mark, plan):
+            index = plan.get("pod_index") if isinstance(plan, dict) else None
+            raise SetError(f"{man['namespace']}/{man['run']}/{man['set']}: plan {index} names another pilot or mark "
+                           "than its admitted binding and its Q8 mark")
 
 
 def verify_m5_read_binding(spec: M5ManifestSpec | None, man: dict[str, Any]) -> dict[str, Any]:
@@ -3075,6 +3115,10 @@ def open_plan_set(set_dir: Path, declaration_sha: str, *, pool: tuple[Any, str] 
     if man["namespace"] in read_plans.RESTART_NAMESPACES:
         verify_d8_v3_against_root(root, man, shakedown_manifest=shakedown_manifest)
     plans = load_entries(set_dir, man)
+    # PR5 round 2 (finding 5): each plan's pilot and mark, from the admitted binding.
+    if man["namespace"] in read_plans.M5_RESTART_NAMESPACES:
+        check_m5_plan_identities(shakedown_manifest if isinstance(shakedown_manifest, M5ManifestSpec) else None,
+                                 man, [plan for plan, _ in plans.values()])
     outputs: dict[str, tuple[dict[str, Any], str]] = {}
     requests_by_sha: dict[str, dict[str, Any]] = {}
     if read_plans.FAMILIES[family].get("prep"):

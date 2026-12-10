@@ -1142,19 +1142,30 @@ def invalid_probe(family: str, docs: list[dict[str, Any]]) -> bool:
     return False
 
 
+def check_publication(root: Path, manifest: dict[str, Any], files: dict[str, Any], *,
+                      shakedown_manifest: tuple[Any, ...] | None = None) -> None:
+    """Every check a set's publication makes before anything is written, shared by `write_set` and the
+    `manifest` command (PR5 round 2, finding 6): `files` maps each manifest file name to its document.
+    - PR5 (rulings Q10-a): an invalid D14 probe is refused at admission, so no game is spent on it.
+    - PR4 round A2 finding 5: a restart namespace's history and binding (dose-m5 by its pinned M5-MANIFEST.md,
+      read_sets.M5ManifestSpec, in place of D0.3b's).
+    - PR5 round 2 (finding 5): every M5 plan plays its admitted binding's pilot and carries its mark."""
+    if manifest["kind"] == "plans" and manifest["family"] in ("size_a", "size_a_early", "size_c"):
+        if invalid_probe(manifest["family"], [files[entry["file"]] for entry in manifest["plans"]]):
+            raise PlanError(f"{manifest['namespace']}/{manifest['run']}/{manifest['set']}: {INVALID_PROBE_REASON}")
+    if manifest["namespace"] in RESTART_NAMESPACES:
+        import read_sets  # local import avoids module-load cycle
+        read_sets.verify_d8_v3_against_root(Path(root), manifest, shakedown_manifest=shakedown_manifest)
+        if manifest["namespace"] in M5_RESTART_NAMESPACES and manifest["kind"] == "plans":
+            spec = shakedown_manifest if isinstance(shakedown_manifest, read_sets.M5ManifestSpec) else None
+            read_sets.check_m5_plan_identities(spec, manifest, [files[e["file"]] for e in manifest["plans"]])
+
+
 def write_set(root: Path, manifest: dict[str, Any], files: dict[str, Any], *,
               shakedown_manifest: tuple[Any, ...] | None = None) -> Path:
     """Write a set directory <root>/<namespace>/<run>/<set>/ with its manifest and files."""
     check_d8_v3_manifest_shape(manifest)
-    # PR5 (rulings Q10-a): an invalid D14 probe is refused at admission, so no game is spent on it.
-    if manifest["kind"] == "plans" and manifest["family"] in ("size_a", "size_a_early", "size_c"):
-        if invalid_probe(manifest["family"], [files[entry["file"]] for entry in manifest["plans"]]):
-            raise PlanError(f"{manifest['namespace']}/{manifest['run']}/{manifest['set']}: {INVALID_PROBE_REASON}")
-    # PR4 round A2 finding 5: dose-m5 takes its history and binding checks at publication too, with its
-    # pinned M5-MANIFEST.md (read_sets.M5ManifestSpec) in place of D0.3b's.
-    if manifest["namespace"] in RESTART_NAMESPACES:
-        import read_sets  # local import avoids module-load cycle
-        read_sets.verify_d8_v3_against_root(Path(root), manifest, shakedown_manifest=shakedown_manifest)
+    check_publication(root, manifest, files, shakedown_manifest=shakedown_manifest)
     set_dir = Path(root) / manifest["namespace"] / manifest["run"] / manifest["set"]
     for rel, doc in files.items():
         path = set_dir / rel
@@ -1443,13 +1454,14 @@ def main(argv: list[str] | None = None) -> int:
                              replaces=spec.get("replaces"), retired=spec.get("retired"), run=spec.get("run", RUN))
         if (args.m5_manifest is None) != (args.m5_manifest_sha256 is None):
             raise PlanError("--m5-manifest and --m5-manifest-sha256 must be given together")
-        if doc["namespace"] in RESTART_NAMESPACES:
+        if doc["namespace"] in M5_RESTART_NAMESPACES:
             import read_sets
-            if doc["namespace"] in M5_RESTART_NAMESPACES:
-                # PR4 round A2 finding 5: a dose-m5 set is bound by its pinned M5-MANIFEST.md.
-                sm = (read_sets.M5ManifestSpec(args.m5_manifest, args.m5_manifest_sha256)
-                      if args.m5_manifest is not None else None)
-            read_sets.verify_d8_v3_against_root(args.set_dir.parents[2], doc, shakedown_manifest=sm)
+            # PR4 round A2 finding 5: a dose-m5 set is bound by its pinned M5-MANIFEST.md.
+            sm = (read_sets.M5ManifestSpec(args.m5_manifest, args.m5_manifest_sha256)
+                  if args.m5_manifest is not None else None)
+        # PR5 round 2 (finding 6): the same publication checks as write_set, on the documents just hashed.
+        files = {f"{folder}/{p.name}": strict_loads(pod_record.read_regular(p)) for p in paths}
+        check_publication(args.set_dir.parents[2], doc, files, shakedown_manifest=sm)
         (args.set_dir / "manifest.json").write_bytes(serialize(doc).encode("utf-8"))
         return 0
     text = serialize(doc)

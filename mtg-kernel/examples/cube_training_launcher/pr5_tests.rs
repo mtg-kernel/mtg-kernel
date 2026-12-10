@@ -108,12 +108,21 @@ fn pr5_k2_without_gate_5_pauses_only_on_a_checked_k1() {
         fs::write(root.0.join("m5-inputs"), spec.to_string()).unwrap();
         let before = whole(&root.0);
         let error = m5_launch_unchecked(&m5_args(&root.0, stage, "k2")).unwrap_err();
-        assert_eq!(whole(&root.0), before, "{stage}: {error}");
-        assert!(!error.is::<m5::K2Paused>(), "{stage}: {error}");
+        assert!(whole(&root.0) == before, "{stage}: the tree is unchanged");
+        assert!(
+            !error.is::<m5::K2Paused>(),
+            "{stage}: the refusal is no pause"
+        );
         assert_eq!(exit_status(error.as_ref()), 1);
         let message = error.to_string();
-        assert!(message.contains("not a completed K1"), "{message}");
-        assert!(message.contains("nothing is cleared"), "{message}");
+        assert!(
+            message.contains("not a completed K1"),
+            "the message names its expected text"
+        );
+        assert!(
+            message.contains("nothing is cleared"),
+            "the message names its expected text"
+        );
         assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::Inspect);
         assert!(!m5::lineage_lock_path(&root.0, 1).exists());
         assert!(!root.0.join("k2").exists());
@@ -130,8 +139,14 @@ fn pr5_k2_without_gate_5_pauses_only_on_a_checked_k1() {
     let paused: Box<dyn std::error::Error> = Box::new(paused);
     assert_eq!(exit_status(paused.as_ref()), m5::K2_PAUSED_EXIT);
     let message = paused.to_string();
-    assert!(message.contains("Gate 5"), "{message}");
-    assert!(message.contains("nothing is cleared"), "{message}");
+    assert!(
+        message.contains("Gate 5"),
+        "the message names its expected text"
+    );
+    assert!(
+        message.contains("nothing is cleared"),
+        "the message names its expected text"
+    );
     // A refusal that is no pause keeps the launcher's usual status.
     assert_eq!(
         exit_status(&*Box::<dyn std::error::Error>::from("refused")),
@@ -149,10 +164,13 @@ fn pr5_k2_before_k1_completes_is_refused_as_such_first() {
     let before = whole(&root.0);
     fs::write(root.0.join("m5-inputs"), spec.to_string()).unwrap();
     let error = m5_launch_unchecked(&m5_args(&root.0, "m5-prepare", "k2")).unwrap_err();
-    assert_eq!(whole(&root.0), before);
-    assert!(!error.is::<m5::K2Paused>(), "{error}");
+    assert!(whole(&root.0) == before, "the tree is unchanged");
+    assert!(!error.is::<m5::K2Paused>(), "the refusal is no pause");
     assert_eq!(exit_status(error.as_ref()), 1);
-    assert!(error.to_string().contains("not a completed K1"), "{error}");
+    assert!(
+        error.to_string().contains("not a completed K1"),
+        "the message names its expected text"
+    );
     assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::Inspect);
     m5_set_host(None);
 }
@@ -168,15 +186,24 @@ fn pr5_gate_5_is_one_signed_entry_read_only_for_gate_work() {
     let mut unsigned = spec.clone();
     with_gate(&root.0, &mut unsigned, false);
     let error = m5_b1_config_error(&root.0, &unsigned).unwrap();
-    assert!(error.contains("lead-signed"), "{error}");
+    assert!(
+        error.contains("lead-signed"),
+        "the message names its expected text"
+    );
     let mut unknown = spec.clone();
     unknown["pilots"] = json!({"gate2": {"config": spec["pilot_config"].clone()}});
     let error = m5_b1_config_error(&root.0, &unknown).unwrap();
-    assert!(error.contains("unknown role"), "{error}");
+    assert!(
+        error.contains("unknown role"),
+        "the message names its expected text"
+    );
 
     let mut gated = spec.clone();
     let (gate, digest) = with_gate(&root.0, &mut gated, true);
-    assert_eq!(m5_b1_config_error(&root.0, &gated), None);
+    assert!(
+        m5_b1_config_error(&root.0, &gated).is_none(),
+        "Gate 5's signed entry is admitted"
+    );
     // K2's plan plays the gate from update 0: no switch, the gate's config bound.
     let k2 = plan_of(&root.0, &gated, "k2").unwrap();
     assert_eq!(
@@ -210,12 +237,21 @@ fn pr5_gate_5_is_one_signed_entry_read_only_for_gate_work() {
     // is refused.
     let mut missing = gated.clone();
     missing.as_object_mut().unwrap().remove("pilots");
-    assert_eq!(m5_b1_config_error(&root.0, &missing), None);
+    assert!(
+        m5_b1_config_error(&root.0, &missing).is_none(),
+        "a gate entry without its input still admits B1"
+    );
     let error = plan_of(&root.0, &missing, "k2").unwrap_err().to_string();
-    assert!(error.contains("pilots.gate.config"), "{error}");
+    assert!(
+        error.contains("pilots.gate.config"),
+        "the message names its expected text"
+    );
     let mut other = gated.clone();
     other["pilots"]["gate"]["config"] = spec["pilot_config"].clone();
-    assert_eq!(m5_b1_config_error(&root.0, &other), None);
+    assert!(
+        m5_b1_config_error(&root.0, &other).is_none(),
+        "a gate entry with another config still admits B1"
+    );
     assert!(plan_of(&root.0, &other, "k2").is_err());
 }
 
@@ -229,8 +265,11 @@ fn pr5_k2_under_gate_5_needs_its_lineages_k1_and_writes_nothing_when_refused() {
     m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec).unwrap();
     with_gate(&root.0, &mut spec, true);
     let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k2"), &spec).unwrap_err();
-    assert!(!error.is::<m5::K2Paused>(), "{error}");
-    assert!(error.to_string().contains("missing k1 entry"), "{error}");
+    assert!(!error.is::<m5::K2Paused>(), "the refusal is no pause");
+    assert!(
+        error.to_string().contains("missing k1 entry"),
+        "the message names its expected text"
+    );
     assert!(!root.0.join("k2").exists());
     m5_set_host(None);
 }
@@ -260,8 +299,14 @@ fn pr5_k2_phase_reads_play_the_gate_under_gate_5() {
     with_entry(&root.0, &mut without, "m5_read_set", entry);
     fs::write(&args.inputs, without.to_string()).unwrap();
     let error = m5_launch_unchecked(&args).unwrap_err().to_string();
-    assert!(error.contains("K2-phase read"), "{error}");
-    assert!(error.contains("Gate 5"), "{error}");
+    assert!(
+        error.contains("K2-phase read"),
+        "the message names its expected text"
+    );
+    assert!(
+        error.contains("Gate 5"),
+        "the message names its expected text"
+    );
     // Under Gate 5, a binding naming P1 is refused.
     let mut gated = spec.clone();
     let (gate, digest) = with_gate(&root.0, &mut gated, true);
@@ -270,7 +315,10 @@ fn pr5_k2_phase_reads_play_the_gate_under_gate_5() {
     with_entry(&root.0, &mut on_p1, "m5_read_set", entry);
     fs::write(&args.inputs, on_p1.to_string()).unwrap();
     let error = m5_launch_unchecked(&args).unwrap_err().to_string();
-    assert!(error.contains("the gate's pin and config"), "{error}");
+    assert!(
+        error.contains("the gate's pin and config"),
+        "the message names its expected text"
+    );
     // Bound to the gate it gets past its binding (the fixture's K2 never
     // trained, so its mark checkpoint is the next refusal).
     let mut on_gate = gated.clone();
@@ -283,7 +331,10 @@ fn pr5_k2_phase_reads_play_the_gate_under_gate_5() {
     with_entry(&root.0, &mut on_gate, "m5_read_set", entry);
     fs::write(&args.inputs, on_gate.to_string()).unwrap();
     let error = m5_launch_unchecked(&args).unwrap_err().to_string();
-    assert!(error.contains("commit.json"), "{error}");
+    assert!(
+        error.contains("commit.json"),
+        "the message names its expected text"
+    );
     assert!(!root.0.join("dose-m5/v1/dose-8/exec-0").exists());
 }
 
@@ -303,7 +354,10 @@ fn pr5_b1_and_k1_reads_never_play_the_gate() {
     with_entry(&root.0, &mut spec, "m5_read_set", entry);
     fs::write(&args.inputs, spec.to_string()).unwrap();
     let error = m5_launch_unchecked(&args).unwrap_err().to_string();
-    assert!(error.contains("P1's pin and config"), "{error}");
+    assert!(
+        error.contains("P1's pin and config"),
+        "the message names its expected text"
+    );
 }
 
 #[test]
@@ -383,6 +437,51 @@ fn pr5_only_k2_continues_its_own_k1_and_binds_the_gate() {
     }
     for (what, config) in refused {
         let error = derives(&config).unwrap_err().to_string();
-        assert!(error.contains("one checkpoint pilot"), "{what}: {error}");
+        assert!(
+            error.contains("one checkpoint pilot"),
+            "{what}: the message names its expected text"
+        );
+    }
+}
+
+#[test]
+fn pr5_r2_plan_identity_cases_get_their_verdicts() {
+    // Round 2 (finding 5): every dose plan plays its admitted binding's pilot
+    // and carries its Q8 mark. reads.rs plan_identity_ok and read_sets.py's
+    // m5_plan_identity_ok give the shared cases the same verdicts.
+    use m5::reads::plan_identity_ok;
+    use mtg_kernel::cube_pod_runner_v1::PilotInfo;
+    use mtg_kernel::cube_read_plan_v1::PlanMark;
+    use mtg_kernel::cube_training_driver_v1::{DoseMark, M5Phase};
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/cube_v1/m5_plan_identity_cases.json");
+    let doc: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let cases = doc["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 12);
+    for case in cases {
+        let pin: PilotPin = serde_json::from_value(case["pin"].clone()).unwrap();
+        let mark = (!case["mark"].is_null()).then(|| DoseMark {
+            ordinal: case["mark"]["ordinal"].as_u64().unwrap(),
+            phase: match case["mark"]["phase"].as_str().unwrap() {
+                "b1" => M5Phase::B1,
+                "k1" => M5Phase::K1,
+                _ => M5Phase::K2,
+            },
+            update: case["mark"]["update"].as_u64().unwrap(),
+        });
+        if let Some(mark) = &mark {
+            assert_eq!(mark.label(), case["mark"]["label"], "{}", case["id"]);
+        }
+        let plan_pilot: PilotInfo = serde_json::from_value(case["plan"]["pilot"].clone()).unwrap();
+        let plan_mark: Option<PlanMark> =
+            serde_json::from_value(case["plan"]["mark"].clone()).unwrap();
+        let ok = plan_identity_ok(&plan_pilot, plan_mark.as_ref(), &pin, mark.as_ref());
+        assert_eq!(
+            if ok { "ok" } else { "refused" },
+            case["expect"],
+            "{}: {}",
+            case["id"],
+            case["about"]
+        );
     }
 }

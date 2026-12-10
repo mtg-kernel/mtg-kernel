@@ -126,7 +126,7 @@ fn train(root: &Path, spec: &Value, run: &str) {
         match driver.run_next_update(pool, &InProcess).unwrap() {
             RunOutcome::Published { .. } => {}
             RunOutcome::Completed => break,
-            other => panic!("{run} ended {other:?}"),
+            _ => panic!("{run} ended before its last update"),
         }
     }
     driver.close().unwrap();
@@ -269,12 +269,9 @@ fn with_gate_5(
         + 1;
     let line = "Research lead, K2 is authorized under the gate pilot";
     let note = format!("Gate 5 note.\n{line}\n");
-    let manifest_dir = Path::new(spec["manifest"]["path"].as_str().unwrap())
-        .parent()
-        .unwrap()
-        .to_path_buf();
+    // The note lies beside the manifest `with_entry` publishes, under `root`.
     let name = format!("entry-{seq}.note.md");
-    fs::write(manifest_dir.join(&name), &note).unwrap();
+    fs::write(root.join(&name), &note).unwrap();
     with_entry(
         root,
         spec,
@@ -295,9 +292,16 @@ fn both_refused(root: &Path, spec: &Value) -> Vec<String> {
             fs::write(root.join("m5-inputs"), spec.to_string()).unwrap();
             let before = whole(root);
             let error = m5_launch_unchecked(&m5_args(root, stage, "k2")).unwrap_err();
-            assert_eq!(whole(root), before, "{stage}: {error}");
-            assert!(!error.is::<m5::K2Paused>(), "{stage}: {error}");
-            assert_eq!(exit_status(error.as_ref()), 1, "{stage}: {error}");
+            assert!(whole(root) == before, "{stage}: the tree is unchanged");
+            assert!(
+                !error.is::<m5::K2Paused>(),
+                "{stage}: the refusal is no pause"
+            );
+            assert_eq!(
+                exit_status(error.as_ref()),
+                1,
+                "{stage}: the usual refusal status"
+            );
             assert!(!m5::lineage_lock_path(root, 1).exists(), "{stage}");
             error.to_string()
         })
@@ -341,9 +345,10 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
         ]
     );
     for (_, _, path) in roster.iter().take(2) {
-        assert_eq!(
-            fs::read(template.join("k1").join(path)).unwrap(),
-            fs::read(template.join("b1").join(path)).unwrap()
+        assert!(
+            fs::read(template.join("k1").join(path)).unwrap()
+                == fs::read(template.join("b1").join(path)).unwrap(),
+            "K1's copy of a B1 snapshot is B1's bytes"
         );
     }
 
@@ -356,10 +361,16 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
             fs::write(root.0.join("m5-inputs"), lineage.spec.to_string()).unwrap();
             let before = whole(&root.0);
             let error = m5_launch_unchecked(&m5_args(&root.0, stage, "k2")).unwrap_err();
-            assert_eq!(whole(&root.0), before, "{stage}: {error}");
-            assert!(error.is::<m5::K2Paused>(), "{stage}: {error}");
+            assert!(whole(&root.0) == before, "{stage}: the tree is unchanged");
+            assert!(
+                error.is::<m5::K2Paused>(),
+                "{stage}: the refusal is a pause"
+            );
             assert_eq!(exit_status(error.as_ref()), m5::K2_PAUSED_EXIT);
-            assert!(error.to_string().contains("nothing is cleared"), "{error}");
+            assert!(
+                error.to_string().contains("nothing is cleared"),
+                "the message names its expected text"
+            );
         }
     }
 
@@ -445,7 +456,10 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
         let mut spec = lineage.spec.clone();
         damage(&root.0, &mut spec);
         for message in both_refused(&root.0, &spec) {
-            assert!(message.contains(want), "{what}: {message}");
+            assert!(
+                message.contains(want),
+                "{what}: the message names its expected text"
+            );
         }
     }
 
@@ -464,7 +478,10 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
         bytes.insert(1, b' ');
         fs::write(&path, bytes).unwrap();
         let error = m5_launch(&m5_args(&damaged.0, "m5-prepare", "k2"), &spec).unwrap_err();
-        assert!(error.to_string().contains("differs"), "{error}");
+        assert!(
+            error.to_string().contains("differs"),
+            "the message names its expected text"
+        );
         assert!(!damaged.0.join("k2").exists());
     }
     let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "k2"), &spec)
@@ -479,17 +496,27 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
     let start: Checkpoint =
         serde_json::from_slice(&fs::read(root.0.join("k2/initial/checkpoint.json")).unwrap())
             .unwrap();
-    assert_eq!(
-        serde_json::to_vec(&start.model).unwrap(),
-        serde_json::to_vec(&k1_final.model).unwrap()
+    assert!(
+        serde_json::to_vec(&start.model).unwrap() == serde_json::to_vec(&k1_final.model).unwrap(),
+        "K2's checkpoint 0 carries K1's final model and Adam state"
     );
-    assert_eq!(start.head_updates, k1_final.head_updates);
-    assert_eq!(start.league, k1_final.league);
-    assert_eq!(start.lineage, k1_final.lineage);
+    assert!(
+        start.head_updates == k1_final.head_updates,
+        "K2's checkpoint 0 carries K1's head counts"
+    );
+    assert!(
+        start.league == k1_final.league,
+        "K2's checkpoint 0 carries K1's roster"
+    );
+    assert!(
+        start.lineage == k1_final.lineage,
+        "K2's checkpoint 0 carries K1's lineage"
+    );
     for (_, _, path) in k1_roster(&root.0) {
-        assert_eq!(
-            fs::read(root.0.join("k2").join(&path)).unwrap(),
-            fs::read(root.0.join("k1").join(&path)).unwrap()
+        assert!(
+            fs::read(root.0.join("k2").join(&path)).unwrap()
+                == fs::read(root.0.join("k1").join(&path)).unwrap(),
+            "K2's copy of an inherited snapshot is its producing run's bytes"
         );
     }
     let run_json: Value =
@@ -515,8 +542,14 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
     for update in 0..2u64 {
         let receipts = m5_launch_writes(&m5_args(&root.0, "m5-run", "k2"), &spec).unwrap();
         let exit = receipts.last().unwrap();
-        assert_eq!(exit["status"], "test-limit", "{receipts:?}");
-        assert_eq!(exit["update"], update, "{receipts:?}");
+        assert!(
+            exit["status"] == "test-limit",
+            "the K2 run stops at its test limit"
+        );
+        assert!(
+            exit["update"] == update,
+            "the K2 run publishes the next update"
+        );
         let receipt: Value = serde_json::from_slice(
             &fs::read(
                 root.0
@@ -571,7 +604,10 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
         let mut spec = spec.clone();
         damage(&reopen.0, &mut spec);
         let error = m5_launch(&m5_args(&reopen.0, "m5-run", "k2"), &spec).unwrap_err();
-        assert!(!error.is::<m5::K2Paused>(), "{what}: {error}");
+        assert!(
+            !error.is::<m5::K2Paused>(),
+            "{what}: the refusal is no pause"
+        );
     }
     m5::TEST_D9_WORKER.with(|slot| *slot.borrow_mut() = None);
     set_fixture_m5_phases(None);
