@@ -6,8 +6,9 @@
 //!
 //! Each test plays a genuine game in which a Phyrexian Metamorph enters as
 //! a copy of a donor whose copy or animation is recorded with a stack
-//! identity: Saheeli, Sublime Artificer's -2 and Absorbing Man's trigger,
-//! each with a cast recorded on the other side of that identity. The game is
+//! identity: Saheeli, Sublime Artificer's -2, Absorbing Man's trigger,
+//! Vaultborn Tyrant's death copy and Creeping Tar Pit's animation, each
+//! with a cast recorded on the other side of that identity. The game is
 //! then rebuilt under B21's seeds 1 to 3 and a full reversal of every stack
 //! identity it names: the Metamorph's copy entry keeps passing
 //! `meddling_mage_entry::validate_retained` (run on every advance), and the
@@ -451,5 +452,110 @@ fn flat_v9_rebuild_keeps_a_renumbered_absorbing_man_copy_entry() {
         (trigger, last_cast_identity_v1(&state)),
         "AbsorbingCopyApplied",
         true,
+    );
+}
+
+/// Wrath of God destroys the actor's Vaultborn Tyrant, whose death trigger
+/// makes an artifact token copy of it; a reanimated Phyrexian Metamorph (a
+/// cast after the trigger) copies the token. `authenticated_mods_for_link`
+/// places the producer by the token's creation window and the record's
+/// place.
+#[test]
+fn flat_v9_rebuild_keeps_a_renumbered_vaultborn_token_copy_entry() {
+    let actor = PlayerId::P0;
+    let mut state = ready_v1(actor);
+    let tyrant = put(&mut state, actor, "Vaultborn Tyrant", Zone::Battlefield);
+    let wrath = put(&mut state, actor, "Wrath of God", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::W, 2), (ManaColor::C, 2)]);
+    cast_v1(&mut state, wrath, &[]);
+    settle_choosing_v1(&mut state, None);
+    assert_eq!(state.objects.get(tyrant).zone, Zone::Graveyard);
+    let tyrant_def = state.objects.get(tyrant).card_def;
+    let token = state.players[actor.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&object| {
+            state.objects.get(object).v4.is_token
+                && state.objects.get(object).card_def == tyrant_def
+        })
+        .expect("Vaultborn Tyrant's artifact token copy");
+    let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, token);
+    assert_eq!(state.objects.get(metamorph).card_def, tyrant_def);
+    let trigger = provenance_identity_v1(&state, "TokenCopyCreated");
+    assert_renumbered_copy_entries_hold_v1(
+        "vaultborn-token-copy-entry-renumbering",
+        actor,
+        &state,
+        (trigger, last_cast_identity_v1(&state)),
+        "TokenCopyCreated",
+        false,
+    );
+}
+
+/// The actor Bolts the opponent and, holding priority, animates Creeping Tar
+/// Pit above the Bolt (a cast before the animation, still on the stack when
+/// it resolves). After the Bolt resolves, a reanimated Phyrexian Metamorph
+/// (a cast after the animation) copies the animated land.
+/// `donor_land_animated_at_entry` binds the animation by its record's place,
+/// timestamp and turn.
+#[test]
+fn flat_v9_rebuild_keeps_a_renumbered_land_animation_copy_entry() {
+    let actor = PlayerId::P0;
+    let mut state = ready_v1(actor);
+    let land = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
+    let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(
+        &mut state,
+        actor,
+        &[
+            (ManaColor::R, 1),
+            (ManaColor::U, 1),
+            (ManaColor::B, 1),
+            (ManaColor::C, 1),
+        ],
+    );
+    cast_v1(&mut state, bolt, &[Target::Player(actor.opponent())]);
+    // The cast completes, and publishes its receipt, before priority.
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    let bolt_cast = last_cast_identity_v1(&state);
+    activate_v1(&mut state, land, 0, &[]);
+    // The animation is paid and published above the Bolt.
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    assert_eq!(state.stack.len(), 2);
+    settle_choosing_v1(&mut state, None);
+    assert!(engine::object_has_type(
+        &state,
+        land,
+        crate::card_def::CardType::Creature
+    ));
+    let animation = provenance_identity_v1(&state, "LandAnimated");
+    assert!(bolt_cast < animation);
+    let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, land);
+    assert_eq!(
+        state.objects.get(metamorph).card_def,
+        state.objects.get(land).card_def
+    );
+    assert_renumbered_copy_entries_hold_v1(
+        "land-animation-copy-entry-renumbering",
+        actor,
+        &state,
+        (bolt_cast, animation),
+        "LandAnimated",
+        false,
+    );
+    assert_renumbered_copy_entries_hold_v1(
+        "land-animation-copy-entry-renumbering-after",
+        actor,
+        &state,
+        (animation, last_cast_identity_v1(&state)),
+        "LandAnimated",
+        false,
     );
 }

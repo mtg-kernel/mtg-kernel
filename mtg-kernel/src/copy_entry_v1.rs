@@ -2864,13 +2864,10 @@ fn authenticated_mods_for_link(
                                 )
                         )
                     });
-            let bad_cast_order = state.engine.event_history[at + 1..].iter().any(|ev| {
-                matches!(
-                    ev,
-                    event::CommittedEvent::PublishedCastIdentityV1 { receipt }
-                        if *stack_item >= receipt.stack_item_id
-                )
-            });
+            // No cast is ordered against `stack_item` by number: a B21
+            // rebuild renumbers stack identities consistently but may
+            // reverse their order (#1151). The creation window below and
+            // the collision check place the producer by history position.
             let broken_create_window = (*create_at + 1..at).any(|idx| {
                 matches!(
                     history.get(idx),
@@ -2886,7 +2883,6 @@ fn authenticated_mods_for_link(
             if duplicate_token_receipt
                 || !stack_item_in_bounds(state, *stack_item)
                 || stack_item_collision
-                || bad_cast_order
                 || broken_create_window
                 || token.zone_change_count != 0
                 || *create_at >= at
@@ -3386,93 +3382,12 @@ fn donor_land_animated_at_entry(
             {
                 return false;
             }
-            // Enforce sound stack-item allocation ordering without rejecting
-            // legal instant-speed LIFO stacking:
-            // 1. A LandAnimated that already resolved at `at` was allocated
-            //    before any spell cast at `cast_idx > at`.
-            // 2. If a spell cast at `cast_idx < at` is still on the stack at
-            //    `at` (leaves at `leave_idx > at`), LIFO requires `stack_item`
-            //    to sit above it (`*stack_item > receipt.stack_item_id`).
-            // 3. If that spell resolves across `entry` (`at < entry < leave_idx`),
-            //    any later `LandAnimated` at `later_at > leave_idx` could not
-            //    have been allocated between the spell cast and `stack_item`
-            //    (`receipt.stack_item_id < later_item < *stack_item` is
-            //    impossible under LIFO).
-            // 4. Any later `LandAnimated` separated by an upkeep or end-step
-            //    boundary was allocated after an empty stack (`*stack_item < later_item`).
-            let full_history = &state.engine.event_history;
-            for (cast_idx, hist_ev) in full_history.iter().enumerate() {
-                let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = hist_ev else {
-                    continue;
-                };
-                if cast_idx > at {
-                    if *stack_item >= receipt.stack_item_id {
-                        return false;
-                    }
-                } else if cast_idx < at {
-                    let leave_idx = full_history[cast_idx + 1..]
-                        .iter()
-                        .position(|later| {
-                            matches!(
-                                later,
-                                event::CommittedEvent::ZoneChange {
-                                    object,
-                                    from: crate::state::Zone::Stack,
-                                    ..
-                                } if *object == receipt.spell
-                            )
-                        })
-                        .map_or(full_history.len(), |off| cast_idx + 1 + off);
-                    if at < leave_idx {
-                        if *stack_item <= receipt.stack_item_id {
-                            return false;
-                        }
-                        if entry < leave_idx {
-                            let lifo_inversion =
-                                full_history[leave_idx + 1..].iter().any(|later| {
-                                    matches!(
-                                        later,
-                                        event::CommittedEvent::CopyEntryProvenanceV1 { journal }
-                                            if matches!(
-                                                journal.as_ref(),
-                                                ProvenanceV1::LandAnimated {
-                                                    stack_item: later_item,
-                                                    ..
-                                                } if *later_item > receipt.stack_item_id
-                                                    && *later_item < *stack_item
-                                            )
-                                    )
-                                });
-                            if lifo_inversion {
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
-            for (offset, later_ev) in full_history[at + 1..].iter().enumerate() {
-                let later_at = at + 1 + offset;
-                let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = later_ev else {
-                    continue;
-                };
-                let ProvenanceV1::LandAnimated {
-                    stack_item: later_item,
-                    ..
-                } = journal.as_ref()
-                else {
-                    continue;
-                };
-                let stack_emptied_between = full_history[at + 1..later_at].iter().any(|mid| {
-                    matches!(
-                        mid,
-                        event::CommittedEvent::UpkeepBegan { .. }
-                            | event::CommittedEvent::BeginningEndStep { .. }
-                    )
-                });
-                if stack_emptied_between && *stack_item >= *later_item {
-                    return false;
-                }
-            }
+            // No cast and no other animation is ordered against
+            // `stack_item` by number: a B21 rebuild renumbers stack
+            // identities consistently but may reverse their order (#1151).
+            // The activation leaves no record of its own, so nothing places
+            // it among the casts by history position; the record's place,
+            // its timestamp (above) and its turn (below) bind it in time.
             let latest_later_ts =
                 state.engine.event_history[at + 1..]
                     .iter()
