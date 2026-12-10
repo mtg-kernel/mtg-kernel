@@ -1285,8 +1285,14 @@ fn try_drive(
         }
         EternalOpV1::DoomsdayPileV1 => {
             let player = continuation.ctx.controller;
-            let cards = state.players[player.index()]
-                .library
+            let library = state.players[player.index()].library.as_slice();
+            #[cfg(feature = "popular-202612-fixtures")]
+            let library = if crate::popular_w09_v1::self_search_blocked(state, player, player) {
+                &[]
+            } else {
+                library
+            };
+            let cards = library
                 .iter()
                 .copied()
                 .chain(graveyard_card_ids(state, player))
@@ -1751,6 +1757,10 @@ fn apply_doomsday(
     }
     state.reorder_library_top(player, chosen, &[player])?;
     step_bound_v1::crossed_v1(state)?;
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w09_v1::self_search_blocked(state, player, player) {
+        return Ok(());
+    }
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c8c_v1::note_library_searched(state, player);
     Ok(())

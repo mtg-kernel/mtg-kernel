@@ -16568,6 +16568,10 @@ fn drive_resumable_in_departure_scope_v1(
             }
             continue;
         };
+        #[cfg(feature = "popular-202612-fixtures")]
+        if crate::popular_w09_v1::skip_prohibited_search(state, &continuation.ctx, &op)? {
+            continue;
+        }
         match op {
             EffectOp::StandardV1(
                 crate::standard_cards_v1::StandardOpV1::PlayerChoosesControlledPermanent {
@@ -17917,6 +17921,10 @@ fn drive_resumable_in_departure_scope_v1(
                     return Err("Fiend Artisan changed its exact native root/context/path".into());
                 }
                 fiend_artisan_v1::paid_x(state,&continuation.resolving_item)?;
+                #[cfg(feature = "popular-202612-fixtures")]
+                if crate::popular_w09_v1::shuffle_if_blocked(state, continuation.ctx.controller)? {
+                    continue;
+                }
                 fiend_artisan_v1::start(state,&continuation)?;
                 let player=continuation.ctx.controller;
                 let filter=LibraryCardFilter::CreatureManaValueAtMost(continuation.ctx.x_value);
@@ -18365,6 +18373,14 @@ fn drive_resumable_in_departure_scope_v1(
                     state,
                     native_row,
                 )?;
+                #[cfg(feature = "popular-202612-fixtures")]
+                if crate::popular_w09_v1::self_search_blocked(
+                    state,
+                    continuation.ctx.controller,
+                    player,
+                ) {
+                    continue;
+                }
                 let canonical_path = path.clone();
                 let expected_remaining_frames = continuation.frames.clone();
                 continuation.choice = Some(PendingEffectChoice::ChooseBoolean {

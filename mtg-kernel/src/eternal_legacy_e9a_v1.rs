@@ -1570,6 +1570,10 @@ pub(crate) fn drive(
         }
         E9aOpV1::GreenSunsZenithV1 => {
             note_zenith(state, continuation.ctx.source);
+            #[cfg(feature = "popular-202612-fixtures")]
+            if crate::popular_w09_v1::shuffle_if_blocked(state, controller)? {
+                return Ok(false);
+            }
             let maximum = continuation.ctx.x_value;
             let cards = state.players[controller.index()]
                 .library

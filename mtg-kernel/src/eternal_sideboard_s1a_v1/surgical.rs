@@ -120,10 +120,18 @@ fn search_look(
         result.sort_unstable();
         result
     };
+    let library = seat.library.as_slice();
+    #[cfg(feature = "popular-202612-fixtures")]
+    let library =
+        if crate::popular_w09_v1::self_search_blocked(state, pending.ctx.controller, owner) {
+            &[]
+        } else {
+            library
+        };
     Ok(Some(SurgicalSearchLookV1 {
         owner: owner.into(),
         hand_printings: printings(&seat.hand),
-        library_printings: printings(&seat.library),
+        library_printings: printings(library),
     }))
 }
 
@@ -163,6 +171,12 @@ fn search(state: &GameState, ctx: &ExecCtx) -> Result<Option<SearchV1>, String> 
         (Zone::Hand, &seat.hand),
         (Zone::Library, &seat.library),
     ] {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if zone == Zone::Library
+            && crate::popular_w09_v1::self_search_blocked(state, ctx.controller, owner)
+        {
+            continue;
+        }
         for &object in cards {
             let card = state
                 .objects
@@ -345,6 +359,10 @@ pub(crate) fn finish(
         .commit_library_shuffle(owner, shuffle)
         .map_err(|e| e.to_string())?;
     if owner == choice.player {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if crate::popular_w09_v1::self_search_blocked(state, choice.player, owner) {
+            return Ok(false);
+        }
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_cube_c8c_v1::note_library_searched(state, owner);
     }
