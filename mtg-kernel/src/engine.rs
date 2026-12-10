@@ -40778,6 +40778,9 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
                 || crate::eternal_cube_c8a_v1::observes_attacks(state)
                 // Fear of Missing Out's first-attack-each-turn tracker.
                 || crate::eternal_cube_c9a_v1::observes_attacks(state)));
+    #[cfg(feature = "popular-202612-fixtures")]
+    let another_observes_attacks =
+        another_observes_attacks || crate::popular_w10_v1::observes_attacks(state);
     for source in state.engine.combat.attackers.clone() {
         let object = state.objects.get(source);
         if cfg!(all(
