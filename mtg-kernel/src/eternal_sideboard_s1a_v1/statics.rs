@@ -282,6 +282,10 @@ pub(crate) fn cast_prohibited(
     if crate::eternal_sideboard_s1b_v1::mage_prohibits(state, def, method) {
         return true;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w01_v1::cast_prohibited(state, player, def, method) {
+        return true;
+    }
     // Abeyance (Premodern wave P3d) bars instant and sorcery forms.
     if crate::eternal_premodern_p3d_v1::abeyance_prohibits_cast(state, player, def, method) {
         return true;
