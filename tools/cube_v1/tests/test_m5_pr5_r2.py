@@ -25,7 +25,8 @@ import read_plans  # noqa: E402
 import read_sets  # noqa: E402
 import readers  # noqa: E402
 from test_m5_pr4 import P1_PIN, m5_spec, parity_case, bound  # noqa: E402
-from test_m5_pr5 import GATE_INFO, P1_INFO, SizingPrecedenceTest, sidecar, size_a_plans, write_update  # noqa: E402
+import test_m5_pr5  # noqa: E402
+from test_m5_pr5 import GATE_INFO, P1_INFO, sidecar, size_a_plans, write_update  # noqa: E402
 from test_readers import DECL, DECL_SHA  # noqa: E402
 
 IDENTITY_CASES = REPO / "mtg-kernel" / "tests" / "fixtures" / "cube_v1" / "m5_plan_identity_cases.json"
@@ -128,7 +129,7 @@ class SizingRoundTwoTest(unittest.TestCase):
 
     def report(self, outcome):
         with tempfile.TemporaryDirectory() as tmp:
-            return SizingPrecedenceTest._size_c(SizingPrecedenceTest(), Path(tmp), outcome)
+            return test_m5_pr5.SizingPrecedenceTest._size_c(test_m5_pr5.SizingPrecedenceTest(), Path(tmp), outcome)
 
     def test_zero_or_one_defined_drop_unit_leaves_no_count_anywhere(self):
         def none(p, g, pos):

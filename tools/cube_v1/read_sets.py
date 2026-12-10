@@ -1886,6 +1886,10 @@ def verify_m5_read_binding(spec: M5ManifestSpec | None, man: dict[str, Any]) -> 
                        "accepted summary")
     # PR5 (D11:95): a K2 mark plays the gate, admitted by Gate 5's signed entry; every other set plays P1.
     mark = _m5_set_mark(entries, n, man["set"])
+    # PR5 round 3 (item 3): Gate 3 holds for every read, a gate read included: exactly one P1 entry, as every
+    # M5 launch requires (the Rust p1_entry, in check_read_set_binding and SharedPins::read).
+    if len([e for e in entries if e["kind"] == "m5_pilot" and e["role"] == "p1"]) != 1:
+        raise SetError(f"{where}: M5-MANIFEST.md needs exactly one certified P1 entry (Gate 3)")
     role = "gate" if mark is not None and mark["phase"] == "k2" else "p1"
     pilots = [e for e in entries if e["kind"] == "m5_pilot" and e["role"] == role]
     if len(pilots) > 1:

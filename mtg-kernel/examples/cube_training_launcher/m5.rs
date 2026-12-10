@@ -621,9 +621,16 @@ pub(super) fn census_entry_admits(entry: &Value) -> ResultBox<()> {
 
 /// Gate 3 and ruling 2: P1's certified pin, its exact `D9PilotConfig` digest and
 /// the config itself, which the driver passes to every checkpoint load.
+/// Gate 3: the manifest's one P1 entry (a second or none is refused), the check
+/// every M5 launch and every read binding makes (PR5 round 3 item 3: a gate read
+/// too).
+pub(super) fn p1_entry(entries: &[Value]) -> ResultBox<&Value> {
+    Ok(unique(entries, "m5_pilot", |e| e["role"] == "p1")?
+        .ok_or("M5-MANIFEST.md has no certified P1 pin (Gate 3)")?)
+}
+
 fn p1(inputs: &M5Inputs, admitted: &Admitted) -> ResultBox<(PilotPin, String, D9PilotConfig)> {
-    let entry = unique(&admitted.entries, "m5_pilot", |e| e["role"] == "p1")?
-        .ok_or("M5-MANIFEST.md has no certified P1 pin (Gate 3)")?;
+    let entry = p1_entry(&admitted.entries)?;
     let pin: PilotPin = serde_json::from_value(entry["pin"].clone())?;
     let file = inputs
         .pilot_config
@@ -1036,6 +1043,10 @@ pub(super) enum Recovery {
     /// PR5 (rulings Q3): K2 without Gate 5 waits for the gate's signed entry;
     /// nothing is cleared.
     AwaitGate,
+    /// PR5 round 3 (item 1): K2's prerequisite, its lineage's completed K1,
+    /// does not stand; the lead repairs K1 by its own recovery; nothing is
+    /// cleared.
+    Prerequisite,
 }
 
 /// Refinement 8, 17:26Z: the lineage's binding as actually observed.
@@ -1120,6 +1131,10 @@ pub(super) fn recovery_advice(
         ),
         (Recovery::RecoverReceipt, _) => format!(
             "{requested} is prepared and its files are healthy; only writing the receipt failed: have the lead recover the receipt from the prepared files (run.json and checkpoint 0); nothing is cleared"
+        ),
+        (Recovery::Prerequisite, _) => format!(
+            "{requested} needs its lineage's completed K1 ({k1}): have the lead inspect and repair {k1} by its own recovery, then rerun {requested}; nothing is cleared",
+            k1 = m5_run_id(M5Phase::K1, lineage)
         ),
         (Recovery::AwaitGate, _) => format!(
             "{requested} starts once Gate 5's gate entry is in M5-MANIFEST.md; nothing is cleared"
@@ -1833,15 +1848,21 @@ pub(super) fn launch(
                 if let Some((M5Phase::K2, lineage)) = m5_run_phase(&args.run) {
                     // Round 2 item 2: a manifest that cannot be read is that
                     // failure, refused before the lock, never the lock-taking path.
-                    let (_, entries) = pinned_manifest(&inputs)
+                    let (dir, entries) = pinned_manifest(&inputs)
                         .map_err(|error| external("M5-MANIFEST.md", error))?;
                     let gated = entries
                         .iter()
                         .any(|e| e["kind"] == "m5_pilot" && e["role"] == "gate");
                     if !gated {
+                        // Round 3 item 2: custody first, by the fallible
+                        // resolution the locked path uses (no lock on a pause),
+                        // before admission's host-dependent scans.
+                        let machine = machine_host()?;
+                        check_host_name(&machine)?;
+                        let binding = custody(args, lineage, &machine, Ok((dir, entries)))?;
                         let admitted = admit(&inputs)
                             .map_err(|error| external("the M5 admitted inputs", error))?;
-                        k2_entry(args, &inputs, &admitted, lineage)?;
+                        k2_entry(args, &inputs, &admitted, lineage, binding)?;
                     }
                 }
                 // Round 23 (audit #6): the requested lineage's binding is checked
@@ -1855,7 +1876,10 @@ pub(super) fn launch(
             // Every refusal goes through the classifier, whose binding comes
             // from the one resolver on the pinned manifest (round B2).
             result.map_err(|error| {
-                if error.is::<InterruptedPreparation>() || error.is::<UnsafeHostName>() {
+                if error.is::<InterruptedPreparation>()
+                    || error.is::<UnsafeHostName>()
+                    || error.is::<PrerequisiteFailure>()
+                {
                     return error;
                 }
                 let pinned = pinned_manifest_of(args).ok();
@@ -1897,6 +1921,22 @@ fn lock_and_check_binding(args: &Args, inputs: &M5Inputs) -> ResultBox<Option<fs
             .ok()
             .map(|(dir, entries)| (dir.as_path(), entries.as_slice())),
     )?;
+    custody(args, lineage, &machine, pinned)?;
+    Ok(Some(lock))
+}
+
+/// The lineage's custody, fallibly, from its committed host record and the one
+/// resolver on the pinned manifest (round 23, audit #6; round B2): another host
+/// and an unreadable record are typed refusals, and a resolver failure (a
+/// missing or invalid signed sidecar) is that failure, never a reduced
+/// binding. Shared by the locked path and, with no lock, by K2's pause at entry
+/// (PR5 round 3 item 2). Returns the absent or this-host binding.
+fn custody(
+    args: &Args,
+    lineage: u64,
+    machine: &str,
+    pinned: ResultBox<(PathBuf, Vec<Value>)>,
+) -> ResultBox<Binding> {
     let builder_run = m5_run_id(M5Phase::B1, lineage);
     let binding = match recorded_prepare_host(&args.root, lineage) {
         Ok(None) => Binding::Absent,
@@ -1933,7 +1973,7 @@ fn lock_and_check_binding(args: &Args, inputs: &M5Inputs) -> ResultBox<Option<fs
             Recovery::LeadClears,
             Binding::Unknown,
         )),
-        Binding::Absent | Binding::ThisHost => Ok(Some(lock)),
+        binding @ (Binding::Absent | Binding::ThisHost) => Ok(binding),
     }
 }
 
@@ -2093,6 +2133,7 @@ pub(super) fn classify_with(
     if error.is::<InterruptedPreparation>()
         || error.is::<UnsafeHostName>()
         || error.is::<K2Paused>()
+        || error.is::<PrerequisiteFailure>()
     {
         return error;
     }
@@ -2184,70 +2225,33 @@ impl std::fmt::Display for K2Paused {
 
 impl std::error::Error for K2Paused {}
 
-/// PR5 (rulings Q3; round 2 item 2), K2's entry, read-only and before the
-/// lineage lock. With Gate 5's signed gate entry K2 proceeds to its plan.
-/// Without it, the lineage's host custody is decided first, as every launch
-/// decides it: another host or an unreadable record keeps its own refusal, and
-/// a lineage with no committed host record has no completed K1. On this host,
-/// K2 pauses ([`K2Paused`]) only when [`checked_k1`], the authoritative check
-/// K2's preparation and reopen use, accepts its lineage's K1: its admitted
-/// training entry and pins, its verified run.json, an inactive run, a coherent
-/// committed prefix to its last update and a final checkpoint that stands,
-/// with every league snapshot checked against its producing run. Anything else
-/// is refused as not a completed K1, naming its cause, with advice that clears
-/// nothing. `launch` calls it before taking the lineage lock; `plan` calls it
-/// again, where only a K2 with a gate entry still arrives.
-fn k2_entry(args: &Args, inputs: &M5Inputs, admitted: &Admitted, lineage: u64) -> ResultBox<()> {
-    if unique(&admitted.entries, "m5_pilot", |e| e["role"] == "gate")?.is_some() {
-        return Ok(());
-    }
+/// PR5 (rulings Q3; rounds 2 and 3, item 2), K2's entry without Gate 5,
+/// read-only and before the lineage lock, after `launch` has resolved the
+/// lineage's custody (`custody`, the locked path's resolution, so another host,
+/// an unreadable record and a resolver failure keep their own refusals). A
+/// lineage with no committed host record has no completed K1. On this host, K2
+/// pauses ([`K2Paused`]) only when [`checked_k1`] accepts its lineage's K1;
+/// anything else is that prerequisite's typed failure ([`PrerequisiteFailure`]),
+/// naming K1, K2 and the cause, with advice that clears nothing.
+fn k2_entry(
+    args: &Args,
+    inputs: &M5Inputs,
+    admitted: &Admitted,
+    lineage: u64,
+    binding: Binding,
+) -> ResultBox<()> {
     let k1_run = m5_run_id(M5Phase::K1, lineage);
-    let builder_run = m5_run_id(M5Phase::B1, lineage);
-    let machine = admitted.machine_host.as_str();
-    let binding = observe_binding(&args.root, lineage, machine, Some(admitted.pinned()));
-    match &binding {
-        Binding::OtherHost(host) => {
-            return Err(refused(
-                &args.run,
-                &builder_run,
-                Some(host.clone()),
-                "is bound to a host other than this machine",
-                Recovery::AuthorizedElsewhere,
-                binding.clone(),
-            ))
-        }
-        Binding::Unknown => {
-            return Err(refused(
-                &args.run,
-                &builder_run,
-                None,
-                "has a host record that could not be read",
-                Recovery::LeadClears,
-                Binding::Unknown,
-            ))
-        }
-        Binding::Absent => {
-            return Err(refused(
-                &args.run,
-                &k1_run,
-                None,
-                "is not a completed K1: its lineage has no committed host record",
-                Recovery::Inspect,
-                Binding::Absent,
-            ))
-        }
-        Binding::ThisHost => {}
+    if binding == Binding::Absent {
+        return Err(prerequisite(
+            &args.run,
+            &k1_run,
+            Binding::Absent,
+            "its lineage has no committed host record".into(),
+        ));
     }
     let shared = SharedPins::read(inputs, admitted)?;
     if let Err(error) = checked_k1(args, inputs, admitted, lineage, &shared) {
-        return Err(refused(
-            &args.run,
-            &k1_run,
-            None,
-            &format!("is not a completed K1 that K2 can continue ({error})"),
-            Recovery::Inspect,
-            binding,
-        ));
+        return Err(prerequisite(&args.run, &k1_run, binding, error));
     }
     Err(Box::new(K2Paused(InterruptedPreparation {
         run: args.run.clone(),
@@ -2257,6 +2261,67 @@ fn k2_entry(args: &Args, inputs: &M5Inputs, admitted: &Admitted, lineage: u64) -
         recovery: effective_kind(Recovery::AwaitGate, &binding),
         binding,
     })))
+}
+
+/// PR5 round 3 (item 1): a K2 launch whose prerequisite, its lineage's K1,
+/// does not stand. It names the requested run (K2), the run that failed (K1)
+/// and the typed cause, which it keeps as its source; its advice sends the lead
+/// to K1 and clears nothing, on both commands. Damage local to K2 is not this:
+/// it keeps K2's own recovery.
+#[derive(Debug)]
+pub(super) struct PrerequisiteFailure {
+    pub(super) refusal: InterruptedPreparation,
+    pub(super) cause: Box<dyn std::error::Error>,
+}
+
+impl std::fmt::Display for PrerequisiteFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.refusal.fmt(f)
+    }
+}
+
+impl std::error::Error for PrerequisiteFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
+/// The kind of a prerequisite's cause, for its message.
+fn cause_kind(cause: &(dyn std::error::Error + 'static)) -> &'static str {
+    match cause.downcast_ref::<TrainingDriverError>() {
+        Some(TrainingDriverError::Damaged(_)) => "damaged store state",
+        Some(TrainingDriverError::Io(_)) => "a store I/O error",
+        Some(TrainingDriverError::Invalid(_)) => "an invalid state or plan",
+        Some(_) => "a driver refusal",
+        None if cause.is::<ExternalInput>() => "an input failure",
+        None if cause.is::<InterruptedPreparation>() => "a refusal",
+        None => "a failure",
+    }
+}
+
+/// `cause`, a failure of `k1_run` met while launching `requested`, as its
+/// typed prerequisite refusal.
+fn prerequisite(
+    requested: &str,
+    k1_run: &str,
+    binding: Binding,
+    cause: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    let state = format!(
+        "is not a completed K1 that {requested} can continue ({}: {cause})",
+        cause_kind(cause.as_ref())
+    );
+    Box::new(PrerequisiteFailure {
+        refusal: InterruptedPreparation {
+            run: k1_run.to_owned(),
+            requested: requested.to_owned(),
+            host: None,
+            state,
+            recovery: effective_kind(Recovery::Prerequisite, &binding),
+            binding,
+        },
+        cause,
+    })
 }
 
 /// PR5 round 2 (items 1 to 3): K2's one checked predecessor, read-only, for
@@ -2316,8 +2381,11 @@ fn plan(
 ) -> ResultBox<Plan> {
     let run = args.run.as_str();
     let (phase, lineage) = m5_run_phase(run).ok_or("invalid M5 run id")?;
-    if phase == M5Phase::K2 {
-        k2_entry(args, inputs, admitted, lineage)?;
+    if phase == M5Phase::K2
+        && unique(&admitted.entries, "m5_pilot", |e| e["role"] == "gate")?.is_none()
+    {
+        // `launch` pauses or refuses K2 without Gate 5 before the lock.
+        return Err("K2 without Gate 5 is decided at its entry, before the lineage lock".into());
     }
     let lineage_lock = match lock {
         Some(lock) => lock,
@@ -2529,9 +2597,16 @@ fn plan(
         // files from it and scans them before any write; a reopen checks what
         // K2 persisted against it, before any write, a proof-backed recovery's
         // included.
-        let (previous, k1) = checked_k1(args, inputs, admitted, lineage, &shared)?;
+        // Round 3 item 1: every K1 step is K2's prerequisite: its failure names
+        // K1 and its cause, with advice that clears nothing; only the checks
+        // of what K2 itself persisted keep K2's own recovery.
+        let k1_run = m5_run_id(M5Phase::K1, lineage);
+        let k1_failed = |error| prerequisite(run, &k1_run, Binding::ThisHost, error);
+        let (previous, k1) =
+            checked_k1(args, inputs, admitted, lineage, &shared).map_err(k1_failed)?;
+        let files = TrainingDriver::planned_continuation_files(&k1, &config)
+            .map_err(|error| k1_failed(error.into()))?;
         if args.prepare {
-            let files = TrainingDriver::planned_continuation_files(&k1, &config)?;
             for (path, bytes) in files {
                 check_generated(&path, &bytes, machine)?;
                 if path == "run.json" {
@@ -2719,7 +2794,16 @@ fn apply(
                 // PR5: K2 continues its lineage's completed K1, opened read-only:
                 // a preparation starts the continuation, and a reopen (round 2
                 // item 3) opens only on what that K1 still supports.
-                let k1 = TrainingDriver::open_existing_pick_phase(previous, rows.clone())?;
+                // Round 3 item 1: K1's open and derivation are K2's
+                // prerequisite; the continuation's own writes and checks keep
+                // K2's recovery.
+                let k1_run = previous.run.clone();
+                let k1_failed = |error: TrainingDriverError| {
+                    prerequisite(run, &k1_run, Binding::ThisHost, error.into())
+                };
+                let k1 = TrainingDriver::open_existing_pick_phase(previous, rows.clone())
+                    .map_err(k1_failed)?;
+                TrainingDriver::planned_continuation_files(&k1, &config).map_err(k1_failed)?;
                 if args.prepare {
                     TrainingDriver::start_continuation(&k1, config)?
                 } else {
@@ -2818,9 +2902,10 @@ fn apply(
         // one read of run.json.
         let bytes = store_read(&run_path)?;
         check_run_json(&bytes, machine)?;
-        let persisted: RunConfig = strict_json(&bytes)?;
+        let mut persisted: RunConfig = strict_json(&bytes)?;
+        persisted.root = root;
         verify_run_bytes(
-            &RunConfig { root, ..persisted },
+            &persisted,
             entry.as_ref().ok_or("missing training_run entry")?,
             &bytes,
         )?;

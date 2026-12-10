@@ -1264,11 +1264,11 @@ fn m5_launch(args: &Args, spec: &Value) -> ResultBox<Vec<Value>> {
         .map_or(1, |(_, lineage)| lineage);
     let before = m5_snapshot(&args.root, lineage);
     let result = m5_launch_unchecked(args);
-    if let Err(error) = &result {
-        assert_eq!(
-            m5_snapshot(&args.root, lineage),
-            before,
-            "a refused launch changed the lineage root: {error}"
+    if result.is_err() {
+        // PR5 round 3: a fixed label; neither the refusal nor the trees are printed.
+        assert!(
+            m5_snapshot(&args.root, lineage) == before,
+            "a refused launch changed the lineage root"
         );
     }
     result
@@ -2945,9 +2945,17 @@ fn m5_tree(dir: &Path, skip: &Path) -> std::collections::BTreeMap<String, Option
 }
 
 fn m5_refusal(error: &(dyn std::error::Error + 'static)) -> (m5::Recovery, Option<String>) {
+    // PR5 round 3: a K2 prerequisite's refusal and a pause carry their typed
+    // refusal too; a failure prints a fixed label, never the error.
     let typed = error
         .downcast_ref::<m5::InterruptedPreparation>()
-        .unwrap_or_else(|| panic!("a typed refusal, not: {error}"));
+        .or_else(|| {
+            error
+                .downcast_ref::<m5::PrerequisiteFailure>()
+                .map(|failure| &failure.refusal)
+        })
+        .or_else(|| error.downcast_ref::<m5::K2Paused>().map(|paused| &paused.0))
+        .expect("a typed refusal");
     (typed.recovery, typed.host.clone())
 }
 
@@ -3553,8 +3561,8 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
     // later never clearing a host record.
     use m5::Binding::{Absent, OtherHost, ThisHost, Unknown};
     use m5::Recovery::{
-        AuthorizedElsewhere, AwaitGate, DropProof, Inspect, LeadClears, RecoverReceipt,
-        ResolveStore, RestoreInput, SignedResume, SupplyProof,
+        AuthorizedElsewhere, AwaitGate, DropProof, Inspect, LeadClears, Prerequisite,
+        RecoverReceipt, ResolveStore, RestoreInput, SignedResume, SupplyProof,
     };
     let supply = |run: &str| {
         format!("have the lead supply the signed resume entry that matches {run}'s next untouched batch, then rerun; nothing is cleared")
@@ -3618,6 +3626,7 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
             Inspect,
             RecoverReceipt,
             AwaitGate,
+            Prerequisite,
         ] {
             for binding in [Absent, ThisHost, OtherHost("host-x".to_owned()), Unknown] {
                 let advice = match (&binding, kind) {
@@ -3633,6 +3642,21 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
                     (_, AwaitGate) => format!(
                         "{run} starts once Gate 5's gate entry is in M5-MANIFEST.md; nothing is cleared"
                     ),
+                    // PR5 round 3 (item 1): K2's prerequisite sends the lead to
+                    // the lineage's K1 and clears nothing.
+                    (_, Prerequisite) => {
+                        let k1 = mtg_kernel::cube_training_driver_v1::m5_run_phase(run)
+                            .map(|(_, lineage)| {
+                                mtg_kernel::cube_training_driver_v1::m5_run_id(
+                                    mtg_kernel::cube_training_driver_v1::M5Phase::K1,
+                                    lineage,
+                                )
+                            })
+                            .unwrap();
+                        format!(
+                            "{run} needs its lineage's completed K1 ({k1}): have the lead inspect and repair {k1} by its own recovery, then rerun {run}; nothing is cleared"
+                        )
+                    }
                     (_, RecoverReceipt) => format!(
                         "{run} is prepared and its files are healthy; only writing the receipt failed: have the lead recover the receipt from the prepared files (run.json and checkpoint 0); nothing is cleared"
                     ),
@@ -3646,7 +3670,7 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
             }
         }
     }
-    assert_eq!(expected.len(), 200);
+    assert_eq!(expected.len(), 220);
     for (run, kind, binding, advice) in &expected {
         let row = format!("{run} {kind:?} {binding:?}");
         assert_eq!(

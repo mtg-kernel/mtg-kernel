@@ -644,6 +644,12 @@ pub struct RunConfig {
     #[doc(hidden)]
     #[serde(skip)]
     pub unbound_m5_fixture: bool,
+    /// PR5 round 3 (Q4 for every K2 open): set only by `start_continuation`
+    /// and `open_continuation`, which check the completed predecessor first. A
+    /// continuation (K2) opens only with it; a plain `open_existing_pick_phase`
+    /// is refused before any write. Runtime only, never in `run.json`.
+    #[serde(skip)]
+    continuation_checked: bool,
 }
 
 impl RunConfig {
@@ -750,6 +756,7 @@ impl RunConfig {
             pilot_configs: Vec::new(),
             #[cfg(feature = "m5-driver-fixtures")]
             unbound_m5_fixture: false,
+            continuation_checked: false,
         }
     }
 
@@ -1741,6 +1748,9 @@ fn refuse_host_text(
 /// builder's run directory, and the league snapshots `verified_league` checked
 /// (relative path and exact bytes), which are the ones copied.
 type PickInheritance<'a> = (Inherited, &'a Path, Vec<(String, Vec<u8>)>);
+
+/// League snapshots by relative path, with their verified bytes.
+type SnapshotBytes = Vec<(String, Vec<u8>)>;
 
 /// Round 21 finding 1: every league snapshot `league` names, read once from
 /// `builder_root` and checked before anything is written for a pick phase:
@@ -4428,6 +4438,18 @@ impl TrainingDriver {
         config: RunConfig,
         rows: Arc<ModelCardRowsV1>,
     ) -> Result<Self, TrainingDriverError> {
+        // PR5 round 3 (Q4 for every M5 K2 open): an M5 K2 opens only through
+        // `open_continuation` on its checked predecessor; the staged journal of
+        // any other continuation is refused in `open_from_state`, also before
+        // any write. K1 and D8 pick phases are unchanged.
+        if config.namespace == M5_NAMESPACE
+            && m5_run_phase(&config.run).is_some_and(|(phase, _)| phase == M5Phase::K2)
+            && !config.continuation_checked
+        {
+            return Err(invalid(
+                "an M5 K2 opens only through open_continuation on its checked predecessor",
+            ));
+        }
         // PR5: a completed K1 is opened read-only (`ReadCompletedBuilder`, the
         // completed-predecessor intent) as K2's predecessor; nothing is written.
         if config.segment != Segment::PickPhase
@@ -4693,6 +4715,14 @@ impl TrainingDriver {
             {
                 return Err(invalid(
                     "pick phase boundary differs from its staged checkpoint",
+                ));
+            }
+            // PR5 round 3: a continuation's journal opens only on its checked
+            // predecessor (`start_continuation`, `open_continuation`), never
+            // from the journal alone, a resumed open's included.
+            if matches!(staged, Some(Inherited::Continue(_))) && !config.continuation_checked {
+                return Err(invalid(
+                    "a continuation opens only through start_continuation or open_continuation on its checked predecessor",
                 ));
             }
             Inherited::set(&mut config, staged);
@@ -4988,6 +5018,7 @@ impl TrainingDriver {
         // PR5 round 2 (finding 1): the roster's snapshots are checked against
         // the runs that produced them, and these are the bytes copied.
         let league = Self::check_continuation(previous, &mut config)?;
+        config.continuation_checked = true;
         let (model, optimizer) = Self::continued_state(previous)?;
         Self::open_from_state(
             config,
@@ -5126,7 +5157,7 @@ impl TrainingDriver {
     fn planned_continuation(
         previous: &Self,
         config: &RunConfig,
-    ) -> Result<(BoundaryRecord, Vec<(String, Vec<u8>)>), TrainingDriverError> {
+    ) -> Result<(BoundaryRecord, SnapshotBytes), TrainingDriverError> {
         let mut config = config.clone();
         let league = Self::check_continuation(previous, &mut config)?;
         let (model, optimizer) = Self::continued_state(previous)?;
@@ -5215,6 +5246,8 @@ impl TrainingDriver {
         config: RunConfig,
     ) -> Result<Self, TrainingDriverError> {
         Self::check_continuation_store(previous, &config)?;
+        let mut config = config;
+        config.continuation_checked = true;
         Self::open_existing_pick_phase(config, previous.rows.clone())
     }
 

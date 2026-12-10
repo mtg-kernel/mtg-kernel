@@ -150,6 +150,10 @@ def committed_sidecars(run_dir: Path, run: str) -> list[tuple[str, dict[str, Any
     refused: the rollup reads only committed updates, complete or stopped segments alike."""
     run_dir = Path(run_dir)
     segment = TRAINING_SEGMENTS[_phase(run)]
+    # PR5 round 3: a requested run has its run directory; an existing run with no committed update keeps
+    # contributing nothing, as before.
+    if run_dir.is_symlink() or not run_dir.is_dir():
+        raise RollupError(f"{run} has no run directory at {run_dir}")
     updates = run_dir / "updates"
     out = []
     indexed = []

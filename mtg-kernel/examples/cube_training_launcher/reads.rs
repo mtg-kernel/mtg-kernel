@@ -591,6 +591,9 @@ pub(crate) fn check_read_set_binding(
     manifest: &SetManifest,
     baseline: &CensusBaselinePin,
 ) -> ResultBox<(Option<DoseMark>, Option<String>, ReadPilot)> {
+    // PR5 round 3 (item 3): Gate 3 holds for every read, a gate read included:
+    // exactly one P1 entry, as every M5 launch requires.
+    super::p1_entry(entries)?;
     let mark = match set_ordinal(set) {
         None if set == "prep-panel" && mode == Mode::Prep => None,
         None => return Err(format!("{set} is not a dose-m5 set").into()),

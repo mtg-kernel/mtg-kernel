@@ -420,15 +420,17 @@ def size_from_probe(values: list[Fraction | None], sizing: dict[str, Any], *, co
     defined = [v for v in values if v is not None]
     m = len(defined)
     out: dict[str, Any] = {"units_defined": m, "units_planned": len(values), "n_raw": None, "n": None, "flag": None}
+    # PR5 round 3 (item 4): the spread of the defined units is descriptive evidence, reported whenever it is
+    # estimable (two or more defined units), a probe that supplies no count included.
+    variance = sample_variance(defined)
+    if variance is not None:
+        out["s_squared"] = _num(variance)
     if not completed:
         out["flag"] = SIZING_VOID_INCOMPLETE
         return out
     if m < 2:
         out["flag"] = SIZING_VOID_FEW_UNITS
         return out
-    mean = sum(defined, Fraction(0)) / m
-    variance = sum(((v - mean) ** 2 for v in defined), Fraction(0)) / (m - 1)
-    out["s_squared"] = _num(variance)
     if variance == 0:
         out.update(n=sizing["cap"], flag="zero spread: the cap")
         return out
@@ -443,6 +445,62 @@ def size_from_probe(values: list[Fraction | None], sizing: dict[str, Any], *, co
     if clamped != n:
         out["flag"] = "floor binds" if clamped > n else "cap binds"
     return out
+
+
+def sample_variance(defined: list[Fraction]) -> Fraction | None:
+    """The exact sample variance (denominator m - 1) of the defined unit statistics; None below two units, where
+    no sample spread is estimable."""
+    m = len(defined)
+    if m < 2:
+        return None
+    mean = sum(defined, Fraction(0)) / m
+    return sum(((v - mean) ** 2 for v in defined), Fraction(0)) / (m - 1)
+
+
+SIZING_NO_SPREAD = "fewer than two defined units: no estimable sample spread"
+
+
+def void_probe_sizing(read: str, family: str, records: dict[int, dict[str, Any]],
+                      plans: dict[int, dict[str, Any]], reason: str) -> tuple[dict[str, Any], list[Any]]:
+    """PR5 round 3 (item 4; A6.18, A6.3, A6.7 and the signed December 10 erratum): a void probe supplies no count,
+    so every scoring reports n, n_raw and power as none, with the void's own reason; but what its recorded
+    observations show is reported. Units are the planned layout's; a unit counts only when every planned game
+    of each of its pods was recorded (a partial final pod leaves its unit unavailable, never filled with halts,
+    never paired with another unit), and an unplayed game is never imputed. Per scoring: planned, complete,
+    unavailable and defined units, and the sample spread when two or more units are defined (a zero spread
+    included). Returns the rows and the complete units' statistics (for the (c) diagnostics)."""
+    layout = read_plans.FAMILIES[family]["layout"]
+    planned = sorted({p["unit"] for p in plans.values()})
+
+    def pods(unit: int) -> tuple[int, ...]:
+        return (2 * unit, 2 * unit + 1) if layout == "a" else (unit,)
+    complete = [u for u in planned
+                if all(pod in records and pod in plans and len(records[pod]["games"]) == len(plans[pod]["games"])
+                       for pod in pods(u))]
+    if layout == "a":
+        unit_list = units_a(records, plans, complete)
+        primary = stat_a_candidate
+    elif layout == "b":
+        unit_list = units_b(records, complete)
+        primary = stat_pools
+    elif layout == "c":
+        unit_list = units_paired(records, complete)
+        primary = stat_paired
+    else:
+        raise ReadError(f"{read} is no D14 probe")
+    rows: dict[str, dict[str, Any]] = {}
+    for sc in SCORINGS:
+        defined = [v for v in (primary(u, sc) for u in unit_list) if v is not None]
+        row: dict[str, Any] = {"units_planned": len(planned), "units_complete": len(complete),
+                               "units_unavailable": len(planned) - len(complete), "units_defined": len(defined),
+                               "n_raw": None, "n": None, "flag": f"void probe ({reason}): no count"}
+        variance = sample_variance(defined)
+        if variance is None:
+            row["spread"] = SIZING_NO_SPREAD
+        else:
+            row["s_squared"] = _num(variance)
+        rows[sc] = row
+    return rows, unit_list
 
 
 def disclose_power(out: dict[str, Any], values: list[Fraction | None], sizing: dict[str, Any]) -> dict[str, Any]:
@@ -1390,9 +1448,12 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
                       a2_3=a2_3, a2_1_warning=a2_1_warn)
         _add_m5_pilot_path(report, sets)
         if read in SIZED_GATE:
-            # A6.18 precedence 1 (D11.8 item 4): a void probe supplies no count, never the cap.
-            report["count"] = {"units_defined": None, "units_planned": None, "n_raw": None, "n": None,
-                               "flag": SIZING_VOID_INCOMPLETE}
+            # A6.18 precedence 1 (D11.8 item 4): a void probe supplies no count, never the cap; round 3 (item 4):
+            # its recorded observations are still reported, by scoring.
+            report["sizing"], void_units = void_probe_sizing(read, family, records_all, plans_all, reason)
+            report["count"] = report["sizing"]["drop"]
+            if read == "size_c" and void_units:
+                report["diagnostics"] = _c_diagnostics(void_units)
         if read == "dose":
             report["provenance"] = _dose_provenance(
                 namespace, section, sets, plans_all, d0_sha256, shakedown_manifest

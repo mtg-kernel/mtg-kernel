@@ -220,6 +220,17 @@ def gate_cases(case, v1: dict, panel: dict, v2: dict, panel2: dict, k2: dict, re
     second, second_note = signed(dict(unsigned), gate_seq + 1, "Research lead, a second gate")
     case("K10", k2, BASE + [restart, gate, second, panel2, on_gate], "refused",
          "two gate entries", notes | {gate_seq + 1: second_note})
+    # PR5 round 3 (item 3): Gate 3 holds for a gate read too: K01 with a second P1 entry, and K01 without P1
+    # (its signed entries re-signed at their new ordinals, the prefixes rebuilt).
+    case("K13", k2, BASE + [restart, gate, BASE[2], panel2, on_gate], "refused",
+         "a gate read beside a second P1 entry", notes)
+    unsign = ("signature_line", "note_path", "note_sha256")
+    no_p1 = BASE[:2] + BASE[3:]
+    restart_seq2, gate_seq2 = len(no_p1) + 1, len(no_p1) + 2
+    restart2, restart2_note = signed({k: v for k, v in restart.items() if k not in unsign}, restart_seq2)
+    gate2, gate2_note = signed(dict(unsigned), gate_seq2, "Research lead, K2 is authorized under the gate pilot")
+    case("K14", k2, no_p1 + [restart2, gate2, panel2, on_gate], "refused",
+         "a gate read with no P1 entry (Gate 3)", {restart_seq2: restart2_note, gate_seq2: gate2_note})
 
 
 # ---------------------------------------------------------------------------------------------

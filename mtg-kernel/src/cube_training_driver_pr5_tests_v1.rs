@@ -262,10 +262,55 @@ fn pr5_k2_carries_k1s_final_state_unchanged_and_plays_the_gate() {
     assert_eq!(receipt.before_state_sha256, start.state_sha256);
     assert_eq!(receipt.pilot.pin, Some(gate().checkpoint_sha256));
     drop(driver);
-    // A reopen verifies the staged continuation.
+    // Round 3 (Q4 for every K2 open): a plain reopen of the continuation is
+    // refused before any write; it reopens only on its checked predecessor.
     let mut reopen = k2(&scratch);
     reopen.update_range = [0, 1];
-    TrainingDriver::open_existing_pick_phase(reopen, rows()).unwrap();
+    let before = tree(&scratch.0.join("k2"));
+    let error = TrainingDriver::open_existing_pick_phase(reopen.clone(), rows())
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("checked predecessor"),
+        "a plain reopen of a continuation is refused"
+    );
+    assert!(
+        tree(&scratch.0.join("k2")) == before,
+        "the store is unchanged"
+    );
+    let previous = completed_k1(&scratch, 2);
+    TrainingDriver::open_continuation(&previous, reopen).unwrap();
+}
+
+#[test]
+fn pr5_r3_a_journal_only_continuation_opens_only_on_its_checked_predecessor() {
+    // Round 3: K2 staged its journal and copies but published neither its
+    // checkpoint 0 nor its run.json (a crash in between). A plain open is
+    // refused before any write; the checked open publishes both, as planned.
+    let scratch = Scratch::new("journal");
+    lineage(&scratch, 1, 1);
+    let previous = completed_k1(&scratch, 1);
+    let planned = TrainingDriver::planned_continuation_files(&previous, &k2(&scratch)).unwrap();
+    drop(TrainingDriver::start_continuation(&previous, k2(&scratch)).unwrap());
+    let root = scratch.0.join("k2");
+    fs::remove_file(root.join("run.json")).unwrap();
+    fs::remove_file(root.join("initial/checkpoint.json")).unwrap();
+    let before = tree(&root);
+    let error = TrainingDriver::open_existing_pick_phase(k2(&scratch), rows())
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("checked predecessor"),
+        "a journal alone opens no continuation"
+    );
+    assert!(tree(&root) == before, "the store is unchanged");
+    drop(TrainingDriver::open_continuation(&previous, k2(&scratch)).unwrap());
+    for (path, bytes) in &planned {
+        assert!(
+            fs::read(root.join(path)).unwrap() == *bytes,
+            "each planned file is published as planned"
+        );
+    }
 }
 
 #[test]

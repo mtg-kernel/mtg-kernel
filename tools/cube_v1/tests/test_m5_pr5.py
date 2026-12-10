@@ -121,8 +121,9 @@ class SizingPrecedenceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             report = self._size_c(Path(tmp), outcome, stopped_last=True, ended="interrupted")
         self.assertEqual(report["verdict"], "void")
-        self.assertEqual((report["count"]["n"], report["count"]["flag"]),
-                         (None, readers.SIZING_VOID_INCOMPLETE))
+        # PR5 round 3 (item 4): the void's own reason, and no count.
+        self.assertIsNone(report["count"]["n"])
+        self.assertTrue(report["count"]["flag"].startswith("void probe (execution 0 was interrupted"))
 
     def test_a_completed_probe_whose_games_all_halted_supplies_no_count(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -340,7 +341,8 @@ class TrainingRollupTest(unittest.TestCase):
             pilot_path.training_run_rollup(self.root / "b5", "b5")
         with self.assertRaisesRegex(pilot_path.RollupError, "not an M5 training run"):
             pilot_path.training_run_rollup(self.root / "b5", "k2r1")
-        with self.assertRaisesRegex(pilot_path.RollupError, "at least one"):
+        # PR5 round 3: a requested run without its run directory is refused as such.
+        with self.assertRaisesRegex(pilot_path.RollupError, "b6 has no run directory"):
             pilot_path.training_run_rollup(self.root / "b5" / "missing", "b6")
 
     def test_dose_segments_follow_the_mark_phase(self):

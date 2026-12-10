@@ -697,17 +697,16 @@ fn verify_run_bytes(config: &RunConfig, entry: &Value, bytes: &[u8]) -> ResultBo
 /// A5 (M5 only): the predecessor opens with the plan its verified run.json
 /// records, keeping only this process's runtime fields (paths, intent, evidence
 /// files, host). D8 keeps its own predecessor rule unchanged.
-fn predecessor_plan(previous: RunConfig, saved: RunConfig) -> RunConfig {
-    RunConfig {
-        open_intent: previous.open_intent,
-        root: previous.root,
-        tripwire_files: previous.tripwire_files,
-        census_evidence: previous.census_evidence,
-        resume: None,
-        fill_pod_tails: previous.fill_pod_tails,
-        runtime_host: previous.runtime_host,
-        ..saved
-    }
+fn predecessor_plan(previous: RunConfig, mut saved: RunConfig) -> RunConfig {
+    // PR5 round 3: assigned field by field (RunConfig has a private runtime field).
+    saved.open_intent = previous.open_intent;
+    saved.root = previous.root;
+    saved.tripwire_files = previous.tripwire_files;
+    saved.census_evidence = previous.census_evidence;
+    saved.resume = None;
+    saved.fill_pod_tails = previous.fill_pod_tails;
+    saved.runtime_host = previous.runtime_host;
+    saved
 }
 
 #[derive(Deserialize)]
@@ -984,14 +983,9 @@ fn execute(
         Ok(true)
     } else {
         // Bind the entry to the record while this process holds runner.lock.
-        let persisted: RunConfig = serde_json::from_slice(&read_regular(&run_path)?)?;
-        verify_run(
-            &RunConfig {
-                root: args.root.join(&args.run),
-                ..persisted
-            },
-            entry.ok_or("missing training_run entry")?,
-        )?;
+        let mut persisted: RunConfig = serde_json::from_slice(&read_regular(&run_path)?)?;
+        persisted.root = args.root.join(&args.run);
+        verify_run(&persisted, entry.ok_or("missing training_run entry")?)?;
         advance(
             &mut driver,
             &format!("shakedown-pods/{}", args.run),

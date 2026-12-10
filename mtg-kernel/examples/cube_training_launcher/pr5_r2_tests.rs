@@ -285,7 +285,42 @@ fn with_gate_5(
 
 /// Both K2 commands on `root` and `spec`: each refused, never paused, with the
 /// whole root unchanged (no lineage lock either); returns the messages.
-fn both_refused(root: &Path, spec: &Value) -> Vec<String> {
+/// A refusal's recovery, the run that failed and the run requested (round 3:
+/// a K2 prerequisite's refusal names K1 and K2).
+fn refusal_of(error: &(dyn std::error::Error + 'static)) -> (m5::Recovery, String, String) {
+    let typed = error
+        .downcast_ref::<m5::InterruptedPreparation>()
+        .or_else(|| {
+            error
+                .downcast_ref::<m5::PrerequisiteFailure>()
+                .map(|failure| &failure.refusal)
+        })
+        .expect("a typed refusal");
+    (typed.recovery, typed.run.clone(), typed.requested.clone())
+}
+
+/// K1's failure, met launching K2: K2's prerequisite refusal, naming k1 and
+/// k2, with a typed cause and advice that clears nothing.
+fn assert_prerequisite(error: &(dyn std::error::Error + 'static), what: &str) {
+    let failure = error
+        .downcast_ref::<m5::PrerequisiteFailure>()
+        .expect("K1's failure is K2's prerequisite refusal");
+    assert!(
+        failure.refusal.run == "k1" && failure.refusal.requested == "k2",
+        "{what}: the refusal names k1 and k2"
+    );
+    assert!(
+        failure.refusal.recovery == m5::Recovery::Prerequisite,
+        "{what}: the advice sends the lead to K1"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("nothing is cleared") && !message.contains("have the lead clear"),
+        "{what}: the advice clears nothing"
+    );
+}
+
+fn both_refused(root: &Path, spec: &Value) -> Vec<(String, m5::Recovery, String)> {
     ["m5-prepare", "m5-run"]
         .into_iter()
         .map(|stage| {
@@ -303,7 +338,15 @@ fn both_refused(root: &Path, spec: &Value) -> Vec<String> {
                 "{stage}: the usual refusal status"
             );
             assert!(!m5::lineage_lock_path(root, 1).exists(), "{stage}");
-            error.to_string()
+            let (recovery, run, requested) = refusal_of(error.as_ref());
+            assert!(
+                requested == "k2",
+                "{stage}: the refusal names the requested k2"
+            );
+            if recovery == m5::Recovery::Prerequisite {
+                assert_prerequisite(error.as_ref(), stage);
+            }
+            (error.to_string(), recovery, run)
         })
         .collect()
 }
@@ -370,11 +413,24 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
         bytes.insert(1, b' ');
         fs::write(&path, bytes).unwrap();
         let error = m5_launch(&m5_args(&damaged.0, "m5-prepare", "k2"), &spec).unwrap_err();
+        assert_prerequisite(error.as_ref(), "a damaged inherited snapshot");
+        let cause = error
+            .downcast_ref::<m5::PrerequisiteFailure>()
+            .and_then(|failure| failure.cause.downcast_ref::<TrainingDriverError>());
         assert!(
-            error.to_string().contains("differs"),
-            "the message names its expected text"
+            matches!(cause, Some(TrainingDriverError::Damaged(_))),
+            "the cause stays typed damage"
         );
         assert!(!damaged.0.join("k2").exists());
+    }
+    // Round 3 item 1: K1's endpoint missing before K2 exists.
+    {
+        let missing = copy_of(&lineage);
+        short_thread();
+        fs::remove_file(k1_last(&missing.0).join("checkpoint.json")).unwrap();
+        let error = m5_launch(&m5_args(&missing.0, "m5-prepare", "k2"), &spec).unwrap_err();
+        assert_prerequisite(error.as_ref(), "K1's final checkpoint missing before K2");
+        assert!(!missing.0.join("k2").exists());
     }
     let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "k2"), &spec)
         .unwrap()
@@ -464,10 +520,20 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
 
     // Round 2 item 3: every reopen stands on the checked K1 and on what K2
     // persisted from it; anything else is refused before any write.
-    let reopen_cases: Vec<(&str, Damage)> = vec![
+    // Each case names the recovery it gets: K1's damage is K2's prerequisite;
+    // damage local to K2 keeps K2's own recovery for a run (a signed resume).
+    let reopen_cases: Vec<(&str, Damage, m5::Recovery)> = vec![
         (
             "K1's final checkpoint truncated",
             Box::new(|root: &Path, _: &mut Value| truncate(&k1_last(root).join("checkpoint.json"))),
+            m5::Recovery::Prerequisite,
+        ),
+        (
+            "K1's final checkpoint missing",
+            Box::new(|root: &Path, _: &mut Value| {
+                fs::remove_file(k1_last(root).join("checkpoint.json")).unwrap()
+            }),
+            m5::Recovery::Prerequisite,
         ),
         (
             "K2's checkpoint 0 replaced",
@@ -475,6 +541,7 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
                 let other = fs::read(root.join("k2/updates/update-0000/checkpoint.json")).unwrap();
                 fs::write(root.join("k2/initial/checkpoint.json"), other).unwrap();
             }),
+            m5::Recovery::SignedResume,
         ),
         (
             "K2's copy of an inherited snapshot damaged",
@@ -485,9 +552,10 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
                 bytes.insert(1, b' ');
                 fs::write(&path, bytes).unwrap();
             }),
+            m5::Recovery::SignedResume,
         ),
     ];
-    for (what, damage) in &reopen_cases {
+    for (what, damage, recovery) in &reopen_cases {
         let reopen = Scratch::new();
         for name in ["b1", "k1", "k2", "m5-timing"] {
             copy_tree(&root.0.join(name), &reopen.0.join(name));
@@ -500,6 +568,21 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
             !error.is::<m5::K2Paused>(),
             "{what}: the refusal is no pause"
         );
+        let (got, run, requested) = refusal_of(error.as_ref());
+        assert!(got == *recovery, "{what}: the refusal's recovery");
+        assert!(
+            requested == "k2",
+            "{what}: the refusal names the requested k2"
+        );
+        if *recovery == m5::Recovery::Prerequisite {
+            assert_prerequisite(error.as_ref(), what);
+        } else {
+            assert!(run == "k2", "{what}: damage local to K2 names k2");
+            assert!(
+                error.to_string().contains("found damaged store state"),
+                "{what}: the cause is K2's damage"
+            );
+        }
     }
     // Round 2 item 2: without Gate 5, both commands pause on this host, with
     // nothing written (the lineage lock included) and exit status 75.
@@ -536,6 +619,9 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
     // never paused, with the whole root unchanged and the cause named.
     let before_k1 = lineage.before_k1.clone();
     let cases: Vec<(&str, Damage, &str)> = vec![
+        // (what, damage, expected text); every K1 failure and the absent host
+        // record are K2's prerequisite refusal, the unreadable manifest an input
+        // refusal for k2.
         (
             "stale pins",
             Box::new(|root: &Path, spec: &mut Value| {
@@ -612,11 +698,22 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
         short_thread();
         let mut spec = lineage.spec.clone();
         damage(&root.0, &mut spec);
-        for message in both_refused(&root.0, &spec) {
+        for (message, recovery, run) in both_refused(&root.0, &spec) {
             assert!(
                 message.contains(want),
                 "{what}: the message names its expected text"
             );
+            if *what == "an unreadable manifest" {
+                assert!(
+                    recovery == m5::Recovery::RestoreInput && run == "k2",
+                    "{what}: an input refusal for k2"
+                );
+            } else {
+                assert!(
+                    recovery == m5::Recovery::Prerequisite && run == "k1",
+                    "{what}: K2's prerequisite refusal names k1"
+                );
+            }
         }
     }
 

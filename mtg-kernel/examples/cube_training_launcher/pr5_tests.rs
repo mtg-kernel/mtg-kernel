@@ -123,7 +123,10 @@ fn pr5_k2_without_gate_5_pauses_only_on_a_checked_k1() {
             message.contains("nothing is cleared"),
             "the message names its expected text"
         );
-        assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::Inspect);
+        assert!(
+            m5_refusal(error.as_ref()).0 == m5::Recovery::Prerequisite,
+            "{stage}: K2's prerequisite refusal"
+        );
         assert!(!m5::lineage_lock_path(&root.0, 1).exists());
         assert!(!root.0.join("k2").exists());
     }
@@ -160,6 +163,125 @@ fn pr5_k2_without_gate_5_pauses_only_on_a_checked_k1() {
 }
 
 #[test]
+fn pr5_r3_a_k1_failure_is_k2s_prerequisite_never_k2_clearing_advice() {
+    // Round 3 item 1: under Gate 5, a store I/O failure reading K1 while
+    // preparing K2 is K2's prerequisite refusal: it names k1 and k2, keeps the
+    // typed cause, sends the lead to K1 and clears nothing (never "clear k2",
+    // a run that does not exist), with nothing written.
+    let root = Scratch::new();
+    let (_, mut spec) = m5_fixture(&root.0);
+    lineage_through_k1(&root.0, &spec, true);
+    with_gate(&root.0, &mut spec, true);
+    with_entry(
+        &root.0,
+        &mut spec,
+        "training_run",
+        json!({"run_id":"m5-train/k1","tripwire":{"mode":"full","baseline":spec["baseline"]["pin"]},
+            "files":{"run.json":"ab".repeat(32)}}),
+    );
+    fs::remove_file(root.0.join("k1/run.json")).unwrap();
+    fs::create_dir(root.0.join("k1/run.json")).unwrap();
+    let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k2"), &spec).unwrap_err();
+    let failure = error
+        .downcast_ref::<m5::PrerequisiteFailure>()
+        .expect("K2's prerequisite refusal");
+    assert!(
+        failure.refusal.run == "k1" && failure.refusal.requested == "k2",
+        "the refusal names k1 and k2"
+    );
+    assert!(
+        failure.refusal.recovery == m5::Recovery::Prerequisite,
+        "the advice sends the lead to K1"
+    );
+    assert!(
+        matches!(
+            failure.cause.downcast_ref::<TrainingDriverError>(),
+            Some(TrainingDriverError::Io(_))
+        ),
+        "the cause stays a typed store I/O error"
+    );
+    let message = error.to_string();
+    assert!(
+        message.starts_with("k1 ") && message.contains("rerun k2"),
+        "the refusal is about k1, for k2"
+    );
+    assert!(
+        message.contains("nothing is cleared") && !message.contains("have the lead clear"),
+        "the advice clears nothing"
+    );
+    assert!(!root.0.join("k2").exists());
+    m5_set_host(None);
+}
+
+#[test]
+fn pr5_r3_the_pause_path_resolves_custody_before_admission() {
+    // Round 3 item 2: without Gate 5, K2's entry resolves the lineage's custody
+    // as the locked path does, with no lock: a healthy committed B1 host and an
+    // earlier resume entry without its signed sidecar give that sidecar
+    // failure on both commands (never "a host record that could not be read"),
+    // writing nothing, the lineage lock included.
+    let root = Scratch::new();
+    let (spec, _, _) = super::pr4_tests::prepared_with_resume(&root.0, "host-a");
+    let lock = m5::lineage_lock_path(&root.0, 1);
+    if lock.exists() {
+        fs::remove_file(&lock).unwrap();
+    }
+    for stage in ["m5-prepare", "m5-run"] {
+        fs::write(root.0.join("m5-inputs"), spec.to_string()).unwrap();
+        let before = whole(&root.0);
+        let error = m5_launch_unchecked(&m5_args(&root.0, stage, "k2")).unwrap_err();
+        assert!(whole(&root.0) == before, "{stage}: the tree is unchanged");
+        assert!(!lock.exists(), "{stage}: no lineage lock");
+        assert!(!error.is::<m5::K2Paused>(), "{stage}: no pause");
+        let message = error.to_string();
+        assert!(
+            message.contains("resume entry 7 of lineage 1 needs its signed host sidecar"),
+            "{stage}: the sidecar failure is reported"
+        );
+        assert!(
+            !message.contains("could not be read"),
+            "{stage}: never an unreadable host record"
+        );
+        assert!(
+            m5_refusal(error.as_ref()) == (m5::Recovery::ResolveStore, None),
+            "{stage}: the advice resolves the store and clears nothing"
+        );
+    }
+    m5_set_host(None);
+}
+
+#[test]
+fn pr5_r3_another_host_comes_before_an_input_fault_on_the_pause_path() {
+    // Round 3 item 2: with B1 committed on host-a and this machine host-b,
+    // both K2 commands report the host change naming host-a, before an input
+    // fault admission would find (the build record's pin), writing nothing.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    m5_set_host(Some("host-a"));
+    m5_launch(&m5_args(&root.0, "m5-prepare", "b1"), &spec).unwrap();
+    let lock = m5::lineage_lock_path(&root.0, 1);
+    if lock.exists() {
+        fs::remove_file(&lock).unwrap();
+    }
+    m5_set_host(Some("host-b"));
+    let mut faulty = spec.clone();
+    faulty["build_record"]["sha256"] = json!("00".repeat(32));
+    for stage in ["m5-prepare", "m5-run"] {
+        fs::write(root.0.join("m5-inputs"), faulty.to_string()).unwrap();
+        let before = whole(&root.0);
+        let error = m5_launch_unchecked(&m5_args(&root.0, stage, "k2")).unwrap_err();
+        assert!(whole(&root.0) == before, "{stage}: the tree is unchanged");
+        assert!(!lock.exists(), "{stage}: no lineage lock");
+        assert!(
+            m5_refusal(error.as_ref())
+                == (m5::Recovery::AuthorizedElsewhere, Some("host-a".to_owned())),
+            "{stage}: the host change, naming host-a"
+        );
+    }
+    m5_set_host(None);
+}
+
+#[test]
 fn pr5_k2_before_k1_completes_is_refused_as_such_first() {
     // Rulings Q3, order: an interrupted K1 is refused as such, never a pause.
     let root = Scratch::new();
@@ -175,7 +297,10 @@ fn pr5_k2_before_k1_completes_is_refused_as_such_first() {
         error.to_string().contains("not a completed K1"),
         "the message names its expected text"
     );
-    assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::Inspect);
+    assert!(
+        m5_refusal(error.as_ref()).0 == m5::Recovery::Prerequisite,
+        "K2's prerequisite refusal"
+    );
     m5_set_host(None);
 }
 
