@@ -12231,6 +12231,8 @@ fn activation_total_mana_cost_with_x(
     };
     total.generic = total.generic.saturating_add(tax);
     let total = unfloored_activation_mana_cost(&total, components, player, source, state);
+    #[cfg(feature = "popular-202612-fixtures")]
+    let total = crate::popular_w08_v1::power_up_cost(state, source, components, total);
     // Forensic Gadgeteer (eternal wave C4a): abilities of artifacts cost {1}
     // less, never below one mana.
     let total = crate::eternal_cube_c4a_v1::reduce_artifact_activation(state, source, total);
@@ -34525,6 +34527,8 @@ fn checked_effective_stat(
         Ok(())
     };
     add(effect::fiend_artisan_v1::bonus(state, id)?)?;
+    #[cfg(feature = "popular-202612-fixtures")]
+    add(crate::popular_w08_v1::rat_bonus(state, id))?;
     add(effect::vivien_reid_v1::bonus(state, id))?;
     add(bestow_host_counter_bonus(state, id))?;
     add(select(controlled_subtype_boost(state, id)))?;
@@ -34931,6 +34935,10 @@ pub fn has_effective_keyword(state: &GameState, id: ObjectId, kw: Keywords) -> b
     {
         return true;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w08_v1::counter_keywords(state, id).has(kw) {
+        return true;
+    }
     if kw.has(Keywords::LIFELINK)
         && obj.v4.lifelink_keyword_counters > 0
         && crate::continuous_characteristics_v1::grant_survives(
@@ -35273,6 +35281,10 @@ fn effective_keywords_unchecked(state: &GameState, id: ObjectId, wanted: Keyword
                 found = found | keyword;
             }
         }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        found = found | crate::popular_w08_v1::counter_keywords(state, id);
     }
     if asks(Keywords::LIFELINK)
         && obj.v4.lifelink_keyword_counters > 0

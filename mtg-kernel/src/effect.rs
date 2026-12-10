@@ -7487,7 +7487,7 @@ fn generic_mana_cost(generic: u8) -> Cost {
 /// Ward trigger begins resolving, where an earlier Ward may already have
 /// countered the shared targeter.
 #[allow(clippy::too_many_arguments)]
-fn validate_ward_targeter_provenance(
+pub(crate) fn validate_ward_targeter_provenance(
     state: &GameState,
     ward_target: StackTargetContractV4,
     ward_controller: PlayerId,
@@ -8392,6 +8392,10 @@ fn leaf_staged_draw(
         }
         // K'un-Lun Warrior stages one draw at the leaf after payment.
         E::Pf1aV1(Pf1aOpV1::KunLunV1) => Some((PlayerRef::Controller, 1, Vec::new())),
+        #[cfg(feature = "popular-202612-fixtures")]
+        E::PopularW08V1(crate::popular_w08_v1::OpV1::SaltVampire) => {
+            Some((PlayerRef::Target(0), 1, Vec::new()))
+        }
         // Keep Watch stages one draw per attacking creature at resolution.
         E::Pf2aV1(crate::eternal_pauper_pf2a_v1::Pf2aOpV1::KeepWatchV1) => Some((
             PlayerRef::Controller,
@@ -20718,6 +20722,10 @@ pub(crate) fn linked_hand_exile_kind(card_def: u16) -> Option<LinkedHandExileKin
 }
 
 pub(crate) fn battlefield_exile_until_source_leaves(card_def: u16) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w08_v1::starcage_definition(card_def) {
+        return true;
+    }
     matches!(
         crate::card_def::CARD_DEFS[card_def as usize].name,
         "Brutal Cathar"
@@ -20749,6 +20757,8 @@ pub(crate) fn return_cards_exiled_until_source_leaves(
     if crate::linked_aura_operation_v1::defer_departure(state, source, left_zone_change_count) {
         return Ok(());
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w08_v1::return_starcage(state, source, left_zone_change_count)?;
     if state.engine.linked_exile_records.iter().any(|record| {
         record.source.source == source
             && record.source.zone_change_count == left_zone_change_count

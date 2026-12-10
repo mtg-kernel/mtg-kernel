@@ -4896,6 +4896,10 @@ fn additional_mana_abilities_for(name: &str) -> String {
 
 fn object_name_for(name: &str) -> &str {
     #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w08_v1::object_name_for(name) {
+        return value;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
     if let Some(value) = build_popular_w03_v1::object_name_for(name) {
         return value;
     }
@@ -5385,6 +5389,7 @@ fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAbilityRecipe
     #[cfg(feature = "popular-202612-fixtures")]
     for lookup in [
         build_popular_w02_v1::activated_ability_recipes_for,
+        build_popular_w08_v1::activated_ability_recipes_for,
         build_popular_w03_v1::activated_ability_recipes_for,
         build_popular_w05_v1::activated_ability_recipes_for,
         build_popular_w01_v1::activated_ability_recipes_for,
@@ -7676,6 +7681,13 @@ fn spell_cannot_be_countered_for(card: &CardJson) -> bool {
 }
 
 fn ward_cost_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w08_v1::ward_cost_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     match name {
         "Tolarian Terror" | "Cackling Prowler" => "Some(WardCostDef::Generic(2))",
         "Koma, World-Eater" => "Some(WardCostDef::Generic(4))",
@@ -11977,6 +11989,10 @@ fn subtype_variant(t: &str) -> &'static str {
         "Grist" => "Subtype::Grist",
         "Nissa" => "Subtype::Nissa",
         "Pegasus" => "Subtype::Pegasus",
+        #[cfg(feature = "popular-202612-fixtures")]
+        "Kree" => "Subtype::Kree",
+        #[cfg(feature = "popular-202612-fixtures")]
+        "Dellian" => "Subtype::Dellian",
         #[cfg(feature = "popular-202612-fixtures")]
         "Ashiok" => "Subtype::Ashiok",
         #[cfg(feature = "popular-202612-fixtures")]

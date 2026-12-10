@@ -514,6 +514,10 @@ pub(crate) fn combat_impulse_grant(
 }
 
 pub(crate) fn activation_allowed(state: &GameState, id: ObjectId, index: usize) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if !crate::popular_w08_v1::power_up_allowed(state, id, index) {
+        return false;
+    }
     if !crate::mild_mannered_librarian_v1::activation_allowed(state, id, index) {
         return false;
     }
@@ -532,6 +536,8 @@ pub(crate) fn activation_allowed(state: &GameState, id: ObjectId, index: usize) 
 }
 
 pub(crate) fn activation_paid(state: &mut GameState, id: ObjectId, index: usize) {
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w08_v1::power_up_paid(state, id, index);
     crate::mild_mannered_librarian_v1::activation_paid(state, id, index);
     if crate::card_def::CARD_DEFS[state.objects.get(id).card_def as usize].name == "Surge Engine"
         && index == 2
@@ -740,6 +746,16 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
         let snapshot = counter_transfer_snapshot(state, source);
         // Round 21 (A1): every exit carries the staged work back.
         let transferred = crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+            #[cfg(feature = "popular-202612-fixtures")]
+            crate::popular_w08_v1::transfer_counters(
+                staged,
+                crate::state::ObjectLinkV4 {
+                    object: source.source,
+                    zone_change_count: source.zone_change_count,
+                },
+                target,
+                ctx.controller,
+            )?;
             apply_counter_transfer(staged, target, ctx.controller, snapshot)
                 .map(|_| ())
                 .ok_or_else(|| "counter transfer refused".into())

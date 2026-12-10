@@ -161,6 +161,11 @@ pub(crate) fn replace_zone_change(state: &GameState, change: &mut event::ZoneCha
     let is_token = live.v4.is_token;
     match change.to_zone {
         Zone::Graveyard => {
+            #[cfg(feature = "popular-202612-fixtures")]
+            if crate::popular_w08_v1::vren_replaces_death(state, change.object) {
+                change.to_zone = Zone::Exile;
+                return;
+            }
             let owner = live.owner;
             #[cfg(feature = "popular-202612-fixtures")]
             if crate::popular_w03_v1::replaces_graveyard_entry(state, change.object) {

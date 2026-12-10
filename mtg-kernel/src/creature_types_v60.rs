@@ -677,6 +677,10 @@ pub const fn canonical_native_type(subtype: Subtype) -> Option<CreatureTypeV60> 
         Subtype::Nissa => None,
         Subtype::Pegasus => Some(CreatureTypeV60::Pegasus),
         #[cfg(feature = "popular-202612-fixtures")]
+        Subtype::Kree => Some(CreatureTypeV60::Kree),
+        #[cfg(feature = "popular-202612-fixtures")]
+        Subtype::Dellian => None,
+        #[cfg(feature = "popular-202612-fixtures")]
         Subtype::Ashiok => None,
         #[cfg(feature = "popular-202612-fixtures")]
         Subtype::Officer => Some(CreatureTypeV60::Officer),

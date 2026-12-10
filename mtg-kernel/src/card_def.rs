@@ -560,6 +560,10 @@ pub enum Subtype {
     /// token), stable id 780. A creature type.
     Pegasus = 780,
     #[cfg(feature = "popular-202612-fixtures")]
+    Kree = 794,
+    #[cfg(feature = "popular-202612-fixtures")]
+    Dellian = 792,
+    #[cfg(feature = "popular-202612-fixtures")]
     Ashiok = 791,
     #[cfg(feature = "popular-202612-fixtures")]
     Officer = 790,
@@ -995,6 +999,8 @@ impl Subtype {
         #[cfg(feature = "eternal-fixtures")]
         Subtype::Pegasus,
         #[cfg(feature = "popular-202612-fixtures")]
+        Subtype::Kree,
+        #[cfg(feature = "popular-202612-fixtures")]
         Subtype::Officer,
     ];
 
@@ -1272,6 +1278,10 @@ impl Subtype {
             774 => Subtype::Nissa,
             780 => Subtype::Pegasus,
             #[cfg(feature = "popular-202612-fixtures")]
+            794 => Subtype::Kree,
+            #[cfg(feature = "popular-202612-fixtures")]
+            792 => Subtype::Dellian,
+            #[cfg(feature = "popular-202612-fixtures")]
             791 => Subtype::Ashiok,
             #[cfg(feature = "popular-202612-fixtures")]
             790 => Subtype::Officer,
@@ -1530,6 +1540,10 @@ impl Subtype {
             Subtype::Nissa => false,
             Subtype::Pegasus => true,
             #[cfg(feature = "popular-202612-fixtures")]
+            Subtype::Kree => true,
+            #[cfg(feature = "popular-202612-fixtures")]
+            Subtype::Dellian => false,
+            #[cfg(feature = "popular-202612-fixtures")]
             Subtype::Ashiok => false,
             #[cfg(feature = "popular-202612-fixtures")]
             Subtype::Officer => true,
@@ -1579,6 +1593,10 @@ impl Subtype {
     /// materializes every true entry into an object's effective subtype set;
     /// card, artifact, enchantment, and land subtypes remain excluded.
     pub const fn is_creature_type(self) -> bool {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if matches!(self, Subtype::Kree) {
+            return true;
+        }
         #[cfg(feature = "popular-202612-fixtures")]
         if matches!(self, Subtype::Officer) {
             return true;

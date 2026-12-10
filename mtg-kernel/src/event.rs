@@ -7156,6 +7156,16 @@ fn materialize_event_v1(
                         #[cfg(feature = "standard-magezero-fixtures")]
                         crate::standard_statics_v1::record_creature_stats_lki(state, z.object);
                     }
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    if z.to_zone == Zone::Exile
+                        && crate::eternal_legacy_e9a_v1::left_as_creature(
+                            state,
+                            z.object,
+                            state.objects.get(z.object).zone_change_count,
+                        )
+                    {
+                        crate::popular_w08_v1::note_exile(state, controller_before);
+                    }
                     crate::ashroot_animist_v1::before_departure_with_power(
                         state,
                         z.object,

@@ -258,3 +258,449 @@ fn mockingbird_reanimated_can_copy_only_a_zero_mana_creature() {
     assert!(keyword(&state, bird, Keywords::FLYING));
     assert!(!state.objects.get(bird).v4.is_token);
 }
+
+#[test]
+fn salt_vampire_private_look_optional_exile_then_opponent_draws() {
+    for exile in [true, false] {
+        let mut state = plains();
+        let land = put(&mut state, P1, "Mountain", Zone::Hand);
+        let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
+        let vampire = put(&mut state, P0, "Salt Vampire", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::B], 1);
+        act(&mut state, Action::CastSpell(vampire));
+        assert!(
+            matches!(settle(&mut state), Some(Decision::ChooseTargets { legal_targets, .. })
+            if legal_targets == vec![Target::Player(P1)])
+        );
+        choose_target(&mut state, Target::Player(P1));
+        assert!(
+            matches!(settle(&mut state), Some(Decision::ChooseEffectTargets {
+            player: P0, legal_targets, can_finish: true, max_targets: 1, ..
+        }) if legal_targets == vec![Target::Object(bolt)])
+        );
+        assert!(keyword(&state, vampire, Keywords::LIFELINK));
+        assert_eq!(state.known_hand_cards(P0, P1).len(), 2);
+        act(
+            &mut state,
+            if exile {
+                Action::ChooseEffectTarget(Target::Object(bolt))
+            } else {
+                Action::FinishEffectSelection
+            },
+        );
+        settled(&mut state);
+        assert_eq!(
+            zone(&state, bolt),
+            if exile { Zone::Exile } else { Zone::Hand }
+        );
+        assert_eq!(zone(&state, land), Zone::Hand);
+        assert_eq!(state.players[1].hand.len(), 2);
+        assert_eq!(state.players[1].library.len(), if exile { 19 } else { 20 });
+        assert_eq!(
+            state.known_hand_cards(P0, P1).len(),
+            if exile { 1 } else { 2 }
+        );
+        assert!(state.players[0].hand.is_empty());
+    }
+}
+
+#[test]
+fn salt_vampire_looks_even_when_the_only_card_is_a_land() {
+    let mut state = plains();
+    put(&mut state, P1, "Plains", Zone::Hand);
+    let vampire = put(&mut state, P0, "Salt Vampire", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    act(&mut state, Action::CastSpell(vampire));
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseTargets { .. })
+    ));
+    choose_target(&mut state, Target::Player(P1));
+    settled(&mut state);
+    assert_eq!(state.known_hand_cards(P0, P1).len(), 1);
+    assert_eq!(state.players[1].library.len(), 20);
+}
+
+fn tokens(state: &GameState, player: PlayerId, name: &str) -> Vec<ObjectId> {
+    state.players[player.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|&obj| {
+            let live = state.objects.get(obj);
+            live.v4.is_token && live.card_def == id(name)
+        })
+        .collect()
+}
+
+fn cast_starcage(state: &mut GameState) -> ObjectId {
+    let cage = put(state, P0, "Pinnacle Starcage", Zone::Hand);
+    pool(state, P0, &[ManaColor::W, ManaColor::W], 1);
+    act(state, Action::CastSpell(cage));
+    settled(state);
+    cage
+}
+
+#[test]
+fn starcage_includes_artifact_lands_returns_or_recycles_only_linked_cards() {
+    let mut state = plains();
+    let land = put(&mut state, P0, "Seat of the Synod", Zone::Battlefield);
+    let elf = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+    let other = put(&mut state, P0, "Plains", Zone::Exile);
+    let big = put(&mut state, P1, "Mulldrifter", Zone::Battlefield);
+    let enchantment = put(&mut state, P1, "Exploration", Zone::Battlefield);
+    token(&mut state, P1, "Robot Token");
+    let cage = cast_starcage(&mut state);
+    assert_eq!(zone(&state, land), Zone::Exile);
+    assert_eq!(zone(&state, elf), Zone::Exile);
+    assert_eq!(zone(&state, enchantment), Zone::Battlefield);
+    assert_eq!(zone(&state, big), Zone::Battlefield);
+    assert!(tokens(&state, P1, "Robot Token").is_empty());
+    pool(&mut state, P0, &[ManaColor::W, ManaColor::W], 6);
+    act(&mut state, Action::ActivateAbility(cage, 0));
+    let mut interrupted = state.clone();
+    let spell = put(&mut interrupted, P0, "Disenchant", Zone::Hand);
+    pool(&mut interrupted, P0, &[ManaColor::W], 1);
+    act(&mut interrupted, Action::CastSpell(spell));
+    choose_target(&mut interrupted, Target::Object(cage));
+    settled(&mut interrupted);
+    assert!(interrupted.players[0].battlefield.contains(&land));
+    assert!(interrupted.players[1].battlefield.contains(&elf));
+    assert!(tokens(&interrupted, P0, "Robot Token").is_empty());
+
+    settled(&mut state);
+    for card in [land, elf, cage] {
+        assert_eq!(zone(&state, card), Zone::Graveyard);
+    }
+    assert_eq!(zone(&state, other), Zone::Exile);
+    assert_eq!(tokens(&state, P0, "Robot Token").len(), 2);
+}
+
+#[test]
+fn starcage_graveyard_replacement_makes_no_robot_and_breaks_the_link() {
+    let mut state = plains();
+    let elf = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    let cage = cast_starcage(&mut state);
+    put(&mut state, P1, "Rest in Peace", Zone::Battlefield);
+    pool(&mut state, P0, &[ManaColor::W, ManaColor::W], 6);
+    act(&mut state, Action::ActivateAbility(cage, 0));
+    settled(&mut state);
+    assert!(tokens(&state, P0, "Robot Token").is_empty());
+    assert_eq!(zone(&state, cage), Zone::Exile);
+    // Exiling an already exiled card makes a new object (CR 400.8).
+    assert_eq!(zone(&state, elf), Zone::Exile);
+}
+
+fn activatable(state: &mut GameState, object: ObjectId, index: u8) -> bool {
+    matches!(next(state), Decision::CastSpellOrPass { activatable_abilities, .. }
+        if activatable_abilities.contains(&(object, index)))
+}
+
+#[test]
+fn professor_dellian_fel_four_loyalty_modes_and_persistent_targeted_emblem() {
+    use mtg_kernel::event::{self, ProposedEvent};
+    use mtg_kernel::planeswalker_v1::{change_loyalty, loyalty};
+
+    let mut state = plains();
+    let walker = put(&mut state, P0, "Professor Dellian Fel", Zone::Hand);
+    let elf = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+    pool(&mut state, P0, &[ManaColor::B, ManaColor::G], 2);
+    act(&mut state, Action::CastSpell(walker));
+    settled(&mut state);
+    assert_eq!(loyalty(&state, walker), Some(5));
+    assert!(!activatable(&mut state, walker, 3));
+    for mode in 0..3 {
+        let mut branch = state.clone();
+        act(&mut branch, Action::ActivateAbility(walker, mode));
+        if mode == 2 {
+            choose_target(&mut branch, Target::Object(elf));
+        }
+        settled(&mut branch);
+        assert_eq!(loyalty(&branch, walker), Some([7, 5, 2][mode as usize]));
+        assert_eq!(branch.players[0].life, [23, 19, 20][mode as usize]);
+        assert_eq!(branch.players[0].hand.len(), usize::from(mode == 1));
+        assert_eq!(
+            zone(&branch, elf),
+            if mode == 2 {
+                Zone::Graveyard
+            } else {
+                Zone::Battlefield
+            }
+        );
+        assert!(!activatable(&mut branch, walker, 0));
+    }
+
+    change_loyalty(&mut state, walker, 1);
+    act(&mut state, Action::ActivateAbility(walker, 3));
+    settled(&mut state);
+    assert_eq!(zone(&state, walker), Zone::Graveyard);
+    event::propose_and_commit(&mut state, ProposedEvent::life_gain(P1, 2));
+    settled(&mut state);
+    event::propose_and_commit(&mut state, ProposedEvent::life_gain(P0, 4));
+    assert!(
+        matches!(settle(&mut state), Some(Decision::ChooseTargets { legal_targets, .. })
+        if legal_targets == vec![Target::Player(P1)])
+    );
+    choose_target(&mut state, Target::Player(P1));
+    settled(&mut state);
+    assert_eq!(state.players[1].life, 18);
+}
+
+#[test]
+fn vren_counts_prior_exiles_tokens_and_replaced_deaths_but_only_for_opponents() {
+    use mtg_kernel::event::{self, ProposedEvent};
+    let mut state = plains();
+    let early = token(&mut state, P1, "Robot Token");
+    let own = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    let elf = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+    let artifact = put(&mut state, P1, "Sol Ring", Zone::Battlefield);
+    for object in [early, artifact] {
+        event::propose_and_commit(&mut state, ProposedEvent::zone_change(object, Zone::Exile));
+    }
+    let vren = put(&mut state, P0, "Vren, the Relentless", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U, ManaColor::B], 2);
+    act(&mut state, Action::CastSpell(vren));
+    settled(&mut state);
+    event::propose_and_commit_batch(
+        &mut state,
+        [own, elf]
+            .into_iter()
+            .map(|id| ProposedEvent::zone_change(id, Zone::Graveyard))
+            .collect(),
+    );
+    settled(&mut state);
+    assert_eq!(zone(&state, own), Zone::Graveyard);
+    assert_eq!(zone(&state, elf), Zone::Exile);
+
+    state.step = Step::Main2;
+    act(&mut state, Action::Pass);
+    act(&mut state, Action::Pass);
+    settled(&mut state);
+    assert_eq!(state.step, Step::End);
+    let rats = tokens(&state, P0, "Vren Rat Token");
+    assert_eq!(rats.len(), 2);
+    for &rat in &rats {
+        assert!(has_subtype(&state, rat, Subtype::Rat));
+        assert_eq!(power_toughness(&state, rat), (3, 3));
+    }
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(vren, Zone::Graveyard),
+    );
+    assert_eq!(power_toughness(&state, rats[0]), (2, 2));
+}
+
+#[test]
+fn vren_ward_two_and_simultaneous_removal() {
+    use mtg_kernel::event::{self, ProposedEvent};
+    let mut state = plains();
+    let vren = put(&mut state, P1, "Vren, the Relentless", Zone::Battlefield);
+    let elf = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::R], 2);
+    act(&mut state, Action::CastSpell(bolt));
+    choose_target(&mut state, Target::Object(vren));
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectBoolean { player: P0, .. })
+    ));
+    let mut decline = state.clone();
+    act(&mut decline, Action::ChooseEffectBoolean(false));
+    settled(&mut decline);
+    assert_eq!(decline.objects.get(vren).damage, 0);
+    act(&mut state, Action::ChooseEffectBoolean(true));
+    settled(&mut state);
+    assert_eq!(state.objects.get(vren).damage, 3);
+    assert_eq!(state.players[0].mana_pool[ManaColor::C.pool_index()], 0);
+    event::propose_and_commit_batch(
+        &mut state,
+        [vren, elf]
+            .into_iter()
+            .map(|id| ProposedEvent::zone_change(id, Zone::Graveyard))
+            .collect(),
+    );
+    assert_eq!(zone(&state, vren), Zone::Graveyard);
+    assert_eq!(zone(&state, elf), Zone::Exile);
+}
+
+#[test]
+fn qarsi_revenant_renew_exiles_as_cost_only_at_sorcery_speed_and_grants_counters() {
+    use mtg_kernel::event::{self, ProposedEvent};
+    let mut state = plains();
+    let revenant = put(&mut state, P0, "Qarsi Revenant", Zone::Hand);
+    let creature = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+    pool(&mut state, P0, &[ManaColor::B, ManaColor::B], 1);
+    act(&mut state, Action::CastSpell(revenant));
+    settled(&mut state);
+    let keys = [Keywords::FLYING, Keywords::DEATHTOUCH, Keywords::LIFELINK];
+    for key in keys {
+        assert!(keyword(&state, revenant, key));
+    }
+    pool(&mut state, P0, &[ManaColor::B], 2);
+    assert!(!activatable(&mut state, revenant, 0));
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(revenant, Zone::Graveyard),
+    );
+    state.step = Step::End;
+    assert!(!activatable(&mut state, revenant, 0));
+    state.step = Step::Main2;
+    assert!(activatable(&mut state, revenant, 0));
+    act(&mut state, Action::ActivateAbility(revenant, 0));
+    choose_target(&mut state, Target::Object(creature));
+    let _ = next(&mut state);
+    assert_eq!(zone(&state, revenant), Zone::Exile);
+    assert!(!keyword(&state, creature, Keywords::FLYING));
+
+    let mut blink = state.clone();
+    for zone in [Zone::Exile, Zone::Battlefield] {
+        event::propose_and_commit(&mut blink, ProposedEvent::zone_change(creature, zone));
+    }
+    settled(&mut blink);
+    settled(&mut state);
+    for key in keys {
+        assert!(!keyword(&blink, creature, key));
+        assert!(keyword(&state, creature, key));
+    }
+    assert_eq!(state.objects.get(creature).v4.lifelink_keyword_counters, 1);
+    for zone in [Zone::Exile, Zone::Battlefield] {
+        event::propose_and_commit(&mut state, ProposedEvent::zone_change(creature, zone));
+    }
+    for key in keys {
+        assert!(!keyword(&state, creature, key));
+    }
+}
+
+#[test]
+fn captain_marvel_flash_reduced_once_per_incarnation_and_normal_cost_later() {
+    use mtg_kernel::event::{self, ProposedEvent};
+    let mut state = plains();
+    state.step = Step::End;
+    let captain = put(
+        &mut state,
+        P0,
+        "Captain Marvel, Earth's Protector",
+        Zone::Hand,
+    );
+    pool(&mut state, P0, &[ManaColor::W, ManaColor::W], 3);
+    act(&mut state, Action::CastSpell(captain));
+    settled(&mut state);
+    assert!(keyword(&state, captain, Keywords::FLYING));
+    assert!(keyword(&state, captain, Keywords::LIFELINK));
+
+    let mut later = state.clone();
+    later
+        .objects
+        .get_mut(captain)
+        .v4
+        .entered_battlefield_this_turn = false;
+    pool(&mut later, P0, &[ManaColor::W, ManaColor::W], 4);
+    assert!(!activatable(&mut later, captain, 0));
+    pool(&mut later, P0, &[], 1);
+    act(&mut later, Action::ActivateAbility(captain, 0));
+    settled(&mut later);
+    assert_eq!(later.players[0].mana_pool, [0; 6]);
+
+    pool(&mut state, P0, &[], 1);
+    assert!(!activatable(&mut state, captain, 0));
+    pool(&mut state, P0, &[], 1);
+    act(&mut state, Action::ActivateAbility(captain, 0));
+    let _ = next(&mut state);
+    assert_eq!(state.players[0].mana_pool, [0; 6]);
+    pool(&mut state, P0, &[ManaColor::W, ManaColor::W], 5);
+    assert!(!activatable(&mut state, captain, 0));
+    settled(&mut state);
+    assert_eq!(power_toughness(&state, captain), (6, 5));
+    assert!(keyword(&state, captain, Keywords::INDESTRUCTIBLE));
+    state
+        .objects
+        .get_mut(captain)
+        .v4
+        .ability_uses_this_turn
+        .clear();
+    assert!(!activatable(&mut state, captain, 0));
+    for zone in [Zone::Exile, Zone::Battlefield] {
+        event::propose_and_commit(&mut state, ProposedEvent::zone_change(captain, zone));
+    }
+    assert!(activatable(&mut state, captain, 0));
+    assert!(!keyword(&state, captain, Keywords::INDESTRUCTIBLE));
+}
+
+const UNAGI: &str = "The Unagi of Kyoshi Island";
+
+#[test]
+fn unagi_flash_and_second_draw_even_in_a_batch_of_three() {
+    let mut state = plains();
+    state.step = Step::End;
+    let unagi = put(&mut state, P0, UNAGI, Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U, ManaColor::U], 3);
+    act(&mut state, Action::CastSpell(unagi));
+    settled(&mut state);
+    let spell = put(&mut state, P0, "Ancestral Recall", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U], 0);
+    act(&mut state, Action::CastSpell(spell));
+    choose_target(&mut state, Target::Player(P1));
+    settled(&mut state);
+    assert_eq!(state.players[1].hand.len(), 3);
+    assert_eq!(state.players[0].hand.len(), 2);
+}
+
+#[test]
+fn unagi_ward_all_mana_all_taps_mixed_or_decline() {
+    for tap_count in [0, 2, 4] {
+        let mut state = plains();
+        let unagi = put(&mut state, P1, UNAGI, Zone::Battlefield);
+        let mut payers = Vec::new();
+        for i in 0..tap_count {
+            let id = if i % 2 == 0 {
+                put(&mut state, P0, "Ravenous Rats", Zone::Battlefield)
+            } else {
+                token(&mut state, P0, "Robot Token")
+            };
+            state.objects.get_mut(id).summoning_sick = true;
+            payers.push(id);
+        }
+        let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::R], 4 - tap_count);
+        act(&mut state, Action::CastSpell(bolt));
+        choose_target(&mut state, Target::Object(unagi));
+        assert!(matches!(
+            settle(&mut state),
+            Some(Decision::ChooseEffectOption {
+                player: P0,
+                option_count: 2,
+                ..
+            })
+        ));
+        let mut decline = state.clone();
+        act(&mut decline, Action::ChooseEffectOption(0));
+        settled(&mut decline);
+        assert_eq!(decline.objects.get(unagi).damage, 0);
+        assert!(payers.iter().all(|&id| !decline.objects.get(id).tapped));
+        act(&mut state, Action::ChooseEffectOption(1));
+        for id in payers {
+            assert!(
+                matches!(settle(&mut state), Some(Decision::ChooseEffectTargets { player: P0, legal_targets, .. })
+                if legal_targets.contains(&Target::Object(id)))
+            );
+            act(&mut state, Action::ChooseEffectTarget(Target::Object(id)));
+        }
+        settled(&mut state);
+        assert_eq!(state.objects.get(unagi).damage, 3);
+        assert_eq!(state.players[0].mana_pool, [0; 6]);
+    }
+}
+
+#[test]
+fn unagi_cannot_pay_twice_with_the_same_artifact_mana_source() {
+    let mut state = plains();
+    let unagi = put(&mut state, P1, UNAGI, Zone::Battlefield);
+    let den = put(&mut state, P0, "Ancient Den", Zone::Battlefield);
+    let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::R], 2);
+    act(&mut state, Action::CastSpell(bolt));
+    choose_target(&mut state, Target::Object(unagi));
+    settled(&mut state);
+    assert_eq!(state.objects.get(unagi).damage, 0);
+    assert!(!state.objects.get(den).tapped);
+}

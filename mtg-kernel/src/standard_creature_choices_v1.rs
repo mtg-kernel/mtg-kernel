@@ -30,10 +30,12 @@ pub enum CounterKindV1 {
     Charge,
     Net,
     Loyalty,
+    #[cfg(feature = "popular-202612-fixtures")]
+    Keyword(crate::popular_w08_v1::CounterV1),
 }
 
 impl CounterKindV1 {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 12 + 3 * cfg!(feature = "popular-202612-fixtures") as usize] = [
         Self::PlusOne,
         Self::MinusOne,
         Self::MinusToughness,
@@ -46,6 +48,12 @@ impl CounterKindV1 {
         Self::Charge,
         Self::Net,
         Self::Loyalty,
+        #[cfg(feature = "popular-202612-fixtures")]
+        Self::Keyword(crate::popular_w08_v1::CounterV1::Flying),
+        #[cfg(feature = "popular-202612-fixtures")]
+        Self::Keyword(crate::popular_w08_v1::CounterV1::Deathtouch),
+        #[cfg(feature = "popular-202612-fixtures")]
+        Self::Keyword(crate::popular_w08_v1::CounterV1::Indestructible),
     ];
 }
 
@@ -63,6 +71,8 @@ pub(crate) fn counter_count(
         CounterKindV1::Lore => i32::from(o.counters.lore),
         CounterKindV1::Oil => i32::from(o.counters.oil),
         CounterKindV1::Lifelink => i32::from(o.v4.lifelink_keyword_counters),
+        #[cfg(feature = "popular-202612-fixtures")]
+        CounterKindV1::Keyword(kind) => crate::popular_w08_v1::counter_count(state, id, kind),
         CounterKindV1::Time => i32::from(o.v4.time_counters_v1),
         CounterKindV1::Finality => {
             i32::from(o.v4.creature_upgrade.as_ref().map_or(0, |u| u.finality))
@@ -93,6 +103,8 @@ fn remove_counter(state: &mut GameState, id: crate::ids::ObjectId, kind: Counter
         CounterKindV1::Lore => o.counters.lore -= 1,
         CounterKindV1::Oil => o.counters.oil -= 1,
         CounterKindV1::Lifelink => o.v4.lifelink_keyword_counters -= 1,
+        #[cfg(feature = "popular-202612-fixtures")]
+        CounterKindV1::Keyword(kind) => crate::popular_w08_v1::remove_counter(state, id, kind),
         CounterKindV1::Time => o.v4.time_counters_v1 -= 1,
         CounterKindV1::Finality => o.v4.creature_upgrade.as_mut().unwrap().finality -= 1,
         #[cfg(feature = "standard-magezero-fixtures")]
@@ -419,6 +431,8 @@ impl CreatureChoiceOptionV1 {
                     CounterKindV1::Lore => "lore",
                     CounterKindV1::Oil => "oil",
                     CounterKindV1::Lifelink => "lifelink",
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    CounterKindV1::Keyword(kind) => kind.label(),
                     CounterKindV1::Time => "time",
                     CounterKindV1::Finality => "finality",
                     CounterKindV1::Charge => "charge",

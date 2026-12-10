@@ -4890,6 +4890,13 @@ pub(crate) fn scale_loyalty_counters_v48(
 
 /// Whether `object` has any counters on it.
 fn has_counters(state: &GameState, object: ObjectId) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w08_v1::CounterV1::ALL
+        .into_iter()
+        .any(|kind| crate::popular_w08_v1::counter_count(state, object, kind) > 0)
+    {
+        return true;
+    }
     let live = state.objects.get(object);
     let counters = &live.counters;
     counters.plus1_plus1 > 0
@@ -6472,6 +6479,9 @@ pub(crate) fn cauldron_activation_allowed(
     if !activation_allowed(state, host, def, usize::from(local)) {
         return false;
     }
+    let once = def.name == "Surge Engine" && local == 2;
+    #[cfg(feature = "popular-202612-fixtures")]
+    let once = once || (def.name == crate::popular_w08_v1::CAPTAIN && local == 0);
     let used = state.standard_v1.as_ref().map_or(0, |standard| {
         standard
             .cauldron_uses
@@ -6482,8 +6492,7 @@ pub(crate) fn cauldron_activation_allowed(
                     && d.object == donor
                     && d.zone_change_count == state.objects.get(donor).zone_change_count
                     && *i == local
-                    && ((def.name == "Surge Engine" && local == 2)
-                        || (*t == state.turn_key_v1() && *p == state.active_player))
+                    && (once || (*t == state.turn_key_v1() && *p == state.active_player))
             })
             .count()
     });
@@ -6498,6 +6507,8 @@ pub(crate) fn cauldron_activation_allowed(
             !crate::engine::has_effective_keyword(state, host, Keywords::DEFENDER)
         }
         ("Surge Engine", 2) => crate::engine::object_color_mask(state, host) & 2 != 0 && used == 0,
+        #[cfg(feature = "popular-202612-fixtures")]
+        (crate::popular_w08_v1::CAPTAIN, 0) => used == 0,
         ("Hired Claw", 0) => {
             state.player_lost_life_this_turn_v1(state.objects.get(host).controller.opponent())
         }
