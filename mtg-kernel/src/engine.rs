@@ -33237,6 +33237,8 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
 /// crossing ends the expiration at once (no later stage, scan or removal),
 /// and the caller, which checks the same latch, stops too.
 fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w05_v1::cleanup(state);
     crate::standard_cards_v1::cleanup(state);
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());

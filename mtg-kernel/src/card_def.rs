@@ -2958,6 +2958,9 @@ pub enum EntersTappedUnlessControllerDef {
     /// Abandoned Air Temple: "unless you control a basic land". Appended for
     /// the eternal catalog (wave C2b).
     ControlsBasicLandV1,
+    /// Conditional entry on either of two land types.
+    #[cfg(feature = "popular-202612-fixtures")]
+    ControlsEitherSubtypeV1(Subtype, Subtype),
 }
 
 /// An activation restriction on one additional printed mana ability

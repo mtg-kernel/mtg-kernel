@@ -1043,6 +1043,10 @@ pub fn card_rules(card_id: u16) -> CardRulesV1 {
                     // Vocabulary gap: no turn-number read.
                     out.atoms.push(Atom::Opaque)
                 }
+                #[cfg(feature = "popular-202612-fixtures")]
+                crate::card_def::EntersTappedUnlessControllerDef::ControlsEitherSubtypeV1(..) => {
+                    out.atoms.push(Atom::Opaque)
+                }
                 crate::card_def::EntersTappedUnlessControllerDef::ControlsBasicLandV1 => {
                     // Vocabulary gap: no basic-supertype read.
                     out.atoms.push(Atom::Opaque)

@@ -9351,6 +9351,8 @@ pub(crate) fn log_spell_cast_with_targets(
     if state.engine.event_history.push(committed).is_err() {
         return;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w05_v1::note_cast(state, spell, controller);
     let kaito_cast = state.engine.event_history.len() - 1;
     if crate::effect::thousand_year_storm_v1::record_cast(state, spell, storm_targets).is_err() {
         crate::step_bound_v1::establish_halt_v1(
@@ -9690,6 +9692,18 @@ fn permanent_enters_battlefield_tapped(
                 !(state.active_player == controller
                     && state.own_turn_count_v1(controller) <= u32::from(turns))
             }
+            #[cfg(feature = "popular-202612-fixtures")]
+            EntersTappedUnlessControllerDef::ControlsEitherSubtypeV1(first, second) => !state
+                .players[controller.index()]
+                .battlefield
+                .iter()
+                .copied()
+                .any(|id| {
+                    id != object
+                        && state.objects.get(id).zone == Zone::Battlefield
+                        && (crate::engine::has_effective_subtype(state, id, first)
+                            || crate::engine::has_effective_subtype(state, id, second))
+                }),
             EntersTappedUnlessControllerDef::ControlsBasicLandV1 => !state.players
                 [controller.index()]
             .battlefield
