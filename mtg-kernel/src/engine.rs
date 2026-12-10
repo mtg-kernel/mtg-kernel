@@ -21774,31 +21774,21 @@ fn advance_historical_preflight(
     linked_decision.unwrap_or_else(|| crate::linked_aura_operation_v1::advance(state))
 }
 
-pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision {
-    if halt_on_invalid_battlefield_pt(state) {
-        let (mechanic, source) = state.engine.halted.expect("PT refusal halted");
-        return Decision::Halted { mechanic, source };
-    }
+/// The halt the advance records for a world whose saved state fails one of
+/// its validations, in the order they run (`None`: all pass). Read only;
+/// [`advance_without_linked_aura_v1`] runs it in a metered frame.
+fn advance_validation_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId)> {
+    let invalid = |source| Some((UnsupportedMechanic::InvalidEffectContinuation, source));
     if crate::bloodthirsty_conqueror_v49::validate(state).is_err()
         || crate::snack_wide_life_v59::validate(state).is_err()
     {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return invalid(ObjectId(0));
     }
     if crate::high_society_hunter_custody_v45::validate(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source: ObjectId(0),
-        };
+        return invalid(ObjectId(0));
     }
     if crate::faebloom_trick_v43::validate_state(state).is_err() {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return invalid(ObjectId(0));
     }
     // Refuse lost captured Raid owners before refresh, legend, SBA or automatic work.
     if crate::source_power_activation_v1::validate_state(state).is_err()
@@ -21810,51 +21800,33 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         || effect::validate_inspiration_resolution(state).is_err()
         || effect::validate_vampire_gourmand_state(state).is_err()
     {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return invalid(ObjectId(0));
     }
     if crate::ashroot_animist_v1::validate_state(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source: ObjectId(0),
-        };
+        return invalid(ObjectId(0));
     }
     if crate::stromkirk_bloodthief_v1::validate_state(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source: ObjectId(0),
-        };
+        return invalid(ObjectId(0));
     }
     if crate::extra_turn_v1::validate(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source: ObjectId(0),
-        };
+        return invalid(ObjectId(0));
     }
     if effect::crystal_prevention_v1::validate(state).is_err() {
-        let source = state
-            .engine
-            .pending_effect
-            .as_ref()
-            .map(|p| p.ctx.source)
-            .or_else(|| {
-                state
-                    .stack
-                    .iter()
-                    .find(|i| i.v4.crystal_prevention_started_v1.0.is_some())
-                    .map(|i| i.source)
-            })
-            .unwrap_or(ObjectId(0));
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
-        return Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source,
-        };
+        return invalid(
+            state
+                .engine
+                .pending_effect
+                .as_ref()
+                .map(|p| p.ctx.source)
+                .or_else(|| {
+                    state
+                        .stack
+                        .iter()
+                        .find(|i| i.v4.crystal_prevention_started_v1.0.is_some())
+                        .map(|i| i.source)
+                })
+                .unwrap_or(ObjectId(0)),
+        );
     }
     // A closed Cerberus operation still owns historical authority. Validate it
     // before automatic step/cleanup work can mutate a restored malformed state.
@@ -21864,28 +21836,21 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         || crate::krenko_v1::validate_state(state).is_err()
         || crate::fishing_pole_v39::lifecycle::validate_state(state).is_err()
     {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source: ObjectId(0),
-        };
+        return invalid(ObjectId(0));
     }
     if crate::cerberus_capture_v1::validate_state(state).is_err() {
-        let source = state
-            .engine
-            .event_history
-            .scan_for_v1(&[EventKindV1::CerberusCaptureV1])
-            .iter()
-            .find_map(|event| match event {
-                CommittedEvent::CerberusCaptureV1 { capture } => Some(capture.source.source),
-                _ => None,
-            })
-            .unwrap_or(ObjectId(0));
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
-        return Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source,
-        };
+        return invalid(
+            state
+                .engine
+                .event_history
+                .scan_for_v1(&[EventKindV1::CerberusCaptureV1])
+                .iter()
+                .find_map(|event| match event {
+                    CommittedEvent::CerberusCaptureV1 { capture } => Some(capture.source.source),
+                    _ => None,
+                })
+                .unwrap_or(ObjectId(0)),
+        );
     }
     if crate::effect::sphinx_lore_v1::validate_state(state).is_err()
         || crate::librarian_activation_v1::validate_state(state).is_err()
@@ -21893,8 +21858,35 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         || crate::krenko_v1::validate_state(state).is_err()
         || crate::fishing_pole_v39::lifecycle::validate_state(state).is_err()
     {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
+        return invalid(ObjectId(0));
+    }
+    None
+}
+
+pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision {
+    if halt_on_invalid_battlefield_pt(state) {
+        let (mechanic, source) = state.engine.halted.expect("PT refusal halted");
+        return Decision::Halted { mechanic, source };
+    }
+    // The saved-state validations run in one metered frame
+    // (`step_bound_v1::validate_metered_v1`), as the driver's preflight does
+    // (#1093): the Time Stop journal replays they reach (through
+    // `time_stop_v1::disposed` and `cleanup_boundary`) are work of this
+    // interval, and a crossing inside one settles with its own source before
+    // any validation halt is recorded.
+    let halt = match crate::step_bound_v1::validate_metered_on_driver_world_v1(state, |state| {
+        Ok(advance_validation_halt_v1(state))
+    }) {
+        Ok(halt) => halt,
+        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
+            return crossed.settle_decision(state);
+        }
+        // The checks never refuse: each failure is a halt.
+        Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+            Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)))
+        }
+    };
+    if let Some((mechanic, source)) = halt {
         state.engine.halted = Some((mechanic, source));
         return Decision::Halted { mechanic, source };
     }
@@ -22078,12 +22070,22 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
             if let Some(Decision::ChooseEffectOption { source, .. }) =
                 crate::eternal_legacy_e5b_v1::pending_decision(state)
             {
-                if crate::eternal_legacy_e5b_v1::validate_miracle_offers(state).is_err()
-                    || (state.engine.pending_effect.is_some()
-                        && effect::validate_pending_effect_choice(state).is_err())
-                    || crate::eternal_vintage_e7b_v1::dredge::validate_miracle_draw_step_wait(state)
-                        .is_err()
-                {
+                // In a metered frame (#1093), as every other driver-path
+                // validation of a world this call changes.
+                let checked =
+                    crate::step_bound_v1::validate_metered_on_driver_world_v1(state, |state| {
+                        crate::eternal_legacy_e5b_v1::validate_miracle_offers(state)?;
+                        if state.engine.pending_effect.is_some() {
+                            effect::validate_pending_effect_choice(state)?;
+                        }
+                        crate::eternal_vintage_e7b_v1::dredge::validate_miracle_draw_step_wait(
+                            state,
+                        )
+                    });
+                if let Err(StopV1::Crossed(crossed)) = checked {
+                    return crossed.settle_decision(state);
+                }
+                if checked.is_err() {
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, source));
                     return Decision::Halted {
@@ -23555,7 +23557,16 @@ fn drain_pending_effect_or_decide(state: &mut GameState) -> Option<Decision> {
     {
         return drain_pending_discard_or_decide(state);
     }
-    if let Err(_error) = effect::validate_pending_effect_choice(state) {
+    // In a metered frame (#1093): the owners it validates reach Time Stop
+    // journal replays, work of this interval; a crossing there settles first.
+    let validation = crate::step_bound_v1::validate_metered_on_driver_world_v1(
+        state,
+        effect::validate_pending_effect_choice,
+    );
+    if let Err(StopV1::Crossed(crossed)) = validation {
+        return Some(crossed.settle_decision(state));
+    }
+    if let Err(StopV1::Refused(_error)) = validation {
         #[cfg(test)]
         eprintln!("native_continuation::pending_boundary_validation_rejected: {_error}");
         let source = state
@@ -23621,159 +23632,70 @@ fn resume_owned_pending_effect_in_scope(
     state: &mut GameState,
     item: StackItem,
 ) -> Option<Decision> {
-    let edict_owner = match effect::blasphemous_edict_v1::acquire(state, &item, false) {
-        Ok(owner) => owner,
-        Err(_) => {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return None;
+    // The owners' read-only acquisitions run in one metered frame (#1093):
+    // the saved-state validations they run (the pending effect's owners,
+    // whose checks reach Time Stop journal replays through
+    // `time_stop_v1::disposed`) are work of this interval. A crossing there
+    // settles before any owner is used; any other refusal halts as before.
+    let owners = crate::step_bound_v1::validate_metered_on_driver_world_v1(state, |state| {
+        let edict_owner = effect::blasphemous_edict_v1::acquire(state, &item, false)?;
+        let top_batch_owner = effect::acquire_top_batch_resume_v1(state, &item)?;
+        let tutelage_owner = effect::acquire_tutelage_resume_v1(state, &item)?;
+        let spinner_owner = crate::spinner_of_souls_v1::acquire_resume_owner(state, &item)?;
+        let alesha_owner = effect::alesha_optional_v1::acquire_resume(state, &item)?;
+        let artist_owner = effect::perforating_artist_v1::acquire_resume(state, &item)?;
+        let hunter_owner =
+            crate::high_society_hunter_custody_v45::acquire(state, &item, false, false)?;
+        let inspiration_owner = effect::acquire_inspiration_resolution_owner(state, &item, false)?;
+        let squad_owner = effect::acquire_squad_rallier_resolution_owner(state, &item, false)?;
+        let frenzied_owner = effect::acquire_frenzied_goblin_resolution_owner(state, &item, false)?;
+        let gourmand_owner =
+            effect::acquire_vampire_gourmand_resolution_owner(state, &item, false)?;
+        let crystal_owner = effect::crystal_prevention_v1::acquire_owner(state, &item, false);
+        #[cfg(test)]
+        if let Err(error) = &crystal_owner {
+            eprintln!("Crystal resumed ownership rejected: {error}");
         }
-    };
-    let top_batch_owner = match effect::acquire_top_batch_resume_v1(state, &item) {
-        Ok(owner) => owner,
-        Err(_) => {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return None;
-        }
-    };
-    let tutelage_owner = match effect::acquire_tutelage_resume_v1(state, &item) {
-        Ok(owner) => owner,
-        Err(_) => {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return None;
-        }
-    };
-    let spinner_owner = match crate::spinner_of_souls_v1::acquire_resume_owner(state, &item) {
-        Ok(owner) => owner,
-        Err(_) => {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return None;
-        }
-    };
-    let alesha_owner = match effect::alesha_optional_v1::acquire_resume(state, &item) {
-        Ok(owner) => owner,
-        Err(_) => {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return None;
-        }
-    };
-    let artist_owner = match effect::perforating_artist_v1::acquire_resume(state, &item) {
-        Ok(owner) => owner,
-        Err(_) => {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return None;
-        }
-    };
-    let hunter_owner =
-        match crate::high_society_hunter_custody_v45::acquire(state, &item, false, false) {
-            Ok(owner) => owner,
-            Err(_) => {
-                state.engine.halted =
-                    Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-                return None;
-            }
+        let crystal_owner = crystal_owner?;
+        let fixed_removal_owner = crate::fixed_source_damage_v3::acquire_removal(state, &item)?;
+        // Acquire last while the exact public row is live. All preceding owner
+        // acquisitions are read-only; only this frame's exact row removal may
+        // intervene before consuming the private optional owner below.
+        let printed_optional_owner = if top_batch_owner.is_none()
+            && tutelage_owner.is_none()
+            && spinner_owner.is_none()
+            && hunter_owner.is_none()
+            && inspiration_owner.is_none()
+            && squad_owner.is_none()
+            && frenzied_owner.is_none()
+            && gourmand_owner.is_none()
+            && crystal_owner.is_none()
+        {
+            effect::acquire_printed_optional_resume_owner(state, &item)?
+        } else {
+            None
         };
-    let inspiration_owner = match effect::acquire_inspiration_resolution_owner(state, &item, false)
-    {
-        Ok(owner) => owner,
-        Err(_) => {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return None;
-        }
-    };
-    let squad_owner = match effect::acquire_squad_rallier_resolution_owner(state, &item, false) {
-        Ok(owner) => owner,
-        Err(_) => {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return None;
-        }
-    };
-    let frenzied_owner = match effect::acquire_frenzied_goblin_resolution_owner(state, &item, false)
-    {
-        Ok(owner) => owner,
-        Err(_) => {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return None;
-        }
-    };
-    let gourmand_owner =
-        match effect::acquire_vampire_gourmand_resolution_owner(state, &item, false) {
-            Ok(owner) => owner,
-            Err(_) => {
-                state.engine.halted =
-                    Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-                return None;
-            }
-        };
-    let crystal_owner = match effect::crystal_prevention_v1::acquire_owner(state, &item, false) {
-        Ok(owner) => owner,
-        Err(_error) => {
-            #[cfg(test)]
-            eprintln!("Crystal resumed ownership rejected: {_error}");
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return None;
-        }
-    };
-    let fixed_removal_owner = match crate::fixed_source_damage_v3::acquire_removal(state, &item) {
-        Ok(owner) => owner,
-        Err(_) => {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return None;
-        }
-    };
-    // Acquire last while the exact public row is live. All preceding owner
-    // acquisitions are read-only; only this frame's exact row removal may
-    // intervene before consuming the private optional owner below.
-    let printed_optional_owner = if top_batch_owner.is_none()
-        && tutelage_owner.is_none()
-        && spinner_owner.is_none()
-        && hunter_owner.is_none()
-        && inspiration_owner.is_none()
-        && squad_owner.is_none()
-        && frenzied_owner.is_none()
-        && gourmand_owner.is_none()
-        && crystal_owner.is_none()
-    {
-        match effect::acquire_printed_optional_resume_owner(state, &item) {
-            Ok(owner) => owner,
-            Err(_) => {
-                state.engine.halted =
-                    Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-                return None;
-            }
-        }
-    } else {
-        None
-    };
-    let fiend_owner = match effect::fiend_artisan_v1::acquire_resume(state, &item) {
-        Ok(owner) => owner,
-        Err(_) => {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return None;
-        }
-    };
-    let kaito_owner = match effect::kaito_cunning_v75::acquire_resume(state, &item) {
-        Ok(owner) => owner,
-        Err(_) => {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return None;
-        }
-    };
-    let chandra_owner = match effect::chandra_flameshaper_v1::acquire_resume(state, &item) {
-        Ok(owner) => owner,
-        Err(_) => {
+        let fiend_owner = effect::fiend_artisan_v1::acquire_resume(state, &item)?;
+        let kaito_owner = effect::kaito_cunning_v75::acquire_resume(state, &item)?;
+        let chandra_owner = effect::chandra_flameshaper_v1::acquire_resume(state, &item)?;
+        Ok((
+            (edict_owner, top_batch_owner, tutelage_owner, spinner_owner),
+            (alesha_owner, artist_owner, hunter_owner, inspiration_owner),
+            (squad_owner, frenzied_owner, gourmand_owner, crystal_owner),
+            (fixed_removal_owner, printed_optional_owner, fiend_owner),
+            (kaito_owner, chandra_owner),
+        ))
+    });
+    let (
+        (edict_owner, top_batch_owner, tutelage_owner, spinner_owner),
+        (alesha_owner, artist_owner, hunter_owner, inspiration_owner),
+        (squad_owner, frenzied_owner, gourmand_owner, crystal_owner),
+        (fixed_removal_owner, printed_optional_owner, fiend_owner),
+        (kaito_owner, chandra_owner),
+    ) = match owners {
+        Ok(owners) => owners,
+        Err(StopV1::Crossed(crossed)) => return Some(crossed.settle_decision(state)),
+        Err(StopV1::Refused(_)) => {
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return None;
@@ -36939,6 +36861,8 @@ fn action_matches_pending_activation_stage(
 pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
     #[cfg(test)]
     let _call = crate::step_bound_v1::unmetered_reconstructions_v1::enter();
+    let mut world = crate::step_bound_v1::enter_driver_world_v1(state);
+    let state = &mut *world;
     if matches!(
         state.engine.halted,
         Some((UnsupportedMechanic::StepBoundExceeded, _))
@@ -37183,15 +37107,28 @@ fn admit_issued_offer_v1(state: &mut GameState, action: &Action) -> Result<Admis
         )
     {
         let mut staged = state.clone();
-        let reissued = advance_until_decision_in_driver_v1(&mut staged);
+        // The reissue is a driver's work without a driver's entry: it records
+        // an established halt first, as `drive` does, so a crossing while it
+        // replays a saved original keeps that halt (round 4, ruling 2).
+        crate::step_bound_v1::record_overrun_v1(&mut staged);
+        // The reissue is this interval's own driver work, on a copy of its
+        // world whose budget is carried back: a driver world (#1093).
+        let reissued = crate::step_bound_v1::on_driver_copy_v1(
+            state,
+            &mut staged,
+            advance_until_decision_in_driver_v1,
+        );
         if crate::step_bound_v1::work_exceeded_v1(&staged) {
             *state = staged;
             return Ok(AdmissionV1::ReissueCrossed);
         }
-        state
-            .engine
-            .event_history
-            .set_step_budget_v1(staged.engine.event_history.step_budget_v1());
+        // The reissue's work counts: its steps only (round 5).
+        crate::step_bound_v1::carry_work_v1(
+            state,
+            crate::step_bound_v1::CarriedWorkV1::recorded(
+                staged.engine.event_history.step_budget_v1(),
+            ),
+        );
         if staged != *state {
             state
                 .engine
@@ -37375,15 +37312,25 @@ pub(crate) fn step_without_linked_aura_v1(
     state: &mut GameState,
     action: Action,
 ) -> Result<(), String> {
-    validate_battlefield_pt(state)
-        .map_err(|id| format!("native PT envelope exceeded for {id:?}"))?;
-    crate::high_society_hunter_custody_v45::validate(state)?;
-    crate::controlled_creature_grants_v1::validate_color_history(state)?;
-    event::validate_exile_if_dies_replacements(state)
-        .map_err(|source| format!("invalid exile-if-dies replacement authority for {source:?}"))?;
-    // A restored continuation must be valid before any action can mutate
-    // state, including when its separately saved discard slot was removed.
-    effect::validate_pending_effect_choice(state)?;
+    // The answer's saved-state checks run in one metered frame (#1093), as
+    // the step's route preflight does: the Time Stop journal replays they
+    // reach (Hunter's and the pending effect's owners, Garruk's Uprising
+    // among them, through `time_stop_v1::disposed`) are work of this
+    // interval. A crossing refuses with the crossing latched in the meter,
+    // for the step's boundary to settle; every other refusal is unchanged.
+    crate::step_bound_v1::validate_metered_on_driver_world_v1(state, |state| {
+        validate_battlefield_pt(state)
+            .map_err(|id| format!("native PT envelope exceeded for {id:?}"))?;
+        crate::high_society_hunter_custody_v45::validate(state)?;
+        crate::controlled_creature_grants_v1::validate_color_history(state)?;
+        event::validate_exile_if_dies_replacements(state).map_err(|source| {
+            format!("invalid exile-if-dies replacement authority for {source:?}")
+        })?;
+        // A restored continuation must be valid before any action can mutate
+        // state, including when its separately saved discard slot was removed.
+        effect::validate_pending_effect_choice(state)
+    })
+    .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
     if crate::london_mulligan_v1::has_pending(state) {
         return crate::london_mulligan_v1::answer(state, action);
     }
@@ -41497,21 +41444,25 @@ fn begin_cast_ex(
     if state.objects.get(spell_id).zone == Zone::Graveyard
         && crate::event::has_potential_aberration_battlefield_v1(state)
     {
-        let mut scene = state.clone();
+        let mut scene_world = state.clone();
+        let mut scene = crate::step_bound_v1::mark_driver_copy_v1(state, &mut scene_world);
         materialize_begin_cast_v1(&mut scene, player, spell_id, forced_cast_method);
         if crate::step_bound_v1::work_exceeded_v1(&scene) {
-            *state = scene;
+            scene.adopt_into(state);
             return;
         }
         if let Err(source) = validate_battlefield_pt(&scene) {
-            state
-                .engine
-                .event_history
-                .set_step_budget_v1(scene.engine.event_history.step_budget_v1());
+            // The discarded scene's work counts: its steps only (round 5).
+            crate::step_bound_v1::carry_work_v1(
+                state,
+                crate::step_bound_v1::CarriedWorkV1::recorded(
+                    scene.engine.event_history.step_budget_v1(),
+                ),
+            );
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
             return;
         }
-        *state = scene;
+        scene.adopt_into(state);
     } else {
         materialize_begin_cast_v1(state, player, spell_id, forced_cast_method);
     }
@@ -42865,7 +42816,8 @@ fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMeth
     let materialized = if to_zone == Zone::Graveyard
         && crate::event::has_potential_aberration_battlefield_v1(state)
     {
-        let mut scene = state.clone();
+        let mut scene_world = state.clone();
+        let mut scene = crate::step_bound_v1::mark_driver_copy_v1(state, &mut scene_world);
         let materialized = materialize_aborted_cast_v1(&mut scene, &pending, cast_method);
         if stop_crossed_at_v1(&mut scene, pending.spell) {
             // Carry the settled source and budget from the discarded scene.
@@ -42876,7 +42828,7 @@ fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMeth
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
             return;
         }
-        *state = scene;
+        scene.adopt_into(state);
         materialized
     } else {
         let materialized = materialize_aborted_cast_v1(state, &pending, cast_method);
@@ -43127,12 +43079,13 @@ fn finish_martyr_reveal_v1(state: &mut GameState) -> Result<(), String> {
         .as_ref()
         .ok_or("Martyr activation absent")?
         .source;
-    let mut transaction = state.clone();
+    let mut transaction_world = state.clone();
+    let mut transaction = crate::step_bound_v1::mark_driver_copy_v1(state, &mut transaction_world);
     finalize_activation(&mut transaction);
     // A crossing in the payment ends the reveal with the transaction as it
     // stood at the crossing; the boundary settles it.
     if crate::step_bound_v1::work_exceeded_v1(&transaction) {
-        *state = transaction;
+        transaction.adopt_into(state);
         return Ok(());
     }
     let item = transaction
@@ -43146,7 +43099,7 @@ fn finish_martyr_reveal_v1(state: &mut GameState) -> Result<(), String> {
     if crate::eternal_sideboard_s1d_v1::martyr::paid_count(&transaction, item)? != item.v4.x_value {
         return Err("Martyr paid reveal count changed at publication".into());
     }
-    *state = transaction;
+    transaction.adopt_into(state);
     Ok(())
 }
 
@@ -43347,13 +43300,15 @@ fn finalize_activation(state: &mut GameState) {
         // The new graveyard-count dependency can reject a final sacrifice
         // scene. Stage this one complete native payment, including real mana
         // abilities, before committing any mana, tap or sacrifice to the world.
-        let mut transaction = state.clone();
+        let mut transaction_world = state.clone();
+        let mut transaction =
+            crate::step_bound_v1::mark_driver_copy_v1(state, &mut transaction_world);
         let input =
             effect::fiend_artisan_v1::record_input(&mut transaction, &pending, frozen.source);
         // A crossing input receipt plans no payment: the transaction is kept
         // as it stood at the crossing.
         if crate::step_bound_v1::work_exceeded_v1(&transaction) {
-            *state = transaction;
+            transaction.adopt_into(state);
             true
         } else {
             match input {
@@ -43362,14 +43317,14 @@ fn finalize_activation(state: &mut GameState) {
                         && transaction.engine.halted.is_none() =>
                 {
                     frozen.fiend_input = index;
-                    *state = transaction;
+                    transaction.adopt_into(state);
                     true
                 }
                 _ => {
                     // The staged payment's crossing is this interval's: keep the
                     // transaction as it stood at the crossing.
                     if crate::step_bound_v1::work_exceeded_v1(&transaction) {
-                        *state = transaction;
+                        transaction.adopt_into(state);
                     }
                     false
                 }
@@ -43379,14 +43334,16 @@ fn finalize_activation(state: &mut GameState) {
         if owner.donated() {
             // The donated cost is a single sacrifice. Publish its departure
             // only with the successful native cost transaction.
-            let mut transaction = state.clone();
+            let mut transaction_world = state.clone();
+            let mut transaction =
+                crate::step_bound_v1::mark_driver_copy_v1(state, &mut transaction_world);
             let departure =
                 crate::fixed_source_damage_v3::capture_departure(&mut transaction, owner);
             // A crossing departure receipt plans no sacrifice payment: the
             // transaction is kept as it stood at the crossing, and the latch
             // check below ends the activation.
             if crate::step_bound_v1::work_exceeded_v1(&transaction) {
-                *state = transaction;
+                transaction.adopt_into(state);
                 true
             } else {
                 match departure {
@@ -43395,13 +43352,13 @@ fn finalize_activation(state: &mut GameState) {
                             && transaction.engine.halted.is_none() =>
                     {
                         frozen.fixed_departure = Some(index);
-                        *state = transaction;
+                        transaction.adopt_into(state);
                         true
                     }
                     _ => {
                         // As above: a crossing in the staged payment is kept.
                         if crate::step_bound_v1::work_exceeded_v1(&transaction) {
-                            *state = transaction;
+                            transaction.adopt_into(state);
                         }
                         false
                     }
@@ -47746,6 +47703,65 @@ mod tests {
         state
     }
 
+    /// [`ready_game_in_main1`] with four-Mountain libraries for both
+    /// players, so the game can pass through whole turns (#1160).
+    fn ready_game_with_libraries_in_main1(p0_mountains: u32) -> GameState {
+        let mountain = card_id_by_name("Mountain").unwrap();
+        let mut state = GameState::new_from_libraries(
+            &[mountain; 4],
+            &[mountain; 4],
+            |def| card_def::CARD_DEFS[usize::from(def)].name.to_owned(),
+            1,
+        );
+        for _ in 0..p0_mountains {
+            put_on_battlefield(&mut state, PlayerId::P0, "Mountain");
+        }
+        state.active_player = PlayerId::P0;
+        state.priority_player = PlayerId::P0;
+        state.step = Step::Main1;
+        state
+    }
+
+    /// Passes through the engine, the opponent's turn included, to P0's
+    /// priority in Main1 of a later turn, and returns that decision. The
+    /// turn is never edited directly, so each per-turn record (the Limited
+    /// life-loss ledger among them) begins with its own turn (#1160).
+    fn pass_to_p0_main1_of_a_later_turn(state: &mut GameState) -> Decision {
+        let from = state.turn_key_v1();
+        let mut decision = advance_until_decision(state);
+        for _ in 0..256 {
+            if state.turn_key_v1() > from
+                && state.step == Step::Main1
+                && matches!(
+                    decision,
+                    Decision::CastSpellOrPass {
+                        player: PlayerId::P0,
+                        ..
+                    }
+                )
+            {
+                return decision;
+            }
+            let action = match &decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+                other => panic!("unexpected decision on the way to a later turn: {other:?}"),
+            };
+            step(state, action).unwrap();
+            decision = advance_until_decision(state);
+        }
+        panic!("P0's Main1 of a later turn was not reached");
+    }
+
+    /// P0's Main1 of its second turn, reached through the engine.
+    fn ready_game_in_main1_of_a_later_turn(p0_mountains: u32) -> GameState {
+        let mut state = ready_game_with_libraries_in_main1(p0_mountains);
+        pass_to_p0_main1_of_a_later_turn(&mut state);
+        assert_eq!(state.turn_key_v1(), 2);
+        state
+    }
+
     #[test]
     fn affinity_reducer_counts_only_controlled_artifact_permanents_and_floors_generic() {
         let mut state = ready_game_in_main1(0);
@@ -47998,14 +48014,6 @@ mod tests {
         assert!(refusal.contains(expected), "{refusal}");
     }
 
-    /// FDN builds alone cannot place Weather the Storm's trigger.
-    fn fdn_only_build() -> bool {
-        cfg!(all(
-            feature = "limited-fdn-fixtures",
-            not(feature = "standard-magezero-fixtures")
-        ))
-    }
-
     /// Weather the Storm with its Storm trigger both placed and still
     /// pending, and a later cast by a seat outside the game. Checking the
     /// pending trigger checks its spell, and so the placed trigger beside
@@ -48055,9 +48063,6 @@ mod tests {
     /// range check before Storm counts it.
     #[test]
     fn restore_entries_refuse_later_caster_outside_the_game_before_storm_counts_casts() {
-        if fdn_only_build() {
-            return;
-        }
         assert_restore_entries_refuse_outside_value(
             &weather_storm_with_later_caster_outside_the_game(),
             "player outside the game",
@@ -48070,9 +48075,6 @@ mod tests {
     /// lost, and an action is refused with the same reason.
     #[test]
     fn storm_check_that_stops_partway_halts_advance_as_it_refuses_step() {
-        if fdn_only_build() {
-            return;
-        }
         let mut state = weather_storm_with_later_caster_outside_the_game();
         state.players[1].has_lost = true;
         let error = issue_and_step_for_test(&mut state.clone(), Action::Pass).unwrap_err();
@@ -49715,7 +49717,8 @@ mod tests {
 
     #[test]
     fn plot_then_free_cast_on_a_later_turn() {
-        let mut state = ready_game_in_main1(2);
+        // The later turn is reached through the engine (#1160).
+        let mut state = ready_game_with_libraries_in_main1(2);
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
 
         assert_eq!(plot_action_candidates(PlayerId::P0, &state), vec![robbery]);
@@ -49735,26 +49738,39 @@ mod tests {
         // Same turn: not castable yet (702.163a).
         assert!(!castable_spells(PlayerId::P0, &state).contains(&robbery));
 
-        // A later turn, still Main1: castable for free.
-        state.turn += 1;
-        state.players[0].mana_pool = [0; 6];
-        assert!(
-            castable_spells(PlayerId::P0, &state).contains(&robbery),
-            "Plotted card should be castable for free on a later turn"
-        );
-        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
-        assert_eq!(state.stack.len(), 1);
-        assert_eq!(state.stack[0].source, robbery);
-        // Free: no Mountain should have been tapped for this cast (both were
-        // already tapped paying the Plot cost and stay that way).
-        assert_eq!(
+        // A later turn, reached by passing through the opponent's turn to
+        // P0's next Main1: castable for free.
+        let plotted = state.turn_key_v1();
+        let decision = pass_to_p0_main1_of_a_later_turn(&mut state);
+        assert_eq!(state.active_player, PlayerId::P0);
+        assert_eq!(state.step, Step::Main1);
+        assert!(state.turn_key_v1() > plotted);
+        match &decision {
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                castable_spells,
+                ..
+            } => assert!(
+                castable_spells.contains(&robbery),
+                "Plotted card should be castable for free on a later turn"
+            ),
+            other => panic!("expected P0's priority, got {other:?}"),
+        }
+        assert!(castable_spells(PlayerId::P0, &state).contains(&robbery));
+        // The untap step untapped both Mountains that paid the Plot cost.
+        let tapped = |state: &GameState| {
             state.players[0]
                 .battlefield
                 .iter()
                 .filter(|&&id| state.objects.get(id).tapped)
-                .count(),
-            2
-        );
+                .count()
+        };
+        assert_eq!(tapped(&state), 0);
+        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].source, robbery);
+        // Free: no Mountain was tapped for this cast.
+        assert_eq!(tapped(&state), 0);
     }
 
     #[test]
@@ -56357,6 +56373,29 @@ mod tests {
     }
 
     /// Removes every history event of the named kinds; returns how many.
+    /// A color departure snapshot names its departure by absolute history
+    /// position (`departure_history_index`, the next event). After earlier
+    /// events are removed, renumber each snapshot to the position a build
+    /// without them would have written. Returns how many changed.
+    fn renumber_color_departures(state: &mut GameState) -> usize {
+        let history = &mut state.engine.event_history;
+        let mut renumbered = 0;
+        for at in 0..history.len() {
+            let next = u64::try_from(at + 1).unwrap();
+            if let CommittedEvent::ProtectionSourceColorDepartureV1 {
+                departure_history_index,
+                ..
+            } = &mut history[at]
+            {
+                if *departure_history_index != next {
+                    *departure_history_index = next;
+                    renumbered += 1;
+                }
+            }
+        }
+        renumbered
+    }
+
     fn strip_history_events(state: &mut GameState, names: &[&str]) -> usize {
         let history = &mut state.engine.event_history;
         let before = history.len();
@@ -56954,15 +56993,11 @@ mod tests {
             "StormCopiesCreatedV1",
             "StormCopyTargetsFinalizedV1",
         ];
-        let mut cases = vec![(bolt_with_two_ceased_sibling_copies(), false)];
-        // FDN builds alone cannot place Weather the Storm's trigger, as the
-        // merge base's Storm tests there show.
-        if !cfg!(all(
-            feature = "limited-fdn-fixtures",
-            not(feature = "standard-magezero-fixtures")
-        )) {
-            cases.push((weather_with_two_ceased_storm_copies(), true));
-        }
+        // FDN builds place Weather the Storm's trigger too (#1160).
+        let cases = vec![
+            (bolt_with_two_ceased_sibling_copies(), false),
+            (weather_with_two_ceased_storm_copies(), true),
+        ];
         for ((state, [first, second]), uses_storm) in cases {
             assert_eq!(
                 state.objects.get(first).spell_copy_origin,
@@ -56974,11 +57009,17 @@ mod tests {
             // Storm's placement and batch records (#1165) came after the copy
             // records, and the batch names them: a build without copy
             // records wrote neither.
-            let mixed = recordless.clone();
+            let mut mixed = recordless.clone();
             assert_eq!(
                 strip_history_events(&mut recordless, &STORM_RECORDS),
                 if uses_storm { 2 } else { 0 }
             );
+            // A build without those records wrote each later color departure
+            // snapshot (FDN builds; Weather's own departure follows the
+            // copies) at its own position (#1160). The mixed world keeps the
+            // Storm records, so only its batch record is inconsistent.
+            renumber_color_departures(&mut recordless);
+            renumber_color_departures(&mut mixed);
             assert_restores(&recordless);
             if uses_storm {
                 // No build writes this mix: a batch record whose copies have
@@ -57551,13 +57592,6 @@ mod tests {
 
     #[test]
     fn live_storm_copies_restore_above_their_parent() {
-        // FDN builds alone cannot place Weather the Storm's trigger.
-        if cfg!(all(
-            feature = "limited-fdn-fixtures",
-            not(feature = "standard-magezero-fixtures")
-        )) {
-            return;
-        }
         let (state, weather, [first, second]) = weather_with_two_live_storm_copies();
         assert_eq!(
             state
@@ -60585,8 +60619,7 @@ mod tests {
         }
         issue_and_step_for_test(&mut escape, Action::CastSpell(sleep)).unwrap();
 
-        let mut plotted = ready_game_in_main1(0);
-        plotted.turn = 2;
+        let mut plotted = ready_game_in_main1_of_a_later_turn(0);
         let robbery = put_in_hand(&mut plotted, PlayerId::P0, "Highway Robbery");
         event::propose_and_commit(
             &mut plotted,
@@ -60669,8 +60702,7 @@ mod tests {
         }
         issue_and_step_for_test(&mut escape, Action::CastSpell(sleep)).unwrap();
 
-        let mut plotted = ready_game_in_main1(0);
-        plotted.turn = 2;
+        let mut plotted = ready_game_in_main1_of_a_later_turn(0);
         let robbery = put_in_hand(&mut plotted, PlayerId::P0, "Highway Robbery");
         event::propose_and_commit(
             &mut plotted,
@@ -61578,8 +61610,7 @@ mod tests {
 
     #[test]
     fn plot_marker_is_exact_incarnation_provenance_and_survives_only_an_aborted_retry() {
-        let mut resolved = ready_game_in_main1(4);
-        resolved.turn = 2;
+        let mut resolved = ready_game_in_main1_of_a_later_turn(4);
         let robbery = put_in_hand(&mut resolved, PlayerId::P0, "Highway Robbery");
         event::propose_and_commit(
             &mut resolved,
@@ -61626,8 +61657,7 @@ mod tests {
             CastMethodV4::Normal
         );
 
-        let mut retry = ready_game_in_main1(0);
-        retry.turn = 2;
+        let mut retry = ready_game_in_main1_of_a_later_turn(0);
         let robbery = put_in_hand(&mut retry, PlayerId::P0, "Highway Robbery");
         event::propose_and_commit(&mut retry, ProposedEvent::zone_change(robbery, Zone::Exile));
         retry.objects.get_mut(robbery).plotted_turn = Some(1);

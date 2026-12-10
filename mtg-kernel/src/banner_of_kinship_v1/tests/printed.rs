@@ -761,3 +761,44 @@ fn step_bound_mixed_completion_crossing_appends_no_later_journal_both_seats() {
         );
     }
 }
+
+/// #1093 round 4, ruling 2: a restored world with an earlier halt and a
+/// pending linked-aura checkpoint (Heraldic Banner's colour menu), answered.
+/// The admission reissues the decision on a copy, with no driver entry
+/// before it; the linked operation validates its checkpoint by replaying the
+/// saved original, which has no halt, and that replay crosses at its first
+/// charge. The earlier halt is kept: the reissue records it first, as a
+/// driver's entry does. At `f2ce76e09` the replay's crossing replaced it.
+#[test]
+fn step_bound_restored_halted_banner_checkpoint_keeps_its_halt_when_its_reissue_crosses_both_seats()
+{
+    use crate::step_bound_v1::{with_bound_v1, work_exceeded_v1};
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready(actor);
+        let banner = announce(&mut state, actor, "Heraldic Banner");
+        let mut menu = None;
+        for _ in 0..16 {
+            let decision = engine::advance_until_decision(&mut state);
+            if matches!(decision, Decision::ChooseEntryColorV36 { player, .. } if player == actor) {
+                menu = Some(decision);
+                break;
+            }
+            quiet(&mut state, decision);
+        }
+        menu.expect("real Heraldic color stage");
+        assert!(linked_aura_operation_v1::has_pending(&state));
+        let earlier = (
+            engine::UnsupportedMechanic::InvalidEffectContinuation,
+            banner,
+        );
+        state.engine.halted = Some(earlier);
+        let mut restored = roundtrip(&state);
+        let (answered, crossed) = with_bound_v1(0, || {
+            let answered = engine::step(&mut restored, Action::ChooseEffectOption(0));
+            (answered, work_exceeded_v1(&restored))
+        });
+        assert!(crossed, "the reissue crossed");
+        assert_eq!(answered, Ok(()), "the crossed reissue ends the interval");
+        assert_eq!(restored.engine.halted, Some(earlier));
+    }
+}

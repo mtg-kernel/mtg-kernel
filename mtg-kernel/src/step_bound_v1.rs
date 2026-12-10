@@ -458,18 +458,125 @@ pub(crate) fn record_overrun_v1(state: &mut GameState) -> Option<ObjectId> {
     record_overrun_at(state, None)
 }
 
-/// Charge staged native work even if its proposed game changes are discarded.
+/// The work a replay or a discarded copy hands back to the world it ran for
+/// (round 5, ruling 1): its steps and, when it crossed, the source its
+/// crossing names, as data. Never the terminal fields of its own world or
+/// meter (`halted`, `halt_before_overrun`, `halt_source`): only
+/// [`settle_carried_work_v1`] decides the receiving world's terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CarriedWorkV1 {
+    steps: u64,
+    source: Option<ObjectId>,
+}
+
+impl CarriedWorkV1 {
+    /// The steps of `meter`, the final meter of a replay or a discarded copy,
+    /// and the crossing source it recorded, if any. Without a recorded source
+    /// the receiving world's settlement names its own.
+    pub(crate) fn recorded(meter: crate::event_history_v1::StepBudgetV1) -> Self {
+        Self {
+            steps: meter.steps,
+            source: (meter.steps > bound())
+                .then_some(meter.halt_source)
+                .flatten(),
+        }
+    }
+
+    /// Steps only: the receiving caller settles a crossing at its own source.
+    pub(crate) fn steps(steps: u64) -> Self {
+        Self {
+            steps,
+            source: None,
+        }
+    }
+
+    /// A reconstruction replay's work: past the bound, the source its
+    /// crossing names is the one it recorded, else the one its world (when it
+    /// left one) names, `operation` first.
+    fn reconstructed(
+        meter: crate::event_history_v1::StepBudgetV1,
+        replay: Option<&GameState>,
+        operation: Option<ObjectId>,
+    ) -> Self {
+        Self {
+            steps: meter.steps,
+            source: (meter.steps > bound()).then(|| {
+                meter
+                    .halt_source
+                    .or_else(|| halt_source(replay, meter, operation))
+                    .unwrap_or(ObjectId(0))
+            }),
+        }
+    }
+}
+
+/// The one settlement of a receiving meter after carried work (round 5,
+/// ruling 2). `budget` meters `world`: its own budget, or the frame that
+/// meters it. Only the work's steps are added. Past the bound, `world`'s
+/// terminal is, in order:
+/// 1. a bound halt it already recorded, whose first source stays: a crossed
+///    interval takes no further write (a halt set after that crossing does
+///    not replace it, `a_bound_halt_stands_over_a_later_halt_reason`);
+/// 2. its own halt, read from `world` now (the work ran on a copy, so the
+///    halt preceded it), kept as the halt before the crossing;
+/// 3. its natural result (a loss by one or both players, or the 104.4b
+///    draw);
+/// 4. otherwise the crossing, with the work's source when it names one
+///    (else the caller's settlement names its own).
+///
+/// No other site writes a receiving world's terminal fields from carried
+/// work. Returns whether `budget` is past the bound.
+pub(crate) fn settle_carried_work_v1(
+    world: &GameState,
+    budget: &mut crate::event_history_v1::StepBudgetV1,
+    carried: CarriedWorkV1,
+) -> bool {
+    if budget_crossed_v1(*budget).is_err()
+        || matches!(
+            world.engine.halted,
+            Some((UnsupportedMechanic::StepBoundExceeded, _))
+        )
+    {
+        return true;
+    }
+    budget.steps = budget.steps.max(carried.steps);
+    if budget.steps <= bound() {
+        return false;
+    }
+    if let Some(halt) = world.engine.halted {
+        budget.halt_before_overrun.get_or_insert(halt);
+    } else if crate::engine::check_game_over(world).is_none() {
+        if let Some(source) = carried.source {
+            budget.halt_source = Some(source);
+        }
+    }
+    true
+}
+
+/// [`settle_carried_work_v1`] on `state`'s own budget. Returns whether the
+/// interval is past the bound; the caller's settlement records the terminal.
+pub(crate) fn carry_work_v1(state: &mut GameState, carried: CarriedWorkV1) -> bool {
+    let mut budget = state.engine.event_history.step_budget_v1();
+    let crossed = settle_carried_work_v1(state, &mut budget, carried);
+    state.engine.event_history.set_step_budget_v1(budget);
+    crossed
+}
+
+/// Charge a replay's or a discarded copy's work even if its proposed game
+/// changes are discarded: its steps and its recorded crossing source only
+/// ([`carry_work_v1`]), then the crossing recorded on `state`.
 pub(crate) fn carry_replay_budget_v1(
     state: &mut GameState,
     budget: crate::event_history_v1::StepBudgetV1,
 ) -> Option<ObjectId> {
-    state.engine.event_history.set_step_budget_v1(budget);
+    carry_work_v1(state, CarriedWorkV1::recorded(budget));
     record_overrun_v1(state)
 }
 
 /// A native transaction may discard the staged changes on refusal. Carry
 /// its charged work either way, with terminal precedence checked on the
-/// world where the work actually ran.
+/// world where the work actually ran. The staged work ran marked as a
+/// driver world when `state` is one ([`mark_driver_copy_v1`], #1093).
 pub(crate) fn carry_staged_work_v1(state: &mut GameState, staged: &mut GameState) -> bool {
     let live_budget = state.engine.event_history.step_budget_v1();
     // A staged transaction may already have removed the resolving object
@@ -487,23 +594,25 @@ pub(crate) fn carry_staged_work_v1(state: &mut GameState, staged: &mut GameState
     };
     let staged_budget = staged.engine.event_history.step_budget_v1();
     if overrun.is_none() && staged_budget.steps > bound() {
-        // An earlier halt or natural result keeps the staged world as it stood at the crossing.
+        // An earlier halt or natural result keeps the staged world as it
+        // stood at the crossing: the copy is adopted whole.
         std::mem::swap(state, staged);
         return true;
     }
-    // When only the work is transferred, keep the receiving world's scopes.
-    let budget = StepBudgetV1 {
-        staged_effect_source: live_budget.staged_effect_source,
-        processing_source: live_budget.processing_source,
-        resolving_source: live_budget.resolving_source,
-        ..staged_budget
-    };
-    if overrun.is_some() {
-        carry_replay_budget_v1(state, budget);
-        return true;
+    // Only the work is transferred: its steps and its crossing's source
+    // (round 5, ruling 1). The receiving world keeps its own meter
+    // otherwise, scopes and terminal fields included.
+    let crossed = carry_work_v1(
+        state,
+        CarriedWorkV1 {
+            steps: staged_budget.steps,
+            source: overrun,
+        },
+    );
+    if crossed {
+        record_overrun_v1(state);
     }
-    state.engine.event_history.set_step_budget_v1(budget);
-    false
+    crossed
 }
 
 /// Runs a native transaction on a staged copy of `state`: work whose
@@ -513,13 +622,14 @@ pub(crate) fn carry_staged_work_v1(state: &mut GameState, staged: &mut GameState
 /// changes but first carries the staged work back (round 21, A1):
 /// [`carry_staged_work_v1`] keeps every charge it made and settles a
 /// crossing on `state`. A refusal that follows a crossing returns the
-/// crossing, which is then latched in `state`'s meter.
+/// crossing, which is then latched in `state`'s meter. The staged world is
+/// a driver world when `state` is one (#1093).
 pub(crate) fn staged_transaction_v1<T>(
     state: &mut GameState,
     work: impl FnOnce(&mut GameState) -> Result<T, StopV1>,
 ) -> Result<T, StopV1> {
     let mut staged = state.clone();
-    match work(&mut staged) {
+    match on_driver_copy_v1(state, &mut staged, work) {
         Ok(value) => {
             *state = staged;
             Ok(value)
@@ -538,7 +648,8 @@ pub(crate) fn staged_transaction_v1<T>(
 }
 
 /// Runs a proposed effect on its staged world. A nested preview may settle
-/// the first crossing there while the caller holds the resolving item.
+/// the first crossing there while the caller holds the resolving item. The
+/// staged world is a driver world when `live` is one (#1093).
 pub(crate) fn try_staged_effect_v1(
     live: &mut GameState,
     staged: &mut GameState,
@@ -549,7 +660,7 @@ pub(crate) fn try_staged_effect_v1(
         .engine
         .event_history
         .set_staged_effect_source_v1(Some(source));
-    let charge = run(staged);
+    let charge = on_driver_copy_v1(live, staged, run);
     if charge.is_err() {
         carry_staged_work_v1(live, staged);
     } else {
@@ -620,6 +731,10 @@ pub(crate) fn establish_halt_v1(
         state.engine.event_history.set_step_budget_v1(budget);
     } else if let Some(previous) = budget.halt_before_overrun {
         return previous;
+    } else if crate::engine::check_game_over(state).is_some() {
+        // The natural result that stands at the crossing keeps precedence:
+        // no halt is set over it (round 5, ruling 3).
+        return halt;
     }
     state.engine.halted = Some(halt);
     halt
@@ -750,26 +865,35 @@ pub(crate) fn as_live_resolution_v1<T>(
 /// preview's charges (R10: a discarded preview carries its charges back)
 /// and the first crossing ends the preview: nothing after it may run. A
 /// detached meter starts at zero and is never carried: the read-only,
-/// uncharged checks before an answer's admission (round 9).
+/// uncharged checks before an answer's admission (round 9). A carried
+/// meter's scratch copies are driver worlds while they run when the live
+/// world it carries to is one (#1093); a detached meter's never are.
 pub(crate) struct PreviewMeterV1 {
     steps: std::cell::Cell<u64>,
+    driver: bool,
 }
 
 impl PreviewMeterV1 {
     pub(crate) fn carried(state: &GameState) -> Self {
         Self {
             steps: std::cell::Cell::new(state.engine.event_history.step_budget_v1().steps),
+            driver: is_driver_world_v1(state),
         }
     }
 
     pub(crate) fn detached() -> Self {
         Self {
             steps: std::cell::Cell::new(0),
+            driver: false,
         }
     }
 
     /// Runs `work` on `scratch` from this meter's steps and keeps the steps
-    /// it spent.
+    /// it spent. Only the steps are kept: the scratch copy's own crossing
+    /// source (`halt_source`) and halt are discarded with it. A preview's
+    /// crossing ends the preview, and its owner settles that crossing at its
+    /// own source ([`Self::carry_to`], then the caller's `stop_crossed_at_v1`),
+    /// as for every discarded preview (round 3, advisory).
     pub(crate) fn run<T>(
         &self,
         scratch: &mut GameState,
@@ -778,7 +902,8 @@ impl PreviewMeterV1 {
         let mut budget = scratch.engine.event_history.step_budget_v1();
         budget.steps = self.steps.get();
         scratch.engine.event_history.set_step_budget_v1(budget);
-        let result = work(scratch);
+        let mut scratch = DriverWorldV1::marked_if(self.driver, scratch);
+        let result = work(&mut scratch);
         self.steps
             .set(scratch.engine.event_history.step_budget_v1().steps);
         result
@@ -794,13 +919,7 @@ impl PreviewMeterV1 {
     /// that already crossed takes no further write: the carry only reports
     /// the crossing (round 13, A-Da:A165).
     pub(crate) fn carry_to(&self, state: &mut GameState) -> bool {
-        if work_exceeded_v1(state) {
-            return true;
-        }
-        let mut budget = state.engine.event_history.step_budget_v1();
-        budget.steps = budget.steps.max(self.steps.get());
-        state.engine.event_history.set_step_budget_v1(budget);
-        self.crossed()
+        carry_work_v1(state, CarriedWorkV1::steps(self.steps.get()))
     }
 }
 
@@ -932,9 +1051,12 @@ impl BoundCrossedV1 {
         LINKED_REPLAY_CROSSED_V1.into()
     }
 
-    /// Settle a crossing detected before a replay staged `world`: the budget
-    /// receives exactly what staging a copy of `world` and settling it would
-    /// record, without the copy. Returns the recorded bound halt source.
+    /// Settle a crossing detected before a replay staged `world`, on the
+    /// replay's own meter `budget`: the crossing's source, as staging a copy
+    /// of `world` would name it, recorded there as data for the receiving
+    /// world's settlement ([`carry_replay_budget_v1`]). `world`'s own
+    /// terminal does not decide it: the receiving world's does (round 5,
+    /// ruling 1). Returns that source.
     pub(crate) fn settle_unstaged(
         self,
         world: &GameState,
@@ -947,11 +1069,6 @@ impl BoundCrossedV1 {
         let source = match previous {
             Some(source) => source,
             None if budget.steps > bound() => {
-                if budget.halt_before_overrun.is_some()
-                    || crate::engine::check_game_over(world).is_some()
-                {
-                    return None;
-                }
                 halt_source(Some(world), *budget, None).unwrap_or(ObjectId(0))
             }
             None => return None,
@@ -1139,6 +1256,156 @@ pub(crate) fn validate_metered_v1<T>(
     }
 }
 
+thread_local! {
+    /// The driver worlds of this thread (#1093): the world each driver call
+    /// in progress runs on (`drive` and `engine::step` push it), and each
+    /// copy of a driver world that runs that world's work while it runs
+    /// ([`mark_driver_copy_v1`]). Addresses are only compared, never read
+    /// through.
+    static DRIVER_WORLDS_V1: std::cell::RefCell<Vec<*const GameState>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A world, marked as a driver world while this guard lives (or left
+/// unmarked: [`Self::marked_if`]). The guard holds the world's exclusive
+/// borrow and is the only access to it, through `Deref`/`DerefMut`, so a
+/// marked world cannot move or be replaced while it is marked: its address
+/// on the thread's list always names it (round 3, ruling 1). Dropping the
+/// guard unmarks it; marks end in the reverse order of their start, and
+/// each drop checks that it removes its own mark. A staged world is
+/// adopted with [`Self::adopt_into`], which unmarks it first.
+#[must_use = "the driver world is marked only while this guard lives"]
+pub(crate) struct DriverWorldV1<'w> {
+    world: &'w mut GameState,
+    marked: Option<*const GameState>,
+}
+
+impl<'w> DriverWorldV1<'w> {
+    /// `world`, marked as a driver world when `mark` holds.
+    pub(crate) fn marked_if(mark: bool, world: &'w mut GameState) -> Self {
+        let marked = mark.then(|| {
+            let at = std::ptr::from_ref::<GameState>(world);
+            DRIVER_WORLDS_V1.with(|worlds| worlds.borrow_mut().push(at));
+            at
+        });
+        Self { world, marked }
+    }
+
+    /// Replaces `world` with this staged world (as `*world = staged`), after
+    /// unmarking it. The staged binding keeps `world`'s former value, which
+    /// its owner drops.
+    pub(crate) fn adopt_into(mut self, world: &mut GameState) {
+        self.unmark();
+        std::mem::swap(world, self.world);
+    }
+
+    fn unmark(&mut self) {
+        if let Some(at) = self.marked.take() {
+            DRIVER_WORLDS_V1.with(|worlds| {
+                let mut worlds = worlds.borrow_mut();
+                debug_assert_eq!(
+                    worlds.last().copied(),
+                    Some(at),
+                    "driver-world marks end in LIFO order"
+                );
+                // Its own mark, the topmost with its address, in every
+                // build: a misordered drop cannot leave a stale address.
+                if let Some(own) = worlds.iter().rposition(|&world| std::ptr::eq(world, at)) {
+                    worlds.remove(own);
+                }
+            });
+        }
+    }
+}
+
+impl std::ops::Deref for DriverWorldV1<'_> {
+    type Target = GameState;
+
+    fn deref(&self) -> &GameState {
+        self.world
+    }
+}
+
+impl std::ops::DerefMut for DriverWorldV1<'_> {
+    fn deref_mut(&mut self) -> &mut GameState {
+        self.world
+    }
+}
+
+impl Drop for DriverWorldV1<'_> {
+    fn drop(&mut self) {
+        self.unmark();
+    }
+}
+
+/// Marks `state` as the world of the driver call now starting.
+pub(crate) fn enter_driver_world_v1(state: &mut GameState) -> DriverWorldV1<'_> {
+    DriverWorldV1::marked_if(true, state)
+}
+
+/// Whether `state` is a driver world: one whose step budget is its driver
+/// interval's own budget and stays with that interval (#1093).
+pub(crate) fn is_driver_world_v1(state: &GameState) -> bool {
+    let world = std::ptr::from_ref::<GameState>(state);
+    DRIVER_WORLDS_V1.with(|worlds| {
+        worlds
+            .borrow()
+            .iter()
+            .any(|&driver| std::ptr::eq(driver, world))
+    })
+}
+
+/// Marks `copy` as a driver world while the guard lives, when `world` is
+/// one (#1093). `copy` is a copy of `world` (or a world built from it) that
+/// runs `world`'s interval work and whose budget is carried back to `world`:
+/// adopted with the copy, or carried when the copy is discarded
+/// ([`carry_staged_work_v1`], [`carry_replay_budget_v1`],
+/// [`PreviewMeterV1::carry_to`] or a direct budget hand-back). A world is a
+/// driver world exactly when its budget is the interval's own and is carried
+/// back, so every such copy is marked: by its carrying helper
+/// ([`staged_transaction_v1`], [`try_staged_effect_v1`],
+/// [`PreviewMeterV1::run`], [`on_driver_copy_v1`]) or, where the copy is
+/// built and carried by its own site, by this guard taken where the copy is
+/// made. The guard borrows the copy for as long as it is marked, and every
+/// access goes through it, so the copy cannot move while marked; it is
+/// adopted with [`DriverWorldV1::adopt_into`]. A copy of any other world,
+/// and a copy whose budget is not carried back (a read-only preview on a
+/// detached meter, a reconstruction or validation replay, whose budget goes
+/// to its validation frame), stays unmarked: its validations are #1170's.
+pub(crate) fn mark_driver_copy_v1<'w>(
+    world: &GameState,
+    copy: &'w mut GameState,
+) -> DriverWorldV1<'w> {
+    DriverWorldV1::marked_if(is_driver_world_v1(world), copy)
+}
+
+/// Runs `work` on `copy`, a copy of `world` whose budget is carried back to
+/// `world`, marked as [`mark_driver_copy_v1`] marks it.
+pub(crate) fn on_driver_copy_v1<T>(
+    world: &GameState,
+    copy: &mut GameState,
+    work: impl FnOnce(&mut GameState) -> T,
+) -> T {
+    let mut copy = mark_driver_copy_v1(world, copy);
+    work(&mut copy)
+}
+
+/// [`validate_metered_v1`] when `state` is a driver world: the validation of
+/// a world the driver call itself changes (#1093). On any other world (a
+/// reconstruction or validation replay, a read-only preview) `validate` runs
+/// as the plain check it was before, its refusal unchanged: those worlds'
+/// own validations are #1170's.
+pub(crate) fn validate_metered_on_driver_world_v1<T>(
+    state: &mut GameState,
+    validate: impl FnOnce(&GameState) -> Result<T, String>,
+) -> Result<T, StopV1> {
+    if is_driver_world_v1(state) {
+        validate_metered_v1(state, validate)
+    } else {
+        validate(state).map_err(StopV1::Refused)
+    }
+}
+
 /// [`validate_metered_v1`] for a world that is not itself the interval's
 /// owner (a saved original a replay validates before staging it): the
 /// frame starts from `meter` and its reconstructions report to `meter`.
@@ -1305,27 +1572,23 @@ impl ReconstructionV1 {
     fn settle_into_frame(
         self,
         state: &GameState,
-        mut meter: crate::event_history_v1::StepBudgetV1,
+        meter: crate::event_history_v1::StepBudgetV1,
         operation_source: Option<ObjectId>,
         replay: Option<&GameState>,
     ) -> Result<(), String> {
         if !self.metered {
             return Ok(());
         }
-        let crossed = budget_crossed_v1(meter).is_err();
-        // Settle a crossing the replay itself did not: the saved operation's
-        // source, else the item the replay was processing, unless an earlier
-        // halt of the interval (carried in the meter) or the validated
-        // world's natural result keeps precedence.
-        if crossed
-            && meter.halt_source.is_none()
-            && meter.halt_before_overrun.is_none()
-            && crate::engine::check_game_over(state).is_none()
-        {
-            meter.halt_source =
-                Some(halt_source(replay, meter, operation_source).unwrap_or(ObjectId(0)));
-        }
-        set_frame_meter_v1(state, meter);
+        // The replay hands back its steps and its crossing's source only: the
+        // one it recorded, else the saved operation's source, else the item
+        // its world was processing. The frame's world settles its own
+        // terminal (round 5, rulings 1 and 2).
+        let Some(mut frame) = frame_meter_v1(state) else {
+            return Ok(());
+        };
+        let carried = CarriedWorkV1::reconstructed(meter, replay, operation_source);
+        let crossed = settle_carried_work_v1(state, &mut frame, carried);
+        set_frame_meter_v1(state, frame);
         if crossed {
             Err(RECONSTRUCTION_CROSSED_V1.into())
         } else {
@@ -1364,6 +1627,19 @@ pub(crate) mod unmetered_reconstructions_v1 {
 
     pub(super) fn note(at: &'static Location<'static>) {
         if METERED_CALLS.with(Cell::get) > 0 {
+            // Discovery mode (#1093): with MTG_T17_UNMETERED_PANIC set, an
+            // unmetered reconstruction inside a driver call panics at once,
+            // so a run with backtraces names its whole path. Tests that play
+            // outside validation frames on purpose are exempt.
+            if std::env::var_os("MTG_T17_UNMETERED_PANIC").is_some()
+                && !super::FRAMES_OFF_V1.with(Cell::get)
+            {
+                panic!(
+                    "unmetered reconstruction inside a driver call at {}:{}",
+                    at.file(),
+                    at.line()
+                );
+            }
             UNMETERED.with(|unmetered| unmetered.borrow_mut().push(at));
         }
     }
@@ -1553,9 +1829,9 @@ pub(crate) fn allow_natural_terminal_v1(state: &mut GameState) -> bool {
 
 /// An answer might stop inside an automatic routine after consuming its menu.
 pub(crate) fn answer_reached_terminal_v1(state: &mut GameState) -> bool {
-    record_overrun_v1(state).is_some()
-        || (state.engine.event_history.step_budget_v1().steps > bound()
-            && crate::engine::check_game_over(state).is_some())
+    // Every crossed terminal: the bound halt, an earlier halt or the natural
+    // result (round 5, ruling 3).
+    bound_terminal::<Decision>(state).is_some()
 }
 
 fn finish(state: &mut GameState) {
@@ -1580,6 +1856,8 @@ pub(crate) fn drive<T: BoundHaltV1>(
 ) -> T {
     #[cfg(test)]
     let _call = unmetered_reconstructions_v1::enter();
+    let mut world = enter_driver_world_v1(state);
+    let state = &mut *world;
     let mut terminal = bound_terminal::<Decision>(state);
     let mut ran = None;
     if terminal.is_none() {
@@ -2346,6 +2624,423 @@ mod tests {
 
     fn opening_state() -> GameState {
         RlEpisodeSessionV1::reset(1, 7, 4096).game_state().clone()
+    }
+
+    /// #1093: a world is a driver world exactly when its budget is its
+    /// driver interval's own and is carried back. Every carrying helper marks
+    /// the copy it runs while the world it carries to is a driver world, and
+    /// only then: a staged transaction, a staged effect, a carried preview
+    /// and a site's own copy ([`mark_driver_copy_v1`]); a detached preview,
+    /// a plain clone and any copy outside a driver call stay unmarked.
+    #[test]
+    fn driver_world_marks_follow_the_carried_budget() {
+        // (inside a driver call, the copy each carrier runs is a driver world)
+        let carriers = |state: &mut GameState| {
+            let mut marked = Vec::new();
+            staged_transaction_v1(state, |staged| {
+                marked.push(("staged transaction", is_driver_world_v1(staged)));
+                Ok(())
+            })
+            .unwrap();
+            let mut staged = state.clone();
+            try_staged_effect_v1(state, &mut staged, ObjectId(1), |staged| {
+                marked.push(("staged effect", is_driver_world_v1(staged)));
+                Ok(())
+            })
+            .unwrap();
+            let mut scratch = state.clone();
+            marked.push((
+                "carried preview",
+                PreviewMeterV1::carried(state).run(&mut scratch, |w| is_driver_world_v1(w)),
+            ));
+            let mut copy = state.clone();
+            marked.push((
+                "site copy",
+                on_driver_copy_v1(state, &mut copy, |w| is_driver_world_v1(w)),
+            ));
+            let guard = mark_driver_copy_v1(state, &mut copy);
+            marked.push(("site guard", is_driver_world_v1(&guard)));
+            drop(guard);
+            marked.push(("site copy after its guard", is_driver_world_v1(&copy)));
+            marked.push((
+                "detached preview",
+                PreviewMeterV1::detached().run(&mut scratch, |w| is_driver_world_v1(w)),
+            ));
+            marked.push(("plain clone", is_driver_world_v1(&state.clone())));
+            marked.push(("the world itself", is_driver_world_v1(state)));
+            marked
+        };
+        let mut state = opening_state();
+        let outside = carriers(&mut state);
+        assert!(outside.iter().all(|&(_, marked)| !marked), "{outside:?}");
+        let inside = {
+            let mut driver = enter_driver_world_v1(&mut state);
+            carriers(&mut driver)
+        };
+        let expected = [
+            ("staged transaction", true),
+            ("staged effect", true),
+            ("carried preview", true),
+            ("site copy", true),
+            ("site guard", true),
+            ("site copy after its guard", false),
+            ("detached preview", false),
+            ("plain clone", false),
+            ("the world itself", true),
+        ];
+        assert_eq!(inside, expected);
+        assert!(!is_driver_world_v1(&state), "every mark ends with its call");
+    }
+
+    /// The receiving world's terminal kinds of the round-5 test matrix.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum KindV1 {
+        /// A halt the world established before the crossing (at a
+        /// state-aware boundary: `establish_halt_v1`).
+        Halt,
+        /// A halt set on the world without a boundary since: what a carry
+        /// finds on the world it settles into.
+        HaltOnWorld,
+        Loss,
+        BothLost,
+        Draw,
+        EarlierBound,
+    }
+
+    const MATRIX_HALT: (UnsupportedMechanic, ObjectId) =
+        (UnsupportedMechanic::InvalidEffectContinuation, ObjectId(7));
+    const MATRIX_OTHER: (UnsupportedMechanic, ObjectId) =
+        (UnsupportedMechanic::InvalidEffectContinuation, ObjectId(9));
+    const MATRIX_FIRST: ObjectId = ObjectId(5);
+    const MATRIX_SPELL: ObjectId = ObjectId(11);
+
+    /// A world with no terminal and an empty meter, built at the signed
+    /// bound whatever bound the caller runs under (its opening plays the
+    /// engine to the first decision).
+    fn matrix_world() -> GameState {
+        let mut state = with_bound_v1(STEP_BOUND_V1, opening_state);
+        state.engine.event_history.take_step_budget_v1();
+        assert_eq!(state.engine.halted, None);
+        state
+    }
+
+    fn matrix_cross(state: &mut GameState) {
+        while state.engine.event_history.note_step_v1().is_ok() {}
+    }
+
+    /// Gives `state` the terminal `kind`, under the bound of the caller.
+    fn matrix_prepare(state: &mut GameState, kind: KindV1) {
+        match kind {
+            KindV1::Halt => {
+                establish_halt_v1(state, MATRIX_HALT);
+            }
+            KindV1::HaltOnWorld => state.engine.halted = Some(MATRIX_HALT),
+            KindV1::Loss => state.players[0].has_lost = true,
+            KindV1::BothLost => {
+                state.players[0].has_lost = true;
+                state.players[1].has_lost = true;
+            }
+            KindV1::Draw => {
+                state.mandatory_loop_draw_v1 =
+                    Some(crate::mandatory_loop_v1::MandatoryLoopDrawV1 { period: 2 })
+            }
+            KindV1::EarlierBound => {
+                matrix_cross(state);
+                assert_eq!(
+                    record_overrun_at(state, Some(MATRIX_FIRST)),
+                    Some(MATRIX_FIRST)
+                );
+            }
+        }
+    }
+
+    /// The terminal `kind` keeps, and the halt the world then holds.
+    fn matrix_expected(kind: KindV1) -> (Decision, Option<(UnsupportedMechanic, ObjectId)>) {
+        let over = |winner| (Decision::GameOver { winner }, None);
+        match kind {
+            KindV1::Halt | KindV1::HaltOnWorld => (
+                Decision::Halted {
+                    mechanic: MATRIX_HALT.0,
+                    source: MATRIX_HALT.1,
+                },
+                Some(MATRIX_HALT),
+            ),
+            KindV1::Loss => over(Some(crate::ids::PlayerId::P1)),
+            KindV1::BothLost | KindV1::Draw => over(None),
+            KindV1::EarlierBound => (
+                Decision::Halted {
+                    mechanic: UnsupportedMechanic::StepBoundExceeded,
+                    source: MATRIX_FIRST,
+                },
+                Some((UnsupportedMechanic::StepBoundExceeded, MATRIX_FIRST)),
+            ),
+        }
+    }
+
+    /// #1093 round 5, ruling 5: the terminal table as a test matrix. Every
+    /// settle site, against every terminal the receiving world can hold (a
+    /// halt it established, one player lost, both lost, the 104.4b draw, an
+    /// earlier bound halt; and, at the sites that carry work from a copy, a
+    /// halt simply standing on the world), keeps that terminal after a
+    /// crossing, and the world holds no other halt. Sites: the driver's entry
+    /// (`drive`), a state-aware boundary (`record_overrun_at`, then
+    /// `bound_terminal` through `crossed_terminal_v1`), a validation frame
+    /// (`settle_into_frame`), a replay's carried budget
+    /// (`carry_replay_budget_v1`), a discarded copy (`carry_staged_work_v1`),
+    /// a carried preview (`PreviewMeterV1::carry_to`), an unstaged replay's
+    /// crossing (`settle_unstaged`), `establish_halt_v1` and
+    /// `answer_reached_terminal_v1`.
+    #[test]
+    fn the_terminal_matrix_every_settle_site_keeps_the_receiving_worlds_terminal() {
+        type SiteV1 = (&'static str, bool, fn(&mut GameState) -> Decision);
+        let sites: [SiteV1; 10] = [
+            ("driver entry", false, |state| {
+                drive(state, |state| {
+                    matrix_cross(state);
+                    pass(state).expect("the crossed pass returns a terminal")
+                })
+            }),
+            ("state-aware boundary", false, |state| {
+                record_overrun_v1(state);
+                matrix_cross(state);
+                crossed_terminal_v1(state).expect("crossed")
+            }),
+            ("validation frame", true, |state| {
+                let validated = validate_metered_v1(state, |world| {
+                    let mut replay = matrix_world();
+                    let rebuild = reconstruction_v1(world, &mut replay)?;
+                    matrix_cross(&mut replay);
+                    rebuild.finish(world, &replay)
+                });
+                match validated {
+                    Err(StopV1::Crossed(crossed)) => crossed.settle_decision(state),
+                    other => panic!("the frame crossed: {other:?}"),
+                }
+            }),
+            (
+                "carried replay budget, its own source recorded",
+                true,
+                |state| {
+                    let mut replay = matrix_world();
+                    matrix_cross(&mut replay);
+                    record_overrun_at(&mut replay, Some(ObjectId(13)));
+                    carry_replay_budget_v1(state, replay.engine.event_history.step_budget_v1());
+                    crossed_terminal_v1(state).expect("crossed")
+                },
+            ),
+            ("carried replay budget, no source", true, |state| {
+                let mut replay = matrix_world();
+                matrix_cross(&mut replay);
+                carry_replay_budget_v1(state, replay.engine.event_history.step_budget_v1());
+                crossed_terminal_v1(state).expect("crossed")
+            }),
+            ("discarded copy", true, |state| {
+                let mut staged = state.clone();
+                matrix_cross(&mut staged);
+                assert!(carry_staged_work_v1(state, &mut staged));
+                crossed_terminal_v1(state).expect("crossed")
+            }),
+            ("carried preview", true, |state| {
+                let meter = PreviewMeterV1::carried(state);
+                let mut scratch = state.clone();
+                meter.run(&mut scratch, matrix_cross);
+                assert!(meter.carry_to(state));
+                crossed_terminal_at_v1(state, Some(MATRIX_SPELL)).expect("crossed")
+            }),
+            ("unstaged replay", true, |state| {
+                let mut budget = state.engine.event_history.step_budget_v1();
+                budget.steps = budget.steps.max(bound() + 1);
+                BoundCrossedV1(()).settle_unstaged(&matrix_world(), &mut budget);
+                carry_replay_budget_v1(state, budget);
+                crossed_terminal_v1(state).expect("crossed")
+            }),
+            ("establish_halt_v1 after the crossing", false, |state| {
+                matrix_cross(state);
+                establish_halt_v1(state, MATRIX_OTHER);
+                crossed_terminal_v1(state).expect("crossed")
+            }),
+            ("answer_reached_terminal_v1", false, |state| {
+                matrix_cross(state);
+                assert!(
+                    answer_reached_terminal_v1(state),
+                    "the answer reached a terminal"
+                );
+                crossed_terminal_v1(state).expect("crossed")
+            }),
+        ];
+        let kinds = [
+            KindV1::Halt,
+            KindV1::HaltOnWorld,
+            KindV1::Loss,
+            KindV1::BothLost,
+            KindV1::Draw,
+            KindV1::EarlierBound,
+        ];
+        for (site, carries, settle) in sites {
+            for kind in kinds {
+                // A halt standing on the world without a boundary is a
+                // carry's case: inside the world's own interval such a halt
+                // cannot be told from one set after the crossing, which does
+                // not replace the bound halt.
+                if kind == KindV1::HaltOnWorld && !carries {
+                    continue;
+                }
+                let (expected, halted) = matrix_expected(kind);
+                let mut state = matrix_world();
+                let terminal = with_bound_v1(2, || {
+                    matrix_prepare(&mut state, kind);
+                    settle(&mut state)
+                });
+                assert_eq!(terminal, expected, "{site} x {kind:?}");
+                assert_eq!(
+                    state.engine.halted, halted,
+                    "{site} x {kind:?}: the world's halt"
+                );
+            }
+        }
+    }
+
+    /// The replay-side cases of the round-5 matrix: what a replay's or a
+    /// discarded copy's own world holds must not reach the world it settles
+    /// into.
+    #[derive(Clone, Copy, Debug)]
+    enum ReplaySideV1 {
+        /// Its world halted at its entry (recorded at its own boundary).
+        HaltedAtEntry,
+        /// It establishes a halt before it crosses.
+        EstablishesHalt,
+        /// Its world has a natural result.
+        NaturalResult,
+        /// It crossed and recorded no source.
+        NoSource,
+    }
+
+    /// #1093 round 5, ruling 1: a replay or a discarded copy hands back its
+    /// steps and its crossing's source only. On a receiving world with no
+    /// terminal of its own, a crossing in a validation frame, a carried
+    /// replay budget, a carried preview or an unstaged replay settles as the
+    /// receiving world's bound halt, whatever the replay's own world held.
+    /// (A discarded copy whose own halt or natural result stood at its
+    /// crossing is adopted whole, by design: `carry_staged_work_v1`; its
+    /// carry is the no-source case.)
+    #[test]
+    fn a_replay_or_discarded_copy_hands_back_steps_only() {
+        fn side(replay: &mut GameState, case: ReplaySideV1) {
+            match case {
+                ReplaySideV1::HaltedAtEntry => {
+                    replay.engine.halted = Some(MATRIX_HALT);
+                    record_overrun_v1(replay);
+                    matrix_cross(replay);
+                }
+                ReplaySideV1::EstablishesHalt => {
+                    establish_halt_v1(replay, MATRIX_HALT);
+                    matrix_cross(replay);
+                }
+                ReplaySideV1::NaturalResult => {
+                    replay.players[0].has_lost = true;
+                    matrix_cross(replay);
+                    record_overrun_v1(replay);
+                }
+                ReplaySideV1::NoSource => matrix_cross(replay),
+            }
+        }
+        type CarryV1 = (&'static str, fn(&mut GameState, ReplaySideV1));
+        let carries: [CarryV1; 4] = [
+            ("validation frame", |state, case| {
+                let validated = validate_metered_v1(state, |world| {
+                    let mut replay = matrix_world();
+                    let rebuild = reconstruction_v1(world, &mut replay)?;
+                    side(&mut replay, case);
+                    rebuild.finish(world, &replay)
+                });
+                match validated {
+                    Err(StopV1::Crossed(crossed)) => {
+                        crossed.settle_decision(state);
+                    }
+                    other => panic!("the frame crossed: {other:?}"),
+                }
+            }),
+            ("carried replay budget", |state, case| {
+                let mut replay = matrix_world();
+                replay
+                    .engine
+                    .event_history
+                    .set_step_budget_v1(state.engine.event_history.step_budget_v1());
+                side(&mut replay, case);
+                carry_replay_budget_v1(state, replay.engine.event_history.step_budget_v1());
+            }),
+            ("carried preview", |state, case| {
+                let meter = PreviewMeterV1::carried(state);
+                let mut scratch = state.clone();
+                meter.run(&mut scratch, |scratch| side(scratch, case));
+                assert!(meter.carry_to(state));
+                crossed_terminal_at_v1(state, Some(MATRIX_SPELL));
+            }),
+            ("unstaged replay", |state, case| {
+                let mut original = matrix_world();
+                original
+                    .engine
+                    .event_history
+                    .set_step_budget_v1(state.engine.event_history.step_budget_v1());
+                side(&mut original, case);
+                let mut budget = original.engine.event_history.step_budget_v1();
+                budget.halt_source = None;
+                BoundCrossedV1(()).settle_unstaged(&original, &mut budget);
+                carry_replay_budget_v1(state, budget);
+            }),
+        ];
+        let cases = [
+            ReplaySideV1::HaltedAtEntry,
+            ReplaySideV1::EstablishesHalt,
+            ReplaySideV1::NaturalResult,
+            ReplaySideV1::NoSource,
+        ];
+        for (carry, settle) in carries {
+            for case in cases {
+                let mut state = matrix_world();
+                let terminal = with_bound_v1(2, || {
+                    settle(&mut state, case);
+                    crossed_terminal_v1(&mut state)
+                });
+                assert!(
+                    matches!(
+                        terminal,
+                        Some(Decision::Halted {
+                            mechanic: UnsupportedMechanic::StepBoundExceeded,
+                            ..
+                        })
+                    ),
+                    "{carry} x {case:?}: {terminal:?}"
+                );
+                assert!(
+                    matches!(
+                        state.engine.halted,
+                        Some((UnsupportedMechanic::StepBoundExceeded, _))
+                    ),
+                    "{carry} x {case:?}: the world's halt {:?}",
+                    state.engine.halted
+                );
+                assert!(
+                    engine::check_game_over(&state).is_none(),
+                    "{carry} x {case:?}"
+                );
+            }
+        }
+        // The discarded copy's carry: it crossed with no source of its own.
+        let mut state = matrix_world();
+        let terminal = with_bound_v1(2, || {
+            let mut staged = state.clone();
+            side(&mut staged, ReplaySideV1::NoSource);
+            assert!(carry_staged_work_v1(&mut state, &mut staged));
+            crossed_terminal_v1(&mut state)
+        });
+        assert!(matches!(
+            terminal,
+            Some(Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                ..
+            })
+        ));
     }
 
     /// A preview carried to an interval that already crossed writes nothing:

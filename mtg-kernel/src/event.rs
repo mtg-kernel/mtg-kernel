@@ -4535,7 +4535,8 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
     if needs_final_zone_pt_plan_v1(state, std::slice::from_ref(&event)) {
         // Replace on a private proposal scene. A refused final PT must not
         // consume a prevention shield or publish its bookkeeping either.
-        let mut replaced = state.clone();
+        let mut replaced_world = state.clone();
+        let mut replaced = crate::step_bound_v1::mark_driver_copy_v1(state, &mut replaced_world);
         let final_event = apply_replacements(&mut replaced, event);
         if crate::step_bound_v1::carry_staged_work_v1(state, &mut replaced) {
             return;
@@ -4544,7 +4545,7 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
             if let Some((_, source)) = replaced.engine.halted {
                 halt_zone_pt_v1(state, source);
             } else {
-                *state = replaced;
+                replaced.adopt_into(state);
             }
             return;
         };
@@ -4572,7 +4573,7 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
         match colors {
             Ok(true) => {}
             Ok(false) => {
-                *state = replaced;
+                replaced.adopt_into(state);
                 return;
             }
             Err(_) => {
@@ -4591,10 +4592,10 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
             &[],
         );
         // The discarded preview's work counts; a crossing there ends the commit.
-        replaced
-            .engine
-            .event_history
-            .set_step_budget_v1(previewed.meter);
+        crate::step_bound_v1::carry_work_v1(
+            &mut replaced,
+            crate::step_bound_v1::CarriedWorkV1::recorded(previewed.meter),
+        );
         if crate::step_bound_v1::carry_staged_work_v1(state, &mut replaced) {
             return;
         }
@@ -4606,7 +4607,7 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
             }
         };
         let lifelink_gain = lifelink_gain_for(&replaced, &final_event);
-        *state = replaced;
+        replaced.adopt_into(state);
         commit_with_entry_batch_and_source_color(
             state,
             final_event,
@@ -5238,11 +5239,10 @@ fn commit_with_entry_batch_and_source_color(
             &[],
         );
         // The discarded preview's work counts; a crossing there ends the commit.
-        state
-            .engine
-            .event_history
-            .set_step_budget_v1(previewed.meter);
-        if crate::step_bound_v1::work_exceeded_v1(state) {
+        if crate::step_bound_v1::carry_work_v1(
+            state,
+            crate::step_bound_v1::CarriedWorkV1::recorded(previewed.meter),
+        ) {
             return;
         }
         match previewed.plan {
@@ -6492,7 +6492,8 @@ impl FinalZonePtPlanV1 {
         // or linked return runs here. Native entry initialization is shared;
         // its private bookkeeping never escapes this discarded scene. All
         // members exist before the one layer-7 query.
-        let mut scene = original.clone();
+        let mut scene_world = original.clone();
+        let mut scene = crate::step_bound_v1::mark_driver_copy_v1(original, &mut scene_world);
         let result = Self::materialize_scene_v1(
             &mut scene,
             original,
@@ -6762,10 +6763,10 @@ fn direct_zone_pt_plan_v1(
         &[],
         checkpoint_triggers,
     );
-    state
-        .engine
-        .event_history
-        .set_step_budget_v1(previewed.meter);
+    crate::step_bound_v1::carry_work_v1(
+        state,
+        crate::step_bound_v1::CarriedWorkV1::recorded(previewed.meter),
+    );
     previewed.plan.map(Some)
 }
 
@@ -8258,10 +8259,10 @@ fn batch_with_aura_token_hosts_v1(
                     &attachments,
                     &[],
                 );
-                quote
-                    .engine
-                    .event_history
-                    .set_step_budget_v1(previewed.meter);
+                crate::step_bound_v1::carry_work_v1(
+                    quote,
+                    crate::step_bound_v1::CarriedWorkV1::recorded(previewed.meter),
+                );
                 crossed_v1(quote)?;
                 Ok(match previewed.plan {
                     Ok(plan) => BatchZonePreparationV1::Ready(survivors, plan),
@@ -8327,7 +8328,7 @@ fn run_batch_quote<T>(
         .engine
         .event_history
         .set_staged_effect_source_v1(source);
-    let result = run(quote);
+    let result = crate::step_bound_v1::on_driver_copy_v1(state, quote, run);
     crate::step_bound_v1::carry_staged_work_v1(state, quote);
     let value = result?;
     crossed_v1(state)?;
@@ -8536,10 +8537,10 @@ fn commit_batch_survivors_native(
             &[],
         );
         // The discarded preview's work counts; a crossing there ends the batch.
-        state
-            .engine
-            .event_history
-            .set_step_budget_v1(previewed.meter);
+        crate::step_bound_v1::carry_work_v1(
+            state,
+            crate::step_bound_v1::CarriedWorkV1::recorded(previewed.meter),
+        );
         crossed_v1(state)?;
         match previewed.plan {
             Ok(plan) => Some(plan),

@@ -976,14 +976,26 @@ pub(crate) fn refuse_legacy(state: &GameState) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the cast at `index` is still the history's last occurrence apart
+/// from its own Storm receipts: its cast journal (with the consumer's form and
+/// target faces), then, once the batch's Storm collector has run, its
+/// `Collected` receipt. That collector runs before the batch's other triggers
+/// are materialized (`trigger::triggers_from_events`), so a cast trigger of the
+/// same cast, such as Weather the Storm's Storm trigger, sees the receipt
+/// (#1160).
 pub(crate) fn exact_cast_tail(state: &GameState, index: usize, spell: &StackItem) -> bool {
+    let history = &state.engine.event_history;
+    let collected = index.checked_add(1).is_some_and(|journal| {
+        matches!(history.last(), Some(event::CommittedEvent::ThousandYearStormV1 { journal: JournalV1::Collected { cast } }) if *cast == journal as u64)
+    });
+    let len = history.len() - usize::from(collected);
     if state.thousand_year_storm_consumer_v1 {
-        return index.checked_add(4) == Some(state.engine.event_history.len())
+        return index.checked_add(4) == Some(len)
             && casts::validate_snapshot(state, index as u64, spell).is_ok()
             && targets::for_snapshot(state, spell).is_ok();
     }
-    index.checked_add(2) == Some(state.engine.event_history.len())
-        && matches!(state.engine.event_history.last(),Some(event::CommittedEvent::ThousandYearStormV1{journal:JournalV1::Cast{event,spell:captured,..}})if *event==index as u64 && captured.as_ref()==spell)
+    index.checked_add(2) == Some(len)
+        && matches!(history.get(index + 1),Some(event::CommittedEvent::ThousandYearStormV1{journal:JournalV1::Cast{event,spell:captured,..}})if *event==index as u64 && captured.as_ref()==spell)
 }
 
 const PROOF_STRIDE: usize = 64;
