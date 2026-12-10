@@ -3506,12 +3506,24 @@ class D8V3RestartTests(unittest.TestCase):
                 "units": [32, 64], "reserved": [32, 64], "panel_sha256": p2_sha,
                 "prep_set": "dose-d8/v2/prep-dose-0/exec-0", "replaces": "v1/dose-0", "retired": [[2, 32]],
             }).encode("utf-8"))
+            # PR5 round 5 (advisory 4): the bound restart set through a short relative --set-dir publishes the
+            # bytes the absolute form does, with every construction, binding and restart check on both.
+            with contextlib.chdir(v2_d0_dir.parent):
+                rc_relative = read_plans.main([
+                    "manifest", "--spec", str(spec_d0), "--set-dir", v2_d0_dir.name,
+                    "--shakedown-manifest", str(sm_path), "--shakedown-manifest-sha256", sm_sha,
+                    "--manifest-repo", str(sm_repo2), "--lead-branch", "lead",
+                ])
+            self.assertEqual(rc_relative, 0)
+            relative_bytes = (v2_d0_dir / "manifest.json").read_bytes()
+            (v2_d0_dir / "manifest.json").unlink()
             rc2 = read_plans.main([
                 "manifest", "--spec", str(spec_d0), "--set-dir", str(v2_d0_dir),
                 "--shakedown-manifest", str(sm_path), "--shakedown-manifest-sha256", sm_sha,
                 "--manifest-repo", str(sm_repo2), "--lead-branch", "lead",
             ])
             self.assertEqual(rc2, 0)
+            self.assertEqual((v2_d0_dir / "manifest.json").read_bytes(), relative_bytes)
             d0_man = read_sets.load_manifest(v2_d0_dir)
             self.assertEqual((d0_man["set"], d0_man["replaces"], d0_man["retired"]),
                              ("dose-0-restart-1", "v1/dose-0", [[2, 32]]))

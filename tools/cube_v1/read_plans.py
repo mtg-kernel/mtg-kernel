@@ -1448,8 +1448,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         folder, stem = ("plans", "pod") if spec["kind"] == "plans" else ("requests", "unit")
         paths = sorted((args.set_dir / folder).glob(f"{stem}-*.json"), key=lambda p: int(p.stem.split("-")[1]))
-        entries = [(int(p.stem.split("-")[1]), hashlib.sha256(pod_record.read_regular(p)).hexdigest())
-                   for p in paths]
+        # PR5 round 5 (advisory 4): each file is read once; its hash and its parsed document come from the
+        # same bytes.
+        raw = {p: pod_record.read_regular(p) for p in paths}
+        entries = [(int(p.stem.split("-")[1]), hashlib.sha256(raw[p]).hexdigest()) for p in paths]
         doc = build_manifest(spec["kind"], spec["family"], spec["namespace"], spec["set"],
                              spec["declaration_sha256"], entries, look=spec.get("look"), units=spec["units"],
                              reserved=spec.get("reserved"), pools_with=spec.get("pools_with"),
@@ -1463,7 +1465,7 @@ def main(argv: list[str] | None = None) -> int:
             sm = (read_sets.M5ManifestSpec(args.m5_manifest, args.m5_manifest_sha256)
                   if args.m5_manifest is not None else None)
         # PR5 round 2 (finding 6): the same publication checks as write_set, on the documents just hashed.
-        files = {f"{folder}/{p.name}": strict_loads(pod_record.read_regular(p)) for p in paths}
+        files = {f"{folder}/{p.name}": strict_loads(raw[p]) for p in paths}
         # PR5 round 4 (advisory): a short relative --set-dir names the same set as its absolute form. The root of
         # <root>/<namespace>/<run>/<set> comes from the absolute path, and only a restart namespace needs it.
         absolute = Path(os.path.abspath(args.set_dir))

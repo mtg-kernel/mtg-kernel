@@ -247,7 +247,20 @@ pub(super) fn copy_of(lineage: &Lineage) -> Scratch {
     for name in [b.as_str(), k1.as_str(), "m5-timing"] {
         copy_tree(&lineage.root.0.join(name), &copy.0.join(name));
     }
+    copy_notes(&lineage.root.0, &copy.0);
     copy
+}
+
+/// Round 5: every signed note beside the manifest in `from` (a restart's note
+/// among them), byte for byte, beside the manifest a copy republishes in `to`.
+pub(super) fn copy_notes(from: &Path, to: &Path) {
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".note.md") && entry.file_type().unwrap().is_file() {
+            fs::copy(entry.path(), to.join(&name)).unwrap();
+        }
+    }
 }
 
 /// The whole root, the lineage lock's presence included.

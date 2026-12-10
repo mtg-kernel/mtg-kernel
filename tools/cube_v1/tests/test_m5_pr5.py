@@ -313,10 +313,11 @@ class TrainingRollupTest(unittest.TestCase):
         self.assertEqual(out["p1"]["total_games"], 20)
         only_b = pilot_path.pilot_segment_rollups({"b1": self.root / "b1"})
         self.assertEqual(list(only_b), ["p1"])
-        # A K1 that played another pilot than B1 is no P1 segment.
-        write_update(self.root / "k1r2", "k1r2", 0, "pick_phase", GATE_INFO)
-        with self.assertRaisesRegex(pilot_path.RollupError, "pilot"):
-            pilot_path.pilot_segment_rollups({"b1": self.root / "b1", "k1r2": self.root / "k1r2"})
+        # A K1 of the same lineage that played another pilot than B1 is no P1 segment (PR5 round 5, advisory 3:
+        # the specific pilot diagnostic, never the lineage refusal).
+        write_update(self.root / "other" / "k1", "k1", 0, "pick_phase", GATE_INFO)
+        with self.assertRaisesRegex(pilot_path.RollupError, "its pilot or sample denominator differs from the rollup's"):
+            pilot_path.pilot_segment_rollups({"b1": self.root / "b1", "k1": self.root / "other" / "k1"})
 
     def test_commit_and_listing_refusals(self):
         write_update(self.root / "b1", "b1", 0, "builder_only")

@@ -274,9 +274,9 @@ fn pr5_k2_carries_k1s_final_state_unchanged_and_plays_the_gate() {
     let mut reopen = k2(&scratch);
     reopen.update_range = [0, 1];
     let before = tree(&scratch.0.join("k2"));
-    let error = TrainingDriver::open_existing_pick_phase(reopen.clone(), rows())
-        .err()
-        .unwrap();
+    let Err(error) = TrainingDriver::open_existing_pick_phase(reopen.clone(), rows()) else {
+        panic!("a plain reopen of a continuation is refused");
+    };
     assert!(
         error.to_string().contains("checked predecessor"),
         "a plain reopen of a continuation is refused"
@@ -303,9 +303,9 @@ fn pr5_r3_a_journal_only_continuation_opens_only_on_its_checked_predecessor() {
     fs::remove_file(root.join("run.json")).unwrap();
     fs::remove_file(root.join("initial/checkpoint.json")).unwrap();
     let before = tree(&root);
-    let error = TrainingDriver::open_existing_pick_phase(k2(&scratch), rows())
-        .err()
-        .unwrap();
+    let Err(error) = TrainingDriver::open_existing_pick_phase(k2(&scratch), rows()) else {
+        panic!("a journal alone opens no continuation");
+    };
     assert!(
         error.to_string().contains("checked predecessor"),
         "a journal alone opens no continuation"
@@ -367,9 +367,9 @@ fn pr5_k2_refuses_a_predecessor_whose_final_checkpoint_differs() {
     let mut published: Checkpoint = read_json(&path).unwrap();
     published.head_updates.pick += 1;
     fs::write(&path, json_bytes(&published).unwrap()).unwrap();
-    let error = TrainingDriver::start_continuation(&previous, fresh(k2(&scratch)))
-        .err()
-        .unwrap();
+    let Err(error) = TrainingDriver::start_continuation(&previous, fresh(k2(&scratch))) else {
+        panic!("the start is refused");
+    };
     assert!(
         matches!(
             error.error(),
@@ -488,9 +488,9 @@ fn pr5_r2_a_proof_backed_k2_reopen_checks_its_k1_first() {
     damaged.insert(1, b' ');
     fs::write(&inherited, &damaged).unwrap();
     let before = tree(&root);
-    let error = TrainingDriver::open_continuation(&previous, resumed.clone())
-        .err()
-        .unwrap();
+    let Err(error) = TrainingDriver::open_continuation(&previous, resumed.clone()) else {
+        panic!("the reopen is refused");
+    };
     assert!(
         error.to_string().contains("inherited league snapshot"),
         "the refusal names the inherited league snapshot"
@@ -540,15 +540,15 @@ fn pr5_r4_a_continuation_starts_only_fresh_and_proof_free() {
             "fresh, proof-free",
         ),
     ] {
-        let error = TrainingDriver::start_continuation(&previous, config)
-            .err()
-            .expect("the start is refused");
+        let Err(error) = TrainingDriver::start_continuation(&previous, config) else {
+            panic!("the start is refused");
+        };
         assert!(error.to_string().contains(says), "{what}: its refusal");
         assert!(tree(&root) == before, "{what}: the store is unchanged");
     }
-    let error = TrainingDriver::open_continuation(&previous, k2(&scratch))
-        .err()
-        .expect("the re-sealed journal is refused");
+    let Err(error) = TrainingDriver::open_continuation(&previous, k2(&scratch)) else {
+        panic!("the re-sealed journal is refused");
+    };
     assert!(
         matches!(
             error,
@@ -573,9 +573,9 @@ fn pr5_r4_a_builder_naming_a_predecessor_ends_the_roster_check() {
     let mut b1: RunConfig = read_json(&b1_path).unwrap();
     b1.boundary = k1.boundary.clone();
     fs::write(&b1_path, json_bytes(&b1).unwrap()).unwrap();
-    let error = TrainingDriver::planned_continuation_files(&previous, &k2(&scratch))
-        .err()
-        .expect("the continuation's roster check refuses");
+    let Err(error) = TrainingDriver::planned_continuation_files(&previous, &k2(&scratch)) else {
+        panic!("the continuation's roster check refuses");
+    };
     assert!(
         matches!(
             &error,
@@ -638,9 +638,9 @@ fn pr5_r4_each_predecessor_failure_names_the_run_it_read() {
         lineage(&scratch, 1, 1);
         let previous = completed_k1(&scratch, 1);
         damage(&scratch.0, &previous.league[0].path);
-        let error = TrainingDriver::start_continuation(&previous, fresh(k2(&scratch)))
-            .err()
-            .expect("the start is refused");
+        let Err(error) = TrainingDriver::start_continuation(&previous, fresh(k2(&scratch))) else {
+            panic!("the start is refused");
+        };
         assert!(
             matches!(&error, ContinuationError::Predecessor { run: failed, .. } if failed == run),
             "{what}: the start names the run it read"
@@ -657,9 +657,9 @@ fn pr5_r4_each_predecessor_failure_names_the_run_it_read() {
     bytes.insert(1, b' ');
     fs::write(&copy, bytes).unwrap();
     let before = tree(&scratch.0.join("k2"));
-    let error = TrainingDriver::open_continuation(&previous, k2(&scratch))
-        .err()
-        .expect("the reopen is refused");
+    let Err(error) = TrainingDriver::open_continuation(&previous, k2(&scratch)) else {
+        panic!("the reopen is refused");
+    };
     assert!(
         matches!(
             error,
@@ -696,9 +696,9 @@ fn pr5_r4_a_proof_backed_reopen_names_k1s_failure() {
     resumed.resume = Some(resume_proof(&scratch.0, "test/k2", 1));
     fs::remove_file(scratch.0.join("k1/updates/update-0000/checkpoint.json")).unwrap();
     let before = tree(&root);
-    let error = TrainingDriver::open_continuation(&previous, resumed)
-        .err()
-        .expect("the reopen is refused");
+    let Err(error) = TrainingDriver::open_continuation(&previous, resumed) else {
+        panic!("the reopen is refused");
+    };
     assert!(
         matches!(&error, ContinuationError::Predecessor { run, .. } if run == "k1"),
         "the refusal is K1's"
@@ -708,4 +708,70 @@ fn pr5_r4_a_proof_backed_reopen_names_k1s_failure() {
         root.join("pending/update-0001/partial").exists(),
         "the batch stays pending"
     );
+}
+
+#[test]
+fn pr5_r5_a_distinct_non_m5_chain_is_walked_without_recursion() {
+    // Round 5 (finding 3): a modest chain of distinct non-M5 continuations
+    // (b1, k1, then c2 to c6, each continuing the one before) is walked
+    // iteratively: its roster stands; a damaged inherited copy in c3's store
+    // names c3, and nothing is written.
+    let scratch = Scratch::new("chain");
+    lineage(&scratch, 1, 1);
+    let provider = Provider::default();
+    let mut previous = completed_k1(&scratch, 1);
+    for name in ["c2", "c3", "c4", "c5", "c6"] {
+        let config = segment(&scratch.0.join(name), name, Segment::PickPhase, 1, gate());
+        let mut driver =
+            TrainingDriver::start_continuation(&previous, fresh(config.clone())).unwrap();
+        run(&mut driver, &provider, 1);
+        drop(driver);
+        let mut completed = config;
+        completed.open_intent = OpenIntent::ReadCompletedBuilder;
+        previous = TrainingDriver::open_continuation(&previous, completed).unwrap();
+    }
+    let next = fresh(segment(
+        &scratch.0.join("c7"),
+        "c7",
+        Segment::PickPhase,
+        1,
+        gate(),
+    ));
+    TrainingDriver::planned_continuation_files(&previous, &next)
+        .expect("the distinct chain's roster stands");
+    // A repeated identity: c2's run.json continuing c4, already on the chain
+    // walked from c6, is refused as c2's damage.
+    let c2 = scratch.0.join("c2/run.json");
+    let intact = fs::read(&c2).unwrap();
+    let mut looped: RunConfig = read_json(&c2).unwrap();
+    looped.continues.as_mut().expect("c2 continues k1").run = "c4".to_owned();
+    fs::write(&c2, json_bytes(&looped).unwrap()).unwrap();
+    let Err(error) = TrainingDriver::planned_continuation_files(&previous, &next) else {
+        panic!("the repeated identity is refused");
+    };
+    assert!(
+        matches!(
+            &error,
+            ContinuationError::Predecessor { run, error: TrainingDriverError::Damaged(_) } if run == "c2"
+        ) && error.to_string().contains("already on its roster's chain"),
+        "the repeated identity names c2"
+    );
+    fs::write(&c2, intact).unwrap();
+    let copy = scratch.0.join("c3").join(&previous.league[0].path);
+    let mut bytes = fs::read(&copy).unwrap();
+    bytes.insert(1, b' ');
+    fs::write(&copy, bytes).unwrap();
+    let Err(error) = TrainingDriver::start_continuation(&previous, next) else {
+        panic!("the damaged copy is refused");
+    };
+    assert!(
+        matches!(
+            &error,
+            ContinuationError::Predecessor { run, error: TrainingDriverError::Damaged(_) } if run == "c3"
+        ) && error
+            .to_string()
+            .contains("differs from its producing run's bytes"),
+        "the damaged copy names c3"
+    );
+    assert!(!scratch.0.join("c7").exists(), "nothing is written");
 }

@@ -9,8 +9,8 @@
 //! bounded by phase (finding 4).
 
 use super::pr5_r2_tests::{
-    copy_of, copy_tree, inherited_b1_16, k1_last, refusal_of, short_thread, trained_lineage_of,
-    truncate, with_gate_5, SHORT,
+    copy_notes, copy_of, copy_tree, inherited_b1_16, k1_last, refusal_of, short_thread,
+    trained_lineage_of, truncate, with_gate_5, SHORT,
 };
 use super::*;
 use mtg_kernel::cube_training_driver_v1::ContinuationError;
@@ -92,6 +92,82 @@ fn assert_names(error: &(dyn std::error::Error + 'static), run: &str, requested:
     );
 }
 
+/// Round 5 (finding 1): an I/O fault on B1's provisional host record (a
+/// directory where the record would be), which only B1's preparation and an
+/// unprepared lineage read.
+fn fault_provisional(root: &Path, lineage: u64) {
+    fs::create_dir_all(m5::provisional_host_path(root, lineage)).unwrap();
+}
+
+/// Round 5 (advisory 2): `spec`'s manifest committed to a records repository on
+/// the lead branch under `root`, every signed note beside it byte for byte,
+/// with a resume entry for `run_id` (`last` published, batch `batch`) and its
+/// signed sidecar naming this host. Returns the spec pinning it and the
+/// resume args of `run` on `root`.
+fn with_resume(root: &Path, spec: &Value, run: &str, last: u64, batch: u64) -> (Value, Args) {
+    let repo = root.join("records");
+    fs::create_dir_all(&repo).unwrap();
+    fixture_git(&repo, &["init", "-q", "-b", "lead"]);
+    let relative = "LANES/lead/reviews/cube-briefs-20261122/decl-20261124/d11/M5-MANIFEST.md";
+    let path = repo.join(relative);
+    let dir = path.parent().unwrap().to_path_buf();
+    fs::create_dir_all(&dir).unwrap();
+    let source = PathBuf::from(spec["manifest"]["path"].as_str().unwrap());
+    copy_notes(source.parent().unwrap(), &dir);
+    let mut manifest = fs::read_to_string(&source).unwrap();
+    let seq = manifest.matches("## Entry ").count() + 1;
+    append_entry(
+        &mut manifest,
+        seq,
+        "resume",
+        json!({"run_id":format!("m5-train/{run}"),"last_published_update":last,
+            "resume_batch":batch}),
+    );
+    fs::write(&path, &manifest).unwrap();
+    write_host_sidecar(&dir, seq as u64, "host-a", true);
+    fixture_git(&repo, &["add", "--", relative]);
+    fixture_git(&repo, &["commit", "-qm", "Record the host loss"]);
+    let mut spec = spec.clone();
+    spec["manifest"] = pinned(&path);
+    let args = Args::parse(&[
+        "m5-run".into(),
+        root.display().to_string(),
+        run.into(),
+        root.join("m5-inputs").display().to_string(),
+        "--threads".into(),
+        "1".into(),
+        "--resume-entry".into(),
+        seq.to_string(),
+        "--records-repository".into(),
+        repo.display().to_string(),
+    ])
+    .unwrap();
+    (spec, args)
+}
+
+/// Round 5 (finding 1): `stage` of `requested` on `root`, its lineage's
+/// committed host record made unreadable (a directory in its place) right
+/// after the plan's settlement resolved custody: a later read would fail.
+fn launch_after_settlement(
+    root: &Path,
+    spec: &Value,
+    stage: &str,
+    requested: &str,
+    lineage: u64,
+) -> ResultBox<Vec<Value>> {
+    m5::TEST_AFTER_SETTLEMENT.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |root: &Path| {
+            let committed = m5::prepare_host_path(root, lineage);
+            fs::remove_file(&committed).unwrap();
+            fs::create_dir_all(&committed).unwrap();
+        }))
+    });
+    fs::write(root.join("m5-inputs"), spec.to_string()).unwrap();
+    let result = m5_launch_unchecked(&m5_args(root, stage, requested));
+    m5::TEST_AFTER_SETTLEMENT.with(|slot| *slot.borrow_mut() = None);
+    result
+}
+
 /// Runs `stage` of `requested` on `root` with `hook` between the plan and the
 /// apply's checks, and returns the refusal.
 fn refused_after_plan(
@@ -105,7 +181,10 @@ fn refused_after_plan(
     fs::write(root.join("m5-inputs"), spec.to_string()).unwrap();
     let result = m5_launch_unchecked(&m5_args(root, stage, requested));
     m5::TEST_AFTER_PLAN.with(|slot| *slot.borrow_mut() = None);
-    result.err().expect("the launch is refused")
+    let Err(error) = result else {
+        panic!("the launch is refused");
+    };
+    error
 }
 
 #[test]
@@ -151,6 +230,52 @@ fn pr5_r4_k2s_prerequisites_name_the_run_they_read() {
         let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k2"), &spec).unwrap_err();
         assert_names(error.as_ref(), run, "k2", what);
         assert!(!root.0.join("k2").exists(), "{what}: K2 is not written");
+    }
+    // Round 5 (finding 1): an I/O fault on B1's provisional record never
+    // reaches gated K2, whose custody is settled by the committed, authorized
+    // host; an unreadable committed record is the custody's typed refusal,
+    // naming b1 with advice that clears nothing (the binding is unknown).
+    {
+        let root = copy_of(&lineage);
+        short_thread();
+        fault_provisional(&root.0, 1);
+        let k2 = m5_launch(&m5_args(&root.0, "m5-prepare", "k2"), &spec)
+            .expect("B1's provisional record does not decide K2's preparation");
+        assert!(
+            k2.last().unwrap()["status"] == "prepared",
+            "K2 is prepared with B1's provisional record faulted"
+        );
+    }
+    {
+        let root = copy_of(&lineage);
+        short_thread();
+        let committed = m5::prepare_host_path(&root.0, 1);
+        fs::remove_file(&committed).unwrap();
+        fs::create_dir_all(&committed).unwrap();
+        let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k2"), &spec).unwrap_err();
+        let (recovery, run, requested) = refusal_of(error.as_ref());
+        assert!(
+            recovery == m5::Recovery::ResolveStore && run == "b1" && requested == "k2",
+            "an unreadable committed record: custody's refusal, naming b1"
+        );
+        assert!(
+            error.to_string().contains("nothing is cleared"),
+            "an unreadable committed record clears nothing"
+        );
+    }
+    // Round 5 (finding 1): a later read after successful resolution. The
+    // committed record becomes unreadable once the plan has settled custody;
+    // the plan's configurations carry the settled host, so the preparation
+    // proceeds without reading it again.
+    {
+        let root = copy_of(&lineage);
+        short_thread();
+        let k2 = launch_after_settlement(&root.0, &spec, "m5-prepare", "k2", 1)
+            .expect("the settled custody carries K2's preparation");
+        assert!(
+            k2.last().unwrap()["status"] == "prepared",
+            "K2 is prepared on the settled custody"
+        );
     }
     // After the plan: K1's endpoint lost before the start checks K1 again.
     {
@@ -199,6 +324,97 @@ fn pr5_r4_k2s_prerequisites_name_the_run_they_read() {
         receipts.last().unwrap()["status"] == "test-limit",
         "K2 publishes its first update"
     );
+    // Round 5 (finding 1): a run of K2 with B1's provisional record faulted
+    // publishes K2's next update.
+    {
+        let root = copy_named(&gated.0, &stores);
+        short_thread();
+        fault_provisional(&root.0, 1);
+        let receipts = m5_launch_writes(&m5_args(&root.0, "m5-run", "k2"), &spec)
+            .expect("B1's provisional record does not decide K2's run");
+        assert!(
+            receipts.last().unwrap()["update"] == 1,
+            "K2 publishes its next update with B1's provisional record faulted"
+        );
+    }
+    // Round 5 (finding 1): the same later read on a run of K2.
+    {
+        let root = copy_named(&gated.0, &stores);
+        short_thread();
+        let receipts = launch_after_settlement(&root.0, &spec, "m5-run", "k2", 1)
+            .expect("the settled custody carries K2's run");
+        assert!(
+            receipts.last().unwrap()["update"] == 1,
+            "K2 publishes its next update on the settled custody"
+        );
+    }
+    // Round 5 (advisory 2): an actual M5 K2 opens only on its checked
+    // predecessor: the plain pick-phase open of the published store and of the
+    // journal alone is refused with the store unchanged.
+    {
+        let inputs: m5::M5Inputs = serde_json::from_value(spec.clone()).unwrap();
+        let admitted = m5::admit(&inputs).unwrap();
+        for journal_only in [false, true] {
+            let root = copy_named(
+                if journal_only {
+                    &prepared_only.0
+                } else {
+                    &gated.0
+                },
+                &stores,
+            );
+            short_thread();
+            let k2 = root.0.join("k2");
+            if journal_only {
+                fs::remove_file(k2.join("run.json")).unwrap();
+                fs::remove_file(k2.join("initial/checkpoint.json")).unwrap();
+            }
+            let args = m5_args(&root.0, "m5-run", "k2");
+            let config = m5::config(&args, &inputs, &admitted, "k2", OpenIntent::Run).unwrap();
+            let before = tree_of(&k2);
+            let Err(error) = TrainingDriver::open_existing_pick_phase(config, admitted.rows())
+            else {
+                panic!("the plain open is refused");
+            };
+            assert!(
+                error.to_string().contains("checked predecessor"),
+                "a plain open of an M5 K2 needs its checked predecessor"
+            );
+            assert!(tree_of(&k2) == before, "the plain open writes nothing");
+        }
+    }
+    // Round 5 (advisory 2): an actual M5 K2 recovering an L3 host loss under its
+    // signed resume entry (synthetic fixture custody: a same-host sidecar):
+    // K1's damage names K1 with the store unchanged; intact, the interrupted
+    // batch is replayed.
+    for damaged in [true, false] {
+        let root = copy_named(&gated.0, &stores);
+        short_thread();
+        fs::create_dir_all(root.0.join("k2/pending/update-0001/partial")).unwrap();
+        fs::write(root.0.join("k2/runner-active.json"), b"null\n").unwrap();
+        let (resume_spec, resume_args) = with_resume(&root.0, &spec, "k2", 0, 1);
+        if damaged {
+            truncate(&k1_last(&root.0).join("checkpoint.json"));
+            let error = m5_launch(&resume_args, &resume_spec).unwrap_err();
+            assert_names(
+                error.as_ref(),
+                "k1",
+                "k2",
+                "K1's damage under a signed resume",
+            );
+            assert!(
+                root.0.join("k2/pending/update-0001/partial").exists(),
+                "the interrupted batch stays pending"
+            );
+        } else {
+            let receipts = m5_launch_writes(&resume_args, &resume_spec)
+                .expect("the signed resume recovers K2");
+            assert!(
+                receipts.last().unwrap()["update"] == 1,
+                "the interrupted batch is replayed and published"
+            );
+        }
+    }
 
     // Reopens: B1's damage names B1 and K1's endpoint lost after the plan
     // names K1, with K2's store unchanged; K2's own damage keeps K2's
@@ -345,7 +561,8 @@ fn pr5_r4_k2s_prerequisites_name_the_run_they_read() {
             .unwrap()["boundary"]
             .clone();
     type Edit = Box<dyn Fn(&Path)>;
-    let phase_cases: Vec<(&str, Edit, &str)> = vec![
+    // (what, edit, the run named, the specific ancestry cause)
+    let phase_cases: Vec<(&str, Edit, &str, &str)> = vec![
         (
             "B1 names K1's boundary",
             Box::new(move |root: &Path| {
@@ -355,6 +572,7 @@ fn pr5_r4_k2s_prerequisites_name_the_run_they_read() {
                 })
             }),
             "b1",
+            "a builder inherits nothing",
         ),
         (
             "K1 continues itself",
@@ -365,6 +583,7 @@ fn pr5_r4_k2s_prerequisites_name_the_run_they_read() {
                 })
             }),
             "k1",
+            "is already on its roster's chain",
         ),
         (
             "K1 continues B1",
@@ -375,26 +594,41 @@ fn pr5_r4_k2s_prerequisites_name_the_run_they_read() {
                 })
             }),
             "b1",
+            "is not the run its boundary names in this lineage",
         ),
         (
             "K1 picks after another lineage's builder",
             Box::new(|root: &Path| {
+                // A readable builder of lineage 2, so the lineage check
+                // decides (round 5, advisory 1).
+                fs::create_dir_all(root.join("b2")).unwrap();
+                fs::copy(root.join("b1/run.json"), root.join("b2/run.json")).unwrap();
+                edit_json(&root.join("b2/run.json"), |value| {
+                    value["run"] = json!("b2");
+                    value["m5"]["lineage"] = json!(2);
+                });
                 edit_json(&root.join("k1/run.json"), |value| {
                     value["boundary"]["builder_run"] = json!("b2");
                 })
             }),
             "b2",
+            "is not the run its boundary names in this lineage",
         ),
     ];
-    for (what, edit, run) in &phase_cases {
+    for (what, edit, run, cause) in &phase_cases {
         let root = copy_of(&lineage);
         edit(&root.0);
-        let error = TrainingDriver::check_predecessor_league_by_run(&k1_of(&root.0))
-            .err()
-            .expect("the ancestry is refused");
+        let Err(error) = TrainingDriver::check_predecessor_league_by_run(&k1_of(&root.0)) else {
+            panic!("the ancestry is refused");
+        };
         assert!(
             matches!(&error, ContinuationError::Predecessor { run: failed, .. } if failed == run),
             "{what}: the refusal names the run read"
+        );
+        assert!(
+            matches!(error.error(), TrainingDriverError::Damaged(_))
+                && error.to_string().contains(cause),
+            "{what}: the specific ancestry cause"
         );
     }
     crate::TEST_UPDATE_LIMIT.set(None);
@@ -412,6 +646,15 @@ fn pr5_r4_a_restart_lineage_continues_through_its_checked_k1r2() {
     let (gate, worker) = with_gate_5(&root.0, &mut spec);
     m5::TEST_D9_WORKER.with(|slot| *slot.borrow_mut() = Some(worker.clone()));
     crate::TEST_UPDATE_LIMIT.set(Some(1));
+    // Round 5 (finding 2): the republished manifest admits, its signed restart
+    // note beside it, before any damage.
+    {
+        let inputs: m5::M5Inputs = serde_json::from_value(spec.clone()).unwrap();
+        assert!(
+            m5::admit(&inputs).is_ok(),
+            "the restart lineage's manifest admits with its signed notes"
+        );
+    }
     {
         let damaged = copy_of(&lineage);
         short_thread();
@@ -421,6 +664,19 @@ fn pr5_r4_a_restart_lineage_continues_through_its_checked_k1r2() {
         assert!(
             !damaged.0.join("k2r2").exists(),
             "B2's damage: K2r2 is not written"
+        );
+    }
+    // Round 5 (finding 1) on the restart lineage: B2's provisional record
+    // faulted does not decide K2r2's preparation.
+    {
+        let faulted = copy_of(&lineage);
+        short_thread();
+        fault_provisional(&faulted.0, 2);
+        let k2 = m5_launch(&m5_args(&faulted.0, "m5-prepare", "k2r2"), &spec)
+            .expect("B2's provisional record does not decide K2r2's preparation");
+        assert!(
+            k2.last().unwrap()["status"] == "prepared",
+            "K2r2 is prepared with B2's provisional record faulted"
         );
     }
     let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", "k2r2"), &spec)
@@ -465,6 +721,31 @@ fn pr5_r4_a_restart_lineage_continues_through_its_checked_k1r2() {
         assert!(
             receipt["pilot"]["pin"] == json!(gate.checkpoint_sha256),
             "each K2r2 update plays the gate"
+        );
+    }
+    // Round 5 (finding 1): the later read after successful resolution, on a
+    // run of K2r2.
+    {
+        let settled = copy_named(&root.0, &["b2", "k1r2", "k2r2", "m5-timing"]);
+        short_thread();
+        let receipts = launch_after_settlement(&settled.0, &spec, "m5-run", "k2r2", 2)
+            .expect("the settled custody carries K2r2's run");
+        assert!(
+            receipts.last().unwrap()["update"] == 2,
+            "K2r2 publishes its next update on the settled custody"
+        );
+    }
+    // Round 5 (finding 1): B2's provisional record faulted does not decide a
+    // run of K2r2 either.
+    {
+        let faulted = copy_named(&root.0, &["b2", "k1r2", "k2r2", "m5-timing"]);
+        short_thread();
+        fault_provisional(&faulted.0, 2);
+        let receipts = m5_launch_writes(&m5_args(&faulted.0, "m5-run", "k2r2"), &spec)
+            .expect("B2's provisional record does not decide K2r2's run");
+        assert!(
+            receipts.last().unwrap()["update"] == 2,
+            "K2r2 publishes its next update with B2's provisional record faulted"
         );
     }
     {

@@ -1390,6 +1390,16 @@ pub(super) fn settle_with_replacement(
             }
         }
     };
+    // PR5 round 5 (finding 1): K2 on its committed, authorized host (the
+    // signed resolution and another host's precedence are settled above) is
+    // settled here. B1's provisional record and presence decide only B1's
+    // preparation and an unprepared lineage; read for K2, their I/O failures
+    // would reach K2's classifier with clearing advice for a healthy K2.
+    if let Some(host) = &committed {
+        if !b1_prepare && m5_run_phase(requested).is_some_and(|(phase, _)| phase == M5Phase::K2) {
+            return Ok(Settled::Committed { host: host.clone() });
+        }
+    }
     let provisional = read_host_record(&provisional_host_path(root, lineage), lineage)
         .map_err(unreadable(binding.clone()))?;
     let recorded = committed.clone().or(provisional);
@@ -1697,7 +1707,7 @@ pub(super) fn external(
 }
 
 /// One phase configuration from fresh reads of the shared pins (tests; the
-/// launch path reads them once and calls `config_with`).
+/// launch path reads them once and calls `config_in_custody`).
 #[cfg(test)]
 pub(super) fn config(
     args: &Args,
@@ -1707,20 +1717,29 @@ pub(super) fn config(
     open_intent: OpenIntent,
 ) -> ResultBox<RunConfig> {
     let shared = SharedPins::read(inputs, admitted)?;
-    config_with(args, inputs, admitted, run, open_intent, &shared)
+    config_in_custody(args, inputs, admitted, run, open_intent, &shared, None)
 }
 
-fn config_with(
+/// One phase configuration in `custody`. PR5 round 5 (finding 1): a plan
+/// passes the authorized host its settlement established under the lineage lock (none for
+/// a fresh lineage), so the requested, builder and K1 configurations it derives
+/// never reread the host record (a later read failure would reach the
+/// requested run's classifier); `None` reads it here.
+fn config_in_custody(
     args: &Args,
     inputs: &M5Inputs,
     admitted: &Admitted,
     run: &str,
     open_intent: OpenIntent,
     shared: &SharedPins,
+    custody: Option<&Option<String>>,
 ) -> ResultBox<RunConfig> {
     let (phase, lineage) = m5_run_phase(run).ok_or("invalid M5 run id")?;
     // Refinement 4, before anything is written and before any receipt.
-    let authorized = authorized_host(&args.root, admitted, lineage)?;
+    let authorized = match custody {
+        Some(authorized) => authorized.clone(),
+        None => authorized_host(&args.root, admitted, lineage)?,
+    };
     refuse_host_text(
         admitted,
         &[
@@ -2081,7 +2100,7 @@ pub(super) fn test_checked_k1(
     lineage: u64,
 ) -> ResultBox<(RunConfig, TrainingDriver)> {
     let shared = SharedPins::read(inputs, admitted)?;
-    checked_k1(args, inputs, admitted, lineage, &shared)
+    checked_k1(args, inputs, admitted, lineage, &shared, None)
 }
 
 /// `execute_locked` taking the lineage lock itself (tests; `launch` takes it
@@ -2273,7 +2292,7 @@ fn k2_entry(
         ));
     }
     let shared = SharedPins::read(inputs, admitted)?;
-    if let Err(error) = checked_k1(args, inputs, admitted, lineage, &shared) {
+    if let Err(error) = checked_k1(args, inputs, admitted, lineage, &shared, None) {
         return Err(prerequisite_failure(&args.run, &k1_run, binding, error));
     }
     Err(Box::new(K2Paused(InterruptedPreparation {
@@ -2407,6 +2426,7 @@ fn checked_k1(
     admitted: &Admitted,
     lineage: u64,
     shared: &SharedPins,
+    custody: Option<&Option<String>>,
 ) -> ResultBox<(RunConfig, TrainingDriver)> {
     let k1_run = m5_run_id(M5Phase::K1, lineage);
     let k1_entry = training_entry(&admitted.entries, &k1_run)?
@@ -2416,13 +2436,14 @@ fn checked_k1(
         resume: None,
         ..args.clone()
     };
-    let mut previous = config_with(
+    let mut previous = config_in_custody(
         &k1_args,
         inputs,
         admitted,
         &k1_run,
         OpenIntent::ReadCompletedBuilder,
         shared,
+        custody,
     )?;
     previous.manifest_prefix_sha256 = Some(
         k1_entry["prefix_sha256"]
@@ -2478,6 +2499,12 @@ fn plan(
         b1_prepare,
         admitted.pinned(),
     )?;
+    #[cfg(test)]
+    TEST_AFTER_SETTLEMENT.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook(&args.root);
+        }
+    });
     let authorized = match &settled {
         Settled::Committed { host } => Some(host.clone()),
         Settled::Fresh => None,
@@ -2547,7 +2574,15 @@ fn plan(
         OpenIntent::Run
     };
     let shared = SharedPins::read(inputs, admitted)?;
-    let config = config_with(args, inputs, admitted, run, intent, &shared)?;
+    let config = config_in_custody(
+        args,
+        inputs,
+        admitted,
+        run,
+        intent,
+        &shared,
+        Some(&authorized),
+    )?;
     let entry = training_entry(&admitted.entries, run)?.cloned();
     if args.prepare {
         if entry.is_some() || inputs.manifest_prefix_sha256 != inputs.manifest.sha256 {
@@ -2573,13 +2608,14 @@ fn plan(
             resume: None,
             ..args.clone()
         };
-        config_with(
+        config_in_custody(
             &builder_args,
             inputs,
             admitted,
             &builder_run,
             OpenIntent::ReadCompletedBuilder,
             &shared,
+            Some(&authorized),
         )?
     };
     // D11.5 items 1 and 4: checkpoint 0 is seed(["m5-train","pod","i<n>",0]), or
@@ -2685,8 +2721,9 @@ fn plan(
         // their roster origins, stop records and final endpoints); only what
         // K2 persisted keeps K2's own recovery.
         let k1_run = m5_run_id(M5Phase::K1, lineage);
-        let (previous, k1) = checked_k1(args, inputs, admitted, lineage, &shared)
-            .map_err(|error| prerequisite_failure(run, &k1_run, Binding::ThisHost, error))?;
+        let (previous, k1) =
+            checked_k1(args, inputs, admitted, lineage, &shared, Some(&authorized))
+                .map_err(|error| prerequisite_failure(run, &k1_run, Binding::ThisHost, error))?;
         let failed = |error| continuation_failure(run, &Binding::ThisHost, error);
         if args.prepare {
             let files = TrainingDriver::planned_continuation_files(&k1, &config).map_err(failed)?;
@@ -3026,6 +3063,15 @@ fn apply(
         }
         Ok(clean)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests (round 5, finding 1): runs in a plan right after its settlement,
+    /// with the lineage root (a later read after successful resolution).
+    #[allow(clippy::type_complexity)]
+    pub(super) static TEST_AFTER_SETTLEMENT: std::cell::RefCell<Option<Box<dyn Fn(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]

@@ -1875,108 +1875,135 @@ fn verified_league_by_origin(
     league: &[LeagueEntry],
     host: Option<&str>,
 ) -> Result<Vec<(String, Vec<u8>)>, TrainingDriverError> {
-    verified_league_on_chain(config, league, host, &mut Vec::new()).map_err(Into::into)
+    verified_league_on_chain(config, league, host).map_err(Into::into)
 }
 
 /// [`verified_league_by_origin`], each failure attributed (round 4, finding 1)
-/// to the run whose files it read: `config`'s own store, or the predecessor
-/// whose run.json is read or whose snapshots are verified one level down.
-/// `chain` holds the runs already descended through.
+/// to the run whose files it read: a run's own store, or the predecessor whose
+/// run.json is read or whose snapshots are verified one level down.
+///
+/// PR5 round 5 (finding 3): the chain is walked iteratively, with no recursion
+/// and no depth limit. The descent checks each run (a builder names no
+/// predecessor; checkpoint 0's roster prefix; the predecessor's identity,
+/// segment, namespace and M5 phase and lineage; no run twice, by the visited
+/// run ids) and keeps one frame per inheriting run. The chain's start verifies
+/// its own snapshots; then, unwinding the frames from the start, each run's
+/// copies must be the producing runs' committed bytes and its own snapshots
+/// its own. The checks and their order are the recursive walk's.
 fn verified_league_on_chain(
     config: &RunConfig,
     league: &[LeagueEntry],
     host: Option<&str>,
-    chain: &mut Vec<String>,
 ) -> Result<Vec<(String, Vec<u8>)>, ContinuationError> {
-    let root = &config.root;
-    let this = predecessor_of(&config.run);
-    chain.push(config.run.clone());
-    if config.segment == Segment::BuilderOnly && Inherited::present(config) {
-        return Err(this(damaged(format!(
-            "builder {} names a predecessor; a builder inherits nothing",
-            config.run
-        ))));
+    /// A run that inherits part of its roster: its plan and its own entries.
+    struct Frame {
+        config: RunConfig,
+        own: Vec<LeagueEntry>,
     }
-    let Some(inherited) = Inherited::of(config) else {
-        if Inherited::present(config) {
-            return Err(this(invalid("a run carries one boundary kind")));
-        }
-        let verified = verified_league(root, league, host).map_err(&this)?;
-        check_produced_by(config, league, &verified).map_err(&this)?;
-        return Ok(verified);
-    };
-    let initial: Checkpoint = read_json(&root.join("initial/checkpoint.json")).map_err(&this)?;
-    initial.validate().map_err(as_damage).map_err(&this)?;
-    let carried = initial.league.as_slice();
-    if league.len() < carried.len() || league[..carried.len()] != *carried {
-        return Err(this(damaged(
-            "the league does not extend the roster its checkpoint 0 inherited",
-        )));
-    }
-    let (from_predecessor, own) = league.split_at(carried.len());
-    let predecessor_run = match &inherited {
-        Inherited::Pick(boundary) => boundary.builder_run.clone(),
-        Inherited::Continue(continues) => continues.run.clone(),
-    };
-    let lineage_root = root
-        .parent()
-        .ok_or_else(|| this(invalid("a run root lies in its lineage root")))?;
-    if chain.contains(&predecessor_run) {
-        return Err(this(damaged(format!(
-            "{}'s predecessor {predecessor_run} is already on its roster's chain",
-            config.run
-        ))));
-    }
-    let that = predecessor_of(&predecessor_run);
-    let mut predecessor: RunConfig =
-        read_json(&lineage_root.join(&predecessor_run).join("run.json")).map_err(&that)?;
-    predecessor.root = lineage_root.join(&predecessor_run);
-    let want_segment = match &inherited {
-        Inherited::Pick(_) => Segment::BuilderOnly,
-        Inherited::Continue(_) => Segment::PickPhase,
-    };
-    // The same lineage: an M5 predecessor is the lineage's own B1 (before K1)
-    // or K1 (before K2), under the same binding lineage, and (round 4, finding
-    // 4) only K1 picks after a builder and only K2 continues, so each step
-    // goes to the phase before.
-    let same_lineage = match (&config.m5, &predecessor.m5) {
-        (Some(mine), Some(theirs)) => {
-            let (own, phase) = match &inherited {
-                Inherited::Pick(_) => (m5::M5Phase::K1, m5::M5Phase::B1),
-                Inherited::Continue(_) => (m5::M5Phase::K2, m5::M5Phase::K1),
-            };
-            mine.lineage == theirs.lineage
-                && config.run == m5::m5_run_id(own, mine.lineage)
-                && predecessor_run == m5::m5_run_id(phase, mine.lineage)
-        }
-        (None, None) => true,
-        _ => false,
-    };
-    if predecessor.run != predecessor_run
-        || predecessor.segment != want_segment
-        || predecessor.namespace != config.namespace
-        || !same_lineage
-    {
-        return Err(that(damaged(format!(
-            "{}'s predecessor {predecessor_run} is not the run its boundary names in this lineage",
-            config.run
-        ))));
-    }
-    let mut verified = verified_league_on_chain(&predecessor, from_predecessor, host, chain)?;
-    // The copies this run holds are the producing runs' committed bytes.
-    for (path, bytes) in &verified {
-        let copy = read_regular_file_v1(root.join(path))
-            .map_err(TrainingDriverError::from)
-            .map_err(&this)?;
-        if copy != *bytes {
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
+    let mut current = config.clone();
+    let mut roster = league.to_vec();
+    let mut verified = loop {
+        let this = predecessor_of(&current.run);
+        let root = &current.root;
+        visited.insert(current.run.clone());
+        if current.segment == Segment::BuilderOnly && Inherited::present(&current) {
             return Err(this(damaged(format!(
-                "inherited league snapshot {path} differs from its producing run's bytes"
+                "builder {} names a predecessor; a builder inherits nothing",
+                current.run
             ))));
         }
+        let Some(inherited) = Inherited::of(&current) else {
+            if Inherited::present(&current) {
+                return Err(this(invalid("a run carries one boundary kind")));
+            }
+            let verified = verified_league(root, &roster, host).map_err(&this)?;
+            check_produced_by(&current, &roster, &verified).map_err(&this)?;
+            break verified;
+        };
+        let initial: Checkpoint =
+            read_json(&root.join("initial/checkpoint.json")).map_err(&this)?;
+        initial.validate().map_err(as_damage).map_err(&this)?;
+        let carried = initial.league.as_slice();
+        if roster.len() < carried.len() || roster[..carried.len()] != *carried {
+            return Err(this(damaged(
+                "the league does not extend the roster its checkpoint 0 inherited",
+            )));
+        }
+        let predecessor_run = match &inherited {
+            Inherited::Pick(boundary) => boundary.builder_run.clone(),
+            Inherited::Continue(continues) => continues.run.clone(),
+        };
+        let lineage_root = root
+            .parent()
+            .ok_or_else(|| this(invalid("a run root lies in its lineage root")))?;
+        if visited.contains(&predecessor_run) {
+            return Err(this(damaged(format!(
+                "{}'s predecessor {predecessor_run} is already on its roster's chain",
+                current.run
+            ))));
+        }
+        let that = predecessor_of(&predecessor_run);
+        let mut predecessor: RunConfig =
+            read_json(&lineage_root.join(&predecessor_run).join("run.json")).map_err(&that)?;
+        predecessor.root = lineage_root.join(&predecessor_run);
+        let want_segment = match &inherited {
+            Inherited::Pick(_) => Segment::BuilderOnly,
+            Inherited::Continue(_) => Segment::PickPhase,
+        };
+        // The same lineage: an M5 predecessor is the lineage's own B1 (before
+        // K1) or K1 (before K2), under the same binding lineage, and (round 4,
+        // finding 4) only K1 picks after a builder and only K2 continues, so
+        // each step goes to the phase before.
+        let same_lineage = match (&current.m5, &predecessor.m5) {
+            (Some(mine), Some(theirs)) => {
+                let (own, phase) = match &inherited {
+                    Inherited::Pick(_) => (m5::M5Phase::K1, m5::M5Phase::B1),
+                    Inherited::Continue(_) => (m5::M5Phase::K2, m5::M5Phase::K1),
+                };
+                mine.lineage == theirs.lineage
+                    && current.run == m5::m5_run_id(own, mine.lineage)
+                    && predecessor_run == m5::m5_run_id(phase, mine.lineage)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if predecessor.run != predecessor_run
+            || predecessor.segment != want_segment
+            || predecessor.namespace != current.namespace
+            || !same_lineage
+        {
+            return Err(that(damaged(format!(
+                "{}'s predecessor {predecessor_run} is not the run its boundary names in this lineage",
+                current.run
+            ))));
+        }
+        let own = roster.split_off(carried.len());
+        // The attribution of this level borrows `current`, which steps down.
+        drop(this);
+        frames.push(Frame {
+            config: std::mem::replace(&mut current, predecessor),
+            own,
+        });
+    };
+    while let Some(Frame { config, own }) = frames.pop() {
+        let this = predecessor_of(&config.run);
+        // The copies this run holds are the producing runs' committed bytes.
+        for (path, bytes) in &verified {
+            let copy = read_regular_file_v1(config.root.join(path))
+                .map_err(TrainingDriverError::from)
+                .map_err(&this)?;
+            if copy != *bytes {
+                return Err(this(damaged(format!(
+                    "inherited league snapshot {path} differs from its producing run's bytes"
+                ))));
+            }
+        }
+        let own_verified = verified_league(&config.root, &own, host).map_err(&this)?;
+        check_produced_by(&config, &own, &own_verified).map_err(&this)?;
+        verified.extend(own_verified);
     }
-    let own_verified = verified_league(root, own, host).map_err(&this)?;
-    check_produced_by(config, own, &own_verified).map_err(&this)?;
-    verified.extend(own_verified);
     Ok(verified)
 }
 
@@ -4461,7 +4488,7 @@ impl TrainingDriver {
         checkpoint.validate().map_err(&this)?;
         let mut previous = previous.clone();
         previous.root = store_root(&previous.root).map_err(&this)?;
-        verified_league_on_chain(&previous, &checkpoint.league, host, &mut Vec::new()).map(|_| ())
+        verified_league_on_chain(&previous, &checkpoint.league, host).map(|_| ())
     }
 
     /// Round 22 finding 1: the generated files beyond run.json that a fresh
@@ -5245,7 +5272,7 @@ impl TrainingDriver {
                 "the predecessor's final published checkpoint differs from the state it carries",
             )));
         }
-        verified_league_on_chain(&previous.config, &previous.league, host, &mut Vec::new())
+        verified_league_on_chain(&previous.config, &previous.league, host)
     }
 
     /// K2's initial model and optimizer: K1's final state, unchanged.
