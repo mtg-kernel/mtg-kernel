@@ -95,6 +95,37 @@
     "token_creation",
     "delayed_sacrifice"
    ]
+  },
+  {
+   "name": "Undergrowth Leopard",
+   "engine_capability": "full",
+   "mana_cost": "{1}{G}",
+   "mana_value": 2,
+   "colors": [
+    "G"
+   ],
+   "types": [
+    "Creature"
+   ],
+   "subtypes": [
+    "Cat"
+   ],
+   "supertypes": [],
+   "power": 2,
+   "toughness": 2,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g14"
+   ],
+   "sideboard_only": false,
+   "complexity": "simple",
+   "mechanics": [
+    "vigilance",
+    "activated_ability",
+    "sacrifice_cost",
+    "destroy"
+   ]
   }
  ]
 }

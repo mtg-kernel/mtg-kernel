@@ -406,3 +406,34 @@ fn dalkovan_activation_waits_for_an_attack_and_sacrifices_the_pair_at_end_step()
         assert!(ours(&s, "Warrior Token").is_empty());
     }
 }
+
+#[test]
+fn undergrowth_leopard_attacks_without_tapping_and_sacrifices_as_a_cost() {
+    for name in ["Great Furnace", "Seal of Cleansing"] {
+        let mut s = plains();
+        let cat = put(&mut s, P0, "Undergrowth Leopard", Zone::Battlefield);
+        let target = put(&mut s, P1, name, Zone::Battlefield);
+        run_until(
+            &mut s,
+            |s| s.step == Step::Main2,
+            |_, decision| match decision {
+                Decision::DeclareAttackers { .. } => Some(Action::DeclareAttackers(vec![cat])),
+                _ => None,
+            },
+        );
+        assert_eq!(s.players[1].life, 18);
+        assert!(!s.objects.get(cat).tapped);
+        assert!(!activatable(&mut s, cat, 0));
+        pool(&mut s, P0, &[], 1);
+        activate(&mut s, cat, 0, &[Target::Object(target)]);
+        assert_eq!(zone(&s, cat), Zone::Graveyard);
+        assert_eq!(zone(&s, target), Zone::Battlefield);
+        settled(&mut s);
+        assert_eq!(zone(&s, target), Zone::Graveyard);
+    }
+    let mut s = plains();
+    let cat = put(&mut s, P0, "Undergrowth Leopard", Zone::Battlefield);
+    put(&mut s, P1, "Llanowar Elves", Zone::Battlefield);
+    pool(&mut s, P0, &[], 1);
+    assert!(!activatable(&mut s, cat, 0));
+}
