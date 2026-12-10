@@ -475,6 +475,26 @@ pub(crate) fn skip_prohibited_search(
     ctx: &ExecCtx,
     instruction: &EffectOp,
 ) -> Result<bool, String> {
+    // The emblem and Forest search share one leaf. Only the search is
+    // prohibited. Keep its preceding emblem and its unconditional shuffle.
+    if matches!(
+        instruction,
+        EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::C9cV1(
+            crate::eternal_cube_c9c_v1::C9cOpV1::NissaMinusEightV1
+        )))
+    ) && self_search_blocked(state, ctx.controller, ctx.controller)
+    {
+        let timestamp = crate::engine::next_timestamp(state);
+        state
+            .eternal_v1
+            .get_or_insert_with(Default::default)
+            .c9c
+            .nissa_emblems[ctx.controller.index()] = Some(timestamp);
+        state
+            .shuffle_library(ctx.controller)
+            .map_err(|error| error.to_string())?;
+        return Ok(true);
+    }
     if let EffectOp::Choice { options, .. } = instruction {
         let search = match options.as_slice() {
             [EffectOp::Sequence(empty), other] if empty.is_empty() => other,

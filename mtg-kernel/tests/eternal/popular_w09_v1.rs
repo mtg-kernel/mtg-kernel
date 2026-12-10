@@ -691,3 +691,34 @@ fn ashiok_excludes_only_the_casters_own_library_from_surgical_extraction() {
         assert_eq!(zone(&state, in_library), Zone::Library);
     }
 }
+
+#[test]
+fn ashiok_blocks_nissas_search_but_keeps_the_emblem_and_shuffle() {
+    let mut state = game(&["Forest"; 20]);
+    opposing_ashiok(&mut state);
+    let nissa = put(&mut state, P0, "Nissa, Who Shakes the World", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::G; 2], 3);
+    cast(&mut state, nissa);
+    settled(&mut state);
+    mtg_kernel::planeswalker_v1::change_loyalty(&mut state, nissa, 3);
+    let own_land = put(&mut state, P0, "Island", Zone::Battlefield);
+    let other_land = put(&mut state, P1, "Forest", Zone::Battlefield);
+    put(&mut state, P1, "Wan Shi Tong, Librarian", Zone::Battlefield);
+    let before = state.players[0].library.clone();
+    act(&mut state, Action::ActivateAbility(nissa, 1));
+    settled(&mut state);
+    assert_eq!(zone(&state, nissa), Zone::Graveyard);
+    assert_ne!(state.players[0].library, before);
+    assert_eq!(state.players[0].library.len(), 20);
+    assert_eq!(state.players[1].library.len(), 20, "no search trigger");
+    for (id, indestructible) in [(own_land, true), (other_land, false)] {
+        assert_eq!(
+            engine::has_effective_keyword(
+                &state,
+                id,
+                mtg_kernel::card_def::Keywords::INDESTRUCTIBLE
+            ),
+            indestructible
+        );
+    }
+}
