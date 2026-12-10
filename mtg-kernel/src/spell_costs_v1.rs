@@ -1042,7 +1042,21 @@ fn selected_spell_mana_costs_with_escape(
     }
     // Keep surcharges separate from the base so intermediate u8 saturation
     // cannot discard generic mana before the u32 total is determined.
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w06_v1::beholds_jace(definition, Some(mode))
+        && !crate::popular_w06_v1::can_behold(state, player)
+    {
+        return None;
+    }
     let surcharge = with_spree_surcharge(definition, mode, Cost::zero());
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w06_v1::mode_blue(definition.name, mode) {
+        selected.costs.push(Cost {
+            pips: &[crate::mana::Pip::Colored(crate::mana::ManaColor::U)],
+            generic: 0,
+            x_count: 0,
+        });
+    }
     if surcharge.generic != 0 {
         selected.costs.push(surcharge);
     }
@@ -2479,6 +2493,12 @@ pub(super) fn prepare_final_spell_payment_v1(
         )
         .ok()?,
     };
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w06_v1::beholds_jace(definition, pending.mode_chosen)
+        && pending.chosen_creature_cost.is_none()
+    {
+        return None;
+    }
     // Ordinary mana-only spells require no whole-state projection.
     if prepared.greatwurm.is_none()
         && selected.component_groups.is_empty()
@@ -2532,7 +2552,7 @@ pub(super) fn prepare_final_spell_payment_v1(
     }
     if let Some(binding) = pending.chosen_creature_cost {
         let zone = pending.chosen_creature_cost_zone?;
-        if !super::chosen_creature_cost_candidates(player, zone, &projected).contains(&binding) {
+        if !super::choose_or_reveal_candidates(pending, zone, &projected).contains(&binding) {
             return None;
         }
         if zone == super::ChosenCreatureCostZoneV1::Hand {
@@ -2548,21 +2568,23 @@ pub(super) fn prepare_final_spell_payment_v1(
         // Capture the revealed hand incarnation before retrace discards its land.
         // A creature land can pay both costs and has two distinct receipts.
         let mut chosen = super::PaidCostRefV4::capture(&projected, binding.object);
-        chosen.power_lki = Some(match zone {
-            super::ChosenCreatureCostZoneV1::Battlefield => {
-                super::effective_power(&projected, binding.object)
-            }
-            super::ChosenCreatureCostZoneV1::Hand => {
-                // Known-by-name mode can already know a different copy of this card.
-                if projected.hand_knowledge_by_name_v2 {
-                    chosen.visible_to_mask = 0b11;
+        if zone == super::ChosenCreatureCostZoneV1::Hand && projected.hand_knowledge_by_name_v2 {
+            // Known-by-name mode can already know a different copy of this card.
+            chosen.visible_to_mask = 0b11;
+        }
+        // Beholding a Jace binds its incarnation without capturing a power value.
+        if super::has_chosen_creature_additional_cost(definition) {
+            chosen.power_lki = Some(match zone {
+                super::ChosenCreatureCostZoneV1::Battlefield => {
+                    super::effective_power(&projected, binding.object)
                 }
-                card_def::CARD_DEFS[usize::from(chosen.card_def)]
-                    .power
-                    .map(i32::from)
-                    .unwrap_or(0)
-            }
-        });
+                super::ChosenCreatureCostZoneV1::Hand => card_def::CARD_DEFS
+                    [usize::from(chosen.card_def)]
+                .power
+                .map(i32::from)
+                .unwrap_or(0),
+            });
+        }
         prepared.chosen_creature = Some(chosen);
     }
     prepared.additional =

@@ -1458,7 +1458,7 @@ pub(crate) fn unattach_illegal_bestow(state: &mut GameState) -> bool {
 /// Creates a token copy of `(card_def, face_index, mods, ...)` under
 /// `controller`, applying `mods` during token creation before entry observers
 /// run. Returns whether at least one token was created.
-fn create_token_copy(
+pub(crate) fn create_token_copy(
     state: &mut GameState,
     source: ObjectId,
     controller: PlayerId,

@@ -458,6 +458,12 @@ pub struct EternalStateV1 {
     #[cfg(feature = "popular-202612-fixtures")]
     #[serde(
         default,
+        skip_serializing_if = "crate::popular_w06_v1::StateV1::is_empty"
+    )]
+    pub popular_w06: crate::popular_w06_v1::StateV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
         skip_serializing_if = "crate::popular_w10_v1::StateV1::is_empty"
     )]
     pub popular_w10: crate::popular_w10_v1::StateV1,
@@ -901,6 +907,8 @@ pub enum EternalOpV1 {
     PopularW09V1(crate::popular_w09_v1::OpV1),
     #[cfg(feature = "popular-202612-fixtures")]
     PopularW10V1(crate::popular_w10_v1::OpV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW06V1(crate::popular_w06_v1::OpV1),
 }
 
 /// Whether `condition` triggers on its source's own arrival in the zone it
@@ -1025,6 +1033,8 @@ impl EternalOpV1 {
             EternalOpV1::Pf2bV1(op) => op.contains_player_choice(),
             EternalOpV1::Pf2cV1(op) => op.contains_player_choice(),
             EternalOpV1::P3iV1(op) => op.contains_player_choice(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EternalOpV1::PopularW06V1(op) => op.contains_player_choice(),
             #[cfg(feature = "popular-202612-fixtures")]
             EternalOpV1::PopularW10V1(op) => op.contains_player_choice(),
             #[cfg(feature = "popular-202612-fixtures")]
@@ -1874,6 +1884,8 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) ->
         EternalOpV1::Pf2bV1(op) => crate::eternal_pauper_pf2b_v1::execute(op, ctx, state),
         EternalOpV1::Pf2cV1(op) => crate::eternal_pauper_pf2c_v1::execute(op, ctx, state),
         EternalOpV1::P3iV1(op) => crate::eternal_premodern_p3i_v1::execute(op, ctx, state),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW06V1(op) => crate::popular_w06_v1::execute(op, ctx, state),
         #[cfg(feature = "popular-202612-fixtures")]
         EternalOpV1::PopularW10V1(op) => crate::popular_w10_v1::execute(op, ctx, state),
         #[cfg(feature = "popular-202612-fixtures")]

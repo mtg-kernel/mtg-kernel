@@ -178,6 +178,14 @@ fn standard_shape(filter: StandardTargetV1) -> TargetShape {
     use StandardTargetV1 as S;
     use TargetShape::*;
     match filter {
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::PopularW06V1(filter) => {
+            if filter.stack_only() {
+                NoPermanentSlot
+            } else {
+                IndependentSlots
+            }
+        }
         S::S1dV1(filter) => match filter {
             S1dTargetV1::CreaturePowerAtMostV1(_)
             | S1dTargetV1::CreatureWithFlyingV1

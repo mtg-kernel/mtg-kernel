@@ -1624,6 +1624,10 @@ fn try_drive(
         EternalOpV1::PopularW10V1(op) => {
             crate::popular_w10_v1::drive(state, continuation, op, path)
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW06V1(op) => {
+            crate::popular_w06_v1::drive(state, continuation, op, path)
+        }
         EternalOpV1::Pf2aV1(op) => {
             crate::eternal_pauper_pf2a_v1::drive(state, continuation, op, path)
         }

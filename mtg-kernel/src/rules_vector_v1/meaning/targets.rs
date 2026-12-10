@@ -775,6 +775,8 @@ fn standard_target_obj(filter: crate::standard_cards_v1::StandardTargetV1) -> Ob
         S::ArtifactOrLandV1 | S::ControlledPermanentV1 => ObjF::Permanent,
         S::PlayerThenUpToTwoOfTheirGraveyardCardsV1 => ObjF::AnyCard,
         S::TwoLandsV1 => typed(CardType::Land),
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::PopularW06V1(_) => ObjF::AnyCard,
         S::C4cV1(_) => ObjF::Permanent,
         S::S1dV1(_)
         | S::C1cV1(_)
@@ -958,6 +960,8 @@ pub(super) fn standard_target_origin(
         S::ControlledArtifactThenAnotherControlledArtifactOrCreatureV1 => {
             (Some(ZoneF::Battlefield), Some(RelF::You))
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::PopularW06V1(_) => (None, None),
         S::SpellOrPermanentV1 => (Some(ZoneF::Battlefield), None),
     }
 }
@@ -1503,6 +1507,8 @@ fn standard_target_spec(filter: crate::standard_cards_v1::StandardTargetV1, out:
             object(out, ObjF::Permanent, relation, zone);
             out.target(TargetAtom::MultipleTargets);
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::PopularW06V1(_) => out.atoms.push(Atom::Opaque),
         S::SpellOrPermanentV1 => {
             object(out, ObjF::Permanent, relation, zone);
             object(out, ObjF::Spell, relation, ZoneF::Stack);

@@ -2885,6 +2885,8 @@ pub enum LibraryLookCount {
     /// Twice the number of lands the effect's player controls (Pillage the
     /// Bog, Vintage Cube wave C1c). Clamped to `u8::MAX`.
     ControllerLandsTwiceV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    ControllerLandsV1,
 }
 
 /// The fixed-cardinality selection rule of a pick-from-top partition.
@@ -17821,6 +17823,10 @@ fn drive_resumable_in_departure_scope_v1(
                     LibraryLookCount::ControllerArtifacts => {
                         controller_artifact_count(state, player)
                     }
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    LibraryLookCount::ControllerLandsV1 => {
+                        crate::popular_w06_v1::land_count(state, player)
+                    }
                     LibraryLookCount::ControllerLandsTwiceV1 => {
                         controller_lands_twice_count(state, player)
                     }
@@ -17858,6 +17864,10 @@ fn drive_resumable_in_departure_scope_v1(
                     }
                     LibraryLookCount::ControllerArtifacts => {
                         controller_artifact_count(state, player)
+                    }
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    LibraryLookCount::ControllerLandsV1 => {
+                        crate::popular_w06_v1::land_count(state, player)
                     }
                     LibraryLookCount::ControllerLandsTwiceV1 => {
                         controller_lands_twice_count(state, player)

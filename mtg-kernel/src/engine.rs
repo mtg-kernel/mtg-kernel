@@ -5031,7 +5031,7 @@ fn validate_physical_spell_cast_origin(
             if binding.x_value != item.v4.x_value {
                 return Err("spell X disagrees with its finalized source binding".to_string());
             }
-            if has_chosen_creature_additional_cost(def) {
+            if has_choose_or_reveal_cost(def, Some(item.mode_chosen)) {
                 let Some(chosen) = binding.chosen_creature_cost else {
                     return Err(
                         "chosen-creature cost lost its finalized source binding".to_string()
@@ -5097,7 +5097,7 @@ fn validate_physical_spell_cast_origin(
         (false, None)
             if item.v4.x_value != 0
                 || cast_method == CastMethodV4::Bestow
-                || has_chosen_creature_additional_cost(def) =>
+                || has_choose_or_reveal_cost(def, Some(item.mode_chosen)) =>
         {
             return Err("dynamic spell lost its finalized source binding".to_string())
         }
@@ -15443,7 +15443,7 @@ pub(crate) fn staged_escape_v1(
     let optional_in_prefix = compound.is_some_and(|costs| costs.pays_optional());
     for (unrecorded, payment) in [
         (
-            has_chosen_creature_additional_cost(def),
+            has_choose_or_reveal_cost(def, pending.mode_chosen),
             "a chosen-creature additional cost",
         ),
         (
@@ -15976,6 +15976,16 @@ fn additional_discard_count(
     def.additional_cost.and_then(discard_count_in)
 }
 
+fn has_choose_or_reveal_cost(def: &card_def::CardDef, mode: Option<u8>) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w06_v1::beholds_jace(def, mode) {
+        return true;
+    }
+    #[cfg(not(feature = "popular-202612-fixtures"))]
+    let _ = mode;
+    has_chosen_creature_additional_cost(def)
+}
+
 fn has_chosen_creature_additional_cost(def: &card_def::CardDef) -> bool {
     def.additional_cost.is_some_and(|components| {
         components.iter().any(|component| {
@@ -15985,6 +15995,21 @@ fn has_chosen_creature_additional_cost(def: &card_def::CardDef) -> bool {
             )
         })
     })
+}
+
+fn choose_or_reveal_candidates(
+    pending: &PendingCast,
+    zone: ChosenCreatureCostZoneV1,
+    state: &GameState,
+) -> Vec<EffectObjectBinding> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w06_v1::beholds_jace(
+        &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)],
+        pending.mode_chosen,
+    ) {
+        return crate::popular_w06_v1::jaces(state, pending.controller, zone);
+    }
+    chosen_creature_cost_candidates(pending.controller, zone, state)
 }
 
 fn chosen_creature_cost_candidates(
@@ -18502,10 +18527,15 @@ fn is_castable_with_cost_grant(
     }
 
     let graveyard_payable = || {
-        // A card with a choice between two additional costs (#715) is
-        // castable while either cost is payable; every other card is
-        // quoted in its first mode, as before.
+        // A granted escape cost still includes the chosen additional costs.
+        // A later mode can be payable even if the first needs another blue pip.
+        #[cfg(feature = "popular-202612-fixtures")]
+        let modal_escape = cast_method == CastMethodV4::Escape
+            && crate::popular_w06_v1::mode_generic(def.name, 0).is_some();
+        #[cfg(not(feature = "popular-202612-fixtures"))]
+        let modal_escape = false;
         let modes = if granted_flashback
+            || modal_escape
             || (cast_method == CastMethodV4::Escape
                 && crate::eternal_cube_c1b_v1::additional_discard_count(def, None).is_some())
         {
@@ -20953,6 +20983,10 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
             if !def.is_executable() {
                 continue;
             }
+            #[cfg(feature = "popular-202612-fixtures")]
+            let instant_jace = crate::popular_w06_v1::instant_jace(state, player, id);
+            #[cfg(not(feature = "popular-202612-fixtures"))]
+            let instant_jace = false;
             let full_text = crate::full_text_v1::active_text(state, id);
             let printed = if full_text.is_some() {
                 &[]
@@ -20975,9 +21009,12 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                     || !crate::standard_cards_v1::activation_allowed(state, id, def, i)
                     || (ability.is_loyalty_ability()
                         && ((!sorcery_speed_timing_ok(player, state)
+                            && !instant_jace
                             && !crate::eternal_cube_c6c_v1::emperor_instant_loyalty(state, id))
                             || loyalty_ability_activated_this_turn(state, id)))
-                    || (ability.sorcery_speed_only && !sorcery_speed_timing_ok(player, state))
+                    || (ability.sorcery_speed_only
+                        && !sorcery_speed_timing_ok(player, state)
+                        && !(instant_jace && ability.is_loyalty_ability()))
                     || ability.max_activations_per_turn.is_some_and(|limit| {
                         activated_ability_use_count(state, id, i as u16) >= u16::from(limit)
                     })
@@ -21058,7 +21095,7 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                 {
                     if let Ok(index) = u8::try_from(def.activated_abilities.len()) {
                         if !crate::standard_cards_v1::activations_locked(state, id)
-                            && sorcery_speed_timing_ok(player, state)
+                            && (sorcery_speed_timing_ok(player, state) || instant_jace)
                             && !loyalty_ability_activated_this_turn(state, id)
                             && can_pay_activation_components(granted.cost, player, id, state)
                             && activation_target_prefix_can_complete(id, &granted, &[], state)
@@ -21075,6 +21112,7 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                 {
                     if !crate::standard_cards_v1::activations_locked(state, id)
                         && (sorcery_speed_timing_ok(player, state)
+                            || instant_jace
                             || crate::eternal_cube_c6c_v1::emperor_instant_loyalty(state, id))
                         && !loyalty_ability_activated_this_turn(state, id)
                         && can_pay_activation_components(granted.cost, player, id, state)
@@ -25031,7 +25069,7 @@ pub(crate) fn validate_pending_cast_metered(
         );
     }
 
-    let has_chosen_creature_cost = has_chosen_creature_additional_cost(def);
+    let has_chosen_creature_cost = has_choose_or_reveal_cost(def, pending.mode_chosen);
     if !has_chosen_creature_cost {
         if pending.chosen_creature_cost_zone.is_some() || pending.chosen_creature_cost.is_some() {
             return Err("cast without a chosen-creature cost carries its binding".to_string());
@@ -25041,7 +25079,7 @@ pub(crate) fn validate_pending_cast_metered(
             return Err("chosen-creature cost lost its selected zone".to_string());
         }
         if let Some(zone) = pending.chosen_creature_cost_zone {
-            let candidates = chosen_creature_cost_candidates(pending.controller, zone, state);
+            let candidates = choose_or_reveal_candidates(pending, zone, state);
             if let Some(binding) = pending.chosen_creature_cost {
                 if !candidates.contains(&binding) {
                     return Err("chosen-creature cost changed incarnation or legality".to_string());
@@ -26154,18 +26192,11 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
         }
     }
 
-    if has_chosen_creature_additional_cost(def) {
+    if has_choose_or_reveal_cost(def, pending.mode_chosen) {
         if pending.chosen_creature_cost_zone.is_none() {
-            let battlefield = chosen_creature_cost_candidates(
-                pending.controller,
-                ChosenCreatureCostZoneV1::Battlefield,
-                state,
-            );
-            let hand = chosen_creature_cost_candidates(
-                pending.controller,
-                ChosenCreatureCostZoneV1::Hand,
-                state,
-            );
+            let battlefield =
+                choose_or_reveal_candidates(&pending, ChosenCreatureCostZoneV1::Battlefield, state);
+            let hand = choose_or_reveal_candidates(&pending, ChosenCreatureCostZoneV1::Hand, state);
             match (battlefield.is_empty(), hand.is_empty()) {
                 (true, true) => {
                     let cast_method = finalized_cast_method(&pending, staged_method, def);
@@ -26204,7 +26235,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             let zone = pending
                 .chosen_creature_cost_zone
                 .expect("validated chosen-creature cost retains its zone");
-            let candidates = chosen_creature_cost_candidates(pending.controller, zone, state);
+            let candidates = choose_or_reveal_candidates(&pending, zone, state);
             if candidates.is_empty() {
                 let cast_method = finalized_cast_method(&pending, staged_method, def);
                 let pending = state.engine.pending_cast.take().unwrap();
@@ -33299,7 +33330,10 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
 /// and the caller, which checks the same latch, stops too.
 fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     #[cfg(feature = "popular-202612-fixtures")]
-    crate::popular_w05_v1::cleanup(state);
+    {
+        crate::popular_w05_v1::cleanup(state);
+        crate::popular_w06_v1::cleanup(state);
+    }
     crate::standard_cards_v1::cleanup(state);
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
@@ -36791,7 +36825,7 @@ fn pending_cast_action_stage_metered(
             _ => {}
         }
     }
-    if has_chosen_creature_additional_cost(def) {
+    if has_choose_or_reveal_cost(def, pending.mode_chosen) {
         if pending.chosen_creature_cost_zone.is_none() {
             return Ok(PendingCastActionStage::ChooseAdditionalCostZone);
         }
@@ -38722,11 +38756,13 @@ fn apply_choose_cost_target(state: &mut GameState, id: ObjectId) -> Result<(), S
                 .push(binding);
             return Ok(());
         }
-        if has_chosen_creature_additional_cost(def) && pending.chosen_creature_cost.is_none() {
+        if has_choose_or_reveal_cost(def, pending.mode_chosen)
+            && pending.chosen_creature_cost.is_none()
+        {
             let zone = pending
                 .chosen_creature_cost_zone
                 .ok_or("chosen-creature cost object selected before its branch")?;
-            let candidates = chosen_creature_cost_candidates(pending.controller, zone, state);
+            let candidates = choose_or_reveal_candidates(&pending, zone, state);
             if candidates.is_empty()
                 || (candidates.len() == 1 && !state.engine.spellbench_neutral_v1.choices)
             {
@@ -41294,8 +41330,8 @@ fn apply_pending_cast_effect_option(
                 ChosenCreatureCostZoneV1::Battlefield => ChosenCreatureCostZoneV1::Hand,
                 ChosenCreatureCostZoneV1::Hand => ChosenCreatureCostZoneV1::Battlefield,
             };
-            if chosen_creature_cost_candidates(pending.controller, zone, state).is_empty()
-                || chosen_creature_cost_candidates(pending.controller, other, state).is_empty()
+            if choose_or_reveal_candidates(&pending, zone, state).is_empty()
+                || choose_or_reveal_candidates(&pending, other, state).is_empty()
             {
                 return Err(
                     "chosen-creature cost branch choice is not currently offered".to_string(),

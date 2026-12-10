@@ -506,6 +506,8 @@ pub enum StandardTargetV1 {
     /// Alter Reality (Premodern wave P3i): "target spell or permanent".
     /// Appended to preserve existing target discriminants.
     SpellOrPermanentV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW06V1(crate::popular_w06_v1::TargetsV1),
 }
 
 impl StandardTargetV1 {
@@ -590,6 +592,11 @@ impl StandardTargetV1 {
             return counts;
         }
         match self {
+            #[cfg(feature = "popular-202612-fixtures")]
+            Self::PopularW06V1(filter) => {
+                let count = filter.slots().len() as u8;
+                (count, count)
+            }
             Self::UpToTwoAnyTargets
             | Self::UpToTwoControlledCreatures
             | Self::UpToTwoControlledArtifactsOrCreatures => (2, 0),
@@ -702,6 +709,18 @@ impl StandardTargetV1 {
     /// type target slot `slot` takes, or `None` for a player slot.
     pub(crate) fn slot_kind(self, slot: usize) -> Option<Option<CardType>> {
         match (self, slot) {
+            #[cfg(feature = "popular-202612-fixtures")]
+            (Self::PopularW06V1(filter), index)
+                if matches!(
+                    filter.slots().get(index),
+                    Some(
+                        crate::card_def::TargetSpec::AnyPlayer
+                            | crate::card_def::TargetSpec::AnyTarget
+                    )
+                ) =>
+            {
+                Some(None)
+            }
             (Self::PlayerThenArtifactV1 | Self::PlayerThenCreatureV1, 0)
             | (Self::PlayerThenPlayerV1, 0 | 1)
             | (Self::PlayerThenGraveyardCardsV1, 0)
@@ -765,6 +784,10 @@ impl StandardTargetV1 {
 
     /// Filters whose targets are spells on the stack.
     fn on_stack(self) -> bool {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let Self::PopularW06V1(filter) = self {
+            return filter.stack_only();
+        }
         matches!(
             self,
             Self::InstantOrSorcerySpellV1
@@ -791,6 +814,15 @@ pub(crate) fn target_zone(target: StandardTargetV1) -> Zone {
 /// Whether an object target of `target` may be in `zone`. Sink into
 /// Stupor's filter takes a spell or a permanent.
 pub(crate) fn target_zone_allows(target: StandardTargetV1, zone: Zone) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let StandardTargetV1::PopularW06V1(filter) = target {
+        return filter.slots().iter().any(|slot| match slot {
+            crate::card_def::TargetSpec::AnySpellOnStack => zone == Zone::Stack,
+            crate::card_def::TargetSpec::StandardV1(inner) => target_zone_allows(*inner, zone),
+            crate::card_def::TargetSpec::AnyTarget => zone == Zone::Battlefield,
+            _ => false,
+        });
+    }
     zone == target_zone(target)
         || crate::eternal_cube_c1c_v1::targets::zone_allows(target, zone)
         || crate::eternal_cube_c1a_v1::targets::zone_allows(target, zone)
@@ -1006,6 +1038,10 @@ pub(crate) fn legal_targets(
     prefix: &[Target],
     state: &GameState,
 ) -> Vec<Target> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let StandardTargetV1::PopularW06V1(filter) = target {
+        return filter.legal(controller, source, text_color_origin, prefix.len(), state);
+    }
     if let Some(targets) =
         crate::eternal_sideboard_s1d_v1::targets::legal_targets(target, controller, prefix, state)
     {
@@ -1818,6 +1854,12 @@ pub(crate) fn target_matches(
         | StandardTargetV1::C9aV1(_)
         | StandardTargetV1::C9cV1(_) => false,
         StandardTargetV1::SpellOrPermanentV1 => true,
+        #[cfg(feature = "popular-202612-fixtures")]
+        StandardTargetV1::PopularW06V1(filter) => (0..filter.slots().len()).any(|index| {
+            filter
+                .legal(controller, None, None, index, state)
+                .contains(&Target::Object(object))
+        }),
     }
 }
 

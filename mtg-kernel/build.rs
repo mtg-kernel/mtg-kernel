@@ -5043,6 +5043,10 @@ fn enters_battlefield_tapped_unless_for(name: &str) -> &'static str {
 /// Java (`KickerAbility`). Only Goblin Bushwhacker has one this increment
 /// ("Kicker {R}").
 fn kicker_cost_for(name: &str) -> String {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(cost) = build_popular_w06_v1::kicker_cost_for(name) {
+        return cost_src(cost);
+    }
     match name {
         "Divine Resilience" => cost_src("{2}{W}"),
         "Goblin Bushwhacker" => cost_src("{R}"),
@@ -7349,6 +7353,13 @@ fn madness_cost_for(name: &str) -> String {
 fn mode2_for(name: &str) -> String {
     #[cfg(feature = "popular-202612-fixtures")]
     {
+        let value = build_popular_w06_v1::mode2_for(name);
+        if value != "None" {
+            return value.to_string();
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
         let value = build_popular_w02_v1::mode2_for(name);
         if value != "None" {
             return value.to_string();
@@ -7396,6 +7407,13 @@ fn mode2_for(name: &str) -> String {
 /// half runs first from `standard_keywords_v1::spree_mode_prelude`, since a
 /// counter-unless-pays program must stay rooted.
 fn mode3_for(name: &str) -> String {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w06_v1::mode3_for(name);
+        if value != "None" {
+            return value.to_string();
+        }
+    }
     #[cfg(feature = "popular-202612-fixtures")]
     {
         let value = build_popular_w02_v1::mode3_for(name);
@@ -10884,6 +10902,11 @@ fn codegen(cards: &[CardJson]) -> String {
             "&[ModeDef { target_spec: TargetSpec::None, effect: crate::effect::standard_selection_v1::gix_pair_3 }, ModeDef { target_spec: TargetSpec::None, effect: crate::effect::standard_selection_v1::gix_pair_4 }, ModeDef { target_spec: TargetSpec::None, effect: crate::effect::standard_selection_v1::gix_pair_5 }]"
         } else {
             build_eternal_lurrus_v1::additional_modes_for(&c.name)
+        };
+        #[cfg(feature = "popular-202612-fixtures")]
+        let extra_modes = match build_popular_w06_v1::additional_modes_for(&c.name) {
+            "&[]" => extra_modes,
+            modes => modes,
         };
         writeln!(out, "        additional_modes: {extra_modes},").unwrap();
         let kicked_target = if c.name == "Tear Asunder" {
