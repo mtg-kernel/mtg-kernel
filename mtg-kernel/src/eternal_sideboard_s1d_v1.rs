@@ -1924,6 +1924,7 @@ pub(crate) mod statics {
             // Vintage Cube wave C1a's overload cards.
             || name == "Damn"
             || name == "Winds of Abandon"
+            || (cfg!(feature = "popular-202612-fixtures") && name == "Break the Ice")
     }
 
     /// Navigator's Compass: the basic land types `object` has gained until

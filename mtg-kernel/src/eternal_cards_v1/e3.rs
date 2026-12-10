@@ -2282,6 +2282,12 @@ pub(crate) fn entry_choice_source_at_staging_v1(state: &GameState) -> Option<Obj
         })
         .or_else(|| crate::eternal_cube_c7b_v1::pending_combo_mana_source_v1(state))
         .or_else(|| crate::eternal_cube_c8b_v1::entry_choice_source_at_staging_v1(state))
+        .or_else(|| {
+            #[cfg(feature = "popular-202612-fixtures")]
+            return crate::popular_w02_v1::behold_source(state);
+            #[cfg(not(feature = "popular-202612-fixtures"))]
+            None
+        })
         .or_else(|| cavern_needing_type(state))
 }
 
@@ -2405,6 +2411,10 @@ pub(crate) fn entry_choice_issuer_v1(
             None => I::Other,
         };
         return Some((issuer, decision));
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(decision) = crate::popular_w02_v1::behold_decision(state) {
+        return Some((I::Other, decision));
     }
     let cavern = cavern_needing_type(state)?;
     let player = state.objects.get(cavern).controller;
@@ -2561,6 +2571,10 @@ fn answer_entry_choice_inner(state: &mut GameState, option: u16) -> Result<(), S
         return Ok(());
     }
     if crate::eternal_cube_c8b_v1::answer_entry_choice(state, option)? {
+        return Ok(());
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w02_v1::answer_behold(state, option)? {
         return Ok(());
     }
     let cavern = cavern_needing_type(state).ok_or("no as-enters choice is pending")?;

@@ -1675,6 +1675,12 @@ fn optional_cost_facts(cost: crate::card_def::OptionalAdditionalCostDef, out: &m
                 obj: ObjF::AnyCard,
                 amount: AmtF::fixed(i64::from(minimum_mana_value)),
             }),
+        #[cfg(feature = "popular-202612-fixtures")]
+        crate::card_def::OptionalAdditionalCostDef::BlightOneV1 => out.effect(
+            EffectAtom::new(EvF::PlaceCounter)
+                .obj(ObjF::Typed(CardTypeF::Creature))
+                .amount(AmtF::fixed(1)),
+        ),
         crate::card_def::OptionalAdditionalCostDef::Bargain => out.cost(CostAtom::MoveObject {
             from: ZoneF::Battlefield,
             to: ZoneF::Graveyard,

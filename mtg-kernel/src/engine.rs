@@ -14266,8 +14266,7 @@ fn collect_evidence_candidates_excluding(
     Ok(candidates)
 }
 
-/// The permanents a sacrifice-shaped optional additional cost (Bargain,
-/// Casualty) may sacrifice.
+/// Controlled permanents eligible for a single-object optional cost.
 fn bargain_candidates(
     kind: OptionalAdditionalCostDef,
     player: PlayerId,
@@ -14295,6 +14294,10 @@ fn bargain_candidates(
             return Err("Bargain token identity is inconsistent".to_string());
         }
         let eligible = match kind {
+            #[cfg(feature = "popular-202612-fixtures")]
+            OptionalAdditionalCostDef::BlightOneV1 => {
+                crate::popular_w02_v1::blight_total(state, object_id).is_some()
+            }
             OptionalAdditionalCostDef::Casualty(minimum_power) => {
                 object_has_type(state, object_id, CardType::Creature)
                     && effective_power(state, object_id) >= i32::from(minimum_power)
@@ -14367,9 +14370,7 @@ fn optional_additional_cost_is_payable(
             let candidates = collect_evidence_candidates(player, state)?;
             Ok(collect_evidence_mana_value(state, &candidates)? >= u32::from(minimum_mana_value))
         }
-        OptionalAdditionalCostDef::Bargain | OptionalAdditionalCostDef::Casualty(_) => {
-            Ok(!bargain_candidates(kind, player, state)?.is_empty())
-        }
+        _ => Ok(!bargain_candidates(kind, player, state)?.is_empty()),
     }
 }
 
@@ -14463,10 +14464,9 @@ fn optional_additional_cost_selection_is_complete(
         pending.optional_additional_cost_paid,
     ) {
         (None, Some(false)) | (Some(_), Some(false)) => Ok(true),
-        (
-            Some(OptionalAdditionalCostDef::Bargain | OptionalAdditionalCostDef::Casualty(_)),
-            Some(true),
-        ) => {
+        (Some(kind), Some(true))
+            if !matches!(kind, OptionalAdditionalCostDef::CollectEvidence { .. }) =>
+        {
             if let Some(costs) = compound_cast_cost_v1::Costs::pending(state, pending, def)
                 .filter(|costs| costs.pays_optional())
             {
@@ -14486,6 +14486,18 @@ fn spell_optional_paid_refs<'a>(
     kind: OptionalAdditionalCostDef,
 ) -> Result<&'a [PaidCostRefV4], String> {
     let refs = &item.v4.paid_cost_refs;
+    #[cfg(feature = "popular-202612-fixtures")]
+    if kind == OptionalAdditionalCostDef::BlightOneV1 {
+        // A graveyard permission can also require exiling cards. The
+        // optional payment is recorded after the casting route's costs.
+        let (blight, route) = refs.split_last().ok_or("missing blight payment")?;
+        if route.iter().any(|r| r.zone == Zone::Battlefield) {
+            return Err("duplicate blight payment".into());
+        }
+        let paid = std::slice::from_ref(blight);
+        validate_optional_additional_paid_refs(kind, item.controller, paid)?;
+        return Ok(paid);
+    }
     if let Some(costs) = item.v4.cast_method.and_then(|method| {
         compound_cast_cost_v1::Costs::optional_escape(
             def,
@@ -14560,6 +14572,21 @@ fn validate_optional_additional_paid_refs(
             }
             if total < u32::from(minimum_mana_value) {
                 return Err("Collect Evidence paid provenance is below its minimum".to_string());
+            }
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        OptionalAdditionalCostDef::BlightOneV1 => {
+            let [paid] = refs else {
+                return Err("blight requires one payment".into());
+            };
+            if paid.zone != Zone::Battlefield
+                || paid.controller != controller
+                || paid.visible_to_mask != 0b11
+                || !card_def::CARD_DEFS
+                    .get(usize::from(paid.card_def))
+                    .is_some_and(has_permanent_card_type)
+            {
+                return Err("invalid blight payment".into());
             }
         }
         OptionalAdditionalCostDef::Bargain => {
@@ -14848,6 +14875,10 @@ pub(crate) fn permanent_matches_filter(
         PermanentFilter::GreenCreatureV1 => {
             object_has_type(state, id, CardType::Creature)
                 && object_color_mask(state, id) & (1 << ManaColor::G.pool_index()) != 0
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        PermanentFilter::NontokenBlackCreatureV1 => {
+            crate::popular_w02_v1::flare_cost_candidate(state, id)
         }
         PermanentFilter::NontokenArtifactV1 => {
             object_has_type(state, id, CardType::Artifact) && !state.objects.get(id).v4.is_token
@@ -15851,6 +15882,8 @@ fn cost_kind_for_permanent_filter(filter: PermanentFilter) -> CostKind {
         | PermanentFilter::WithSubtypeV1(_)
         | PermanentFilter::GreenCreatureV1
         | PermanentFilter::BlueV1 => CostKind::SacrificePermanents,
+        #[cfg(feature = "popular-202612-fixtures")]
+        PermanentFilter::NontokenBlackCreatureV1 => CostKind::SacrificeCreatures,
         PermanentFilter::NonlandV1 | PermanentFilter::AnotherArtifactOrCreatureV1 => {
             CostKind::SacrificePermanents
         }
@@ -24810,13 +24843,9 @@ pub(crate) fn validate_pending_cast_metered(
                     );
                 }
             }
-            (
-                Some(
-                    kind @ (OptionalAdditionalCostDef::Bargain
-                    | OptionalAdditionalCostDef::Casualty(_)),
-                ),
-                Some(true),
-            ) => {
+            (Some(kind), Some(true))
+                if !matches!(kind, OptionalAdditionalCostDef::CollectEvidence { .. }) =>
+            {
                 let chosen = &pending.optional_additional_cost_chosen;
                 let eligible = if let Some(costs) = compound.filter(|costs| costs.pays_optional()) {
                     let pick = pending
@@ -26073,8 +26102,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             .expect("a paid optional additional cost remains definition-owned")
         {
             OptionalAdditionalCostDef::CollectEvidence { .. } => {}
-            kind
-            @ (OptionalAdditionalCostDef::Bargain | OptionalAdditionalCostDef::Casualty(_)) => {
+            kind => {
                 if pending.optional_additional_cost_chosen.is_empty() {
                     let candidates = match bargain_candidates(kind, pending.controller, state) {
                         Ok(candidates) => candidates,
@@ -26108,7 +26136,11 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
                             return Some(Decision::ChooseCostTargets {
                                 player: pending.controller,
                                 source: pending.spell,
-                                cost_kind: CostKind::SacrificePermanents,
+                                cost_kind: match kind {
+                                    #[cfg(feature = "popular-202612-fixtures")]
+                                    OptionalAdditionalCostDef::BlightOneV1 => CostKind::PutCounters,
+                                    _ => CostKind::SacrificePermanents,
+                                },
                                 remaining: 1,
                                 candidates: candidates
                                     .into_iter()
@@ -36751,8 +36783,8 @@ fn pending_cast_action_stage_metered(
             {
                 return Ok(PendingCastActionStage::ChooseCollectEvidenceCard);
             }
-            OptionalAdditionalCostDef::Bargain | OptionalAdditionalCostDef::Casualty(_)
-                if pending.optional_additional_cost_chosen.is_empty() =>
+            kind if !matches!(kind, OptionalAdditionalCostDef::CollectEvidence { .. })
+                && pending.optional_additional_cost_chosen.is_empty() =>
             {
                 return Ok(PendingCastActionStage::ChooseBargainPermanent);
             }
@@ -38664,10 +38696,9 @@ fn apply_choose_cost_target(state: &mut GameState, id: ObjectId) -> Result<(), S
             }
         }
         if pending.optional_additional_cost_paid == Some(true)
-            && matches!(
-                def.optional_additional_cost,
-                Some(OptionalAdditionalCostDef::Bargain | OptionalAdditionalCostDef::Casualty(_))
-            )
+            && def.optional_additional_cost.is_some_and(|kind| {
+                !matches!(kind, OptionalAdditionalCostDef::CollectEvidence { .. })
+            })
             && pending.optional_additional_cost_chosen.is_empty()
         {
             if pending_cast_action_stage_live_v1(state, &pending)?

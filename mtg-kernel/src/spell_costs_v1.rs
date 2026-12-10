@@ -2187,8 +2187,12 @@ impl PreparedSpellPaymentV1 {
         counts
     }
 
-    fn commit_optional(&self, state: &mut GameState) {
+    fn commit_optional(&self, state: &mut GameState, _source: ObjectId) {
         match self.optional_kind {
+            #[cfg(feature = "popular-202612-fixtures")]
+            Some(super::OptionalAdditionalCostDef::BlightOneV1) => {
+                crate::popular_w02_v1::pay_blight(state, _source, &self.optional_objects);
+            }
             Some(super::OptionalAdditionalCostDef::CollectEvidence { .. }) => {
                 super::commit_graveyard_exile(state, &self.optional_objects);
             }
@@ -2236,7 +2240,7 @@ impl PreparedSpellPaymentV1 {
         if crate::step_bound_v1::crossed_v1(state).is_err() {
             return (spent, receipts);
         }
-        self.commit_optional(state);
+        self.commit_optional(state, source);
         if crate::step_bound_v1::crossed_v1(state).is_err() {
             return (spent, receipts);
         }
@@ -2592,7 +2596,7 @@ pub(super) fn prepare_final_spell_payment_v1(
         }
     }
     meter.run(&mut projected, |projected| {
-        prepared.commit_optional(projected)
+        prepared.commit_optional(projected, source)
     });
     if meter.crossed() {
         return None;

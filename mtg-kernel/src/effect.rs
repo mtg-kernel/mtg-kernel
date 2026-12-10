@@ -1078,6 +1078,10 @@ pub enum CreatureSacrificeFilter {
     /// A permanent with any of these colors, as a mask (Dystopia: "a green
     /// or white permanent"). Appended for the eternal catalog's wave P3b.
     PermanentColorsV1(u8),
+    #[cfg(feature = "popular-202612-fixtures")]
+    GreatestManaValueCreatureOrPlaneswalkerV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    FlyingCreatureV1,
 }
 
 /// Typed predicate for a private library search. The first consumer is
@@ -21028,6 +21032,20 @@ fn creature_sacrifice_bindings(
             .get(object.card_def as usize)
             .ok_or_else(|| "creature-sacrifice card definition is missing".to_string())?;
         let matches = match filter {
+            #[cfg(feature = "popular-202612-fixtures")]
+            CreatureSacrificeFilter::GreatestManaValueCreatureOrPlaneswalkerV1 => {
+                crate::engine::object_has_type(state, object_id, CardType::Creature)
+                    || crate::engine::object_has_type(state, object_id, CardType::Planeswalker)
+            }
+            #[cfg(feature = "popular-202612-fixtures")]
+            CreatureSacrificeFilter::FlyingCreatureV1 => {
+                crate::engine::object_has_type(state, object_id, CardType::Creature)
+                    && crate::engine::has_effective_keyword(
+                        state,
+                        object_id,
+                        crate::card_def::Keywords::FLYING,
+                    )
+            }
             CreatureSacrificeFilter::PermanentType(card_type) => {
                 crate::engine::object_has_type(state, object_id, card_type)
             }
@@ -21046,6 +21064,18 @@ fn creature_sacrifice_bindings(
                 object: object_id,
                 expected_zone: Zone::Battlefield,
                 expected_zone_change_count: object.zone_change_count,
+            });
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if filter == CreatureSacrificeFilter::GreatestManaValueCreatureOrPlaneswalkerV1 {
+        if let Some(maximum) = bindings
+            .iter()
+            .map(|binding| crate::engine::object_mana_value(state, binding.object))
+            .max()
+        {
+            bindings.retain(|binding| {
+                crate::engine::object_mana_value(state, binding.object) == maximum
             });
         }
     }

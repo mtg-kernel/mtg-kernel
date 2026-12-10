@@ -5109,6 +5109,13 @@ fn game_outcome_protection_for(name: &str) -> &'static str {
 fn alt_cost_for(name: &str) -> &'static str {
     #[cfg(feature = "popular-202612-fixtures")]
     {
+        let value = build_popular_w02_v1::alt_cost_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
         let value = build_popular_w01_v1::alt_cost_for(name);
         if value != "None" {
             return value;
@@ -5280,6 +5287,13 @@ fn flashback_for(name: &str) -> String {
 /// excluded by the shared cast-cost candidate contract, not by a card-name
 /// branch in the engine.
 fn escape_for(name: &str) -> String {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w02_v1::escape_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     #[cfg(feature = "popular-202612-fixtures")]
     {
         let value = build_popular_w01_v1::escape_for(name);
@@ -7333,6 +7347,13 @@ fn madness_cost_for(name: &str) -> String {
 /// `Some` second-mode source text (`CardDef::mode2`) for the symmetric
 /// Elemental Blast/Pyroblast/Hydroblast family.
 fn mode2_for(name: &str) -> String {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w02_v1::mode2_for(name);
+        if value != "None" {
+            return value.to_string();
+        }
+    }
     if name == "Gix's Command" {
         return "Some(ModeDef { target_spec: TargetSpec::None, effect: crate::effect::standard_selection_v1::gix_pair_1 })".into();
     }
@@ -7375,6 +7396,13 @@ fn mode2_for(name: &str) -> String {
 /// half runs first from `standard_keywords_v1::spree_mode_prelude`, since a
 /// counter-unless-pays program must stay rooted.
 fn mode3_for(name: &str) -> String {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w02_v1::mode3_for(name);
+        if value != "None" {
+            return value.to_string();
+        }
+    }
     if name == "Gix's Command" {
         return "Some(ModeDef { target_spec: TargetSpec::None, effect: crate::effect::standard_selection_v1::gix_pair_2 })".into();
     }
@@ -7426,6 +7454,13 @@ fn omen_effect_recipe_for(name: &str) -> Option<AbilityEffectRecipe> {
 /// exiling the physical card (with `ObjectStateV4::on_adventure = true`)
 /// instead of its ordinary graveyard departure.
 fn adventure_for(name: &str) -> String {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w02_v1::adventure_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     match name {
         "Questing Druid" => "Some(AdventureDef { name: \"Seek the Beast\", cost: Cost { pips: &[Pip::Colored(ManaColor::R)], generic: 1, x_count: 0 }, types: &[CardType::Instant], target_spec: TargetSpec::None, effect: ability_effect_impulse_2_untilownersnextendstep })".to_string(),
         "Mosswood Dreadknight" => "Some(AdventureDef { name: \"Dread Whispers\", cost: Cost { pips: &[Pip::Colored(ManaColor::B)], generic: 1, x_count: 0 }, types: &[CardType::Sorcery], target_spec: TargetSpec::None, effect: ability_effect_draw_1_lose_life_1 })".to_string(),
@@ -7442,6 +7477,10 @@ fn adventure_for(name: &str) -> String {
 }
 
 fn adventure_effect_recipe_for(name: &str) -> Option<AbilityEffectRecipe> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w02_v1::adventure_effect_recipe_for(name) {
+        return Some(value);
+    }
     match name {
         "Questing Druid" => Some(AbilityEffectRecipe::ImpulseDraw {
             count: 2,
@@ -7469,6 +7508,10 @@ fn adventure_effect_recipe_for(name: &str) -> Option<AbilityEffectRecipe> {
 /// distinct from the front (physical) card's own name -- see
 /// `card_id_by_visible_name`'s face-2 arm.
 fn adventure_face_name_for(name: &str) -> Option<&'static str> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w02_v1::adventure_face_name_for(name) {
+        return Some(value);
+    }
     match name {
         "Questing Druid" => Some("Seek the Beast"),
         "Mosswood Dreadknight" => Some("Dread Whispers"),
@@ -7628,6 +7671,13 @@ fn attachment_for(name: &str) -> &'static str {
 }
 
 fn optional_additional_cost_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w02_v1::optional_additional_cost_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     match name {
         "Extract a Confession" | "Vitu-Ghazi Inspector" => {
             "Some(OptionalAdditionalCostDef::CollectEvidence { minimum_mana_value: 6 })"

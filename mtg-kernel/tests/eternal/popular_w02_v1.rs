@@ -164,6 +164,7 @@ fn fiery_islet_pays_life_for_each_color_or_sacrifices_to_draw() {
     assert_eq!(st.players[0].hand.len(), 1);
     assert_eq!(life(&st, P0), 20);
 }
+
 fn delirium_graveyard(st: &mut GameState, four: bool) {
     for name in ["Wild Mongrel", "Plains", "Sol Ring"] {
         put(st, P0, name, Zone::Graveyard);
@@ -172,6 +173,7 @@ fn delirium_graveyard(st: &mut GameState, four: bool) {
         put(st, P0, "Persist", Zone::Graveyard);
     }
 }
+
 #[test]
 fn violent_urge_delirium_adds_double_strike_to_first_strike() {
     use mtg_kernel::card_def::Keywords;
@@ -226,4 +228,401 @@ fn pest_control_destroys_both_sides_nonlands_through_one_or_cycles() {
     assert_eq!(zone(&st, card), Zone::Graveyard);
     assert_eq!(zone(&st, survivor), Zone::Battlefield);
     assert_eq!(st.players[0].hand.len(), 1);
+}
+
+#[test]
+fn into_the_flood_maw_gift_changes_target_and_creates_tapped_fish() {
+    for gift in [false, true] {
+        let mut st = plains();
+        let creature = put(&mut st, P1, "Wild Mongrel", Zone::Battlefield);
+        let rock = put(&mut st, P1, "Sol Ring", Zone::Battlefield);
+        put(&mut st, P1, "Island", Zone::Battlefield);
+        put(&mut st, P0, "Wild Mongrel", Zone::Battlefield);
+        let spell = put(&mut st, P0, "Into the Flood Maw", Zone::Hand);
+        pool(&mut st, P0, &[ManaColor::U], 0);
+        act(&mut st, Action::CastSpell(spell));
+        act(&mut st, Action::ChooseSpellMode(u8::from(gift)));
+        let Decision::ChooseTargets { legal_targets, .. } = next(&mut st) else {
+            panic!("expected target")
+        };
+        assert_eq!(legal_targets.len(), if gift { 2 } else { 1 });
+        assert!(legal_targets.contains(&Target::Object(creature)));
+        assert_eq!(legal_targets.contains(&Target::Object(rock)), gift);
+        let target = if gift { rock } else { creature };
+        act(&mut st, Action::ChooseTarget(Target::Object(target)));
+        settled(&mut st);
+        assert!(st.players[1].hand.contains(&target));
+        let fish = st.players[1]
+            .battlefield
+            .iter()
+            .copied()
+            .find(|&x| st.objects.get(x).card_def == id("Fish Token"));
+        assert_eq!(fish.is_some(), gift);
+        if let Some(fish) = fish {
+            assert!(st.objects.get(fish).tapped);
+            assert_eq!(power_toughness(&st, fish), (1, 1));
+        }
+    }
+}
+
+#[test]
+fn cling_to_dust_exiles_either_graveyard_and_escapes_for_five_other_cards() {
+    for creature in [false, true] {
+        let mut st = plains();
+        let card = put(
+            &mut st,
+            if creature { P1 } else { P0 },
+            if creature { "Wild Mongrel" } else { "Forest" },
+            Zone::Graveyard,
+        );
+        let spell = put(&mut st, P0, "Cling to Dust", Zone::Hand);
+        pool(&mut st, P0, &[ManaColor::B], 0);
+        act(&mut st, Action::CastSpell(spell));
+        act(&mut st, Action::ChooseTarget(Target::Object(card)));
+        settled(&mut st);
+        assert_eq!(zone(&st, card), Zone::Exile);
+        assert_eq!(life(&st, P0), if creature { 23 } else { 20 });
+        assert_eq!(st.players[0].hand.len(), usize::from(!creature));
+    }
+    let mut st = plains();
+    let spell = put(&mut st, P0, "Cling to Dust", Zone::Graveyard);
+    let target = put(&mut st, P1, "Forest", Zone::Graveyard);
+    for _ in 0..5 {
+        put(&mut st, P0, "Plains", Zone::Graveyard);
+    }
+    pool(&mut st, P0, &[ManaColor::B], 3);
+    act(&mut st, Action::CastSpell(spell));
+    while let Some(choice) = settle(&mut st) {
+        let answer = match choice {
+            Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(target)),
+            Decision::ChooseCostTargets { candidates, .. } => {
+                Action::ChooseCostTarget(candidates[0])
+            }
+            other => panic!("{other:?}"),
+        };
+        act(&mut st, answer);
+    }
+    assert_eq!(st.exile.len(), 6);
+    assert_eq!(st.players[0].graveyard.as_slice(), &[spell]);
+    assert_eq!(st.players[0].hand.len(), 1);
+}
+
+#[test]
+fn drown_in_the_loch_uses_target_controllers_graveyard_for_both_modes() {
+    for counter in [true, false] {
+        let mut st = plains();
+        let bear = put(&mut st, P1, "Wild Mongrel", Zone::Battlefield);
+        let own = put(&mut st, P0, "Wild Mongrel", Zone::Battlefield);
+        for _ in 0..2 {
+            put(&mut st, P1, "Island", Zone::Graveyard);
+        }
+        let creature_spell = put(&mut st, P1, "Wild Mongrel", Zone::Hand);
+        let drown = put(&mut st, P0, "Drown in the Loch", Zone::Hand);
+        st.active_player = P1;
+        st.priority_player = P1;
+        pool(&mut st, P1, &[ManaColor::G], 1);
+        pool(&mut st, P0, &[ManaColor::U, ManaColor::B], 0);
+        act(&mut st, Action::CastSpell(creature_spell));
+        act(&mut st, Action::Pass);
+        act(&mut st, Action::CastSpell(drown));
+        act(
+            &mut st,
+            Action::ChooseSpellMode(if counter { 0 } else { 1 }),
+        );
+        let chosen = if counter { creature_spell } else { bear };
+        let Decision::ChooseTargets { legal_targets, .. } = next(&mut st) else {
+            panic!("expected target")
+        };
+        assert_eq!(legal_targets, vec![Target::Object(chosen)]);
+        act(&mut st, Action::ChooseTarget(Target::Object(chosen)));
+        settled(&mut st);
+        assert_eq!(zone(&st, chosen), Zone::Graveyard);
+        assert_eq!(zone(&st, own), Zone::Battlefield);
+        assert_eq!(
+            zone(&st, if counter { bear } else { creature_spell }),
+            Zone::Battlefield
+        );
+    }
+}
+
+#[test]
+fn theorists_sanctum_beholds_or_enters_tapped_and_empowers() {
+    for reveal in [false, true] {
+        let mut st = plains();
+        let land = put(&mut st, P0, "Theorist's Sanctum", Zone::Hand);
+        put(&mut st, P0, "Jace, the Mind Sculptor", Zone::Hand);
+        act(&mut st, Action::PlayLand(land));
+        act(&mut st, Action::ChooseEffectOption(u16::from(reveal)));
+        settled(&mut st);
+        assert_eq!(st.objects.get(land).tapped, !reveal);
+        assert_eq!(st.known_hand_cards(P1, P0).len(), usize::from(reveal));
+        if reveal {
+            pool(&mut st, P0, &[ManaColor::U], 2);
+            act(&mut st, Action::ActivateAbility(land, 0));
+            settled(&mut st);
+            let token = st.players[0]
+                .battlefield
+                .iter()
+                .copied()
+                .find(|&x| st.objects.get(x).card_def == id("Jace Token"))
+                .unwrap();
+            assert_eq!(mtg_kernel::planeswalker_v1::loyalty(&st, token), Some(2));
+            let second = put(&mut st, P0, "Theorist's Sanctum", Zone::Hand);
+            st.players[0].lands_played_this_turn = 0;
+            act(&mut st, Action::PlayLand(second));
+            act(&mut st, Action::ChooseEffectOption(1));
+            settled(&mut st);
+            assert!(!st.objects.get(second).tapped);
+            act(&mut st, Action::ActivateManaAbility(second));
+            assert_eq!(st.players[0].mana_pool[ManaColor::U.pool_index()], 1);
+        }
+    }
+    let mut st = plains();
+    let land = put(&mut st, P0, "Theorist's Sanctum", Zone::Hand);
+    act(&mut st, Action::PlayLand(land));
+    settled(&mut st);
+    assert!(st.objects.get(land).tapped);
+}
+
+#[test]
+fn break_the_ice_checks_snow_and_colorless_before_simultaneous_overload() {
+    for overload in [false, true] {
+        let mut st = plains();
+        let ordinary = put(&mut st, P1, "Island", Zone::Battlefield);
+        let snow = put(&mut st, P0, "Snow-Covered Forest", Zone::Battlefield);
+        let tomb = put(&mut st, P1, "Ancient Tomb", Zone::Battlefield);
+        st.objects.get_mut(tomb).tapped = true;
+        let reflecting = put(&mut st, P1, "Reflecting Pool", Zone::Battlefield);
+        let spell = put(&mut st, P0, "Break the Ice", Zone::Hand);
+        pool(&mut st, P0, &[ManaColor::B, ManaColor::B], 4);
+        act(&mut st, Action::CastSpell(spell));
+        act(&mut st, Action::ChooseSpellMode(u8::from(overload)));
+        if !overload {
+            let Decision::ChooseTargets { legal_targets, .. } = next(&mut st) else {
+                panic!("expected land")
+            };
+            assert_eq!(legal_targets.len(), 3);
+            for id in [snow, tomb, reflecting] {
+                assert!(legal_targets.contains(&Target::Object(id)));
+            }
+            act(&mut st, Action::ChooseTarget(Target::Object(tomb)));
+        } else {
+            assert!(st.stack.last().unwrap().targets.is_empty());
+        }
+        settled(&mut st);
+        assert_eq!(zone(&st, tomb), Zone::Graveyard);
+        assert_eq!(zone(&st, spell), Zone::Graveyard);
+        for id in [snow, reflecting] {
+            assert_eq!(
+                zone(&st, id),
+                if overload {
+                    Zone::Graveyard
+                } else {
+                    Zone::Battlefield
+                }
+            );
+        }
+        assert_eq!(zone(&st, ordinary), Zone::Battlefield);
+    }
+}
+
+#[test]
+fn flare_of_malice_alternate_cost_and_opponents_choice_among_largest() {
+    for alternative in [true, false] {
+        let mut st = plains();
+        let fodder = put(&mut st, P0, "Hypnotic Specter", Zone::Battlefield);
+        let other = put(&mut st, P0, "Wild Mongrel", Zone::Battlefield);
+        let low = put(&mut st, P1, "Jackal Pup", Zone::Battlefield);
+        let first = put(&mut st, P1, "Wild Mongrel", Zone::Battlefield);
+        let second = put(&mut st, P1, "Wild Mongrel", Zone::Battlefield);
+        let spell = put(&mut st, P0, "Flare of Malice", Zone::Hand);
+        if !alternative {
+            pool(&mut st, P0, &[ManaColor::B, ManaColor::B], 2);
+        }
+        act(&mut st, Action::CastSpell(spell));
+        if !alternative {
+            act(&mut st, Action::ChooseCastMode(engine::CastMode::Normal));
+        }
+        let Some(Decision::ChooseEffectTargets {
+            player,
+            legal_targets,
+            ..
+        }) = settle(&mut st)
+        else {
+            panic!("expected opposing sacrifice")
+        };
+        assert_eq!(player, P1);
+        assert_eq!(
+            legal_targets,
+            vec![Target::Object(first), Target::Object(second)]
+        );
+        act(&mut st, Action::ChooseEffectTarget(Target::Object(second)));
+        settled(&mut st);
+        assert_eq!(
+            zone(&st, fodder),
+            if alternative {
+                Zone::Graveyard
+            } else {
+                Zone::Battlefield
+            }
+        );
+        assert_eq!(zone(&st, second), Zone::Graveyard);
+        for id in [other, low, first] {
+            assert_eq!(zone(&st, id), Zone::Battlefield);
+        }
+    }
+}
+
+#[test]
+fn whispers_of_emrakul_discards_a_random_set_with_delirium() {
+    for four in [false, true] {
+        let mut st = plains();
+        delirium_graveyard(&mut st, four);
+        for name in ["Island", "Mountain", "Swamp"] {
+            put(&mut st, P1, name, Zone::Hand);
+        }
+        let spell = put(&mut st, P0, "Whispers of Emrakul", Zone::Hand);
+        pool(&mut st, P0, &[ManaColor::B], 1);
+        act(&mut st, Action::CastSpell(spell));
+        act(&mut st, Action::ChooseTarget(Target::Player(P1)));
+        settled(&mut st);
+        assert_eq!(st.players[1].graveyard.len(), if four { 2 } else { 1 });
+        assert_eq!(st.players[1].hand.len(), if four { 1 } else { 2 });
+    }
+}
+
+#[test]
+fn requiting_hex_blight_is_optional_paid_on_cast_and_awards_life_on_resolution() {
+    for paid in [true, false] {
+        let mut st = plains();
+        let own = put(&mut st, P0, "Wild Mongrel", Zone::Battlefield);
+        let other = put(&mut st, P0, "Hypnotic Specter", Zone::Battlefield);
+        let target = put(&mut st, P1, "Wild Mongrel", Zone::Battlefield);
+        let large = put(&mut st, P1, "Hypnotic Specter", Zone::Battlefield);
+        let hex = put(&mut st, P0, "Requiting Hex", Zone::Hand);
+        pool(&mut st, P0, &[ManaColor::B], 0);
+        act(&mut st, Action::CastSpell(hex));
+        act(&mut st, Action::ChooseEffectOption(u16::from(paid)));
+        let Decision::ChooseTargets { legal_targets, .. } = next(&mut st) else {
+            panic!("expected creature target")
+        };
+        assert!(!legal_targets.contains(&Target::Object(large)));
+        assert!(legal_targets.contains(&Target::Object(own)));
+        act(&mut st, Action::ChooseTarget(Target::Object(target)));
+        if paid {
+            let Decision::ChooseCostTargets {
+                candidates,
+                cost_kind,
+                ..
+            } = next(&mut st)
+            else {
+                panic!("expected blight choice")
+            };
+            assert_eq!(cost_kind, engine::CostKind::PutCounters);
+            assert_eq!(candidates, vec![own, other]);
+            act(&mut st, Action::ChooseCostTarget(own));
+        }
+        next(&mut st);
+        assert_eq!(st.objects.get(own).counters.minus1_minus1, i16::from(paid));
+        assert_eq!(life(&st, P0), 20);
+        settled(&mut st);
+        assert_eq!(zone(&st, target), Zone::Graveyard);
+        assert_eq!(life(&st, P0), if paid { 22 } else { 20 });
+    }
+}
+
+#[test]
+fn peek_looks_at_either_players_hand_and_draws_for_the_caster() {
+    for target in [P0, P1] {
+        let mut st = plains();
+        let secret = put(&mut st, P1, "Island", Zone::Hand);
+        put(&mut st, P0, "Swamp", Zone::Hand);
+        let spell = put(&mut st, P0, "Peek", Zone::Hand);
+        pool(&mut st, P0, &[ManaColor::U], 0);
+        act(&mut st, Action::CastSpell(spell));
+        act(&mut st, Action::ChooseTarget(Target::Player(target)));
+        settled(&mut st);
+        assert_eq!(
+            st.known_hand_cards(P0, P1)
+                .iter()
+                .any(|entry| entry.object == secret),
+            target == P1
+        );
+        assert!(st.known_hand_cards(P1, P0).is_empty());
+        assert_eq!(st.players[0].hand.len(), 2);
+        assert_eq!(life(&st, P0), 20);
+    }
+}
+
+#[test]
+fn pick_your_poison_opponent_chooses_in_all_three_modes() {
+    for (mode, name) in [
+        (0, "Sol Ring"),
+        (1, "Seal of Fire"),
+        (2, "Hypnotic Specter"),
+    ] {
+        let mut st = plains();
+        let mine = put(&mut st, P0, name, Zone::Battlefield);
+        let ground = put(&mut st, P1, "Wild Mongrel", Zone::Battlefield);
+        let first = put(&mut st, P1, name, Zone::Battlefield);
+        let second = put(&mut st, P1, name, Zone::Battlefield);
+        let spell = put(&mut st, P0, "Pick Your Poison", Zone::Hand);
+        pool(&mut st, P0, &[ManaColor::G], 0);
+        act(&mut st, Action::CastSpell(spell));
+        act(&mut st, Action::ChooseSpellMode(mode));
+        let Some(Decision::ChooseEffectTargets {
+            player,
+            legal_targets,
+            ..
+        }) = settle(&mut st)
+        else {
+            panic!("opponent should choose")
+        };
+        assert_eq!(player, P1);
+        assert_eq!(
+            legal_targets,
+            vec![Target::Object(first), Target::Object(second)]
+        );
+        act(&mut st, Action::ChooseEffectTarget(Target::Object(second)));
+        settled(&mut st);
+        assert_eq!(zone(&st, second), Zone::Graveyard);
+        for id in [mine, ground, first] {
+            assert_eq!(zone(&st, id), Zone::Battlefield);
+        }
+    }
+}
+
+#[test]
+fn drown_in_the_loch_rechecks_the_graveyard_after_a_response() {
+    let mut st = plains();
+    let bear = put(&mut st, P1, "Wild Mongrel", Zone::Battlefield);
+    let card = put(&mut st, P1, "Island", Zone::Graveyard);
+    put(&mut st, P1, "Swamp", Zone::Graveyard);
+    let drown = put(&mut st, P0, "Drown in the Loch", Zone::Hand);
+    let cling = put(&mut st, P0, "Cling to Dust", Zone::Hand);
+    pool(&mut st, P0, &[ManaColor::U, ManaColor::B, ManaColor::B], 0);
+    act(&mut st, Action::CastSpell(drown));
+    // No other spell is on the stack, so only the destroy mode is legal.
+    act(&mut st, Action::ChooseTarget(Target::Object(bear)));
+    act(&mut st, Action::CastSpell(cling));
+    act(&mut st, Action::ChooseTarget(Target::Object(card)));
+    settled(&mut st);
+    assert_eq!(zone(&st, card), Zone::Exile);
+    assert_eq!(zone(&st, bear), Zone::Battlefield);
+    assert_eq!(zone(&st, drown), Zone::Graveyard);
+}
+
+#[test]
+fn requiting_hex_blight_can_kill_its_only_target_before_resolution() {
+    let mut st = plains();
+    let pup = put(&mut st, P0, "Jackal Pup", Zone::Battlefield);
+    let hex = put(&mut st, P0, "Requiting Hex", Zone::Hand);
+    pool(&mut st, P0, &[ManaColor::B], 0);
+    act(&mut st, Action::CastSpell(hex));
+    act(&mut st, Action::ChooseEffectOption(1));
+    act(&mut st, Action::ChooseTarget(Target::Object(pup)));
+    settled(&mut st);
+    assert_eq!(zone(&st, pup), Zone::Graveyard);
+    assert_eq!(zone(&st, hex), Zone::Graveyard);
+    assert_eq!(life(&st, P0), 20);
 }

@@ -161,7 +161,7 @@ pub(crate) fn return_at_untap(state: &mut GameState, object: ObjectId) -> bool {
 /// change, a moon or another effect) would add, ignoring whether it is
 /// tapped and ignoring the costs and activation restrictions of those
 /// abilities (the Reflecting Pool and Exotic Orchard rulings).
-fn land_could_produce(
+pub(crate) fn land_could_produce(
     state: &GameState,
     player: PlayerId,
     land: ObjectId,

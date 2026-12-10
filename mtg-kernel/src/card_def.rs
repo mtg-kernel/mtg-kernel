@@ -2297,6 +2297,8 @@ pub enum PermanentFilter {
     /// A controlled artifact that is not a token (Thopter Foundry's
     /// "Sacrifice a nontoken artifact"). Appended for Vintage Cube wave C3c.
     NontokenArtifactV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    NontokenBlackCreatureV1,
 }
 
 /// One component of a composite cost. Composable (a real cost is `&'static
@@ -2534,6 +2536,9 @@ pub enum OptionalAdditionalCostDef {
     /// greater; when the spell is cast this way it is copied
     /// (MageZero Standard, Make Disappear).
     Casualty(u8),
+    /// Put a -1/-1 counter on one creature you control.
+    #[cfg(feature = "popular-202612-fixtures")]
+    BlightOneV1,
 }
 
 /// Static rules carried by a permanent while it is attached. The host link
