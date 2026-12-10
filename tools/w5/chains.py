@@ -2618,6 +2618,26 @@ def segment_json(cfg):
     return ''.join(pieces)
 
 
+def manifest_json(man):
+    """Render the growing segment list in write's sorted, indent-one format. Rebuild it from the current
+    manifest every time, with the ordinary encoder for the header and any nonstandard segment layout."""
+    rows = []
+    fields = {'config', 'offset', 'root', 'updates'}
+    quote = json.encoder.encode_basestring_ascii
+    for seg in man['segments']:
+        if (type(seg) is not dict or seg.keys() != fields or type(seg['config']) is not str or
+                type(seg['root']) is not str or type(seg['offset']) is not int or type(seg['updates']) is not int):
+            return json.dumps(man, indent=1, sort_keys=True)
+        rows.append(f'  {{\n   "config": {quote(seg["config"])},\n   "offset": {seg["offset"]},\n'
+                    f'   "root": {quote(seg["root"])},\n   "updates": {seg["updates"]}\n  }}')
+    shell = json.dumps(dict(man, segments=[]), indent=1, sort_keys=True)
+    if not rows:
+        return shell
+    # Only a top-level key starts after a literal newline and one space. Newlines in strings are escaped.
+    before, after = shell.split('\n "segments": []')
+    return before + '\n "segments": [\n' + ',\n'.join(rows) + '\n ]' + after
+
+
 def current_segment(arm, man, man_path, ledger_source):
     """The segment to run: the manifest's last one while it is unfinished (its config re-derived and compared),
     else a new one appended."""
@@ -2648,7 +2668,8 @@ def current_segment(arm, man, man_path, ledger_source):
         require(all(seg['offset'] == start + i * length for i, seg in enumerate(segs)),
                 'manifest offsets are not contiguous')
         segs.append({'config': path.as_posix(), 'offset': offset, 'root': native.as_posix(), 'updates': length})
-        write(man_path, man)
+        fast_manifest = sys.version_info < (3, 13) and lag16_schedule(cfg, length)
+        write(man_path, man, encode=manifest_json if fast_manifest else None)
     return s, path, native
 
 
