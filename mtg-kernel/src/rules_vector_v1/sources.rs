@@ -979,11 +979,11 @@ pub fn card_rules(card_id: u16) -> CardRulesV1 {
                 | crate::card_def::ManaSpendRestrictionDef::ChosenCreatureTypeV60(_) => {
                     panic!("subtype-only spell mana requires its precise successor");
                 }
+                crate::card_def::ManaSpendRestrictionDef::Unrestricted => {}
                 #[cfg(feature = "popular-202612-fixtures")]
                 crate::card_def::ManaSpendRestrictionDef::InstantOrSorcerySpellV1 => {
                     out.control(ControlF::Conditional)
                 }
-                crate::card_def::ManaSpendRestrictionDef::Unrestricted => {}
                 crate::card_def::ManaSpendRestrictionDef::CreatureSpell
                 | crate::card_def::ManaSpendRestrictionDef::CreatureSpellOrCreatureAbility
                 | crate::card_def::ManaSpendRestrictionDef::LegendarySpell

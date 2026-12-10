@@ -287,6 +287,8 @@ fn standard_shape(filter: StandardTargetV1) -> TargetShape {
         | S::OpponentThenUpToOneTheirCreatureV1
         | S::ControlledCreatureThenUpToOneOpponentCreatureV1
         | S::ControlledArtifactThenAnotherControlledArtifactOrCreatureV1 => DependentSlots,
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::PopularW07V1(_) => NoPermanentSlot,
         S::CreatureThenGraveyardCardsV1 => LeadingPermanentSlot,
         S::PlayerThenPlayerV1
         | S::PlayerThenGraveyardCardsV1

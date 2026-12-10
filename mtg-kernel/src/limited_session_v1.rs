@@ -318,6 +318,9 @@ pub struct LimitedReplyV1 {
     /// The current chooser's outside-game choices in effect-option order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outside_game_options: Option<Vec<crate::eternal_outside_game_v1::OutsideGameOptionV1>>,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_up_search_look_v1: Option<crate::eternal_sideboard_s1a_v1::SurgicalSearchLookV1>,
     /// Present only in the caster's actual Surgical Extraction search decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surgical_search_look_v1: Option<crate::eternal_sideboard_s1a_v1::SurgicalSearchLookV1>,
@@ -343,6 +346,8 @@ impl LimitedReplyV1 {
             effect_rows: None,
             outside_game_rules: None,
             outside_game_options: None,
+            #[cfg(feature = "popular-202612-fixtures")]
+            cover_up_search_look_v1: None,
             surgical_search_look_v1: None,
             extirpate_search_look_v1: None,
             request_id,
@@ -358,6 +363,8 @@ impl LimitedReplyV1 {
         session: &RlEpisodeSessionV1,
     ) -> Self {
         let mut outside_game_options = None;
+        #[cfg(feature = "popular-202612-fixtures")]
+        let mut cover_up_search_look_v1 = None;
         let mut surgical_search_look_v1 = None;
         let mut extirpate_search_look_v1 = None;
         let body = match response {
@@ -367,6 +374,11 @@ impl LimitedReplyV1 {
                     crate::rl::PlayerSeatV1::P0 => crate::ids::PlayerId::P0,
                     crate::rl::PlayerSeatV1::P1 => crate::ids::PlayerId::P1,
                 };
+                #[cfg(feature = "popular-202612-fixtures")]
+                {
+                    cover_up_search_look_v1 =
+                        crate::popular_w07_v1::cover_look(session.game_state(), viewer);
+                }
                 match crate::eternal_sideboard_s1a_v1::surgical_search_look_v1(
                     session.game_state(),
                     viewer,
@@ -401,6 +413,10 @@ impl LimitedReplyV1 {
         };
         let mut reply = Self::new(Some(request_id), body);
         reply.outside_game_options = outside_game_options;
+        #[cfg(feature = "popular-202612-fixtures")]
+        {
+            reply.cover_up_search_look_v1 = cover_up_search_look_v1;
+        }
         reply.surgical_search_look_v1 = surgical_search_look_v1;
         reply.extirpate_search_look_v1 = extirpate_search_look_v1;
         reply.outside_game_rules =

@@ -112,6 +112,8 @@ mod build_popular_w05_v1;
 #[cfg(feature = "popular-202612-fixtures")]
 mod build_popular_w06_v1;
 #[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w07_v1;
+#[cfg(feature = "popular-202612-fixtures")]
 mod build_popular_w08_v1;
 #[cfg(feature = "popular-202612-fixtures")]
 mod build_popular_w09_v1;
@@ -3509,6 +3511,10 @@ fn standard_program_function(name: &str) -> String {
 
 fn special_for(name: &str) -> Special {
     #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w07_v1::special_for(name) {
+        return value;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
     if let Some(value) = build_popular_w04_v1::special_for(name) {
         return value;
     }
@@ -4688,6 +4694,8 @@ fn keywords_for(card: &CardJson) -> String {
     keywords.extend(build_standard_v1::keywords_for(&card.name));
     keywords.extend(build_eternal_p2c_v1::keywords_for(&card.name));
     #[cfg(feature = "popular-202612-fixtures")]
+    keywords.extend(build_popular_w07_v1::keywords_for(&card.name));
+    #[cfg(feature = "popular-202612-fixtures")]
     keywords.extend(build_popular_w03_v1::keywords_for(&card.name));
     #[cfg(feature = "popular-202612-fixtures")]
     keywords.extend(build_popular_w08_v1::keywords_for(&card.name));
@@ -5166,6 +5174,13 @@ fn game_outcome_protection_for(name: &str) -> &'static str {
 fn alt_cost_for(name: &str) -> &'static str {
     #[cfg(feature = "popular-202612-fixtures")]
     {
+        let value = build_popular_w07_v1::alt_cost_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
         let value = build_popular_w04_v1::alt_cost_for(name);
         if value != "None" {
             return value;
@@ -5406,6 +5421,7 @@ fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAbilityRecipe
     #[cfg(feature = "popular-202612-fixtures")]
     for lookup in [
         build_popular_w02_v1::activated_ability_recipes_for,
+        build_popular_w07_v1::activated_ability_recipes_for,
         build_popular_w04_v1::activated_ability_recipes_for,
         build_popular_w08_v1::activated_ability_recipes_for,
         build_popular_w03_v1::activated_ability_recipes_for,
@@ -7790,6 +7806,13 @@ fn attachment_for(name: &str) -> &'static str {
 fn optional_additional_cost_for(name: &str) -> &'static str {
     #[cfg(feature = "popular-202612-fixtures")]
     {
+        let value = build_popular_w07_v1::optional_additional_cost_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
         let value = build_popular_w04_v1::optional_additional_cost_for(name);
         if value != "None" {
             return value;
@@ -7831,6 +7854,7 @@ fn trigger_recipe_for(name: &str) -> &'static str {
     #[cfg(feature = "popular-202612-fixtures")]
     for lookup in [
         build_popular_w02_v1::trigger_recipe_for,
+        build_popular_w07_v1::trigger_recipe_for,
         build_popular_w04_v1::trigger_recipe_for,
         build_popular_w03_v1::trigger_recipe_for,
         build_popular_w08_v1::trigger_recipe_for,
@@ -12029,6 +12053,8 @@ fn subtype_variant(t: &str) -> &'static str {
         "Grist" => "Subtype::Grist",
         "Nissa" => "Subtype::Nissa",
         "Pegasus" => "Subtype::Pegasus",
+        #[cfg(feature = "popular-202612-fixtures")]
+        "Beaver" => "Subtype::Beaver",
         #[cfg(feature = "popular-202612-fixtures")]
         "Nixilis" => "Subtype::Nixilis",
         #[cfg(feature = "popular-202612-fixtures")]

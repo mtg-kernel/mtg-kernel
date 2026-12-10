@@ -7920,6 +7920,13 @@ fn validate_counter_target_unless_pays_program(
         .get(state.objects.get(pending.resolving_item.source).card_def as usize)
         .ok_or("counter-unless-pay resolving definition is missing")?;
     let program = def.printed_mode_effect(pending.resolving_item.mode_chosen);
+    #[cfg(feature = "popular-202612-fixtures")]
+    if program == Some(crate::popular_w07_v1::we_say_thee_nay())
+        && target_spec == crate::card_def::TargetSpec::AnySpellOnStack
+        && generic == crate::popular_w07_v1::teamwork_tax(pending)
+    {
+        return Ok(());
+    }
     if program
         != Some(EffectOp::CounterTargetUnlessPaysGeneric {
             target: TargetRef::Target(0),

@@ -458,6 +458,12 @@ pub struct EternalStateV1 {
     #[cfg(feature = "popular-202612-fixtures")]
     #[serde(
         default,
+        skip_serializing_if = "crate::popular_w07_v1::StateV1::is_empty"
+    )]
+    pub popular_w07: crate::popular_w07_v1::StateV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
         skip_serializing_if = "crate::popular_w04_v1::StateV1::is_empty"
     )]
     pub popular_w04: crate::popular_w04_v1::StateV1,
@@ -937,6 +943,8 @@ pub enum EternalOpV1 {
     PopularW08V1(crate::popular_w08_v1::OpV1),
     #[cfg(feature = "popular-202612-fixtures")]
     PopularW04V1(crate::popular_w04_v1::OpV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW07V1(crate::popular_w07_v1::OpV1),
 }
 
 /// Whether `condition` triggers on its source's own arrival in the zone it
@@ -1061,6 +1069,8 @@ impl EternalOpV1 {
             EternalOpV1::Pf2bV1(op) => op.contains_player_choice(),
             EternalOpV1::Pf2cV1(op) => op.contains_player_choice(),
             EternalOpV1::P3iV1(op) => op.contains_player_choice(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EternalOpV1::PopularW07V1(op) => op.contains_player_choice(),
             #[cfg(feature = "popular-202612-fixtures")]
             EternalOpV1::PopularW04V1(op) => op.contains_player_choice(),
             #[cfg(feature = "popular-202612-fixtures")]
@@ -1389,6 +1399,13 @@ const ORCISH_BOWMASTERS_TRIGGERS: [TriggeredAbilityDef; 2] = [
 pub(crate) fn triggers_for(name: &str) -> &'static [TriggeredAbilityDef] {
     #[cfg(feature = "popular-202612-fixtures")]
     {
+        let triggers = crate::popular_w07_v1::triggers_for(name);
+        if !triggers.is_empty() {
+            return triggers;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
         let triggers = crate::popular_w04_v1::triggers_for(name);
         if !triggers.is_empty() {
             return triggers;
@@ -1457,6 +1474,10 @@ pub(crate) fn triggers_for(name: &str) -> &'static [TriggeredAbilityDef] {
 
 /// Target specs of this module's triggered abilities, per ability.
 pub(crate) fn trigger_target_spec(name: &str, effect: &EffectOp) -> Option<TargetSpec> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(spec) = crate::popular_w07_v1::trigger_target_spec(name, effect) {
+        return Some(spec);
+    }
     #[cfg(feature = "popular-202612-fixtures")]
     if let Some(spec) = crate::popular_w04_v1::trigger_target_spec(name, effect) {
         return Some(spec);
@@ -1953,6 +1974,8 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) ->
         EternalOpV1::Pf2bV1(op) => crate::eternal_pauper_pf2b_v1::execute(op, ctx, state),
         EternalOpV1::Pf2cV1(op) => crate::eternal_pauper_pf2c_v1::execute(op, ctx, state),
         EternalOpV1::P3iV1(op) => crate::eternal_premodern_p3i_v1::execute(op, ctx, state),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW07V1(op) => crate::popular_w07_v1::execute(op, ctx, state),
         #[cfg(feature = "popular-202612-fixtures")]
         EternalOpV1::PopularW04V1(op) => crate::popular_w04_v1::execute(op, ctx, state),
         #[cfg(feature = "popular-202612-fixtures")]
@@ -2913,6 +2936,8 @@ pub(crate) fn delayed_triggers(
     triggers.extend(crate::popular_w03_v1::delayed_triggers(state, events));
     #[cfg(feature = "popular-202612-fixtures")]
     triggers.extend(crate::popular_w08_v1::delayed_triggers(state, events));
+    #[cfg(feature = "popular-202612-fixtures")]
+    triggers.extend(crate::popular_w07_v1::delayed_triggers(state));
     triggers
 }
 
@@ -2954,6 +2979,10 @@ fn legacy_delayed_triggers(
 
 /// Delayed triggers this module creates, owned by their source's card.
 pub(crate) fn delayed_effect_matches(name: &str, effect: &EffectOp) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w07_v1::delayed_effect_matches(name, effect) {
+        return true;
+    }
     #[cfg(feature = "popular-202612-fixtures")]
     if crate::popular_w04_v1::delayed_effect_matches(name, effect) {
         return true;

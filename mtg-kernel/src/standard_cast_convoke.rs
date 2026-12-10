@@ -247,11 +247,6 @@ pub(super) fn payment(
         let (pips, generic) = remaining_cost;
         if i == chosen.len() {
             let spell = selected(state, p)?;
-            #[cfg(feature = "popular-202612-fixtures")]
-            let projection =
-                crate::popular_w05_v1::spell_payment_state(state, p.controller, spell.types);
-            #[cfg(feature = "popular-202612-fixtures")]
-            let state = &*projection;
             return mana::plan_spell_mana_total_with_restrictions_with_grant_v72(
                 &pips,
                 generic,
@@ -267,6 +262,11 @@ pub(super) fn payment(
                 spell.any_mana_type,
                 spell.types.contains(&CardType::Artifact),
                 spell.colorless_eldrazi,
+                #[cfg(feature = "popular-202612-fixtures")]
+                spell
+                    .types
+                    .iter()
+                    .any(|ty| matches!(ty, CardType::Instant | CardType::Sorcery)),
             );
         }
         let colors = if improvises(state, p) {

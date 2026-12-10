@@ -560,6 +560,8 @@ pub enum Subtype {
     /// token), stable id 780. A creature type.
     Pegasus = 780,
     #[cfg(feature = "popular-202612-fixtures")]
+    Beaver = 795,
+    #[cfg(feature = "popular-202612-fixtures")]
     Nixilis = 793,
     #[cfg(feature = "popular-202612-fixtures")]
     Kree = 794,
@@ -1001,6 +1003,8 @@ impl Subtype {
         #[cfg(feature = "eternal-fixtures")]
         Subtype::Pegasus,
         #[cfg(feature = "popular-202612-fixtures")]
+        Subtype::Beaver,
+        #[cfg(feature = "popular-202612-fixtures")]
         Subtype::Kree,
         #[cfg(feature = "popular-202612-fixtures")]
         Subtype::Officer,
@@ -1280,6 +1284,8 @@ impl Subtype {
             774 => Subtype::Nissa,
             780 => Subtype::Pegasus,
             #[cfg(feature = "popular-202612-fixtures")]
+            795 => Subtype::Beaver,
+            #[cfg(feature = "popular-202612-fixtures")]
             793 => Subtype::Nixilis,
             #[cfg(feature = "popular-202612-fixtures")]
             794 => Subtype::Kree,
@@ -1544,6 +1550,8 @@ impl Subtype {
             Subtype::Nissa => false,
             Subtype::Pegasus => true,
             #[cfg(feature = "popular-202612-fixtures")]
+            Subtype::Beaver => true,
+            #[cfg(feature = "popular-202612-fixtures")]
             Subtype::Nixilis => false,
             #[cfg(feature = "popular-202612-fixtures")]
             Subtype::Kree => true,
@@ -1599,6 +1607,10 @@ impl Subtype {
     /// materializes every true entry into an object's effective subtype set;
     /// card, artifact, enchantment, and land subtypes remain excluded.
     pub const fn is_creature_type(self) -> bool {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if matches!(self, Subtype::Beaver) {
+            return true;
+        }
         #[cfg(feature = "popular-202612-fixtures")]
         if matches!(self, Subtype::Kree) {
             return true;
@@ -3071,7 +3083,7 @@ pub enum ManaSpendRestrictionDef {
     /// and every other payment (`mana::plan_noncast_payment_v1`) accept it.
     /// Appended for Vintage Cube wave C3c.
     PowerstoneV1,
-    /// Great Hall of the Biblioplex's colored mana.
+    /// Mana from Great Hall or Tablet that can only pay for an instant or sorcery spell.
     #[cfg(feature = "popular-202612-fixtures")]
     InstantOrSorcerySpellV1,
 }

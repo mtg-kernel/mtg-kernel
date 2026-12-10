@@ -281,6 +281,8 @@ pub mod popular_w05_v1;
 #[cfg(feature = "popular-202612-fixtures")]
 pub mod popular_w06_v1;
 #[cfg(feature = "popular-202612-fixtures")]
+pub mod popular_w07_v1;
+#[cfg(feature = "popular-202612-fixtures")]
 pub mod popular_w08_v1;
 #[cfg(feature = "popular-202612-fixtures")]
 pub mod popular_w09_v1;

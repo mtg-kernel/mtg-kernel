@@ -14474,6 +14474,12 @@ fn pending_effect_semantic_v4_akroma_inner_fake_v50(
                         crate::effect::EffectTargetSelectionPurpose::EternalV1 { choice }
                             if choice.is_extraction_search()
                     )) && acting_player != *player;
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    let redact_search_shape = redact_search_shape || (acting_player != *player && matches!(
+                        purpose,
+                        crate::effect::EffectTargetSelectionPurpose::EternalV1 { choice }
+                            if crate::popular_w07_v1::cover_search(choice)
+                    ));
                     let visible_targets = |candidates: &[crate::effect::EffectTargetCandidate]| {
                         if chooser_private {
                             return Ok(Vec::new());
@@ -16426,6 +16432,22 @@ pub(crate) fn for_each_mana_action(
 ) -> Result<()> {
     let mut choices = engine::available_mana_ability_choices(player, source, state);
     let single_choice = choices.len() == 1;
+    // Tablet's one-color outputs differ in both amount and restriction.
+    #[cfg(feature = "popular-202612-fixtures")]
+    let single_choice = if crate::popular_w07_v1::tablet_choice(state, source, &choices) {
+        emit(
+            ActionSemanticV1::ActivateManaAbility {
+                actor,
+                source: card_ref(state, source)?,
+                mana_choice: None,
+                cost_target: None,
+            },
+            Action::ActivateManaAbility(source),
+        )?;
+        false
+    } else {
+        single_choice
+    };
     if let Some(candidates) = engine::two_object_mana_cost_candidates(state, player, source) {
         let pair_choices = engine::two_object_mana_cost_choices(state, player, source);
         for &choice in pair_choices.as_slice() {

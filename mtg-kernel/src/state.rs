@@ -1490,6 +1490,10 @@ fn stack_target_contract_shape(
                 || (spec == TargetSpec::StandardV1(
                     crate::standard_cards_v1::StandardTargetV1::TriggeredAbilityOrColorlessSpellV1,
                 ) && kind == StackItemKind::TriggeredAbility);
+        #[cfg(feature = "popular-202612-fixtures")]
+        let allowed = allowed
+            || (spec == crate::popular_w07_v1::SPIDER_TARGET
+                && kind == StackItemKind::TriggeredAbility);
         return allowed
             && target_index == 0
             && stack_item_id.0 > 0

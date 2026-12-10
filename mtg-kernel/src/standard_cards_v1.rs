@@ -61,7 +61,7 @@ pub struct StandardStateV1 {
     /// graveyard incarnation, the player who may cast it, and the turn the
     /// grant ends with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    graveyard_casts: Vec<(ObjectId, u32, PlayerId, u32)>,
+    pub(crate) graveyard_casts: Vec<(ObjectId, u32, PlayerId, u32)>,
     /// Discards still owed by a resolving ability after its current
     /// discard lands: the ability, the player and the count.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -514,6 +514,8 @@ pub enum StandardTargetV1 {
     /// Modular targets a permanent with both types.
     #[cfg(feature = "popular-202612-fixtures")]
     ArtifactCreatureV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW07V1(crate::popular_w07_v1::TargetV1),
 }
 
 impl StandardTargetV1 {
@@ -808,6 +810,10 @@ impl StandardTargetV1 {
 
 /// The zone a `TargetSpec::StandardV1` target is chosen in.
 pub(crate) fn target_zone(target: StandardTargetV1) -> Zone {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let StandardTargetV1::PopularW07V1(filter) = target {
+        return filter.zone();
+    }
     if target.in_graveyard() {
         Zone::Graveyard
     } else if target.on_stack() {
@@ -1047,6 +1053,10 @@ pub(crate) fn legal_targets(
     #[cfg(feature = "popular-202612-fixtures")]
     if let StandardTargetV1::PopularW06V1(filter) = target {
         return filter.legal(controller, source, text_color_origin, prefix.len(), state);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let StandardTargetV1::PopularW07V1(filter) = target {
+        return filter.legal(controller, source, prefix, state);
     }
     if let Some(targets) =
         crate::eternal_sideboard_s1d_v1::targets::legal_targets(target, controller, prefix, state)
@@ -1421,6 +1431,10 @@ pub(crate) fn target_matches(
     let Some(live) = state.objects.try_get(object) else {
         return false;
     };
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let StandardTargetV1::PopularW07V1(filter) = target {
+        return filter.matches(controller, object, state);
+    }
     if let Some(matches) =
         crate::eternal_sideboard_s1d_v1::targets::target_matches(target, controller, object, state)
     {
@@ -1851,6 +1865,8 @@ pub(crate) fn target_matches(
         StandardTargetV1::C4cV1(_) => false,
         // Answered by `eternal_cube_c4a_v1::targets` above.
         StandardTargetV1::C4aV1(_) => false,
+        #[cfg(feature = "popular-202612-fixtures")]
+        StandardTargetV1::PopularW07V1(_) => false,
         // Answered by `eternal_sideboard_s1o_v1::targets` above.
         StandardTargetV1::S1oV1(_) => false,
         // Answered by `eternal_sideboard_s1q_v1::targets` above.
@@ -3264,6 +3280,10 @@ pub(crate) fn materialize_event(
     event: &CommittedEvent,
     state: &GameState,
 ) -> Option<EffectOp> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(bound) = crate::popular_w07_v1::materialize_event(effect, event, state) {
+        return Some(bound);
+    }
     if *effect == crate::standard_legends_v1::jodah::template() {
         return crate::standard_legends_v1::jodah::materialize(state, event);
     }

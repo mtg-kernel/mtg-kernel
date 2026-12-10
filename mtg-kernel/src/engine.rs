@@ -2261,6 +2261,15 @@ fn mana_action_offered_v1(state: &GameState, player: PlayerId, action: &Action) 
         return false;
     }
     let mut choices = available_mana_ability_choices(player, source, state);
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w07_v1::tablet_choice(state, source, &choices)
+        && matches!(
+            action,
+            Action::ActivateManaAbility(_) | Action::ActivateManaAbilityChoice(_, ManaColor::R)
+        )
+    {
+        return true;
+    }
     let single_choice = choices.len() == 1;
     if let Some(candidates) = two_object_mana_cost_candidates(state, player, source) {
         if let Action::ActivateManaAbilityWithTwoCostTargetsV1(_, choice, [first, second]) = action
@@ -11503,6 +11512,10 @@ fn activation_target_prefix_can_complete(
     targets_chosen: &[Target],
     state: &GameState,
 ) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if !crate::popular_w07_v1::activation_allowed(state, source, ability) {
+        return false;
+    }
     let max = usize::from(target_count(ability.target_spec));
     if targets_chosen.len() > max {
         return false;
@@ -20057,6 +20070,8 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         choice,
         cost_targets,
         checkpoint,
+        #[cfg(feature = "popular-202612-fixtures")]
+        false,
     )
 }
 
@@ -20247,6 +20262,8 @@ fn activate_contaminated_land(
         underlying,
         &[],
         false,
+        #[cfg(feature = "popular-202612-fixtures")]
+        false,
     )?;
     // The underlying activation may have crossed: the pool is not rewritten
     // and no replacement mana follows.
@@ -20281,6 +20298,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
     choice: ManaColor,
     cost_targets: &[ObjectId],
     checkpoint: bool,
+    #[cfg(feature = "popular-202612-fixtures")] tablet_double: bool,
 ) -> Result<(), String> {
     let available_choices = {
         let mut choices = ManaColorSetV1::new();
@@ -20813,6 +20831,12 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         } else {
             program
         };
+        #[cfg(feature = "popular-202612-fixtures")]
+        let program = if tablet_double {
+            crate::popular_w07_v1::tablet_double_mana()
+        } else {
+            program
+        };
         let ctx = ExecCtx::no_targets(source, player);
         effect::execute(&program, &ctx, state);
     }
@@ -20820,6 +20844,13 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
     if stop_crossed_at_v1(state, source) {
         return Ok(());
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    let ability_index = if tablet_double {
+        crate::popular_w07_v1::restrict_red(state, player, source, 2);
+        1
+    } else {
+        ability_index
+    };
     crate::standard_cards_v1::record_floating_mana(state, player, source, choice);
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_vintage_v1::restrict_produced_mana(state, player, source, choice);
@@ -21294,6 +21325,12 @@ fn land_drop_candidates(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
     out.extend(crate::eternal_e5a_v1::permissions::extra_land_candidates(
         state, player,
     ));
+    #[cfg(feature = "popular-202612-fixtures")]
+    for &id in &state.players[player.index()].graveyard {
+        if crate::popular_w07_v1::granted_land(state, player, id) && !out.contains(&id) {
+            out.push(id);
+        }
+    }
     // Icetill Explorer: "You may play lands from your graveyard."
     #[cfg(feature = "eternal-fixtures")]
     for id in crate::eternal_legacy_e7a_v1::extra_land_candidates(state, player) {
@@ -37778,6 +37815,10 @@ pub(crate) fn step_without_linked_aura_v1(
         Action::ActivateManaAbility(id) => {
             let p = state.priority_player;
             let choices = available_mana_ability_choices(p, id, state);
+            #[cfg(feature = "popular-202612-fixtures")]
+            if crate::popular_w07_v1::tablet_choice(state, id, &choices) {
+                return activate_mana_ability_for(state, p, id, ManaColor::R, None);
+            }
             let [choice] = choices.as_slice() else {
                 return Err(format!(
                     "{id} requires an explicit mana choice from {choices:?}"
@@ -37788,6 +37829,12 @@ pub(crate) fn step_without_linked_aura_v1(
         Action::ActivateManaAbilityChoice(id, choice) => {
             let p = state.priority_player;
             let choices = available_mana_ability_choices(p, id, state);
+            #[cfg(feature = "popular-202612-fixtures")]
+            if choice == ManaColor::R && crate::popular_w07_v1::tablet_choice(state, id, &choices) {
+                return crate::step_bound_v1::with_processing_object_v1(state, id, |state| {
+                    activate_mana_ability_unreplaced_for_with_checkpoint(state, p, id, choice, &[], true, true)
+                });
+            }
             if choices.len() < 2 {
                 return Err(format!(
                     "{id} is a single-color source and uses ActivateManaAbility"
@@ -43783,6 +43830,8 @@ fn push_paid_activation_in_scope(
             pending.source,
             pending.ability_index,
         );
+        #[cfg(feature = "popular-202612-fixtures")]
+        crate::popular_w07_v1::activation_paid(state, frozen.source, &frozen.ability);
         // Invasion Submersible's exhaust record (wave S1q).
         crate::eternal_sideboard_s1q_v1::activation_paid(
             state,
@@ -44490,6 +44539,8 @@ pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::Pay
     // restricted.
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_legacy_e5b_v1::restrict_temple_surplus(state, player, plan);
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w07_v1::restrict_tablet_surplus(state, player, plan);
     #[cfg(feature = "standard-magezero-fixtures")]
     if plan.life_paid > 0 {
         event::propose_and_commit(state, ProposedEvent::life_payment(player, plan.life_paid));

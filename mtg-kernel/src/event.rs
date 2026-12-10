@@ -5189,6 +5189,8 @@ fn commit_with_entry_batch_and_source_color(
             crate::eternal_cube_c8a_v1::adjust_zone_change(state, &mut probe);
             crate::eternal_e9b_v1::replace_zone_change(state, &mut probe, false);
             crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, &mut probe);
+            #[cfg(feature = "popular-202612-fixtures")]
+            let _ = crate::popular_w07_v1::redirect_death(state, &mut probe);
             probe.to_zone != Zone::Graveyard
         }
         _ => false,
@@ -7030,6 +7032,12 @@ fn materialize_event_v1(
             // Rest in Peace, Leyline of the Void and Containment Priest.
             #[cfg(feature = "eternal-fixtures")]
             crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, &mut z);
+            #[cfg(feature = "popular-202612-fixtures")]
+            if let Some(source) = crate::popular_w07_v1::redirect_death(state, &mut z) {
+                if !mode.is_scene() {
+                    crate::popular_w07_v1::note_hunt(state, source);
+                }
+            }
             #[cfg(not(feature = "standard-magezero-fixtures"))]
             let _ = &mut z;
             let from = state.objects.get(z.object).zone;
@@ -7768,6 +7776,16 @@ fn preflight_wide_batch_v59(state: &mut GameState, events: &[ProposedEvent]) -> 
     true
 }
 
+#[cfg(feature = "eternal-fixtures")]
+#[derive(Clone, Copy)]
+struct GraveyardReplacementV1 {
+    object: ObjectId,
+    to_zone: Zone,
+    voided: bool,
+    #[cfg(feature = "popular-202612-fixtures")]
+    hunt: Option<crate::state::AbilitySourceContractV4>,
+}
+
 /// Where the name-keyed graveyard replacements that `materialize_event_v1`
 /// applies to a single zone change (unearth, Yawgmoth's Will and Suplex,
 /// Lunarch Veteran, Dauthi Voidwalker, Rest in Peace and Leyline of the
@@ -7778,7 +7796,7 @@ fn preflight_wide_batch_v59(state: &mut GameState, events: &[ProposedEvent]) -> 
 fn batch_graveyard_replacement_v1(
     state: &GameState,
     event: &ProposedEvent,
-) -> Option<(ObjectId, Zone, bool)> {
+) -> Option<GraveyardReplacementV1> {
     let ProposedEvent::ZoneChange(change) = event else {
         return None;
     };
@@ -7817,7 +7835,15 @@ fn batch_graveyard_replacement_v1(
         z.to_zone = Zone::Exile;
     }
     crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, &mut z);
-    (z.to_zone != Zone::Graveyard).then_some((z.object, z.to_zone, voided))
+    #[cfg(feature = "popular-202612-fixtures")]
+    let hunt = crate::popular_w07_v1::redirect_death(state, &mut z);
+    (z.to_zone != Zone::Graveyard).then_some(GraveyardReplacementV1 {
+        object: z.object,
+        to_zone: z.to_zone,
+        voided,
+        #[cfg(feature = "popular-202612-fixtures")]
+        hunt,
+    })
 }
 
 /// Applies one member's replacement found by
@@ -7830,9 +7856,16 @@ fn batch_graveyard_replacement_v1(
 fn apply_batch_graveyard_replacement_v1(
     state: &mut GameState,
     event: &mut ProposedEvent,
-    replacement: Option<(ObjectId, Zone, bool)>,
+    replacement: Option<GraveyardReplacementV1>,
 ) {
-    let Some((object, to_zone, voided)) = replacement else {
+    let Some(GraveyardReplacementV1 {
+        object,
+        to_zone,
+        voided,
+        #[cfg(feature = "popular-202612-fixtures")]
+        hunt,
+    }) = replacement
+    else {
         return;
     };
     let ProposedEvent::ZoneChange(change) = event else {
@@ -7842,6 +7875,10 @@ fn apply_batch_graveyard_replacement_v1(
         return;
     }
     change.to_zone = to_zone;
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(source) = hunt {
+        crate::popular_w07_v1::note_hunt(state, source);
+    }
     if voided {
         crate::eternal_e9b_v1::record_void(state, object);
     }

@@ -9,7 +9,6 @@ use crate::standard_cards_v1::{StandardOpV1, StandardTriggerV1};
 use crate::state::{GameState, ObjectLinkV4, Zone};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,32 +124,6 @@ pub(crate) fn restrict_produced_mana(
 
 fn instant_or_sorcery(types: &[CardType]) -> bool {
     types.contains(&CardType::Instant) || types.contains(&CardType::Sorcery)
-}
-
-/// Admit these units only in a quote for an eligible spell face. Keep the
-/// restricted-pool indices unchanged, including in the convoke planner.
-pub(crate) fn spell_payment_state<'a>(
-    state: &'a GameState,
-    player: PlayerId,
-    types: &[CardType],
-) -> Cow<'a, GameState> {
-    let restriction = ManaSpendRestrictionDef::InstantOrSorcerySpellV1;
-    if !instant_or_sorcery(types)
-        || !state.players[player.index()]
-            .restricted_mana_pool
-            .0
-            .iter()
-            .any(|unit| unit.restriction == restriction)
-    {
-        return Cow::Borrowed(state);
-    }
-    let mut projected = state.clone();
-    for unit in &mut projected.players[player.index()].restricted_mana_pool.0 {
-        if unit.restriction == restriction {
-            unit.restriction = ManaSpendRestrictionDef::Unrestricted;
-        }
-    }
-    Cow::Owned(projected)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
