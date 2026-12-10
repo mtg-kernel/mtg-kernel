@@ -11713,6 +11713,14 @@ fn codegen(cards: &[CardJson]) -> String {
         canon.push_str(&mode2_for(&c.name));
         canon.push('|');
         canon.push_str(&mode3_for(&c.name));
+        #[cfg(feature = "popular-202612-fixtures")]
+        {
+            let modes = build_popular_w06_v1::additional_modes_for(&c.name);
+            if modes != "&[]" {
+                canon.push_str("|additional_modes=");
+                canon.push_str(modes);
+            }
+        }
         canon.push('|');
         canon.push_str("minimum_blockers=");
         canon.push_str(&minimum_blockers_for(&c.name).to_string());
