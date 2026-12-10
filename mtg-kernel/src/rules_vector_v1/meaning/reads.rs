@@ -231,6 +231,8 @@ pub(crate) fn effect_cond(cond: &EffectCond, env: &Env, out: &mut Collector) {
         EffectCond::OpponentLostLifeThisTurn | EffectCond::ControllersTurnV1 => {
             out.atoms.push(Atom::Opaque);
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EffectCond::ControllerGainedLifeAtLeastV1(_) => out.atoms.push(Atom::Opaque),
         EffectCond::ControllerAttackedThisTurn => {
             out.read(
                 RelF::You,

@@ -1403,6 +1403,9 @@ pub enum EffectCond {
     /// trigger at the beginning of each upkeep is its controller on their
     /// own turn and the opponent otherwise (Dystopia).
     ControllersTurnV1,
+    /// Total life gained this turn by the resolving ability's controller.
+    #[cfg(feature = "popular-202612-fixtures")]
+    ControllerGainedLifeAtLeastV1(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -27541,6 +27544,10 @@ fn eval_cond(cond: &EffectCond, ctx: &ExecCtx, state: &GameState) -> bool {
             .is_empty(),
         EffectCond::CreatureDiedThisTurn => state.creature_died_this_turn_v1(),
         EffectCond::ControllersTurnV1 => state.active_player == ctx.controller,
+        #[cfg(feature = "popular-202612-fixtures")]
+        EffectCond::ControllerGainedLifeAtLeastV1(minimum) => {
+            crate::standard_cards_v1::life_gained_this_turn(state, ctx.controller) >= *minimum
+        }
         EffectCond::OpponentLostLifeThisTurn => {
             crate::life_loss_turn_v1::opponent_lost_life(state, ctx.controller).unwrap_or(false)
         }
