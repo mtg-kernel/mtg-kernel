@@ -165,12 +165,19 @@ fn closed_list_v2_ignores_hidden_definitions_reveal_copy_and_future_rng() {
     let plains = card_id_by_name("Plains").unwrap();
     let swamp = card_id_by_name("Swamp").unwrap();
     let island = card_id_by_name("Island").unwrap();
-    let axe = card_id_by_name("Leyline Axe").unwrap();
+    // Standard and Eternal replace the FDN extension. Keep four copies of
+    // a castable Equipment among the lands in the actor's hidden library.
+    let equipment = card_id_by_name(if cfg!(feature = "standard-magezero-fixtures") {
+        "Basilisk Collar"
+    } else {
+        "Leyline Axe"
+    })
+    .unwrap();
 
     for starting in [PlayerId::P0, PlayerId::P1] {
         let mut decks = [vec![plains; 40], vec![plains; 40]];
         decks[starting.index()][..18].fill(forest);
-        decks[starting.index()][18..22].fill(axe);
+        decks[starting.index()][18..22].fill(equipment);
         let session = rules_only_closed_list_game(decks, starting);
         let FastActorResponseV1::Decision(decision) = session.current_response() else {
             panic!("expected a London decision");
