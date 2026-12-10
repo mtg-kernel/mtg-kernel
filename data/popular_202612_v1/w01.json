@@ -118,7 +118,7 @@
    "decks": [
     "popular-g14"
    ],
-   "sideboard_only": false,
+   "sideboard_only": true,
    "complexity": "simple",
    "mechanics": [
     "vigilance",
@@ -247,7 +247,7 @@
    "decks": [
     "popular-g21"
    ],
-   "sideboard_only": false,
+   "sideboard_only": true,
    "complexity": "moderate",
    "mechanics": [
     "destroy_land",
