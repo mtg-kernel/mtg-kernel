@@ -1,6 +1,6 @@
 //! December field spells and lands, lane 02.
-use crate::card_def::{Supertype, TargetSpec, CARD_DEFS};
-use crate::effect::{EffectOp, ExecCtx};
+use crate::card_def::{DynamicValueDef, Keywords, Supertype, TargetSpec, CARD_DEFS};
+use crate::effect::{EffectOp, ExecCtx, ObjectRef, TargetRef};
 use crate::eternal_cards_v1::EternalOpV1;
 use crate::eternal_premodern_p1a_v1::legal_object_target;
 use crate::event::{self, ProposedEvent};
@@ -24,6 +24,7 @@ impl StateV1 {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OpV1 {
+    DeliriumDoubleStrike,
     ReturnNonlegendaryWithCounter,
 }
 impl OpV1 {
@@ -75,6 +76,18 @@ pub(crate) fn apply_entry_counters(
 }
 pub(crate) fn execute(op: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
     match op {
+        OpV1::DeliriumDoubleStrike => {
+            if crate::eternal_cards_v1::controller_has_delirium(ctx.controller, state) {
+                crate::effect::execute(
+                    &EffectOp::GrantKeywordTargetUntilEndOfTurn {
+                        object: ObjectRef::Target(0),
+                        keyword: Keywords::DOUBLE_STRIKE,
+                    },
+                    ctx,
+                    state,
+                );
+            }
+        }
         OpV1::ReturnNonlegendaryWithCounter => {
             let Some(card) =
                 legal_object_target(ctx, state, 0, TargetSpec::CreatureCardInOwnGraveyard)
@@ -102,4 +115,23 @@ pub(crate) fn execute(op: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
 
 pub fn persist() -> EffectOp {
     program(OpV1::ReturnNonlegendaryWithCounter)
+}
+
+pub fn delirium_double_strike() -> EffectOp {
+    program(OpV1::DeliriumDoubleStrike)
+}
+
+pub fn violent_urge() -> EffectOp {
+    EffectOp::Sequence(vec![
+        EffectOp::PumpTargetUntilEndOfTurnDynamic {
+            target: TargetRef::Target(0),
+            power: DynamicValueDef::Fixed(1),
+            toughness: DynamicValueDef::Fixed(0),
+        },
+        EffectOp::GrantKeywordTargetUntilEndOfTurn {
+            object: ObjectRef::Target(0),
+            keyword: Keywords::FIRST_STRIKE,
+        },
+        delirium_double_strike(),
+    ])
 }

@@ -144,3 +144,55 @@ fn persist_own_nonlegendary_enters_with_counter() {
     assert_eq!(power_toughness(&st, bear), (1, 1));
     assert_eq!(life(&st, P0), 20);
 }
+
+#[test]
+fn fiery_islet_pays_life_for_each_color_or_sacrifices_to_draw() {
+    for color in [ManaColor::U, ManaColor::R] {
+        let mut st = plains();
+        let land = put(&mut st, P0, "Fiery Islet", Zone::Battlefield);
+        act(&mut st, Action::ActivateManaAbilityChoice(land, color));
+        assert_eq!(st.players[0].mana_pool[color.pool_index()], 1);
+        assert_eq!(life(&st, P0), 19);
+        assert!(st.objects.get(land).tapped);
+    }
+    let mut st = plains();
+    let land = put(&mut st, P0, "Fiery Islet", Zone::Battlefield);
+    pool(&mut st, P0, &[], 1);
+    act(&mut st, Action::ActivateAbility(land, 0));
+    assert_eq!(zone(&st, land), Zone::Graveyard);
+    settled(&mut st);
+    assert_eq!(st.players[0].hand.len(), 1);
+    assert_eq!(life(&st, P0), 20);
+}
+fn delirium_graveyard(st: &mut GameState, four: bool) {
+    for name in ["Wild Mongrel", "Plains", "Sol Ring"] {
+        put(st, P0, name, Zone::Graveyard);
+    }
+    if four {
+        put(st, P0, "Persist", Zone::Graveyard);
+    }
+}
+#[test]
+fn violent_urge_delirium_adds_double_strike_to_first_strike() {
+    use mtg_kernel::card_def::Keywords;
+    for four in [false, true] {
+        let mut st = plains();
+        delirium_graveyard(&mut st, four);
+        let bear = put(&mut st, P1, "Wild Mongrel", Zone::Battlefield);
+        let spell = put(&mut st, P0, "Violent Urge", Zone::Hand);
+        pool(&mut st, P0, &[ManaColor::R], 0);
+        act(&mut st, Action::CastSpell(spell));
+        act(&mut st, Action::ChooseTarget(Target::Object(bear)));
+        settled(&mut st);
+        assert_eq!(power_toughness(&st, bear), (3, 2));
+        assert!(engine::has_effective_keyword(
+            &st,
+            bear,
+            Keywords::FIRST_STRIKE
+        ));
+        assert_eq!(
+            engine::has_effective_keyword(&st, bear, Keywords::DOUBLE_STRIKE),
+            four
+        );
+    }
+}
