@@ -419,6 +419,10 @@ fn mana_ability_condition_facts(
             Some(ObjF::Typed(CardTypeF::Land)),
             AggF::Any,
         ),
+        #[cfg(feature = "popular-202612-fixtures")]
+        crate::card_def::ManaAbilityConditionDef::SourceEnteredThisTurnOrControlsBasicLandV1 => {
+            out.atoms.push(Atom::Opaque)
+        }
         crate::card_def::ManaAbilityConditionDef::SourceEnteredThisTurn => out.read(
             RelF::You,
             Some(ZoneF::Battlefield),

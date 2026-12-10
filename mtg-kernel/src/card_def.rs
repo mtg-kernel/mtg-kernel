@@ -2983,6 +2983,8 @@ pub enum ManaAbilityConditionDef {
     /// Fanatic of Rhonas's ferocious ability: "Activate only if you control a
     /// creature with power N or greater." Appended for Vintage Cube wave C5a.
     ControllerControlsCreatureWithPowerAtLeastV1(u8),
+    #[cfg(feature = "popular-202612-fixtures")]
+    SourceEnteredThisTurnOrControlsBasicLandV1,
 }
 
 /// What a restricted mana ability's mana may pay for.
