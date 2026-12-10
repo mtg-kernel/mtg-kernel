@@ -1,5 +1,5 @@
 //! December field spells and lands, lane 02.
-use crate::card_def::{DynamicValueDef, Keywords, Supertype, TargetSpec, CARD_DEFS};
+use crate::card_def::{CardType, DynamicValueDef, Keywords, Supertype, TargetSpec, CARD_DEFS};
 use crate::effect::{EffectOp, ExecCtx, ObjectRef, TargetRef};
 use crate::eternal_cards_v1::EternalOpV1;
 use crate::eternal_premodern_p1a_v1::legal_object_target;
@@ -24,6 +24,7 @@ impl StateV1 {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OpV1 {
+    DestroySmallNonlands,
     DeliriumDoubleStrike,
     ReturnNonlegendaryWithCounter,
 }
@@ -76,6 +77,18 @@ pub(crate) fn apply_entry_counters(
 }
 pub(crate) fn execute(op: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
     match op {
+        OpV1::DestroySmallNonlands => {
+            let small = state
+                .players
+                .iter()
+                .flat_map(|p| p.battlefield.iter().copied())
+                .filter(|&id| {
+                    !crate::engine::object_has_type(state, id, CardType::Land)
+                        && crate::engine::object_mana_value(state, id) <= 1
+                })
+                .collect();
+            crate::eternal_premodern_p1a_v1::destroy_batch(state, small);
+        }
         OpV1::DeliriumDoubleStrike => {
             if crate::eternal_cards_v1::controller_has_delirium(ctx.controller, state) {
                 crate::effect::execute(
@@ -134,4 +147,8 @@ pub fn violent_urge() -> EffectOp {
         },
         delirium_double_strike(),
     ])
+}
+
+pub fn pest_control() -> EffectOp {
+    program(OpV1::DestroySmallNonlands)
 }

@@ -86,6 +86,35 @@
     "delirium",
     "double_strike"
    ]
+  },
+  {
+   "name": "Pest Control",
+   "engine_capability": "full",
+   "mana_cost": "{W}{B}",
+   "mana_value": 2,
+   "colors": [
+    "B",
+    "W"
+   ],
+   "types": [
+    "Sorcery"
+   ],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g04"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "destroy_all",
+    "cycling",
+    "draw_card"
+   ]
   }
  ]
 }

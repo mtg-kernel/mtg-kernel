@@ -196,3 +196,34 @@ fn violent_urge_delirium_adds_double_strike_to_first_strike() {
         );
     }
 }
+
+#[test]
+fn pest_control_destroys_both_sides_nonlands_through_one_or_cycles() {
+    let mut st = plains();
+    let victims = [
+        put(&mut st, P0, "Sol Ring", Zone::Battlefield),
+        put(&mut st, P1, "Jackal Pup", Zone::Battlefield),
+        put(&mut st, P1, "Seal of Fire", Zone::Battlefield),
+    ];
+    let land = put(&mut st, P1, "Island", Zone::Battlefield);
+    let large = put(&mut st, P0, "Wild Mongrel", Zone::Battlefield);
+    let spell = put(&mut st, P0, "Pest Control", Zone::Hand);
+    pool(&mut st, P0, &[ManaColor::W, ManaColor::B], 0);
+    act(&mut st, Action::CastSpell(spell));
+    settled(&mut st);
+    for id in victims {
+        assert_eq!(zone(&st, id), Zone::Graveyard);
+    }
+    for id in [land, large] {
+        assert_eq!(zone(&st, id), Zone::Battlefield);
+    }
+    let mut st = plains();
+    let survivor = put(&mut st, P1, "Jackal Pup", Zone::Battlefield);
+    let card = put(&mut st, P0, "Pest Control", Zone::Hand);
+    pool(&mut st, P0, &[], 2);
+    act(&mut st, Action::ActivateAbility(card, 0));
+    settled(&mut st);
+    assert_eq!(zone(&st, card), Zone::Graveyard);
+    assert_eq!(zone(&st, survivor), Zone::Battlefield);
+    assert_eq!(st.players[0].hand.len(), 1);
+}
