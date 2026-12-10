@@ -71,6 +71,23 @@ class PopularCoverage(unittest.TestCase):
             "distinct_main_matched": 1, "distinct_complete_matched": 1,
         })
 
+    def test_fixture_needs_exact_source_counts_and_no_ambiguous_companion(self):
+        deck = {"label": "sample", "format": "modern", "targets": ["Persist"],
+                "main": {"Swamp": 56, "Persist": 4}, "sideboard": {"Island": 15}}
+        source = entry(deck["main"], deck["sideboard"])
+
+        def check():
+            return coverage.check_fixtures([deck], [source], {"yorion"},
+                                           {"island", "swamp"}, {"persist"})
+
+        self.assertEqual(check(), 1)
+        deck["main"] = {"Swamp": 57, "Persist": 3}
+        with self.assertRaisesRegex(ValueError, "distinct sample list"):
+            check()
+        deck["sideboard"] = {"Yorion": 1, "Island": 14}
+        with self.assertRaisesRegex(ValueError, "unconfirmed companion"):
+            check()
+
     def test_only_indexed_non_token_full_names_change_actual_counts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -85,6 +102,7 @@ class PopularCoverage(unittest.TestCase):
             for path in coverage.REGISTRIES:
                 write(root / path, {"version": 2, "cards": [card("Swamp")]})
             write(root / coverage.COMPANIONS, {"companions": []})
+            write(root / coverage.FIXTURES, [])
             deck = {"main": {"Swamp": 56, "Persist": 4}, "sideboard": {"Pest Control": 1}}
             events = [{"format": "modern", "url": "sample", "decks": [deck]}]
             write(root / "mtgo-challenge-decks-20261201-09.json", {"events": events})

@@ -23,6 +23,7 @@ REGISTRIES = (
 )
 INDEX = "data/popular_202612_v1/index.json"
 COMPANIONS = "data/eternal_v1/meta_snapshot_mtggoldfish_20261026.json"
+FIXTURES = "mtg-kernel/tests/eternal/popular_decks_v1.json"
 MATCHES = ("main", "complete", "distinct_main_matched", "distinct_complete_matched")
 
 
@@ -134,6 +135,26 @@ def delta(before, after):
             for fmt, row in after.items()}
 
 
+def check_fixtures(fixtures, entries, possible, base, targets):
+    """Check exact quantities against the private input, without emitting source rows."""
+    sample = set(entries)
+    checked = set()
+    for fixture in fixtures:
+        label = fixture["label"]
+        row = Entry.from_deck(fixture["format"], fixture, possible)
+        if row.companions:
+            raise ValueError(f"{label} has an unconfirmed companion")
+        if row not in sample or row in checked:
+            raise ValueError(f"{label} is not a distinct sample list")
+        if sum(dict(row.main).values()) != 60 or sum(dict(row.side).values()) != 15:
+            raise ValueError(f"{label} is not a 60 + 15 fixture")
+        needs = row.registered - base
+        if not needs <= targets or needs != set(map(key, fixture["targets"])):
+            raise ValueError(f"{label} has incorrect target names")
+        checked.add(row)
+    return len(checked)
+
+
 def report(inputs, root=ROOT, before_root=None, project=None):
     plan = read(inputs / "mtg-kernel-card-priorities-2026-12-10.json")
     events = read(inputs / "mtgo-challenge-decks-20261201-09.json")["events"]
@@ -152,10 +173,11 @@ def report(inputs, root=ROOT, before_root=None, project=None):
         old = set().union(*(full_names(before_root / path) for path in REGISTRIES))
         old.update(extension(before_root / INDEX))
 
-    def measure(mapping, checks):
-        entries = [Entry.from_deck(event["format"], deck, possible, mapping)
-                   for event in events for deck in event["decks"]]
+    def sample(mapping):
+        return [Entry.from_deck(event["format"], deck, possible, mapping)
+                for event in events for deck in event["decks"]]
 
+    def measure(entries, mapping, checks):
         def resolve(names):
             return {mapping.get(n, n) for n in names}
 
@@ -165,12 +187,16 @@ def report(inputs, root=ROOT, before_root=None, project=None):
     raw_checks = [plan["baseline"]] + [w["coverage"] for w in plan["waves"]]
     by_target = {r["targets"]: r["coverage"] for r in omenpaths["coverage_by_oracle_alias"]}
     alias_checks = [by_target[0]] + [by_target[w["cumulative"]] for w in plan["waves"]]
+    raw = sample({})
+    targets = {key(card["name"]) for wave in plan["waves"]
+               for group in wave["groups"] for card in group["cards"]}
     return {
         "scope": "Non-token Full name matches only. Main includes possible companions "
                  "without asserting designation. Complete includes the entire sideboard.",
         "baseline_commit": BASE,
-        "raw": measure({}, raw_checks),
-        "alias_resolved": measure(aliases, alias_checks),
+        "fixtures_checked": check_fixtures(read(root / FIXTURES), raw, possible, base, targets),
+        "raw": measure(raw, {}, raw_checks),
+        "alias_resolved": measure(sample(aliases), aliases, alias_checks),
     }
 
 
