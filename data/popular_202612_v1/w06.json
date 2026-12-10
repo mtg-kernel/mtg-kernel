@@ -54,6 +54,37 @@
     "damage",
     "life_gain"
    ]
+  },
+  {
+   "name": "Inevitable Defeat",
+   "engine_capability": "full",
+   "mana_cost": "{1}{R}{W}{B}",
+   "mana_value": 4,
+   "colors": [
+    "B",
+    "R",
+    "W"
+   ],
+   "types": [
+    "Instant"
+   ],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g10"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "cant_be_countered",
+    "exile",
+    "life_loss",
+    "life_gain"
+   ]
   }
  ]
 }

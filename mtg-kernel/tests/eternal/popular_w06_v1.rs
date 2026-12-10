@@ -206,3 +206,29 @@ fn lightning_helix_gain_is_independent_of_damage_and_requires_legal_target() {
         assert_eq!(life(&s, P1), if fizzle { 20 } else { 18 });
     }
 }
+
+#[test]
+fn inevitable_defeat_cannot_be_countered_and_drains_the_previous_controller() {
+    for controller in [P0, P1] {
+        let mut s = plains();
+        let victim = put(&mut s, controller, "Llanowar Elves", Zone::Battlefield);
+        s.objects.get_mut(victim).owner = controller.opponent();
+        put(&mut s, P1, "Island", Zone::Battlefield);
+        let spell = put(&mut s, P0, "Inevitable Defeat", Zone::Hand);
+        let counter = put(&mut s, P0, "Counterspell", Zone::Hand);
+        pool(&mut s, P0, &[R, W, B], 1);
+        act(&mut s, Action::CastSpell(spell));
+        assert!(
+            matches!(next(&mut s),Decision::ChooseTargets{legal_targets,..} if legal_targets == [Target::Object(victim)])
+        );
+        act(&mut s, Action::ChooseTarget(Target::Object(victim)));
+        pool(&mut s, P0, &[U, U], 0);
+        cast(&mut s, counter, &[Target::Object(spell)]);
+        settled(&mut s);
+        assert_eq!(zone(&s, victim), Zone::Exile);
+        assert_eq!(
+            (life(&s, P0), life(&s, P1)),
+            if controller == P0 { (20, 20) } else { (23, 17) }
+        );
+    }
+}
