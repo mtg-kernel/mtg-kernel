@@ -118,6 +118,11 @@ pub enum GeneralAnswerV36 {
         choice: Box<crate::copy_entry_v1::Requirement>,
         index: u16,
     },
+    #[cfg(feature = "popular-202612-fixtures")]
+    ExileOrderV1 {
+        choice: Box<crate::event::popular_exile_v1::ChoiceV1>,
+        index: u16,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GeneralChoiceV36 {
@@ -164,6 +169,37 @@ pub enum GeneralChoiceV36 {
         choice: Box<crate::copy_entry_v1::Requirement>,
         original_sha256: String,
     },
+    #[cfg(feature = "popular-202612-fixtures")]
+    ExileOrderV1 {
+        choice: Box<crate::event::popular_exile_v1::ChoiceV1>,
+        original_sha256: Option<String>,
+    },
+}
+
+impl GeneralChoiceV36 {
+    // These decisions borrow the operation checkpoint directly, before
+    // any entry journal is required. The digest binds the complete origin.
+    fn replay_origin(&self) -> Option<&str> {
+        match self {
+            Self::ReanimateMetamorphV1 {
+                original_sha256, ..
+            }
+            | Self::CopyEntryOptionV1 {
+                original_sha256, ..
+            }
+            | Self::VialMetamorphV1 {
+                original_sha256, ..
+            }
+            | Self::ShowAndTellV1 {
+                original_sha256, ..
+            } => Some(original_sha256),
+            #[cfg(feature = "popular-202612-fixtures")]
+            Self::ExileOrderV1 {
+                original_sha256, ..
+            } => original_sha256.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// Hallow borrows the existing operation replay without opting into any
@@ -1266,6 +1302,7 @@ fn potential_operation(state: &GameState) -> bool {
     #[cfg(feature = "popular-202612-fixtures")]
     if crate::popular_w08_v1::starcage_links(state)
         || crate::copy_entry_v1::creature_observer_waiting(state)
+        || crate::event::popular_exile_v1::may_need_choice(state)
     {
         return true;
     }
@@ -2142,15 +2179,7 @@ fn replay_general_input_v1(
                     operation_history_index,
                     used_banner: runner.used_banner,
                 }));
-        } else if runner.mage_start.is_some()
-            || matches!(
-                choice,
-                GeneralChoiceV36::ReanimateMetamorphV1 { .. }
-                    | GeneralChoiceV36::CopyEntryOptionV1 { .. }
-                    | GeneralChoiceV36::VialMetamorphV1 { .. }
-                    | GeneralChoiceV36::ShowAndTellV1 { .. }
-            )
-        {
+        } else if runner.mage_start.is_some() || choice.replay_origin().is_some() {
             let confirmed_show_answers_sha256 = (!answers.is_empty()
                 && matches!(&choice, GeneralChoiceV36::ShowAndTellV1 { choice, .. } if choice.physical.is_none()))
                 .then(|| {
@@ -2708,19 +2737,7 @@ fn validate_entry_checkpoint(
         .linked_aura_operation_v1
         .pending_meddling_mage_v1
     {
-        let names_v2 = if let GeneralChoiceV36::ReanimateMetamorphV1 {
-            original_sha256, ..
-        }
-        | GeneralChoiceV36::CopyEntryOptionV1 {
-            original_sha256, ..
-        }
-        | GeneralChoiceV36::VialMetamorphV1 {
-            original_sha256, ..
-        }
-        | GeneralChoiceV36::ShowAndTellV1 {
-            original_sha256, ..
-        } = &pending.choice
-        {
+        let names_v2 = if let Some(original_sha256) = pending.choice.replay_origin() {
             if pending.operation_history_index.is_some()
                 || !origin_digest_matches(original_sha256, &pending.original)
             {
@@ -2951,6 +2968,8 @@ fn general_choice_source(choice: &GeneralChoiceV36) -> Option<crate::ids::Object
         }
         GeneralChoiceV36::HallowV1 { choice } => Some(hallow_decision_source(choice)),
         GeneralChoiceV36::CopyEntryOptionV1 { choice, .. } => Some(choice.physical.source),
+        #[cfg(feature = "popular-202612-fixtures")]
+        GeneralChoiceV36::ExileOrderV1 { choice, .. } => Some(choice.victim.source),
     }
 }
 
@@ -3038,6 +3057,10 @@ fn decision(state: &GameState) -> Result<Decision, String> {
         .as_ref()
     {
         return Ok(match &pending.choice {
+            #[cfg(feature = "popular-202612-fixtures")]
+            GeneralChoiceV36::ExileOrderV1 { .. } => {
+                return Err("exile order cannot use a Banner checkpoint".into())
+            }
             GeneralChoiceV36::TokenEquipmentV48 { .. }
             | GeneralChoiceV36::FakeAuraV50 { .. }
             | GeneralChoiceV36::KinshipV1 { .. }
@@ -3135,6 +3158,10 @@ fn hallow_choice_offers(choice: &HallowChoiceV1, action: &Action) -> bool {
 
 fn general_choice_offers(choice: &GeneralChoiceV36, action: &Action) -> bool {
     match (choice, action) {
+        #[cfg(feature = "popular-202612-fixtures")]
+        (GeneralChoiceV36::ExileOrderV1 { choice, .. }, Action::ChooseEffectOption(index)) => {
+            choice.outcomes.get(usize::from(*index)).is_some()
+        }
         (GeneralChoiceV36::CopyEntryOptionV1 { choice, .. }, Action::ChooseEffectOption(index)) => {
             choice.options.get(usize::from(*index)).is_some()
         }
@@ -4706,6 +4733,86 @@ fn prepare_copy_requirement(
     Ok(copy.entry_answer.is_some())
 }
 
+/// Public replacements have no hidden targets. Keep the outcome descriptions
+/// adjacent to the driver's option indices, including the trigger source.
+#[cfg(feature = "popular-202612-fixtures")]
+pub fn pending_exile_order(state: &GameState) -> Option<&crate::event::popular_exile_v1::ChoiceV1> {
+    let owner = &state.engine.linked_aura_operation_v1;
+    let choice = owner
+        .pending_meddling_mage_v1
+        .as_ref()
+        .map(|p| &p.choice)
+        .or_else(|| owner.pending_kinship_v1.as_ref().map(|p| &p.choice))
+        .or_else(|| {
+            owner
+                .pending_token_attachment_v48
+                .as_ref()
+                .map(|p| &p.choice)
+        })?;
+    let GeneralChoiceV36::ExileOrderV1 { choice, .. } = choice else {
+        return None;
+    };
+    Some(choice)
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) fn choose_exile(
+    state: &mut GameState,
+    choice: crate::event::popular_exile_v1::ChoiceV1,
+) -> Result<Option<crate::event::popular_exile_v1::OutcomeV1>, String> {
+    let runner = state
+        .engine
+        .linked_aura_operation_v1
+        .runtime
+        .as_ref()
+        .ok_or("exile order lacks an enclosing operation")?;
+    if runner.checkpoint.is_some() {
+        return Ok(None);
+    }
+    if let Some(answer) = runner.answers.get(runner.cursor) {
+        let GeneralAnswerV36::ExileOrderV1 {
+            choice: expected,
+            index,
+        } = answer
+        else {
+            return Err("replayed exile answer changed kind".into());
+        };
+        if **expected != choice {
+            return Err("replayed exile choice changed victim or outcomes".into());
+        }
+        let selected = *choice
+            .outcomes
+            .get(usize::from(*index))
+            .ok_or("invalid exile replacement")?;
+        state
+            .engine
+            .linked_aura_operation_v1
+            .runtime
+            .as_mut()
+            .unwrap()
+            .cursor += 1;
+        return Ok(Some(selected));
+    }
+    let snapshot = mage_checkpoint_world(state, runner)?;
+    let choice = GeneralChoiceV36::ExileOrderV1 {
+        choice: Box::new(choice),
+        // If a name journal is already open, the enclosing operation
+        // authenticates against that same journal through all later answers.
+        original_sha256: runner
+            .mage_start
+            .is_none()
+            .then(|| runner.original_sha256.clone()),
+    };
+    state
+        .engine
+        .linked_aura_operation_v1
+        .runtime
+        .as_mut()
+        .unwrap()
+        .checkpoint = Some((Box::new(snapshot), choice));
+    Ok(None)
+}
+
 pub(crate) fn request_copy_option(
     state: &mut GameState,
     choice: crate::copy_entry_v1::Requirement,
@@ -5466,6 +5573,13 @@ pub(crate) fn commit_entry_color(
 
 fn equipment_decision_v48(choice: &GeneralChoiceV36) -> Result<Decision, String> {
     match choice {
+        #[cfg(feature = "popular-202612-fixtures")]
+        GeneralChoiceV36::ExileOrderV1 { choice, .. } => Ok(Decision::ChooseEffectOption {
+            player: choice.victim.controller,
+            source: choice.victim.source,
+            option_count: u16::try_from(choice.outcomes.len())
+                .map_err(|_| "too many exile replacements")?,
+        }),
         GeneralChoiceV36::CopyEntryOptionV1 { choice, .. } => Ok(Decision::ChooseEffectOption {
             player: choice.player,
             source: choice.physical.source,
@@ -5557,6 +5671,15 @@ fn answer_equipment_checkpoint_v48(
     action: Action,
 ) -> Result<GeneralAnswerV36, String> {
     match (choice, action) {
+        #[cfg(feature = "popular-202612-fixtures")]
+        (GeneralChoiceV36::ExileOrderV1 { choice, .. }, Action::ChooseEffectOption(index))
+            if choice.outcomes.get(usize::from(index)).is_some() =>
+        {
+            Ok(GeneralAnswerV36::ExileOrderV1 {
+                choice: choice.clone(),
+                index,
+            })
+        }
         (GeneralChoiceV36::CopyEntryOptionV1 { choice, .. }, Action::ChooseEffectOption(index))
             if choice.options.get(usize::from(index)).is_some() =>
         {

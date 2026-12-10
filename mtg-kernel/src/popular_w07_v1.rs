@@ -16,7 +16,7 @@ use crate::state::{GameState, StackItemKind, Target, Zone};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
-const HEAD: &str = "Head of the Hunt";
+pub(crate) const HEAD: &str = "Head of the Hunt";
 const BEZA: &str = "Beza, the Bounding Spring";
 const TABLET: &str = "Tablet of Discovery";
 const THOR: &str = "Thor, God of Thunder";

@@ -742,6 +742,144 @@ fn head_of_the_hunt_has_flash_and_the_wolf_is_a_counterable_trigger() {
     assert_eq!(s.players[0].battlefield, vec![head]);
 }
 
+fn exile_answer(state: &mut GameState, player: PlayerId, victim: ObjectId, index: u16) {
+    let decision = settle(state).expect("competing exile replacements");
+    assert!(
+        matches!(decision, Decision::ChooseEffectOption {
+        player: chooser, source, option_count: 2,
+    } if chooser == player && source == victim),
+        "{decision:?}"
+    );
+    let menu = mtg_kernel::linked_aura_operation_v1::pending_exile_order(state).unwrap();
+    assert_eq!(
+        (menu.victim.controller, menu.victim.source),
+        (player, victim)
+    );
+    assert_eq!(zone(state, victim), Zone::Battlefield);
+    assert!(engine::step(&mut state.clone(), Action::ChooseEffectOption(2)).is_err());
+    act(state, Action::ChooseEffectOption(index));
+}
+
+fn count_permanents(state: &GameState, player: PlayerId, name: &str) -> usize {
+    state.players[player.index()]
+        .battlefield
+        .iter()
+        .filter(|&&object| state.objects.get(object).card_def == id(name))
+        .count()
+}
+
+#[test]
+fn head_of_the_hunt_and_vren_choose_per_creature_before_the_batch_moves() {
+    use mtg_kernel::event::{self, ProposedEvent};
+    let mut s = plains();
+    let head = put(&mut s, P0, "Head of the Hunt", Zone::Battlefield);
+    put(&mut s, P0, "Vren, the Relentless", Zone::Battlefield);
+    let stolen = put(&mut s, P1, "Llanowar Elves", Zone::Battlefield);
+    s.objects.get_mut(stolen).owner = P0;
+    let other = put(&mut s, P1, "Thraben Inspector", Zone::Battlefield);
+    event::propose_and_commit_batch(
+        &mut s,
+        [stolen, other]
+            .into_iter()
+            .map(|object| ProposedEvent::zone_change(object, Zone::Graveyard))
+            .collect(),
+    );
+    let mut replay = s.clone();
+    for game in [&mut s, &mut replay] {
+        let choice = mtg_kernel::linked_aura_operation_v1::pending_exile_order(game).unwrap();
+        assert!(matches!(choice.outcomes.as_slice(), [
+            mtg_kernel::event::popular_exile_v1::OutcomeV1::Exile,
+            mtg_kernel::event::popular_exile_v1::OutcomeV1::Hunt(source),
+        ] if source.source == head));
+        exile_answer(game, P1, stolen, 1);
+        assert_eq!(zone(game, stolen), Zone::Battlefield);
+        assert_eq!(count_permanents(game, P0, "Wolf Token"), 0);
+        exile_answer(game, P1, other, 0);
+        settled(game);
+        assert_eq!(zone(game, stolen), Zone::Exile);
+        assert_eq!(zone(game, other), Zone::Exile);
+        assert_eq!(count_permanents(game, P0, "Wolf Token"), 1);
+        game.step = Step::Main2;
+        act(game, Action::Pass);
+        act(game, Action::Pass);
+        settled(game);
+        assert_eq!(game.step, Step::End);
+        assert_eq!(count_permanents(game, P0, "Vren Rat Token"), 2);
+    }
+    assert_eq!(s, replay);
+}
+
+#[test]
+fn head_of_the_hunt_or_voidwalker_never_awards_both_on_a_lethal_spell() {
+    for choose_head in [false, true] {
+        let mut s = plains();
+        put(&mut s, P0, "Head of the Hunt", Zone::Battlefield);
+        put(&mut s, P0, "Dauthi Voidwalker", Zone::Battlefield);
+        let victim = put(&mut s, P1, "Llanowar Elves", Zone::Battlefield);
+        let bolt = put(&mut s, P0, "Lightning Bolt", Zone::Hand);
+        pool(&mut s, P0, &[ManaColor::R], 0);
+        cast(&mut s, bolt, &[Target::Object(victim)]);
+        exile_answer(&mut s, P1, victim, u16::from(choose_head));
+        settled(&mut s);
+        assert_eq!(zone(&s, victim), Zone::Exile);
+        assert_eq!(
+            mtg_kernel::eternal_e9b_v1::has_void_counter(&s, victim),
+            !choose_head
+        );
+        assert_eq!(
+            count_permanents(&s, P0, "Wolf Token"),
+            usize::from(choose_head)
+        );
+    }
+}
+
+#[test]
+fn head_of_the_hunt_and_sanctifier_offer_a_single_move_choice_and_reject_tampering() {
+    use mtg_kernel::event::{self, ProposedEvent};
+    for choose_head in [false, true] {
+        let mut s = plains();
+        let head = put(&mut s, P1, "Head of the Hunt", Zone::Battlefield);
+        put(&mut s, P0, "Sanctifier en-Vec", Zone::Battlefield);
+        let victim = put(&mut s, P0, "Clockwork Percussionist", Zone::Battlefield);
+        event::propose_and_commit(&mut s, ProposedEvent::zone_change(victim, Zone::Graveyard));
+        let mut stale = s.clone();
+        stale.objects.get_mut(head).zone_change_count += 1;
+        assert!(mtg_kernel::linked_aura_operation_v1::validate(&stale).is_err());
+        exile_answer(&mut s, P0, victim, u16::from(choose_head));
+        settled(&mut s);
+        assert_eq!(zone(&s, victim), Zone::Exile);
+        assert_eq!(
+            count_permanents(&s, P1, "Wolf Token"),
+            usize::from(choose_head)
+        );
+    }
+}
+
+#[test]
+fn head_of_the_hunt_simultaneous_menus_use_active_player_first() {
+    use mtg_kernel::event::{self, ProposedEvent};
+    let mut s = plains();
+    for player in [P0, P1] {
+        put(&mut s, player, "Head of the Hunt", Zone::Battlefield);
+        put(&mut s, player, "Vren, the Relentless", Zone::Battlefield);
+    }
+    let first = put(&mut s, P0, "Llanowar Elves", Zone::Battlefield);
+    let second = put(&mut s, P1, "Llanowar Elves", Zone::Battlefield);
+    event::propose_and_commit_batch(
+        &mut s,
+        [second, first]
+            .into_iter()
+            .map(|object| ProposedEvent::zone_change(object, Zone::Graveyard))
+            .collect(),
+    );
+    exile_answer(&mut s, P0, first, 0);
+    assert_eq!(zone(&s, first), Zone::Battlefield);
+    exile_answer(&mut s, P1, second, 1);
+    settled(&mut s);
+    assert_eq!(count_permanents(&s, P0, "Wolf Token"), 1);
+    assert_eq!(count_permanents(&s, P1, "Wolf Token"), 0);
+}
+
 #[test]
 fn spider_sense_counters_instants_or_sorceries_but_not_permanent_spells() {
     for name in ["Lightning Bolt", "Chain Lightning", "Mind Stone"] {

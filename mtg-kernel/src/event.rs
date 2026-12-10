@@ -3245,6 +3245,22 @@ fn apply_replacements_inner(
         halt_zone_pt_v1(state, source);
         return None;
     }
+    // Finality and Fiery are destination-only. Defer them when applying
+    // them now would erase a choice of replacement at the batch boundary.
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let ProposedEvent::ZoneChange(z) = &proposed {
+        if z.to_zone == Zone::Graveyard
+            && (!state.engine.active_replacements.is_empty()
+                || state.objects.try_get(z.object).is_some_and(|o| {
+                    o.v4.creature_upgrade
+                        .as_ref()
+                        .is_some_and(|u| u.finality > 0)
+                }))
+            && popular_exile_v1::menu(state, &proposed).is_some()
+        {
+            return Some(proposed);
+        }
+    }
     if let ProposedEvent::ZoneChange(change) = &mut proposed {
         if change.to_zone == Zone::Graveyard
             && state.objects.try_get(change.object).is_some_and(|o| {
@@ -5102,6 +5118,20 @@ fn commit_with_entry_batch_and_source_color(
             return;
         }
     }
+    // A batch has already resolved competing destinations. For a single
+    // commit use the same menu before recording a void counter or a Wolf.
+    #[cfg(feature = "popular-202612-fixtures")]
+    let event = if matches!(&event, ProposedEvent::ZoneChange(z) if z.to_zone == Zone::Graveyard) {
+        let mut replacement = [None];
+        if !popular_exile_v1::select(state, std::slice::from_ref(&event), &mut replacement) {
+            return;
+        }
+        let mut event = event;
+        apply_batch_graveyard_replacement_v1(state, &mut event, replacement[0]);
+        event
+    } else {
+        event
+    };
     let entry_color_proposal = event.clone();
     let source_color = frozen_source_color
         .or_else(|| crate::controlled_creature_grants_v1::capture_departure_color(state, &event));
@@ -7786,6 +7816,9 @@ fn preflight_wide_batch_v59(state: &mut GameState, events: &[ProposedEvent]) -> 
     true
 }
 
+#[cfg(feature = "popular-202612-fixtures")]
+pub mod popular_exile_v1;
+
 #[cfg(feature = "eternal-fixtures")]
 #[derive(Clone, Copy)]
 struct GraveyardReplacementV1 {
@@ -7815,7 +7848,9 @@ fn batch_graveyard_replacement_v1(
     }
     // A finality counter and an exile-if-it-would-die shield (Fiery
     // Annihilation) are general replacements that the engine applies first;
-    // it offers no choice of order (616.1). The state-based death group commits
+    // this pass only computes the default destination. December's competing
+    // effects are selected for the entire roster before any member moves.
+    // The state-based death group commits
     // directly and applies them only at the member's commit, so a member they
     // apply to is left to that path, which then runs the hooks below on its
     // own as for a single event.
@@ -7905,6 +7940,10 @@ pub(crate) fn sacrifice_batch_replaced_v1(state: &GameState, chosen: &[ObjectId]
     {
         chosen.iter().any(|&id| {
             let event = ProposedEvent::zone_change(id, Zone::Graveyard);
+            #[cfg(feature = "popular-202612-fixtures")]
+            if popular_exile_v1::menu(state, &event).is_some() {
+                return true;
+            }
             batch_graveyard_replacement_v1(state, &event).is_some()
         })
     }
@@ -7923,19 +7962,42 @@ pub(crate) fn sacrifice_batch_replaced_v1(state: &GameState, chosen: &[ObjectId]
 /// before any member moves: a Rest in Peace or Dauthi Voidwalker destroyed in
 /// the same batch still exiles the others, whatever their order. Applying it
 /// twice changes nothing. Only the eternal catalog has such replacements.
-fn pre_apply_batch_zone_replacements_v1(state: &mut GameState, events: &mut [ProposedEvent]) {
+fn pre_apply_batch_zone_replacements_v1(
+    state: &mut GameState,
+    events: &mut [ProposedEvent],
+) -> bool {
     #[cfg(feature = "eternal-fixtures")]
     {
-        let replacements = events
-            .iter()
-            .map(|event| batch_graveyard_replacement_v1(state, event))
-            .collect::<Vec<_>>();
+        let Some(replacements) = plan_graveyard_replacements_v1(state, events) else {
+            return false;
+        };
         for (event, replacement) in events.iter_mut().zip(replacements) {
             apply_batch_graveyard_replacement_v1(state, event, replacement);
         }
     }
     #[cfg(not(feature = "eternal-fixtures"))]
     let _ = (state, events);
+    true
+}
+
+#[cfg(feature = "eternal-fixtures")]
+fn plan_graveyard_replacements_v1(
+    state: &mut GameState,
+    events: &[ProposedEvent],
+) -> Option<Vec<Option<GraveyardReplacementV1>>> {
+    let replacements = events
+        .iter()
+        .map(|event| batch_graveyard_replacement_v1(state, event))
+        .collect::<Vec<_>>();
+    #[cfg(feature = "popular-202612-fixtures")]
+    let replacements = {
+        let mut replacements = replacements;
+        if !popular_exile_v1::select(state, events, &mut replacements) {
+            return None;
+        }
+        replacements
+    };
+    Some(replacements)
 }
 
 #[cfg_attr(test, track_caller)]
@@ -8319,7 +8381,9 @@ fn batch_with_aura_token_hosts_v1(
                     Ok(false) => return Ok(BatchZonePreparationV1::Suspended),
                     Err(_) => return Ok(BatchZonePreparationV1::Refused(ObjectId(0))),
                 }
-                pre_apply_batch_zone_replacements_v1(quote, &mut survivors);
+                if !pre_apply_batch_zone_replacements_v1(quote, &mut survivors) {
+                    return Ok(BatchZonePreparationV1::Suspended);
+                }
                 let inputs = survivors
                     .iter()
                     .map(|event| crate::doubling_season_v48::entry_input(quote, event))
@@ -8487,7 +8551,9 @@ fn commit_batch_survivors(
     context: EntryBatchCommitContextV1,
     prepared_zone_plan: Option<FinalZonePtPlanV1>,
 ) -> ChargeV1 {
-    pre_apply_batch_zone_replacements_v1(state, &mut survivors);
+    if !pre_apply_batch_zone_replacements_v1(state, &mut survivors) {
+        return Ok(());
+    }
     #[cfg(feature = "eternal-fixtures")]
     let enclosing = crate::eternal_premodern_p3d_v1::begin_departure_batch(state, &survivors);
     commit_batch_survivors_ordered(
@@ -9030,11 +9096,11 @@ pub(crate) fn commit_sacrifice_death_group_v1(state: &mut GameState, chosen: &[O
     // The group is one event for replacement effects: the name-keyed
     // graveyard replacements are decided before any member moves.
     #[cfg(feature = "eternal-fixtures")]
-    let mut batch_replacements = planned_events
-        .iter()
-        .map(|event| batch_graveyard_replacement_v1(state, event))
-        .collect::<Vec<_>>()
-        .into_iter();
+    let Some(batch_replacements) = plan_graveyard_replacements_v1(state, &planned_events) else {
+        return;
+    };
+    #[cfg(feature = "eternal-fixtures")]
+    let mut batch_replacements = batch_replacements.into_iter();
     let mut progenitus_completions = Vec::new();
     let mut blightsteel_shuffles = Vec::new();
     let progenitus_removed = chosen
@@ -9191,11 +9257,11 @@ pub(crate) fn commit_sba_death_batch_v1(
     // The group is one event for replacement effects (704.3): the name-keyed
     // graveyard replacements are decided before any member moves.
     #[cfg(feature = "eternal-fixtures")]
-    let mut batch_replacements = planned_events
-        .iter()
-        .map(|event| batch_graveyard_replacement_v1(state, event))
-        .collect::<Vec<_>>()
-        .into_iter();
+    let Some(batch_replacements) = plan_graveyard_replacements_v1(state, &planned_events) else {
+        return;
+    };
+    #[cfg(feature = "eternal-fixtures")]
+    let mut batch_replacements = batch_replacements.into_iter();
     let zone_plan = direct_zone_pt_plan_v1(state, &planned_events, checkpoint_triggers);
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return;
