@@ -9689,6 +9689,18 @@ fn enters_tapped_on_battlefield_v1(
     crate::eternal_cube_c3b_v1::enters_tapped(state, object, controller, face_down)
 }
 
+/// Re-evaluate the entry replacements whose answer depends on a creature's
+/// chosen copy characteristics. Leave forced taps from its entry route intact.
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) fn copied_creature_enters_tapped_v1(state: &GameState, object: ObjectId) -> bool {
+    let live = state.objects.get(object);
+    let controller = live.controller;
+    (live.v4.face_index == 0
+        && !printed_entry_rule_removed_v1(state, object)
+        && permanent_enters_battlefield_tapped(state, object, controller, live.card_def))
+        || enters_tapped_on_battlefield_v1(state, object, controller, false)
+}
+
 /// A permanent's own printed entry rule: "This enters tapped" and the
 /// "enters tapped unless" conditions of its definition. The effects of
 /// other permanents are `enters_tapped_on_battlefield_v1`.

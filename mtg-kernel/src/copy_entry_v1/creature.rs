@@ -336,7 +336,15 @@ pub(crate) fn answer_creature_copy(
         crossed.settle_at(state, object);
         crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
     })?;
+    crate::fdn_raid_v1::apply_entry_counters(state, object, None);
+    crate::standard_statics_v1::apply_conditional_entry_counters(state, object, None);
     copies::apply_copied_entry_effects(state, object, definition, face);
+    // Sword of the Meek records the entrant's P/T before trigger collection.
+    // Replace the provisional observation of the physical creature.
+    if let Some(eternal) = &mut state.eternal_v1 {
+        eternal.c4c.sword_entries.retain(|entry| *entry != host);
+    }
+    crate::eternal_cube_c4c_v1::apply_entry(state, object);
     Ok(())
 }
 
@@ -360,7 +368,7 @@ mod tests {
             "Mockingbird",
             "Wall of Roots",
             "Sphere of Resistance",
-            "Serra's Emissary",
+            "Root Maze",
             "Phantasmal Image",
         ]
         .map(id);
@@ -482,6 +490,8 @@ mod tests {
             ProposedEvent::create_token(id("Servo Token"), P1),
         );
         let servo = *state.players[1].battlefield.last().unwrap();
+        place(&mut state, P1, "Root Maze", Zone::Battlefield);
+        assert!(!state.objects.get(servo).tapped);
         event::propose_and_commit_batch(
             &mut state,
             vec![
@@ -496,6 +506,9 @@ mod tests {
             state.objects.get(servo).card_def
         );
         assert!(!state.objects.get(host).v4.is_token);
+        // Root Maze sees an artifact creature, even though the physical
+        // card and the existing Servo are both untapped before the choice.
+        assert!(state.objects.get(host).tapped);
         assert_grant(&state, host);
         let image = place(&mut state, P0, "Phantasmal Image", Zone::Graveyard);
         event::propose_and_commit(

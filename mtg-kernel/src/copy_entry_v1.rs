@@ -19,7 +19,12 @@ use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "popular-202612-fixtures")]
 mod creature;
 #[cfg(feature = "popular-202612-fixtures")]
-pub(crate) use creature::*;
+pub(crate) use creature::{
+    answer_creature_copy, creature_candidates, creature_grant, CreatureCopyRuleV1, CreatureGrantV1,
+    CreatureOfferV1, CreatureRosterV1,
+};
+#[cfg(feature = "popular-202612-fixtures")]
+use creature::{creature_inherited_values, entry_rule_for_link};
 
 #[cfg(feature = "popular-202612-fixtures")]
 pub(crate) fn has_creature_copy_rule(name: &str) -> bool {

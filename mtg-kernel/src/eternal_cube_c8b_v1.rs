@@ -647,7 +647,14 @@ pub(crate) fn apply_copied_entry_effects(
     face_index: u8,
 ) {
     let def = &CARD_DEFS[usize::from(copied_def)];
-    if def.enters_battlefield_tapped {
+    let enters_tapped = def.enters_battlefield_tapped;
+    #[cfg(feature = "popular-202612-fixtures")]
+    let enters_tapped = if crate::copy_entry_v1::creature_grant(state, host).is_empty() {
+        enters_tapped
+    } else {
+        event::copied_creature_enters_tapped_v1(state, host)
+    };
+    if enters_tapped {
         state.objects.get_mut(host).tapped = true;
     }
     if let Some(entry) = def.enters_with_plus_one_counters {
