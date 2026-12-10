@@ -73,7 +73,12 @@ fn check_mana(state: &GameState, land: ObjectId, choices: &[ManaColor]) {
     for color in [W, U, B, R, G, C] {
         let mut probe = state.clone();
         priority(&mut probe);
-        let result = engine::step(&mut probe, Action::ActivateManaAbilityChoice(land, color));
+        let action = if choices == [color] {
+            Action::ActivateManaAbility(land)
+        } else {
+            Action::ActivateManaAbilityChoice(land, color)
+        };
+        let result = engine::step(&mut probe, action);
         assert_eq!(
             result.is_ok(),
             choices.contains(&color),
@@ -120,4 +125,21 @@ fn stormcarved_coast() {
 #[test]
 fn sundown_pass() {
     slowland("Sundown Pass", [R, W]);
+}
+
+#[test]
+fn sunbillow_verge_red_requires_either_land_type() {
+    for (other, enabled) in [
+        ("Forest", false),
+        ("Plains", true),
+        ("Mountain", true),
+        ("Elegant Parlor", true),
+    ] {
+        let mut state = ready();
+        put(&mut state, P1, "Mountain", Zone::Battlefield);
+        put(&mut state, P0, other, Zone::Battlefield);
+        let land = play(&mut state, "Sunbillow Verge");
+        assert!(!state.objects.get(land).tapped);
+        check_mana(&state, land, if enabled { &[W, R] } else { &[W] });
+    }
 }
