@@ -9,6 +9,10 @@
 //! report shroud on permanents and players instead of refusing such games.
 //! This plumbing does not claim complete Limited rules or FDN support.
 
+#[cfg(not(feature = "popular-202612-fixtures"))]
+use crate::card_def::card_id_by_name as imported_deck_card_id;
+#[cfg(feature = "popular-202612-fixtures")]
+use crate::card_def::imported_deck_card_id;
 use crate::card_def::{card_id_by_name, CARD_DEFS, KERNEL_CARDDB_HASH};
 use crate::rl::parse_strict_json_value;
 use crate::rl_session::{
@@ -145,8 +149,8 @@ impl CustomDeckV1 {
                     "deck exceeds the {MAX_CUSTOM_DECK_CARDS_V1}-card input limit"
                 ));
             }
-            let id =
-                card_id_by_name(&row.name).ok_or_else(|| format!("unknown card {:?}", row.name))?;
+            let id = imported_deck_card_id(&row.name)
+                .ok_or_else(|| format!("unknown card {:?}", row.name))?;
             let card = &CARD_DEFS[id as usize];
             if card.is_token || !card.has_full_support() {
                 return Err(format!(
@@ -200,7 +204,7 @@ fn content_identity_with_companion(ids: &[u16], companion: Option<u16>) -> Strin
 
 /// One seat's cards outside the game, sorted by id: fully supported,
 /// nontoken cards within the custom-deck input bound.
-fn resolve_outside_the_game(rows: &[CustomCardCountV1]) -> Result<Vec<u16>, String> {
+pub fn resolve_outside_the_game(rows: &[CustomCardCountV1]) -> Result<Vec<u16>, String> {
     if !cfg!(feature = "eternal-fixtures") && !rows.is_empty() {
         return Err("cards outside the game need the eternal-fixtures build".to_string());
     }
@@ -209,7 +213,7 @@ fn resolve_outside_the_game(rows: &[CustomCardCountV1]) -> Result<Vec<u16>, Stri
         if row.count == 0 {
             return Err(format!("zero copies of {:?} outside the game", row.name));
         }
-        let id = card_id_by_name(&row.name)
+        let id = imported_deck_card_id(&row.name)
             .ok_or_else(|| format!("unknown card {:?} outside the game", row.name))?;
         let card = &CARD_DEFS[id as usize];
         if card.is_token || !card.has_full_support() {

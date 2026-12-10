@@ -378,6 +378,13 @@ pub struct E3ChoiceV1 {
 
 impl E3ChoiceV1 {
     pub(crate) fn is_extraction_search(&self) -> bool {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if matches!(
+            self.kind,
+            E3ChoiceKindV1::PopularW04V1(crate::popular_w04_v1::ChoiceV1::Vendetta { .. })
+        ) {
+            return true;
+        }
         matches!(
             self.kind,
             E3ChoiceKindV1::SurgicalExtractionV1 | E3ChoiceKindV1::ExtirpateV1

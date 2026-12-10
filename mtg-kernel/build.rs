@@ -11331,6 +11331,24 @@ fn codegen(cards: &[CardJson]) -> String {
     writeln!(out, "}}").unwrap();
     writeln!(out).unwrap();
 
+    #[cfg(feature = "popular-202612-fixtures")]
+    let deck_aliases = build_popular_v1::deck_aliases(cards);
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        writeln!(
+            out,
+            "pub(crate) fn imported_deck_card_id(name: &str) -> Option<u16> {{"
+        )
+        .unwrap();
+        writeln!(out, "    card_id_by_name(match name {{").unwrap();
+        for (alias, canonical) in &deck_aliases {
+            writeln!(out, "        {alias:?} => {canonical:?},").unwrap();
+        }
+        writeln!(out, "        _ => name,").unwrap();
+        writeln!(out, "    }})").unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+
     // ---- visible name (front/transform-back/adventure face) -> (id, face) --
     // Front names always resolve to face 0; a transforming card's back-face
     // name resolves to face 1 (`ObjectStateV4::face_index`'s meaning). An
@@ -11410,6 +11428,10 @@ fn codegen(cards: &[CardJson]) -> String {
     }
     if env::var_os("CARGO_FEATURE_LIMITED_FDN_FIXTURES").is_some() {
         canon.push_str("counter_target_spell_guard=bound_stack_spell_can_be_countered\n");
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    for (alias, canonical) in &deck_aliases {
+        canon.push_str(&format!("deck_alias={alias:?}|{canonical:?}\n"));
     }
     for c in cards {
         canon.push_str(&c.name);
