@@ -5628,6 +5628,13 @@ fn commit_with_entry_batch_and_source_color(
         return;
     }
     #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(object) = entry_counter_object {
+        if let Err(crossed) = crate::copy_entry_v1::CreatureEntryPlanV1::record(state, object) {
+            crossed.settle_at(state, object);
+            return;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
     if let Some(roster) = creature_roster {
         roster.publish(state);
     }
@@ -6609,6 +6616,9 @@ impl FinalZonePtPlanV1 {
                 {
                     return Err(ObjectId(0));
                 }
+                #[cfg(feature = "popular-202612-fixtures")]
+                crate::copy_entry_v1::CreatureEntryPlanV1::record(scene, object)
+                    .map_err(|_| object)?;
                 if let Some(copy) = metamorph_mage_copy {
                     crate::eternal_sideboard_s1b_v1::meddling_mage_entry::record_metamorph_copy(
                         scene,
@@ -10172,6 +10182,17 @@ fn materialize_zone_change_v1(
     }
     if let Some(copy) = &metamorph_mage_copy {
         crate::eternal_vintage_v1::retain_mage_copy_on_entry(state, copy, physical_face);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if to_zone == Zone::Battlefield {
+        if let Some(plan) =
+            crate::copy_entry_v1::CreatureEntryPlanV1::for_entrant(state, id).cloned()
+        {
+            plan.install(state);
+            if plan.chosen.is_some() && copied_creature_enters_tapped_v1(state, id) {
+                state.objects.get_mut(id).tapped = true;
+            }
+        }
     }
     #[cfg(feature = "eternal-fixtures")]
     if from_zone == Zone::Battlefield && to_zone != Zone::Battlefield {

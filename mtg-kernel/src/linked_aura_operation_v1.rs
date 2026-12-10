@@ -271,6 +271,9 @@ struct RunnerV1 {
     mage_names_v2: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     metamorph_mage_copies: Vec<mage_entry::MetamorphCopyV1>,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    creature_entries: Vec<crate::copy_entry_v1::CreatureEntryPlanV1>,
     #[serde(skip)]
     copy_resolution: Option<Box<CopyResolutionV1>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -683,6 +686,8 @@ pub(crate) fn with_ravenous_replay_borrow_v51(
         mage_plans: Vec::new(),
         mage_names_v2: true,
         metamorph_mage_copies: Vec::new(),
+        #[cfg(feature = "popular-202612-fixtures")]
+        creature_entries: Vec::new(),
         copy_resolution: None,
         show_and_tell_entries: Vec::new(),
         original_stack: enclosing.original_stack.clone(),
@@ -1259,7 +1264,9 @@ pub(crate) fn prepare_hallow_batch(
 
 fn potential_operation(state: &GameState) -> bool {
     #[cfg(feature = "popular-202612-fixtures")]
-    if crate::popular_w08_v1::starcage_links(state) {
+    if crate::popular_w08_v1::starcage_links(state)
+        || crate::copy_entry_v1::creature_observer_waiting(state)
+    {
         return true;
     }
     if crate::eternal_prevention_order_v1::may_need_choice(state) {
@@ -1308,6 +1315,10 @@ fn potential_operation(state: &GameState) -> bool {
 
 fn operation_has_color_entry(state: &GameState, operation: &OperationV1) -> bool {
     let selected = |event: &ProposedEvent| {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if crate::copy_entry_v1::precommit_creature_menu(state, event).is_some() {
+            return true;
+        }
         crate::heraldic_banner_v1::choice(state, event, 0).is_ok_and(|choice| choice.is_some())
             || crate::banner_of_kinship_v1::entry::choice(state, event, 0)
                 .is_ok_and(|choice| choice.is_some())
@@ -1922,6 +1933,8 @@ fn replay_general_input_v1(
         mage_start: None,
         mage_plans: Vec::new(),
         metamorph_mage_copies: Vec::new(),
+        #[cfg(feature = "popular-202612-fixtures")]
+        creature_entries: Vec::new(),
         copy_resolution: None,
         show_and_tell_entries: Vec::new(),
         mage_names_v2: mage_names_v2
@@ -4689,6 +4702,14 @@ fn prepare_copy_requirement(
     let Some(choice) = crate::copy_entry_v1::requirement(state, player, copy)? else {
         return Ok(true);
     };
+    copy.entry_answer = request_copy_option(state, choice)?;
+    Ok(copy.entry_answer.is_some())
+}
+
+fn request_copy_option(
+    state: &mut GameState,
+    choice: crate::copy_entry_v1::Requirement,
+) -> Result<Option<crate::copy_entry_v1::EntryAnswer>, String> {
     let runner = state
         .engine
         .linked_aura_operation_v1
@@ -4706,12 +4727,10 @@ fn prepare_copy_requirement(
         if **expected != choice {
             return Err("chained copy menu changed".into());
         }
-        copy.entry_answer = Some(
-            *choice
-                .options
-                .get(usize::from(*index))
-                .ok_or("invalid chained copy answer")?,
-        );
+        let answer = *choice
+            .options
+            .get(usize::from(*index))
+            .ok_or("invalid chained copy answer")?;
         state
             .engine
             .linked_aura_operation_v1
@@ -4719,7 +4738,7 @@ fn prepare_copy_requirement(
             .as_mut()
             .unwrap()
             .cursor += 1;
-        return Ok(true);
+        return Ok(Some(answer));
     }
     let snapshot = mage_checkpoint_world(state, runner)?;
     let original_sha256 = runner.original_sha256.clone();
@@ -4736,7 +4755,60 @@ fn prepare_copy_requirement(
             original_sha256,
         },
     ));
-    Ok(false)
+    Ok(None)
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) fn creature_entry_plan(
+    state: &GameState,
+    host: crate::state::ObjectLinkV4,
+) -> Option<&crate::copy_entry_v1::CreatureEntryPlanV1> {
+    state
+        .engine
+        .linked_aura_operation_v1
+        .runtime
+        .as_ref()?
+        .creature_entries
+        .iter()
+        .find(|plan| plan.host == host)
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+fn prepare_creature_entries(
+    state: &mut GameState,
+    events: &[ProposedEvent],
+) -> Result<bool, String> {
+    let mut menus: Vec<_> = events
+        .iter()
+        .filter_map(|event| crate::copy_entry_v1::precommit_creature_menu(state, event))
+        .collect();
+    menus.sort_by_key(|menu| menu.player != state.active_player);
+    for menu in menus {
+        let physical = menu.physical;
+        let host = crate::state::ObjectLinkV4 {
+            object: physical.source,
+            zone_change_count: physical
+                .zone_change_count
+                .checked_add(1)
+                .ok_or("entry generation overflow")?,
+        };
+        if creature_entry_plan(state, host).is_some() {
+            continue;
+        }
+        let Some(answer) = request_copy_option(state, menu)? else {
+            return Ok(false);
+        };
+        let plan = crate::copy_entry_v1::CreatureEntryPlanV1::capture(state, physical, answer)?;
+        state
+            .engine
+            .linked_aura_operation_v1
+            .runtime
+            .as_mut()
+            .ok_or("creature copy lost its replay owner")?
+            .creature_entries
+            .push(plan);
+    }
+    Ok(true)
 }
 
 fn pay_copy_entry_cost(
@@ -4902,6 +4974,10 @@ pub(crate) fn prepare_entry_colors(
                 return Ok(true);
             }
         }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if !prepare_creature_entries(state, events)? {
+        return Ok(false);
     }
     let colors = capture_color_plans(state, events)?;
     let kinship = capture_kinship_plans(state, events)?;
@@ -6011,6 +6087,8 @@ pub(crate) fn tamper_drake_saved_output_runtime_for_test(state: &mut GameState) 
         original_world_v50: None,
         active_fake_aura_entry_v50: None,
         metamorph_mage_copies: Vec::new(),
+        #[cfg(feature = "popular-202612-fixtures")]
+        creature_entries: Vec::new(),
         copy_resolution: None,
         show_and_tell_entries: Vec::new(),
     };
@@ -6128,6 +6206,8 @@ mod runner_serde_tests {
             mage_plans: Vec::new(),
             mage_names_v2,
             metamorph_mage_copies: Vec::new(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            creature_entries: Vec::new(),
             copy_resolution: None,
             show_and_tell_entries: Vec::new(),
         }

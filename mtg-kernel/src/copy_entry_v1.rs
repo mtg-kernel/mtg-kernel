@@ -20,8 +20,9 @@ use std::collections::{BTreeMap, HashMap};
 mod creature;
 #[cfg(feature = "popular-202612-fixtures")]
 pub(crate) use creature::{
-    answer_creature_copy, creature_candidates, creature_grant, CreatureCopyRuleV1, CreatureGrantV1,
-    CreatureOfferV1, CreatureRosterV1,
+    answer_creature_copy, creature_candidates, creature_grant, creature_observer_waiting,
+    named_creature_entry_matches, precommit_creature_menu, CreatureCopyRuleV1, CreatureEntryPlanV1,
+    CreatureGrantV1, CreatureOfferV1, CreatureRosterV1,
 };
 #[cfg(feature = "popular-202612-fixtures")]
 use creature::{creature_inherited_values, entry_rule_for_link};
@@ -1411,6 +1412,8 @@ pub(crate) fn public_menu(state: &GameState, viewer: PlayerId) -> Option<PublicM
             EntryAnswer::RevokerName(_) | EntryAnswer::NeedleName(_) => (PublicStepV1::Name, false),
             EntryAnswer::CreatureType(_) => (PublicStepV1::CreatureType, false),
             EntryAnswer::Discard(_) => (PublicStepV1::Discard, true),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EntryAnswer::CreatureCopy(_) => (PublicStepV1::Copy, true),
         };
         return Some(PublicMenuV1 {
             player: choice.player,
@@ -1493,6 +1496,8 @@ pub enum EntryAnswer {
     RevokerName(u16),
     CreatureType(u16),
     Discard(Option<AbilitySourceContractV4>),
+    #[cfg(feature = "popular-202612-fixtures")]
+    CreatureCopy(Option<ObjectLinkV4>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1622,6 +1627,8 @@ pub(crate) fn install_answer(state: &mut GameState, host: ObjectLinkV4, answer: 
                 Subtype::from_stable_id(id).expect("validated creature type"),
             )),
         EntryAnswer::Discard(_) => {}
+        #[cfg(feature = "popular-202612-fixtures")]
+        EntryAnswer::CreatureCopy(_) => unreachable!("the copy choice precedes installation"),
     }
 }
 
@@ -4189,6 +4196,8 @@ pub(crate) fn installed_values_match(
         .map(|values| &values.mods)
         .filter(|mods| !mods.is_empty());
     let installed_answer = match copy.entry_answer {
+        #[cfg(feature = "popular-202612-fixtures")]
+        Some(EntryAnswer::CreatureCopy(_)) => false,
         None | Some(EntryAnswer::Discard(Some(_))) => true,
         Some(EntryAnswer::Discard(None)) => false,
         Some(EntryAnswer::Color(color)) => live.v4.chosen_color == Some(color),

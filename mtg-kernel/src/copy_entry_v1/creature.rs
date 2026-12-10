@@ -235,6 +235,9 @@ impl CreatureRosterV1 {
                 object,
                 zone_change_count: live.zone_change_count,
             };
+            if read_state(state).is_some_and(|copies| copies.entry_answered.contains(&host)) {
+                continue;
+            }
             let maximum = match rule {
                 CreatureCopyRuleV1::ManaSpent { .. } => spent(state, host, from),
             };
@@ -256,11 +259,206 @@ impl CreatureRosterV1 {
     }
 }
 
+/// Garruk samples power at the committed move, before deferred triggers.
+fn observes_entry_power(state: &GameState) -> bool {
+    crate::eternal_e5a_v1::active_permanents(state, "Garruk, Curse Breaker", None)
+        .next()
+        .is_some()
+}
+
+pub(crate) fn creature_observer_waiting(state: &GameState) -> bool {
+    (!state.stack.is_empty() || state.engine.pending_effect.is_some())
+        && observes_entry_power(state)
+        && state
+            .objects
+            .iter()
+            .any(|(_, live)| has_creature_copy_rule(CARD_DEFS[usize::from(live.card_def)].name))
+}
+
+/// A copied Mage must be named by the native entry owner before the zone
+/// change. Event-time power observers likewise require the actual copy.
+pub(crate) fn precommit_creature_menu(
+    state: &GameState,
+    event: &ProposedEvent,
+) -> Option<Requirement> {
+    let ProposedEvent::ZoneChange(change) = event else {
+        return None;
+    };
+    if change.to_zone != Zone::Battlefield
+        || change.battlefield_manifested_v1
+        || change.battlefield_face_index.is_some_and(|face| face != 0)
+    {
+        return None;
+    }
+    let object = change.object;
+    let live = state.objects.try_get(object)?;
+    if live.zone == Zone::Battlefield
+        || (live.zone == Zone::Stack && live.v4.face_down_v1.is_some())
+        || !has_creature_copy_rule(CARD_DEFS[usize::from(live.card_def)].name)
+    {
+        return None;
+    }
+    let player = change
+        .battlefield_controller
+        .unwrap_or(if live.zone == Zone::Stack {
+            live.controller
+        } else {
+            live.owner
+        });
+    let host = ObjectLinkV4 {
+        object,
+        zone_change_count: live.zone_change_count.checked_add(1)?,
+    };
+    let maximum = spent(state, host, Some(live.zone));
+    let roster = CreatureRosterV1::capture(state, std::slice::from_ref(event))?;
+    let mut needs_owner = observes_entry_power(state);
+    let mut options = vec![EntryAnswer::CreatureCopy(None)];
+    for (link, mana_value, values) in roster.donors {
+        if link.object == object || mana_value > maximum {
+            continue;
+        }
+        needs_owner |=
+            crate::eternal_sideboard_s1b_v1::meddling_mage_entry::owns_definition(values.card_def);
+        options.push(EntryAnswer::CreatureCopy(Some(link)));
+    }
+    let physical = AbilitySourceContractV4::capture(state, object);
+    (needs_owner && options.len() > 1).then_some(Requirement {
+        physical,
+        // The entrant itself supplies this replacement. No donor has been
+        // chosen yet, so no opponent's hidden printing is part of the menu.
+        copied: physical,
+        player,
+        options,
+    })
+}
+
+/// Private to one linked operation. Its replay re-derives the exact eligible
+/// incarnations and their copiable characteristics before any member moves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CreatureEntryPlanV1 {
+    pub(crate) host: ObjectLinkV4,
+    pub(crate) chosen: Option<(ObjectLinkV4, CopiableValuesV1)>,
+}
+
+impl CreatureEntryPlanV1 {
+    pub(crate) fn for_entrant(state: &GameState, object: ObjectId) -> Option<&Self> {
+        let live = state.objects.try_get(object)?;
+        let zone_change_count = if live.zone == Zone::Battlefield {
+            live.zone_change_count
+        } else {
+            live.zone_change_count.checked_add(1)?
+        };
+        crate::linked_aura_operation_v1::creature_entry_plan(
+            state,
+            ObjectLinkV4 {
+                object,
+                zone_change_count,
+            },
+        )
+    }
+
+    pub(crate) fn capture(
+        state: &GameState,
+        physical: AbilitySourceContractV4,
+        answer: EntryAnswer,
+    ) -> Result<Self, String> {
+        let EntryAnswer::CreatureCopy(donor) = answer else {
+            return Err("unexpected creature copy answer".into());
+        };
+        let host = ObjectLinkV4 {
+            object: physical.source,
+            zone_change_count: physical
+                .zone_change_count
+                .checked_add(1)
+                .ok_or("entry generation overflow")?,
+        };
+        let chosen = if let Some(link) = donor {
+            let mut values = capture_battlefield_copiable_values(state, link.object)
+                .ok_or("missing creature copy donor")?;
+            let rule = crate::popular_w08_v1::copy_entry_rule(
+                CARD_DEFS[usize::from(physical.card_def)].name,
+            )
+            .ok_or("missing creature copy replacement")?;
+            rule.grant().apply(&mut values.mods);
+            Some((link, values))
+        } else {
+            None
+        };
+        Ok(Self { host, chosen })
+    }
+
+    pub(crate) fn install(&self, state: &mut GameState) {
+        state
+            .eternal_v1
+            .get_or_insert_with(Default::default)
+            .c8b
+            .entry_answered
+            .push(self.host);
+        if let Some((_, values)) = &self.chosen {
+            install_characteristics(state, self.host, values);
+        }
+    }
+
+    pub(crate) fn record(state: &mut GameState, object: ObjectId) -> ChargeV1 {
+        if let Some(Self {
+            host,
+            chosen: Some((donor, values)),
+        }) = Self::for_entrant(state, object).cloned()
+        {
+            record_entry_copy_applied(state, host, donor, values)?;
+        }
+        Ok(())
+    }
+}
+
 fn offer(state: &GameState, host: ObjectLinkV4) -> Option<&CreatureOfferV1> {
     read_state(state)?
         .creature_offers_v1
         .iter()
         .find(|row| row.host == host)
+}
+
+/// The name journal must refer to the same physical entrant, donor and
+/// layer-one exception as the receipt adjacent to the actual move.
+pub(crate) fn named_creature_entry_matches(
+    state: &GameState,
+    choice: &crate::eternal_sideboard_s1b_v1::meddling_mage_entry::ChoiceV1,
+    entrant: AbilitySourceContractV4,
+    donor: ObjectLinkV4,
+    entry: usize,
+) -> bool {
+    let Some(physical) = choice.original else {
+        return false;
+    };
+    let link = ObjectLinkV4 {
+        object: entrant.source,
+        zone_change_count: entrant.zone_change_count,
+    };
+    let Some(rule) = entry_rule_for_link(state, link) else {
+        return false;
+    };
+    if choice.metamorph_copy.is_some()
+        || donor.object == link.object
+        || crate::standard_cards_v1::find_had_card_def(
+            state,
+            link.object,
+            link.zone_change_count,
+            Some,
+        ) != Some(physical.card_def)
+        || !state
+            .objects
+            .try_get(donor.object)
+            .is_some_and(|live| live.zone_change_count >= donor.zone_change_count)
+    {
+        return false;
+    }
+    matches!(state.engine.event_history.get(entry + 1),
+        Some(CommittedEvent::CopyEntryProvenanceV1 { journal })
+            if matches!(journal.as_ref(), ProvenanceV1::EntryCopyApplied {
+                host, donor: recorded, values
+            } if *host == link && *recorded == donor && values.card_def == entrant.card_def
+                && values.face_index == 0 && values.mods.creature_grant_v1 == rule.grant()
+                && copy_mods_structurally_valid(&CARD_DEFS[usize::from(values.card_def)], 0, &values.mods)))
 }
 
 pub(crate) fn creature_candidates(state: &GameState, host: ObjectLinkV4) -> Option<Vec<ObjectId>> {
@@ -302,6 +500,28 @@ pub(crate) fn answer_creature_copy(
     let rule = crate::popular_w08_v1::copy_entry_rule(CARD_DEFS[usize::from(physical)].name)
         .ok_or("creature copy lost its entry rule")?;
     rule.grant().apply(&mut values.mods);
+    install_characteristics(state, host, &values);
+    let object = host.object;
+    let (definition, face) = (values.card_def, values.face_index);
+    record_entry_copy_applied(state, host, donor, values).map_err(|crossed| {
+        crossed.settle_at(state, object);
+        crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+    })?;
+    crate::fdn_raid_v1::apply_entry_counters(state, object, None);
+    crate::standard_statics_v1::apply_conditional_entry_counters(state, object, None);
+    copies::apply_copied_entry_effects(state, object, definition, face);
+    // Sword of the Meek records the entrant's P/T before trigger collection.
+    // Replace the provisional observation of the physical creature.
+    if let Some(eternal) = &mut state.eternal_v1 {
+        eternal.c4c.sword_entries.retain(|entry| *entry != host);
+    }
+    crate::eternal_cube_c4c_v1::apply_entry(state, object);
+    Ok(())
+}
+
+fn install_characteristics(state: &mut GameState, host: ObjectLinkV4, values: &CopiableValuesV1) {
+    let live = state.objects.get(host.object);
+    let physical = live.card_def;
     let saved = copies::C8bSavedCopyV1 {
         host,
         card_def: physical,
@@ -332,20 +552,6 @@ pub(crate) fn answer_creature_copy(
         host.zone_change_count,
         &[physical, definition],
     );
-    record_entry_copy_applied(state, host, donor, values).map_err(|crossed| {
-        crossed.settle_at(state, object);
-        crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
-    })?;
-    crate::fdn_raid_v1::apply_entry_counters(state, object, None);
-    crate::standard_statics_v1::apply_conditional_entry_counters(state, object, None);
-    copies::apply_copied_entry_effects(state, object, definition, face);
-    // Sword of the Meek records the entrant's P/T before trigger collection.
-    // Replace the provisional observation of the physical creature.
-    if let Some(eternal) = &mut state.eternal_v1 {
-        eternal.c4c.sword_entries.retain(|entry| *entry != host);
-    }
-    crate::eternal_cube_c4c_v1::apply_entry(state, object);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -370,6 +576,8 @@ mod tests {
             "Sphere of Resistance",
             "Root Maze",
             "Phantasmal Image",
+            "Meddling Mage",
+            "Garruk, Curse Breaker",
         ]
         .map(id);
         let mut state = GameState::new_from_libraries(
@@ -402,7 +610,13 @@ mod tests {
         object
     }
 
-    fn copy_choice(state: &mut GameState, entering: ObjectId, count: u16, answer: u16) {
+    fn copy_choice_in(
+        state: &mut GameState,
+        entering: ObjectId,
+        zone: Zone,
+        count: u16,
+        answer: u16,
+    ) {
         for _ in 0..8 {
             match advance_until_decision(state) {
                 Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
@@ -413,7 +627,7 @@ mod tests {
                     source,
                     option_count,
                 } if source == entering => {
-                    assert_eq!(state.objects.get(entering).zone, Zone::Battlefield);
+                    assert_eq!(state.objects.get(entering).zone, zone);
                     assert_eq!(option_count, count);
                     *state = serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
                     assert!(matches!(advance_until_decision(state),
@@ -426,6 +640,39 @@ mod tests {
             }
         }
         panic!("missing copy choice")
+    }
+
+    fn copy_choice(state: &mut GameState, entering: ObjectId, count: u16, answer: u16) {
+        copy_choice_in(state, entering, Zone::Battlefield, count, answer);
+    }
+
+    fn name_mage(
+        state: &mut GameState,
+        player: PlayerId,
+        object: ObjectId,
+        from: Zone,
+        name: &str,
+    ) {
+        let mut group = None;
+        let first = name.chars().next().unwrap().to_string();
+        for text in [first.as_str(), name] {
+            *state = serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+            let Decision::ChooseMeddlingMageNameV1 {
+                player: chooser,
+                group: actual,
+                options,
+                ..
+            } = advance_until_decision(state)
+            else {
+                panic!("expected the pre-entry name choice")
+            };
+            assert_eq!((chooser, actual), (player, group));
+            assert_eq!(state.objects.get(object).zone, from);
+            let index = options.iter().position(|option| option == text).unwrap() as u16;
+            issue_and_step_for_test(state, Action::ChooseEffectOption(index)).unwrap();
+            group = Some(index);
+        }
+        assert_eq!(state.objects.get(object).zone, Zone::Battlefield);
     }
 
     fn assert_grant(state: &GameState, host: ObjectId) {
@@ -443,6 +690,81 @@ mod tests {
             values.face_index,
             &values.mods
         ));
+    }
+
+    #[test]
+    fn copied_mage_is_named_before_commit_and_does_not_inherit_the_donors_name() {
+        use crate::eternal_sideboard_s1b_v1 as s1b;
+        let mut state = scene();
+        let mage = place(&mut state, P1, "Meddling Mage", Zone::Graveyard);
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(mage, Zone::Battlefield),
+        );
+        name_mage(&mut state, P1, mage, Zone::Graveyard, "Lightning Bolt");
+        let host = place(&mut state, P0, "Mockingbird", Zone::Hand);
+        place(&mut state, P1, "Sphere of Resistance", Zone::Battlefield);
+        state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+        advance_until_decision(&mut state);
+        issue_and_step_for_test(&mut state, Action::CastSpell(host)).unwrap();
+        copy_choice_in(&mut state, host, Zone::Stack, 2, 1);
+        name_mage(&mut state, P0, host, Zone::Stack, "Wall of Roots");
+        assert_eq!(state.objects.get(host).card_def, id("Meddling Mage"));
+        assert_grant(&state, host);
+        assert_eq!(
+            s1b::applying_mage_names(&state),
+            vec![(host, "Wall of Roots"), (mage, "Lightning Bolt")]
+        );
+        assert!(s1b::mage_prohibits(
+            &state,
+            &CARD_DEFS[usize::from(id("Wall of Roots"))],
+            crate::state::CastMethodV4::Normal
+        ));
+        s1b::meddling_mage_entry::validate_retained(&state).unwrap();
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(host, Zone::Graveyard),
+        );
+        assert_eq!(state.objects.get(host).card_def, id("Mockingbird"));
+        assert_eq!(
+            s1b::applying_mage_names(&state),
+            vec![(mage, "Lightning Bolt")]
+        );
+        s1b::meddling_mage_entry::validate_retained(&state).unwrap();
+    }
+
+    #[test]
+    fn garruk_sees_the_power_of_a_noncast_copy_at_entry() {
+        let mut state = scene();
+        let host = place(&mut state, P0, "Mockingbird", Zone::Graveyard);
+        let walker = place(&mut state, P0, "Garruk, Curse Breaker", Zone::Graveyard);
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(walker, Zone::Battlefield),
+        );
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::create_token(id("Angel Token"), P1),
+        );
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(host, Zone::Battlefield),
+        );
+        copy_choice_in(&mut state, host, Zone::Graveyard, 2, 1);
+        assert_eq!(state.objects.get(host).card_def, id("Angel Token"));
+        assert_grant(&state, host);
+        assert!(copies::entry_choice_decision(&state).is_none());
+        for _ in 0..4 {
+            let decision = advance_until_decision(&mut state);
+            assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
+            let Some(trigger) = state.stack.last() else {
+                break;
+            };
+            assert_eq!(trigger.source, walker);
+            issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        }
+        assert_eq!(state.players[0].draws_this_turn, 1);
     }
 
     #[test]
