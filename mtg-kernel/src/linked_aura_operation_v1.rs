@@ -415,6 +415,43 @@ pub(crate) fn pending_original_operation(state: &GameState) -> Option<(&GameStat
         .map(|pending| (pending.original.as_ref(), &pending.operation))
 }
 
+/// Every original world the entry checkpoints hold, in the order of
+/// [`pending_original_operation`]. A save holds at most one
+/// (`validate_checkpoint_owners`), but the restore preflight's range check
+/// runs before that check, so it reads them all (#1152).
+pub(crate) fn pending_original_worlds_v1(state: &GameState) -> impl Iterator<Item = &GameState> {
+    let owner = &state.engine.linked_aura_operation_v1;
+    [
+        owner
+            .pending_hallow_v1
+            .as_ref()
+            .map(|p| p.original.as_ref()),
+        owner
+            .pending_meddling_mage_v1
+            .as_ref()
+            .map(|p| p.original.as_ref()),
+        owner
+            .pending_kinship_v1
+            .as_ref()
+            .map(|p| p.original.as_ref()),
+        owner
+            .pending_fake_aura_v50
+            .as_ref()
+            .map(|p| p.original.as_ref()),
+        owner
+            .pending_token_attachment_v48
+            .as_ref()
+            .map(|p| p.original.as_ref()),
+        owner
+            .pending_general_v36
+            .as_ref()
+            .map(|p| p.original.as_ref()),
+        owner.pending.as_ref().map(|p| p.original.as_ref()),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 /// Only the new end-turn borrow compares the same original-world framing.
 pub(crate) fn origin_digest_matches_for_end_turn_v1(recorded: &str, state: &GameState) -> bool {
     origin_digest_matches(recorded, state)

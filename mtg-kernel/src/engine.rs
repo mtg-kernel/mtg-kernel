@@ -8927,7 +8927,40 @@ pub(crate) fn restore_preflight_v1(state: &GameState) -> Result<(), (ObjectId, S
     if !state.restored_cast_receipts_v1.0 {
         return Ok(());
     }
-    guarded_restore_check_v1(|| restore_value_ranges::validate(state))
+    guarded_restore_check_v1(|| {
+        restore_value_ranges::validate(state)?;
+        nested_world_ranges_v1(state)
+    })
+}
+
+/// The saved worlds a restored game keeps for a replay, a pending graveyard
+/// order's original and an entry checkpoint's original, are read like
+/// restored games: their seats, printings and object references must lie
+/// inside their own tables before any check reads them, as Time Stop's
+/// journal worlds and #1135's Step and Advance originals are (#1152). Each
+/// nested world's own nested worlds are checked the same way, through its
+/// own preflight. A world the engine captured always passes.
+fn nested_world_ranges_v1(state: &GameState) -> Result<(), (ObjectId, String)> {
+    let nested = crate::graveyard_order_v1::pending_original(state)
+        .map(|world| ("graveyard order's original world", world))
+        .into_iter()
+        .chain(
+            crate::linked_aura_operation_v1::pending_original_worlds_v1(state)
+                .map(|world| ("entry operation's original world", world)),
+        );
+    for (name, world) in nested {
+        restore_preflight_v1(world).map_err(|(source, error)| {
+            // The refusal names an object of the nested world; the halt
+            // names one of this game, or none.
+            let source = if state.objects.try_get(source).is_some() {
+                source
+            } else {
+                ObjectId(0)
+            };
+            (source, format!("{name}: {error}"))
+        })?;
+    }
+    Ok(())
 }
 
 /// Time Stop's journal check replays the saved worlds its records decode
