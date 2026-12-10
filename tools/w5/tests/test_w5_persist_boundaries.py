@@ -302,36 +302,89 @@ class PersistBoundaries(unittest.TestCase):
                     self.restart()
                     sync.assert_any_call(self.cdir)
 
+    def interrupt_mounted_cut(self):
+        with mock.patch.object(chains, 'unmount', side_effect=InterruptedError('still mounted')), \
+                self.assertRaisesRegex(InterruptedError, 'still mounted'):
+            self.drive()
+        self.unchanged()
+        self.assertTrue(self.mounted)
+        self.assertTrue(self.marker.exists())
+        self.stop.touch()
+
     def test_marked_wall_cut_before_unmount_settles_once_under_stop(self):
-        # No new input or admission between starts. Either settle the cut or reset to the old
-        # boundary. A reset must not leave a marked stage that the next start can resurrect.
-        with self.chain(count=3):
-            with mock.patch.object(chains, 'unmount', side_effect=InterruptedError('still mounted')), \
-                    self.assertRaisesRegex(InterruptedError, 'still mounted'):
-                self.drive()
-            self.unchanged()
-            self.assertTrue(self.mounted)
-            self.assertTrue(self.marker.exists())
-            self.stop.touch()
-            outcomes = []
+        for syncfs in (False, True):
+            with self.subTest(syncfs=syncfs), self.chain(count=3, syncfs=syncfs):
+                self.interrupt_mounted_cut()
+                events = []
+
+                def unmount(native):
+                    events.append('unmount')
+                    self.unmount(native)
+
+                with mock.patch.object(chains, 'fsync_path', events.append), \
+                        mock.patch.object(chains, 'unmount', unmount):
+                    self.restart()
+                self.assertEqual(events, [self.marker, self.stage, 'unmount', self.cdir])
+                self.assertFalse(self.target.exists())
+                self.assertEqual(chains.read_commits(self.cdir)[0][-1]['how'], 'scratch-swap')
+
+    def test_marked_wall_cut_retries_marker_barriers_before_unmount(self):
+        for point in ('marker', 'directory'):
+            with self.subTest(point=point), self.chain(count=3):
+                def fail(path):
+                    if self.marker.exists() and path == (self.marker if point == 'marker' else self.stage):
+                        raise OSError('marker sync')
+
+                with mock.patch.object(chains, 'fsync_path', fail):
+                    for _ in range(2):
+                        with self.assertRaisesRegex(OSError, 'marker sync'):
+                            self.drive()
+                        self.stop.touch()
+                        self.unchanged()
+                        self.assertTrue(self.mounted)
+                        self.assertTrue(self.marker.exists())
+                self.restart()
+
+    def test_stale_marked_wall_cut_preserves_both_copies(self):
+        for mismatch in ('receipt', 'prefix', 'completion'):
+            with self.subTest(mismatch=mismatch), self.chain(count=3):
+                self.interrupt_mounted_cut()
+                if mismatch == 'receipt':
+                    path = self.native / 'iterations/000000/complete.json'
+                    path.write_bytes(path.read_bytes() + b' ')
+                elif mismatch == 'prefix':
+                    (self.native / 'iterations/000003/complete.json').write_bytes(b'{}')
+                else:
+                    (self.stage / 'completion.json').write_bytes(b'{}')
+                before = tree(self.native), tree(self.stage)
+                with self.assertRaisesRegex(chains.Stop, 'mounted wall cut'):
+                    self.drive()
+                self.unchanged()
+                self.assertTrue(self.mounted)
+                self.assertEqual((tree(self.native), tree(self.stage)), before)
+
+    def test_empty_mounted_cut_ends_at_previous_commit(self):
+        with self.chain(count=0):
+            self.interrupt_mounted_cut()
             for _ in range(2):
-                rc = self.drive()
+                self.assertEqual(self.drive(), 0)
                 self.assertTrue(self.stop.exists())
-                rows, bad = chains.read_commits(self.cdir)
-                self.assertEqual(bad, 0)
-                commits = [r['boundary'] for r in rows if r['event'] == 'commit']
-                end = chains.read(self.end)['last_valid_boundary'] if self.end.exists() else None
-                outcomes.append((rc, commits, end))
-            self.assertIn(outcomes[0], [(chains.EXIT_STOP, [4], None), (0, [4, 7], 7)])
-            self.assertEqual(outcomes[0], outcomes[1])
+                self.assertFalse(self.mounted)
+                self.assertFalse(self.stage.exists())
+                self.assertEqual(self.ledger.read_bytes(), self.prefix)
+                self.assertEqual(tree(self.previous), self.old)
+                self.assertEqual(chains.read(self.end)['last_valid_boundary'], 4)
 
     def test_corrupt_lag_predecessor_blocks_recovery_on_either_side_of_swap(self):
-        for swapped in (False, True):
-            with self.subTest(swapped=swapped), self.chain(count=3):
-                self.interrupt_swap()
-                if swapped:
+        for point in ('mounted', 'unmounted', 'renamed'):
+            with self.subTest(point=point), self.chain(count=3):
+                if point == 'mounted':
+                    self.interrupt_mounted_cut()
+                else:
+                    self.interrupt_swap()
+                if point == 'renamed':
                     self.stage.rename(self.native)
-                root = self.native if swapped else self.stage
+                root = self.native if point == 'renamed' else self.stage
                 state = root / 'iterations/000001/attempt-000000/update/s-train-state.bin'
                 original = state.read_bytes()
                 state.write_bytes(b'x' * len(original))
@@ -339,6 +392,7 @@ class PersistBoundaries(unittest.TestCase):
                 with self.assertRaises(chains.Stop):
                     self.drive()
                 self.unchanged()
+                self.assertEqual(self.mounted, point == 'mounted')
                 self.assertEqual(state.read_bytes(), b'x' * len(original))
                 state.write_bytes(original)
                 self.restart()
