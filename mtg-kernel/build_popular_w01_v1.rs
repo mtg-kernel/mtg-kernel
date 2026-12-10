@@ -40,6 +40,7 @@ pub(super) fn trigger_recipe_for(name: &str) -> &'static str {
         "Captain James T. Kirk" => "etb_or_attack:choose_one_or_if_empty_hand_one_or_more:discard_1_draw_1:create_red_officer_1_1:controlled_creatures_plus_1_0_eot",
         "Dalkovan Encampment" => "enters_tapped_unless_swamp_or_mountain;activated:2w_tap:each_attack_this_turn:create_two_tapped_attacking_red_warriors_1_1:sacrifice_next_end_step",
         "Undergrowth Leopard" => "vigilance;activated:1_sacrifice_self:destroy_target_artifact_or_enchantment",
+        "Anthropological Mission" => "cast_noncreature:quest_counter_self:draw_1:discard_1_unless_quest_at_least_3",
         _ => "",
     }
 }

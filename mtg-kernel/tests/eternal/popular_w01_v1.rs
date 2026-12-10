@@ -437,3 +437,65 @@ fn undergrowth_leopard_attacks_without_tapping_and_sacrifices_as_a_cost() {
     pool(&mut s, P0, &[], 1);
     assert!(!activatable(&mut s, cat, 0));
 }
+
+const MISSION: &str = "Anthropological Mission";
+
+#[test]
+fn anthropological_mission_only_counts_own_noncreatures_and_keeps_the_third_draw() {
+    let mut s = plains();
+    let mission = put(&mut s, P0, MISSION, Zone::Battlefield);
+    let elf = put(&mut s, P0, "Llanowar Elves", Zone::Hand);
+    pool(&mut s, P0, &[ManaColor::G], 0);
+    cast(&mut s, elf, &[]);
+    settled(&mut s);
+    let enemy = put(&mut s, P1, "Lightning Bolt", Zone::Hand);
+    pool(&mut s, P1, &[ManaColor::R], 0);
+    act(&mut s, Action::Pass);
+    cast(&mut s, enemy, &[Target::Player(P0)]);
+    settled(&mut s);
+    assert_eq!(s.objects.get(mission).counters.charge, 0);
+    for n in 1..=3 {
+        let bolt = put(&mut s, P0, "Lightning Bolt", Zone::Hand);
+        pool(&mut s, P0, &[ManaColor::R], 0);
+        cast(&mut s, bolt, &[Target::Player(P1)]);
+        if n < 3 {
+            let Some(Decision::Discard {
+                count: 1, choices, ..
+            }) = settle(&mut s)
+            else {
+                panic!("expected discard")
+            };
+            assert_eq!(choices.len(), 1);
+            assert_eq!(zone(&s, bolt), Zone::Stack);
+            act(&mut s, Action::Discard(choices));
+        }
+        settled(&mut s);
+        assert_eq!(s.objects.get(mission).counters.charge, n);
+        assert_eq!(s.players[0].hand.len(), usize::from(n == 3));
+    }
+}
+
+#[test]
+fn anthropological_mission_uses_last_known_quest_count_after_removal() {
+    for count in [2, 3] {
+        let mut s = plains();
+        let mission = put(&mut s, P0, MISSION, Zone::Battlefield);
+        s.objects.get_mut(mission).counters.charge = count;
+        let bolt = put(&mut s, P0, "Lightning Bolt", Zone::Hand);
+        let removal = put(&mut s, P1, "Disenchant", Zone::Hand);
+        pool(&mut s, P0, &[ManaColor::R], 0);
+        pool(&mut s, P1, &[ManaColor::W], 1);
+        cast(&mut s, bolt, &[Target::Player(P1)]);
+        act(&mut s, Action::Pass);
+        cast(&mut s, removal, &[Target::Object(mission)]);
+        if count < 3 {
+            let Some(Decision::Discard { choices, .. }) = settle(&mut s) else {
+                panic!("expected discard")
+            };
+            act(&mut s, Action::Discard(choices));
+        }
+        settled(&mut s);
+        assert_eq!(zone(&s, mission), Zone::Graveyard);
+        assert_eq!(s.players[0].hand.len(), usize::from(count == 3));
+    }
+}
