@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "files": [
+    "w02.json",
+    "w05.json",
+    "w06.json",
+    "w09.json"
+  ],
+  "order": [
+    "Persist",
+    "Fiery Islet",
+    "Violent Urge",
+    "Pest Control",
+    "Shattered Sanctum",
+    "Shipwreck Marsh",
+    "Stormcarved Coast",
+    "Sundown Pass",
+    "Sunbillow Verge",
+    "Day of Judgment",
+    "Lightning Helix",
+    "Inevitable Defeat",
+    "Okiba-Gang Shinobi"
+  ]
+}

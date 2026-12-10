@@ -97,12 +97,26 @@ mod build_eternal_s1o_v1;
 mod build_eternal_s1q_v1;
 mod build_eternal_v1;
 mod build_eternal_vintage_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w02_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w05_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w06_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w09_v1;
 mod build_standard_v1;
 #[allow(dead_code)]
 #[path = "../build_support/native_store_build_capture_v1.rs"]
 mod native_store_build_capture_v1;
 #[path = "../build_support/standard_lands_v1.rs"]
 mod standard_lands;
+#[cfg(feature = "popular-202612-fixtures")]
+use build_popular_w05_v1::land_fields;
+#[cfg(not(feature = "popular-202612-fixtures"))]
+use standard_lands::fields as land_fields;
 #[allow(dead_code)]
 #[path = "src/strict_source_tree_attestation_v1.rs"]
 mod strict_source_tree_attestation_v1;
@@ -2066,6 +2080,8 @@ fn main() {
                 "eternal registry schema mismatch"
             );
             data.cards.extend(eternal.cards);
+            #[cfg(feature = "popular-202612-fixtures")]
+            build_popular_v1::append(&repo_root, &mut data.cards);
         }
     }
 
@@ -3482,6 +3498,12 @@ fn standard_program_function(name: &str) -> String {
 }
 
 fn special_for(name: &str) -> Special {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(program) =
+        build_popular_w02_v1::special_for(name).or_else(|| build_popular_w06_v1::special_for(name))
+    {
+        return program;
+    }
     match name {
         "Divine Resilience" => Special::DivineResiliencePrepared,
         // Great Furnace is intentionally explicit: unlike a basic land, its
@@ -4703,6 +4725,10 @@ fn has_activated_mana_ability(card: &CardJson) -> bool {
 /// materialized from object state. Heap Gate's paid any-color ability is an
 /// additional rich definition, leaving its free colorless ability primary.
 fn primary_mana_ability_colors(card: &CardJson) -> Vec<&str> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(colors) = build_popular_w05_v1::primary_mana_ability_colors(&card.name) {
+        return colors;
+    }
     match card.name.as_str() {
         // One action identifies the whole simultaneous bundle, not a color choice.
         "Bloom Tender" => vec!["G"],
@@ -4811,6 +4837,16 @@ fn as_enters_choose_color_other_than(name: &str) -> &'static str {
 }
 
 fn additional_mana_abilities_for(name: &str) -> String {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        if let Some(abilities) = build_popular_w05_v1::additional_mana_abilities(name) {
+            return abilities;
+        }
+        let abilities = build_popular_w02_v1::additional_mana_abilities_for(name);
+        if !abilities.is_empty() {
+            return abilities.to_owned();
+        }
+    }
     if let Some(src) = standard_lands::additional_mana_abilities(name) {
         return src;
     }
@@ -5241,6 +5277,16 @@ fn escape_for(name: &str) -> String {
 /// hand-zone Islandcycling `{1}` shape: pay mana, discard the exact source,
 /// then resolve the reusable typed library search.
 fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAbilityRecipe] {
+    #[cfg(feature = "popular-202612-fixtures")]
+    for lookup in [
+        build_popular_w02_v1::activated_ability_recipes_for,
+        build_popular_w09_v1::activated_ability_recipes_for,
+    ] {
+        let recipe = lookup(name);
+        if !recipe.is_empty() {
+            return recipe;
+        }
+    }
     if let Some(recipes) = standard_lands::activated_ability_recipes(name) {
         return recipes;
     }
@@ -7565,6 +7611,17 @@ fn delve_for(name: &str) -> bool {
 /// construction lives in trigger.rs, while this token makes each selected
 /// event, target, and effect part of the generated card database identity.
 fn trigger_recipe_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    for lookup in [
+        build_popular_w02_v1::trigger_recipe_for,
+        build_popular_w06_v1::trigger_recipe_for,
+        build_popular_w09_v1::trigger_recipe_for,
+    ] {
+        let recipe = lookup(name);
+        if !recipe.is_empty() {
+            return recipe;
+        }
+    }
     match name {
         "Etali, Primal Storm" => "actual_source_attacks:captured_source_incarnation_controller:non_target:simultaneous_top_card_of_each_player_library_to_exile:empty_library_no_move:lands_remain_exiled:optional_nonland_casts_in_any_order_during_same_resolution:exact_exile_incarnations:free_base_cost_XZero_all_additional_costs_and_targets:decline_leaves_rest_exiled",
         "Thousand-Year Storm" => "ownInstantOrSorceryCast:capturedOriginalSpellAndObserverController:priorOwnCastsThisTurnExcludeCurrentAndCopies:mandatoryCopies:optionalEachTargetSlot",
@@ -10881,7 +10938,7 @@ fn codegen(cards: &[CardJson]) -> String {
             }
         )
         .unwrap();
-        let standard = standard_lands::fields(&c.name, executable);
+        let standard = land_fields(&c.name, executable);
         writeln!(
             out,
             "        enters_tapped_unless_controller: {},",
@@ -11087,7 +11144,11 @@ fn codegen(cards: &[CardJson]) -> String {
     if eternal_fixtures() {
         // `eternal-fixtures` builds: the Standard catalog plus
         // `data/eternal_v1/cards_v1.json`, versioned separately.
-        canon = String::from("kernel_carddb_eternal/v1\n");
+        canon = String::from(if cfg!(feature = "popular-202612-fixtures") {
+            "kernel_carddb_popular_202612/v1\n"
+        } else {
+            "kernel_carddb_eternal/v1\n"
+        });
     }
     if env::var_os("CARGO_FEATURE_LIMITED_FDN_FIXTURES").is_some() {
         canon.push_str("counter_target_spell_guard=bound_stack_spell_can_be_countered\n");
@@ -11423,7 +11484,7 @@ fn codegen(cards: &[CardJson]) -> String {
         });
         // Fields appended for the Standard lands enter the contract only for
         // a card that sets one, so every earlier catalog line is unchanged.
-        let standard = standard_lands::fields(
+        let standard = land_fields(
             &c.name,
             c.engine_capability != EngineCapabilityJson::NoEffect,
         );

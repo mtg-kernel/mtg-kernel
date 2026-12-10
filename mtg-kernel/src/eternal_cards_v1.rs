@@ -455,6 +455,12 @@ pub struct EternalStateV1 {
         skip_serializing_if = "crate::eternal_pauper_pf2c_v1::Pf2cStateV1::is_empty"
     )]
     pub pf2c: crate::eternal_pauper_pf2c_v1::Pf2cStateV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::popular_w02_v1::StateV1::is_empty"
+    )]
+    pub popular_w02: crate::popular_w02_v1::StateV1,
 }
 
 fn is_no_emblem(emblems: &[bool; 2]) -> bool {
@@ -863,6 +869,8 @@ pub enum EternalOpV1 {
     /// A leaf owned by Premodern wave P3i's module (Alter Reality). Appended
     /// to preserve existing stack and continuation hash discriminants.
     P3iV1(crate::eternal_premodern_p3i_v1::P3iOpV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW02V1(crate::popular_w02_v1::OpV1),
 }
 
 /// Whether `condition` triggers on its source's own arrival in the zone it
@@ -987,6 +995,8 @@ impl EternalOpV1 {
             EternalOpV1::Pf2bV1(op) => op.contains_player_choice(),
             EternalOpV1::Pf2cV1(op) => op.contains_player_choice(),
             EternalOpV1::P3iV1(op) => op.contains_player_choice(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EternalOpV1::PopularW02V1(op) => op.contains_player_choice(),
             _ => e3::contains_player_choice(self),
         }
     }
@@ -1297,6 +1307,13 @@ const ORCISH_BOWMASTERS_TRIGGERS: [TriggeredAbilityDef; 2] = [
 
 /// Triggered abilities of this module's cards.
 pub(crate) fn triggers_for(name: &str) -> &'static [TriggeredAbilityDef] {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let triggers = crate::popular_w09_v1::triggers_for(name);
+        if !triggers.is_empty() {
+            return triggers;
+        }
+    }
     // Premodern wave P2c's cards head the chain.
     let p2c = crate::eternal_premodern_p2c_v1::triggers_for(name);
     if !p2c.is_empty() {
@@ -1325,6 +1342,10 @@ pub(crate) fn triggers_for(name: &str) -> &'static [TriggeredAbilityDef] {
 
 /// Target specs of this module's triggered abilities, per ability.
 pub(crate) fn trigger_target_spec(name: &str, effect: &EffectOp) -> Option<TargetSpec> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(spec) = crate::popular_w09_v1::trigger_target_spec(name, effect) {
+        return Some(spec);
+    }
     // Sideboard wave S1a's cards fall through the other waves' trigger
     // tables, which would answer for them, so they answer first.
     if let Some(spec) = crate::eternal_sideboard_s1a_v1::trigger_target_spec(name, effect) {
@@ -1793,6 +1814,8 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) ->
         EternalOpV1::Pf2bV1(op) => crate::eternal_pauper_pf2b_v1::execute(op, ctx, state),
         EternalOpV1::Pf2cV1(op) => crate::eternal_pauper_pf2c_v1::execute(op, ctx, state),
         EternalOpV1::P3iV1(op) => crate::eternal_premodern_p3i_v1::execute(op, ctx, state),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW02V1(op) => crate::popular_w02_v1::execute(op, ctx, state),
         EternalOpV1::GainEnergy { amount } => {
             let eternal = state.eternal_v1.get_or_insert_with(Default::default);
             let counters = &mut eternal.energy[ctx.controller.index()];

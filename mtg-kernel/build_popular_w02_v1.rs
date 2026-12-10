@@ -28,9 +28,9 @@ pub(super) fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAb
 }
 pub(super) fn additional_mana_abilities_for(name: &str) -> &'static str {
     match name {
- "Fiery Islet" => "&[AdditionalManaAbilityDef { colors: &[ManaColor::U, ManaColor::R], mana_cost: Cost { pips: &[], generic: 0, x_count: 0 }, ability: ManaAbilityDef { cost: ManaAbilityCostDef::TapSelfPayLife(1), amount: ManaAbilityAmountDef::Fixed(1), controller_damage: 0, max_activations_per_turn: None } }]",
- _=> "",
- }
+        "Fiery Islet" => "&[AdditionalManaAbilityDef { colors: &[ManaColor::U, ManaColor::R], mana_cost: Cost { pips: &[], generic: 0, x_count: 0 }, ability: ManaAbilityDef { cost: ManaAbilityCostDef::TapSelfPayLife(1), amount: ManaAbilityAmountDef::Fixed(1), controller_damage: 0, max_activations_per_turn: None } }]",
+        _ => "",
+    }
 }
 pub(super) fn special_for(name: &str) -> Option<Special> {
     match name {

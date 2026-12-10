@@ -220,3 +220,14 @@ mod denial_owned_draws_v1;
 
 #[path = "eternal/text_color_change_v1.rs"]
 mod text_color_change_v1;
+
+#[path = "eternal/popular_decks_v1.rs"]
+mod popular_decks_v1;
+#[path = "eternal/popular_w02_v1.rs"]
+mod popular_w02_v1;
+#[path = "eternal/popular_w05_v1.rs"]
+mod popular_w05_v1;
+#[path = "eternal/popular_w06_v1.rs"]
+mod popular_w06_v1;
+#[path = "eternal/popular_w09_v1.rs"]
+mod popular_w09_v1;

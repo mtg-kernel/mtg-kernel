@@ -42,10 +42,18 @@ pub(crate) fn filter_targets(
     spec: TargetSpec,
     legal: &mut Vec<Target>,
 ) {
-    match (CARD_DEFS[source as usize].name,spec) {
- ("Persist",TargetSpec::CreatureCardInOwnGraveyard)=> legal.retain(|target|matches!(target, Target::Object(id) if !CARD_DEFS[state.objects.get(*id).card_def as usize].supertypes.contains(&Supertype::Legendary))),
- _=>{}
- }
+    if CARD_DEFS[source as usize].name == "Persist"
+        && spec == TargetSpec::CreatureCardInOwnGraveyard
+    {
+        legal.retain(|target| {
+            let Target::Object(id) = *target else {
+                return false;
+            };
+            !CARD_DEFS[state.objects.get(id).card_def as usize]
+                .supertypes
+                .contains(&Supertype::Legendary)
+        });
+    }
 }
 pub(crate) fn apply_entry_counters(
     state: &mut GameState,
@@ -57,7 +65,15 @@ pub(crate) fn apply_entry_counters(
         .as_ref()
         .and_then(|e| e.popular_w02.returning)
         != Some(object)
-        || crate::eternal_sideboard_s1n_v1::prevents_minus1_minus1_counters_on(state, object)
+        || input.map_or_else(
+            || {
+                crate::eternal_sideboard_s1n_v1::controls_darksteel_angel(
+                    state,
+                    state.objects.get(object).controller,
+                )
+            },
+            |captured| captured.entry_prevents_minus1_minus1_v1,
+        )
     {
         return;
     }
