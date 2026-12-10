@@ -324,3 +324,123 @@ fn pr5_k2_refuses_a_predecessor_whose_final_checkpoint_differs() {
     );
     assert!(!scratch.0.join("k2").exists());
 }
+
+// ---------------------------------------------------------------------------
+// PR5 round 2 (Astra on c8283fb3e, finding 3): a proof-backed reopen.
+
+/// The shakedown records manifest's path in its repository (D0.18's).
+const MANIFEST: &str =
+    "LANES/lead/reviews/cube-briefs-20261122/decl-20261124/d0/SHAKEDOWN-MANIFEST.md";
+
+fn git(repo: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "user.name=Fixture Lead",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "maintenance.autoDetach=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "gc.autoDetach=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+}
+
+/// A records repository on the lead branch whose manifest holds entry 1 and
+/// one resume entry of `run_id` for `batch`, each committed; returns its proof.
+fn resume_proof(dir: &Path, run_id: &str, batch: u64) -> ResumeAuthorization {
+    let repo = dir.join("records");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "lead"]);
+    let manifest = repo.join(MANIFEST);
+    fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    let mut bytes = "# Shakedown manifest\n\n".to_owned();
+    for (seq, kind, mut fields) in [
+        (1, "d0_signed", serde_json::json!({"lead_branch": "lead"})),
+        (
+            2,
+            "resume",
+            serde_json::json!({"run_id": run_id, "host_loss_evidence": "fixture host boot record",
+                "last_published_update": batch.saturating_sub(1), "resume_batch": batch}),
+        ),
+    ] {
+        fields["seq"] = seq.into();
+        fields["kind"] = kind.into();
+        fields["time_et"] = "2026-11-25 12:00 ET".into();
+        fields["prefix_sha256"] = sha256_hex(bytes.as_bytes()).into();
+        fields["files"] = serde_json::json!({});
+        bytes.push_str(&format!(
+            "## Entry {seq}: {kind}  \n\n``` json \n{}\n```\t\n",
+            serde_json::to_string_pretty(&fields).unwrap()
+        ));
+        fs::write(&manifest, &bytes).unwrap();
+        git(&repo, &["add", "--", MANIFEST]);
+        git(&repo, &["commit", "-qm", kind]);
+    }
+    ResumeAuthorization {
+        manifest,
+        manifest_sha256: sha256_hex(bytes.as_bytes()),
+        entry_seq: 2,
+        records_repository: repo,
+    }
+}
+
+#[test]
+fn pr5_r2_a_proof_backed_k2_reopen_checks_its_k1_first() {
+    // Round 2 item 3: a K2 reopen recovering an L3 host loss (an interrupted
+    // batch 1, with its signed resume entry) stands on the checked K1 and on
+    // what K2 persisted from it before recovery writes anything: a damaged copy
+    // of an inherited snapshot is refused with the store unchanged; intact, the
+    // interrupted batch is replayed.
+    let scratch = Scratch::new("proof");
+    lineage(&scratch, 1, 1);
+    let previous = completed_k1(&scratch, 1);
+    let provider = Provider::default();
+    let mut config = k2(&scratch);
+    config.update_range = [0, 2];
+    config.host_loss_policy = HostLossPolicy::ReplayInterruptedBatch;
+    let mut driver = TrainingDriver::start_continuation(&previous, config.clone()).unwrap();
+    run(&mut driver, &provider, 1);
+    drop(driver);
+    // The host loss: batch 1 pending with partial rows, the marker surviving.
+    let root = scratch.0.join("k2");
+    fs::create_dir_all(root.join("pending/update-0001/partial")).unwrap();
+    fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+    let mut resumed = config.clone();
+    resumed.resume = Some(resume_proof(&scratch.0, "test/k2", 1));
+    // B1's checkpoint-0 snapshot, which K2 inherits through K1.
+    let inherited = root.join(&previous.league[0].path);
+    let intact = fs::read(&inherited).unwrap();
+    let mut damaged = intact.clone();
+    damaged.insert(1, b' ');
+    fs::write(&inherited, &damaged).unwrap();
+    let before = tree(&root);
+    let error = TrainingDriver::open_continuation(&previous, resumed.clone())
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("inherited league snapshot"),
+        "{error}"
+    );
+    assert_eq!(tree(&root), before);
+    assert!(root.join("pending/update-0001/partial").exists());
+    fs::write(&inherited, &intact).unwrap();
+    let mut driver = TrainingDriver::open_continuation(&previous, resumed).unwrap();
+    assert_eq!(driver.next_update(), 1);
+    run(&mut driver, &provider, 1);
+    assert!(provider.0.lock().unwrap().iter().all(|pin| *pin == gate()));
+}

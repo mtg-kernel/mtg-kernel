@@ -802,6 +802,24 @@ fn mark_steps(end: u64, step: u64) -> Vec<u64> {
         .collect()
 }
 
+#[cfg(feature = "m5-driver-fixtures")]
+thread_local! {
+    static FIXTURE_PHASES: std::cell::Cell<Option<(u64, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Launcher and driver fixtures only (the test-only `m5-driver-fixtures`
+/// feature, never an M5 build; PR5 round 2): on this thread, a Q8 record sizes
+/// B1 and K1 at `phases` updates, each with one dose mark at its end, instead
+/// of from its `f`, so a test can complete B1 and K1 through the launcher's
+/// own checks. The record's exact spread, `f_raw`, `f`, flags and marks are
+/// checked as before; K2 keeps its 256 updates. `None` restores the rule.
+#[cfg(feature = "m5-driver-fixtures")]
+#[doc(hidden)]
+pub fn set_fixture_m5_phases(phases: Option<(u64, u64)>) {
+    FIXTURE_PHASES.with(|cell| cell.set(phases));
+}
+
 impl M5Sizing {
     /// Read the Gate 4 Q8 record. Every integer must match its exact `f`, the
     /// sign-off flags must match the recorded spread and halt share, and the
@@ -869,6 +887,20 @@ impl M5Sizing {
             let product = p.checked_mul(n)?;
             u64::try_from(product.div_ceil(q)).ok()
         };
+        #[cfg(feature = "m5-driver-fixtures")]
+        if let Some((b1, k1)) = FIXTURE_PHASES.with(std::cell::Cell::get) {
+            if !in_range
+                || self.b1_updates != b1
+                || self.k1_updates != k1
+                || self.b1_dose_step != b1
+                || self.k1_dose_step != k1
+                || self.k2_updates != M5_K2_UPDATES
+                || b1.checked_add(k1) != Some(self.switch_update)
+            {
+                return Err(invalid("Q8 sizes differ from the fixture's short phases"));
+            }
+            return Ok(());
+        }
         if !in_range
             || Some(self.b1_updates) != ceil(128)
             || Some(self.k1_updates) != ceil(256)

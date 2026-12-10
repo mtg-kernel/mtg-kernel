@@ -15,6 +15,9 @@ pub use tripwire::{
 };
 #[path = "cube_training_m5_v1.rs"]
 mod m5;
+#[cfg(feature = "m5-driver-fixtures")]
+#[doc(hidden)]
+pub use m5::set_fixture_m5_phases;
 pub use m5::{
     m5_lineage_run, m5_panel_digest, m5_pilot_config_sha256, m5_run_id, m5_run_phase,
     m5_strict_json, strict_from_slice, verify_m5_manifest_bytes, DoseMark, M5Phase, M5RunBinding,
@@ -1782,6 +1785,133 @@ fn verified_league(
         verified.push((entry.path.clone(), bytes));
     }
     Ok(verified)
+}
+
+/// PR5 round 2 (finding 1; rulings round 2 item 1): the roster `league` that
+/// `config`'s run carries, each snapshot checked against the run that produced
+/// it, and its verified bytes in roster order, as [`verified_league`] returns
+/// them. A roster carries across segments unchanged (D11.5): a pick phase or a
+/// continuation starts with the roster of its checkpoint 0, inherited from its
+/// predecessor in the same lineage root (the builder its `boundary` names, the
+/// run its `continues` names), and appends its own snapshots. Update numbers
+/// repeat across runs, so a snapshot is matched to its producing run by its
+/// place in the roster and by the run, segment, update and head counts it
+/// records, and is checked against that run's commit, never by its number
+/// alone. An inherited snapshot's copy here must be, byte for byte, the bytes
+/// its producing run committed (checked recursively). A builder's checkpoint-0
+/// snapshot has no commit: it must be that builder's own snapshot of the model
+/// its checkpoint 0 publishes.
+fn verified_league_by_origin(
+    config: &RunConfig,
+    league: &[LeagueEntry],
+    host: Option<&str>,
+) -> Result<Vec<(String, Vec<u8>)>, TrainingDriverError> {
+    let root = &config.root;
+    let Some(inherited) = Inherited::of(config) else {
+        if Inherited::present(config) {
+            return Err(invalid("a run carries one boundary kind"));
+        }
+        let verified = verified_league(root, league, host)?;
+        check_produced_by(config, league, &verified)?;
+        return Ok(verified);
+    };
+    let initial: Checkpoint = read_json(&root.join("initial/checkpoint.json"))?;
+    initial.validate().map_err(as_damage)?;
+    let carried = initial.league.as_slice();
+    if league.len() < carried.len() || league[..carried.len()] != *carried {
+        return Err(damaged(
+            "the league does not extend the roster its checkpoint 0 inherited",
+        ));
+    }
+    let (from_predecessor, own) = league.split_at(carried.len());
+    let predecessor_run = match &inherited {
+        Inherited::Pick(boundary) => boundary.builder_run.clone(),
+        Inherited::Continue(continues) => continues.run.clone(),
+    };
+    let lineage_root = root
+        .parent()
+        .ok_or_else(|| invalid("a run root lies in its lineage root"))?;
+    let mut predecessor: RunConfig =
+        read_json(&lineage_root.join(&predecessor_run).join("run.json"))?;
+    predecessor.root = lineage_root.join(&predecessor_run);
+    let want_segment = match &inherited {
+        Inherited::Pick(_) => Segment::BuilderOnly,
+        Inherited::Continue(_) => Segment::PickPhase,
+    };
+    // The same lineage: an M5 predecessor is the lineage's own B1 (before K1)
+    // or K1 (before K2), under the same binding lineage.
+    let same_lineage = match (&config.m5, &predecessor.m5) {
+        (Some(mine), Some(theirs)) => {
+            let phase = match &inherited {
+                Inherited::Pick(_) => m5::M5Phase::B1,
+                Inherited::Continue(_) => m5::M5Phase::K1,
+            };
+            mine.lineage == theirs.lineage && predecessor_run == m5::m5_run_id(phase, mine.lineage)
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    if predecessor.run != predecessor_run
+        || predecessor.segment != want_segment
+        || predecessor.namespace != config.namespace
+        || !same_lineage
+    {
+        return Err(damaged(format!(
+            "{}'s predecessor {predecessor_run} is not the run its boundary names in this lineage",
+            config.run
+        )));
+    }
+    let mut verified = verified_league_by_origin(&predecessor, from_predecessor, host)?;
+    // The copies this run holds are the producing runs' committed bytes.
+    for (path, bytes) in &verified {
+        if read_regular_file_v1(root.join(path))? != *bytes {
+            return Err(damaged(format!(
+                "inherited league snapshot {path} differs from its producing run's bytes"
+            )));
+        }
+    }
+    let own_verified = verified_league(root, own, host)?;
+    check_produced_by(config, own, &own_verified)?;
+    verified.extend(own_verified);
+    Ok(verified)
+}
+
+/// Each of `entries`, verified as `verified`, is a snapshot `config`'s run
+/// produced: the run, segment, update and head counts its bytes record are the
+/// entry's and this run's. A builder's checkpoint-0 snapshot is its own
+/// snapshot of the model its published checkpoint 0 carries.
+fn check_produced_by(
+    config: &RunConfig,
+    entries: &[LeagueEntry],
+    verified: &[(String, Vec<u8>)],
+) -> Result<(), TrainingDriverError> {
+    for (entry, (path, bytes)) in entries.iter().zip(verified) {
+        let snapshot: Checkpoint = m5::strict_from_slice(bytes).map_err(as_damage)?;
+        if snapshot.run != config.run
+            || snapshot.segment != config.segment
+            || entry.segment != config.segment
+            || snapshot.update != entry.update
+            || snapshot.head_updates != entry.head_updates
+        {
+            return Err(damaged(format!(
+                "league snapshot {path} was not produced by {} at update {}",
+                config.run, entry.update
+            )));
+        }
+        if entry.update == 0 {
+            let initial: Checkpoint = read_json(&config.root.join("initial/checkpoint.json"))?;
+            initial.validate().map_err(as_damage)?;
+            if config.segment != Segment::BuilderOnly
+                || json_bytes(&initial.model)? != json_bytes(&snapshot.model)?
+            {
+                return Err(damaged(format!(
+                    "league snapshot {path} is not {}'s own checkpoint-0 snapshot",
+                    config.run
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The league snapshot and checkpoint 0 a fresh builder open writes, as
@@ -4197,21 +4327,27 @@ impl TrainingDriver {
     /// inherit from the completed builder `builder` (its verified plan, with
     /// `root`), checked as `start_pick_phase` checks them, so a plan refuses
     /// before anything is written.
-    pub fn check_builder_league(builder: &RunConfig) -> Result<(), TrainingDriverError> {
-        let host = builder.runtime_host.as_deref();
-        let last = published_update_indices(&builder.root, host)?
+    /// The roster a completed predecessor (B1 before K1, K1 before K2) hands
+    /// on, from its last published checkpoint, each snapshot checked against
+    /// the run that produced it (PR5 round 2, finding 1), before anything is
+    /// written.
+    pub fn check_predecessor_league(previous: &RunConfig) -> Result<(), TrainingDriverError> {
+        let host = previous.runtime_host.as_deref();
+        let last = published_update_indices(&previous.root, host)?
             .last()
             .copied()
-            .ok_or_else(|| invalid("empty builder segment"))?;
+            .ok_or_else(|| invalid("empty predecessor segment"))?;
         let checkpoint: Checkpoint = read_json(
-            &builder
+            &previous
                 .root
                 .join("updates")
                 .join(update_name(last))
                 .join("checkpoint.json"),
         )?;
         checkpoint.validate()?;
-        verified_league(&builder.root, &checkpoint.league, host).map(|_| ())
+        let mut previous = previous.clone();
+        previous.root = store_root(&previous.root)?;
+        verified_league_by_origin(&previous, &checkpoint.league, host).map(|_| ())
     }
 
     /// Round 22 finding 1: the generated files beyond run.json that a fresh
@@ -4560,6 +4696,10 @@ impl TrainingDriver {
                 ));
             }
             Inherited::set(&mut config, staged);
+            // PR5 round 2 (finding 3): the M5 policy holds on the persisted
+            // inheritance (only K2 continues, its own lineage's K1), checked
+            // once it is adopted and before any write.
+            config.validate()?;
             check_run_plan(&record.config, &config)?;
             store.publish(initial_path.clone(), json_bytes(&record.checkpoint)?)?;
             if !store.exists(&run_path)? {
@@ -4809,9 +4949,10 @@ impl TrainingDriver {
         }
         let (model, optimizer) = Self::pick_initial_state(previous)?;
         // Round 21 finding 1: every inherited league snapshot is read and
-        // checked before the pick phase's directory or lock is created.
-        let league = verified_league(
-            &previous.config.root,
+        // checked before the pick phase's directory or lock is created; PR5
+        // round 2: each against the run that produced it.
+        let league = verified_league_by_origin(
+            &previous.config,
             &previous.league,
             previous.config.runtime_host.as_deref(),
         )?;
@@ -4844,13 +4985,10 @@ impl TrainingDriver {
         previous: &Self,
         mut config: RunConfig,
     ) -> Result<Self, TrainingDriverError> {
-        Self::check_continuation(previous, &mut config)?;
+        // PR5 round 2 (finding 1): the roster's snapshots are checked against
+        // the runs that produced them, and these are the bytes copied.
+        let league = Self::check_continuation(previous, &mut config)?;
         let (model, optimizer) = Self::continued_state(previous)?;
-        let league = verified_league(
-            &previous.config.root,
-            &previous.league,
-            previous.config.runtime_host.as_deref(),
-        )?;
         Self::open_from_state(
             config,
             previous.rows.clone(),
@@ -4874,13 +5012,16 @@ impl TrainingDriver {
     /// with `planned_continuation_files`: a completed pick phase and a new
     /// pick-phase run in the same namespace and mode, equal pins, an M5 binding
     /// that only adds the gate's config digest (or none on either side), and the
-    /// predecessor's final published checkpoint equal to the state it carries.
-    /// The M5 policy (only K2 continues, and only its own lineage's K1) is
-    /// `validate_m5`'s, on the `continues` this records.
+    /// predecessor's final published checkpoint equal to the state it carries,
+    /// and (PR5 round 2, finding 1) every snapshot of the roster it carries
+    /// checked against the run that produced it. Returns those snapshots'
+    /// verified bytes, the ones a continuation copies. The M5 policy (only K2
+    /// continues, and only its own lineage's K1) is `validate_m5`'s, on the
+    /// `continues` this records.
     fn check_continuation(
         previous: &Self,
         config: &mut RunConfig,
-    ) -> Result<(), TrainingDriverError> {
+    ) -> Result<Vec<(String, Vec<u8>)>, TrainingDriverError> {
         check_stop_ledger(&previous.config.root)?;
         if previous.config.segment != Segment::PickPhase
             || config.segment != Segment::PickPhase
@@ -4949,7 +5090,7 @@ impl TrainingDriver {
                 "the predecessor's final published checkpoint differs from the state it carries",
             ));
         }
-        Ok(())
+        verified_league_by_origin(&previous.config, &previous.league, host)
     }
 
     /// K2's initial model and optimizer: K1's final state, unchanged.
@@ -4968,8 +5109,26 @@ impl TrainingDriver {
         previous: &Self,
         config: &RunConfig,
     ) -> Result<Vec<(String, Vec<u8>)>, TrainingDriverError> {
+        let (record, _) = Self::planned_continuation(previous, config)?;
+        Ok(vec![
+            ("run.json".to_owned(), json_bytes(&record.config)?),
+            (
+                "initial/checkpoint.json".to_owned(),
+                json_bytes(&record.checkpoint)?,
+            ),
+            ("pick-boundary.json".to_owned(), json_bytes(&record)?),
+        ])
+    }
+
+    /// The boundary record a fresh continuation of `previous` stages (its
+    /// derived `run.json` plan and checkpoint 0), with the roster snapshots
+    /// `check_continuation` verified. Read-only.
+    fn planned_continuation(
+        previous: &Self,
+        config: &RunConfig,
+    ) -> Result<(BoundaryRecord, Vec<(String, Vec<u8>)>), TrainingDriverError> {
         let mut config = config.clone();
-        Self::check_continuation(previous, &mut config)?;
+        let league = Self::check_continuation(previous, &mut config)?;
         let (model, optimizer) = Self::continued_state(previous)?;
         derive_published_fields(&mut config, &model_layout_pin(&model))?;
         Inherited::set(
@@ -4988,15 +5147,75 @@ impl TrainingDriver {
             pin_reasons(&config, 0),
             optimizer.head_updates,
         )?;
-        let record = BoundaryRecord { config, checkpoint };
-        Ok(vec![
-            ("run.json".to_owned(), json_bytes(&record.config)?),
-            (
-                "initial/checkpoint.json".to_owned(),
-                json_bytes(&record.checkpoint)?,
-            ),
-            ("pick-boundary.json".to_owned(), json_bytes(&record)?),
-        ])
+        Ok((BoundaryRecord { config, checkpoint }, league))
+    }
+
+    /// PR5 round 2 (finding 3; rulings round 2 item 3): a prepared
+    /// continuation's (K2's) persisted state checked, read-only, against the
+    /// completed predecessor `previous` (K1) that preparation and every reopen
+    /// use. `previous` must still permit the continuation (`check_continuation`,
+    /// the roster's origins included), and what the run persisted must stand on
+    /// `previous`'s committed endpoint: its boundary journal and, once published,
+    /// its `run.json`, each the plan a fresh preparation from `previous` derives,
+    /// with that `continues`; its checkpoint 0, staged and published, byte for
+    /// byte that preparation's (model, Adam moments and step counters, head
+    /// counts, league and lineage); and each inherited league snapshot's copy
+    /// its producing run's bytes. Any difference is refused before a reopen,
+    /// a proof-backed recovery included, writes anything.
+    pub fn check_continuation_store(
+        previous: &Self,
+        config: &RunConfig,
+    ) -> Result<(), TrainingDriverError> {
+        let (planned, league) = Self::planned_continuation(previous, config)?;
+        let root = store_root(&config.root)?;
+        let checkpoint = json_bytes(&planned.checkpoint)?;
+        let same_plan = |saved: &RunConfig| -> Result<(), TrainingDriverError> {
+            if saved.continues != planned.config.continues || saved.boundary.is_some() {
+                return Err(damaged(
+                    "the continuation's boundary differs from its predecessor's committed endpoint",
+                ));
+            }
+            check_run_plan(saved, &planned.config)
+        };
+        let journal: BoundaryRecord = read_json(&root.join("pick-boundary.json"))?;
+        same_plan(&journal.config)?;
+        if json_bytes(&journal.checkpoint)? != checkpoint {
+            return Err(damaged(
+                "the continuation's staged checkpoint 0 differs from its predecessor's committed endpoint",
+            ));
+        }
+        let run_path = root.join("run.json");
+        if unlinked_entry(&root, &run_path)?.is_some() {
+            same_plan(&read_json(&run_path)?)?;
+        }
+        let initial = root.join("initial/checkpoint.json");
+        if unlinked_entry(&root, &initial)?.is_some()
+            && read_regular_file_v1(&initial)? != checkpoint
+        {
+            return Err(damaged(
+                "the continuation's checkpoint 0 differs from its predecessor's committed endpoint",
+            ));
+        }
+        // The copies were published before the journal was staged.
+        for (path, bytes) in &league {
+            if read_regular_file_v1(root.join(path))? != *bytes {
+                return Err(damaged(format!(
+                    "inherited league snapshot {path} differs from its producing run's bytes"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// PR5 round 2 (finding 3): reopen a prepared continuation (K2) on its
+    /// checked predecessor `previous` (K1, opened read-only), only after
+    /// [`Self::check_continuation_store`] holds.
+    pub fn open_continuation(
+        previous: &Self,
+        config: RunConfig,
+    ) -> Result<Self, TrainingDriverError> {
+        Self::check_continuation_store(previous, &config)?;
+        Self::open_existing_pick_phase(config, previous.rows.clone())
     }
 
     /// The pick phase's initial model and optimizer, from the completed builder.

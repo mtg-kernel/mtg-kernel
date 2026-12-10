@@ -196,6 +196,13 @@ impl Admitted {
         &self.tables.pool
     }
 
+    /// Tests: the model card rows admission loaded (PR5 round 2: the driver
+    /// trains the short lineage on the launcher's own configs with them).
+    #[cfg(test)]
+    pub(super) fn rows(&self) -> Arc<mtg_kernel::cube_draft_build_v1::model::ModelCardRowsV1> {
+        self.tables.rows.clone()
+    }
+
     /// The admitted manifest's entries and sidecar directory, for the one
     /// resolver of the authorized host (round B2).
     pub(super) fn pinned(&self) -> ManifestView<'_> {
@@ -1824,12 +1831,14 @@ pub(super) fn launch(
                 // lock below is taken. A gate entry, valid or not, goes on to
                 // the lock and admission, which checks its signature.
                 if let Some((M5Phase::K2, lineage)) = m5_run_phase(&args.run) {
-                    let gated = pinned_manifest(&inputs).ok().map(|(_, entries)| {
-                        entries
-                            .iter()
-                            .any(|e| e["kind"] == "m5_pilot" && e["role"] == "gate")
-                    });
-                    if gated == Some(false) {
+                    // Round 2 item 2: a manifest that cannot be read is that
+                    // failure, refused before the lock, never the lock-taking path.
+                    let (_, entries) = pinned_manifest(&inputs)
+                        .map_err(|error| external("M5-MANIFEST.md", error))?;
+                    let gated = entries
+                        .iter()
+                        .any(|e| e["kind"] == "m5_pilot" && e["role"] == "gate");
+                    if !gated {
                         let admitted = admit(&inputs)
                             .map_err(|error| external("the M5 admitted inputs", error))?;
                         k2_entry(args, &inputs, &admitted, lineage)?;
@@ -2175,56 +2184,126 @@ impl std::fmt::Display for K2Paused {
 
 impl std::error::Error for K2Paused {}
 
-/// PR5 (rulings Q3), K2's entry, read-only and before the lineage lock: with
-/// Gate 5's signed gate entry K2 proceeds to its plan. Without it, a K2 whose
-/// lineage's K1 is not complete is refused as such first; on a host that may
-/// run it, K2 pauses ([`K2Paused`]); a host binding that is another's or unknown
-/// keeps its own refusal. `launch` calls it before taking the lineage lock;
-/// `plan` calls it again, where only a K2 with a gate entry still arrives.
+/// PR5 (rulings Q3; round 2 item 2), K2's entry, read-only and before the
+/// lineage lock. With Gate 5's signed gate entry K2 proceeds to its plan.
+/// Without it, the lineage's host custody is decided first, as every launch
+/// decides it: another host or an unreadable record keeps its own refusal, and
+/// a lineage with no committed host record has no completed K1. On this host,
+/// K2 pauses ([`K2Paused`]) only when [`checked_k1`], the authoritative check
+/// K2's preparation and reopen use, accepts its lineage's K1: its admitted
+/// training entry and pins, its verified run.json, an inactive run, a coherent
+/// committed prefix to its last update and a final checkpoint that stands,
+/// with every league snapshot checked against its producing run. Anything else
+/// is refused as not a completed K1, naming its cause, with advice that clears
+/// nothing. `launch` calls it before taking the lineage lock; `plan` calls it
+/// again, where only a K2 with a gate entry still arrives.
 fn k2_entry(args: &Args, inputs: &M5Inputs, admitted: &Admitted, lineage: u64) -> ResultBox<()> {
     if unique(&admitted.entries, "m5_pilot", |e| e["role"] == "gate")?.is_some() {
         return Ok(());
     }
     let k1_run = m5_run_id(M5Phase::K1, lineage);
-    let shared = SharedPins::read(inputs, admitted)?;
-    let k1_args = Args {
-        run: k1_run.clone(),
-        resume: None,
-        ..args.clone()
-    };
-    let k1 = config_with(
-        &k1_args,
-        inputs,
-        admitted,
-        &k1_run,
-        OpenIntent::ReadCompletedBuilder,
-        &shared,
-    )?;
+    let builder_run = m5_run_id(M5Phase::B1, lineage);
     let machine = admitted.machine_host.as_str();
     let binding = observe_binding(&args.root, lineage, machine, Some(admitted.pinned()));
-    if k1.preflight_open().is_err() {
+    match &binding {
+        Binding::OtherHost(host) => {
+            return Err(refused(
+                &args.run,
+                &builder_run,
+                Some(host.clone()),
+                "is bound to a host other than this machine",
+                Recovery::AuthorizedElsewhere,
+                binding.clone(),
+            ))
+        }
+        Binding::Unknown => {
+            return Err(refused(
+                &args.run,
+                &builder_run,
+                None,
+                "has a host record that could not be read",
+                Recovery::LeadClears,
+                Binding::Unknown,
+            ))
+        }
+        Binding::Absent => {
+            return Err(refused(
+                &args.run,
+                &k1_run,
+                None,
+                "is not a completed K1: its lineage has no committed host record",
+                Recovery::Inspect,
+                Binding::Absent,
+            ))
+        }
+        Binding::ThisHost => {}
+    }
+    let shared = SharedPins::read(inputs, admitted)?;
+    if let Err(error) = checked_k1(args, inputs, admitted, lineage, &shared) {
         return Err(refused(
             &args.run,
             &k1_run,
             None,
-            "is not a completed K1: K2 starts only at its lineage's completed K1",
+            &format!("is not a completed K1 that K2 can continue ({error})"),
             Recovery::Inspect,
             binding,
         ));
     }
-    let paused = InterruptedPreparation {
+    Err(Box::new(K2Paused(InterruptedPreparation {
         run: args.run.clone(),
         requested: args.run.clone(),
         host: None,
         state: "waits for Gate 5's signed gate pin".to_owned(),
         recovery: effective_kind(Recovery::AwaitGate, &binding),
-        binding: binding.clone(),
+        binding,
+    })))
+}
+
+/// PR5 round 2 (items 1 to 3): K2's one checked predecessor, read-only, for
+/// its pause, its preparation and every reopen. The lineage's K1 has its
+/// admitted training entry and prefix, and its run.json is the one that entry
+/// pins (stale pins are refused); it is inactive, with a coherent committed
+/// prefix to its last update (the driver's read-only open of a completed pick
+/// phase), and every league snapshot it carries stands on the run that produced
+/// it. Returns K1's verified plan and its read-only driver; the continuation's
+/// own checks (`TrainingDriver::check_continuation_store`, the final checkpoint
+/// among them) run on that driver.
+fn checked_k1(
+    args: &Args,
+    inputs: &M5Inputs,
+    admitted: &Admitted,
+    lineage: u64,
+    shared: &SharedPins,
+) -> ResultBox<(RunConfig, TrainingDriver)> {
+    let k1_run = m5_run_id(M5Phase::K1, lineage);
+    let k1_entry = training_entry(&admitted.entries, &k1_run)?
+        .ok_or_else(|| format!("missing {k1_run} entry"))?;
+    let k1_args = Args {
+        run: k1_run.clone(),
+        resume: None,
+        ..args.clone()
     };
-    let error: Box<dyn std::error::Error> = match binding {
-        Binding::Absent | Binding::ThisHost => Box::new(K2Paused(paused)),
-        Binding::OtherHost(_) | Binding::Unknown => Box::new(paused),
-    };
-    Err(error)
+    let mut previous = config_with(
+        &k1_args,
+        inputs,
+        admitted,
+        &k1_run,
+        OpenIntent::ReadCompletedBuilder,
+        shared,
+    )?;
+    previous.manifest_prefix_sha256 = Some(
+        k1_entry["prefix_sha256"]
+            .as_str()
+            .ok_or_else(|| format!("missing {k1_run} prefix"))?
+            .to_owned(),
+    );
+    let saved = verify_m5_run(&previous, k1_entry, &admitted.machine_host)?;
+    let previous = predecessor_plan(previous, saved);
+    previous.preflight_open()?;
+    TrainingDriver::check_predecessor_league(&previous)?;
+    let k1 =
+        TrainingDriver::open_existing_pick_phase(previous.clone(), admitted.tables.rows.clone())?;
+    Ok((previous, k1))
 }
 
 /// Refinement 6, plan: takes the lineage lock, then runs every check that can
@@ -2443,47 +2522,28 @@ fn plan(
     };
     // K1 preparation: the predecessor's entry, verified run.json and completed
     // state, all before any write.
-    let predecessor = if args.prepare && phase == M5Phase::K2 {
-        // PR5 (rulings Q4): K2's predecessor is its lineage's completed K1,
-        // opened read-only with the plan its verified run.json records; K2's
-        // generated files are derived from it and scanned before any write.
-        let k1_run = m5_run_id(M5Phase::K1, lineage);
-        let k1_entry = training_entry(&admitted.entries, &k1_run)?
-            .ok_or_else(|| format!("missing {k1_run} entry"))?;
-        let k1_args = Args {
-            run: k1_run.clone(),
-            resume: None,
-            ..args.clone()
-        };
-        let mut previous = config_with(
-            &k1_args,
-            inputs,
-            admitted,
-            &k1_run,
-            OpenIntent::ReadCompletedBuilder,
-            &shared,
-        )?;
-        previous.manifest_prefix_sha256 = Some(
-            k1_entry["prefix_sha256"]
-                .as_str()
-                .ok_or_else(|| format!("missing {k1_run} prefix"))?
-                .to_owned(),
-        );
-        let saved = verify_m5_run(&previous, k1_entry, machine)?;
-        let previous = predecessor_plan(previous, saved);
-        previous.preflight_open()?;
-        TrainingDriver::check_builder_league(&previous)?;
-        let k1 = TrainingDriver::open_existing_pick_phase(previous.clone(), rows.clone())?;
-        let files = TrainingDriver::planned_continuation_files(&k1, &config)?;
-        drop(k1);
-        for (path, bytes) in files {
-            check_generated(&path, &bytes, machine)?;
-            if path == "run.json" {
-                planned_run_json = Some(bytes);
-            } else {
-                planned_files.push((path, bytes));
+    let predecessor = if phase == M5Phase::K2 {
+        // PR5 (rulings Q4; round 2 items 1 to 3): K2's predecessor is its
+        // lineage's completed K1, the one checked predecessor of its pause, its
+        // preparation and every reopen. A preparation derives K2's generated
+        // files from it and scans them before any write; a reopen checks what
+        // K2 persisted against it, before any write, a proof-backed recovery's
+        // included.
+        let (previous, k1) = checked_k1(args, inputs, admitted, lineage, &shared)?;
+        if args.prepare {
+            let files = TrainingDriver::planned_continuation_files(&k1, &config)?;
+            for (path, bytes) in files {
+                check_generated(&path, &bytes, machine)?;
+                if path == "run.json" {
+                    planned_run_json = Some(bytes);
+                } else {
+                    planned_files.push((path, bytes));
+                }
             }
+        } else {
+            TrainingDriver::check_continuation_store(&k1, &config)?;
         }
+        drop(k1);
         Some(previous)
     } else if args.prepare && !is_builder {
         let builder_entry = training_entry(&admitted.entries, &builder_run)?
@@ -2502,7 +2562,7 @@ fn plan(
         // Round 21 finding 1: every league snapshot K1 inherits is checked
         // against its pin and committed bytes before anything is written; store
         // damage there is a typed refusal (round 22 finding 2).
-        TrainingDriver::check_builder_league(&previous)?;
+        TrainingDriver::check_predecessor_league(&previous)?;
         // Refinement 8 and round 22 finding 1: K1's generated files (run.json,
         // checkpoint 0, boundary journal) are derived from the builder, opened
         // read-only (it writes nothing), and scanned before any write; apply
@@ -2656,9 +2716,15 @@ fn apply(
             open_builder(config)?
         } else if let Some(previous) = predecessor {
             if m5_run_phase(run).is_some_and(|(phase, _)| phase == M5Phase::K2) {
-                // PR5: K2 continues its lineage's completed K1, opened read-only.
+                // PR5: K2 continues its lineage's completed K1, opened read-only:
+                // a preparation starts the continuation, and a reopen (round 2
+                // item 3) opens only on what that K1 still supports.
                 let k1 = TrainingDriver::open_existing_pick_phase(previous, rows.clone())?;
-                TrainingDriver::start_continuation(&k1, config)?
+                if args.prepare {
+                    TrainingDriver::start_continuation(&k1, config)?
+                } else {
+                    TrainingDriver::open_continuation(&k1, config)?
+                }
             } else {
                 let builder = open_builder(previous)?;
                 TrainingDriver::start_pick_phase(&builder, config)?

@@ -95,27 +95,43 @@ fn whole(root: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
 }
 
 #[test]
-fn pr5_k2_without_gate_5_pauses_at_entry_and_writes_nothing() {
-    // Rulings Q3: with K1 complete and no Gate 5, m5-prepare and m5-run of k2
-    // are K2Paused, before any write (the lineage lock included), with advice
-    // that clears nothing and the launcher's own exit status.
+fn pr5_k2_without_gate_5_pauses_only_on_a_checked_k1() {
+    // Rulings Q3 with round 2 item 2: K2 pauses (status 75) only on its
+    // lineage's checked, completed K1 (pr5_r2_tests, on a trained lineage).
+    // A K1 that only has the files of one (run.json, its lock and a last
+    // commit, each `{}`) is refused as not a completed K1, naming the cause,
+    // never paused, before any write: the lineage lock included.
     let root = Scratch::new();
     let (_, spec) = m5_fixture(&root.0);
     lineage_through_k1(&root.0, &spec, true);
     for stage in ["m5-prepare", "m5-run"] {
-        let before = whole(&root.0);
         fs::write(root.0.join("m5-inputs"), spec.to_string()).unwrap();
+        let before = whole(&root.0);
         let error = m5_launch_unchecked(&m5_args(&root.0, stage, "k2")).unwrap_err();
         assert_eq!(whole(&root.0), before, "{stage}: {error}");
-        assert!(error.is::<m5::K2Paused>(), "{stage}: {error}");
-        assert_eq!(exit_status(error.as_ref()), m5::K2_PAUSED_EXIT);
+        assert!(!error.is::<m5::K2Paused>(), "{stage}: {error}");
+        assert_eq!(exit_status(error.as_ref()), 1);
         let message = error.to_string();
-        assert!(message.contains("Gate 5"), "{message}");
+        assert!(message.contains("not a completed K1"), "{message}");
         assert!(message.contains("nothing is cleared"), "{message}");
-        assert!(!message.contains("have the lead clear"), "{message}");
+        assert_eq!(m5_refusal(error.as_ref()).0, m5::Recovery::Inspect);
         assert!(!m5::lineage_lock_path(&root.0, 1).exists());
         assert!(!root.0.join("k2").exists());
     }
+    // The pause's own status and advice, as the recovery table gives them.
+    let paused = m5::K2Paused(m5::InterruptedPreparation {
+        run: "k2".to_owned(),
+        requested: "k2".to_owned(),
+        host: None,
+        state: "waits for Gate 5's signed gate pin".to_owned(),
+        recovery: m5::Recovery::AwaitGate,
+        binding: m5::Binding::ThisHost,
+    });
+    let paused: Box<dyn std::error::Error> = Box::new(paused);
+    assert_eq!(exit_status(paused.as_ref()), m5::K2_PAUSED_EXIT);
+    let message = paused.to_string();
+    assert!(message.contains("Gate 5"), "{message}");
+    assert!(message.contains("nothing is cleared"), "{message}");
     // A refusal that is no pause keeps the launcher's usual status.
     assert_eq!(
         exit_status(&*Box::<dyn std::error::Error>::from("refused")),

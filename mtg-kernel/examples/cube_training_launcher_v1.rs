@@ -724,6 +724,15 @@ fn emit(value: Value) -> ResultBox<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: `advance` exits cleanly after this many published updates on this
+    /// thread, as a stop between updates does (PR5 round 2: a K2 run of one
+    /// update, then its reopen).
+    pub(crate) static TEST_UPDATE_LIMIT: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn advance(
     driver: &mut TrainingDriver,
     run_id: &str,
@@ -731,6 +740,8 @@ fn advance(
     pilots: &dyn PilotProvider,
     mut output: impl FnMut(Value) -> ResultBox<()>,
 ) -> ResultBox<bool> {
+    #[cfg(test)]
+    let mut published = 0u64;
     loop {
         let outcome = driver.run_next_update(pool, pilots)?;
         let (status, update, stop) = match &outcome {
@@ -747,6 +758,19 @@ fn advance(
             output(receipt.clone())?;
         }
         if matches!(outcome, RunOutcome::Published { .. }) {
+            #[cfg(test)]
+            {
+                published += 1;
+                if TEST_UPDATE_LIMIT
+                    .get()
+                    .is_some_and(|limit| published >= limit)
+                {
+                    receipt["event"] = json!("exit");
+                    receipt["status"] = json!("test-limit");
+                    output(receipt)?;
+                    return Ok(true);
+                }
+            }
             continue;
         }
         receipt["event"] = json!("exit");

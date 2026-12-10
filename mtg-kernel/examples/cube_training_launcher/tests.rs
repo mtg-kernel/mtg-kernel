@@ -4612,3 +4612,9 @@ mod b4_tests;
 // PR5 part A: Gate 5, K2's pause and pilot, and K2-phase reads under the gate.
 #[path = "pr5_tests.rs"]
 mod pr5_tests;
+
+// PR5 round 2: K2 on a short lineage trained through its league snapshots
+// (the test-only m5-driver-fixtures feature gives the short configuration).
+#[cfg(feature = "m5-driver-fixtures")]
+#[path = "pr5_r2_tests.rs"]
+mod pr5_r2_tests;
