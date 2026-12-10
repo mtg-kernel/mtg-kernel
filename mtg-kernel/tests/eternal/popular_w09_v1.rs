@@ -1,0 +1,181 @@
+//! Native rules tests for the December 2026 extension, lane 09.
+#![cfg(feature = "popular-202612-fixtures")]
+
+use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
+use mtg_kernel::engine::{self, Action, Decision};
+use mtg_kernel::ids::{ObjectId, PlayerId};
+use mtg_kernel::mana::ManaColor;
+use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Zone};
+
+const P0: PlayerId = PlayerId::P0;
+const P1: PlayerId = PlayerId::P1;
+fn id(name: &str) -> u16 {
+    card_id_by_name(name).unwrap_or_else(|| panic!("{name}"))
+}
+
+fn game(library: &[&str]) -> GameState {
+    let ids: Vec<u16> = library.iter().map(|name| id(name)).collect();
+    let mut state = GameState::new_from_libraries(
+        &ids,
+        &ids,
+        |id| CARD_DEFS[id as usize].object_name.into(),
+        0x5046_0000_0000 + 0x3261,
+    );
+    state.active_player = P0;
+    state.priority_player = P0;
+    state.step = Step::Main1;
+    state
+}
+
+fn plains() -> GameState {
+    game(&["Plains"; 20])
+}
+
+fn put(state: &mut GameState, player: PlayerId, name: &str, zone: Zone) -> ObjectId {
+    let card_def = id(name);
+    let object = state.objects.push(GameObject {
+        card_def,
+        name: CARD_DEFS[card_def as usize].object_name.into(),
+        owner: player,
+        controller: player,
+        zone,
+        tapped: false,
+        summoning_sick: false,
+        damage: 0,
+        counters: Default::default(),
+        attachments: Vec::new(),
+        v4: ObjectStateV4::from_card_def(card_def),
+        spell_copy_origin: None,
+        plotted_turn: None,
+        zone_change_count: 0,
+    });
+    let seat = &mut state.players[player.index()];
+    match zone {
+        Zone::Hand => seat.hand.push(object),
+        Zone::Battlefield => seat.battlefield.push(object),
+        Zone::Graveyard => seat.graveyard.push(object),
+        Zone::Exile => state.exile.push(object),
+        Zone::Library => seat.library.insert(0, object),
+        _ => panic!("helper zone"),
+    }
+    object
+}
+
+fn pool(state: &mut GameState, player: PlayerId, colored: &[ManaColor], colorless: u8) {
+    let pool = &mut state.players[player.index()].mana_pool;
+    for color in colored {
+        pool[color.pool_index()] += 1;
+    }
+    pool[ManaColor::C.pool_index()] += colorless;
+}
+
+fn zone(state: &GameState, object: ObjectId) -> Zone {
+    state.objects.get(object).zone
+}
+
+fn next(state: &mut GameState) -> Decision {
+    let decision = engine::advance_until_decision(state);
+    assert!(
+        !matches!(decision, Decision::Halted { .. }),
+        "{decision:?}\nstack: {:#?}\npending triggers: {:#?}",
+        state.stack,
+        state.engine.pending_triggers
+    );
+    decision
+}
+
+fn act(state: &mut GameState, action: Action) {
+    // The answer replies to the decision the driver issues for this world.
+    let _ = engine::advance_until_decision(state);
+    engine::step(state, action.clone()).unwrap_or_else(|error| panic!("{action:?}: {error}"));
+}
+
+fn settle(state: &mut GameState) -> Option<Decision> {
+    for _ in 0..200 {
+        match next(state) {
+            Decision::OrderTriggers { pending, .. } => {
+                act(state, Action::OrderTriggers((0..pending.len()).collect()))
+            }
+            Decision::CastSpellOrPass { .. }
+                if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
+            {
+                return None
+            }
+            Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+            other => return Some(other),
+        }
+    }
+    panic!("did not settle");
+}
+
+fn settled(state: &mut GameState) {
+    if let Some(other) = settle(state) {
+        panic!("unexpected choice: {other:?}");
+    }
+}
+
+fn priority(state: &mut GameState) -> (Vec<ObjectId>, Vec<(ObjectId, u8)>) {
+    match next(state) {
+        Decision::CastSpellOrPass {
+            castable_spells,
+            activatable_abilities,
+            ..
+        } => (castable_spells, activatable_abilities),
+        other => panic!("expected priority, got {other:?}"),
+    }
+}
+
+fn activatable(state: &mut GameState, source: ObjectId, index: u8) -> bool {
+    priority(state).1.contains(&(source, index))
+}
+
+#[test]
+fn okiba_gang_shinobi_enters_tapped_attacking_and_the_damaged_player_discards_two() {
+    for short_hand in [false, true] {
+        let mut state = plains();
+        let attacker = put(&mut state, P0, "Ninja of the Deep Hours", Zone::Battlefield);
+        let ninja = put(&mut state, P0, "Okiba-Gang Shinobi", Zone::Hand);
+        let first = put(&mut state, P1, "Forest", Zone::Hand);
+        let second = (!short_hand).then(|| put(&mut state, P1, "Swamp", Zone::Hand));
+        let spare = (!short_hand).then(|| put(&mut state, P1, "Plains", Zone::Hand));
+        pool(&mut state, P0, &[ManaColor::B], 3);
+        assert!(!activatable(&mut state, ninja, 0));
+        state.step = Step::DeclareBlockers;
+        state.engine.combat.attackers_declared = true;
+        state.engine.combat.blockers_declared = true;
+        state.engine.combat.attackers = vec![attacker];
+        state.objects.get_mut(attacker).tapped = true;
+        assert!(activatable(&mut state, ninja, 0));
+        act(&mut state, Action::ActivateAbility(ninja, 0));
+        if let Decision::ChooseCostTargets { candidates, .. } = next(&mut state) {
+            assert_eq!(candidates, vec![attacker]);
+            act(&mut state, Action::ChooseCostTarget(attacker));
+        }
+        assert_eq!(zone(&state, attacker), Zone::Hand);
+        assert_eq!(zone(&state, ninja), Zone::Hand);
+        settled(&mut state);
+        assert!(state.objects.get(ninja).tapped);
+        assert_eq!(state.engine.combat.attackers, vec![ninja]);
+        assert_eq!(state.players[0].mana_pool.iter().sum::<u8>(), 0);
+        act(&mut state, Action::Pass);
+        act(&mut state, Action::Pass);
+        if let Some(second) = second {
+            let Some(Decision::Discard {
+                player,
+                count,
+                choices,
+            }) = settle(&mut state)
+            else {
+                panic!("two-card discard");
+            };
+            assert_eq!((player, count, choices.len()), (P1, 2, 3));
+            act(&mut state, Action::Discard(vec![first, second]));
+            assert_eq!(zone(&state, second), Zone::Graveyard);
+        }
+        settled(&mut state);
+        assert_eq!(state.players[1].life, 17);
+        assert_eq!(zone(&state, first), Zone::Graveyard);
+        assert_eq!(state.players[1].hand, spare.into_iter().collect::<Vec<_>>());
+        assert_eq!(state.players[0].hand, vec![attacker]);
+    }
+}
