@@ -2019,19 +2019,12 @@ fn validate_absorbing_provenance(
     {
         return false;
     }
-    // Enforce monotonic stack-item allocation order against spell casts before
-    // the trigger went on the stack and after it resolved.
-    for (cast_idx, ev) in history.iter().enumerate() {
-        let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = ev else {
-            continue;
-        };
-        if cast_idx < first_target_at && receipt.stack_item_id >= stack_item {
-            return false;
-        }
-        if cast_idx > at && receipt.stack_item_id <= stack_item {
-            return false;
-        }
-    }
+    // The trigger is placed in time by its `Targeted` records and this
+    // record, never by its `StackItemId` number: a B21 rebuild renumbers
+    // stack identities consistently but may reverse their order (#1151).
+    // Casts published before its first target or after it resolved are
+    // ordered by their history positions alone, and none shares its
+    // identity (`stack_item_collides_in_history`).
     if !donor_def_and_face_match(state, donor, at, card_def, face_index, depth + 1) {
         return false;
     }
@@ -2358,33 +2351,34 @@ fn validate_saheeli_provenance(
     {
         return false;
     }
-    // Enforce monotonic stack-item allocation order against all spell casts,
-    // and enforce sorcery-speed timing (CR 606.3: Saheeli's loyalty ability
-    // cannot be activated while a cast spell is still on the stack).
-    for (cast_idx, ev) in state.engine.event_history.iter().enumerate() {
+    // The activation's place among the casts is its first `Targeted` record
+    // in history, never its `StackItemId` number: a B21 rebuild renumbers
+    // stack identities consistently but may reverse their order (#1151).
+    // Casts published after that record came later; none shares the
+    // activation's identity (`stack_item_collides_in_history`). Every cast
+    // published before it had left the stack by then: sorcery-speed timing
+    // (CR 606.3: Saheeli's loyalty ability cannot be activated while a cast
+    // spell is still on the stack).
+    for (cast_idx, ev) in state.engine.event_history[..first_target_at]
+        .iter()
+        .enumerate()
+    {
         let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = ev else {
             continue;
         };
-        if cast_idx < first_target_at {
-            if receipt.stack_item_id >= stack_item {
-                return false;
-            }
-            let spell_left_before = state.engine.event_history[cast_idx + 1..first_target_at]
-                .iter()
-                .any(|later| {
-                    matches!(
-                        later,
-                        event::CommittedEvent::ZoneChange {
-                            object,
-                            from: crate::state::Zone::Stack,
-                            ..
-                        } if *object == receipt.spell
-                    )
-                });
-            if !spell_left_before {
-                return false;
-            }
-        } else if cast_idx > first_target_at && receipt.stack_item_id <= stack_item {
+        let spell_left_before = state.engine.event_history[cast_idx + 1..first_target_at]
+            .iter()
+            .any(|later| {
+                matches!(
+                    later,
+                    event::CommittedEvent::ZoneChange {
+                        object,
+                        from: crate::state::Zone::Stack,
+                        ..
+                    } if *object == receipt.spell
+                )
+            });
+        if !spell_left_before {
             return false;
         }
     }
