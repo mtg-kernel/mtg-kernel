@@ -287,6 +287,7 @@ fn kirk_announces_a_single_mode_with_cards_and_discards_before_drawing() {
     let mut s = plains();
     let kirk = put(&mut s, P0, KIRK, Zone::Hand);
     let discard = put(&mut s, P0, "Mountain", Zone::Hand);
+    let keep = put(&mut s, P0, "Forest", Zone::Hand);
     pool(&mut s, P0, &[ManaColor::R], 2);
     cast(&mut s, kirk, &[]);
     assert!(
@@ -294,12 +295,13 @@ fn kirk_announces_a_single_mode_with_cards_and_discards_before_drawing() {
     );
     act(&mut s, Action::ChooseTriggerMode(0));
     assert!(
-        matches!(settle(&mut s),Some(Decision::Discard { choices, count:1,.. }) if choices == vec![discard])
+        matches!(settle(&mut s),Some(Decision::Discard { choices, count:1,.. }) if choices == vec![discard,keep])
     );
     act(&mut s, Action::Discard(vec![discard]));
     settled(&mut s);
     assert_eq!(zone(&s, discard), Zone::Graveyard);
-    assert_eq!(s.players[0].hand.len(), 1);
+    assert_eq!(zone(&s, keep), Zone::Hand);
+    assert_eq!(s.players[0].hand.len(), 2);
     assert!(ours(&s, "Officer Token").is_empty());
     assert_eq!(power_toughness(&s, kirk), (2, 2));
 }
@@ -454,6 +456,7 @@ fn anthropological_mission_only_counts_own_noncreatures_and_keeps_the_third_draw
     cast(&mut s, enemy, &[Target::Player(P0)]);
     settled(&mut s);
     assert_eq!(s.objects.get(mission).counters.charge, 0);
+    let keep = put(&mut s, P0, "Mountain", Zone::Hand);
     for n in 1..=3 {
         let bolt = put(&mut s, P0, "Lightning Bolt", Zone::Hand);
         pool(&mut s, P0, &[ManaColor::R], 0);
@@ -465,13 +468,14 @@ fn anthropological_mission_only_counts_own_noncreatures_and_keeps_the_third_draw
             else {
                 panic!("expected discard")
             };
-            assert_eq!(choices.len(), 1);
+            assert_eq!(choices.len(), 2);
             assert_eq!(zone(&s, bolt), Zone::Stack);
-            act(&mut s, Action::Discard(choices));
+            let drawn = choices.into_iter().find(|&card| card != keep).unwrap();
+            act(&mut s, Action::Discard(vec![drawn]));
         }
         settled(&mut s);
         assert_eq!(s.objects.get(mission).counters.charge, n);
-        assert_eq!(s.players[0].hand.len(), usize::from(n == 3));
+        assert_eq!(s.players[0].hand.len(), 1 + usize::from(n == 3));
     }
 }
 
@@ -488,14 +492,10 @@ fn anthropological_mission_uses_last_known_quest_count_after_removal() {
         cast(&mut s, bolt, &[Target::Player(P1)]);
         act(&mut s, Action::Pass);
         cast(&mut s, removal, &[Target::Object(mission)]);
-        if count < 3 {
-            let Some(Decision::Discard { choices, .. }) = settle(&mut s) else {
-                panic!("expected discard")
-            };
-            act(&mut s, Action::Discard(choices));
-        }
+        // With no other cards in hand the engine performs a forced discard.
         settled(&mut s);
         assert_eq!(zone(&s, mission), Zone::Graveyard);
+        assert_eq!(s.players[0].library.len(), 19);
         assert_eq!(s.players[0].hand.len(), usize::from(count == 3));
     }
 }
@@ -609,6 +609,28 @@ fn haliya_gains_once_per_entry_and_draws_at_three_life_gained() {
         settled(&mut s);
         assert_eq!(s.players[0].life, if third { 23 } else { 22 });
     }
+}
+
+#[test]
+fn haliya_checks_the_life_threshold_only_as_the_end_step_trigger_resolves() {
+    let mut s = plains();
+    put(&mut s, P0, HALIYA, Zone::Battlefield);
+    let inspector = put(&mut s, P0, "Thraben Inspector", Zone::Hand);
+    pool(&mut s, P0, &[ManaColor::W], 0);
+    cast(&mut s, inspector, &[]);
+    settled(&mut s);
+    assert_eq!(s.players[0].life, 22, "creature and Clue");
+    let swords = put(&mut s, P0, "Swords to Plowshares", Zone::Hand);
+    run_until(
+        &mut s,
+        |s| s.step == Step::End && !s.stack.is_empty(),
+        |_, _| None,
+    );
+    pool(&mut s, P0, &[ManaColor::W], 0);
+    cast(&mut s, swords, &[Target::Object(inspector)]);
+    settled(&mut s);
+    assert_eq!(s.players[0].life, 23);
+    assert_eq!(s.players[0].hand.len(), 1);
 }
 
 #[test]
