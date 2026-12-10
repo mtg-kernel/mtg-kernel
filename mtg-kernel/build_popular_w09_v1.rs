@@ -8,6 +8,14 @@ pub(super) fn special_for(name: &str) -> Option<Special> {
             target_spec: "TargetSpec::UpToOneCardInGraveyards",
             program: "crate::popular_w09_v1::jolted_awake",
         }),
+        "Culling Ritual" => Some(Special::StandardProgram {
+            target_spec: "TargetSpec::None",
+            program: "crate::popular_w09_v1::culling_ritual",
+        }),
+        "Extinction Event" => Some(Special::StandardProgram {
+            target_spec: "TargetSpec::None",
+            program: "crate::popular_w09_v1::extinction_event",
+        }),
         _ => None,
     }
 }
@@ -59,6 +67,8 @@ pub(super) fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAb
 pub(super) fn trigger_recipe_for(name: &str) -> &'static str {
     match name {
         "Okiba-Gang Shinobi" => "combat_damage_player:damaged_player_discards_2",
+        "Culling Ritual" => "spell:destroy_nonland_mv_le_2:add_black_or_green_for_each_destroyed",
+        "Extinction Event" => "spell:choose_odd_or_even:exile_creatures_of_chosen_mana_value_parity",
         "Aviary Mechanic" => "etb:may_return_another_controlled_permanent_to_owners_hand",
         "Hopeless Nightmare" => "etb:opponent_discards_1_loses_2;left_battlefield_to_graveyard:scry_2;activation:sacrifice_source",
         "Jolted Awake" => "spell:up_to_one_own_graveyard_artifact_or_creature:gain_energy_2:may_pay_mv_energy_to_return;cycling:2",

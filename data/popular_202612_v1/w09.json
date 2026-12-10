@@ -72,6 +72,42 @@
    "sideboard_only": false,
    "complexity": "moderate",
    "mechanics": ["etb_trigger", "discard", "lose_life", "scry", "activated_ability", "sacrifice"]
+  },
+  {
+   "name": "Culling Ritual",
+   "engine_capability": "full",
+   "mana_cost": "{2}{B}{G}",
+   "mana_value": 4,
+   "colors": ["B", "G"],
+   "types": ["Sorcery"],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": ["popular-g12"],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": ["destroy", "add_mana"]
+  },
+  {
+   "name": "Extinction Event",
+   "engine_capability": "full",
+   "mana_cost": "{3}{B}",
+   "mana_value": 4,
+   "colors": ["B"],
+   "types": ["Sorcery"],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": ["popular-g12"],
+   "sideboard_only": true,
+   "complexity": "moderate",
+   "mechanics": ["exile", "choose_odd_or_even"]
   }
  ]
 }

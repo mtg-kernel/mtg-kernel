@@ -428,3 +428,81 @@ fn hopeless_nightmare_sacrifices_on_resolution_only_once_and_scries_two() {
     assert_eq!(state.players[0].library[0], second);
     assert_eq!(state.players[0].library.last(), Some(&top));
 }
+
+fn cast_ritual(state: &mut GameState) {
+    let ritual = put(state, P0, "Culling Ritual", Zone::Hand);
+    pool(state, P0, &[ManaColor::B, ManaColor::G], 2);
+    cast(state, ritual);
+}
+
+#[test]
+fn culling_ritual_destroys_small_nonlands_on_both_sides_and_offers_every_mana_split() {
+    for green in 0..=3 {
+        let mut state = plains();
+        let artifact = put(&mut state, P0, "Tormod's Crypt", Zone::Battlefield);
+        let creature = put(&mut state, P1, "Aviary Mechanic", Zone::Battlefield);
+        let replacement = put(&mut state, P1, "Rest in Peace", Zone::Battlefield);
+        let land = put(&mut state, P1, "Dryad Arbor", Zone::Battlefield);
+        let large = put(&mut state, P1, "Crypt Rats", Zone::Battlefield);
+        cast_ritual(&mut state);
+        choose_option(&mut state, 4, green);
+        settled(&mut state);
+        for id in [artifact, creature, replacement] {
+            assert_eq!(zone(&state, id), Zone::Exile);
+        }
+        for id in [land, large] {
+            assert_eq!(zone(&state, id), Zone::Battlefield);
+        }
+        let pool = state.players[0].mana_pool;
+        assert_eq!(u16::from(pool[ManaColor::G.pool_index()]), green);
+        assert_eq!(u16::from(pool[ManaColor::B.pool_index()]), 3 - green);
+    }
+}
+
+#[test]
+fn culling_ritual_gives_nothing_for_regeneration_or_indestructible() {
+    let mut state = plains();
+    let safe = put(&mut state, P0, "Aviary Mechanic", Zone::Battlefield);
+    let regenerating = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+    let spell = put(&mut state, P0, "Tamiyo's Safekeeping", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::G], 0);
+    cast(&mut state, spell);
+    choose_target(&mut state, Target::Object(safe));
+    settled(&mut state);
+    mtg_kernel::eternal_vintage_e7b_v1::statics::add_regeneration_shield(&mut state, regenerating);
+    cast_ritual(&mut state);
+    settled(&mut state);
+    assert_eq!(state.players[0].mana_pool, [0; 6]);
+    assert_eq!(zone(&state, safe), Zone::Battlefield);
+    assert_eq!(zone(&state, regenerating), Zone::Battlefield);
+    assert!(state.objects.get(regenerating).tapped);
+}
+
+#[test]
+fn extinction_event_chooses_on_resolution_and_zero_is_even() {
+    for odd in [true, false] {
+        let mut state = plains();
+        let zero = put(&mut state, P1, "Dryad Arbor", Zone::Battlefield);
+        let one = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+        let two = put(&mut state, P0, "Aviary Mechanic", Zone::Battlefield);
+        let three = put(&mut state, P1, "Crypt Rats", Zone::Battlefield);
+        let noncreature = put(&mut state, P1, "Tormod's Crypt", Zone::Battlefield);
+        let spell = put(&mut state, P0, "Extinction Event", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::B], 3);
+        cast(&mut state, spell);
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        choose_option(&mut state, 2, if odd { 0 } else { 1 });
+        settled(&mut state);
+        for (id, is_odd) in [(zero, false), (one, true), (two, false), (three, true)] {
+            assert_eq!(
+                zone(&state, id),
+                if is_odd == odd {
+                    Zone::Exile
+                } else {
+                    Zone::Battlefield
+                }
+            );
+        }
+        assert_eq!(zone(&state, noncreature), Zone::Battlefield);
+    }
+}

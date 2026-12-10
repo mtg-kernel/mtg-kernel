@@ -1,12 +1,14 @@
 //! Two-player card programs for the December 2026 extension, lane 09.
 
-use crate::card_def::{CardType, TargetSpec, CARD_DEFS};
+use crate::card_def::{CardType, Keywords, TargetSpec, CARD_DEFS};
 use crate::effect::EffectObjectBinding;
 use crate::effect::{EffectContinuation, EffectFrame, EffectOp, ExecCtx, ObjectRef, PlayerRef};
 use crate::eternal_cards_v1::e3::{self, E3ChoiceKindV1, E3ChoiceV1};
 use crate::eternal_cards_v1::{self, EternalOpV1};
+use crate::eternal_legacy_e9a_v1::{battlefield, link_live_in, live_link};
 use crate::event::{self, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
+use crate::mana::ManaColor;
 use crate::standard_cards_v1::StandardOpV1;
 use crate::state::{GameState, Target, Zone};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
@@ -17,11 +19,17 @@ pub enum OpV1 {
     JoltedAwake,
     PayEnergyAndReturn,
     AviaryMechanic,
+    CullingRitual,
+    RitualMana { black: u16, green: u16 },
+    ExileCreatures { odd: bool },
 }
 
 impl OpV1 {
     pub(crate) fn contains_player_choice(&self) -> bool {
-        matches!(self, Self::JoltedAwake | Self::AviaryMechanic)
+        matches!(
+            self,
+            Self::JoltedAwake | Self::AviaryMechanic | Self::CullingRitual
+        )
     }
 }
 
@@ -125,6 +133,21 @@ pub(crate) fn drive(
             e3::offer(continuation, choice);
             return Ok(true);
         }
+        OpV1::CullingRitual => {
+            let destroyed = cull_small_nonlands(state)?;
+            if destroyed > 0 {
+                // Every distribution is available once. The option index is the green count.
+                let options = (0..=destroyed)
+                    .map(|green| {
+                        op(OpV1::RitualMana {
+                            black: destroyed - green,
+                            green,
+                        })
+                    })
+                    .collect();
+                choose(continuation, path, options);
+            }
+        }
         other => execute(other, ctx, state),
     }
     Ok(false)
@@ -152,7 +175,22 @@ pub(crate) fn execute(leaf: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
                 state,
             );
         }
-        OpV1::JoltedAwake | OpV1::AviaryMechanic => {
+        OpV1::RitualMana { black, green } => {
+            let mut colors = vec![ManaColor::B; usize::from(*black)];
+            colors.extend(std::iter::repeat_n(ManaColor::G, usize::from(*green)));
+            event::propose_and_commit(state, ProposedEvent::mana_add(ctx.controller, colors));
+        }
+        OpV1::ExileCreatures { odd } => {
+            let events = battlefield(state)
+                .filter(|&id| crate::engine::object_has_type(state, id, CardType::Creature))
+                .filter(|&id| (crate::engine::object_mana_value(state, id) % 2 == 1) == *odd)
+                .map(|id| ProposedEvent::zone_change(id, Zone::Exile))
+                .collect::<Vec<_>>();
+            if !events.is_empty() {
+                event::propose_and_commit_batch(state, events);
+            }
+        }
+        OpV1::JoltedAwake | OpV1::AviaryMechanic | OpV1::CullingRitual => {
             state.engine.halted = Some((
                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                 ctx.source,
@@ -217,7 +255,7 @@ impl ChoiceV1 {
 }
 
 fn aviary_candidates(state: &GameState, ctx: &ExecCtx) -> Vec<EffectObjectBinding> {
-    crate::eternal_legacy_e9a_v1::battlefield(state)
+    battlefield(state)
         .filter_map(|object| {
             let live = state.objects.get(object);
             // A blinked Mechanic is a different permanent even when its arena ID is reused.
@@ -303,4 +341,49 @@ const NIGHTMARE: [TriggeredAbilityDef; 2] = [
 
 pub fn sacrifice_nightmare() -> EffectOp {
     EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::SacrificeSourceV1))
+}
+
+pub fn culling_ritual() -> EffectOp {
+    op(OpV1::CullingRitual)
+}
+
+fn cull_small_nonlands(state: &mut GameState) -> Result<u16, String> {
+    let candidates = battlefield(state)
+        .filter(|&id| !crate::engine::object_has_type(state, id, CardType::Land))
+        .filter(|&id| crate::engine::object_mana_value(state, id) <= 2)
+        .filter(|&id| !crate::engine::has_effective_keyword(state, id, Keywords::INDESTRUCTIBLE))
+        .collect();
+    let doomed = crate::effect::without_regenerated_v1(state, candidates);
+    if doomed.is_empty() {
+        return Ok(0);
+    }
+    let tracked: Vec<_> = doomed.iter().map(|&id| live_link(state, id)).collect();
+    let changes = doomed
+        .into_iter()
+        .map(|id| ProposedEvent::zone_change(id, Zone::Graveyard))
+        .collect();
+    event::try_propose_and_commit_batch(state, changes)
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
+    if state.engine.halted.is_some() || crate::graveyard_order_v1::paused(state) {
+        return Ok(0);
+    }
+    // Count original incarnations that left, including tokens and deaths redirected to exile.
+    let count = tracked
+        .into_iter()
+        .filter(|&link| !link_live_in(state, link, Zone::Battlefield))
+        .count();
+    u16::try_from(count)
+        .ok()
+        .filter(|&n| n < u16::MAX)
+        .ok_or_else(|| "Culling Ritual mana distributions exceed the option range".to_owned())
+}
+
+pub fn extinction_event() -> EffectOp {
+    EffectOp::Choice {
+        controller: PlayerRef::Controller,
+        options: vec![
+            op(OpV1::ExileCreatures { odd: true }),
+            op(OpV1::ExileCreatures { odd: false }),
+        ],
+    }
 }
