@@ -144,6 +144,7 @@ fn offer(
 pub enum OpV1 {
     Hunt,
     AdversaryPlus,
+    March,
     Deluge,
     CountersForHandSize,
     VendettaGroup { group: u16 },
@@ -306,6 +307,18 @@ pub(crate) fn execute(leaf: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
                 }
                 if crate::step_bound_v1::work_exceeded_v1(state) {
                     return;
+                }
+            }
+        }
+        OpV1::March => {
+            if let Some(&Target::Object(target)) = ctx.targets.first() {
+                if TargetV1::ArtifactCreatureOrEnchantment.matches(state, ctx.controller, target)
+                    && crate::engine::object_mana_value(state, target) <= ctx.x_value
+                {
+                    event::propose_and_commit(
+                        state,
+                        ProposedEvent::zone_change(target, Zone::Exile),
+                    );
                 }
             }
         }
@@ -543,6 +556,7 @@ pub(crate) fn finish_selection(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TargetV1 {
     ArtifactCreatureOrPlaneswalkerSpell,
+    ArtifactCreatureOrEnchantment,
     UpToOneOpposingArtifactOrCreature,
 }
 
@@ -556,12 +570,24 @@ impl TargetV1 {
     }
     pub(crate) fn counts(self) -> (u8, u8) {
         match self {
-            Self::ArtifactCreatureOrPlaneswalkerSpell => (1, 1),
+            Self::ArtifactCreatureOrPlaneswalkerSpell | Self::ArtifactCreatureOrEnchantment => {
+                (1, 1)
+            }
             Self::UpToOneOpposingArtifactOrCreature => (1, 0),
         }
     }
     pub(crate) fn matches(self, state: &GameState, controller: PlayerId, object: ObjectId) -> bool {
         match self {
+            Self::ArtifactCreatureOrEnchantment => {
+                state.objects.get(object).zone == Zone::Battlefield
+                    && [
+                        CardType::Artifact,
+                        CardType::Creature,
+                        CardType::Enchantment,
+                    ]
+                    .into_iter()
+                    .any(|ty| crate::engine::object_has_type(state, object, ty))
+            }
             Self::UpToOneOpposingArtifactOrCreature => {
                 let live = state.objects.get(object);
                 live.zone == Zone::Battlefield
@@ -962,11 +988,13 @@ pub struct StateV1 {
     // copiable exceptions as it enters the battlefield as a token.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     copies: Vec<(ObjectId, i32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    march: Option<MarchSelectionV1>,
 }
 
 impl StateV1 {
     pub(crate) fn is_empty(&self) -> bool {
-        self.casualty.is_empty() && self.copies.is_empty()
+        self.casualty.is_empty() && self.copies.is_empty() && self.march.is_none()
     }
 }
 
@@ -976,6 +1004,7 @@ impl std::hash::Hash for StateV1 {
             b"popular-w04/v1".hash(state);
             self.casualty.hash(state);
             self.copies.hash(state);
+            self.march.hash(state);
         }
     }
 }
@@ -1061,5 +1090,174 @@ pub(crate) fn note_casualty_copy(
 pub(crate) fn inherit_casualty_copy(state: &mut GameState, parent: ObjectId, copy: ObjectId) {
     if let Some(power) = copy_loyalty(state, parent) {
         lane_mut(state).copies.push((copy, power));
+    }
+}
+
+pub const MARCH_TARGET: TargetSpec = TargetSpec::StandardV1(StandardTargetV1::S1dV1(
+    S1dTargetV1::PopularW04V1(TargetV1::ArtifactCreatureOrEnchantment),
+));
+
+pub fn march() -> EffectOp {
+    op(OpV1::March)
+}
+
+pub(crate) fn is_march(def: &CardDef) -> bool {
+    def.cost.x_count == 1 && def.target_spec == MARCH_TARGET
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarchSelectionV1 {
+    spell: crate::state::ObjectLinkV4,
+    chosen: Vec<EffectObjectBinding>,
+    finished: bool,
+}
+
+fn selection(state: &GameState, source: ObjectId) -> Option<&MarchSelectionV1> {
+    let selected = lane(state)?.march.as_ref()?;
+    (selected.spell == crate::eternal_legacy_e9a_v1::live_link(state, source)).then_some(selected)
+}
+
+fn white_hand(state: &GameState, source: ObjectId, player: PlayerId) -> Vec<ObjectId> {
+    crate::engine::hand_exile_cost_candidates(player, source, ManaColor::W, state)
+}
+
+// During target and X enumeration a quote asks whether *some* selection
+// pays. Once the player finishes, every preview and the final payment use
+// exactly the bound cards. This only reduces generic cost (including taxes).
+pub(crate) fn march_reduction(state: &GameState, source: ObjectId, player: PlayerId) -> u32 {
+    let count = match selection(state, source) {
+        Some(s) if s.finished => s.chosen.len(),
+        _ => white_hand(state, source, player).len(),
+    };
+    u32::try_from(count).unwrap_or(u32::MAX).saturating_mul(2)
+}
+
+pub(crate) fn validate_march(
+    state: &GameState,
+    p: &crate::engine::PendingCast,
+) -> Result<(), String> {
+    let Some(s) = lane(state).and_then(|w| w.march.as_ref()) else {
+        return Ok(());
+    };
+    let Some(live) = state.objects.try_get(p.spell) else {
+        return Err("missing March source".into());
+    };
+    if !CARD_DEFS.get(live.card_def as usize).is_some_and(is_march)
+        || selection(state, p.spell).is_none()
+        || p.selected_x_v59().is_none()
+        || p.targets_chosen.len() != 1
+        || p.cast_mode.is_none()
+    {
+        return Err("March selection lost its cast or announced X".into());
+    }
+    let hand = white_hand(state, p.spell, p.controller);
+    if s.chosen.iter().enumerate().any(|(i, b)| {
+        !hand.contains(&b.object) || bind(state, b.object) != *b || s.chosen[..i].contains(b)
+    }) || (!s.finished && (s.chosen.is_empty() || s.chosen.len() >= hand.len()))
+    {
+        return Err("March requires distinct live white cards from the caster's hand".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn march_open(state: &GameState, p: &crate::engine::PendingCast) -> bool {
+    p.selected_x_v59().is_some()
+        && p.cast_mode.is_some()
+        && p.targets_chosen.len() == 1
+        && CARD_DEFS
+            .get(p.source_contract.card_def as usize)
+            .is_some_and(is_march)
+        && !selection(state, p.spell).is_some_and(|s| s.finished)
+        && !white_hand(state, p.spell, p.controller).is_empty()
+}
+
+pub(crate) fn march_decision(
+    state: &GameState,
+    p: &crate::engine::PendingCast,
+) -> crate::engine::Decision {
+    let hand = white_hand(state, p.spell, p.controller);
+    let chosen = selection(state, p.spell).map_or(&[][..], |s| s.chosen.as_slice());
+    // Every eligible card supplies the same reduction. Binary-search the
+    // number needed with the same planner that priced X, including any
+    // cost increases, external reductions and minimum-cost effects.
+    let mut lo = 0;
+    let mut hi = hand.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if crate::engine::march_can_omit(state, p, hand.len() - mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    crate::engine::Decision::ChooseEffectTargets {
+        player: p.controller,
+        source: p.spell,
+        selected_count: u16::try_from(chosen.len()).unwrap_or(u16::MAX),
+        min_targets: u16::try_from(lo).unwrap_or(u16::MAX),
+        max_targets: u16::try_from(hand.len()).unwrap_or(u16::MAX),
+        legal_targets: hand
+            .into_iter()
+            .filter(|&card| !chosen.contains(&bind(state, card)))
+            .map(Target::Object)
+            .collect(),
+        can_finish: chosen.len() >= lo,
+    }
+}
+
+pub(crate) fn answer_march(state: &mut GameState, target: Option<Target>) -> Result<(), String> {
+    let p = state
+        .engine
+        .pending_cast
+        .as_ref()
+        .ok_or("missing March cast")?;
+    validate_march(state, p)?;
+    if !march_open(state, p) {
+        return Err("March payment is not open".into());
+    }
+    let crate::engine::Decision::ChooseEffectTargets {
+        legal_targets,
+        can_finish,
+        ..
+    } = march_decision(state, p)
+    else {
+        unreachable!()
+    };
+    let pick = match target {
+        Some(t @ Target::Object(card)) if legal_targets.contains(&t) => Some(bind(state, card)),
+        None if can_finish => None,
+        _ => return Err("illegal March hand selection or insufficient payment".into()),
+    };
+    let spell = crate::eternal_legacy_e9a_v1::live_link(state, p.spell);
+    let s = lane_mut(state)
+        .march
+        .get_or_insert_with(|| MarchSelectionV1 {
+            spell,
+            chosen: Vec::new(),
+            finished: false,
+        });
+    if let Some(binding) = pick {
+        s.chosen.push(binding);
+    }
+    s.finished = pick.is_none() || legal_targets.len() == 1;
+    Ok(())
+}
+
+pub(crate) fn clear_march(state: &mut GameState, source: ObjectId, paid: bool) {
+    if selection(state, source).is_none() {
+        return;
+    }
+    let Some(s) = lane_mut(state).march.take() else {
+        return;
+    };
+    if paid && !s.chosen.is_empty() {
+        event::propose_and_commit_batch(
+            state,
+            s.chosen
+                .into_iter()
+                .map(|b| ProposedEvent::zone_change(b.object, Zone::Exile))
+                .collect(),
+        );
     }
 }

@@ -1420,6 +1420,15 @@ fn selected_spell_mana_costs_for_source_grant_v1(
             .costs
             .push(crate::eternal_premodern_p2b_v1::THORNSCAPE_WHITE_KICKER);
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::is_march(definition) {
+        selected.own_generic_reduction =
+            selected
+                .own_generic_reduction
+                .saturating_add(crate::popular_w04_v1::march_reduction(
+                    state, source, player,
+                ));
+    }
     Some(selected)
 }
 
@@ -2280,6 +2289,13 @@ impl PreparedSpellPaymentV1 {
             return (spent, receipts);
         }
         #[cfg(feature = "popular-202612-fixtures")]
+        {
+            crate::popular_w04_v1::clear_march(state, source, true);
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return (spent, receipts);
+            }
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
         if self.optional_kind == Some(super::OptionalAdditionalCostDef::Casualty(0)) {
             crate::popular_w04_v1::note_casualty(state, source, &self.optional_objects);
         }
@@ -2314,6 +2330,10 @@ pub(super) fn prepare_final_spell_payment_v1(
     let definition = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
     let player = pending.controller;
     let source = pending.spell;
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::march_open(state, pending) {
+        return None;
+    }
     #[cfg(feature = "eternal-fixtures")]
     if crate::eternal_sideboard_s1a_v1::statics::cast_prohibited(
         state,

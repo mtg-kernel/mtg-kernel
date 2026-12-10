@@ -3993,6 +3993,12 @@ pub fn blue_suns_twilight() -> EffectOp {
 /// "Target creature with mana value X or less": Blue Sun's Twilight, and
 /// Dominate in eternal builds (wave P3c).
 pub(crate) fn x_bounded_creature_target(def: &CardDef) -> bool {
+    // March reuses the same mana-value bound. Its own target predicate
+    // admits artifacts and enchantments as well as creatures.
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::is_march(def) {
+        return true;
+    }
     (def.cost.x_count != 0 && def.name == BLUE_SUNS_TWILIGHT)
         || (cfg!(feature = "eternal-fixtures")
             && crate::eternal_premodern_p3c_v1::statics::x_bounded_creature_target(def))

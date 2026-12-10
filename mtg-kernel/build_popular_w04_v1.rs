@@ -9,6 +9,10 @@ pub(super) fn special_for(name: &str) -> Option<Special> {
         ),
         "End of the Hunt" => ("TargetSpec::TargetOpponent", "crate::popular_w04_v1::hunt"),
         "Glistening Deluge" => ("TargetSpec::None", "crate::popular_w04_v1::deluge"),
+        "March of Otherworldly Light" => (
+            "crate::popular_w04_v1::MARCH_TARGET",
+            "crate::popular_w04_v1::march",
+        ),
         "Strix Serenade" => (
             "crate::popular_w04_v1::STRIX_TARGET",
             "crate::eternal_sideboard_s1a_v1::swan_song",
@@ -55,6 +59,7 @@ pub(super) fn trigger_recipe_for(name: &str) -> &'static str {
         "Glistening Deluge" => "spell:all_creatures_minus_1:green_or_white_minus_2_eot",
         "Ingot Chewer" => "etb:destroy_target_artifact;etb_if_evoked:sacrifice_source",
         "Mox Amber" => "mana:tap_add_color_of_controlled_legendary_creature_or_planeswalker",
+        "March of Otherworldly Light" => "spell:xw_exile_artifact_creature_enchantment_mv_at_most_x:exile_white_hand_cards_reduce_two_each",
         "Strix Serenade" => "spell:counter_artifact_creature_or_planeswalker:its_controller_creates_2_2_blue_flying_bird",
         "The Theorist, Jace Beleren" => "loyalty_start:3;opponent_draw_step:draw_1;plus1:illusion;minus2:bounce_up_to_one_opposing_artifact_or_creature;minus6:draw3_then_team_counters_hand_size",
         "Blue Illusion Token" => "token:1_1_blue_illusion",

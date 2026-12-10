@@ -805,3 +805,136 @@ fn adversary_ultimate_targets_either_player_even_when_ob_dies() {
         assert_eq!(s.players[player.index()].life, 13);
     }
 }
+
+const MARCH: &str = "March of Otherworldly Light";
+
+#[test]
+fn march_announces_x_filters_mana_value_then_exiles_only_selected_white_cards() {
+    let mut s = plains();
+    let baloth = put(&mut s, P1, "Ravenous Baloth", Zone::Battlefield);
+    let bridge = put(&mut s, P1, "Ensnaring Bridge", Zone::Battlefield);
+    let enchantment = put(&mut s, P1, "Sylvan Library", Zone::Battlefield);
+    let too_big = put(&mut s, P1, "Gurmag Angler", Zone::Battlefield);
+    let plain = put(&mut s, P1, "Plains", Zone::Battlefield);
+    let walker = enter(&mut s, P1, "Jace, the Mind Sculptor");
+    let spell = put(&mut s, P0, MARCH, Zone::Hand);
+    let white = put(&mut s, P0, "Swords to Plowshares", Zone::Hand);
+    let split = put(&mut s, P0, "Wear // Tear", Zone::Hand);
+    let blue = put(&mut s, P0, "Strix Serenade", Zone::Hand);
+    let land = put(&mut s, P0, "Plains", Zone::Hand);
+    pool(&mut s, P0, &[W], 0);
+    assert!(castable(&mut s, spell));
+    act(&mut s, Action::CastSpell(spell));
+    let Decision::ChooseTargets { legal_targets, .. } = next(&mut s) else {
+        panic!("March target")
+    };
+    for valid in [baloth, bridge, enchantment] {
+        assert!(legal_targets.contains(&Target::Object(valid)));
+    }
+    for invalid in [too_big, plain, walker] {
+        assert!(!legal_targets.contains(&Target::Object(invalid)));
+    }
+    choose_target(&mut s, Target::Object(baloth));
+    for (index, chosen) in [split, white].into_iter().enumerate() {
+        let Decision::ChooseEffectTargets {
+            legal_targets,
+            player,
+            can_finish,
+            min_targets,
+            selected_count,
+            ..
+        } = next(&mut s)
+        else {
+            panic!("March hand cost")
+        };
+        assert_eq!(player, P0);
+        assert_eq!(selected_count, index as u16);
+        assert_eq!(min_targets, 2);
+        assert!(!can_finish);
+        assert_eq!(legal_targets.len(), 2 - index);
+        assert!(legal_targets.contains(&Target::Object(chosen)));
+        assert_eq!(zone(&s, split), Zone::Hand);
+        act(&mut s, Action::ChooseEffectTarget(Target::Object(chosen)));
+    }
+    cast_finished(&mut s);
+    assert_eq!(s.stack.last().unwrap().v4.x_value, 4);
+    for card in [split, white] {
+        assert_eq!(zone(&s, card), Zone::Exile);
+    }
+    for card in [blue, land] {
+        assert_eq!(zone(&s, card), Zone::Hand);
+    }
+    assert_eq!(zone(&s, baloth), Zone::Battlefield);
+    settled(&mut s);
+    assert_eq!(zone(&s, baloth), Zone::Exile);
+}
+
+#[test]
+fn march_can_decline_or_overpay_and_reduces_generic_taxes_but_never_white() {
+    for (name, tax, pitch) in [
+        ("Lotus Petal", false, 0),
+        ("Sylvan Library", false, 0),
+        ("Ensnaring Bridge", true, 2),
+        ("Lotus Petal", false, 1),
+    ] {
+        let mut s = plains();
+        let target = put(&mut s, P1, name, Zone::Battlefield);
+        if tax {
+            put(&mut s, P1, "Sphere of Resistance", Zone::Battlefield);
+        }
+        let spell = put(&mut s, P0, MARCH, Zone::Hand);
+        let first = put(&mut s, P0, "Swords to Plowshares", Zone::Hand);
+        let second = put(&mut s, P0, "Seal of Cleansing", Zone::Hand);
+        assert!(!castable(&mut s, spell));
+        let mv = engine::object_mana_value(&s, target);
+        pool(&mut s, P0, &[W], if pitch == 0 { mv as u8 } else { 0 });
+        cast(&mut s, spell, &[Target::Object(target)]);
+        if matches!(next(&mut s), Decision::ChooseEffectOption { .. }) {
+            act(&mut s, Action::ChooseEffectOption(0));
+        }
+        for card in [first, second].into_iter().take(pitch) {
+            choose_target(&mut s, Target::Object(card));
+        }
+        if pitch < 2 {
+            assert!(matches!(
+                next(&mut s),
+                Decision::ChooseEffectTargets {
+                    can_finish: true,
+                    ..
+                }
+            ));
+            act(&mut s, Action::FinishEffectSelection);
+        }
+        cast_finished(&mut s);
+        assert_eq!(s.stack.last().unwrap().v4.x_value, mv);
+        assert_eq!(
+            zone(&s, first),
+            if pitch > 0 { Zone::Exile } else { Zone::Hand }
+        );
+        assert_eq!(
+            zone(&s, second),
+            if pitch > 1 { Zone::Exile } else { Zone::Hand }
+        );
+        settled(&mut s);
+        assert_eq!(zone(&s, target), Zone::Exile);
+    }
+}
+
+#[test]
+fn march_paid_with_mana_cannot_follow_a_target_that_left_and_returned() {
+    let mut s = plains();
+    let target = put(&mut s, P1, "Ensnaring Bridge", Zone::Battlefield);
+    let spell = put(&mut s, P0, MARCH, Zone::Hand);
+    pool(&mut s, P0, &[W], 2);
+    assert!(!castable(&mut s, spell));
+    pool(&mut s, P0, &[], 1);
+    cast(&mut s, spell, &[Target::Object(target)]);
+    cast_finished(&mut s);
+    exile(&mut s, target);
+    event::propose_and_commit(
+        &mut s,
+        ProposedEvent::zone_change(target, Zone::Battlefield),
+    );
+    settled(&mut s);
+    assert_eq!(zone(&s, target), Zone::Battlefield);
+}

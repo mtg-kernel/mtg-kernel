@@ -18081,6 +18081,36 @@ fn minimum_payable_cast_x(
     )))
 }
 
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) fn march_can_omit(state: &GameState, p: &PendingCast, omit: usize) -> bool {
+    let def = &card_def::CARD_DEFS[p.source_contract.card_def as usize];
+    let method = finalized_cast_method(p, p.source_contract.cast_method, def);
+    let Some(mut selected) = spell_costs_v1::selected_spell_mana_costs_for_source_v1(
+        p.spell,
+        def,
+        (method, false, 0),
+        &p.targets_chosen,
+        p.controller,
+        state,
+    ) else {
+        return false;
+    };
+    let (increase, reduction) =
+        spell_cost_generic_modifiers_v1(state, selected.types, p.controller);
+    let omitted = u32::try_from(omit).unwrap_or(u32::MAX).saturating_mul(2);
+    selected.own_generic_reduction = selected.own_generic_reduction.saturating_sub(omitted);
+    selected
+        .payment_plan(
+            p.selected_x_v59().unwrap_or(0),
+            p.controller,
+            state,
+            increase,
+            reduction,
+            &[],
+        )
+        .is_some()
+}
+
 fn maximum_payable_x(
     def: &card_def::CardDef,
     pending: &PendingCast,
@@ -18145,6 +18175,10 @@ fn maximum_payable_x(
 }
 
 fn supports_wide_cast_x_v59(id: u16, def: &card_def::CardDef) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::is_march(def) {
+        return true;
+    }
     crate::rules_meaning_next_five_v59::owns_definition(
         crate::rules_meaning_next_five_v59::FamilyV59::Goblin,
         id,
@@ -24352,6 +24386,8 @@ pub(crate) fn validate_pending_cast_metered(
         return Err("pending wide X encoding is noncanonical".into());
     }
 
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w04_v1::validate_march(state, pending)?;
     resolution_cast_v1::validate_pending_child(state, pending)?;
     mandatory_cast_cost_v1::validate_pending(state, pending)?;
     greatwurm_cast_v1::validate_pending(state, pending)?;
@@ -26350,6 +26386,10 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
         return decide_cast_x(state, &pending, def, staged_method);
     }
 
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::march_open(state, &pending) {
+        return Some(crate::popular_w04_v1::march_decision(state, &pending));
+    }
     if standard_cast_convoke::active(state, &pending) && !pending.convoke_finished {
         return Some(standard_cast_convoke::decision(state, &pending));
     }
@@ -36740,6 +36780,8 @@ enum PendingCastActionStage {
     Discard,
     AwaitEngineAdvance,
     ChooseConvoke,
+    #[cfg(feature = "popular-202612-fixtures")]
+    ChooseMarchExile,
     ChooseMandatoryAdditionalCost,
     ChooseCompoundCostOrder,
     /// Nethergoyf's escape: more graveyard cards after its card types are
@@ -36953,6 +36995,10 @@ fn pending_cast_action_stage_metered(
     }
     if pending.selected_x_v59().is_none() {
         return Ok(PendingCastActionStage::ChooseXValue);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::march_open(state, pending) {
+        return Ok(PendingCastActionStage::ChooseMarchExile);
     }
     if standard_cast_convoke::active(state, pending) && !pending.convoke_finished {
         return Ok(PendingCastActionStage::ChooseConvoke);
@@ -37662,6 +37708,16 @@ pub(crate) fn step_without_linked_aura_v1(
             return Ok(());
         }
         let stage = stage?;
+        #[cfg(feature = "popular-202612-fixtures")]
+        if stage == PendingCastActionStage::ChooseMarchExile {
+            return match action {
+                Action::ChooseEffectTarget(target) => {
+                    crate::popular_w04_v1::answer_march(state, Some(target))
+                }
+                Action::FinishEffectSelection => crate::popular_w04_v1::answer_march(state, None),
+                _ => Err("March requires a white hand card or a payable finish".into()),
+            };
+        }
         if !action_matches_pending_cast_stage(&action, stage) {
             return Err(format!(
                 "action does not match pending cast stage {stage:?}"
@@ -43066,6 +43122,8 @@ fn finalize_owned_cast_in_scope(
 /// madness_cast`'s decline branch already has, rather than leaving
 /// `priority_passes` untouched.
 fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMethodV4) {
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w04_v1::clear_march(state, pending.spell, false);
     let to_zone = if cast_method == CastMethodV4::Madness {
         Zone::Graveyard
     } else {

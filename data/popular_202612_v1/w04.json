@@ -382,6 +382,34 @@
     "damage"
    ],
    "is_token": true
+  },
+  {
+   "name": "March of Otherworldly Light",
+   "engine_capability": "full",
+   "mana_cost": "{X}{W}",
+   "mana_value": 1,
+   "colors": [
+    "W"
+   ],
+   "types": [
+    "Instant"
+   ],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g19"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "x_spell",
+    "additional_cost",
+    "exile"
+   ]
   }
  ]
 }
