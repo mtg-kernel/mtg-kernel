@@ -383,6 +383,20 @@ fn roku_chapters_play_until_next_turn_transform_and_firebend_with_dragon() {
     cast(&mut state, bolt, &[Target::Player(P1)]);
     settled(&mut state);
     assert_eq!(red(&state), 7);
+
+    // A spell that empties the pool removes firebending mana too. Adding
+    // fresh red afterwards must not let the old units reappear next step.
+    let mut drained = state.clone();
+    let short = put(&mut drained, P1, "Mana Short", Zone::Hand);
+    pool(&mut drained, P1, &[ManaColor::U], 2);
+    act(&mut drained, Action::Pass);
+    cast(&mut drained, short, &[Target::Player(P0)]);
+    settled(&mut drained);
+    assert_eq!(red(&drained), 0);
+    pool(&mut drained, P0, &[ManaColor::R], 0);
+    pass_until(&mut drained, |s| s.step == Step::EndCombat);
+    assert_eq!(red(&drained), 0);
+
     pool(&mut state, P0, &[ManaColor::R], 0);
     pass_until(&mut state, |s| s.step == Step::EndCombat);
     assert_eq!(
