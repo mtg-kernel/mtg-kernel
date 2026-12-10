@@ -100,11 +100,15 @@ mod build_eternal_vintage_v1;
 #[cfg(feature = "popular-202612-fixtures")]
 mod build_popular_v1;
 #[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w01_v1;
+#[cfg(feature = "popular-202612-fixtures")]
 mod build_popular_w02_v1;
 #[cfg(feature = "popular-202612-fixtures")]
 mod build_popular_w05_v1;
 #[cfg(feature = "popular-202612-fixtures")]
 mod build_popular_w06_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w08_v1;
 #[cfg(feature = "popular-202612-fixtures")]
 mod build_popular_w09_v1;
 mod build_standard_v1;
@@ -3499,6 +3503,14 @@ fn standard_program_function(name: &str) -> String {
 
 fn special_for(name: &str) -> Special {
     #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w09_v1::special_for(name) {
+        return value;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w01_v1::special_for(name) {
+        return value;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
     if let Some(program) =
         build_popular_w02_v1::special_for(name).or_else(|| build_popular_w06_v1::special_for(name))
     {
@@ -4661,6 +4673,10 @@ fn keywords_for(card: &CardJson) -> String {
     }
     keywords.extend(build_standard_v1::keywords_for(&card.name));
     keywords.extend(build_eternal_p2c_v1::keywords_for(&card.name));
+    #[cfg(feature = "popular-202612-fixtures")]
+    keywords.extend(build_popular_w08_v1::keywords_for(&card.name));
+    #[cfg(feature = "popular-202612-fixtures")]
+    keywords.extend(build_popular_w01_v1::keywords_for(&card.name));
     if keywords.is_empty() {
         "Keywords::NONE".to_string()
     } else if keywords.len() == 1 {
@@ -4904,6 +4920,13 @@ fn object_name_for(name: &str) -> &str {
 }
 
 fn transform_face_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w05_v1::transform_face_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     match name {
         "The Modern Age" => "Some(TransformFaceDef { name: \"Vector Glider\", types: &[CardType::Enchantment, CardType::Creature], subtypes: &[Subtype::Spirit], colors: &[ManaColor::U], power: Some(2), toughness: Some(3), keywords: Keywords::FLYING })",
         "Delver of Secrets" => "Some(TransformFaceDef { name: \"Insectile Aberration\", types: &[CardType::Creature], subtypes: &[Subtype::Human, Subtype::Insect], colors: &[ManaColor::U], power: Some(3), toughness: Some(2), keywords: Keywords::FLYING })",
@@ -4923,6 +4946,10 @@ fn transform_face_for(name: &str) -> &'static str {
 /// pool's transform cards are few enough that a small hand-kept table is
 /// simpler than parsing the generated struct-literal string back apart).
 fn transform_face_name_for(name: &str) -> Option<&'static str> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w05_v1::transform_face_name_for(name) {
+        return Some(value);
+    }
     match name {
         "The Modern Age" => Some("Vector Glider"),
         "Delver of Secrets" => Some("Insectile Aberration"),
@@ -5080,6 +5107,13 @@ fn game_outcome_protection_for(name: &str) -> &'static str {
 /// ("If you control a Swamp, you may pay 4 life rather than pay Snuff
 /// Out's mana cost.").
 fn alt_cost_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w01_v1::alt_cost_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     match name {
         "Blasphemous Edict" => "Some(AltCostDef { components: &[CostComponent::Mana(Cost { pips: &[Pip::Colored(ManaColor::B)], generic: 0, x_count: 0 })], condition: AltCostCondition::BattlefieldCreatureCountAtLeast(13) })",
         "Flourishing Bloom-Kin" => "Some(AltCostDef { components: &[CostComponent::Mana(Cost { pips:&[], generic:3, x_count:0 })], condition:AltCostCondition::DisguiseFromHand })",
@@ -5246,6 +5280,13 @@ fn flashback_for(name: &str) -> String {
 /// excluded by the shared cast-cost candidate contract, not by a card-name
 /// branch in the engine.
 fn escape_for(name: &str) -> String {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w01_v1::escape_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     match name {
         "Sleep of the Dead" => {
             let (pips, generic, x_count) = parse_cost("{2}{U}");
@@ -5280,6 +5321,8 @@ fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAbilityRecipe
     #[cfg(feature = "popular-202612-fixtures")]
     for lookup in [
         build_popular_w02_v1::activated_ability_recipes_for,
+        build_popular_w05_v1::activated_ability_recipes_for,
+        build_popular_w01_v1::activated_ability_recipes_for,
         build_popular_w09_v1::activated_ability_recipes_for,
     ] {
         let recipe = lookup(name);
@@ -7614,6 +7657,9 @@ fn trigger_recipe_for(name: &str) -> &'static str {
     #[cfg(feature = "popular-202612-fixtures")]
     for lookup in [
         build_popular_w02_v1::trigger_recipe_for,
+        build_popular_w08_v1::trigger_recipe_for,
+        build_popular_w05_v1::trigger_recipe_for,
+        build_popular_w01_v1::trigger_recipe_for,
         build_popular_w06_v1::trigger_recipe_for,
         build_popular_w09_v1::trigger_recipe_for,
     ] {
@@ -7934,6 +7980,13 @@ fn standard_static_recipe_for(name: &str) -> &'static str {
 }
 
 fn combat_static_rules_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w01_v1::combat_static_rules_for(name);
+        if value != "CombatStaticRulesDef::NONE" {
+            return value;
+        }
+    }
     match name {
         "Flamewake Phoenix" => "CombatStaticRulesDef { must_attack_each_combat: true, cant_be_blocked_by_subtype: None }",
         "Juggernaut" => "CombatStaticRulesDef { must_attack_each_combat: true, cant_be_blocked_by_subtype: Some(Subtype::Wall) }",
@@ -11795,6 +11848,10 @@ fn subtype_variant(t: &str) -> &'static str {
         "Grist" => "Subtype::Grist",
         "Nissa" => "Subtype::Nissa",
         "Pegasus" => "Subtype::Pegasus",
+        #[cfg(feature = "popular-202612-fixtures")]
+        "Ashiok" => "Subtype::Ashiok",
+        #[cfg(feature = "popular-202612-fixtures")]
+        "Officer" => "Subtype::Officer",
         other => panic!("cards_v1.json: unknown subtype {other:?}"),
     }
 }

@@ -1,9 +1,11 @@
 {
   "version": 1,
   "files": [
+    "w01.json",
     "w02.json",
     "w05.json",
     "w06.json",
+    "w08.json",
     "w09.json"
   ],
   "order": [
@@ -19,6 +21,31 @@
     "Day of Judgment",
     "Lightning Helix",
     "Inevitable Defeat",
-    "Okiba-Gang Shinobi"
+    "Okiba-Gang Shinobi",
+    "Captain James T. Kirk",
+    "Officer Token",
+    "Dalkovan Encampment",
+    "Undergrowth Leopard",
+    "Anthropological Mission",
+    "Ranger-Captain of Eos",
+    "Haliya, Guided by Light",
+    "Molten Rain",
+    "Underworld Rage-Hound",
+    "Vision of Love",
+    "Cori Mountain Monastery",
+    "Mistrise Village",
+    "Great Hall of the Biblioplex",
+    "Castle Locthwain",
+    "Mutavault",
+    "Darkbore Pathway",
+    "Restless Anchorage",
+    "Hidden Lair",
+    "Mockingbird",
+    "Jolted Awake",
+    "Aviary Mechanic",
+    "Hopeless Nightmare",
+    "Culling Ritual",
+    "Extinction Event",
+    "Ashiok, Dream Render"
   ]
 }

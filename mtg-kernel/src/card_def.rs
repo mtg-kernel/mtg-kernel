@@ -559,6 +559,10 @@ pub enum Subtype {
     /// Appended for Pauper field wave Pf2b (Pegasus Guardian and its Pegasus
     /// token), stable id 780. A creature type.
     Pegasus = 780,
+    #[cfg(feature = "popular-202612-fixtures")]
+    Ashiok = 791,
+    #[cfg(feature = "popular-202612-fixtures")]
+    Officer = 790,
 }
 
 impl Subtype {
@@ -990,6 +994,8 @@ impl Subtype {
         Subtype::Mole,
         #[cfg(feature = "eternal-fixtures")]
         Subtype::Pegasus,
+        #[cfg(feature = "popular-202612-fixtures")]
+        Subtype::Officer,
     ];
 
     /// Outlaw creature types (Assassin, Mercenary, Pirate, Rogue, Warlock)
@@ -1265,6 +1271,10 @@ impl Subtype {
             773 => Subtype::Grist,
             774 => Subtype::Nissa,
             780 => Subtype::Pegasus,
+            #[cfg(feature = "popular-202612-fixtures")]
+            791 => Subtype::Ashiok,
+            #[cfg(feature = "popular-202612-fixtures")]
+            790 => Subtype::Officer,
             _ => return None,
         })
     }
@@ -1519,6 +1529,10 @@ impl Subtype {
             Subtype::Grist => false,
             Subtype::Nissa => false,
             Subtype::Pegasus => true,
+            #[cfg(feature = "popular-202612-fixtures")]
+            Subtype::Ashiok => false,
+            #[cfg(feature = "popular-202612-fixtures")]
+            Subtype::Officer => true,
         }
     }
 
@@ -1565,6 +1579,10 @@ impl Subtype {
     /// materializes every true entry into an object's effective subtype set;
     /// card, artifact, enchantment, and land subtypes remain excluded.
     pub const fn is_creature_type(self) -> bool {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if matches!(self, Subtype::Officer) {
+            return true;
+        }
         // Extend the Standard choice surface without changing the frozen
         // Pauper/FDN changeling projections or their subtype hashes.
         if cfg!(feature = "standard-magezero-fixtures")

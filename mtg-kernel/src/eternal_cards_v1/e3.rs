@@ -348,6 +348,10 @@ pub enum E3ChoiceKindV1 {
     Pf2aV1(crate::eternal_pauper_pf2a_v1::Pf2aChoiceV1),
     /// A Pauper field wave Pf2b choice (`eternal_pauper_pf2b_v1`).
     Pf2bV1(crate::eternal_pauper_pf2b_v1::Pf2bChoiceV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW09V1(crate::popular_w09_v1::ChoiceV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW10V1(crate::popular_w10_v1::ChoiceV1),
 }
 
 /// One staged E3 resolution choice. `candidates` are the offered targets in
@@ -473,6 +477,14 @@ impl E3ChoiceV1 {
         if let E3ChoiceKindV1::C9cV1(kind) = &self.kind {
             return kind.chooser_private();
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let E3ChoiceKindV1::PopularW09V1(kind) = &self.kind {
+            return kind.chooser_private();
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let E3ChoiceKindV1::PopularW10V1(kind) = &self.kind {
+            return kind.chooser_private();
+        }
         if let E3ChoiceKindV1::Pf2aV1(kind) = &self.kind {
             return kind.chooser_private();
         }
@@ -585,6 +597,10 @@ impl E3ChoiceV1 {
             E3ChoiceKindV1::C8cV1(kind) => kind.public_purpose(),
             E3ChoiceKindV1::C9aV1(kind) => kind.public_purpose(),
             E3ChoiceKindV1::C9cV1(kind) => kind.public_purpose(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularW09V1(kind) => kind.public_purpose(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularW10V1(kind) => kind.public_purpose(),
             E3ChoiceKindV1::Pf2aV1(kind) => kind.public_purpose(),
             E3ChoiceKindV1::Pf2bV1(kind) => kind.public_purpose(),
         }
@@ -1140,6 +1156,14 @@ fn try_finish_selection(
             kind,
             bindings,
         ),
+        #[cfg(feature = "popular-202612-fixtures")]
+        E3ChoiceKindV1::PopularW09V1(kind) => {
+            crate::popular_w09_v1::finish_selection(state, continuation, choice, kind, bindings)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        E3ChoiceKindV1::PopularW10V1(kind) => {
+            crate::popular_w10_v1::finish_selection(state, continuation, choice, kind, bindings)
+        }
         E3ChoiceKindV1::Pf2aV1(kind) => crate::eternal_pauper_pf2a_v1::finish_selection(
             state,
             continuation,
@@ -1592,6 +1616,14 @@ fn try_drive(
         EternalOpV1::C9aV1(op) => crate::eternal_cube_c9a_v1::drive(state, continuation, op, path),
         EternalOpV1::C9bV1(op) => crate::eternal_cube_c9b_v1::drive(state, continuation, op, path),
         EternalOpV1::C9cV1(op) => crate::eternal_cube_c9c_v1::drive(state, continuation, op, path),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW09V1(op) => {
+            crate::popular_w09_v1::drive(state, continuation, op, path)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW10V1(op) => {
+            crate::popular_w10_v1::drive(state, continuation, op, path)
+        }
         EternalOpV1::Pf2aV1(op) => {
             crate::eternal_pauper_pf2a_v1::drive(state, continuation, op, path)
         }

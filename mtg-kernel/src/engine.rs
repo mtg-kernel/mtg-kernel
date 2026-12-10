@@ -2159,7 +2159,7 @@ pub(crate) fn decision_offers_v1(state: &GameState, decision: &Decision, action:
             usize::from(*index) < colors.len()
         }
         (Decision::ChooseEntryCreatureTypeV1 { types, .. }, Action::ChooseEffectOption(index)) => {
-            crate::creature_types_v60::CreatureTypeV60::from_choice_index(*index)
+            crate::creature_types_v60::CreatureTypeV60::engine_choice(*index)
                 .is_some_and(|chosen| types.contains(&chosen))
         }
         (
@@ -9762,7 +9762,10 @@ fn legal_targets_for_controller_from_source_unframed(
         crate::popular_w02_v1::filter_targets(state, source.card_def, spec, &mut legal);
         if spec == TargetSpec::UpToOneCardInGraveyards {
             crate::popular_w09_v1::filter_graveyard_targets(
-                state, source.card_def, controller, &mut legal,
+                state,
+                source.card_def,
+                controller,
+                &mut legal,
             );
         }
     }

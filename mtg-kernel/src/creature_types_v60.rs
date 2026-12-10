@@ -21,15 +21,31 @@ macro_rules! creature_types {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         pub enum CreatureTypeV60 {
             $(#[serde(rename = $name)] $variant = $id,)*
+            #[cfg(feature = "popular-202612-fixtures")]
+            Officer = 324,
         }
         impl CreatureTypeV60 {
             pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
+            /// The historical public V60 domain stays pinned. Engine-only
+            /// extensions append choices after its last index.
+            pub(crate) const ENGINE_CHOICES: &'static [Self] = &[
+                $(Self::$variant,)*
+                #[cfg(feature = "popular-202612-fixtures")]
+                Self::Officer,
+            ];
+            pub(crate) fn engine_choice(index: u16) -> Option<Self> {
+                Self::ENGINE_CHOICES.get(usize::from(index)).copied()
+            }
             pub const fn choice_index(self) -> u16 { self as u16 }
             pub const fn from_choice_index(index: u16) -> Option<Self> {
                 match index { $($id => Some(Self::$variant),)* _ => None }
             }
             pub const fn canonical_name(self) -> &'static str {
-                match self { $(Self::$variant => $name,)* }
+                match self {
+                    $(Self::$variant => $name,)*
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    Self::Officer => "Officer",
+                }
             }
             pub fn from_canonical_name(name: &str) -> Option<Self> {
                 match name { $($name => Some(Self::$variant),)* _ => None }
@@ -401,6 +417,10 @@ impl TryFrom<ChoiceWireV60> for CreatureTypeChoiceV60 {
         if value.schema != DOMAIN_SCHEMA_V60 || value.domain_sha256 != DOMAIN_SHA256_V60 {
             return Err("creature type domain identity differs");
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if CreatureTypeV60::from_choice_index(value.chosen.choice_index()).is_none() {
+            return Err("creature type outside the pinned domain");
+        }
         Ok(Self(value.chosen))
     }
 }
@@ -656,6 +676,10 @@ pub const fn canonical_native_type(subtype: Subtype) -> Option<CreatureTypeV60> 
         Subtype::Grist => None,
         Subtype::Nissa => None,
         Subtype::Pegasus => Some(CreatureTypeV60::Pegasus),
+        #[cfg(feature = "popular-202612-fixtures")]
+        Subtype::Ashiok => None,
+        #[cfg(feature = "popular-202612-fixtures")]
+        Subtype::Officer => Some(CreatureTypeV60::Officer),
     }
 }
 

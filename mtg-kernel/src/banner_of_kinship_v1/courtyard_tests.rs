@@ -76,7 +76,7 @@ fn finish(s: &mut GameState) {
 fn choose(s: &mut GameState, actor: PlayerId, chosen: CreatureTypeV60) {
     assert!(
         matches!(engine::advance_until_decision(s), Decision::ChooseEntryCreatureTypeV1 { player, ref types, .. }
-        if player == actor && types.as_slice() == CreatureTypeV60::ALL)
+        if player == actor && types.as_slice() == CreatureTypeV60::ENGINE_CHOICES)
     );
     engine::issue_and_step_for_test(s, Action::ChooseEffectOption(chosen.choice_index())).unwrap();
     priority(s, actor);
@@ -87,7 +87,7 @@ fn announce_land(s: &mut GameState, actor: PlayerId) -> ObjectId {
     engine::issue_and_step_for_test(s, Action::PlayLand(source)).unwrap();
     assert!(
         matches!(engine::advance_until_decision(s), Decision::ChooseEntryCreatureTypeV1 { player, ref types, .. }
-        if player == actor && types.len() == 324 && types.as_slice() == CreatureTypeV60::ALL)
+        if player == actor && types.len() == 324 + usize::from(cfg!(feature = "popular-202612-fixtures")) && types.as_slice() == CreatureTypeV60::ENGINE_CHOICES)
     );
     assert_eq!(s.objects.get(source).zone, Zone::Hand);
     assert_eq!(s.objects.get(source).v4.kinship_type_v1, None);
@@ -145,7 +145,7 @@ fn genuine_land_play_all_324_types_bounds_and_original_checkpoint_restore_both_s
         let mut pending = ready(actor);
         let source = announce_land(&mut pending, actor);
         for action in [
-            Action::ChooseEffectOption(324),
+            Action::ChooseEffectOption(CreatureTypeV60::ENGINE_CHOICES.len() as u16),
             Action::ChooseEffectOption(u16::MAX),
             Action::Pass,
             Action::ActivateManaAbilityChoice(source, ManaColor::W),
@@ -155,7 +155,7 @@ fn genuine_land_play_all_324_types_bounds_and_original_checkpoint_restore_both_s
             assert!(engine::issue_and_step_for_test(&mut bad, action).is_err());
             assert_eq!(bad, before);
         }
-        for &chosen in CreatureTypeV60::ALL {
+        for &chosen in CreatureTypeV60::ENGINE_CHOICES {
             let mut actual = pending.clone();
             let mut replay = restore(&pending);
             for branch in [&mut actual, &mut replay] {
@@ -495,7 +495,7 @@ fn step_bound_every_charge_of_a_restricted_mana_activation_ends_at_the_crossing_
     use crate::step_bound_v1::{take_driver_counts_v1, with_bound_v1};
     for actor in [PlayerId::P0, PlayerId::P1] {
         let mut s = ready(actor);
-        let source = land(&mut s, actor, CreatureTypeV60::ALL[0]);
+        let source = land(&mut s, actor, CreatureTypeV60::ENGINE_CHOICES[0]);
         let action = Action::ActivateManaAbilityChoice(source, ManaColor::W);
         let mut answered = s.clone();
         take_driver_counts_v1();

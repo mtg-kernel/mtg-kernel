@@ -3129,7 +3129,7 @@ fn general_choice_offers(choice: &GeneralChoiceV36, action: &Action) -> bool {
             Action::FinishEffectSelection,
         ) => true,
         (GeneralChoiceV36::KinshipV1 { .. }, Action::ChooseEffectOption(index)) => {
-            crate::creature_types_v60::CreatureTypeV60::from_choice_index(*index).is_some()
+            crate::creature_types_v60::CreatureTypeV60::engine_choice(*index).is_some()
         }
         (
             GeneralChoiceV36::FakeAuraV50 { choice, .. },
@@ -5408,7 +5408,7 @@ fn equipment_decision_v48(choice: &GeneralChoiceV36) -> Result<Decision, String>
         GeneralChoiceV36::KinshipV1 { choice, .. } => Ok(Decision::ChooseEntryCreatureTypeV1 {
             player: choice.controller,
             entry_ordinal: choice.ordinal,
-            types: crate::creature_types_v60::CreatureTypeV60::ALL.to_vec(),
+            types: crate::creature_types_v60::CreatureTypeV60::ENGINE_CHOICES.to_vec(),
         }),
         GeneralChoiceV36::FakeAuraV50 { choice, .. } => Ok(Decision::ChooseEffectTargets {
             player: choice.owner,
@@ -5529,7 +5529,7 @@ fn answer_equipment_checkpoint_v48(
         (GeneralChoiceV36::KinshipV1 { choice, .. }, Action::ChooseEffectOption(index)) => {
             Ok(GeneralAnswerV36::KinshipV1 {
                 choice: choice.clone(),
-                chosen: crate::creature_types_v60::CreatureTypeV60::from_choice_index(index)
+                chosen: crate::creature_types_v60::CreatureTypeV60::engine_choice(index)
                     .ok_or("Kinship type index outside full legal domain")?,
             })
         }
