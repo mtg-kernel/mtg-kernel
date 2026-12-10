@@ -9744,6 +9744,10 @@ fn legal_targets_for_controller_from_source_unframed(
 ) -> Vec<Target> {
     #[allow(unused_mut)]
     let mut legal = legal_targets_unrestricted_v1(spec, targets_chosen, controller, source, state);
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(source) = source {
+        crate::popular_w02_v1::filter_targets(state, source.card_def, spec, &mut legal);
+    }
     // The Flagbearer obligation (Standard Bearer, Coalition Honor Guard)
     // binds the whole announcement of a cast or activation, so it applies to
     // the final roster in `cast_target_choices` and

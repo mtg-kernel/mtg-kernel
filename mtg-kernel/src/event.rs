@@ -2960,6 +2960,8 @@ fn initialize_entry_counters(
     crate::standard_statics_v1::apply_conditional_entry_counters(state, object, counter_input);
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cards_v1::apply_entry_counters(state, object, counter_input);
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w02_v1::apply_entry_counters(state, object, counter_input);
 }
 
 pub(crate) fn log_plus_one_counters_added(
