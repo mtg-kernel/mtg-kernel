@@ -14,6 +14,33 @@ def entry(main, side, fmt="modern"):
 
 
 class PopularCoverage(unittest.TestCase):
+    def test_aliases_and_two_faced_identities_do_not_admit_individual_halves(self):
+        def identity(target, name, layout, faces):
+            return dict(target=target, mtgo=target.replace(" // ", "/"), name=name,
+                        layout=layout, faces=faces, oracle_id=name)
+
+        aliases = coverage.identity_map(
+            [dict(mtgo_name="Detect Intrusion", front_name="Spider-Sense",
+                  oracle_name="Spider-Sense", oracle_id="Spider-Sense")],
+            [
+                identity("Detect Intrusion", "Spider-Sense", "normal", []),
+                identity("Wear // Tear", "Wear // Tear", "split", ["Wear", "Tear"]),
+                identity("The Legend of Roku", "The Legend of Roku // Avatar Roku",
+                         "transform", ["The Legend of Roku", "Avatar Roku"]),
+                identity("Darkbore Pathway", "Darkbore Pathway // Slitherbore Pathway",
+                         "modal_dfc", ["Darkbore Pathway", "Slitherbore Pathway"]),
+            ],
+        )
+        deck = {"main": {"Detect Intrusion": 2, "Spider-Sense": 1},
+                "sideboard": {"Wear/Tear": 1, "Darkbore Pathway": 2, "The Legend of Roku": 1}}
+        row = coverage.Entry.from_deck("standard", deck, set(), aliases)
+        self.assertEqual(row.main, (("spidersense", 3),))
+        self.assertEqual(row.registered, {"spidersense", "weartear", "darkborepathway",
+                                          "thelegendofroku"})
+        self.assertEqual(aliases["darkborepathwayslitherborepathway"], "darkborepathway")
+        self.assertEqual(aliases["thelegendofrokuavatarroku"], "thelegendofroku")
+        self.assertTrue({"wear", "tear", "slitherborepathway", "avatarroku"}.isdisjoint(aliases))
+
     def test_exact_lists_ignore_order_and_spelling_but_keep_counts_and_repeats(self):
         decks = [
             entry({"Lórien Revealed": 2, "Island": 58}, {"Wear/Tear": 1}),
@@ -67,12 +94,20 @@ class PopularCoverage(unittest.TestCase):
                 "events": [{"url": "sample", "entries": 1}],
                 "baseline": coverage.census(entries, {"swamp"}),
                 "waves": [{
+                    "cumulative": 2,
                     "groups": [{"group": 2, "cards": [{"name": "Persist"}]},
                                {"group": 4, "cards": [{"name": "Pest Control"}]}],
                     "coverage": coverage.census(entries, {"swamp", "persist", "pestcontrol"}),
                 }],
             }
             write(root / "mtg-kernel-card-priorities-2026-12-10.json", plan)
+            write(root / "scryfall-identities-20261210.json", {"cards": []})
+            write(root / "omenpaths-alias-check-20261210.json", {
+                "aliases": [], "coverage_by_oracle_alias": [
+                    {"targets": 0, "coverage": plan["baseline"]},
+                    {"targets": 2, "coverage": plan["waves"][0]["coverage"]},
+                ],
+            })
             index = root / coverage.INDEX
             write(index, {"version": 1, "files": ["part/cards.json"]})
             write(index.parent / "part/cards.json", {"version": 2, "cards": [
@@ -81,11 +116,12 @@ class PopularCoverage(unittest.TestCase):
             ]})
             write(index.parent / "unused.json", {"version": 2, "cards": [card("Pest Control")]})
             self.assertEqual(coverage.extension(index), {"persist"})
-            report = coverage.report(root, root, project=["G04"])
+            report = coverage.report(root, root, project=["G04"])["raw"]
             self.assertEqual(report["actual_minus_before"]["all"]["main"], 1)
             self.assertEqual(report["actual"]["all"]["complete"], 0)
             self.assertEqual(report["projected_minus_actual"]["all"]["complete"], 1)
-            self.assertEqual(coverage.report(root, root, root)["actual_minus_before"]["all"]["main"], 0)
+            same = coverage.report(root, root, root)["alias_resolved"]
+            self.assertEqual(same["actual_minus_before"]["all"]["main"], 0)
             write(index, {"version": 1, "files": ["../cards_v1.json"]})
             with self.assertRaisesRegex(ValueError, "invalid popular registry path"):
                 coverage.extension(index)

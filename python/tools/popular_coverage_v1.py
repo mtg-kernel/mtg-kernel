@@ -57,12 +57,35 @@ def extension(index):
     return names
 
 
-def quantities(zone):
+def identity_map(aliases, cards):
+    """Only apply supplied identities. Split cards keep both halves."""
+    result = {}
+    oracles = {}
+
+    def bind(source, canonical, oracle):
+        name = key(source)
+        if oracles.setdefault(name, oracle) != oracle:
+            raise ValueError(f"conflicting Oracle identities for {source!r}")
+        result[name] = key(canonical)
+
+    for row in aliases:
+        for source in (row["mtgo_name"], row["oracle_name"], row["front_name"]):
+            bind(source, row["front_name"], row["oracle_id"])
+    for card in cards:
+        front = card["layout"] in ("transform", "modal_dfc")
+        canonical = card["faces"][0] if front else card["name"]
+        for source in (card["mtgo"], card["target"], card["name"], canonical):
+            bind(source, canonical, card["oracle_id"])
+    return result
+
+
+def quantities(zone, aliases):
     counts = Counter()
     for name, count in zone.items():
         if type(count) is not int or count <= 0 or not key(name):
             raise ValueError(f"invalid card row {name!r}, {count!r}")
-        counts[key(name)] += count
+        normalized = key(name)
+        counts[aliases.get(normalized, normalized)] += count
     return tuple(sorted(counts.items()))
 
 
@@ -76,8 +99,9 @@ class Entry:
     registered: frozenset
 
     @classmethod
-    def from_deck(cls, fmt, deck, possible):
-        main, side = quantities(deck["main"]), quantities(deck["sideboard"])
+    def from_deck(cls, fmt, deck, possible, aliases=None):
+        main = quantities(deck["main"], aliases or {})
+        side = quantities(deck["sideboard"], aliases or {})
         side_names = frozenset(dict(side))
         companions = side_names & possible
         required = frozenset(dict(main)) | companions
@@ -117,28 +141,60 @@ def report(inputs, root=ROOT, before_root=None, project=None):
         raise ValueError("unexpected priority baseline")
     if [{"url": e["url"], "entries": len(e["decks"])} for e in events] != plan["events"]:
         raise ValueError("challenge sample differs from the priority event list")
+    omenpaths = read(inputs / "omenpaths-alias-check-20261210.json")
+    identities = read(inputs / "scryfall-identities-20261210.json")["cards"]
+    aliases = identity_map(omenpaths["aliases"], identities)
     possible = set(map(key, read(root / COMPANIONS)["companions"]))
-    entries = [Entry.from_deck(event["format"], deck, possible)
-               for event in events for deck in event["decks"]]
     base = set().union(*(full_names(root / path) for path in REGISTRIES))
-    baseline = census(entries, base)
-    if baseline != plan["baseline"]:
-        raise ValueError(f"baseline mismatch at {BASE}: {baseline}")
-    projected = base.copy()
-    groups = {}
-    for wave in plan["waves"]:
-        for group in wave["groups"]:
-            names = {key(c["name"]) for c in group["cards"]}
-            groups[f"G{group['group']:02d}"] = names
-            projected.update(names)
-        if census(entries, projected) != wave["coverage"]:
-            raise ValueError(f"projection mismatch at wave {wave['wave']}")
-
     actual = base | extension(root / INDEX)
-    before = baseline
+    old = base
     if before_root is not None:
         old = set().union(*(full_names(before_root / path) for path in REGISTRIES))
-        before = census(entries, old | extension(before_root / INDEX))
+        old.update(extension(before_root / INDEX))
+
+    def measure(mapping, checks):
+        entries = [Entry.from_deck(event["format"], deck, possible, mapping)
+                   for event in events for deck in event["decks"]]
+
+        def resolve(names):
+            return {mapping.get(n, n) for n in names}
+
+        return compare(entries, resolve(base), resolve(old), resolve(actual),
+                       plan["waves"], checks, resolve, project)
+
+    raw_checks = [plan["baseline"]] + [w["coverage"] for w in plan["waves"]]
+    by_target = {r["targets"]: r["coverage"] for r in omenpaths["coverage_by_oracle_alias"]}
+    alias_checks = [by_target[0]] + [by_target[w["cumulative"]] for w in plan["waves"]]
+    return {
+        "scope": "Non-token Full name matches only. Main includes possible companions "
+                 "without asserting designation. Complete includes the entire sideboard.",
+        "baseline_commit": BASE,
+        "raw": measure({}, raw_checks),
+        "alias_resolved": measure(aliases, alias_checks),
+    }
+
+
+def compare(entries, base, old, actual, waves, checks, resolve, project):
+    def verify(result, index):
+        # The alias reference omits distinct-list metrics.
+        for fmt, expected in checks[index].items():
+            for metric, value in expected.items():
+                if result[fmt][metric] != value:
+                    raise ValueError(f"wave {index} {fmt} {metric} mismatch, "
+                                     f"expected {value}, got {result[fmt][metric]}")
+
+    baseline = census(entries, base)
+    verify(baseline, 0)
+    projected = base.copy()
+    groups = {}
+    for index, wave in enumerate(waves, 1):
+        for group in wave["groups"]:
+            names = resolve({key(c["name"]) for c in group["cards"]})
+            groups[f"G{group['group']:02d}"] = names
+            projected.update(names)
+        verify(census(entries, projected), index)
+
+    before = census(entries, old)
     if project is not None:
         if unknown := set(project) - groups.keys():
             raise ValueError(f"unknown groups {sorted(unknown)}")
@@ -146,9 +202,6 @@ def report(inputs, root=ROOT, before_root=None, project=None):
     current = census(entries, actual)
     estimate = census(entries, actual | projected)
     return {
-        "scope": "Non-token Full name matches only. Main includes possible companions. "
-                 "Complete includes the entire registered sideboard.",
-        "baseline_commit": BASE,
         "baseline": baseline,
         "before": before,
         "actual": current,
