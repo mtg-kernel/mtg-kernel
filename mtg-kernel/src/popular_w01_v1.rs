@@ -334,3 +334,55 @@ fn resolve_molten_rain(ctx: &ExecCtx, state: &mut GameState) {
         );
     }
 }
+
+pub(crate) fn escapes_with_counter(name: Option<&str>) -> bool {
+    name == Some("Underworld Rage-Hound")
+}
+
+// Option 0 allows discarding or declining. Option 1 pays with an artifact.
+// Keep these paths stable through payment, even when the last artifact leaves
+// or the last hand card is discarded before the draw replacement is offered.
+fn vision_options() -> Vec<EffectOp> {
+    let player = PlayerRef::Controller;
+    vec![
+        crate::eternal_vintage_e7b_v1::may_discard_then_draw(2),
+        EffectOp::Sequence(vec![
+            EffectOp::SacrificeCreature {
+                player,
+                filter: crate::effect::CreatureSacrificeFilter::PermanentType(CardType::Artifact),
+            },
+            EffectOp::DrawCards { player, count: 2 },
+        ]),
+    ]
+}
+
+pub fn vision_of_love() -> EffectOp {
+    EffectOp::Choice {
+        controller: PlayerRef::Controller,
+        options: vision_options(),
+    }
+}
+
+pub(crate) fn skip_unpayable_sacrifice(
+    options: &[EffectOp],
+    ctx: &ExecCtx,
+    state: &GameState,
+) -> bool {
+    matches!(
+        options,
+        [
+            EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::E7bV1(
+                crate::eternal_vintage_e7b_v1::E7bOpV1::MayDiscardThenDrawV1 { draws: 2 }
+            ))),
+            EffectOp::Sequence(_)
+        ]
+    ) && options == vision_options()
+        && !state.players[ctx.controller.index()]
+            .battlefield
+            .iter()
+            .copied()
+            .any(|object| {
+                state.objects.get(object).controller == ctx.controller
+                    && crate::engine::object_has_type(state, object, CardType::Artifact)
+            })
+}

@@ -653,3 +653,131 @@ fn molten_rain_damages_only_nonbasic_controllers_even_when_destruction_fails() {
         assert_eq!(s.players[controller.opponent().index()].life, 20);
     }
 }
+
+const HOUND: &str = "Underworld Rage-Hound";
+
+#[test]
+fn underworld_rage_hound_escapes_by_exiling_three_others_and_enters_with_a_counter() {
+    let mut s = plains();
+    let hound = put(&mut s, P0, HOUND, Zone::Graveyard);
+    let a = put(&mut s, P0, "Island", Zone::Graveyard);
+    let b = put(&mut s, P0, "Forest", Zone::Graveyard);
+    pool(&mut s, P0, &[ManaColor::R], 3);
+    assert!(!castable(&mut s, hound));
+    let c = put(&mut s, P0, "Plains", Zone::Graveyard);
+    cast(&mut s, hound, &[]);
+    while let Some(choice) = settle(&mut s) {
+        let Decision::ChooseCostTargets { candidates, .. } = choice else {
+            panic!("expected escape payment")
+        };
+        assert!(!candidates.contains(&hound));
+        act(&mut s, Action::ChooseCostTarget(candidates[0]));
+    }
+    assert_eq!(zone(&s, hound), Zone::Battlefield);
+    for card in [a, b, c] {
+        assert_eq!(zone(&s, card), Zone::Exile);
+    }
+    assert_eq!(s.objects.get(hound).counters.plus1_plus1, 1);
+    assert_eq!(power_toughness(&s, hound), (4, 2));
+}
+
+#[test]
+fn underworld_rage_hound_normal_cast_and_mandatory_attack_when_able() {
+    let mut s = plains();
+    let hound = put(&mut s, P0, HOUND, Zone::Hand);
+    pool(&mut s, P0, &[ManaColor::R], 1);
+    cast(&mut s, hound, &[]);
+    settled(&mut s);
+    assert_eq!(power_toughness(&s, hound), (3, 1));
+    to_next_turn(&mut s);
+    to_next_turn(&mut s);
+    run_until(&mut s, |s| s.step == Step::DeclareAttackers, |_, _| None);
+    assert!(engine::step(&mut s, Action::DeclareAttackers(Vec::new())).is_err());
+    act(&mut s, Action::DeclareAttackers(vec![hound]));
+    run_until(&mut s, |s| s.step == Step::Main2, |_, _| None);
+    assert_eq!(s.players[1].life, 17);
+}
+
+fn cast_vision(s: &mut GameState) {
+    let vision = put(s, P0, "Vision of Love", Zone::Hand);
+    pool(s, P0, &[ManaColor::R], 1);
+    cast(s, vision, &[]);
+}
+
+#[test]
+fn vision_of_love_sacrifices_one_chosen_artifact_on_resolution() {
+    let mut s = plains();
+    let elf = put(&mut s, P0, "Llanowar Elves", Zone::Battlefield);
+    let ring = put(&mut s, P0, "Sol Ring", Zone::Battlefield);
+    let furnace = put(&mut s, P0, "Great Furnace", Zone::Battlefield);
+    let other = put(&mut s, P1, "Sol Ring", Zone::Battlefield);
+    let card = put(&mut s, P0, "Island", Zone::Hand);
+    cast_vision(&mut s);
+    assert!(matches!(
+        settle(&mut s),
+        Some(Decision::ChooseEffectOption {
+            option_count: 2,
+            ..
+        })
+    ));
+    assert_eq!(zone(&s, furnace), Zone::Battlefield);
+    act(&mut s, Action::ChooseEffectOption(1));
+    let Decision::ChooseEffectTargets { legal_targets, .. } = next(&mut s) else {
+        panic!("expected artifact selection")
+    };
+    assert!(legal_targets.contains(&Target::Object(ring)));
+    assert!(legal_targets.contains(&Target::Object(furnace)));
+    assert!(!legal_targets.contains(&Target::Object(elf)));
+    assert!(!legal_targets.contains(&Target::Object(other)));
+    act(&mut s, Action::ChooseEffectTarget(Target::Object(furnace)));
+    settled(&mut s);
+    assert_eq!(zone(&s, furnace), Zone::Graveyard);
+    assert_eq!(zone(&s, ring), Zone::Battlefield);
+    assert_eq!(zone(&s, card), Zone::Hand);
+    assert_eq!(s.players[0].hand.len(), 3);
+}
+
+#[test]
+fn vision_of_love_discard_decline_and_no_resources() {
+    for artifact in [false, true] {
+        for discard in [false, true] {
+            let mut s = plains();
+            if artifact {
+                put(&mut s, P0, "Sol Ring", Zone::Battlefield);
+            }
+            let card = put(&mut s, P0, "Mountain", Zone::Hand);
+            cast_vision(&mut s);
+            if artifact {
+                assert!(matches!(
+                    settle(&mut s),
+                    Some(Decision::ChooseEffectOption { .. })
+                ));
+                act(&mut s, Action::ChooseEffectOption(0));
+            }
+            assert!(matches!(
+                settle(&mut s),
+                Some(Decision::ChooseEffectTargets {
+                    can_finish: true,
+                    ..
+                })
+            ));
+            if discard {
+                act(&mut s, Action::ChooseEffectTarget(Target::Object(card)));
+            } else {
+                act(&mut s, Action::FinishEffectSelection);
+            }
+            settled(&mut s);
+            assert_eq!(
+                zone(&s, card),
+                if discard { Zone::Graveyard } else { Zone::Hand }
+            );
+            assert_eq!(s.players[0].hand.len(), if discard { 2 } else { 1 });
+            assert_eq!(ours(&s, "Sol Ring").len(), usize::from(artifact));
+        }
+    }
+    let mut s = plains();
+    put(&mut s, P1, "Sol Ring", Zone::Battlefield);
+    cast_vision(&mut s);
+    settled(&mut s);
+    assert!(s.players[0].hand.is_empty());
+}

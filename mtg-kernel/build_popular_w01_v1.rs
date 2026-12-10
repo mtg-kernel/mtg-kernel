@@ -53,11 +53,29 @@ pub(super) fn alt_cost_for(name: &str) -> &'static str {
 
 pub(super) fn special_for(name: &str) -> Option<Special> {
     match name {
+        "Vision of Love" => Some(Special::StandardProgram {
+            target_spec: "TargetSpec::None",
+            program: "crate::popular_w01_v1::vision_of_love",
+        }),
         "Molten Rain" => Some(Special::StandardProgram {
             target_spec: "TargetSpec::Land",
             program: "crate::popular_w01_v1::molten_rain",
         }),
         _ => None,
+    }
+}
+
+pub(super) fn escape_for(name: &str) -> String {
+    match name {
+        "Underworld Rage-Hound" => "Some(EscapeDef { cost: &[CostComponent::Mana(Cost { pips: &[Pip::Colored(ManaColor::R)], generic: 3, x_count: 0 }), CostComponent::ExileOtherCardsFromOwnGraveyard(3)] })".to_string(),
+        _ => "None".to_string(),
+    }
+}
+
+pub(super) fn combat_static_rules_for(name: &str) -> &'static str {
+    match name {
+        "Underworld Rage-Hound" => "CombatStaticRulesDef { must_attack_each_combat: true, cant_be_blocked_by_subtype: None }",
+        _ => "CombatStaticRulesDef::NONE",
     }
 }
 
@@ -70,6 +88,8 @@ pub(super) fn trigger_recipe_for(name: &str) -> &'static str {
         "Ranger-Captain of Eos" => "etb:may_search_reveal_creature_mv_le_1_to_hand_shuffle;activated:sacrifice_self:opponent_no_noncreature_spells_this_turn",
         "Haliya, Guided by Light" => "warp:w;self_or_other_controlled_creature_or_artifact_enters:gain_1;own_end_step:draw_1_if_gained_3_life",
         "Molten Rain" => "spell:destroy_target_land:if_nonbasic_damage_2_to_controller",
+        "Underworld Rage-Hound" => "must_attack_each_combat;escape:3r_exile_3_other_cards:escapes_with_plus_one_counter",
+        "Vision of Love" => "spell:may_sacrifice_artifact_or_discard_1:if_paid_draw_2",
         _ => "",
     }
 }
