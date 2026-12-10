@@ -181,13 +181,6 @@ pub(crate) fn self_counter_boost(state: &GameState, id: ObjectId) -> (i32, i32) 
 /// permanent had (`GameState::counter_lki_v1`).
 pub(crate) fn reads_counter_lki(card_def: u16) -> bool {
     #[cfg(feature = "popular-202612-fixtures")]
-    if CARD_DEFS
-        .get(card_def as usize)
-        .is_some_and(|def| crate::popular_w01_v1::reads_counter_lki(def.name))
-    {
-        return true;
-    }
-    #[cfg(feature = "popular-202612-fixtures")]
     if crate::popular_w03_v1::reads_counter_lki(card_def) {
         return true;
     }

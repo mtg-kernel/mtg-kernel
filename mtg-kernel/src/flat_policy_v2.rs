@@ -6988,6 +6988,8 @@ mod tests {
                 oil: 0,
                 charge: 0,
                 net: 0,
+                #[cfg(feature = "popular-202612-fixtures")]
+                named: Vec::new(),
             },
             attachments: Vec::new(),
             plotted_turn: None,

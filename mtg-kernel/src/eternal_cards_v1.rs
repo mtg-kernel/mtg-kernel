@@ -458,6 +458,12 @@ pub struct EternalStateV1 {
     #[cfg(feature = "popular-202612-fixtures")]
     #[serde(
         default,
+        skip_serializing_if = "crate::popular_counters_v1::StateV1::is_empty"
+    )]
+    pub popular_counters: crate::popular_counters_v1::StateV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
         skip_serializing_if = "crate::popular_w07_v1::StateV1::is_empty"
     )]
     pub popular_w07: crate::popular_w07_v1::StateV1,

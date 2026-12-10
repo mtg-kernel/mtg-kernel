@@ -217,6 +217,9 @@ pub struct CountersV1 {
     pub charge: i32,
     #[serde(default, skip_serializing_if = "counter_i32_zero")]
     pub net: i32,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<(crate::popular_counters_v1::CounterV1, i32)>,
 }
 fn counter_i16_zero(value: &i16) -> bool {
     *value == 0
@@ -11957,6 +11960,8 @@ fn public_card(state: &GameState, id: ObjectId) -> Result<CardPublicV1> {
             oil: object.counters.oil,
             charge: object.counters.charge,
             net: object.counters.net,
+            #[cfg(feature = "popular-202612-fixtures")]
+            named: crate::popular_counters_v1::visible_counts(state, id),
         },
         attachments: object.attachments.iter().map(|id| id.0).collect(),
         plotted_turn: object.plotted_turn,
@@ -12418,6 +12423,8 @@ fn public_card_v2_non_soul_fields(
             oil: object.counters.oil,
             charge: object.counters.charge,
             net: object.counters.net,
+            #[cfg(feature = "popular-202612-fixtures")]
+            named: crate::popular_counters_v1::visible_counts(state, id),
         },
         attachments: object.attachments.iter().map(|id| id.0).collect(),
         plotted_turn: object.plotted_turn,

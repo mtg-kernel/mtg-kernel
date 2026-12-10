@@ -442,6 +442,11 @@ fn undergrowth_leopard_attacks_without_tapping_and_sacrifices_as_a_cost() {
 
 const MISSION: &str = "Anthropological Mission";
 
+fn quests(state: &GameState, source: ObjectId) -> i32 {
+    use mtg_kernel::popular_counters_v1::{counter_count, CounterV1};
+    counter_count(state, source, CounterV1::Quest)
+}
+
 #[test]
 fn anthropological_mission_only_counts_own_noncreatures_and_keeps_the_third_draw() {
     let mut s = plains();
@@ -455,7 +460,9 @@ fn anthropological_mission_only_counts_own_noncreatures_and_keeps_the_third_draw
     act(&mut s, Action::Pass);
     cast(&mut s, enemy, &[Target::Player(P0)]);
     settled(&mut s);
-    assert_eq!(s.objects.get(mission).counters.charge, 0);
+    assert_eq!(quests(&s, mission), 0);
+    // Other counters on the same permanent must never satisfy the quest.
+    s.objects.get_mut(mission).counters.charge = 3;
     let keep = put(&mut s, P0, "Mountain", Zone::Hand);
     for n in 1..=3 {
         let bolt = put(&mut s, P0, "Lightning Bolt", Zone::Hand);
@@ -474,7 +481,8 @@ fn anthropological_mission_only_counts_own_noncreatures_and_keeps_the_third_draw
             act(&mut s, Action::Discard(vec![drawn]));
         }
         settled(&mut s);
-        assert_eq!(s.objects.get(mission).counters.charge, n);
+        assert_eq!(quests(&s, mission), n);
+        assert_eq!(s.objects.get(mission).counters.charge, 3);
         assert_eq!(s.players[0].hand.len(), 1 + usize::from(n == 3));
     }
 }
@@ -484,7 +492,15 @@ fn anthropological_mission_uses_last_known_quest_count_after_removal() {
     for count in [2, 3] {
         let mut s = plains();
         let mission = put(&mut s, P0, MISSION, Zone::Battlefield);
-        s.objects.get_mut(mission).counters.charge = count;
+        for _ in 0..count {
+            let spell = put(&mut s, P0, "Lightning Bolt", Zone::Hand);
+            pool(&mut s, P0, &[ManaColor::R], 0);
+            cast(&mut s, spell, &[Target::Player(P1)]);
+            settled(&mut s);
+        }
+        assert_eq!(quests(&s, mission), count);
+        let before = s.players[0].hand.len();
+        let library = s.players[0].library.len();
         let bolt = put(&mut s, P0, "Lightning Bolt", Zone::Hand);
         let removal = put(&mut s, P1, "Disenchant", Zone::Hand);
         pool(&mut s, P0, &[ManaColor::R], 0);
@@ -495,8 +511,9 @@ fn anthropological_mission_uses_last_known_quest_count_after_removal() {
         // With no other cards in hand the engine performs a forced discard.
         settled(&mut s);
         assert_eq!(zone(&s, mission), Zone::Graveyard);
-        assert_eq!(s.players[0].library.len(), 19);
-        assert_eq!(s.players[0].hand.len(), usize::from(count == 3));
+        assert_eq!(quests(&s, mission), 0);
+        assert_eq!(s.players[0].library.len(), library - 1);
+        assert_eq!(s.players[0].hand.len(), before + usize::from(count == 3));
     }
 }
 

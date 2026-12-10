@@ -747,7 +747,7 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
         // Round 21 (A1): every exit carries the staged work back.
         let transferred = crate::step_bound_v1::staged_transaction_v1(state, |staged| {
             #[cfg(feature = "popular-202612-fixtures")]
-            crate::popular_w08_v1::transfer_counters(
+            crate::popular_counters_v1::transfer_counters(
                 staged,
                 crate::state::ObjectLinkV4 {
                     object: source.source,

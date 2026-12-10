@@ -35057,7 +35057,7 @@ pub fn has_effective_keyword(state: &GameState, id: ObjectId, kw: Keywords) -> b
         return true;
     }
     #[cfg(feature = "popular-202612-fixtures")]
-    if crate::popular_w08_v1::counter_keywords(state, id).has(kw) {
+    if crate::popular_counters_v1::counter_keywords(state, id).has(kw) {
         return true;
     }
     if kw.has(Keywords::LIFELINK)
@@ -35405,7 +35405,7 @@ fn effective_keywords_unchecked(state: &GameState, id: ObjectId, wanted: Keyword
     }
     #[cfg(feature = "popular-202612-fixtures")]
     {
-        found = found | crate::popular_w08_v1::counter_keywords(state, id);
+        found = found | crate::popular_counters_v1::counter_keywords(state, id);
     }
     if asks(Keywords::LIFELINK)
         && obj.v4.lifelink_keyword_counters > 0

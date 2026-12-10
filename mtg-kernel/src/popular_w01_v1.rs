@@ -7,6 +7,7 @@ use crate::eternal_cards_v1::{EternalOpV1, EternalTriggerV1};
 use crate::eternal_legacy_e9a_v1::TurnV1;
 use crate::event::{self, CommittedEvent};
 use crate::ids::{ObjectId, PlayerId};
+use crate::popular_counters_v1::{self as counters, CounterV1};
 use crate::standard_cards_v1::{StandardOpV1, StandardTriggerV1};
 use crate::state::{CastMethodV4, GameState, Target, Zone};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
@@ -17,6 +18,7 @@ const KIRK: &str = "Captain James T. Kirk";
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OpV1 {
     ArmWarriors,
+    AddQuest,
     DiscardBelowThreeQuests,
     ProhibitNoncreatureSpells,
     MoltenRain,
@@ -46,11 +48,25 @@ pub(crate) fn execute(leaf: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
             state,
             crate::popular_w10_v1::AttackTokensV1::TwoRedWarriors,
         ),
+        OpV1::AddQuest => {
+            if let Some(id) = crate::eternal_premodern_p1a_v1::live_ability_source(ctx, state) {
+                if counters::add_counter(state, id, ctx.controller, CounterV1::Quest, 1).is_err() {
+                    state.engine.halted = Some((
+                        crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                        ctx.source,
+                    ));
+                }
+            }
+        }
         OpV1::DiscardBelowThreeQuests => {
             let Some(source) = ctx.ability_source_contract else {
                 return;
             };
-            if crate::eternal_legacy_e8a_v1::statics::vial_charge(state, source) < 3 {
+            let host = crate::state::ObjectLinkV4 {
+                object: source.source,
+                zone_change_count: source.zone_change_count,
+            };
+            if counters::counter_count_at(state, host, CounterV1::Quest) < 3 {
                 crate::effect::execute(
                     &EffectOp::DiscardCards {
                         player: PlayerRef::Controller,
@@ -149,16 +165,11 @@ const MISSION: &str = "Anthropological Mission";
 const MISSION_TRIGGERS: [TriggeredAbilityDef; 1] =
     [triggered(TriggerCondition::CastNoncreatureSpell, mission)];
 
-pub(crate) fn reads_counter_lki(name: &str) -> bool {
-    name == MISSION
-}
-
-// Like Staff of the Storyteller, Mission uses the catalog's charge slot for
-// named counters. Placement is incarnation-bound and observes replacements.
-// Check the live count (or LKI) after the draw, even when it was replaced.
+// Read the original permanent's quest count after the draw, including
+// when a replacement changes the draw or the source has already left.
 fn mission() -> EffectOp {
     EffectOp::Sequence(vec![
-        crate::eternal_legacy_e7a_v1::blast_zone_charge_1(),
+        op(OpV1::AddQuest),
         EffectOp::DrawCards {
             player: PlayerRef::Controller,
             count: 1,

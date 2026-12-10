@@ -25,6 +25,8 @@ pub enum CounterKindV1 {
     Time,
     Finality,
     Stash,
+    #[cfg(feature = "popular-202612-fixtures")]
+    NamedV1(crate::popular_counters_v1::CounterV1),
 }
 pub const KINDS: [CounterKindV1; 18] = [
     CounterKindV1::PlusOne,
@@ -71,6 +73,8 @@ pub(crate) fn count(state: &GameState, id: ObjectId, kind: CounterKindV1) -> Res
         CounterKindV1::Revival => c.revival,
         CounterKindV1::Fellowship => c.fellowship,
         CounterKindV1::Stash => c.stash,
+        #[cfg(feature = "popular-202612-fixtures")]
+        CounterKindV1::NamedV1(kind) => crate::popular_counters_v1::counter_count(state, id, kind),
         CounterKindV1::Loyalty => {
             return Ok(crate::planeswalker_v1::loyalty(state, id).unwrap_or(0))
         }
@@ -108,6 +112,10 @@ pub(crate) fn remove_unit(state: &mut GameState, unit: UnitV1) {
         Revival => o.counters.revival -= 1,
         Fellowship => o.counters.fellowship -= 1,
         Stash => o.counters.stash -= 1,
+        #[cfg(feature = "popular-202612-fixtures")]
+        NamedV1(kind) => {
+            crate::popular_counters_v1::remove_counter(state, unit.permanent.object, kind)
+        }
         Lifelink => o.v4.lifelink_keyword_counters -= 1,
         Time => o.v4.time_counters_v1 -= 1,
         Finality => {
@@ -141,7 +149,16 @@ pub(crate) fn units(
             expected_zone: o.zone,
             expected_zone_change_count: o.zone_change_count,
         };
-        for kind in KINDS {
+        // Keep the pinned public roster unchanged. Only the native menu
+        // can spend the additional kinds in this catalog.
+        let kinds = KINDS.into_iter();
+        #[cfg(feature = "popular-202612-fixtures")]
+        let kinds = kinds.chain(
+            crate::popular_counters_v1::CounterV1::ALL
+                .into_iter()
+                .map(CounterKindV1::NamedV1),
+        );
+        for kind in kinds {
             let unit = UnitV1 { permanent, kind };
             let used = u32::try_from(prefix.iter().filter(|old| **old == unit).count())
                 .map_err(|_| "counter prefix width")?;

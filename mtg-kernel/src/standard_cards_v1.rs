@@ -4917,9 +4917,9 @@ pub(crate) fn scale_loyalty_counters_v48(
 /// Whether `object` has any counters on it.
 fn has_counters(state: &GameState, object: ObjectId) -> bool {
     #[cfg(feature = "popular-202612-fixtures")]
-    if crate::popular_w08_v1::CounterV1::ALL
+    if crate::popular_counters_v1::CounterV1::ALL
         .into_iter()
-        .any(|kind| crate::popular_w08_v1::counter_count(state, object, kind) > 0)
+        .any(|kind| crate::popular_counters_v1::counter_count(state, object, kind) > 0)
     {
         return true;
     }

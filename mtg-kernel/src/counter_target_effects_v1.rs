@@ -96,7 +96,7 @@ fn apply(
                     #[cfg(feature = "popular-202612-fixtures")]
                     {
                         let link = crate::eternal_legacy_e9a_v1::live_link(staged, target);
-                        crate::popular_w08_v1::transfer_counters(
+                        crate::popular_counters_v1::transfer_counters(
                             staged,
                             link,
                             target,

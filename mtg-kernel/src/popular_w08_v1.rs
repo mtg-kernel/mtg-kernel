@@ -22,10 +22,11 @@ use crate::effect::{
 use crate::eternal_cards_v1::e3::{self, E3ChoiceKindV1, E3ChoiceV1};
 use crate::eternal_cards_v1::{EternalOpV1, EternalTriggerV1};
 use crate::eternal_cube_c6c_v1::EmblemV1;
-use crate::eternal_legacy_e9a_v1::{active_named, battlefield, live_link, TurnV1};
+use crate::eternal_legacy_e9a_v1::{active_named, battlefield, TurnV1};
 use crate::eternal_premodern_p1a_v1::live_ability_source;
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
+use crate::popular_counters_v1::{add_counter, CounterV1};
 use crate::standard_cards_v1::{StandardOpV1, StandardTriggerV1};
 use crate::state::{AbilitySourceContractV4, StackTargetContractV4};
 use crate::state::{GameState, LinkedExileRecordV4, ObjectLinkV4, Target, Zone};
@@ -504,15 +505,11 @@ pub struct StateV1 {
     emblems: Vec<EmblemV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     creatures_exiled: Option<(TurnV1, [u32; 2])>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    keyword_counters: Vec<CounterRow>,
 }
 
 impl StateV1 {
     pub(crate) fn is_empty(&self) -> bool {
-        self.emblems.is_empty()
-            && self.creatures_exiled.is_none()
-            && self.keyword_counters.is_empty()
+        self.emblems.is_empty() && self.creatures_exiled.is_none()
     }
 }
 
@@ -755,129 +752,6 @@ pub(crate) fn power_up_cost(
         .generic
         .saturating_sub(printed.generic.saturating_add(extra));
     cost
-}
-
-/// Three additional kinds alongside the engine's existing lifelink counters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum CounterV1 {
-    Flying,
-    Deathtouch,
-    Indestructible,
-}
-
-impl CounterV1 {
-    pub const ALL: [Self; 3] = [Self::Flying, Self::Deathtouch, Self::Indestructible];
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Flying => "flying",
-            Self::Deathtouch => "deathtouch",
-            Self::Indestructible => "indestructible",
-        }
-    }
-
-    fn keyword(self) -> Keywords {
-        match self {
-            Self::Flying => Keywords::FLYING,
-            Self::Deathtouch => Keywords::DEATHTOUCH,
-            Self::Indestructible => Keywords::INDESTRUCTIBLE,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-struct CounterRow {
-    host: ObjectLinkV4,
-    kind: CounterV1,
-    amount: i32,
-    timestamp: u64,
-}
-
-fn counter_rows(state: &GameState, host: ObjectLinkV4) -> impl Iterator<Item = &CounterRow> {
-    read_state(state)
-        .into_iter()
-        .flat_map(|s| &s.keyword_counters)
-        .filter(move |row| row.host == host && row.amount > 0)
-}
-
-pub(crate) fn counter_count(state: &GameState, object: ObjectId, kind: CounterV1) -> i32 {
-    counter_rows(state, live_link(state, object))
-        .find(|r| r.kind == kind)
-        .map_or(0, |r| r.amount)
-}
-
-pub(crate) fn remove_counter(state: &mut GameState, object: ObjectId, kind: CounterV1) {
-    let host = live_link(state, object);
-    if let Some(row) = write_state(state)
-        .keyword_counters
-        .iter_mut()
-        .find(|r| r.host == host && r.kind == kind && r.amount > 0)
-    {
-        row.amount -= 1;
-    }
-}
-
-pub(crate) fn counter_keywords(state: &GameState, object: ObjectId) -> Keywords {
-    if state.objects.get(object).zone != Zone::Battlefield {
-        return Keywords::NONE;
-    }
-    counter_rows(state, live_link(state, object))
-        .filter(|row| {
-            crate::continuous_characteristics_v1::grant_survives(state, object, row.timestamp)
-        })
-        .fold(Keywords::NONE, |keys, row| keys | row.kind.keyword())
-}
-
-pub(crate) fn add_counter(
-    state: &mut GameState,
-    target: ObjectId,
-    player: PlayerId,
-    kind: CounterV1,
-    n: i32,
-) -> Result<(), String> {
-    let amount = crate::doubling_season_v48::counter_amount(
-        state,
-        target,
-        player,
-        crate::doubling_season_v48::CounterOriginV48::Effect,
-        n,
-    )?;
-    if amount == 0 {
-        return Ok(());
-    }
-    let host = live_link(state, target);
-    let timestamp = crate::engine::next_timestamp(state);
-    let rows = &mut write_state(state).keyword_counters;
-    if let Some(row) = rows.iter_mut().find(|r| r.host == host && r.kind == kind) {
-        row.amount = row
-            .amount
-            .checked_add(amount)
-            .ok_or("keyword counter overflow")?;
-        row.timestamp = timestamp;
-    } else {
-        rows.push(CounterRow {
-            host,
-            kind,
-            amount,
-            timestamp,
-        });
-    }
-    Ok(())
-}
-
-/// Older rows are retained as last known information for Essence transfer.
-/// The host generation keeps them off a returned permanent.
-pub(crate) fn transfer_counters(
-    state: &mut GameState,
-    source: ObjectLinkV4,
-    target: ObjectId,
-    player: PlayerId,
-) -> Result<(), String> {
-    let rows = counter_rows(state, source).copied().collect::<Vec<_>>();
-    for row in rows {
-        add_counter(state, target, player, row.kind, row.amount)?;
-    }
-    Ok(())
 }
 
 fn place_keyword_counters(state: &mut GameState, ctx: &ExecCtx, target: ObjectId, power: bool) {
