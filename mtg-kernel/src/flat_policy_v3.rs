@@ -306,13 +306,11 @@ mod tests {
         use crate::event::{self, ProposedEvent};
         use crate::ids::PlayerId;
         use crate::mana::ManaColor;
-        use crate::policy_observation_v6::tests::{put, ready_state};
+        use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
         use crate::state::Zone;
 
         for actor in [PlayerId::P0, PlayerId::P1] {
-            let mut state = ready_state();
-            state.active_player = actor;
-            state.priority_player = actor;
+            let mut state = ready_state_with_turn_authority(actor);
             state.starting_player = actor;
             state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 4;
             let card = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
@@ -577,12 +575,10 @@ mod tests {
     fn blood_fountain_graveyard_target_state(detached: bool) -> GameState {
         use crate::ids::PlayerId;
         use crate::mana::ManaColor;
-        use crate::policy_observation_v6::tests::{put, ready_state};
+        use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
         use crate::state::{Target, Zone};
 
-        let mut state = ready_state();
-        state.active_player = PlayerId::P1;
-        state.priority_player = PlayerId::P1;
+        let mut state = ready_state_with_turn_authority(PlayerId::P1);
         let fountain = put(
             &mut state,
             PlayerId::P1,
