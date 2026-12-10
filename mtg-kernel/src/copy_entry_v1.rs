@@ -16,6 +16,21 @@ use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
+#[cfg(feature = "popular-202612-fixtures")]
+mod creature;
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) use creature::*;
+
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) fn has_creature_copy_rule(name: &str) -> bool {
+    crate::popular_w08_v1::copy_entry_rule(name).is_some()
+}
+
+#[cfg(not(feature = "popular-202612-fixtures"))]
+pub(crate) fn has_creature_copy_rule(_: &str) -> bool {
+    false
+}
+
 /// Only these native resolution paths own a noncast copy menu in this phase.
 /// Selection programs supply their authenticated hand answer. Ordinary resolving
 /// effects are intercepted at the zone proposal, including simultaneous batches.
@@ -2705,7 +2720,7 @@ fn authenticated_mods_for_link(
         return Some(absorbing_mods(*added_artifact));
     }
 
-    // Phantasmal Image or Superior Spider-Man as-enters copy on `link` (token or nontoken).
+    // As-enters copy on `link` (token or nontoken).
     for (at, ev) in history.iter().enumerate().rev() {
         let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
             continue;
@@ -2759,6 +2774,25 @@ fn authenticated_mods_for_link(
                     .is_some_and(|c8b| c8b.permanent_copies.iter().any(|s| s.host == *host)))
         {
             return None;
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let Some(rule) = entry_rule_for_link(state, link) {
+            if zone_and_zcc_before(state, donor.object, at)
+                != Some((Zone::Battlefield, donor.zone_change_count))
+                || !donor_def_and_face_match(
+                    state,
+                    *donor,
+                    at,
+                    values.card_def,
+                    values.face_index,
+                    depth + 1,
+                )
+            {
+                return None;
+            }
+            let mut expected = authenticated_mods_for_link(state, *donor, at, depth + 1)?;
+            rule.grant().apply(&mut expected);
+            return (values.mods == expected).then_some(expected);
         }
         if link_had_name(state, link, crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE) {
             if zone_and_zcc_at(state, donor.object, at)
@@ -3215,6 +3249,10 @@ fn authenticated_mods_for_link(
         });
     }
 
+    #[cfg(feature = "popular-202612-fixtures")]
+    if entry_rule_for_link(state, link).is_some() {
+        return None;
+    }
     // Phantasmal Image / Superior Spider-Man that recorded a copy definition
     // must have an `EntryCopyApplied` receipt; only an uncopied instance has
     // empty mods.
@@ -3286,6 +3324,10 @@ fn copy_mods_structurally_valid(
     };
     if mods.illusion_sacrifice {
         expected_subtypes.push(Subtype::Illusion.stable_id());
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(subtype) = mods.creature_grant_v1.subtype() {
+        expected_subtypes.push(subtype.stable_id());
     }
     expected_subtypes.sort_unstable();
     expected_subtypes.dedup();
@@ -3960,6 +4002,10 @@ pub(crate) fn validate_completed_copy(
                 let donor_was_absorbing =
                     link_had_name(state, donor_link, crate::eternal_cube_c8c_v1::ABSORBING_MAN);
                 if donor_was_absorbing {
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    if mods.creature_grant_v1 != live_vals.mods.creature_grant_v1 {
+                        return false;
+                    }
                     if mods.override_name != live_vals.mods.override_name
                         || mods.base_pt != live_vals.mods.base_pt
                         || mods.added_subtypes != live_vals.mods.added_subtypes
@@ -4043,6 +4089,10 @@ pub(crate) fn inherited_values(
     source: AbilitySourceContractV4,
     before: usize,
 ) -> Option<&CopiableValuesV1> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(values) = creature_inherited_values(state, source, before) {
+        return Some(values);
+    }
     noncast_entry(state, source, before)?.values.as_ref()
 }
 
@@ -4085,7 +4135,10 @@ fn noncast_entry(
 /// saved record already restores the underlying subtype list. Recover the
 /// underlying ability flags from the entry instead of extending that record.
 pub(crate) fn set_covered_by_saheeli(state: &mut GameState, object: ObjectId, covered: bool) {
-    if !crate::eternal_vintage_v1::active_copy(state, object) {
+    if !(crate::eternal_vintage_v1::active_copy(state, object)
+        || cfg!(feature = "popular-202612-fixtures")
+            && crate::eternal_cube_c8b_v1::active_copy(state, object))
+    {
         return;
     }
     let source = AbilitySourceContractV4::capture(state, object);
