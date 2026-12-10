@@ -2618,7 +2618,48 @@ def segment_json(cfg):
     return ''.join(pieces)
 
 
-def current_segment(arm, man, man_path, ledger_source):
+def manifest_json(man):
+    """Render the growing segment list in write's sorted, indent-one format. Rebuild it from the current
+    manifest every time, with the ordinary encoder for the header and any nonstandard segment layout."""
+    rows = []
+    fields = {'config', 'offset', 'root', 'updates'}
+    quote = json.encoder.encode_basestring_ascii
+    for seg in man['segments']:
+        if (type(seg) is not dict or seg.keys() != fields or type(seg['config']) is not str or
+                type(seg['root']) is not str or type(seg['offset']) is not int or type(seg['updates']) is not int):
+            return json.dumps(man, indent=1, sort_keys=True)
+        rows.append(f'  {{\n   "config": {quote(seg["config"])},\n   "offset": {seg["offset"]},\n'
+                    f'   "root": {quote(seg["root"])},\n   "updates": {seg["updates"]}\n  }}')
+    shell = json.dumps(dict(man, segments=[]), indent=1, sort_keys=True)
+    if not rows:
+        return shell
+    # Only a top-level key starts after a literal newline and one space. Newlines in strings are escaped.
+    before, after = shell.split('\n "segments": []')
+    return before + '\n "segments": [\n' + ',\n'.join(rows) + '\n ]' + after
+
+
+class Lag16Snapshot:
+    """One freshly encoded lag-one config, for the scratch reaper's read just before launch."""
+    def __init__(self):
+        self.raw = None
+
+    def encode(self, cfg):
+        text = segment_json(cfg) if sys.version_info < (3, 13) else json.dumps(cfg, indent=1, sort_keys=True)
+        # Both encoders escape non-ASCII characters. Never retain more than the trainer's input limit.
+        capture = cfg.get('collection_policy_lag_v1') == 1 and len(text) < 16 * 1024 * 1024
+        self.raw = (text + '\n').encode('utf-8') if capture else None
+        return text
+
+    def lagged(self, path):
+        # An unfinished config on restart was compared as JSON, not freshly encoded. Always parse it.
+        expected, self.raw = self.raw, None
+        if expected is None:
+            return bool(read(path).get('collection_policy_lag_v1'))
+        data = Path(path).read_bytes()
+        return data == expected or bool(json.loads(data.decode('utf-8')).get('collection_policy_lag_v1'))
+
+
+def current_segment(arm, man, man_path, ledger_source, *, lag_snapshot=None):
     """The segment to run: the manifest's last one while it is unfinished (its config re-derived and compared),
     else a new one appended."""
     cdir = Path(man_path).parent
@@ -2642,13 +2683,19 @@ def current_segment(arm, man, man_path, ledger_source):
         require(read(path) == cfg, f'{path} differs from the segment config derived from the pins')
     else:
         # Python 3.13 and later already use the C encoder for indented JSON.
-        factor_decks = sys.version_info < (3, 13) and lag16_schedule(cfg, length)
-        write(path, cfg, encode=segment_json if factor_decks else None)
+        encode = None
+        if lag16_schedule(cfg, length):
+            if lag_snapshot is not None:
+                encode = lag_snapshot.encode
+            elif sys.version_info < (3, 13):
+                encode = segment_json
+        write(path, cfg, encode=encode)
     if s == len(segs):
         require(all(seg['offset'] == start + i * length for i, seg in enumerate(segs)),
                 'manifest offsets are not contiguous')
         segs.append({'config': path.as_posix(), 'offset': offset, 'root': native.as_posix(), 'updates': length})
-        write(man_path, man)
+        fast_manifest = sys.version_info < (3, 13) and lag16_schedule(cfg, length)
+        write(man_path, man, encode=manifest_json if fast_manifest else None)
     return s, path, native
 
 
@@ -2965,13 +3012,13 @@ def unmount(native, tries=20):
             f'{native} is still mounted or not empty after the unmount')
 
 
-def run_reaped(arm, config_path, deadline, logs, native, follower=None):
+def run_reaped(arm, config_path, deadline, logs, native, follower=None, *, lag_snapshot=None):
     """run_trainer (or the followed trainer's run) with the reaper running beside it in this (the chain's)
     process; returns (code, killed, files reaped)."""
     import threading
     log = monitor_module().opening_log_path(native) if arm.get('mull_monitor') else None
     # collection_policy_lag_v1: the reaper keeps the running update's behaviour state (Reaper).
-    lag = Path(config_path).exists() and bool(read(config_path).get('collection_policy_lag_v1'))
+    lag = Path(config_path).exists() and (lag_snapshot or Lag16Snapshot()).lagged(config_path)
     stop, count, reaper = threading.Event(), [0], Reaper(native, log, lag)
 
     def loop():
@@ -3338,7 +3385,8 @@ def drive_locked(a, arm, root, cdir, man_path, follower=None):
             time.sleep(poll)
             continue
         waiting = None
-        s, path, native = current_segment(arm, man, man_path, a.ledger_source)
+        snapshot = Lag16Snapshot() if scratch and arm['segment_updates'] == 16 else None
+        s, path, native = current_segment(arm, man, man_path, a.ledger_source, lag_snapshot=snapshot)
         carried_segment_ok(man, arm, cdir, native)  # a carried chain: before the mount, quarantine and run
         if scratch:
             scratch_link(arm, cdir, native)
@@ -3348,10 +3396,11 @@ def drive_locked(a, arm, root, cdir, man_path, follower=None):
             if attempts_of != s:
                 attempts, attempts_of = [], s
             first = completed(native)  # the iterations this attempt finds complete (none after a scratch reset)
-        if scratch and follower is not None:
-            code, killed, reaped = run_reaped(arm, path, deadline, cdir, native, follower=follower)
-        elif scratch:
-            code, killed, reaped = run_reaped(arm, path, deadline, cdir, native)  # main's call, unchanged
+        if scratch:
+            options = {} if follower is None else {'follower': follower}
+            if snapshot is not None:
+                options['lag_snapshot'] = snapshot
+            code, killed, reaped = run_reaped(arm, path, deadline, cdir, native, **options)
         elif follower is not None:
             code, killed = follower.run(path, deadline)
         else:
