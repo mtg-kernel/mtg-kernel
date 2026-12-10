@@ -268,6 +268,10 @@ pub(crate) fn validate_continuation(
     state: &GameState,
     pending: &EffectContinuation,
 ) -> Result<(), String> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::validate_vendetta_search(state, pending)? {
+        return Ok(());
+    }
     let item = &pending.resolving_item;
     let extraction = item
         .v4

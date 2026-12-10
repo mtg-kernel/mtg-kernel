@@ -460,6 +460,7 @@ fn theorist_illusion_and_opponent_draw_step() {
     assert_eq!(mtg_kernel::planeswalker_v1::loyalty(&s, jace), Some(4));
     let token = *s.players[0].battlefield.last().unwrap();
     assert_eq!(s.objects.get(token).card_def, id("Blue Illusion Token"));
+    assert_eq!(s.objects.get(token).name, "Illusion Token");
     assert_eq!(engine::effective_power(&s, token), 1);
     assert_eq!(engine::object_color_mask(&s, token), mana_color_mask(U));
     for active in [P0, P1] {
@@ -639,6 +640,19 @@ fn ancient_vendetta_names_a_basic_and_takes_up_to_four_across_all_zones() {
         assert!(!legal_targets.contains(&Target::Object(other)));
         let look = mtg_kernel::eternal_sideboard_s1a_v1::surgical_search_look_v1;
         assert!(look(&s, P1).unwrap().is_none());
+        let mut changed = s.clone();
+        let Some(mtg_kernel::effect::PendingEffectChoice::SelectTargets { legal, .. }) = changed
+            .engine
+            .pending_effect
+            .as_mut()
+            .unwrap()
+            .choice
+            .as_mut()
+        else {
+            panic!("Vendetta search")
+        };
+        legal.swap(0, 1);
+        assert!(look(&changed, P0).is_err());
         assert_eq!(
             look(&s, P0).unwrap().unwrap().hand_printings,
             ["Island", "Plains"]
@@ -726,6 +740,10 @@ fn adversary_casualty_is_optional_and_uses_last_battlefield_power() {
             assert_eq!(copies.len(), 1);
             assert_eq!(mtg_kernel::planeswalker_v1::loyalty(&s, copies[0]), Some(5));
             assert!(engine::effective_supertypes(&s, copies[0]).is_empty());
+            activate(&mut s, copies[0], 1);
+            settled(&mut s);
+            assert_eq!(mtg_kernel::planeswalker_v1::loyalty(&s, copies[0]), Some(3));
+            assert_eq!(mtg_kernel::planeswalker_v1::loyalty(&s, spell), Some(3));
         } else {
             assert!(copies.is_empty());
         }

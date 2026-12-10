@@ -312,7 +312,12 @@ pub(crate) fn execute(leaf: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         OpV1::March => {
             if let Some(&Target::Object(target)) = ctx.targets.first() {
-                if TargetV1::ArtifactCreatureOrEnchantment.matches(state, ctx.controller, target)
+                if ctx.target_incarnation_matches(0, state)
+                    && TargetV1::ArtifactCreatureOrEnchantment.matches(
+                        state,
+                        ctx.controller,
+                        target,
+                    )
                     && crate::engine::object_mana_value(state, target) <= ctx.x_value
                 {
                     event::propose_and_commit(
@@ -529,6 +534,9 @@ pub(crate) fn finish_selection(
             {
                 return Err("Ancient Vendetta lost its named search".into());
             }
+            let shuffle = state
+                .preflight_library_shuffle(*owner)
+                .map_err(|e| e.to_string())?;
             event::propose_and_commit_batch(
                 state,
                 bindings
@@ -537,7 +545,9 @@ pub(crate) fn finish_selection(
                     .collect(),
             );
             if !crate::step_bound_v1::work_exceeded_v1(state) {
-                state.shuffle_library(*owner).map_err(|e| e.to_string())?;
+                state
+                    .commit_library_shuffle(*owner, shuffle)
+                    .map_err(|e| e.to_string())?;
             }
         }
         ChoiceV1::Hunt => {
@@ -794,6 +804,9 @@ fn vendetta_search(
         return Err("Ancient Vendetta needs an opponent".into());
     }
     let choices = vendetta_candidates(state, owner, group, index)?;
+    let _ = state
+        .preflight_library_shuffle(owner)
+        .map_err(|e| e.to_string())?;
     for id in state.players[owner.index()].hand.clone() {
         // spellbench-reviewed-look: the caster searches the opponent's hand.
         state.reveal_distinct_hand_card(player, owner, id)?;
@@ -811,6 +824,97 @@ fn vendetta_search(
         (0, max),
         path,
     );
+    Ok(true)
+}
+
+/// A private search can be saved either before the caster chooses or
+/// between the answer and the zone changes. Authenticate both forms before
+/// a viewer receives any information about the opponent's hidden zones.
+pub(crate) fn validate_vendetta_search(
+    state: &GameState,
+    pending: &EffectContinuation,
+) -> Result<bool, String> {
+    use crate::effect::{EffectTargetSelectionPurpose, PendingEffectChoice};
+    let is_vendetta = |choice: &E3ChoiceV1| {
+        matches!(
+            &choice.kind,
+            E3ChoiceKindV1::PopularW04V1(ChoiceV1::Vendetta { .. })
+        )
+    };
+    let (choice, selected, legal) = match (&pending.choice, pending.frames.as_slice()) {
+        (
+            Some(PendingEffectChoice::SelectTargets {
+                purpose: EffectTargetSelectionPurpose::EternalV1 { choice },
+                selected,
+                legal,
+                ..
+            }),
+            [],
+        ) if is_vendetta(choice) => (
+            choice,
+            selected.iter().map(|c| c.target).collect::<Vec<_>>(),
+            Some(legal),
+        ),
+        (None, [EffectFrame::EternalSelectionV1 { choice, selected }]) if is_vendetta(choice) => {
+            (choice, selected.clone(), None)
+        }
+        _ => return Ok(false),
+    };
+    let E3ChoiceKindV1::PopularW04V1(ChoiceV1::Vendetta {
+        owner,
+        group,
+        index,
+    }) = &choice.kind
+    else {
+        return Ok(false);
+    };
+    let item = &pending.resolving_item;
+    if item.kind != StackItemKind::Spell
+        || !item.v4.source_contract.is_some_and(|contract| {
+            CARD_DEFS
+                .get(contract.card_def as usize)
+                .is_some_and(|def| {
+                    def.name == "Ancient Vendetta" && def.target_spec == TargetSpec::TargetOpponent
+                })
+        })
+        || item.source != pending.ctx.source
+        || item.controller != pending.ctx.controller
+        || pending.ctx.stack_item_id != Some(item.v4.stack_item_id)
+        || pending.ctx.targets != item.targets
+        || item.targets != [Target::Player(*owner)]
+        || pending.ctx.target_contracts != item.v4.target_contracts
+        || choice.player != item.controller
+        || *owner != choice.player.opponent()
+        || choice.path != [*group, *index]
+        || !choice.remaining.is_empty()
+    {
+        return Err("Ancient Vendetta lost its cast, opponent or chosen name".into());
+    }
+    let bindings = vendetta_candidates(state, *owner, *group, *index)?;
+    if choice.bindings != bindings
+        || choice.ordered
+        || choice.min != 0
+        || usize::from(choice.max) != bindings.len().min(4)
+        || !choice
+            .candidates
+            .iter()
+            .copied()
+            .eq(bindings.iter().map(|b| Target::Object(b.object)))
+        || selected.len() > usize::from(choice.max)
+        || selected
+            .iter()
+            .enumerate()
+            .any(|(i, t)| !choice.candidates.contains(t) || selected[..i].contains(t))
+        || legal.is_some_and(|menu| {
+            !menu.iter().map(|c| c.target).eq(choice
+                .candidates
+                .iter()
+                .copied()
+                .filter(|t| !selected.contains(t)))
+        })
+    {
+        return Err("Ancient Vendetta changed its search results".into());
+    }
     Ok(true)
 }
 
