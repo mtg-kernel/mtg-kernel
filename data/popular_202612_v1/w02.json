@@ -1,0 +1,32 @@
+{
+ "version": 2,
+ "cards": [
+  {
+   "name": "Persist",
+   "engine_capability": "full",
+   "mana_cost": "{1}{B}",
+   "mana_value": 2,
+   "colors": [
+    "B"
+   ],
+   "types": [
+    "Sorcery"
+   ],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g02"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "reanimation",
+    "minus_one_counter"
+   ]
+  }
+ ]
+}

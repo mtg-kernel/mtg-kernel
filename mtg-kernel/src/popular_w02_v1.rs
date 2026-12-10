@@ -1,0 +1,105 @@
+//! December field spells and lands, lane 02.
+use crate::card_def::{Supertype, TargetSpec, CARD_DEFS};
+use crate::effect::{EffectOp, ExecCtx};
+use crate::eternal_cards_v1::EternalOpV1;
+use crate::eternal_premodern_p1a_v1::legal_object_target;
+use crate::event::{self, ProposedEvent};
+use crate::ids::ObjectId;
+use crate::standard_cards_v1::StandardOpV1;
+use crate::state::{GameState, Target};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateV1 {
+    // Scoped to the zone-change event. A replacement that redirects the
+    // card elsewhere must never mark its next trip to the battlefield.
+    #[serde(skip)]
+    returning: Option<ObjectId>,
+}
+impl StateV1 {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.returning.is_none()
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OpV1 {
+    ReturnNonlegendaryWithCounter,
+}
+impl OpV1 {
+    pub(crate) fn contains_player_choice(&self) -> bool {
+        false
+    }
+}
+fn program(op: OpV1) -> EffectOp {
+    EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::PopularW02V1(op)))
+}
+pub(crate) fn filter_targets(
+    state: &GameState,
+    source: u16,
+    spec: TargetSpec,
+    legal: &mut Vec<Target>,
+) {
+    match (CARD_DEFS[source as usize].name,spec) {
+ ("Persist",TargetSpec::CreatureCardInOwnGraveyard)=> legal.retain(|target|matches!(target, Target::Object(id) if !CARD_DEFS[state.objects.get(*id).card_def as usize].supertypes.contains(&Supertype::Legendary))),
+ _=>{}
+ }
+}
+pub(crate) fn apply_entry_counters(
+    state: &mut GameState,
+    object: ObjectId,
+    input: Option<&crate::doubling_season_v48::ReplacementInputV48>,
+) {
+    if state
+        .eternal_v1
+        .as_ref()
+        .and_then(|e| e.popular_w02.returning)
+        != Some(object)
+        || crate::eternal_sideboard_s1n_v1::prevents_minus1_minus1_counters_on(state, object)
+    {
+        return;
+    }
+    let live = state.objects.get(object);
+    let Some(total) = crate::doubling_season_v48::entry_amount(state, input, live.controller, 1)
+        .ok()
+        .and_then(|n| i16::try_from(n).ok())
+        .and_then(|n| live.counters.minus1_minus1.checked_add(n))
+    else {
+        state.engine.halted = Some((
+            crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+            object,
+        ));
+        return;
+    };
+    state.objects.get_mut(object).counters.minus1_minus1 = total;
+}
+pub(crate) fn execute(op: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
+    match op {
+        OpV1::ReturnNonlegendaryWithCounter => {
+            let Some(card) =
+                legal_object_target(ctx, state, 0, TargetSpec::CreatureCardInOwnGraveyard)
+            else {
+                return;
+            };
+            let previous = state
+                .eternal_v1
+                .get_or_insert_with(Default::default)
+                .popular_w02
+                .returning
+                .replace(card);
+            event::propose_and_commit(
+                state,
+                ProposedEvent::zone_change_to_battlefield_under_controller(card, ctx.controller),
+            );
+            state
+                .eternal_v1
+                .get_or_insert_with(Default::default)
+                .popular_w02
+                .returning = previous;
+        }
+    }
+}
+
+pub fn persist() -> EffectOp {
+    program(OpV1::ReturnNonlegendaryWithCounter)
+}
