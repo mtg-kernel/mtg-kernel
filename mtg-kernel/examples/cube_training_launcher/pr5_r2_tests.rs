@@ -352,117 +352,9 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
         );
     }
 
-    // Round 2 item 2: without Gate 5, both commands pause on this host, with
-    // nothing written (the lineage lock included) and exit status 75.
-    {
-        let root = copy_of(&lineage);
-        short_thread();
-        for stage in ["m5-prepare", "m5-run"] {
-            fs::write(root.0.join("m5-inputs"), lineage.spec.to_string()).unwrap();
-            let before = whole(&root.0);
-            let error = m5_launch_unchecked(&m5_args(&root.0, stage, "k2")).unwrap_err();
-            assert!(whole(&root.0) == before, "{stage}: the tree is unchanged");
-            assert!(
-                error.is::<m5::K2Paused>(),
-                "{stage}: the refusal is a pause"
-            );
-            assert_eq!(exit_status(error.as_ref()), m5::K2_PAUSED_EXIT);
-            assert!(
-                error.to_string().contains("nothing is cleared"),
-                "the message names its expected text"
-            );
-        }
-    }
-
-    // Round 2 item 2: anything short of a completed, checked K1 is refused,
-    // never paused, with the whole root unchanged and the cause named.
+    // The Gate 5 path first (finding 1 decides its preparation), then the
+    // pause and the refusals without it (finding 2).
     type Damage = Box<dyn Fn(&Path, &mut Value)>;
-    let before_k1 = lineage.before_k1.clone();
-    let cases: Vec<(&str, Damage, &str)> = vec![
-        (
-            "stale pins",
-            Box::new(|root: &Path, spec: &mut Value| {
-                let path = spec["manifest"]["path"].as_str().unwrap().to_owned();
-                let text = fs::read_to_string(path).unwrap();
-                let digest = spec["manifest_prefix_sha256"].clone();
-                let run_json = sha256_hex(&fs::read(root.join("k1/run.json")).unwrap());
-                assert_eq!(text.matches(&run_json).count(), 1);
-                m5_use_manifest(root, spec, &text.replace(&run_json, &"ab".repeat(32)));
-                spec["manifest_prefix_sha256"] = digest;
-            }),
-            "not a completed K1",
-        ),
-        (
-            "no K1 entry",
-            Box::new(move |root: &Path, spec: &mut Value| {
-                m5_use_manifest(root, spec, &before_k1);
-            }),
-            "missing k1 entry",
-        ),
-        (
-            "a damaged commit",
-            Box::new(|root: &Path, _: &mut Value| truncate(&k1_last(root).join("commit.json"))),
-            "not a completed K1",
-        ),
-        (
-            "a truncated final checkpoint",
-            Box::new(|root: &Path, _: &mut Value| truncate(&k1_last(root).join("checkpoint.json"))),
-            "not a completed K1",
-        ),
-        (
-            "an unreadable final checkpoint",
-            Box::new(|root: &Path, _: &mut Value| {
-                let path = k1_last(root).join("checkpoint.json");
-                fs::remove_file(&path).unwrap();
-                fs::create_dir(&path).unwrap();
-            }),
-            "not a completed K1",
-        ),
-        (
-            "an active predecessor",
-            Box::new(|root: &Path, _: &mut Value| {
-                fs::write(root.join("k1/runner-active.json"), b"null\n").unwrap()
-            }),
-            "not a completed K1",
-        ),
-        (
-            "a damaged inherited snapshot",
-            Box::new(|root: &Path, _: &mut Value| {
-                let path = inherited_b1_16(root);
-                let mut bytes = fs::read(&path).unwrap();
-                bytes.insert(1, b' ');
-                fs::write(&path, bytes).unwrap();
-            }),
-            "not a completed K1",
-        ),
-        (
-            "a missing host record",
-            Box::new(|root: &Path, _: &mut Value| {
-                fs::remove_file(m5::prepare_host_path(root, 1)).unwrap()
-            }),
-            "no committed host record",
-        ),
-        (
-            "an unreadable manifest",
-            Box::new(|_: &Path, spec: &mut Value| {
-                spec["manifest"]["sha256"] = json!("00".repeat(32))
-            }),
-            "M5-MANIFEST.md",
-        ),
-    ];
-    for (what, damage, want) in &cases {
-        let root = copy_of(&lineage);
-        short_thread();
-        let mut spec = lineage.spec.clone();
-        damage(&root.0, &mut spec);
-        for message in both_refused(&root.0, &spec) {
-            assert!(
-                message.contains(want),
-                "{what}: the message names its expected text"
-            );
-        }
-    }
-
     // Under Gate 5: K2 prepares on the checked K1, runs one gate update and
     // reopens for another, all through the launcher.
     let root = copy_of(&lineage);
@@ -609,6 +501,125 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
             "{what}: the refusal is no pause"
         );
     }
+    // Round 2 item 2: without Gate 5, both commands pause on this host, with
+    // nothing written (the lineage lock included) and exit status 75.
+    {
+        let root = copy_of(&lineage);
+        short_thread();
+        for stage in ["m5-prepare", "m5-run"] {
+            fs::write(root.0.join("m5-inputs"), lineage.spec.to_string()).unwrap();
+            let before = whole(&root.0);
+            let error = m5_launch_unchecked(&m5_args(&root.0, stage, "k2")).unwrap_err();
+            assert!(whole(&root.0) == before, "{stage}: the tree is unchanged");
+            assert!(
+                error.is::<m5::K2Paused>(),
+                "{stage}: the refusal is a pause"
+            );
+            assert_eq!(exit_status(error.as_ref()), m5::K2_PAUSED_EXIT);
+            let message = error.to_string();
+            assert!(
+                message.contains("Gate 5"),
+                "{stage}: the pause names Gate 5"
+            );
+            assert!(
+                message.contains("nothing is cleared"),
+                "{stage}: the pause clears nothing"
+            );
+            assert!(
+                !message.contains("have the lead clear"),
+                "{stage}: the pause advises no clearing"
+            );
+        }
+    }
+
+    // Round 2 item 2: anything short of a completed, checked K1 is refused,
+    // never paused, with the whole root unchanged and the cause named.
+    let before_k1 = lineage.before_k1.clone();
+    let cases: Vec<(&str, Damage, &str)> = vec![
+        (
+            "stale pins",
+            Box::new(|root: &Path, spec: &mut Value| {
+                let path = spec["manifest"]["path"].as_str().unwrap().to_owned();
+                let text = fs::read_to_string(path).unwrap();
+                let digest = spec["manifest_prefix_sha256"].clone();
+                let run_json = sha256_hex(&fs::read(root.join("k1/run.json")).unwrap());
+                assert_eq!(text.matches(&run_json).count(), 1);
+                m5_use_manifest(root, spec, &text.replace(&run_json, &"ab".repeat(32)));
+                spec["manifest_prefix_sha256"] = digest;
+            }),
+            "not a completed K1",
+        ),
+        (
+            "no K1 entry",
+            Box::new(move |root: &Path, spec: &mut Value| {
+                m5_use_manifest(root, spec, &before_k1);
+            }),
+            "missing k1 entry",
+        ),
+        (
+            "a damaged commit",
+            Box::new(|root: &Path, _: &mut Value| truncate(&k1_last(root).join("commit.json"))),
+            "not a completed K1",
+        ),
+        (
+            "a truncated final checkpoint",
+            Box::new(|root: &Path, _: &mut Value| truncate(&k1_last(root).join("checkpoint.json"))),
+            "not a completed K1",
+        ),
+        (
+            "an unreadable final checkpoint",
+            Box::new(|root: &Path, _: &mut Value| {
+                let path = k1_last(root).join("checkpoint.json");
+                fs::remove_file(&path).unwrap();
+                fs::create_dir(&path).unwrap();
+            }),
+            "not a completed K1",
+        ),
+        (
+            "an active predecessor",
+            Box::new(|root: &Path, _: &mut Value| {
+                fs::write(root.join("k1/runner-active.json"), b"null\n").unwrap()
+            }),
+            "not a completed K1",
+        ),
+        (
+            "a damaged inherited snapshot",
+            Box::new(|root: &Path, _: &mut Value| {
+                let path = inherited_b1_16(root);
+                let mut bytes = fs::read(&path).unwrap();
+                bytes.insert(1, b' ');
+                fs::write(&path, bytes).unwrap();
+            }),
+            "not a completed K1",
+        ),
+        (
+            "a missing host record",
+            Box::new(|root: &Path, _: &mut Value| {
+                fs::remove_file(m5::prepare_host_path(root, 1)).unwrap()
+            }),
+            "no committed host record",
+        ),
+        (
+            "an unreadable manifest",
+            Box::new(|_: &Path, spec: &mut Value| {
+                spec["manifest"]["sha256"] = json!("00".repeat(32))
+            }),
+            "M5-MANIFEST.md",
+        ),
+    ];
+    for (what, damage, want) in &cases {
+        let root = copy_of(&lineage);
+        short_thread();
+        let mut spec = lineage.spec.clone();
+        damage(&root.0, &mut spec);
+        for message in both_refused(&root.0, &spec) {
+            assert!(
+                message.contains(want),
+                "{what}: the message names its expected text"
+            );
+        }
+    }
+
     m5::TEST_D9_WORKER.with(|slot| *slot.borrow_mut() = None);
     set_fixture_m5_phases(None);
     m5_set_host(None);

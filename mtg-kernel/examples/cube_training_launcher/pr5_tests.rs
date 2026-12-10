@@ -147,6 +147,10 @@ fn pr5_k2_without_gate_5_pauses_only_on_a_checked_k1() {
         message.contains("nothing is cleared"),
         "the message names its expected text"
     );
+    assert!(
+        !message.contains("have the lead clear"),
+        "the pause advises no clearing"
+    );
     // A refusal that is no pause keeps the launcher's usual status.
     assert_eq!(
         exit_status(&*Box::<dyn std::error::Error>::from("refused")),
