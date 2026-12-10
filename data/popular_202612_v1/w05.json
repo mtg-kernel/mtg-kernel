@@ -203,6 +203,42 @@
     "activated_ability",
     "uncounterable"
    ]
+  },
+  {
+   "name": "Great Hall of the Biblioplex",
+   "engine_capability": "full",
+   "mana_cost": "",
+   "mana_value": 0,
+   "colors": [],
+   "types": [
+    "Land"
+   ],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": true,
+   "produces_mana": [
+    "C",
+    "W",
+    "U",
+    "B",
+    "R",
+    "G"
+   ],
+   "decks": [
+    "popular-g10"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "mana_ability",
+    "activated_ability",
+    "pay_life",
+    "restricted_mana",
+    "animation",
+    "cast_trigger"
+   ]
   }
  ]
 }

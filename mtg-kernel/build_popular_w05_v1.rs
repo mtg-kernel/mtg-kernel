@@ -29,6 +29,9 @@ pub(super) fn land_fields(name: &str, executable: bool) -> StandardLandFields {
         "Dalkovan Encampment" => {
             fields.enters_tapped_unless_controller = either_subtype("Swamp", "Mountain")
         }
+        "Great Hall of the Biblioplex" => {
+            fields.animation = "Some(AnimationDef { until_end_of_turn: false, power: 2, toughness: 4, artifact: false, colors: &[], subtypes: &[Subtype::Wizard], keywords: Keywords::NONE })".into();
+        }
         _ => {}
     }
     fields
@@ -37,16 +40,21 @@ pub(super) fn land_fields(name: &str, executable: bool) -> StandardLandFields {
 pub(super) fn primary_mana_ability_colors(name: &str) -> Option<Vec<&'static str>> {
     match name {
         "Sunbillow Verge" => Some(vec!["W"]),
+        "Great Hall of the Biblioplex" => Some(vec!["C"]),
         _ => None,
     }
 }
 
 pub(super) fn additional_mana_abilities(name: &str) -> Option<String> {
-    let colors = match name {
-        "Sunbillow Verge" => "&[ManaColor::R]",
+    let (colors, cost) = match name {
+        "Sunbillow Verge" => ("&[ManaColor::R]", "TapSelf"),
+        "Great Hall of the Biblioplex" => (
+            "&[ManaColor::W, ManaColor::U, ManaColor::B, ManaColor::R, ManaColor::G]",
+            "TapSelfPayLife(1)",
+        ),
         _ => return None,
     };
-    Some(format!("&[AdditionalManaAbilityDef {{ colors: {colors}, mana_cost: Cost {{ pips: &[], generic: 0, x_count: 0 }}, ability: ManaAbilityDef {{ cost: ManaAbilityCostDef::TapSelf, amount: ManaAbilityAmountDef::Fixed(1), controller_damage: 0, max_activations_per_turn: None }} }}]"))
+    Some(format!("&[AdditionalManaAbilityDef {{ colors: {colors}, mana_cost: Cost {{ pips: &[], generic: 0, x_count: 0 }}, ability: ManaAbilityDef {{ cost: ManaAbilityCostDef::{cost}, amount: ManaAbilityAmountDef::Fixed(1), controller_damage: 0, max_activations_per_turn: None }} }}]"))
 }
 
 const fn ability(
@@ -64,6 +72,10 @@ const fn ability(
     }
 }
 
+const GREAT_HALL: [ActivatedAbilityRecipe; 1] = [ability(
+    &[ManaCost("{5}")],
+    AbilityEffectRecipe::StandardProgram("crate::popular_w05_v1::great_hall"),
+)];
 const CORI: [ActivatedAbilityRecipe; 1] = [ability(
     &[ManaCost("{3}{R}"), Tap],
     AbilityEffectRecipe::StandardProgram("crate::popular_w05_v1::cori"),
@@ -77,6 +89,14 @@ pub(super) fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAb
     match name {
         "Cori Mountain Monastery" => &CORI,
         "Mistrise Village" => &MISTRISE,
+        "Great Hall of the Biblioplex" => &GREAT_HALL,
         _ => &[],
+    }
+}
+
+pub(super) fn trigger_recipe_for(name: &str) -> &'static str {
+    match name {
+        "Great Hall of the Biblioplex" => "tap_pay_1_life:instant_or_sorcery_mana;animated:controller_cast_instant_or_sorcery:source_plus_1_plus_0_eot",
+        _ => "",
     }
 }

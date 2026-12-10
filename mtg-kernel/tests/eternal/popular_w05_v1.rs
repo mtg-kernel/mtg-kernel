@@ -1,7 +1,7 @@
 //! December challenge lands. Check entry and mana through actual plays and taps.
 #![cfg(feature = "popular-202612-fixtures")]
 
-use mtg_kernel::card_def::{card_id_by_name, CardCapability, CARD_DEFS};
+use mtg_kernel::card_def::{card_id_by_name, CardCapability, CardType, Subtype, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor::{self, B, C, G, R, U, W};
@@ -272,4 +272,92 @@ fn mistrise_village_only_the_next_cast_this_turn() {
     assert_eq!(counter_elves(&mut expired), Zone::Graveyard);
     assert_eq!(counter_elves(&mut state), Zone::Battlefield);
     assert_eq!(counter_elves(&mut state), Zone::Graveyard);
+}
+
+const HALL: &str = "Great Hall of the Biblioplex";
+
+#[test]
+fn great_hall_colored_mana_costs_life_and_only_pays_for_instants_and_sorceries() {
+    for color in [C, W, U, B, R, G] {
+        let mut state = ready();
+        let hall = play(&mut state, HALL);
+        priority(&mut state);
+        engine::step(&mut state, Action::ActivateManaAbilityChoice(hall, color)).unwrap();
+        assert!(state.objects.get(hall).tapped);
+        let seat = &state.players[0];
+        if color == C {
+            assert_eq!(seat.life, 20);
+            assert_eq!(seat.mana_pool[C.pool_index()], 1);
+            assert!(seat.restricted_mana_pool.0.is_empty());
+        } else {
+            assert_eq!(seat.life, 19);
+            assert_eq!(seat.mana_pool, [0; 6]);
+            assert_eq!(seat.restricted_mana_pool.0.len(), 1);
+            assert_eq!(seat.restricted_mana_pool.0[0].color, color);
+        }
+    }
+    let mut state = ready();
+    let hall = play(&mut state, HALL);
+    let ritual = put(&mut state, P0, "Dark Ritual", Zone::Hand);
+    let duress = put(&mut state, P0, "Duress", Zone::Hand);
+    priority(&mut state);
+    engine::step(&mut state, Action::ActivateManaAbilityChoice(hall, B)).unwrap();
+    assert!(
+        matches!(priority(&mut state),Decision::CastSpellOrPass {castable_spells,..} if castable_spells.contains(&duress) && castable_spells.contains(&ritual))
+    );
+    engine::step(&mut state, Action::CastSpell(ritual)).unwrap();
+    resolve(&mut state);
+    assert!(state.players[0].restricted_mana_pool.0.is_empty());
+    assert_eq!(state.players[0].mana_pool[B.pool_index()], 3);
+
+    let mut state = ready();
+    let hall = play(&mut state, HALL);
+    let target = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Hand);
+    let aura = put(&mut state, P0, "Rancor", Zone::Hand);
+    // Leave a legal target for the Aura but no alternate mana.
+    state.objects.get_mut(target).tapped = true;
+    priority(&mut state);
+    engine::step(&mut state, Action::ActivateManaAbilityChoice(hall, G)).unwrap();
+    assert!(
+        matches!(priority(&mut state),Decision::CastSpellOrPass {castable_spells,..} if !castable_spells.contains(&elves) && !castable_spells.contains(&aura))
+    );
+}
+
+#[test]
+fn great_hall_gains_one_wizard_trigger_and_stays_animated() {
+    let mut state = ready();
+    let land = put(&mut state, P0, HALL, Zone::Battlefield);
+    let ritual = put(&mut state, P0, "Dark Ritual", Zone::Hand);
+    pay(&mut state, P0, &[B]);
+    priority(&mut state);
+    engine::step(&mut state, Action::CastSpell(ritual)).unwrap();
+    priority(&mut state);
+    assert_eq!(state.stack.len(), 1);
+    resolve(&mut state);
+    pay(&mut state, P0, &[C; 10]);
+    activate(&mut state, land);
+    resolve(&mut state);
+    assert!(engine::object_has_type(&state, land, CardType::Creature));
+    assert!(engine::object_has_type(&state, land, CardType::Land));
+    assert!(engine::has_effective_subtype(&state, land, Subtype::Wizard));
+    assert_eq!(engine::effective_power(&state, land), 2);
+    assert_eq!(engine::effective_toughness(&state, land), 4);
+    let timestamp = state.objects.get(land).v4.animation_timestamp.unwrap();
+    activate(&mut state, land);
+    resolve(&mut state);
+    assert_eq!(
+        state.objects.get(land).v4.animation_timestamp,
+        Some(timestamp)
+    );
+    let ritual = put(&mut state, P0, "Dark Ritual", Zone::Hand);
+    pay(&mut state, P0, &[B]);
+    priority(&mut state);
+    engine::step(&mut state, Action::CastSpell(ritual)).unwrap();
+    resolve(&mut state);
+    assert_eq!(engine::effective_power(&state, land), 3);
+    assert_eq!(engine::effective_toughness(&state, land), 4);
+    advance_to(&mut state, P1, Step::Main1);
+    assert!(engine::object_has_type(&state, land, CardType::Creature));
+    assert_eq!(engine::effective_power(&state, land), 2);
 }

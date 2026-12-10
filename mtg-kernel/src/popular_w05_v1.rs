@@ -1,10 +1,15 @@
 //! Activated and triggered programs of the December challenge lands.
+use crate::card_def::{CardType, ManaSpendRestrictionDef, TargetSpec};
 use crate::effect::{EffectOp, ExecCtx, ImpulseDuration};
-use crate::eternal_cards_v1::EternalOpV1;
+use crate::eternal_cards_v1::{EternalOpV1, EternalTriggerV1};
+use crate::event::CommittedEvent;
 use crate::ids::{ObjectId, PlayerId};
-use crate::standard_cards_v1::StandardOpV1;
-use crate::state::GameState;
+use crate::mana::{ManaColor, RestrictedManaUnitV1};
+use crate::standard_cards_v1::{StandardOpV1, StandardTriggerV1};
+use crate::state::{GameState, ObjectLinkV4, Zone};
+use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +27,7 @@ impl StateV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OpV1 {
     NextSpellUncounterable,
+    AnimateIfNotCreature,
 }
 
 fn op(value: OpV1) -> EffectOp {
@@ -41,6 +47,12 @@ pub fn mistrise() -> EffectOp {
 
 pub(crate) fn execute(op: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
     match op {
+        OpV1::AnimateIfNotCreature => {
+            // The regular animation executor checks the source incarnation.
+            if !crate::engine::object_has_type(state, ctx.source, CardType::Creature) {
+                crate::effect::execute(&EffectOp::AnimateSourcePermanentlyV1, ctx, state);
+            }
+        }
         OpV1::NextSpellUncounterable => {
             state
                 .eternal_v1
@@ -65,4 +77,138 @@ pub(crate) fn cleanup(state: &mut GameState) {
     if let Some(eternal) = state.eternal_v1.as_mut() {
         eternal.popular_w05.next_uncounterable = [false; 2];
     }
+}
+
+const GREAT_HALL: &str = "Great Hall of the Biblioplex";
+
+pub fn great_hall() -> EffectOp {
+    op(OpV1::AnimateIfNotCreature)
+}
+
+/// The paid mana ability is an explicit tap like Starting Town's. Only its
+/// colored unit carries a restriction, even if the land later leaves play.
+pub(crate) fn restrict_produced_mana(
+    state: &mut GameState,
+    player: PlayerId,
+    source: ObjectId,
+    color: ManaColor,
+) {
+    let live = state.objects.get(source);
+    if color == ManaColor::C
+        || crate::card_def::CARD_DEFS[live.card_def as usize].name != GREAT_HALL
+    {
+        return;
+    }
+    let unit = RestrictedManaUnitV1 {
+        color,
+        restriction: ManaSpendRestrictionDef::InstantOrSorcerySpellV1,
+        source: ObjectLinkV4 {
+            object: source,
+            zone_change_count: live.zone_change_count,
+        },
+        source_card_def: live.card_def,
+    };
+    let seat = &mut state.players[player.index()];
+    seat.mana_pool[color.pool_index()] -= 1;
+    seat.restricted_mana_pool.0.push(unit);
+}
+
+fn instant_or_sorcery(types: &[CardType]) -> bool {
+    types.contains(&CardType::Instant) || types.contains(&CardType::Sorcery)
+}
+
+/// Admit these units only in a quote for an eligible spell face. Keep the
+/// restricted-pool indices unchanged, including in the convoke planner.
+pub(crate) fn spell_payment_state<'a>(
+    state: &'a GameState,
+    player: PlayerId,
+    types: &[CardType],
+) -> Cow<'a, GameState> {
+    let restriction = ManaSpendRestrictionDef::InstantOrSorcerySpellV1;
+    if !instant_or_sorcery(types)
+        || !state.players[player.index()]
+            .restricted_mana_pool
+            .0
+            .iter()
+            .any(|unit| unit.restriction == restriction)
+    {
+        return Cow::Borrowed(state);
+    }
+    let mut projected = state.clone();
+    for unit in &mut projected.players[player.index()].restricted_mana_pool.0 {
+        if unit.restriction == restriction {
+            unit.restriction = ManaSpendRestrictionDef::Unrestricted;
+        }
+    }
+    Cow::Owned(projected)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerV1 {
+    AnimatedCastInstantOrSorcery,
+}
+
+pub(crate) fn trigger_matches(
+    condition: TriggerV1,
+    events: &[CommittedEvent],
+    index: usize,
+    source: ObjectId,
+    state: &GameState,
+) -> bool {
+    match condition {
+        TriggerV1::AnimatedCastInstantOrSorcery => {
+            let CommittedEvent::SpellCast { spell, controller } = events[index] else {
+                return false;
+            };
+            let live = state.objects.get(source);
+            live.controller == controller
+                && live.v4.animation_timestamp.is_some_and(|timestamp| {
+                    crate::continuous_characteristics_v1::granted_ability_survives(
+                        state, source, timestamp,
+                    )
+                })
+                && instant_or_sorcery(crate::trigger::selected_spell_types(state, spell))
+        }
+    }
+}
+
+fn wizard_boost() -> EffectOp {
+    EffectOp::BindTemporaryBoostToTriggerSource {
+        power: 1,
+        toughness: 0,
+    }
+}
+
+const fn trigger(condition: TriggerCondition, effect: fn() -> EffectOp) -> TriggeredAbilityDef {
+    TriggeredAbilityDef {
+        condition,
+        effect,
+        home_zone: Zone::Battlefield,
+        intervening_if_kicked: false,
+        intervening_if_controls_another_source_card: false,
+        face_index: 0,
+    }
+}
+
+const GREAT_HALL_TRIGGERS: [TriggeredAbilityDef; 1] = [trigger(
+    TriggerCondition::StandardV1(StandardTriggerV1::EternalV1(
+        EternalTriggerV1::PopularW05V1(TriggerV1::AnimatedCastInstantOrSorcery),
+    )),
+    wizard_boost,
+)];
+
+pub(crate) fn triggers_for(name: &str) -> &'static [TriggeredAbilityDef] {
+    match name {
+        GREAT_HALL => &GREAT_HALL_TRIGGERS,
+        _ => &[],
+    }
+}
+
+pub(crate) fn trigger_target_spec(name: &str, effect: &EffectOp) -> Option<TargetSpec> {
+    triggers_for(name)
+        .iter()
+        .any(|trigger| {
+            crate::trigger::source_bound_trigger_program_matches(&(trigger.effect)(), effect)
+        })
+        .then_some(TargetSpec::None)
 }
