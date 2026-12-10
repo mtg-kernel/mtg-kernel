@@ -9718,15 +9718,15 @@ fn permanent_enters_battlefield_tapped(
             #[cfg(feature = "popular-202612-fixtures")]
             EntersTappedUnlessControllerDef::ControlsEitherSubtypeV1(first, second) => !state
                 .players[controller.index()]
-                .battlefield
-                .iter()
-                .copied()
-                .any(|id| {
-                    id != object
-                        && state.objects.get(id).zone == Zone::Battlefield
-                        && (crate::engine::has_effective_subtype(state, id, first)
-                            || crate::engine::has_effective_subtype(state, id, second))
-                }),
+            .battlefield
+            .iter()
+            .copied()
+            .any(|id| {
+                id != object
+                    && state.objects.get(id).zone == Zone::Battlefield
+                    && (crate::engine::has_effective_subtype(state, id, first)
+                        || crate::engine::has_effective_subtype(state, id, second))
+            }),
             EntersTappedUnlessControllerDef::ControlsBasicLandV1 => !state.players
                 [controller.index()]
             .battlefield
