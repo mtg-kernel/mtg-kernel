@@ -499,3 +499,78 @@ fn anthropological_mission_uses_last_known_quest_count_after_removal() {
         assert_eq!(s.players[0].hand.len(), usize::from(count == 3));
     }
 }
+
+const RANGER: &str = "Ranger-Captain of Eos";
+
+#[test]
+fn ranger_captain_may_decline_search_fail_to_find_or_take_a_small_creature() {
+    for choice in 0..=2 {
+        let mut s = plains();
+        let elf = put(&mut s, P0, "Llanowar Elves", Zone::Library);
+        let large = put(&mut s, P0, RANGER, Zone::Library);
+        let artifact = put(&mut s, P0, "Sol Ring", Zone::Library);
+        let ranger = put(&mut s, P0, RANGER, Zone::Hand);
+        pool(&mut s, P0, &[ManaColor::W, ManaColor::W], 1);
+        cast(&mut s, ranger, &[]);
+        assert!(matches!(
+            settle(&mut s),
+            Some(Decision::ChooseEffectOption { .. })
+        ));
+        act(&mut s, Action::ChooseEffectOption(u16::from(choice != 0)));
+        if choice != 0 {
+            let Some(Decision::ChooseEffectTargets {
+                legal_targets,
+                can_finish,
+                ..
+            }) = settle(&mut s)
+            else {
+                panic!("expected search")
+            };
+            assert_eq!(legal_targets, vec![Target::Object(elf)]);
+            assert!(can_finish);
+            if choice == 2 {
+                act(&mut s, Action::ChooseEffectTarget(Target::Object(elf)));
+            } else {
+                act(&mut s, Action::FinishEffectSelection);
+            }
+        }
+        settled(&mut s);
+        assert_eq!(
+            zone(&s, elf),
+            if choice == 2 {
+                Zone::Hand
+            } else {
+                Zone::Library
+            }
+        );
+        assert_eq!(zone(&s, large), Zone::Library);
+        assert_eq!(zone(&s, artifact), Zone::Library);
+    }
+}
+
+#[test]
+fn ranger_captain_restricts_only_opposing_noncreature_casts_after_resolution() {
+    let mut s = plains();
+    let ranger = put(&mut s, P1, RANGER, Zone::Battlefield);
+    let elf = put(&mut s, P0, "Llanowar Elves", Zone::Hand);
+    let ring = put(&mut s, P0, "Sol Ring", Zone::Hand);
+    let bolt = put(&mut s, P0, "Lightning Bolt", Zone::Hand);
+    let own = put(&mut s, P1, "Lightning Bolt", Zone::Hand);
+    pool(&mut s, P0, &[ManaColor::G, ManaColor::R], 1);
+    pool(&mut s, P1, &[ManaColor::R], 0);
+    act(&mut s, Action::Pass);
+    activate(&mut s, ranger, 0, &[]);
+    assert_eq!(zone(&s, ranger), Zone::Graveyard);
+    act(&mut s, Action::Pass);
+    assert!(castable(&mut s, bolt));
+    settled(&mut s);
+    assert!(castable(&mut s, elf));
+    assert!(!castable(&mut s, ring));
+    assert!(!castable(&mut s, bolt));
+    act(&mut s, Action::Pass);
+    assert!(castable(&mut s, own));
+    to_next_turn(&mut s);
+    pool(&mut s, P0, &[ManaColor::R], 0);
+    act(&mut s, Action::Pass);
+    assert!(castable(&mut s, bolt));
+}

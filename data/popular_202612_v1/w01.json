@@ -155,6 +155,42 @@
     "draw_card",
     "discard"
    ]
+  },
+  {
+   "name": "Ranger-Captain of Eos",
+   "engine_capability": "full",
+   "mana_cost": "{1}{W}{W}",
+   "mana_value": 3,
+   "colors": [
+    "W"
+   ],
+   "types": [
+    "Creature"
+   ],
+   "subtypes": [
+    "Human",
+    "Soldier",
+    "Ranger"
+   ],
+   "supertypes": [],
+   "power": 3,
+   "toughness": 3,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g17"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "etb_trigger",
+    "library_search",
+    "reveal",
+    "shuffle",
+    "activated_ability",
+    "sacrifice_cost",
+    "cast_restriction"
+   ]
   }
  ]
 }

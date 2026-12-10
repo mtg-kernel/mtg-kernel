@@ -24,6 +24,15 @@ pub(super) fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAb
             activation_target_filter: "TargetSpecOnly",
             max_activations_per_turn: None,
         }],
+        "Ranger-Captain of Eos" => &[ActivatedAbilityRecipe {
+            cost: &[SacrificeSelf],
+            effect: AbilityEffectRecipe::StandardProgram("crate::popular_w01_v1::ranger_silence"),
+            activation_zone: "Battlefield",
+            sorcery_speed_only: false,
+            target_spec: "None",
+            activation_target_filter: "TargetSpecOnly",
+            max_activations_per_turn: None,
+        }],
         _ => &[],
     }
 }
@@ -41,6 +50,7 @@ pub(super) fn trigger_recipe_for(name: &str) -> &'static str {
         "Dalkovan Encampment" => "enters_tapped_unless_swamp_or_mountain;activated:2w_tap:each_attack_this_turn:create_two_tapped_attacking_red_warriors_1_1:sacrifice_next_end_step",
         "Undergrowth Leopard" => "vigilance;activated:1_sacrifice_self:destroy_target_artifact_or_enchantment",
         "Anthropological Mission" => "cast_noncreature:quest_counter_self:draw_1:discard_1_unless_quest_at_least_3",
+        "Ranger-Captain of Eos" => "etb:may_search_reveal_creature_mv_le_1_to_hand_shuffle;activated:sacrifice_self:opponent_no_noncreature_spells_this_turn",
         _ => "",
     }
 }

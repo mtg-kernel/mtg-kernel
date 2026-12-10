@@ -1,10 +1,11 @@
 //! December 2026 coverage, lane 1.
-use crate::card_def::{card_id_by_name, TargetSpec};
-use crate::effect::{CreatureFilter, EffectOp, ExecCtx, PlayerRef};
+use crate::card_def::{card_id_by_name, CardDef, CardType, TargetSpec};
+use crate::effect::{CreatureFilter, EffectOp, ExecCtx, LibraryCardFilter, PlayerRef};
 use crate::eternal_cards_v1::EternalOpV1;
+use crate::eternal_legacy_e9a_v1::TurnV1;
 use crate::ids::PlayerId;
 use crate::standard_cards_v1::StandardOpV1;
-use crate::state::{GameState, Zone};
+use crate::state::{CastMethodV4, GameState, Zone};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +15,7 @@ const KIRK: &str = "Captain James T. Kirk";
 pub enum OpV1 {
     ArmWarriors,
     DiscardBelowThreeQuests,
+    ProhibitNoncreatureSpells,
 }
 
 fn op(leaf: OpV1) -> EffectOp {
@@ -26,6 +28,14 @@ pub fn encampment() -> EffectOp {
 
 pub(crate) fn execute(leaf: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
     match leaf {
+        OpV1::ProhibitNoncreatureSpells => {
+            let turn = TurnV1::now(state);
+            let lane = &mut state
+                .eternal_v1
+                .get_or_insert_with(Default::default)
+                .popular_w01;
+            lane.restricted[ctx.controller.opponent().index()] = Some(turn);
+        }
         OpV1::ArmWarriors => crate::popular_w10_v1::arm_attack_tokens(
             ctx,
             state,
@@ -69,8 +79,64 @@ pub(crate) fn triggers_for(name: &str) -> &'static [TriggeredAbilityDef] {
     match name {
         KIRK => &KIRK_TRIGGERS,
         MISSION => &MISSION_TRIGGERS,
+        "Ranger-Captain of Eos" => &RANGER_TRIGGERS,
         _ => &[],
     }
+}
+
+const RANGER_TRIGGERS: [TriggeredAbilityDef; 1] = [triggered(TriggerCondition::Etb, ranger_search)];
+
+fn ranger_search() -> EffectOp {
+    EffectOp::Choice {
+        controller: PlayerRef::Controller,
+        options: vec![
+            EffectOp::Sequence(Vec::new()),
+            EffectOp::SearchLibraryToHand {
+                player: PlayerRef::Controller,
+                filter: LibraryCardFilter::CreatureManaValueAtMost(1),
+            },
+        ],
+    }
+}
+
+pub fn ranger_silence() -> EffectOp {
+    op(OpV1::ProhibitNoncreatureSpells)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateV1 {
+    restricted: [Option<TurnV1>; 2],
+}
+
+impl StateV1 {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.restricted == [None; 2]
+    }
+}
+
+pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
+    let turn = TurnV1::now(state);
+    if let Some(eternal) = state.eternal_v1.as_mut() {
+        for slot in &mut eternal.popular_w01.restricted {
+            if *slot != Some(turn) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+/// Check the form being cast, including the spell half of an Adventure.
+pub(crate) fn cast_prohibited(
+    state: &GameState,
+    player: PlayerId,
+    def: &CardDef,
+    method: CastMethodV4,
+) -> bool {
+    state.eternal_v1.as_ref().is_some_and(|eternal| {
+        eternal.popular_w01.restricted[player.index()] == Some(TurnV1::now(state))
+    }) && !crate::source_type_hexproof_v1::spell_types(def, method)
+        .is_ok_and(|types| types.contains(CardType::Creature))
 }
 
 const MISSION: &str = "Anthropological Mission";
