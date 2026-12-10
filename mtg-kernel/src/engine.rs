@@ -27348,7 +27348,7 @@ fn pending_trigger_modes(
     pending: &PendingTrigger,
 ) -> Option<Vec<(TargetSpec, EffectOp)>> {
     let source = state.objects.try_get(pending.source)?;
-    trigger::unselected_trigger_modes(
+    let modes = trigger::unselected_trigger_modes(
         match &pending.effect {
             EffectOp::FaebloomTapFromCaptureV43 { source, .. } => source.card_def,
             _ => pending
@@ -27356,7 +27356,18 @@ fn pending_trigger_modes(
                 .map_or(source.card_def, |contract| contract.card_def),
         },
         &pending.effect,
-    )
+    );
+    #[cfg(feature = "popular-202612-fixtures")]
+    let modes = modes.map(|mut choices| {
+        crate::popular_w01_v1::restrict_modes(
+            state,
+            pending.controller,
+            &pending.effect,
+            &mut choices,
+        );
+        choices
+    });
+    modes
 }
 
 /// Pure state check matching [`advance_until_decision`] / [`step`] precedence

@@ -1271,6 +1271,10 @@ pub fn unselected_trigger_modes(
     effect: &EffectOp,
 ) -> Option<Vec<(TargetSpec, EffectOp)>> {
     let card = crate::card_def::CARD_DEFS.get(card_def as usize)?;
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(modes) = crate::popular_w01_v1::trigger_modes(card.name, effect) {
+        return Some(modes);
+    }
     #[cfg(feature = "standard-magezero-fixtures")]
     if card.name == "Ertai Resurrected" && *effect == standard_legends_v1::ertai_effect() {
         return Some(standard_legends_v1::ertai_modes());
