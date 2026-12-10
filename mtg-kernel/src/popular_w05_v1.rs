@@ -207,9 +207,20 @@ const GREAT_HALL_TRIGGERS: [TriggeredAbilityDef; 1] = [trigger(
     wizard_boost,
 )];
 
+fn create_map() -> EffectOp {
+    EffectOp::CreateToken {
+        token_def: crate::card_def::card_id_by_name("Map Token").expect("Map Token in catalog"),
+        controller: PlayerRef::Controller,
+    }
+}
+
+const ANCHORAGE_TRIGGERS: [TriggeredAbilityDef; 1] =
+    [trigger(TriggerCondition::Attacks, create_map)];
+
 pub(crate) fn triggers_for(name: &str) -> &'static [TriggeredAbilityDef] {
     match name {
         GREAT_HALL => &GREAT_HALL_TRIGGERS,
+        "Restless Anchorage" => &ANCHORAGE_TRIGGERS,
         _ => &[],
     }
 }
@@ -218,7 +229,9 @@ pub(crate) fn trigger_target_spec(name: &str, effect: &EffectOp) -> Option<Targe
     triggers_for(name)
         .iter()
         .any(|trigger| {
-            crate::trigger::source_bound_trigger_program_matches(&(trigger.effect)(), effect)
+            let template = (trigger.effect)();
+            template == *effect
+                || crate::trigger::source_bound_trigger_program_matches(&template, effect)
         })
         .then_some(TargetSpec::None)
 }

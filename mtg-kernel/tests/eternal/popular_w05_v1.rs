@@ -484,3 +484,59 @@ fn darkbore_pathway_chooses_one_face_before_entry_and_reverts_off_battlefield() 
         check_mana(&state, card, &[B]);
     }
 }
+
+#[test]
+fn restless_anchorage_is_a_flying_bird_and_makes_a_map_only_when_it_attacks() {
+    use mtg_kernel::card_def::{mana_colors_mask, Keywords};
+    let mut state = ready();
+    let land = play(&mut state, "Restless Anchorage");
+    assert!(state.objects.get(land).tapped);
+    advance_to(&mut state, P1, Step::Main1);
+    advance_to(&mut state, P0, Step::Main1);
+    check_mana(&state, land, &[W, U]);
+    pay(&mut state, P0, &[C, W, U]);
+    activate(&mut state, land);
+    resolve(&mut state);
+    assert!(engine::object_has_type(&state, land, CardType::Creature));
+    assert!(engine::object_has_type(&state, land, CardType::Land));
+    assert!(engine::has_effective_subtype(&state, land, Subtype::Bird));
+    assert!(engine::has_effective_keyword(
+        &state,
+        land,
+        Keywords::FLYING
+    ));
+    assert_eq!(
+        engine::object_color_mask(&state, land),
+        mana_colors_mask(&[W, U])
+    );
+    assert_eq!(engine::effective_power(&state, land), 2);
+    assert_eq!(engine::effective_toughness(&state, land), 3);
+    let other = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    let maps = |s: &GameState| {
+        s.players[0]
+            .battlefield
+            .iter()
+            .filter(|&&id| {
+                let obj = s.objects.get(id);
+                obj.v4.is_token && obj.name == "Map Token"
+            })
+            .count()
+    };
+    advance_to(&mut state, P0, Step::DeclareAttackers);
+    let mut skipped = state.clone();
+    engine::step(&mut skipped, Action::DeclareAttackers(vec![other])).unwrap();
+    advance_to(&mut skipped, P0, Step::Main2);
+    assert_eq!(maps(&skipped), 0);
+    engine::step(&mut state, Action::DeclareAttackers(vec![land, other])).unwrap();
+    advance_to(&mut state, P0, Step::Main2);
+    assert_eq!(maps(&state), 1);
+    assert_eq!(state.players[1].life, 17);
+    advance_to(&mut state, P1, Step::Main1);
+    assert!(!engine::object_has_type(&state, land, CardType::Creature));
+    assert!(!engine::has_effective_keyword(
+        &state,
+        land,
+        Keywords::FLYING
+    ));
+    assert_eq!(maps(&state), 1);
+}

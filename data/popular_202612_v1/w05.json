@@ -325,6 +325,39 @@
     "mana_ability",
     "modal_dfc"
    ]
+  },
+  {
+   "name": "Restless Anchorage",
+   "engine_capability": "full",
+   "mana_cost": "",
+   "mana_value": 0,
+   "colors": [],
+   "types": [
+    "Land"
+   ],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": true,
+   "produces_mana": [
+    "W",
+    "U"
+   ],
+   "decks": [
+    "popular-g32"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "mana_ability",
+    "dual_land",
+    "enters_tapped",
+    "activated_ability",
+    "animation",
+    "attack_trigger",
+    "token_creation"
+   ]
   }
  ]
 }

@@ -38,6 +38,9 @@ pub(super) fn land_fields(name: &str, executable: bool) -> StandardLandFields {
         "Mutavault" => {
             fields.animation = "Some(AnimationDef { until_end_of_turn: true, power: 2, toughness: 2, artifact: false, colors: &[], subtypes: crate::popular_w05_v1::MUTAVAULT_TYPES, keywords: Keywords::NONE })".into();
         }
+        "Restless Anchorage" => {
+            fields.animation = "Some(AnimationDef { until_end_of_turn: true, power: 2, toughness: 3, artifact: false, colors: &[ManaColor::W, ManaColor::U], subtypes: &[Subtype::Bird], keywords: Keywords::FLYING })".into();
+        }
         _ => {}
     }
     fields
@@ -78,6 +81,10 @@ const fn ability(
     }
 }
 
+const ANCHORAGE: [ActivatedAbilityRecipe; 1] = [ability(
+    &[ManaCost("{1}{W}{U}")],
+    AbilityEffectRecipe::AnimateSource,
+)];
 const CASTLE: [ActivatedAbilityRecipe; 1] = [ability(
     &[ManaCost("{1}{B}{B}"), Tap],
     AbilityEffectRecipe::StandardProgram("crate::popular_w05_v1::castle_locthwain"),
@@ -106,6 +113,7 @@ pub(super) fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAb
         "Great Hall of the Biblioplex" => &GREAT_HALL,
         "Castle Locthwain" => &CASTLE,
         "Mutavault" => &MUTAVAULT,
+        "Restless Anchorage" => &ANCHORAGE,
         _ => &[],
     }
 }
@@ -114,6 +122,7 @@ pub(super) fn trigger_recipe_for(name: &str) -> &'static str {
     match name {
         "Great Hall of the Biblioplex" => "tap_pay_1_life:instant_or_sorcery_mana;animated:controller_cast_instant_or_sorcery:source_plus_1_plus_0_eot",
         "Darkbore Pathway" => "modal_land:choose_face_on_play:front_tap_b:back_tap_g",
+        "Restless Anchorage" => "source_attacks:create_1_map_token",
         _ => "",
     }
 }
