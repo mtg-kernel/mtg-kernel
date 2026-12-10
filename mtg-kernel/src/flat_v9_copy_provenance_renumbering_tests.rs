@@ -209,6 +209,60 @@ fn copied_dark_ritual_v1(state: &mut GameState, actor: PlayerId) -> u64 {
     copy.0
 }
 
+/// `actor` casts Chain Lightning at the opponent, who pays {R}{R} for its
+/// copy and aims the copy at `retarget`: a genuine spell copy whose
+/// identity its creation, cessation and `Targeted` records name. Returns
+/// that identity.
+fn chain_lightning_copy_at_v1(state: &mut GameState, actor: PlayerId, retarget: ObjectId) -> u64 {
+    let opponent = actor.opponent();
+    let chain = put(state, actor, "Chain Lightning", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::R, 1)]);
+    add_mana_v1(state, opponent, &[(ManaColor::R, 2)]);
+    cast_v1(state, chain, &[Target::Player(opponent)]);
+    run_until_v1(state, idle_v1, |_, decision| match decision {
+        Decision::ChooseSpellCopyPayment { player, .. } => {
+            Some(Action::ChooseSpellCopyPayment(*player == opponent))
+        }
+        // The paid copy stage: option 1 makes the copy.
+        Decision::ChooseEffectOption {
+            player,
+            option_count: 2,
+            ..
+        } if *player == opponent => Some(Action::ChooseEffectOption(1)),
+        Decision::ChooseSpellCopyRetarget { .. } => Some(Action::ChooseSpellCopyRetarget(true)),
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(retarget)) =>
+        {
+            Some(Action::ChooseTarget(Target::Object(retarget)))
+        }
+        Decision::ChooseEffectTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(retarget)) =>
+        {
+            Some(Action::ChooseEffectTarget(Target::Object(retarget)))
+        }
+        _ => None,
+    });
+    let copy = state
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::SpellCopyCreatedV1 {
+                stack_item_id,
+                origin,
+                ..
+            } if origin.parent == chain => Some(*stack_item_id),
+            _ => None,
+        })
+        .expect("the opponent's copy of Chain Lightning");
+    assert!(state.engine.event_history.iter().any(|event| matches!(
+        event,
+        CommittedEvent::Targeted { targeting_stack_item, target, .. }
+            if *targeting_stack_item == copy && *target == retarget
+    )));
+    copy.0
+}
+
 /// The stack identity of the last cast receipt in the history.
 fn last_cast_identity_v1(state: &GameState) -> u64 {
     state
@@ -424,6 +478,11 @@ fn flat_v9_rebuild_keeps_a_renumbered_saheeli_copy_entry() {
     assert_eq!(state.objects.get(host).card_def, elves);
     let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, host);
     assert_eq!(state.objects.get(metamorph).card_def, elves);
+    // A later targeted spell copy (review of PR #1173 at 8e79bfd27): the
+    // opponent's copy of Chain Lightning, aimed at another of the actor's
+    // creatures.
+    let victim = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let bolt_copy = chain_lightning_copy_at_v1(&mut state, actor, victim);
     let activation = provenance_identity_v1(&state, "SaheeliApplied");
     assert_renumbered_copy_entries_hold_v1(
         "saheeli-copy-entry-renumbering",
@@ -432,7 +491,7 @@ fn flat_v9_rebuild_keeps_a_renumbered_saheeli_copy_entry() {
         (activation, last_cast_identity_v1(&state)),
         "SaheeliApplied",
         true,
-        &[],
+        &[("a later targeted spell copy's identity", bolt_copy)],
     );
 }
 
@@ -526,6 +585,7 @@ fn flat_v9_rebuild_keeps_a_renumbered_vaultborn_token_copy_entry() {
         .expect("Vaultborn Tyrant's artifact token copy");
     let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, token);
     assert_eq!(state.objects.get(metamorph).card_def, tyrant_def);
+    let later_copy = copied_dark_ritual_v1(&mut state, actor);
     let trigger = provenance_identity_v1(&state, "TokenCopyCreated");
     assert_renumbered_copy_entries_hold_v1(
         "vaultborn-token-copy-entry-renumbering",
@@ -534,7 +594,10 @@ fn flat_v9_rebuild_keeps_a_renumbered_vaultborn_token_copy_entry() {
         (trigger, last_cast_identity_v1(&state)),
         "TokenCopyCreated",
         false,
-        &[("a spell copy's identity", ritual_copy)],
+        &[
+            ("a spell copy's identity", ritual_copy),
+            ("a later spell copy's identity", later_copy),
+        ],
     );
 }
 
@@ -589,6 +652,34 @@ fn flat_v9_rebuild_keeps_a_renumbered_land_animation_copy_entry() {
         state.objects.get(metamorph).card_def,
         state.objects.get(land).card_def
     );
+    // Highway Robbery reaches its resolution-time cost offer, declined, and
+    // finishes; then a later copy of Dark Ritual (review of PR #1173 at
+    // 8e79bfd27, finding 3 and the controls).
+    let robbery = put(&mut state, actor, "Highway Robbery", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::R, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut state, robbery, &[]);
+    settle_choosing_v1(&mut state, None);
+    let offered_at = (0..state.engine.event_history.len())
+        .find(|&at| {
+            matches!(
+                state.engine.event_history.get(at),
+                Some(CommittedEvent::SpellResolutionOptionalCostOfferedV1 { .. })
+            )
+        })
+        .expect("Highway Robbery's archived offer");
+    let later_copy = copied_dark_ritual_v1(&mut state, actor);
+    let mut archived = state.clone();
+    let history = &mut archived.engine.event_history;
+    let mut offer = serde_json::to_value(history.remove(offered_at)).unwrap();
+    offer["SpellResolutionOptionalCostOfferedV1"]["item"]["v4"]["stack_item_id"] =
+        provenance_identity_v1(&state, "LandAnimated").into();
+    history
+        .insert(offered_at, serde_json::from_value(offer).unwrap())
+        .unwrap();
+    assert!(
+        crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained(&archived).is_err(),
+        "the archived offer's row claims the animation's identity"
+    );
     assert_renumbered_copy_entries_hold_v1(
         "land-animation-copy-entry-renumbering",
         actor,
@@ -596,7 +687,10 @@ fn flat_v9_rebuild_keeps_a_renumbered_land_animation_copy_entry() {
         (bolt_cast, animation),
         "LandAnimated",
         false,
-        &[("a spell copy's identity", ritual_copy)],
+        &[
+            ("a spell copy's identity", ritual_copy),
+            ("a later spell copy's identity", later_copy),
+        ],
     );
     assert_renumbered_copy_entries_hold_v1(
         "land-animation-copy-entry-renumbering-after",
@@ -605,7 +699,10 @@ fn flat_v9_rebuild_keeps_a_renumbered_land_animation_copy_entry() {
         (animation, last_cast_identity_v1(&state)),
         "LandAnimated",
         false,
-        &[("a spell copy's identity", ritual_copy)],
+        &[
+            ("a spell copy's identity", ritual_copy),
+            ("a later spell copy's identity", later_copy),
+        ],
     );
 }
 
@@ -792,4 +889,285 @@ fn flat_v9_rebuild_keeps_a_saheeli_copy_entry_after_a_prepare_cast() {
     resolving_own.engine.pending_effect = Some(own);
     validate_retained(&resolving_own)
         .unwrap_or_else(|error| panic!("Saheeli's own resolving ability: {error}"));
+}
+
+/// `state` with one field of the `TokenCopyCreated` record of `token` set
+/// to `value`.
+fn with_token_record_field_v1(
+    state: &GameState,
+    token: ObjectId,
+    field: &str,
+    value: serde_json::Value,
+) -> GameState {
+    let mut altered = state.clone();
+    let history = &mut altered.engine.event_history;
+    let at = (0..history.len())
+        .find(|&at| {
+            serde_json::to_value(history.get(at).unwrap()).unwrap()["CopyEntryProvenanceV1"]
+                ["journal"]["TokenCopyCreated"]["token"]["object"]
+                .as_u64()
+                == Some(u64::from(token.0))
+        })
+        .expect("the token's creation record");
+    let mut record = serde_json::to_value(history.remove(at)).unwrap();
+    record["CopyEntryProvenanceV1"]["journal"]["TokenCopyCreated"][field] = value;
+    history
+        .insert(at, serde_json::from_value(record).unwrap())
+        .unwrap();
+    altered
+}
+
+/// The token copies of `card_def` on `actor`'s battlefield, in arena order.
+fn token_copies_v1(state: &GameState, actor: PlayerId, card_def: u16) -> Vec<ObjectId> {
+    state.players[actor.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|&object| {
+            let live = state.objects.get(object);
+            live.v4.is_token && live.card_def == card_def
+        })
+        .collect()
+}
+
+/// `actor` plays a Forest and pays for Springheart Nantuko's landfall copy;
+/// the game then plays on until idle.
+fn springheart_landfall_v1(state: &mut GameState, actor: PlayerId) {
+    let forest = put(state, actor, "Forest", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+    act_v1(state, Action::PlayLand(forest));
+    settle_choosing_v1(state, None);
+}
+
+/// Review of PR #1173 at 8e79bfd27, finding 1. Elspeth, Storm Slayer
+/// doubles Springheart Nantuko's landfall copy of the Llanowar Elves it
+/// enchants: two sibling tokens share the trigger's identity in one creation
+/// batch, and a reanimated Phyrexian Metamorph copies the first. The genuine
+/// game holds live and under B21. A turn later a second landfall makes two
+/// more copies, with the same producer and donor. The first token's record
+/// moved onto the second trigger's identity is refused: a creation after a
+/// purported sibling's receipt is another batch. A maximal saved creation
+/// index is refused without an overflow.
+#[test]
+fn flat_v9_springheart_token_copies_share_an_identity_only_within_one_batch() {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
+
+    let actor = PlayerId::P0;
+    let mut state = ready_v1(actor);
+    let host = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let elspeth = put(
+        &mut state,
+        actor,
+        "Elspeth, Storm Slayer",
+        Zone::Battlefield,
+    );
+    crate::planeswalker_v1::add_loyalty_counters(&mut state, elspeth, 5);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(host));
+    assert_eq!(state.objects.get(nantuko).zone, Zone::Battlefield);
+    let elves = state.objects.get(host).card_def;
+
+    springheart_landfall_v1(&mut state, actor);
+    let first_batch = token_copies_v1(&state, actor, elves);
+    assert_eq!(first_batch.len(), 2, "Elspeth doubles the copy");
+    let trigger = provenance_identities_v1(&state, "TokenCopyCreated");
+    assert!(
+        matches!(trigger.as_slice(), [a, b] if a == b),
+        "{trigger:?}"
+    );
+    let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, first_batch[0]);
+    assert_eq!(state.objects.get(metamorph).card_def, elves);
+    let reanimate = last_cast_identity_v1(&state);
+    assert_renumbered_copy_entries_hold_v1(
+        "springheart-doubled-siblings-renumbering",
+        actor,
+        &state,
+        (trigger[0], reanimate),
+        "TokenCopyCreated",
+        false,
+        &[],
+    );
+
+    let turn = state.turn;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    springheart_landfall_v1(&mut state, actor);
+    let triggers = provenance_identities_v1(&state, "TokenCopyCreated");
+    let [first, _, second, _] = triggers.as_slice() else {
+        panic!("two doubled batches: {triggers:?}");
+    };
+    assert_ne!(first, second);
+    validate_retained(&state).unwrap_or_else(|error| panic!("genuine: {error}"));
+
+    let merged = with_token_record_field_v1(&state, first_batch[0], "stack_item", (*second).into());
+    assert!(
+        validate_retained(&merged).is_err(),
+        "the first token's record moved onto the second trigger's identity"
+    );
+    let maximal = with_token_record_field_v1(&state, first_batch[0], "create_at", u64::MAX.into());
+    assert!(
+        validate_retained(&maximal).is_err(),
+        "a maximal saved creation index"
+    );
+}
+
+/// The `stack_item` of every copy-entry provenance record of `kind`, in
+/// history order.
+fn provenance_identities_v1(state: &GameState, kind: &str) -> Vec<u64> {
+    state
+        .engine
+        .event_history
+        .iter()
+        .filter_map(|event| {
+            let value = serde_json::to_value(event).unwrap();
+            value["CopyEntryProvenanceV1"]["journal"][kind]["stack_item"].as_u64()
+        })
+        .collect()
+}
+
+/// Review of PR #1173 at 8e79bfd27, finding 2. Goblin Welder trades Black
+/// Lotus for the Phyrexian Metamorph in its controller's graveyard (which
+/// enters as a copy of the Welder): a copy producer's activation, published
+/// by its identity. Then, with spellbench
+/// neutral choices, Liquimetal Coating's activation is announced, and later
+/// a Room door unlock leaves its announcement behind. Each announcement
+/// holding the Welder publication's identity is refused; unedited, each
+/// state passes.
+#[test]
+fn flat_v9_a_copy_producers_publication_keeps_its_identity_from_announcements() {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
+
+    let actor = PlayerId::P0;
+    let mut state = ready_v1(actor);
+    let welder = put(&mut state, actor, "Goblin Welder", Zone::Battlefield);
+    let lotus = put(&mut state, actor, "Black Lotus", Zone::Battlefield);
+    let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Graveyard);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { activatable_abilities, .. }
+            if activatable_abilities.contains(&(welder, 0))
+    ));
+    act_v1(&mut state, Action::ActivateAbility(welder, 0));
+    let pick = |legal: &[Target]| {
+        [lotus, metamorph]
+            .into_iter()
+            .map(Target::Object)
+            .find(|target| legal.contains(target))
+    };
+    run_until_v1(&mut state, idle_v1, |_, decision| match decision {
+        Decision::ChooseTargets { legal_targets, .. } => {
+            pick(legal_targets).map(Action::ChooseTarget)
+        }
+        Decision::ChooseEffectTargets {
+            legal_targets,
+            source,
+            ..
+        } if *source != metamorph => pick(legal_targets).map(Action::ChooseEffectTarget),
+        // Phyrexian Metamorph is 0/0: it enters as a copy of Goblin Welder.
+        Decision::ChooseEffectTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(welder)) =>
+        {
+            Some(Action::ChooseEffectTarget(Target::Object(welder)))
+        }
+        _ => None,
+    });
+    assert_eq!(state.objects.get(metamorph).zone, Zone::Battlefield);
+    let publications: Vec<u64> = state
+        .engine
+        .event_history
+        .iter()
+        .filter_map(|event| {
+            serde_json::to_value(event).unwrap()["CopyProducerAbilityPublishedV1"]["publication"]
+                ["item"]
+                .as_u64()
+        })
+        .collect();
+    let [published] = publications.as_slice() else {
+        panic!("one Welder publication: {publications:?}");
+    };
+    let published = crate::ids::StackItemId(*published);
+    validate_retained(&state).unwrap_or_else(|error| panic!("genuine: {error}"));
+
+    state.engine.spellbench_neutral_v1.choices = true;
+    let coating = put(&mut state, actor, "Liquimetal Coating", Zone::Battlefield);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::ActivateAbility(coating, 0));
+    let announced = state
+        .engine
+        .spellbench_neutral_v1
+        .pending_activation
+        .clone()
+        .expect("Liquimetal Coating's activation is announced");
+    assert_ne!(announced.v4.stack_item_id, published);
+    validate_retained(&state).unwrap_or_else(|error| panic!("genuine announcement: {error}"));
+    let mut claimed = state.clone();
+    claimed
+        .engine
+        .spellbench_neutral_v1
+        .pending_activation
+        .as_mut()
+        .unwrap()
+        .v4
+        .stack_item_id = published;
+    assert!(
+        validate_retained(&claimed).is_err(),
+        "an announcement holds the published identity"
+    );
+    settle_choosing_v1(&mut state, None);
+
+    let room = put(
+        &mut state,
+        actor,
+        "Unholy Annex // Ritual Chamber",
+        Zone::Battlefield,
+    );
+    add_mana_v1(&mut state, actor, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { activatable_abilities, .. }
+            if activatable_abilities.contains(&(room, 0))
+    ));
+    act_v1(&mut state, Action::ActivateAbility(room, 0));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    assert!(state.engine.pending_activation.is_none());
+    let mut retained = state.clone();
+    retained
+        .engine
+        .spellbench_neutral_v1
+        .pending_activation
+        .as_mut()
+        .expect("the unlock leaves its announcement")
+        .v4
+        .stack_item_id = published;
+    validate_retained(&state).unwrap_or_else(|error| panic!("genuine retained row: {error}"));
+    assert!(
+        validate_retained(&retained).is_err(),
+        "the retained Room row holds the published identity"
+    );
 }

@@ -641,8 +641,11 @@ pub(crate) fn validate_retained_abilities(state: &GameState) -> Result<(), Strin
         if !cfg!(feature = "eternal-fixtures") {
             return Err("copy-producer ability receipt is invalid without eternal fixtures".into());
         }
+        // The published ability may still be on the stack or resolving (the
+        // live rows below); no other live claim may hold its identity.
         if publication.item.0 == 0
             || publication.item.0 > state.engine.next_stack_item_id
+            || claimed_off_the_stack(state, publication.item)
             || !ability_publication_evidence_matches(state, at, publication)
             || ability_publication_collides_in_history(state, publication, at)
             || publications
@@ -1814,6 +1817,25 @@ fn face_after_transforms_between(
     Some(face)
 }
 
+/// Whether a live object that is neither a stack row nor a resolving item
+/// claims `stack_item`: an activation being announced (or the announcement a
+/// special action left, `spellbench_neutral_v1.pending_activation`), or a
+/// spell whose copy choice suspended its resolution. Such a claim is never
+/// a resolved ability's or a published one's (review of PR #1173, findings
+/// 2 at 6a3156f91 and 8e79bfd27).
+fn claimed_off_the_stack(state: &GameState, stack_item: crate::ids::StackItemId) -> bool {
+    let engine = &state.engine;
+    engine
+        .spellbench_neutral_v1
+        .pending_activation
+        .as_ref()
+        .is_some_and(|row| row.v4.stack_item_id == stack_item)
+        || engine
+            .pending_spell_copy
+            .as_ref()
+            .is_some_and(|copy| copy.resolving_stack_item == stack_item)
+}
+
 /// `stack_item` is an identity the allocator issued that no live object
 /// holds (review of PR #1173, finding 2): no stack row, no activation being
 /// announced (or the announcement a special action left), no spell whose
@@ -1832,15 +1854,7 @@ fn stack_item_in_bounds(
             .stack
             .iter()
             .any(|row| row.v4.stack_item_id == stack_item)
-        && engine
-            .spellbench_neutral_v1
-            .pending_activation
-            .as_ref()
-            .is_none_or(|row| row.v4.stack_item_id != stack_item)
-        && engine
-            .pending_spell_copy
-            .as_ref()
-            .is_none_or(|copy| copy.resolving_stack_item != stack_item)
+        && !claimed_off_the_stack(state, stack_item)
         && engine.pending_effect.as_ref().is_none_or(|pending| {
             let row = &pending.resolving_item;
             row.v4.stack_item_id != stack_item
@@ -1906,7 +1920,6 @@ fn event_uses_stack_item(
         event::CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. }
         | event::CommittedEvent::SpellCopyCeasedV1 { stack_item_id, .. }
         | event::CommittedEvent::PrepareCopyCeasedV1 { stack_item_id }
-        | event::CommittedEvent::SpellResolutionOptionalCostOfferedV1 { stack_item_id, .. }
         | event::CommittedEvent::SphinxLoreCastSelectedV1 { stack_item_id, .. }
         | event::CommittedEvent::OmniscienceCastSelectedV1 { stack_item_id, .. }
         | event::CommittedEvent::ExtraTurnVirtualCeasedV1 { stack_item_id, .. }
@@ -1927,6 +1940,14 @@ fn event_uses_stack_item(
         | event::CommittedEvent::GenesisWaveFinishedV1 { stack_item_id, .. } => {
             *stack_item_id == stack_item
         }
+        // An archived resolution-time cost offer keeps its spell's identity
+        // twice, in the record and in the row it kept; the engine reads
+        // either (`native_optional_cost_offers_v1`), so both are owners
+        // (review of PR #1173 at 8e79bfd27, finding 3).
+        event::CommittedEvent::SpellResolutionOptionalCostOfferedV1 {
+            stack_item_id,
+            item,
+        } => *stack_item_id == stack_item || item.v4.stack_item_id == stack_item,
         event::CommittedEvent::PrivateKeepOneLibraryConsumedV1 {
             resolving_stack_item,
             ..
@@ -2265,7 +2286,10 @@ fn donor_def_and_face_match(
                 (*token == donor).then_some((*create_at, values))
             })
         {
-            if tok_values.card_def != card_def
+            // A saved creation index at or past `at` is refused before the
+            // window below is built, so it never overflows.
+            if tok_create_at >= at
+                || tok_values.card_def != card_def
                 || face_after_transforms_between(
                     state,
                     donor.object,
@@ -2923,8 +2947,14 @@ fn authenticated_mods_for_link(
                             )
                     });
             // `stack_item` must be in bounds, not on the live stack, not
-            // countered, and must not collide with any non-sibling history item
-            // (siblings from the same doubled resolution share producer+donor).
+            // countered, and must not collide with any non-sibling history item.
+            // Siblings come from one doubled resolution: they share producer
+            // and donor, and belong to one creation batch. The writer
+            // (`eternal_cube_c8b_v1::create_token_copy`) commits every
+            // creation of the batch before it writes their receipts, so each
+            // sibling's creation precedes the other's receipt (review of PR
+            // #1173 at 8e79bfd27, finding 1). The same producer and donor in a
+            // later resolution do not share the identity.
             let stack_item_collision =
                 state
                     .engine
@@ -2944,10 +2974,13 @@ fn authenticated_mods_for_link(
                                         producer: other_prod,
                                         donor: other_donor,
                                         stack_item: other_item,
+                                        create_at: other_create,
                                         ..
                                     } if *other_item == *stack_item
                                         && *other_prod == *producer
                                         && *other_donor == *donor
+                                        && *other_create < at
+                                        && *create_at < i
                                 )
                         )
                     });
@@ -2955,6 +2988,11 @@ fn authenticated_mods_for_link(
             // rebuild renumbers stack identities consistently but may
             // reverse their order (#1151). The creation window below and
             // the collision check place the producer by history position.
+            // `create_at < at` first, so the window below never overflows
+            // or wraps on an out-of-range saved index.
+            if *create_at >= at {
+                return None;
+            }
             let broken_create_window = (*create_at + 1..at).any(|idx| {
                 matches!(
                     history.get(idx),
