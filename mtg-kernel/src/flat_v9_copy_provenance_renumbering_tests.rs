@@ -186,6 +186,29 @@ fn reanimate_metamorph_copying_v1(
     metamorph
 }
 
+/// `actor` casts Dark Ritual and copies it on the stack, and both resolve:
+/// a spell copy whose identity only its creation and cessation records name
+/// (no target, no receipt). Returns that identity.
+fn copied_dark_ritual_v1(state: &mut GameState, actor: PlayerId) -> u64 {
+    let ritual = put(state, actor, "Dark Ritual", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
+    cast_v1(state, ritual, &[]);
+    assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+    let (_, copy) = engine::copy_spell_for(state, ritual, actor).expect("a copy of Dark Ritual");
+    settle_choosing_v1(state, None);
+    let records = state
+        .engine
+        .event_history
+        .iter()
+        .filter(|event| {
+            matches!(event, CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. }
+                | CommittedEvent::SpellCopyCeasedV1 { stack_item_id, .. } if *stack_item_id == copy)
+        })
+        .count();
+    assert_eq!(records, 2, "the copy's creation and cessation");
+    copy.0
+}
+
 /// The stack identity of the last cast receipt in the history.
 fn last_cast_identity_v1(state: &GameState) -> u64 {
     state
@@ -232,6 +255,7 @@ fn assert_renumbered_copy_entries_hold_v1(
     (earlier, later): (u64, u64),
     kind: &str,
     targeted: bool,
+    others: &[(&str, u64)],
 ) {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
 
@@ -255,7 +279,11 @@ fn assert_renumbered_copy_entries_hold_v1(
         let renumbered = relabeled_state_v1(state, &objects, &stack_items);
         validate_retained(&renumbered).unwrap_or_else(|error| panic!("{label}: {error}"));
         if full_reversal {
-            assert_identity_edits_refused_v1(&label, &renumbered, kind, targeted);
+            let others: Vec<(&str, u64)> = others
+                .iter()
+                .map(|&(what, id)| (what, stack_items[&id]))
+                .collect();
+            assert_identity_edits_refused_v1(&label, &renumbered, kind, targeted, &others);
         }
         let rebuilt = relabeled_session_v1(&run.session, &objects, &stack_items);
         let menu = rebuilt
@@ -290,10 +318,18 @@ fn with_provenance_identity_v1(state: &GameState, kind: &str, id: u64) -> GameSt
 }
 
 /// Edits of the `kind` record's identity alone are refused: to a cast's
-/// identity (it collides with the cast's receipt), and to one past the
-/// allocator. Where the record's `Targeted` records bind its identity
-/// (`targeted`), so is a move to an issued identity no record names.
-fn assert_identity_edits_refused_v1(label: &str, state: &GameState, kind: &str, targeted: bool) {
+/// identity (it collides with the cast's receipt), to one past the
+/// allocator, and to each of `others` (identities other records own, such
+/// as a spell copy's). Where the record's `Targeted` records bind its
+/// identity (`targeted`), so is a move to an issued identity no record
+/// names.
+fn assert_identity_edits_refused_v1(
+    label: &str,
+    state: &GameState,
+    kind: &str,
+    targeted: bool,
+    others: &[(&str, u64)],
+) {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
 
     let beyond = state.engine.next_stack_item_id + 1;
@@ -311,6 +347,9 @@ fn assert_identity_edits_refused_v1(label: &str, state: &GameState, kind: &str, 
         let mut unnamed = with_provenance_identity_v1(state, kind, beyond);
         unnamed.engine.next_stack_item_id = beyond;
         edits.push(("an issued identity no record names", unnamed));
+    }
+    for &(what, id) in others {
+        edits.push((what, with_provenance_identity_v1(state, kind, id)));
     }
     for (edit, altered) in edits {
         assert!(
@@ -393,6 +432,7 @@ fn flat_v9_rebuild_keeps_a_renumbered_saheeli_copy_entry() {
         (activation, last_cast_identity_v1(&state)),
         "SaheeliApplied",
         true,
+        &[],
     );
 }
 
@@ -452,6 +492,7 @@ fn flat_v9_rebuild_keeps_a_renumbered_absorbing_man_copy_entry() {
         (trigger, last_cast_identity_v1(&state)),
         "AbsorbingCopyApplied",
         true,
+        &[],
     );
 }
 
@@ -459,11 +500,14 @@ fn flat_v9_rebuild_keeps_a_renumbered_absorbing_man_copy_entry() {
 /// makes an artifact token copy of it; a reanimated Phyrexian Metamorph (a
 /// cast after the trigger) copies the token. `authenticated_mods_for_link`
 /// places the producer by the token's creation window and the record's
-/// place.
+/// place. A copy of Dark Ritual made earlier owns an identity only its
+/// creation and cessation records name; the record moved onto it is refused
+/// (review of PR #1173, finding 2).
 #[test]
 fn flat_v9_rebuild_keeps_a_renumbered_vaultborn_token_copy_entry() {
     let actor = PlayerId::P0;
     let mut state = ready_v1(actor);
+    let ritual_copy = copied_dark_ritual_v1(&mut state, actor);
     let tyrant = put(&mut state, actor, "Vaultborn Tyrant", Zone::Battlefield);
     let wrath = put(&mut state, actor, "Wrath of God", Zone::Hand);
     add_mana_v1(&mut state, actor, &[(ManaColor::W, 2), (ManaColor::C, 2)]);
@@ -490,6 +534,7 @@ fn flat_v9_rebuild_keeps_a_renumbered_vaultborn_token_copy_entry() {
         (trigger, last_cast_identity_v1(&state)),
         "TokenCopyCreated",
         false,
+        &[("a spell copy's identity", ritual_copy)],
     );
 }
 
@@ -498,11 +543,13 @@ fn flat_v9_rebuild_keeps_a_renumbered_vaultborn_token_copy_entry() {
 /// it resolves). After the Bolt resolves, a reanimated Phyrexian Metamorph
 /// (a cast after the animation) copies the animated land.
 /// `donor_land_animated_at_entry` binds the animation by its record's place,
-/// timestamp and turn.
+/// timestamp and turn. The record moved onto an earlier Dark Ritual copy's
+/// identity is refused (review of PR #1173, finding 2).
 #[test]
 fn flat_v9_rebuild_keeps_a_renumbered_land_animation_copy_entry() {
     let actor = PlayerId::P0;
     let mut state = ready_v1(actor);
+    let ritual_copy = copied_dark_ritual_v1(&mut state, actor);
     let land = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
     let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
     add_mana_v1(
@@ -549,6 +596,7 @@ fn flat_v9_rebuild_keeps_a_renumbered_land_animation_copy_entry() {
         (bolt_cast, animation),
         "LandAnimated",
         false,
+        &[("a spell copy's identity", ritual_copy)],
     );
     assert_renumbered_copy_entries_hold_v1(
         "land-animation-copy-entry-renumbering-after",
@@ -557,5 +605,191 @@ fn flat_v9_rebuild_keeps_a_renumbered_land_animation_copy_entry() {
         (animation, last_cast_identity_v1(&state)),
         "LandAnimated",
         false,
+        &[("a spell copy's identity", ritual_copy)],
     );
+}
+
+/// Review of PR #1173, finding 1: a Prepare copy, cast from exile, leaves
+/// the stack with no move of its card, so Saheeli's sorcery-speed check
+/// finds its departure by its cast identity (`PrepareCopyCeasedV1`).
+/// Carnivorous Cultivator enters prepared and its Enroot copy is cast and
+/// resolves; then Saheeli is cast, her -2 makes Mind Stone a copy of
+/// Llanowar Elves, and a reanimated Phyrexian Metamorph copies Mind Stone.
+/// The copy entry holds live and under B21. Enroot's departure naming
+/// another cast's identity, or recorded only after the activation, is
+/// refused, as an Enroot still on the stack was.
+///
+/// Finding 2's live owners, on the same game: the activation's identity held
+/// by an activation being announced, or by another object's resolving item,
+/// is refused; held by Saheeli's own resolving ability, it is accepted.
+#[test]
+fn flat_v9_rebuild_keeps_a_saheeli_copy_entry_after_a_prepare_cast() {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
+
+    let actor = PlayerId::P0;
+    let mut state = ready_v1(actor);
+    let cultivator = put(&mut state, actor, "Carnivorous Cultivator", Zone::Hand);
+    let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+    let host = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+    let model = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut state, cultivator, &[]);
+    settle_choosing_v1(&mut state, None);
+    let enroot = state
+        .exile
+        .iter()
+        .copied()
+        .find(|&id| state.objects.get(id).name == "Enroot")
+        .expect("Carnivorous Cultivator enters prepared");
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1)]);
+    cast_v1(&mut state, enroot, &[]);
+    // Enroot searches for a land; its resolution waits on the choice.
+    let resolving = std::cell::RefCell::new(None);
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            idle_v1(state, decision)
+                && state
+                    .engine
+                    .event_history
+                    .iter()
+                    .any(|event| matches!(event, CommittedEvent::PrepareCopyCeasedV1 { .. }))
+        },
+        |state, decision| match decision {
+            Decision::ChooseEffectTargets {
+                legal_targets,
+                selected_count: 0,
+                ..
+            } => {
+                let mut held = resolving.borrow_mut();
+                if held.is_none() {
+                    *held = state.engine.pending_effect.clone();
+                }
+                Some(Action::ChooseEffectTarget(legal_targets[0]))
+            }
+            _ => None,
+        },
+    );
+    let continuation = resolving
+        .into_inner()
+        .expect("Enroot's resolution waited on its search");
+    assert_eq!(continuation.resolving_item.source, enroot);
+    let enroot_cast = state
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == enroot => {
+                Some(receipt.stack_item_id)
+            }
+            _ => None,
+        })
+        .expect("Enroot's cast receipt");
+    let ceased_at = (0..state.engine.event_history.len())
+        .find(|&at| {
+            matches!(state.engine.event_history.get(at),
+                Some(CommittedEvent::PrepareCopyCeasedV1 { stack_item_id }) if *stack_item_id == enroot_cast)
+        })
+        .expect("Enroot ceased by its cast identity");
+    assert!(!state.engine.event_history.iter().any(|event| matches!(
+        event,
+        CommittedEvent::ZoneChange { object, from: Zone::Stack, .. } if *object == enroot
+    )));
+
+    add_mana_v1(
+        &mut state,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
+    );
+    cast_v1(&mut state, saheeli, &[]);
+    settle_choosing_v1(&mut state, None);
+    activate_v1(
+        &mut state,
+        saheeli,
+        0,
+        &[Target::Object(host), Target::Object(model)],
+    );
+    settle_choosing_v1(&mut state, None);
+    let elves = state.objects.get(model).card_def;
+    let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, host);
+    assert_eq!(state.objects.get(metamorph).card_def, elves);
+    let activation = provenance_identity_v1(&state, "SaheeliApplied");
+    assert_renumbered_copy_entries_hold_v1(
+        "saheeli-copy-entry-after-prepare-renumbering",
+        actor,
+        &state,
+        (activation, last_cast_identity_v1(&state)),
+        "SaheeliApplied",
+        true,
+        &[("the Prepare cast's identity", enroot_cast.0)],
+    );
+
+    // Wrong or unrelated departures of the Enroot cast.
+    let cultivator_cast = state
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == cultivator => {
+                Some(receipt.stack_item_id)
+            }
+            _ => None,
+        })
+        .expect("Carnivorous Cultivator's cast receipt");
+    let renamed = |state: &GameState| {
+        let mut altered = state.clone();
+        let history = &mut altered.engine.event_history;
+        history.remove(ceased_at);
+        history
+            .insert(
+                ceased_at,
+                CommittedEvent::PrepareCopyCeasedV1 {
+                    stack_item_id: cultivator_cast,
+                },
+            )
+            .unwrap();
+        altered
+    };
+    let another = renamed(&state);
+    assert!(
+        validate_retained(&another).is_err(),
+        "Enroot's departure names another cast"
+    );
+    let mut late = renamed(&state);
+    late.engine
+        .event_history
+        .push(CommittedEvent::PrepareCopyCeasedV1 {
+            stack_item_id: enroot_cast,
+        })
+        .unwrap();
+    assert!(
+        validate_retained(&late).is_err(),
+        "Enroot departs only after the activation"
+    );
+
+    // Live owners of the activation's identity.
+    let activation = crate::ids::StackItemId(activation);
+    let mut announced = state.clone();
+    let mut row = continuation.resolving_item.clone();
+    row.v4.stack_item_id = activation;
+    announced.engine.spellbench_neutral_v1.pending_activation = Some(row);
+    assert!(
+        validate_retained(&announced).is_err(),
+        "an announcement holds the activation's identity"
+    );
+    let mut resolving_other = state.clone();
+    let mut other = continuation.clone();
+    other.resolving_item.v4.stack_item_id = activation;
+    resolving_other.engine.pending_effect = Some(other.clone());
+    assert!(
+        validate_retained(&resolving_other).is_err(),
+        "another object's resolving item holds the activation's identity"
+    );
+    let mut resolving_own = state.clone();
+    let mut own = other;
+    own.resolving_item.source = saheeli;
+    own.resolving_item.kind = crate::state::StackItemKind::ActivatedAbility;
+    resolving_own.engine.pending_effect = Some(own);
+    validate_retained(&resolving_own)
+        .unwrap_or_else(|error| panic!("Saheeli's own resolving ability: {error}"));
 }

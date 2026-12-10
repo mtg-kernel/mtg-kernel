@@ -1088,7 +1088,7 @@ pub(crate) fn validate_ability_countered_receipt(
     kind: &CounteredAbilityKindV1,
 ) -> bool {
     if at >= state.engine.event_history.len()
-        || !stack_item_in_bounds(state, stack_item)
+        || !stack_item_in_bounds(state, stack_item, None)
         || stack_item_collides_in_history(state, stack_item, at, true)
     {
         return false;
@@ -1814,13 +1814,42 @@ fn face_after_transforms_between(
     Some(face)
 }
 
-fn stack_item_in_bounds(state: &GameState, stack_item: crate::ids::StackItemId) -> bool {
+/// `stack_item` is an identity the allocator issued that no live object
+/// holds (review of PR #1173, finding 2): no stack row, no activation being
+/// announced (or the announcement a special action left), no spell whose
+/// resolution a copy choice suspended, and no resolving item, unless that
+/// item is an ability of the record's own `producer` (its record may be
+/// written while it resolves).
+fn stack_item_in_bounds(
+    state: &GameState,
+    stack_item: crate::ids::StackItemId,
+    producer: Option<ObjectId>,
+) -> bool {
+    let engine = &state.engine;
     stack_item.0 > 0
-        && stack_item.0 <= state.engine.next_stack_item_id
+        && stack_item.0 <= engine.next_stack_item_id
         && !state
             .stack
             .iter()
             .any(|row| row.v4.stack_item_id == stack_item)
+        && engine
+            .spellbench_neutral_v1
+            .pending_activation
+            .as_ref()
+            .is_none_or(|row| row.v4.stack_item_id != stack_item)
+        && engine
+            .pending_spell_copy
+            .as_ref()
+            .is_none_or(|copy| copy.resolving_stack_item != stack_item)
+        && engine.pending_effect.as_ref().is_none_or(|pending| {
+            let row = &pending.resolving_item;
+            row.v4.stack_item_id != stack_item
+                || (producer == Some(row.source)
+                    && matches!(
+                        row.kind,
+                        StackItemKind::ActivatedAbility | StackItemKind::TriggeredAbility
+                    ))
+        })
 }
 
 fn event_uses_stack_item(
@@ -1863,6 +1892,61 @@ fn event_uses_stack_item(
         event::CommittedEvent::CopiedTokenSacrificePublishedV1 { item, .. } => {
             item.v4.stack_item_id == stack_item
         }
+        // Records that name a stack object by its own identity (review of
+        // PR #1173, finding 2): a spell copy's creation and cessation, a
+        // Prepare copy's cessation, a physical spell's resolution-time cost
+        // offer, a cast's chosen route, a virtual extra-turn copy, and the
+        // resolution or activation records of other cards' spells and
+        // abilities. None is written for an ability this module records
+        // (Saheeli's -2, Absorbing Man's trigger, a token-copy trigger, a
+        // land animation, a countered Springheart Nantuko landfall or a copy
+        // producer's publication), so a match is another object's identity.
+        // References are not matched: a copy's recorded parent
+        // (`SpellCopyCreatedV1::origin`) names a stack object it does not own.
+        event::CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. }
+        | event::CommittedEvent::SpellCopyCeasedV1 { stack_item_id, .. }
+        | event::CommittedEvent::PrepareCopyCeasedV1 { stack_item_id }
+        | event::CommittedEvent::SpellResolutionOptionalCostOfferedV1 { stack_item_id, .. }
+        | event::CommittedEvent::SphinxLoreCastSelectedV1 { stack_item_id, .. }
+        | event::CommittedEvent::OmniscienceCastSelectedV1 { stack_item_id, .. }
+        | event::CommittedEvent::ExtraTurnVirtualCeasedV1 { stack_item_id, .. }
+        | event::CommittedEvent::SourcePowerActivationFinishedV1 { stack_item_id }
+        | event::CommittedEvent::AuthorityEntryCompletedV1 { stack_item_id, .. }
+        | event::CommittedEvent::AuthorityEntryOperationV1 { stack_item_id, .. }
+        | event::CommittedEvent::WildwoodTriggerResolvingV1 { stack_item_id }
+        | event::CommittedEvent::WildwoodTriggerOperationV1 { stack_item_id, .. }
+        | event::CommittedEvent::WildwoodTriggerClosedV1 { stack_item_id, .. }
+        | event::CommittedEvent::CerberusOperationV1 { stack_item_id, .. }
+        | event::CommittedEvent::CerberusCompletedV1 { stack_item_id, .. }
+        | event::CommittedEvent::LibrarianActivationFinishedV1 { stack_item_id, .. }
+        | event::CommittedEvent::BanishingFinishedV1 { stack_item_id }
+        | event::CommittedEvent::NivMizzetVisionaryTriggerStackedV1 { stack_item_id, .. }
+        | event::CommittedEvent::GreatwurmFinishedV1 { stack_item_id }
+        | event::CommittedEvent::FiendArtisanSearchStartedV1 { stack_item_id, .. }
+        | event::CommittedEvent::FiendArtisanSearchFinishedV1 { stack_item_id }
+        | event::CommittedEvent::GenesisWaveFinishedV1 { stack_item_id, .. } => {
+            *stack_item_id == stack_item
+        }
+        event::CommittedEvent::PrivateKeepOneLibraryConsumedV1 {
+            resolving_stack_item,
+            ..
+        }
+        | event::CommittedEvent::PrivateKeepOneRaidSkippedV1 {
+            resolving_stack_item,
+            ..
+        }
+        | event::CommittedEvent::ExilePlaySelectionCapturedV1 {
+            resolving_stack_item,
+            ..
+        }
+        | event::CommittedEvent::ExilePlaySelectionConsumedV1 {
+            resolving_stack_item,
+            ..
+        }
+        | event::CommittedEvent::StrongboxRaidSkippedV1 {
+            resolving_stack_item,
+            ..
+        } => *resolving_stack_item == stack_item,
         event::CommittedEvent::MeddlingMageEntryV1 { journal } => match journal.as_ref() {
             MageJournal::VialPaid { item, .. } => *item == stack_item,
             MageJournal::NoncastCopyPrepared { copy }
@@ -1952,7 +2036,7 @@ fn validate_absorbing_provenance(
 ) -> bool {
     if depth > 8
         || host.object == donor.object
-        || !stack_item_in_bounds(state, stack_item)
+        || !stack_item_in_bounds(state, stack_item, Some(host.object))
         || stack_item_collides_in_history(state, stack_item, at, true)
         || !link_had_name(state, host, crate::eternal_cube_c8c_v1::ABSORBING_MAN)
         || zone_and_zcc_at(state, host.object, at)
@@ -2237,7 +2321,7 @@ fn validate_saheeli_provenance(
     if depth > 8
         || host.object == model.object
         || !values.mods.added_artifact
-        || !stack_item_in_bounds(state, stack_item)
+        || !stack_item_in_bounds(state, stack_item, Some(source.source))
         || stack_item_collides_in_history(state, stack_item, saheeli_at, true)
         || card_id_by_name(crate::eternal_cube_c8b_v1::SAHEELI) != Some(source.card_def)
         || zone_and_zcc_at(state, host.object, saheeli_at)
@@ -2358,7 +2442,9 @@ fn validate_saheeli_provenance(
     // activation's identity (`stack_item_collides_in_history`). Every cast
     // published before it had left the stack by then: sorcery-speed timing
     // (CR 606.3: Saheeli's loyalty ability cannot be activated while a cast
-    // spell is still on the stack).
+    // spell is still on the stack). A spell leaves by its card's move off the
+    // stack; a Prepare copy, cast from exile, ceases with no move and records
+    // its departure by its own cast identity (`PrepareCopyCeasedV1`).
     for (cast_idx, ev) in state.engine.event_history[..first_target_at]
         .iter()
         .enumerate()
@@ -2368,15 +2454,16 @@ fn validate_saheeli_provenance(
         };
         let spell_left_before = state.engine.event_history[cast_idx + 1..first_target_at]
             .iter()
-            .any(|later| {
-                matches!(
-                    later,
-                    event::CommittedEvent::ZoneChange {
-                        object,
-                        from: crate::state::Zone::Stack,
-                        ..
-                    } if *object == receipt.spell
-                )
+            .any(|later| match later {
+                event::CommittedEvent::ZoneChange {
+                    object,
+                    from: crate::state::Zone::Stack,
+                    ..
+                } => *object == receipt.spell,
+                event::CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
+                    *stack_item_id == receipt.stack_item_id
+                }
+                _ => false,
             });
         if !spell_left_before {
             return false;
@@ -2881,7 +2968,7 @@ fn authenticated_mods_for_link(
             });
             let copied_def = crate::card_def::CARD_DEFS.get(usize::from(values.card_def))?;
             if duplicate_token_receipt
-                || !stack_item_in_bounds(state, *stack_item)
+                || !stack_item_in_bounds(state, *stack_item, Some(producer.source))
                 || stack_item_collision
                 || broken_create_window
                 || token.zone_change_count != 0
@@ -3376,7 +3463,7 @@ fn donor_land_animated_at_entry(
             if *host != host_link
                 || *card_def != donor.card_def
                 || *until_end_of_turn != anim.until_end_of_turn
-                || !stack_item_in_bounds(state, *stack_item)
+                || !stack_item_in_bounds(state, *stack_item, Some(host_link.object))
                 || stack_item_collides_in_history(state, *stack_item, at, false)
                 || !animation_timestamp_valid_and_unique(state, at, host_link, *animation_timestamp)
             {

@@ -524,8 +524,9 @@ fn flat_v9_cr_c_checkpoint_original_world_is_checked_before_its_replay() {
 /// an object reference outside the nested world's own tables, planted there
 /// alone, is refused by the preflight with the nested world named. The same
 /// world as the original of a Batch operation, which #1135's replay check
-/// does not cover, is refused the same way, and so is the altered game kept
-/// as such an original, two deep.
+/// does not cover, is refused the same way, by the preflight and by a direct
+/// `linked_aura_operation_v1::validate` (review of PR #1173, finding 3),
+/// and so is the altered game kept as such an original, two deep.
 #[test]
 fn flat_v9_cr_c_checkpoint_original_world_ranges_are_checked_at_the_preflight() {
     use crate::linked_aura_operation_v1::{CheckpointV1, OperationV1};
@@ -561,7 +562,9 @@ fn flat_v9_cr_c_checkpoint_original_world_ranges_are_checked_at_the_preflight() 
 
     let card = elves;
     let absent = ObjectId(u32::try_from(live.objects.len()).unwrap() + 7);
-    let cases: [(&str, ObjectId, fn(&mut GameState, ObjectId, ObjectId)); 3] = [
+    // Plants an out-of-range value in a world: (world, card, absent object).
+    type Plant = fn(&mut GameState, ObjectId, ObjectId);
+    let cases: [(&str, ObjectId, Plant); 3] = [
         (
             "saved card names a player outside the game",
             card,
@@ -641,10 +644,19 @@ fn flat_v9_cr_c_checkpoint_original_world_ranges_are_checked_at_the_preflight() 
             }));
             batch
         };
+        let batch = restore(&batch_of(original));
         assert_eq!(
-            engine::restore_preflight_v1(&restore(&batch_of(original))),
+            engine::restore_preflight_v1(&batch),
             expected,
             "{reason}, Batch original"
+        );
+        // The direct validation reads a Batch original, which its replay
+        // never range-checks, only after the preflight (review of PR #1173,
+        // finding 3).
+        assert_eq!(
+            crate::linked_aura_operation_v1::validate(&batch),
+            expected.clone().map_err(|(_, error)| error),
+            "{reason}, direct validation of the Batch original"
         );
         assert_eq!(
             engine::restore_preflight_v1(&restore(&batch_of(Box::new(altered.clone())))),

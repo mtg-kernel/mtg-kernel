@@ -82,8 +82,10 @@ impl WorldV1 {
             .into();
         // A saved world is read like a restored game: its seats, printings
         // and object references must lie inside its own tables before any
-        // replay reads them (#1152). A world the engine captured always does.
-        super::restore_value_ranges::validate(&original)
+        // replay reads them (#1152), and so must those of the worlds it keeps
+        // for a replay (its preflight, review of PR #1173). Decoded from
+        // bytes, it is always checked; a world the engine captured passes.
+        super::restore_preflight_v1(&original)
             .map_err(|(_, error)| format!("end-turn saved world: {error}"))?;
         Ok(original)
     }

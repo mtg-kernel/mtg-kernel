@@ -431,6 +431,10 @@ pub(crate) fn public_boundary(
     // before any replay or projection (the public observations and a repeat
     // `choose_order` all start here).
     crate::step_bound_v1::refuse_crossed_unsettled_v1(state)?;
+    // A restored game's saved original is range-checked before its replay
+    // or any projection reads it, as every restore entry does (review of
+    // PR #1173, finding 3). A native or checked game skips it.
+    crate::engine::restore_preflight_v1(state).map_err(|(_, error)| error)?;
     if !enabled(state) {
         return Err("Premodern ordered observation requires its native reset profile".into());
     }
@@ -2046,7 +2050,9 @@ mod tests {
     /// owner's graveyard order; the genuine save passes the preflight and
     /// play goes on. A seat, a printing or an object reference outside the
     /// nested world's own tables, planted there alone, is refused by the
-    /// preflight, before any check or replay reads that world.
+    /// preflight, before any check or replay reads that world, and by the
+    /// direct public observations and order choice (review of PR #1173,
+    /// finding 3), which replay the checkpoint without a restore entry.
     #[test]
     fn restore_preflight_range_checks_a_pending_graveyard_orders_original_world() {
         let owner = PlayerId::P0;
@@ -2076,6 +2082,17 @@ mod tests {
             Ok(())
         );
         let mut restored = round_trip(&state);
+        // The public observations of the restored checkpoint (review of
+        // PR #1173, finding 3) read it as the restore entries do.
+        let observed = crate::premodern_ordered_public_v1::observe(&restored, owner)
+            .unwrap()
+            .order_choice
+            .expect("the owner's order choice");
+        assert!(
+            crate::premodern_ordered_public_v1::observe_human_order(&restored, owner)
+                .unwrap()
+                .is_some()
+        );
         pick_next(&mut restored, owner, &[first, second], second);
         assert_eq!(
             restored.players[owner.index()].graveyard,
@@ -2083,7 +2100,9 @@ mod tests {
         );
 
         let absent = ObjectId(u32::try_from(state.objects.len()).unwrap() + 7);
-        let cases: [(&str, ObjectId, fn(&mut GameState, ObjectId, ObjectId)); 3] = [
+        // Plants an out-of-range value in a world: (world, card, absent object).
+        type Plant = fn(&mut GameState, ObjectId, ObjectId);
+        let cases: [(&str, ObjectId, Plant); 3] = [
             (
                 "saved card names a player outside the game",
                 first,
@@ -2117,6 +2136,30 @@ mod tests {
                 "{reason}"
             );
             let mut altered = round_trip(&altered);
+            // The direct public paths refuse it before any replay or
+            // projection reads the nested world (finding 3).
+            let refusal = Err(format!("graveyard order's original world: {reason}"));
+            assert_eq!(
+                crate::premodern_ordered_public_v1::observe(&altered, owner).map(|_| ()),
+                refusal,
+                "{reason}"
+            );
+            assert_eq!(
+                crate::premodern_ordered_public_v1::observe_human_order(&altered, owner)
+                    .map(|_| ()),
+                refusal,
+                "{reason}"
+            );
+            assert_eq!(
+                crate::premodern_ordered_public_v1::choose_order(
+                    &mut altered.clone(),
+                    owner,
+                    &observed,
+                    0
+                ),
+                refusal,
+                "{reason}"
+            );
             assert!(
                 matches!(
                     advance_until_decision(&mut altered),

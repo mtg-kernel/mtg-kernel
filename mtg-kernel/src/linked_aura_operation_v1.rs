@@ -2666,6 +2666,10 @@ pub fn validate(state: &GameState) -> Result<(), String> {
     if PREFLIGHT_CHECKPOINT.with(|current| current.get() == Some(std::ptr::from_ref(state))) {
         return Ok(());
     }
+    // A direct call on a restored game reads its saved originals: range-check
+    // them, as every restore entry does, before any replay reads them
+    // (review of PR #1173, finding 3). A native or checked game skips it.
+    crate::engine::restore_preflight_v1(state).map_err(|(_, error)| error)?;
     let mut replay = ValidationReplayV1::default();
     if !has_pending(state) {
         return validate_in_order(state, &mut replay).map(|_| ());
