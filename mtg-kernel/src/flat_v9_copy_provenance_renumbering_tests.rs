@@ -482,7 +482,7 @@ fn flat_v9_rebuild_keeps_a_renumbered_saheeli_copy_entry() {
     // opponent's copy of Chain Lightning, aimed at another of the actor's
     // creatures.
     let victim = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
-    let bolt_copy = chain_lightning_copy_at_v1(&mut state, actor, victim);
+    let chain_copy = chain_lightning_copy_at_v1(&mut state, actor, victim);
     let activation = provenance_identity_v1(&state, "SaheeliApplied");
     assert_renumbered_copy_entries_hold_v1(
         "saheeli-copy-entry-renumbering",
@@ -491,7 +491,7 @@ fn flat_v9_rebuild_keeps_a_renumbered_saheeli_copy_entry() {
         (activation, last_cast_identity_v1(&state)),
         "SaheeliApplied",
         true,
-        &[("a later targeted spell copy's identity", bolt_copy)],
+        &[("a later targeted spell copy's identity", chain_copy)],
     );
 }
 
@@ -931,29 +931,50 @@ fn token_copies_v1(state: &GameState, actor: PlayerId, card_def: u16) -> Vec<Obj
 }
 
 /// `actor` plays a Forest and pays for Springheart Nantuko's landfall copy;
-/// the game then plays on until idle.
-fn springheart_landfall_v1(state: &mut GameState, actor: PlayerId) {
+/// the game then plays on until idle. With `second_elspeth`, a constructed
+/// board outside the signed pool (ruling 587 on PR #1173 at 873dfc8af): a
+/// second Elspeth, Storm Slayer is put onto `actor`'s battlefield while the
+/// landfall trigger waits for the opponent's last pass, so the trigger
+/// resolves under two Elspeths and makes four copies; the legend rule then
+/// keeps one Elspeth.
+fn springheart_landfall_v1(state: &mut GameState, actor: PlayerId, second_elspeth: bool) {
     let forest = put(state, actor, "Forest", Zone::Hand);
     add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
     assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
     act_v1(state, Action::PlayLand(forest));
-    settle_choosing_v1(state, None);
+    if second_elspeth {
+        run_until_v1(
+            state,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { player, .. } if *player != actor)
+                    && !state.stack.is_empty()
+            },
+            |_, _| None,
+        );
+        let elspeth = put(state, actor, "Elspeth, Storm Slayer", Zone::Battlefield);
+        crate::planeswalker_v1::add_loyalty_counters(state, elspeth, 5);
+    }
+    run_until_v1(state, idle_v1, |_, decision| match decision {
+        Decision::ChooseLegendPermanent { candidates, .. } => {
+            Some(Action::ChooseLegendPermanent(candidates[0]))
+        }
+        _ => None,
+    });
 }
 
-/// Review of PR #1173 at 8e79bfd27, finding 1. Elspeth, Storm Slayer
-/// doubles Springheart Nantuko's landfall copy of the Llanowar Elves it
-/// enchants: two sibling tokens share the trigger's identity in one creation
-/// batch, and a reanimated Phyrexian Metamorph copies the first. The genuine
-/// game holds live and under B21. A turn later a second landfall makes two
-/// more copies, with the same producer and donor. The first token's record
-/// moved onto the second trigger's identity is refused: a creation after a
-/// purported sibling's receipt is another batch. A maximal saved creation
-/// index is refused without an overflow.
-#[test]
-fn flat_v9_springheart_token_copies_share_an_identity_only_within_one_batch() {
-    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
-
-    let actor = PlayerId::P0;
+/// Elspeth, Storm Slayer doubles Springheart Nantuko's landfall copy of the
+/// Llanowar Elves it enchants, so the sibling tokens share the trigger's
+/// identity in one creation batch, and a reanimated Phyrexian Metamorph
+/// copies the token of the batch's receipt number `copied` (in history
+/// order). The genuine doubled game makes two siblings; with
+/// `second_elspeth`, the constructed board of `springheart_landfall_v1`
+/// makes four. Returns the game, the batch's receipts (history position,
+/// token, creation position) in history order, and the Elves' definition.
+fn springheart_batch_v1(
+    actor: PlayerId,
+    copied: usize,
+    second_elspeth: bool,
+) -> (GameState, Vec<(usize, ObjectId, usize)>, u16) {
     let mut state = ready_v1(actor);
     let host = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
     let elspeth = put(
@@ -978,28 +999,208 @@ fn flat_v9_springheart_token_copies_share_an_identity_only_within_one_batch() {
     settle_choosing_v1(&mut state, Some(host));
     assert_eq!(state.objects.get(nantuko).zone, Zone::Battlefield);
     let elves = state.objects.get(host).card_def;
-
-    springheart_landfall_v1(&mut state, actor);
-    let first_batch = token_copies_v1(&state, actor, elves);
-    assert_eq!(first_batch.len(), 2, "Elspeth doubles the copy");
+    springheart_landfall_v1(&mut state, actor, second_elspeth);
+    let receipts = token_receipts_v1(&state);
+    let size = if second_elspeth { 4 } else { 2 };
+    assert_eq!(
+        receipts.len(),
+        size,
+        "Elspeth doubles the copy: {receipts:?}"
+    );
+    assert!(
+        receipts
+            .windows(2)
+            .all(|pair| pair[0].2 < pair[1].2 && pair[0].0 + 1 == pair[1].0)
+            && receipts[size - 1].2 < receipts[0].0,
+        "adjacent receipts follow the creations, which all precede them: {receipts:?}"
+    );
+    assert_eq!(
+        token_copies_v1(&state, actor, elves).len(),
+        size,
+        "{receipts:?}"
+    );
     let trigger = provenance_identities_v1(&state, "TokenCopyCreated");
     assert!(
-        matches!(trigger.as_slice(), [a, b] if a == b),
+        trigger.len() == size && trigger.iter().all(|&id| id == trigger[0]),
         "{trigger:?}"
     );
-    let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, first_batch[0]);
+    let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, receipts[copied].1);
     assert_eq!(state.objects.get(metamorph).card_def, elves);
-    let reanimate = last_cast_identity_v1(&state);
-    assert_renumbered_copy_entries_hold_v1(
-        "springheart-doubled-siblings-renumbering",
-        actor,
-        &state,
-        (trigger[0], reanimate),
-        "TokenCopyCreated",
-        false,
-        &[],
-    );
+    (state, receipts, elves)
+}
 
+/// Every `TokenCopyCreated` record: (history position, token, creation
+/// position), in history order.
+fn token_receipts_v1(state: &GameState) -> Vec<(usize, ObjectId, usize)> {
+    state
+        .engine
+        .event_history
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| {
+            let value = serde_json::to_value(event).unwrap();
+            let record = &value["CopyEntryProvenanceV1"]["journal"]["TokenCopyCreated"];
+            Some((
+                at,
+                ObjectId(u32::try_from(record["token"]["object"].as_u64()?).unwrap()),
+                usize::try_from(record["create_at"].as_u64()?).unwrap(),
+            ))
+        })
+        .collect()
+}
+
+/// `state` with the history rows at `a` and `b` exchanged, their contents
+/// unchanged.
+fn with_rows_exchanged_v1(state: &GameState, a: usize, b: usize) -> GameState {
+    let mut altered = state.clone();
+    let history = &mut altered.engine.event_history;
+    let (low, high) = (a.min(b), a.max(b));
+    let upper = history.remove(high);
+    let lower = history.remove(low);
+    history.insert(low, upper).unwrap();
+    history.insert(high, lower).unwrap();
+    altered
+}
+
+/// Records `validate_retained`'s verdict on `state` against `refuse`,
+/// printing it, so a run on earlier code shows every check's result even
+/// after a wrong one (ruling 587 on PR #1173 at 873dfc8af).
+fn verdict_v1(wrong: &mut Vec<String>, label: &str, state: &GameState, refuse: bool) {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
+
+    let outcome = match validate_retained(state) {
+        Ok(()) => "held".to_string(),
+        Err(error) => format!("refused ({error})"),
+    };
+    let right = outcome.starts_with("refused") == refuse;
+    let expected = if refuse { "refused" } else { "held" };
+    let line = format!(
+        "{} {label}: expected {expected}, {outcome}",
+        if right { "ok" } else { "WRONG" }
+    );
+    println!("{line}");
+    if !right {
+        wrong.push(line);
+    }
+}
+
+/// Records whether `check` (the B21 rebuild assertions) held, printing it,
+/// without stopping the test at a failure.
+fn b21_verdict_v1(wrong: &mut Vec<String>, label: &str, check: impl FnOnce()) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check));
+    let line = match outcome {
+        Ok(()) => format!("ok {label}: B21 holds"),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
+                .unwrap_or_default();
+            format!("WRONG {label}: B21 failed: {message}")
+        }
+    };
+    println!("{line}");
+    if line.starts_with("WRONG") {
+        wrong.push(line);
+    }
+}
+
+/// Reviews of PR #1173 at 8e79bfd27 (finding 1) and 873dfc8af (rulings 575
+/// and 587). In the genuine doubled Springheart game, with either sibling
+/// copied by the Metamorph, the game holds live and under B21. On the one
+/// batch, each edit of the uncopied sibling's record alone is refused: its
+/// creation index moved to an unrelated earlier event, the two receipt rows
+/// exchanged, and its identity split from the batch's. On the constructed
+/// four-copy board, with the first or the last sibling copied, the game
+/// holds live and under B21, and each exchange of two other receipts is
+/// refused, adjacent or not. A turn later a second landfall makes two more
+/// copies with the same producer and donor; the first token's record moved
+/// onto the second trigger's identity is refused, and so is a maximal saved
+/// creation index, without an overflow. Every check runs and prints its
+/// verdict; the test fails at the end on any wrong one.
+#[test]
+fn flat_v9_springheart_token_copies_share_an_identity_only_within_one_batch() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for copied in [0, 1] {
+        let (state, receipts, _) = springheart_batch_v1(actor, copied, false);
+        let label = format!("springheart-doubled-siblings-copied-{copied}");
+        let trigger = provenance_identities_v1(&state, "TokenCopyCreated")[0];
+        verdict_v1(&mut wrong, &format!("{label}: genuine"), &state, false);
+        b21_verdict_v1(&mut wrong, &label, || {
+            assert_renumbered_copy_entries_hold_v1(
+                &label,
+                actor,
+                &state,
+                (trigger, last_cast_identity_v1(&state)),
+                "TokenCopyCreated",
+                false,
+                &[],
+            );
+        });
+        let (_, other_token, _) = receipts[1 - copied];
+        let unrelated = (0..receipts[0].0)
+            .find(|&at| {
+                matches!(
+                    state.engine.event_history.get(at),
+                    Some(CommittedEvent::PublishedCastIdentityV1 { .. })
+                )
+            })
+            .expect("Springheart Nantuko's cast receipt, earlier and unrelated");
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the uncopied sibling's creation index moved to an unrelated event"),
+            &with_token_record_field_v1(&state, other_token, "create_at", unrelated.into()),
+            true,
+        );
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the two receipt rows exchanged"),
+            &with_rows_exchanged_v1(&state, receipts[0].0, receipts[1].0),
+            true,
+        );
+        let beyond = state.engine.next_stack_item_id + 1;
+        let mut split =
+            with_token_record_field_v1(&state, other_token, "stack_item", beyond.into());
+        split.engine.next_stack_item_id = beyond;
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the uncopied sibling's identity split from the batch's"),
+            &split,
+            true,
+        );
+    }
+
+    for copied in [0, 3] {
+        let (state, receipts, _) = springheart_batch_v1(actor, copied, true);
+        let label = format!("springheart-constructed-four-siblings-copied-{copied}");
+        let trigger = provenance_identities_v1(&state, "TokenCopyCreated")[0];
+        verdict_v1(&mut wrong, &format!("{label}: genuine"), &state, false);
+        b21_verdict_v1(&mut wrong, &label, || {
+            assert_renumbered_copy_entries_hold_v1(
+                &label,
+                actor,
+                &state,
+                (trigger, last_cast_identity_v1(&state)),
+                "TokenCopyCreated",
+                false,
+                &[],
+            );
+        });
+        let others: Vec<usize> = (0..4).filter(|&k| k != copied).collect();
+        for (i, &a) in others.iter().enumerate() {
+            for &b in &others[i + 1..] {
+                verdict_v1(
+                    &mut wrong,
+                    &format!("{label}: receipts {a} and {b} exchanged"),
+                    &with_rows_exchanged_v1(&state, receipts[a].0, receipts[b].0),
+                    true,
+                );
+            }
+        }
+    }
+
+    let (mut state, receipts, _) = springheart_batch_v1(actor, 0, false);
     let turn = state.turn;
     run_until_v1(
         &mut state,
@@ -1011,24 +1212,27 @@ fn flat_v9_springheart_token_copies_share_an_identity_only_within_one_batch() {
         },
         |_, _| None,
     );
-    springheart_landfall_v1(&mut state, actor);
+    springheart_landfall_v1(&mut state, actor, false);
     let triggers = provenance_identities_v1(&state, "TokenCopyCreated");
     let [first, _, second, _] = triggers.as_slice() else {
         panic!("two doubled batches: {triggers:?}");
     };
     assert_ne!(first, second);
-    validate_retained(&state).unwrap_or_else(|error| panic!("genuine: {error}"));
-
-    let merged = with_token_record_field_v1(&state, first_batch[0], "stack_item", (*second).into());
-    assert!(
-        validate_retained(&merged).is_err(),
-        "the first token's record moved onto the second trigger's identity"
+    verdict_v1(&mut wrong, "second landfall: genuine", &state, false);
+    let copied = receipts[0].1;
+    verdict_v1(
+        &mut wrong,
+        "second landfall: the first token's record moved onto the second trigger's identity",
+        &with_token_record_field_v1(&state, copied, "stack_item", (*second).into()),
+        true,
     );
-    let maximal = with_token_record_field_v1(&state, first_batch[0], "create_at", u64::MAX.into());
-    assert!(
-        validate_retained(&maximal).is_err(),
-        "a maximal saved creation index"
+    verdict_v1(
+        &mut wrong,
+        "second landfall: a maximal saved creation index",
+        &with_token_record_field_v1(&state, copied, "create_at", u64::MAX.into()),
+        true,
     );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
 /// The `stack_item` of every copy-entry provenance record of `kind`, in

@@ -2750,6 +2750,138 @@ fn spider_man_mods() -> C8bCopyModsV1 {
     mods
 }
 
+/// A `TokenCopyCreated` record at `at` binds its own creation (review of PR
+/// #1173 at 873dfc8af): its token is new (generation 0), the creation it
+/// names is a `CreateToken` of that object, with the copied definition,
+/// under the producer's controller, before the record, and no other record
+/// names the same token or the same creation.
+fn token_copy_receipt_owns_its_creation_v1(
+    state: &GameState,
+    at: usize,
+    token: ObjectLinkV4,
+    create_at: usize,
+    values: &CopiableValuesV1,
+    producer: &AbilitySourceContractV4,
+) -> bool {
+    let history = &state.engine.event_history;
+    token.zone_change_count == 0
+        && create_at < at
+        && matches!(
+            history.get(create_at),
+            Some(event::CommittedEvent::CreateToken {
+                object,
+                token_def,
+                controller,
+                ..
+            }) if *object == token.object
+                && *token_def == values.card_def
+                && *controller == producer.controller
+        )
+        && !history.iter().enumerate().any(|(i, other)| {
+            i != at
+                && matches!(
+                    other,
+                    event::CommittedEvent::CopyEntryProvenanceV1 { journal }
+                        if matches!(
+                            journal.as_ref(),
+                            ProvenanceV1::TokenCopyCreated {
+                                token: other_token,
+                                create_at: other_create,
+                                ..
+                            } if other_token.object == token.object || *other_create == create_at
+                        )
+                )
+        })
+}
+
+/// The history positions of the creation batch that the `TokenCopyCreated`
+/// record at `at` belongs to (reviews of PR #1173 at 8e79bfd27 and
+/// 873dfc8af): the contiguous run of records around `at` with its producer,
+/// donor and identity. `eternal_cube_c8b_v1::create_token_copy` commits the
+/// whole batch (a power of two under Elspeth, Storm Slayer), then writes one
+/// receipt per creation in creation order, so the run is the batch only when
+/// every creation precedes the run's first receipt, the creations strictly
+/// increase at every adjacent pair of receipts across the whole run, and
+/// every other member binds its own creation
+/// (`token_copy_receipt_owns_its_creation_v1`, not a recursive provenance
+/// check). None when the run is not a batch.
+fn token_copy_batch_v1(state: &GameState, at: usize) -> Option<std::ops::Range<usize>> {
+    let history = &state.engine.event_history;
+    let receipt = |k: usize| match history.get(k) {
+        Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) => match journal.as_ref() {
+            ProvenanceV1::TokenCopyCreated {
+                token,
+                create_at,
+                producer,
+                donor,
+                values,
+                stack_item,
+            } => Some((*token, *create_at, producer, donor, values, *stack_item)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (_, _, producer, donor, _, stack_item) = receipt(at)?;
+    let member = |k: usize| {
+        receipt(k).filter(|&(_, _, p, d, _, s)| p == producer && d == donor && s == stack_item)
+    };
+    let first = (0..at)
+        .rev()
+        .find(|&k| member(k).is_none())
+        .map_or(0, |k| k + 1);
+    let end = (at + 1..history.len())
+        .find(|&k| member(k).is_none())
+        .unwrap_or(history.len());
+    let mut previous: Option<usize> = None;
+    for k in first..end {
+        let (token, create_at, _, _, values, _) = member(k)?;
+        if create_at >= first
+            || previous.is_some_and(|previous| previous >= create_at)
+            || (k != at
+                && !token_copy_receipt_owns_its_creation_v1(
+                    state, k, token, create_at, values, producer,
+                ))
+        {
+            return None;
+        }
+        previous = Some(create_at);
+    }
+    Some(first..end)
+}
+
+/// Whether the contiguous run of token-copy receipts around the one at `at`
+/// holds a receipt of the same batch (same producer and donor, each
+/// creation before the other's receipt) under another identity: one
+/// resolution's batch has one producer identity (review of PR #1173 at
+/// 873dfc8af).
+fn token_copy_batch_split_v1(
+    state: &GameState,
+    at: usize,
+    create_at: usize,
+    producer: &AbilitySourceContractV4,
+    donor: &ObjectLinkV4,
+    stack_item: crate::ids::StackItemId,
+) -> bool {
+    let history = &state.engine.event_history;
+    // None ends the run; Some(true) is a same-batch receipt of another identity.
+    let split = |k: usize| match history.get(k) {
+        Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) => match journal.as_ref() {
+            ProvenanceV1::TokenCopyCreated {
+                producer: p,
+                donor: d,
+                stack_item: s,
+                create_at: c,
+                ..
+            } => Some(p == producer && d == donor && *c < at && create_at < k && *s != stack_item),
+            _ => None,
+        },
+        _ => None,
+    };
+    let before = (0..at).rev().map_while(split).any(|split| split);
+    let after = (at + 1..history.len()).map_while(split).any(|split| split);
+    before || after
+}
+
 /// Computes the exact authenticated `C8bCopyModsV1` for `link` as of `before`
 /// strictly from committed copy/token receipts and donor lineage, never from
 /// global battlefield presence of unrelated cards.
@@ -2924,37 +3056,14 @@ fn authenticated_mods_for_link(
             }
             // Each token and each `CreateToken` event can be claimed by at most
             // one `TokenCopyCreated` receipt across all history.
-            let duplicate_token_receipt =
-                state
-                    .engine
-                    .event_history
-                    .iter()
-                    .enumerate()
-                    .any(|(i, other)| {
-                        i != at
-                            && matches!(
-                                other,
-                                event::CommittedEvent::CopyEntryProvenanceV1 { journal }
-                                    if matches!(
-                                        journal.as_ref(),
-                                        ProvenanceV1::TokenCopyCreated {
-                                            token: other_tok,
-                                            create_at: other_create,
-                                            ..
-                                        } if other_tok.object == token.object
-                                            || *other_create == *create_at
-                                    )
-                            )
-                    });
             // `stack_item` must be in bounds, not on the live stack, not
             // countered, and must not collide with any non-sibling history item.
-            // Siblings come from one doubled resolution: they share producer
-            // and donor, and belong to one creation batch. The writer
-            // (`eternal_cube_c8b_v1::create_token_copy`) commits every
-            // creation of the batch before it writes their receipts, so each
-            // sibling's creation precedes the other's receipt (review of PR
-            // #1173 at 8e79bfd27, finding 1). The same producer and donor in a
+            // Siblings come from one doubled resolution: they share producer,
+            // donor and identity, and are the receipts of one creation batch,
+            // checked whole (`token_copy_batch_v1`; reviews of PR #1173 at
+            // 8e79bfd27 and 873dfc8af). The same producer and donor in a
             // later resolution do not share the identity.
+            let batch = token_copy_batch_v1(state, at)?;
             let stack_item_collision =
                 state
                     .engine
@@ -2962,27 +3071,7 @@ fn authenticated_mods_for_link(
                     .iter()
                     .enumerate()
                     .any(|(i, other)| {
-                        if i == at || !event_uses_stack_item(other, *stack_item, false) {
-                            return false;
-                        }
-                        !matches!(
-                            other,
-                            event::CommittedEvent::CopyEntryProvenanceV1 { journal }
-                                if matches!(
-                                    journal.as_ref(),
-                                    ProvenanceV1::TokenCopyCreated {
-                                        producer: other_prod,
-                                        donor: other_donor,
-                                        stack_item: other_item,
-                                        create_at: other_create,
-                                        ..
-                                    } if *other_item == *stack_item
-                                        && *other_prod == *producer
-                                        && *other_donor == *donor
-                                        && *other_create < at
-                                        && *create_at < i
-                                )
-                        )
+                        !batch.contains(&i) && event_uses_stack_item(other, *stack_item, false)
                     });
             // No cast is ordered against `stack_item` by number: a B21
             // rebuild renumbers stack identities consistently but may
@@ -3005,24 +3094,13 @@ fn authenticated_mods_for_link(
                 )
             });
             let copied_def = crate::card_def::CARD_DEFS.get(usize::from(values.card_def))?;
-            if duplicate_token_receipt
-                || !stack_item_in_bounds(state, *stack_item, Some(producer.source))
+            if !token_copy_receipt_owns_its_creation_v1(
+                state, at, *token, *create_at, values, producer,
+            ) || !stack_item_in_bounds(state, *stack_item, Some(producer.source))
                 || stack_item_collision
+                || token_copy_batch_split_v1(state, at, *create_at, producer, donor, *stack_item)
                 || broken_create_window
-                || token.zone_change_count != 0
-                || *create_at >= at
                 || !copy_mods_structurally_valid(copied_def, values.face_index, &values.mods)
-                || !matches!(
-                    history.get(*create_at),
-                    Some(event::CommittedEvent::CreateToken {
-                        object,
-                        token_def,
-                        controller,
-                        ..
-                    }) if *object == token.object
-                        && *token_def == values.card_def
-                        && *controller == producer.controller
-                )
             {
                 return None;
             }
