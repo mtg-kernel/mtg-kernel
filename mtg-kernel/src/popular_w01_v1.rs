@@ -1,11 +1,14 @@
 //! December 2026 coverage, lane 1.
-use crate::card_def::{card_id_by_name, CardDef, CardType, TargetSpec};
-use crate::effect::{CreatureFilter, EffectOp, ExecCtx, LibraryCardFilter, PlayerRef};
-use crate::eternal_cards_v1::EternalOpV1;
+use crate::card_def::{card_id_by_name, CardDef, CardType, Supertype, TargetSpec};
+use crate::effect::{
+    CreatureFilter, EffectCond, EffectOp, ExecCtx, LibraryCardFilter, ObjectRef, PlayerRef,
+};
+use crate::eternal_cards_v1::{EternalOpV1, EternalTriggerV1};
 use crate::eternal_legacy_e9a_v1::TurnV1;
-use crate::ids::PlayerId;
-use crate::standard_cards_v1::StandardOpV1;
-use crate::state::{CastMethodV4, GameState, Zone};
+use crate::event::{self, CommittedEvent};
+use crate::ids::{ObjectId, PlayerId};
+use crate::standard_cards_v1::{StandardOpV1, StandardTriggerV1};
+use crate::state::{CastMethodV4, GameState, Target, Zone};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +19,7 @@ pub enum OpV1 {
     ArmWarriors,
     DiscardBelowThreeQuests,
     ProhibitNoncreatureSpells,
+    MoltenRain,
 }
 
 fn op(leaf: OpV1) -> EffectOp {
@@ -28,6 +32,7 @@ pub fn encampment() -> EffectOp {
 
 pub(crate) fn execute(leaf: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
     match leaf {
+        OpV1::MoltenRain => resolve_molten_rain(ctx, state),
         OpV1::ProhibitNoncreatureSpells => {
             let turn = TurnV1::now(state);
             let lane = &mut state
@@ -80,6 +85,7 @@ pub(crate) fn triggers_for(name: &str) -> &'static [TriggeredAbilityDef] {
         KIRK => &KIRK_TRIGGERS,
         MISSION => &MISSION_TRIGGERS,
         "Ranger-Captain of Eos" => &RANGER_TRIGGERS,
+        "Haliya, Guided by Light" => &HALIYA_TRIGGERS,
         _ => &[],
     }
 }
@@ -225,9 +231,106 @@ pub(crate) fn delayed_effect_matches(name: &str, effect: &EffectOp) -> bool {
 }
 
 pub(crate) fn trigger_target_spec(name: &str, effect: &EffectOp) -> Option<TargetSpec> {
-    (triggers_for(name)
-        .iter()
-        .any(|trigger| (trigger.effect)() == *effect)
-        || delayed_effect_matches(name, effect))
+    (triggers_for(name).iter().any(|trigger| {
+        crate::trigger::source_bound_trigger_program_matches(&(trigger.effect)(), effect)
+    }) || delayed_effect_matches(name, effect))
     .then_some(TargetSpec::None)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerV1 {
+    AnotherCreatureOrArtifactEnters,
+}
+
+const HALIYA_TRIGGERS: [TriggeredAbilityDef; 4] = [
+    triggered(TriggerCondition::Etb, gain_one),
+    triggered(
+        TriggerCondition::StandardV1(StandardTriggerV1::EternalV1(
+            EternalTriggerV1::PopularW01V1(TriggerV1::AnotherCreatureOrArtifactEnters),
+        )),
+        gain_one,
+    ),
+    triggered(TriggerCondition::BeginningControllerEndStep, haliya_draw),
+    triggered(TriggerCondition::BeginningEndStepAfterWarp, warp_exile),
+];
+
+fn gain_one() -> EffectOp {
+    EffectOp::GainLife {
+        player: PlayerRef::Controller,
+        amount: 1,
+    }
+}
+
+fn warp_exile() -> EffectOp {
+    EffectOp::BindWarpExileToTriggerSource
+}
+
+fn haliya_draw() -> EffectOp {
+    // "Draw a card if ..." is checked only on resolution.
+    EffectOp::Conditional {
+        cond: EffectCond::ControllerGainedLifeAtLeastV1(3),
+        then: Box::new(EffectOp::DrawCards {
+            player: PlayerRef::Controller,
+            count: 1,
+        }),
+        else_: Box::new(EffectOp::Sequence(Vec::new())),
+    }
+}
+
+pub(crate) fn trigger_matches(
+    condition: TriggerV1,
+    events: &[CommittedEvent],
+    index: usize,
+    source: ObjectId,
+    state: &GameState,
+) -> bool {
+    match condition {
+        TriggerV1::AnotherCreatureOrArtifactEnters => {
+            crate::trigger::battlefield_entry_object(&events[index]).is_some_and(|object| {
+                object != source
+                    && state.objects.get(object).controller == state.objects.get(source).controller
+                    && (crate::engine::object_has_type(state, object, CardType::Creature)
+                        || crate::engine::object_has_type(state, object, CardType::Artifact))
+            })
+        }
+    }
+}
+
+pub fn molten_rain() -> EffectOp {
+    op(OpV1::MoltenRain)
+}
+
+fn resolve_molten_rain(ctx: &ExecCtx, state: &mut GameState) {
+    let Some(&Target::Object(land)) = ctx.targets.first() else {
+        return;
+    };
+    if !ctx.target_incarnation_matches(0, state)
+        || !crate::engine::effect_target_is_legal(
+            state,
+            ctx.source,
+            ctx.controller,
+            TargetSpec::Land,
+            &ctx.targets,
+            0,
+        )
+    {
+        return;
+    }
+    // Capture before destruction. An indestructible or regenerated nonbasic
+    // land still causes damage, and the recipient need not own the land.
+    let controller = state.objects.get(land).controller;
+    let nonbasic = !crate::engine::effective_supertypes(state, land).contains(&Supertype::Basic);
+    crate::effect::execute(
+        &EffectOp::DestroyObject {
+            object: ObjectRef::Target(0),
+        },
+        ctx,
+        state,
+    );
+    if nonbasic {
+        event::propose_and_commit(
+            state,
+            event::damage_from_exec_ctx_v1(ctx, Target::Player(controller), 2),
+        );
+    }
 }

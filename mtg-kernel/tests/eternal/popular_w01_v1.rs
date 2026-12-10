@@ -574,3 +574,82 @@ fn ranger_captain_restricts_only_opposing_noncreature_casts_after_resolution() {
     act(&mut s, Action::Pass);
     assert!(castable(&mut s, bolt));
 }
+
+const HALIYA: &str = "Haliya, Guided by Light";
+
+#[test]
+fn haliya_gains_once_per_entry_and_draws_at_three_life_gained() {
+    for third in [false, true] {
+        let mut s = plains();
+        let haliya = put(&mut s, P0, HALIYA, Zone::Hand);
+        pool(&mut s, P0, &[ManaColor::W], 2);
+        cast(&mut s, haliya, &[]);
+        assert!(matches!(next(&mut s), Decision::ChooseCastMode { .. }));
+        act(&mut s, Action::ChooseCastMode(engine::CastMode::Normal));
+        settled(&mut s);
+        assert_eq!(s.players[0].life, 21);
+        let creature = put(&mut s, P0, "Clockwork Percussionist", Zone::Hand);
+        pool(&mut s, P0, &[ManaColor::R], 0);
+        cast(&mut s, creature, &[]);
+        settled(&mut s);
+        assert_eq!(s.players[0].life, 22, "one gain for an artifact creature");
+        if third {
+            let ring = put(&mut s, P0, "Sol Ring", Zone::Hand);
+            pool(&mut s, P0, &[], 1);
+            cast(&mut s, ring, &[]);
+            settled(&mut s);
+            assert_eq!(s.players[0].life, 23);
+        }
+        to_next_turn(&mut s);
+        assert_eq!(s.players[0].hand.len(), usize::from(third));
+        assert_eq!(zone(&s, haliya), Zone::Battlefield);
+        let elf = put(&mut s, P1, "Llanowar Elves", Zone::Hand);
+        pool(&mut s, P1, &[ManaColor::G], 0);
+        cast(&mut s, elf, &[]);
+        settled(&mut s);
+        assert_eq!(s.players[0].life, if third { 23 } else { 22 });
+    }
+}
+
+#[test]
+fn haliya_warps_and_can_be_cast_normally_from_exile_on_a_later_turn() {
+    let mut s = plains();
+    let haliya = put(&mut s, P0, HALIYA, Zone::Hand);
+    pool(&mut s, P0, &[ManaColor::W], 0);
+    cast(&mut s, haliya, &[]);
+    settled(&mut s);
+    assert!(s.objects.get(haliya).v4.warped_v1);
+    assert_eq!(s.players[0].life, 21);
+    to_next_turn(&mut s);
+    assert_eq!(zone(&s, haliya), Zone::Exile);
+    to_next_turn(&mut s);
+    pool(&mut s, P0, &[ManaColor::W], 0);
+    assert!(!castable(&mut s, haliya));
+    pool(&mut s, P0, &[], 2);
+    cast(&mut s, haliya, &[]);
+    settled(&mut s);
+    assert_eq!(s.players[0].life, 22);
+    assert!(!s.objects.get(haliya).v4.warped_v1);
+    to_next_turn(&mut s);
+    assert_eq!(zone(&s, haliya), Zone::Battlefield);
+}
+
+#[test]
+fn molten_rain_damages_only_nonbasic_controllers_even_when_destruction_fails() {
+    for (land, controller, after, life) in [
+        ("Island", P1, Zone::Graveyard, 20),
+        ("Great Furnace", P1, Zone::Graveyard, 18),
+        ("Great Furnace", P0, Zone::Graveyard, 18),
+        ("Rustvale Bridge", P1, Zone::Battlefield, 18),
+    ] {
+        let mut s = plains();
+        let target = put(&mut s, controller, land, Zone::Battlefield);
+        let spell = put(&mut s, P0, "Molten Rain", Zone::Hand);
+        pool(&mut s, P0, &[ManaColor::R, ManaColor::R], 1);
+        cast(&mut s, spell, &[Target::Object(target)]);
+        settled(&mut s);
+        assert_eq!(zone(&s, target), after);
+        assert_eq!(s.players[controller.index()].life, life);
+        assert_eq!(s.players[controller.opponent().index()].life, 20);
+    }
+}
