@@ -9,11 +9,7 @@
 //! report shroud on permanents and players instead of refusing such games.
 //! This plumbing does not claim complete Limited rules or FDN support.
 
-#[cfg(not(feature = "popular-202612-fixtures"))]
-use crate::card_def::card_id_by_name as imported_deck_card_id;
-#[cfg(feature = "popular-202612-fixtures")]
-use crate::card_def::imported_deck_card_id;
-use crate::card_def::{card_id_by_name, CARD_DEFS, KERNEL_CARDDB_HASH};
+use crate::card_def::{card_id_by_name, imported_deck_card_id, CARD_DEFS, KERNEL_CARDDB_HASH};
 use crate::rl::parse_strict_json_value;
 use crate::rl_session::{
     RlEpisodeSessionV1, RlSessionDecisionV1, RlSessionError, RlSessionResponseV1,

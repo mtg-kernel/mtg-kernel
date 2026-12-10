@@ -229,6 +229,60 @@ fn popular_deck_import_resolves_printing_aliases_in_both_zones_only() {
 }
 
 #[test]
+fn popular_pauper_registration_resolves_aliases_before_counting_exchanges() {
+    use mtg_kernel::eternal_bo3_v1::{
+        EternalConfigurationV1, EternalFormatV1, EternalRegisteredDeckV1,
+    };
+    let fixtures: Vec<Fixture> =
+        serde_json::from_str(include_str!("popular_decks_v1.json")).unwrap();
+    let mut fixture = fixtures
+        .into_iter()
+        .find(|f| f.label == "G06 sideboard")
+        .unwrap();
+    let canonical = "Lorien Revealed";
+    let alias = "L\u{f3}rien Revealed";
+    let shinobi = "Okiba-Gang Shinobi";
+    assert_eq!(fixture.format, "pauper");
+    assert_eq!(fixture.main.remove(canonical), Some(4));
+    fixture.main.insert(alias.to_owned(), 4);
+    let registered = EternalRegisteredDeckV1::from_rows_v1(
+        EternalFormatV1::Pauper,
+        &fixture.label,
+        &rows(&fixture.main),
+        &rows(&fixture.sideboard),
+        None,
+    )
+    .unwrap();
+    // Change exactly one of the four copies across the sideboard boundary.
+    fixture.main.insert(alias.to_owned(), 3);
+    fixture.main.insert(shinobi.to_owned(), 1);
+    assert_eq!(fixture.sideboard.remove(shinobi), Some(1));
+    fixture.sideboard.insert(alias.to_owned(), 1);
+    let swapped = EternalRegisteredDeckV1::from_rows_v1(
+        EternalFormatV1::Pauper,
+        &fixture.label,
+        &rows(&fixture.main),
+        &rows(&fixture.sideboard),
+        None,
+    )
+    .unwrap();
+    let configuration: &EternalConfigurationV1 = swapped.registered_configuration();
+    let incoming = card_id_by_name(shinobi).unwrap();
+    let outgoing = card_id_by_name(canonical).unwrap();
+    assert_eq!(
+        configuration.exchanges_from(registered.registered_configuration()),
+        (vec![incoming], vec![outgoing])
+    );
+    assert!(registered.admit_configuration_v1(1, configuration).is_err());
+    let second = registered.game_deck_v1(2, configuration).unwrap();
+    let ids = second.deck.resolve().unwrap();
+    assert!(ids.contains(&incoming));
+    assert_eq!(ids.iter().filter(|&&id| id == outgoing).count(), 3);
+    assert!(second.outside_the_game.contains(&outgoing));
+    assert!(!second.outside_the_game.contains(&incoming));
+}
+
+#[test]
 fn popular_postboard_pioneer_casts_and_replays_a_boarded_in_card() {
     let fixtures: Vec<Fixture> =
         serde_json::from_str(include_str!("popular_decks_v1.json")).unwrap();

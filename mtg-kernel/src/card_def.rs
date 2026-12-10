@@ -4087,6 +4087,10 @@ pub fn no_effect() -> Option<EffectOp> {
 
 include!(concat!(env!("OUT_DIR"), "/card_defs.rs"));
 
+// All earlier catalogs keep their exact canonical lookup for deck rows.
+#[cfg(not(feature = "popular-202612-fixtures"))]
+pub(crate) use self::card_id_by_name as imported_deck_card_id;
+
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "kindred_v1_tests.rs"]
 mod kindred_v1_tests;
