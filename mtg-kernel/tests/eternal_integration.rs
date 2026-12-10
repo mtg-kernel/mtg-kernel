@@ -227,6 +227,8 @@ mod popular_decks_v1;
 mod popular_w01_v1;
 #[path = "eternal/popular_w02_v1.rs"]
 mod popular_w02_v1;
+#[path = "eternal/popular_w03_v1.rs"]
+mod popular_w03_v1;
 #[path = "eternal/popular_w05_v1.rs"]
 mod popular_w05_v1;
 #[path = "eternal/popular_w06_v1.rs"]

@@ -775,6 +775,8 @@ pub(crate) fn permanent_filter(filter: PermanentFilter) -> (ObjF, Option<RelF>) 
         #[cfg(feature = "popular-202612-fixtures")]
         PermanentFilter::NontokenBlackCreatureV1 => (ObjF::Typed(CardTypeF::Creature), None),
         PermanentFilter::NontokenArtifactV1 => (ObjF::Typed(CardTypeF::Artifact), None),
+        #[cfg(feature = "popular-202612-fixtures")]
+        PermanentFilter::AnyV1 => (ObjF::Permanent, None),
     }
 }
 

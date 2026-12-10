@@ -292,6 +292,8 @@ fn standard_shape(filter: StandardTargetV1) -> TargetShape {
         | S::AnyNumberOfSpellsV1
         | S::PlayerThenUpToThreeOfTheirGraveyardCardsV1
         | S::PlayerThenUpToTwoOfTheirGraveyardCardsV1 => NoPermanentSlot,
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::OpponentNonbasicLandV1 | S::ArtifactCreatureV1 => Single,
         S::OpponentNonlandPermanentManaValueAtMost(_)
         | S::OpponentNonlandPermanent
         | S::OpponentArtifactOrCreature

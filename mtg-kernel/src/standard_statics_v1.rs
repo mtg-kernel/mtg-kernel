@@ -187,6 +187,10 @@ pub(crate) fn reads_counter_lki(card_def: u16) -> bool {
     {
         return true;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w03_v1::reads_counter_lki(card_def) {
+        return true;
+    }
     matches!(
         CARD_DEFS.get(card_def as usize).map(|def| def.name),
         Some(
@@ -461,6 +465,10 @@ pub(crate) use crate::creature_stats_lki_v1::record_creature_stats_lki;
 
 /// Whether a recorded restriction stops `id` from attacking or blocking.
 pub(crate) fn cant_attack_or_block(state: &GameState, id: ObjectId) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w03_v1::cant_attack_or_block(state, id) {
+        return true;
+    }
     state
         .attack_block_restrictions_v1
         .as_ref()

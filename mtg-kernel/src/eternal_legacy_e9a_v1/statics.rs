@@ -478,6 +478,8 @@ pub(crate) fn protection_mask(state: &GameState, host: ObjectId) -> u8 {
         | crate::eternal_premodern_p3a_v1::statics::protection_mask(state, host)
         | crate::eternal_premodern_p3c_v1::statics::protection_mask(state, host)
         | crate::eternal_pauper_pf2a_v1::protection_mask(state, host);
+    #[cfg(feature = "popular-202612-fixtures")]
+    let printed = printed | crate::popular_w03_v1::protection_mask(state, host);
     // Absolute Law's protection for all creatures (Premodern wave P3e).
     let law = crate::eternal_premodern_p3e_v1::protection_mask(state, host);
     printed

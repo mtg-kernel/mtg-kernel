@@ -2299,6 +2299,9 @@ pub enum PermanentFilter {
     NontokenArtifactV1,
     #[cfg(feature = "popular-202612-fixtures")]
     NontokenBlackCreatureV1,
+    /// Any permanent controlled by the payer, including the source.
+    #[cfg(feature = "popular-202612-fixtures")]
+    AnyV1,
 }
 
 /// One component of a composite cost. Composable (a real cost is `&'static

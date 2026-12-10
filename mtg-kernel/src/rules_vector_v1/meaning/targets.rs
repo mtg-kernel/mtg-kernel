@@ -714,6 +714,10 @@ fn standard_target_obj(filter: crate::standard_cards_v1::StandardTargetV1) -> Ob
         S::UpToTwoAnyTargets | S::OneOrTwoAnyTargetsV1 | S::OneToThreeDistinctAnyTargetsV1 => {
             ObjF::PlayerOrPermanent
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::ArtifactCreatureV1 => creature(),
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::OpponentNonbasicLandV1 => typed(CardType::Land),
         S::NonbasicLandV1 => typed(CardType::Land),
         S::InstantOrSorcerySpellV1 | S::SpellWithSingleTargetV1 => ObjF::Spell,
         S::OpponentSpellOrNonlandPermanentV1 => ObjF::NonlandPermanent,
@@ -851,6 +855,10 @@ pub(super) fn standard_target_origin(
         | S::TwoControlledArtifactsCreaturesOrLandsV1 => {
             (Some(ZoneF::Battlefield), Some(RelF::You))
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::ArtifactCreatureV1 => (Some(ZoneF::Battlefield), None),
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::OpponentNonbasicLandV1 => (Some(ZoneF::Battlefield), Some(RelF::Opponent)),
         S::OpponentNonlandPermanentManaValueAtMost(_)
         | S::OpponentNonlandPermanent
         | S::OpponentArtifactOrCreature
@@ -1145,6 +1153,16 @@ fn standard_target_spec(filter: crate::standard_cards_v1::StandardTargetV1, out:
             object(out, creature(), None, zone);
             object(out, typed(CardType::Planeswalker), None, zone);
             out.target(TargetAtom::MultipleTargets);
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::ArtifactCreatureV1 => {
+            object(out, creature(), relation, zone);
+            out.atoms.push(Atom::Opaque);
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::OpponentNonbasicLandV1 => {
+            object(out, typed(CardType::Land), relation, zone);
+            out.atoms.push(Atom::Opaque);
         }
         S::NonbasicLandV1 => {
             object(out, typed(CardType::Land), relation, zone);

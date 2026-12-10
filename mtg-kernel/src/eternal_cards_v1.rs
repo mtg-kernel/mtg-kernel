@@ -458,6 +458,12 @@ pub struct EternalStateV1 {
     #[cfg(feature = "popular-202612-fixtures")]
     #[serde(
         default,
+        skip_serializing_if = "crate::popular_w03_v1::StateV1::is_empty"
+    )]
+    pub popular_w03: crate::popular_w03_v1::StateV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
         skip_serializing_if = "crate::popular_w06_v1::StateV1::is_empty"
     )]
     pub popular_w06: crate::popular_w06_v1::StateV1,
@@ -582,6 +588,8 @@ pub enum EternalTriggerV1 {
     PopularW01V1(crate::popular_w01_v1::TriggerV1),
     #[cfg(feature = "popular-202612-fixtures")]
     PopularW05V1(crate::popular_w05_v1::TriggerV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW03V1(crate::popular_w03_v1::TriggerV1),
 }
 
 /// Effect leaves owned by this module, carried as
@@ -909,6 +917,8 @@ pub enum EternalOpV1 {
     PopularW10V1(crate::popular_w10_v1::OpV1),
     #[cfg(feature = "popular-202612-fixtures")]
     PopularW06V1(crate::popular_w06_v1::OpV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW03V1(crate::popular_w03_v1::OpV1),
 }
 
 /// Whether `condition` triggers on its source's own arrival in the zone it
@@ -1100,6 +1110,10 @@ pub(crate) fn pay_energy(state: &mut GameState, player: PlayerId, amount: u8) ->
 /// is announced like X and stored as the spell's X value; the spell's mana
 /// cost has no X, so its mana value is unchanged.
 pub fn replicate_cost(name: &str) -> Option<Cost> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(cost) = crate::popular_w03_v1::replicate_cost(name) {
+        return Some(cost);
+    }
     match name {
         "Lose Focus" | "Gigadrowse" => Some(Cost {
             pips: &[Pip::Colored(ManaColor::U)],
@@ -1353,6 +1367,13 @@ const ORCISH_BOWMASTERS_TRIGGERS: [TriggeredAbilityDef; 2] = [
 pub(crate) fn triggers_for(name: &str) -> &'static [TriggeredAbilityDef] {
     #[cfg(feature = "popular-202612-fixtures")]
     {
+        let triggers = crate::popular_w03_v1::triggers_for(name);
+        if !triggers.is_empty() {
+            return triggers;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
         let triggers = crate::popular_w05_v1::triggers_for(name);
         if !triggers.is_empty() {
             return triggers;
@@ -1400,6 +1421,10 @@ pub(crate) fn triggers_for(name: &str) -> &'static [TriggeredAbilityDef] {
 
 /// Target specs of this module's triggered abilities, per ability.
 pub(crate) fn trigger_target_spec(name: &str, effect: &EffectOp) -> Option<TargetSpec> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(spec) = crate::popular_w03_v1::trigger_target_spec(name, effect) {
+        return Some(spec);
+    }
     #[cfg(feature = "popular-202612-fixtures")]
     if let Some(spec) = crate::popular_w10_v1::trigger_target_spec(name, effect) {
         return Some(spec);
@@ -1884,6 +1909,8 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) ->
         EternalOpV1::Pf2bV1(op) => crate::eternal_pauper_pf2b_v1::execute(op, ctx, state),
         EternalOpV1::Pf2cV1(op) => crate::eternal_pauper_pf2c_v1::execute(op, ctx, state),
         EternalOpV1::P3iV1(op) => crate::eternal_premodern_p3i_v1::execute(op, ctx, state),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW03V1(op) => crate::popular_w03_v1::execute(op, ctx, state),
         #[cfg(feature = "popular-202612-fixtures")]
         EternalOpV1::PopularW06V1(op) => crate::popular_w06_v1::execute(op, ctx, state),
         #[cfg(feature = "popular-202612-fixtures")]
@@ -2834,6 +2861,8 @@ pub(crate) fn delayed_triggers(
     ));
     #[cfg(feature = "popular-202612-fixtures")]
     triggers.extend(crate::popular_w10_v1::delayed_triggers(state, events));
+    #[cfg(feature = "popular-202612-fixtures")]
+    triggers.extend(crate::popular_w03_v1::delayed_triggers(state, events));
     triggers
 }
 
@@ -2875,6 +2904,10 @@ fn legacy_delayed_triggers(
 
 /// Delayed triggers this module creates, owned by their source's card.
 pub(crate) fn delayed_effect_matches(name: &str, effect: &EffectOp) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w03_v1::delayed_effect_matches(name, effect) {
+        return true;
+    }
     #[cfg(feature = "popular-202612-fixtures")]
     if crate::popular_w10_v1::delayed_effect_matches(name, effect) {
         return true;
@@ -3204,6 +3237,10 @@ pub(crate) fn trigger_matches(
         #[cfg(feature = "popular-202612-fixtures")]
         EternalTriggerV1::PopularW05V1(condition) => {
             crate::popular_w05_v1::trigger_matches(condition, events, index, source, state)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalTriggerV1::PopularW03V1(condition) => {
+            crate::popular_w03_v1::trigger_matches(condition, events, index, source, state)
         }
         EternalTriggerV1::Pf2aV1(condition) => {
             crate::eternal_pauper_pf2a_v1::trigger_matches(condition, events, index, source, state)

@@ -508,6 +508,12 @@ pub enum StandardTargetV1 {
     SpellOrPermanentV1,
     #[cfg(feature = "popular-202612-fixtures")]
     PopularW06V1(crate::popular_w06_v1::TargetsV1),
+    /// Obsidian Charmaw's mandatory target.
+    #[cfg(feature = "popular-202612-fixtures")]
+    OpponentNonbasicLandV1,
+    /// Modular targets a permanent with both types.
+    #[cfg(feature = "popular-202612-fixtures")]
+    ArtifactCreatureV1,
 }
 
 impl StandardTargetV1 {
@@ -1663,6 +1669,15 @@ pub(crate) fn target_matches(
         | StandardTargetV1::OneOrTwoAnyTargetsV1
         | StandardTargetV1::OneToThreeDistinctAnyTargetsV1 => {
             has(CardType::Creature) || has(CardType::Planeswalker)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        StandardTargetV1::ArtifactCreatureV1 => has(CardType::Artifact) && has(CardType::Creature),
+        #[cfg(feature = "popular-202612-fixtures")]
+        StandardTargetV1::OpponentNonbasicLandV1 => {
+            live.controller != controller
+                && has(CardType::Land)
+                && !crate::engine::effective_supertypes(state, object)
+                    .contains(&crate::card_def::Supertype::Basic)
         }
         StandardTargetV1::NonbasicLandV1 => {
             has(CardType::Land)

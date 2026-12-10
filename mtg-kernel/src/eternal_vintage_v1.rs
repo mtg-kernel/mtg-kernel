@@ -2219,6 +2219,10 @@ pub(crate) fn trinisphere_increase(state: &GameState, pips: usize, generic: u32)
 /// Archon of Emeria and Arcane Laboratory (Premodern wave P3g): "Each
 /// player can't cast more than one spell each turn."
 pub(crate) fn cast_prohibited(state: &GameState, player: PlayerId) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w03_v1::cast_prohibited(state, player) {
+        return true;
+    }
     (state.players[player.index()].spells_cast_this_turn >= 1
         && [
             ARCHON_OF_EMERIA,

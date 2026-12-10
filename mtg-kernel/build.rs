@@ -104,6 +104,8 @@ mod build_popular_w01_v1;
 #[cfg(feature = "popular-202612-fixtures")]
 mod build_popular_w02_v1;
 #[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w03_v1;
+#[cfg(feature = "popular-202612-fixtures")]
 mod build_popular_w05_v1;
 #[cfg(feature = "popular-202612-fixtures")]
 mod build_popular_w06_v1;
@@ -3450,6 +3452,8 @@ enum PermanentFilterRecipe {
     Thopter,
     /// A controlled nontoken artifact (Thopter Foundry).
     NontokenArtifact,
+    #[cfg(feature = "popular-202612-fixtures")]
+    Any,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3502,6 +3506,10 @@ fn standard_program_function(name: &str) -> String {
 }
 
 fn special_for(name: &str) -> Special {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w03_v1::special_for(name) {
+        return value;
+    }
     #[cfg(feature = "popular-202612-fixtures")]
     if let Some(value) = build_popular_w09_v1::special_for(name) {
         return value;
@@ -4674,6 +4682,8 @@ fn keywords_for(card: &CardJson) -> String {
     keywords.extend(build_standard_v1::keywords_for(&card.name));
     keywords.extend(build_eternal_p2c_v1::keywords_for(&card.name));
     #[cfg(feature = "popular-202612-fixtures")]
+    keywords.extend(build_popular_w03_v1::keywords_for(&card.name));
+    #[cfg(feature = "popular-202612-fixtures")]
     keywords.extend(build_popular_w08_v1::keywords_for(&card.name));
     #[cfg(feature = "popular-202612-fixtures")]
     keywords.extend(build_popular_w01_v1::keywords_for(&card.name));
@@ -4885,6 +4895,10 @@ fn additional_mana_abilities_for(name: &str) -> String {
 }
 
 fn object_name_for(name: &str) -> &str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w03_v1::object_name_for(name) {
+        return value;
+    }
     match name {
         "Nameless Creature Copy Token" => "",
         "Ajani Cat Token" => "Cat Token",
@@ -4922,6 +4936,13 @@ fn object_name_for(name: &str) -> &str {
 fn transform_face_for(name: &str) -> &'static str {
     #[cfg(feature = "popular-202612-fixtures")]
     {
+        let value = build_popular_w03_v1::transform_face_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
         let value = build_popular_w05_v1::transform_face_for(name);
         if value != "None" {
             return value;
@@ -4947,6 +4968,10 @@ fn transform_face_for(name: &str) -> &'static str {
 /// simpler than parsing the generated struct-literal string back apart).
 fn transform_face_name_for(name: &str) -> Option<&'static str> {
     #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w03_v1::transform_face_name_for(name) {
+        return Some(value);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
     if let Some(value) = build_popular_w05_v1::transform_face_name_for(name) {
         return Some(value);
     }
@@ -4962,6 +4987,13 @@ fn transform_face_name_for(name: &str) -> Option<&'static str> {
 }
 
 fn saga_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w03_v1::saga_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     match name {
         "The Modern Age" => "Some(SagaDef { chapter_effects: &[saga_chapter_modern_age_loot, saga_chapter_modern_age_loot, saga_chapter_modern_age_transform] })",
         _ => match build_standard_v1::saga_for(name) {
@@ -5067,6 +5099,13 @@ fn kicker_cost_for(name: &str) -> String {
 }
 
 fn enters_with_plus_one_counters_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w03_v1::enters_with_plus_one_counters_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     match name {
         "Gnarlid Colony" => "Some(EntersWithPlusOneCountersDef { count: 2, if_kicked: true })",
         "Mossborn Hydra" => "Some(EntersWithPlusOneCountersDef { count: 1, if_kicked: false })",
@@ -5111,6 +5150,13 @@ fn game_outcome_protection_for(name: &str) -> &'static str {
 /// ("If you control a Swamp, you may pay 4 life rather than pay Snuff
 /// Out's mana cost.").
 fn alt_cost_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w03_v1::alt_cost_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     #[cfg(feature = "popular-202612-fixtures")]
     {
         let value = build_popular_w02_v1::alt_cost_for(name);
@@ -5339,6 +5385,7 @@ fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAbilityRecipe
     #[cfg(feature = "popular-202612-fixtures")]
     for lookup in [
         build_popular_w02_v1::activated_ability_recipes_for,
+        build_popular_w03_v1::activated_ability_recipes_for,
         build_popular_w05_v1::activated_ability_recipes_for,
         build_popular_w01_v1::activated_ability_recipes_for,
         build_popular_w09_v1::activated_ability_recipes_for,
@@ -6819,6 +6866,8 @@ fn permanent_filter_src(filter: PermanentFilterRecipe) -> &'static str {
         PermanentFilterRecipe::Servo => "PermanentFilter::WithSubtypeV1(Subtype::Servo)",
         PermanentFilterRecipe::Thopter => "PermanentFilter::WithSubtypeV1(Subtype::Thopter)",
         PermanentFilterRecipe::NontokenArtifact => "PermanentFilter::NontokenArtifactV1",
+        #[cfg(feature = "popular-202612-fixtures")]
+        PermanentFilterRecipe::Any => "PermanentFilter::AnyV1",
     }
 }
 
@@ -6841,6 +6890,8 @@ fn permanent_filter_token(filter: PermanentFilterRecipe) -> &'static str {
         PermanentFilterRecipe::Servo => "with_subtype:Servo",
         PermanentFilterRecipe::Thopter => "with_subtype:Thopter",
         PermanentFilterRecipe::NontokenArtifact => "nontoken_artifact",
+        #[cfg(feature = "popular-202612-fixtures")]
+        PermanentFilterRecipe::Any => "any",
     }
 }
 
@@ -7226,6 +7277,10 @@ fn signed_fn_token(value: i8) -> String {
 }
 
 fn activated_ability_face_for(name: &str, index: usize) -> Option<u8> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w03_v1::activated_ability_face_for(name, index) {
+        return Some(value);
+    }
     build_standard_v1::activated_ability_face_for(name, index)
         .or_else(|| build_eternal_v1::activated_ability_face_for(name, index))
 }
@@ -7725,6 +7780,7 @@ fn trigger_recipe_for(name: &str) -> &'static str {
     #[cfg(feature = "popular-202612-fixtures")]
     for lookup in [
         build_popular_w02_v1::trigger_recipe_for,
+        build_popular_w03_v1::trigger_recipe_for,
         build_popular_w08_v1::trigger_recipe_for,
         build_popular_w05_v1::trigger_recipe_for,
         build_popular_w01_v1::trigger_recipe_for,

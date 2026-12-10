@@ -14880,6 +14880,8 @@ pub(crate) fn permanent_matches_filter(
         PermanentFilter::NontokenBlackCreatureV1 => {
             crate::popular_w02_v1::flare_cost_candidate(state, id)
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        PermanentFilter::AnyV1 => true,
         PermanentFilter::NontokenArtifactV1 => {
             object_has_type(state, id, CardType::Artifact) && !state.objects.get(id).v4.is_token
         }
@@ -15867,6 +15869,8 @@ fn tappable_controlled_permanents(
 
 fn cost_kind_for_permanent_filter(filter: PermanentFilter) -> CostKind {
     match filter {
+        #[cfg(feature = "popular-202612-fixtures")]
+        PermanentFilter::AnyV1 => CostKind::SacrificePermanents,
         PermanentFilter::WithSubtypeV1(subtype)
             if crate::continuous_characteristics_v1::is_land_subtype(subtype.stable_id()) =>
         {
@@ -16090,6 +16094,10 @@ fn checked_graveyard_exile_candidates(
         .count();
     if owned_cards_in_graveyard != indexed.len() {
         return None;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w03_v1::titan_graveyard_cost(state, source) {
+        return crate::popular_w03_v1::titan_payment_candidates(state, indexed, already_chosen);
     }
     if already_chosen.iter().enumerate().any(|(index, id)| {
         *id == source || !indexed.contains(id) || already_chosen[..index].contains(id)
@@ -32726,6 +32734,8 @@ fn advance_step(state: &mut GameState) {
         state.players[0].restricted_mana_pool.0.clear();
         state.players[1].mana_pool = [0; 6];
         state.players[1].restricted_mana_pool.0.clear();
+        #[cfg(feature = "popular-202612-fixtures")]
+        crate::popular_w03_v1::after_pool_clear(state, Step::CombatDamage);
         crate::combat_damage_v1::start_normal_wave(state);
         reset_priority(state);
         return;
@@ -32852,6 +32862,8 @@ fn advance_step(state: &mut GameState) {
     state.players[0].restricted_mana_pool.0.clear();
     state.players[1].mana_pool = [0; 6];
     state.players[1].restricted_mana_pool.0.clear();
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w03_v1::after_pool_clear(state, next);
     run_step_entry_action(state, next);
     reset_priority(state);
 }
@@ -32947,6 +32959,8 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             } else {
                 None
             };
+            #[cfg(feature = "popular-202612-fixtures")]
+            let orb = orb.or_else(|| crate::popular_w03_v1::winter_moon(state));
             let mut held_lands = Vec::new();
             for id in permanents {
                 // Undiscovered Paradise returns instead (Premodern wave P2c).
@@ -32965,7 +32979,14 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                     && (!cfg!(feature = "eternal-fixtures")
                         || !crate::eternal_vintage_v1::prevents_untap_step(state, id))
                 {
-                    if orb.is_some() && crate::eternal_premodern_p3e_v1::holds_untap(state, id) {
+                    let held =
+                        orb.is_some() && crate::eternal_premodern_p3e_v1::holds_untap(state, id);
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    let held = held
+                        && orb.is_some_and(|source| {
+                            crate::popular_w03_v1::hold_for_moon(state, source, id)
+                        });
+                    if held {
                         held_lands.push(id);
                     } else {
                         attempt_untap(state, id);
@@ -34196,6 +34217,10 @@ pub fn object_mana_value(state: &GameState, id: ObjectId) -> u16 {
 /// supertypes; the front face Ojer Axonil is legendary. Ability removal does
 /// not remove a supertype, and face-down objects have no supertypes.
 pub fn effective_supertypes(state: &GameState, id: ObjectId) -> &'static [card_def::Supertype] {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w03_v1::avatar_is_legendary(state, id) {
+        return &[card_def::Supertype::Legendary];
+    }
     // The Ring's first ability: "Your Ring-bearer is legendary".
     #[cfg(feature = "eternal-fixtures")]
     if let Some(supertypes) = crate::eternal_pauper_e8b_v1::ring_bearer_supertypes(state, id) {
@@ -44319,6 +44344,8 @@ fn pay_spell_plan_wide_v59(
     {
         state.players[player.index()].life -= plan.life_paid;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w03_v1::after_payment(state, player);
     spent
 }
 
@@ -44398,6 +44425,8 @@ pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::Pay
             .0
             .remove(index);
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w03_v1::after_payment(state, player);
     // Eldrazi Temple's mana a colorless Eldrazi spell left over stays
     // restricted.
     #[cfg(feature = "eternal-fixtures")]

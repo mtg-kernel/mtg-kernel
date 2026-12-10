@@ -7084,6 +7084,8 @@ fn materialize_event_v1(
                 // pruning (Vintage Cube wave C9b).
                 #[cfg(feature = "eternal-fixtures")]
                 crate::eternal_cube_c9b_v1::note_departure(state, z.object, from, z.to_zone);
+                #[cfg(feature = "popular-202612-fixtures")]
+                crate::popular_w03_v1::note_move(state, z.object, from, z.to_zone);
                 #[cfg(feature = "eternal-fixtures")]
                 crate::eternal_cube_c6a_v1::note_zone_change(
                     state,
@@ -8695,6 +8697,8 @@ fn commit_batch_survivors_native(
     crate::linked_aura_operation_v1::begin_batch(state);
     #[cfg(feature = "popular-202612-fixtures")]
     let creature_roster = crate::copy_entry_v1::CreatureRosterV1::capture(state, &survivors);
+    #[cfg(feature = "popular-202612-fixtures")]
+    let ketramose = crate::popular_w03_v1::ExileBatch::capture(state, &survivors);
     #[cfg(feature = "eternal-fixtures")]
     let exile_batch = crate::eternal_cube_c6a_v1::ExileBatchV1::capture(state, &survivors);
     if cfg!(feature = "limited-fdn-fixtures") {
@@ -8813,6 +8817,8 @@ fn commit_batch_survivors_native(
     }
     #[cfg(feature = "eternal-fixtures")]
     exile_batch.finish(state);
+    #[cfg(feature = "popular-202612-fixtures")]
+    ketramose.finish(state);
     if state.engine.halted.is_none() {
         if let Err(error) = crate::progenitus_v1::finish_batch(state, progenitus_completions) {
             return finish_progenitus_error(state, error);
@@ -9054,6 +9060,8 @@ pub(crate) fn commit_sacrifice_death_group_v1(state: &mut GameState, chosen: &[O
         crate::graveyard_order_v1::halt(state);
         return;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    let ketramose = crate::popular_w03_v1::ExileBatch::capture(state, &planned_events);
     for (&id, captures) in chosen.iter().zip(captures) {
         if crate::step_bound_v1::work_exceeded_v1(state) {
             return;
@@ -9107,6 +9115,8 @@ pub(crate) fn commit_sacrifice_death_group_v1(state: &mut GameState, chosen: &[O
             }
         }
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    ketramose.finish(state);
     finish_graveyard_order_batch(state, graveyard_batch, None).defer_crossing_v1();
 }
 /// One simultaneous SBA death group. Preserve the existing direct-commit
@@ -9204,6 +9214,8 @@ pub(crate) fn commit_sba_death_batch_v1(
             .collect::<Vec<_>>()
             .into_iter()
     });
+    #[cfg(feature = "popular-202612-fixtures")]
+    let ketramose = crate::popular_w03_v1::ExileBatch::capture(state, &planned_events);
     if !crate::creature_death_capture_v1::enabled() {
         for id in dying {
             if crate::step_bound_v1::work_exceeded_v1(state) {
@@ -9253,6 +9265,8 @@ pub(crate) fn commit_sba_death_batch_v1(
                 }
             }
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        ketramose.finish(state);
         if crate::linked_aura_operation_v1::end_batch(state).is_err()
             || finish_graveyard_order_batch(state, graveyard_batch, None).is_err()
         {
@@ -9327,6 +9341,8 @@ pub(crate) fn commit_sba_death_batch_v1(
             }
         }
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    ketramose.finish(state);
     if crate::linked_aura_operation_v1::end_batch(state).is_err()
         || finish_graveyard_order_batch(state, graveyard_batch, None).is_err()
     {

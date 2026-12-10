@@ -1026,6 +1026,12 @@ fn selected_spell_mana_costs_with_escape(
                 player,
             ),
         );
+        #[cfg(feature = "popular-202612-fixtures")]
+        {
+            selected.own_generic_reduction = selected.own_generic_reduction.saturating_add(
+                crate::popular_w03_v1::spell_cost_reduction(state, definition, player),
+            );
+        }
         // Sailors' Bane costs {1} less per instant, sorcery and Adventure
         // card in its owner's graveyard and exile (wave S1b).
         selected.own_generic_reduction = selected.own_generic_reduction.saturating_add(
