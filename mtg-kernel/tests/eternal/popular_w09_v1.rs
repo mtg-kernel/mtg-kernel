@@ -5,7 +5,7 @@ use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
-use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Zone};
+use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -178,4 +178,113 @@ fn okiba_gang_shinobi_enters_tapped_attacking_and_the_damaged_player_discards_tw
         assert_eq!(state.players[1].hand, spare.into_iter().collect::<Vec<_>>());
         assert_eq!(state.players[0].hand, vec![attacker]);
     }
+}
+
+fn cast(state: &mut GameState, spell: ObjectId) {
+    assert!(priority(state).0.contains(&spell));
+    act(state, Action::CastSpell(spell));
+}
+
+fn choose_target(state: &mut GameState, target: Target) {
+    let Decision::ChooseTargets { legal_targets, .. } = next(state) else {
+        panic!("target decision")
+    };
+    assert!(legal_targets.contains(&target));
+    act(state, Action::ChooseTarget(target));
+}
+
+fn choose_option(state: &mut GameState, count: u16, option: u16) {
+    assert!(
+        matches!(settle(state), Some(Decision::ChooseEffectOption { player: P0, option_count, .. }) if option_count == count)
+    );
+    act(state, Action::ChooseEffectOption(option));
+}
+
+fn jolted(state: &mut GameState) {
+    let spell = put(state, P0, "Jolted Awake", Zone::Hand);
+    pool(state, P0, &[ManaColor::W], 0);
+    cast(state, spell);
+}
+
+#[test]
+fn jolted_awake_optional_target_is_only_an_artifact_or_creature_in_your_graveyard() {
+    let mut state = plains();
+    let artifact = put(&mut state, P0, "Tormod's Crypt", Zone::Graveyard);
+    let creature = put(&mut state, P0, "Ninja of the Deep Hours", Zone::Graveyard);
+    put(&mut state, P0, "Forest", Zone::Graveyard);
+    put(&mut state, P0, "Counterspell", Zone::Graveyard);
+    put(&mut state, P1, "Tormod's Crypt", Zone::Graveyard);
+    jolted(&mut state);
+    let Decision::ChooseTargets {
+        can_finish: true,
+        legal_targets,
+        ..
+    } = next(&mut state)
+    else {
+        panic!("optional target");
+    };
+    assert_eq!(legal_targets.len(), 2);
+    for id in [artifact, creature] {
+        assert!(legal_targets.contains(&Target::Object(id)));
+    }
+    act(&mut state, Action::FinishEffectSelection);
+    settled(&mut state);
+    assert_eq!(mtg_kernel::eternal_cards_v1::energy(&state, P0), 2);
+    jolted(&mut state);
+    choose_target(&mut state, Target::Object(creature));
+    choose_option(&mut state, 2, 0);
+    settled(&mut state);
+    assert_eq!(mtg_kernel::eternal_cards_v1::energy(&state, P0), 0);
+    assert_eq!(zone(&state, creature), Zone::Battlefield);
+    assert!(!state.objects.get(creature).tapped);
+}
+
+#[test]
+fn jolted_awake_can_decline_even_zero_and_cannot_pay_more_than_available() {
+    for (name, answer, expected) in [
+        ("Tormod's Crypt", Some(1), Zone::Graveyard),
+        ("Tormod's Crypt", Some(0), Zone::Battlefield),
+        ("Ninja of the Deep Hours", None, Zone::Graveyard),
+    ] {
+        let mut state = plains();
+        let card = put(&mut state, P0, name, Zone::Graveyard);
+        jolted(&mut state);
+        choose_target(&mut state, Target::Object(card));
+        if let Some(answer) = answer {
+            choose_option(&mut state, 2, answer);
+        }
+        settled(&mut state);
+        assert_eq!(zone(&state, card), expected);
+        assert_eq!(mtg_kernel::eternal_cards_v1::energy(&state, P0), 2);
+    }
+}
+
+#[test]
+fn jolted_awake_losing_the_target_stops_the_energy_gain() {
+    let mut state = plains();
+    let crypt = put(&mut state, P0, "Tormod's Crypt", Zone::Battlefield);
+    let card = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
+    jolted(&mut state);
+    choose_target(&mut state, Target::Object(card));
+    act(&mut state, Action::ActivateAbility(crypt, 0));
+    choose_target(&mut state, Target::Player(P0));
+    settled(&mut state);
+    assert_eq!(zone(&state, card), Zone::Exile);
+    assert_eq!(mtg_kernel::eternal_cards_v1::energy(&state, P0), 0);
+}
+
+#[test]
+fn jolted_awake_cycles_for_two_without_gaining_energy() {
+    let mut state = plains();
+    let spell = put(&mut state, P0, "Jolted Awake", Zone::Hand);
+    pool(&mut state, P0, &[], 1);
+    assert!(!activatable(&mut state, spell, 0));
+    pool(&mut state, P0, &[], 1);
+    act(&mut state, Action::ActivateAbility(spell, 0));
+    next(&mut state);
+    assert_eq!(zone(&state, spell), Zone::Graveyard);
+    settled(&mut state);
+    assert_eq!(state.players[0].hand.len(), 1);
+    assert_eq!(state.players[0].library.len(), 19);
+    assert_eq!(mtg_kernel::eternal_cards_v1::energy(&state, P0), 0);
 }

@@ -18,6 +18,24 @@
    "sideboard_only": false,
    "complexity": "moderate",
    "mechanics": ["ninjutsu", "combat_damage_trigger", "discard"]
+  },
+  {
+   "name": "Jolted Awake",
+   "engine_capability": "full",
+   "mana_cost": "{W}",
+   "mana_value": 1,
+   "colors": ["W"],
+   "types": ["Sorcery"],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": ["popular-g07"],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": ["energy", "reanimate", "cycling"]
   }
  ]
 }
