@@ -32,6 +32,12 @@ pub(super) fn land_fields(name: &str, executable: bool) -> StandardLandFields {
         "Great Hall of the Biblioplex" => {
             fields.animation = "Some(AnimationDef { until_end_of_turn: false, power: 2, toughness: 4, artifact: false, colors: &[], subtypes: &[Subtype::Wizard], keywords: Keywords::NONE })".into();
         }
+        "Castle Locthwain" => {
+            fields.enters_tapped_unless_controller = either_subtype("Swamp", "Swamp")
+        }
+        "Mutavault" => {
+            fields.animation = "Some(AnimationDef { until_end_of_turn: true, power: 2, toughness: 2, artifact: false, colors: &[], subtypes: crate::popular_w05_v1::MUTAVAULT_TYPES, keywords: Keywords::NONE })".into();
+        }
         _ => {}
     }
     fields
@@ -72,6 +78,14 @@ const fn ability(
     }
 }
 
+const CASTLE: [ActivatedAbilityRecipe; 1] = [ability(
+    &[ManaCost("{1}{B}{B}"), Tap],
+    AbilityEffectRecipe::StandardProgram("crate::popular_w05_v1::castle_locthwain"),
+)];
+const MUTAVAULT: [ActivatedAbilityRecipe; 1] = [ability(
+    &[ManaCost("{1}")],
+    AbilityEffectRecipe::AnimateSource,
+)];
 const GREAT_HALL: [ActivatedAbilityRecipe; 1] = [ability(
     &[ManaCost("{5}")],
     AbilityEffectRecipe::StandardProgram("crate::popular_w05_v1::great_hall"),
@@ -90,6 +104,8 @@ pub(super) fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAb
         "Cori Mountain Monastery" => &CORI,
         "Mistrise Village" => &MISTRISE,
         "Great Hall of the Biblioplex" => &GREAT_HALL,
+        "Castle Locthwain" => &CASTLE,
+        "Mutavault" => &MUTAVAULT,
         _ => &[],
     }
 }

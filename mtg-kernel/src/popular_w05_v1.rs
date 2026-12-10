@@ -1,6 +1,6 @@
 //! Activated and triggered programs of the December challenge lands.
-use crate::card_def::{CardType, ManaSpendRestrictionDef, TargetSpec};
-use crate::effect::{EffectOp, ExecCtx, ImpulseDuration};
+use crate::card_def::{CardType, ManaSpendRestrictionDef, Subtype, TargetSpec};
+use crate::effect::{EffectOp, ExecCtx, ImpulseDuration, PlayerRef};
 use crate::eternal_cards_v1::{EternalOpV1, EternalTriggerV1};
 use crate::event::CommittedEvent;
 use crate::ids::{ObjectId, PlayerId};
@@ -28,6 +28,7 @@ impl StateV1 {
 pub enum OpV1 {
     NextSpellUncounterable,
     AnimateIfNotCreature,
+    LoseHandSize,
 }
 
 fn op(value: OpV1) -> EffectOp {
@@ -47,6 +48,15 @@ pub fn mistrise() -> EffectOp {
 
 pub(crate) fn execute(op: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
     match op {
+        OpV1::LoseHandSize => {
+            let count = state.players[ctx.controller.index()].hand.len();
+            if count > 0 {
+                crate::event::propose_and_commit(
+                    state,
+                    crate::event::ProposedEvent::life_loss(ctx.controller, count as i32),
+                );
+            }
+        }
         OpV1::AnimateIfNotCreature => {
             // The regular animation executor checks the source incarnation.
             if !crate::engine::object_has_type(state, ctx.source, CardType::Creature) {
@@ -211,4 +221,54 @@ pub(crate) fn trigger_target_spec(name: &str, effect: &EffectOp) -> Option<Targe
             crate::trigger::source_bound_trigger_program_matches(&(trigger.effect)(), effect)
         })
         .then_some(TargetSpec::None)
+}
+
+/// The separate tail reads the actual hand after draw replacements and choices.
+pub fn castle_locthwain() -> EffectOp {
+    EffectOp::Sequence(vec![
+        EffectOp::DrawCards {
+            player: PlayerRef::Controller,
+            count: 1,
+        },
+        op(OpV1::LoseHandSize),
+    ])
+}
+
+/// The historical changeling list omits three native creature types. Keep
+/// that list unchanged while granting Mutavault the full set.
+pub(crate) const MUTAVAULT_TYPES: &[Subtype] = &{
+    let legacy = Subtype::CREATURE_TYPES;
+    let mut all = [Subtype::Bear; Subtype::CREATURE_TYPES.len() + 3];
+    let mut i = 0;
+    while i < legacy.len() {
+        all[i] = legacy[i];
+        i += 1;
+    }
+    all[i] = Subtype::Bear;
+    all[i + 1] = Subtype::Juggernaut;
+    all[i + 2] = Subtype::Minotaur;
+    all
+};
+
+/// Type choices include names absent from the native subtype vocabulary.
+/// Grant those only for the active universal animation, never merely from
+/// the presence of a large finite set or a superseded animation record.
+pub(crate) fn animated_type_match(
+    state: &GameState,
+    object: ObjectId,
+    represented: bool,
+) -> Option<bool> {
+    let live = state.objects.get(object);
+    let def = &crate::card_def::CARD_DEFS[live.card_def as usize];
+    let timestamp = live.v4.animation_timestamp?;
+    if !matches!(def.name, "Mutavault" | GREAT_HALL | "Restless Anchorage") {
+        return None;
+    }
+    let universal = crate::continuous_characteristics_v1::animation(state, object).is_some_and(
+        |(animation, active)| active == timestamp && animation.subtypes == MUTAVAULT_TYPES,
+    );
+    Some(
+        crate::engine::object_has_type(state, object, CardType::Creature)
+            && (represented || universal),
+    )
 }

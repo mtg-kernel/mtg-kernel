@@ -361,3 +361,69 @@ fn great_hall_gains_one_wizard_trigger_and_stays_animated() {
     assert!(engine::object_has_type(&state, land, CardType::Creature));
     assert_eq!(engine::effective_power(&state, land), 2);
 }
+
+#[test]
+fn castle_locthwain_counts_the_drawn_card_and_requires_a_swamp() {
+    let name = "Castle Locthwain";
+    check_entry(name, &["Swamp", "Underground Mortuary"], "Island", B);
+    for before in [0, 3] {
+        let mut state = ready();
+        let land = put(&mut state, P0, name, Zone::Battlefield);
+        for _ in 0..before {
+            put(&mut state, P0, "Plains", Zone::Hand);
+        }
+        let top = state.players[0].library[0];
+        pay(&mut state, P0, &[C, B, B]);
+        activate(&mut state, land);
+        assert!(state.objects.get(land).tapped);
+        resolve(&mut state);
+        assert!(state.players[0].hand.contains(&top));
+        assert_eq!(state.players[0].hand.len(), before + 1);
+        assert_eq!(state.players[0].life, 20 - (before as i32 + 1));
+        assert_eq!(state.players[1].life, 20);
+    }
+}
+
+#[test]
+fn mutavault_is_a_colorless_land_creature_of_every_type_for_the_turn() {
+    use mtg_kernel::creature_types_v60::{matches_effective_creature, CreatureTypeV60};
+    let mut state = ready();
+    let land = put(&mut state, P0, "Mutavault", Zone::Battlefield);
+    check_mana(&state, land, &[C]);
+    assert!(!engine::object_has_type(&state, land, CardType::Creature));
+    pay(&mut state, P0, &[C]);
+    activate(&mut state, land);
+    resolve(&mut state);
+    assert!(engine::object_has_type(&state, land, CardType::Land));
+    assert!(engine::object_has_type(&state, land, CardType::Creature));
+    assert!(!engine::object_has_type(&state, land, CardType::Artifact));
+    assert_eq!(engine::object_color_mask(&state, land), 0);
+    assert_eq!(engine::effective_power(&state, land), 2);
+    assert_eq!(engine::effective_toughness(&state, land), 2);
+    for subtype in [
+        Subtype::Goblin,
+        Subtype::Wizard,
+        Subtype::Bear,
+        Subtype::Minotaur,
+        Subtype::Juggernaut,
+    ] {
+        assert!(engine::has_effective_subtype(&state, land, subtype));
+    }
+    assert!(!engine::has_effective_subtype(&state, land, Subtype::Swamp));
+    assert_eq!(
+        matches_effective_creature(&state, land, CreatureTypeV60::TimeLord),
+        Ok(true)
+    );
+    check_mana(&state, land, &[C]);
+    advance_to(&mut state, P1, Step::Main1);
+    assert!(!engine::object_has_type(&state, land, CardType::Creature));
+    assert!(!engine::has_effective_subtype(
+        &state,
+        land,
+        Subtype::Goblin
+    ));
+    assert_eq!(
+        matches_effective_creature(&state, land, CreatureTypeV60::TimeLord),
+        Ok(false)
+    );
+}
