@@ -2969,7 +2969,7 @@ fn general_choice_source(choice: &GeneralChoiceV36) -> Option<crate::ids::Object
         GeneralChoiceV36::HallowV1 { choice } => Some(hallow_decision_source(choice)),
         GeneralChoiceV36::CopyEntryOptionV1 { choice, .. } => Some(choice.physical.source),
         #[cfg(feature = "popular-202612-fixtures")]
-        GeneralChoiceV36::ExileOrderV1 { choice, .. } => Some(choice.victim.source),
+        GeneralChoiceV36::ExileOrderV1 { choice, .. } => Some(choice.source),
     }
 }
 
@@ -4736,7 +4736,9 @@ fn prepare_copy_requirement(
 /// Public replacements have no hidden targets. Keep the outcome descriptions
 /// adjacent to the driver's option indices, including the trigger source.
 #[cfg(feature = "popular-202612-fixtures")]
-pub fn pending_exile_order(state: &GameState) -> Option<&crate::event::popular_exile_v1::ChoiceV1> {
+pub(crate) fn pending_exile_order(
+    state: &GameState,
+) -> Option<&crate::event::popular_exile_v1::ChoiceV1> {
     let owner = &state.engine.linked_aura_operation_v1;
     let choice = owner
         .pending_meddling_mage_v1
@@ -5575,8 +5577,8 @@ fn equipment_decision_v48(choice: &GeneralChoiceV36) -> Result<Decision, String>
     match choice {
         #[cfg(feature = "popular-202612-fixtures")]
         GeneralChoiceV36::ExileOrderV1 { choice, .. } => Ok(Decision::ChooseEffectOption {
-            player: choice.victim.controller,
-            source: choice.victim.source,
+            player: choice.chooser(),
+            source: choice.source,
             option_count: u16::try_from(choice.outcomes.len())
                 .map_err(|_| "too many exile replacements")?,
         }),

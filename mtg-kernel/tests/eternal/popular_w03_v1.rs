@@ -302,6 +302,69 @@ fn sanctifier_protects_sweeps_both_graveyards_and_replaces_later_moves() {
     assert_eq!(zone(&state, later), Zone::Graveyard);
 }
 
+#[test]
+fn sanctifier_and_voidwalker_never_publish_a_hidden_library_card() {
+    use mtg_kernel::event::popular_exile_v1::{public_menu, PublicOutcomeV1};
+    use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
+    use mtg_kernel::rl::{self, ActionSemanticV1};
+    let fixture = |name: &str, public: bool| {
+        let mut s = plains();
+        if public {
+            rl::enable_public_shroud_v1(&mut s);
+        }
+        put(&mut s, P0, "Sanctifier en-Vec", Zone::Battlefield);
+        let walker = put(&mut s, P0, "Dauthi Voidwalker", Zone::Battlefield);
+        let card = put(&mut s, P1, name, Zone::Library);
+        // CR 616.1 uses the owner outside the battlefield and stack, even
+        // if the physical record still carries a different controller.
+        s.objects.get_mut(card).controller = P0;
+        event::propose_and_commit(&mut s, ProposedEvent::zone_change(card, Zone::Graveyard));
+        (s, walker, card)
+    };
+    let (legacy, _, _) = fixture("Lightning Bolt", false);
+    assert!(rl::observe_policy_v5(&legacy, &PolicySurfaceV5::new(), P1, 0, 0, 0, 1).is_err());
+
+    let mut previous = None;
+    for (name, option) in [("Lightning Bolt", 0u16), ("Fatal Push", 1)] {
+        let (mut s, walker, card) = fixture(name, true);
+        let mut surface = PolicySurfaceV5::new_with_engine_priority_v1();
+        let decision = surface.next_decision(&mut s).unwrap();
+        assert_eq!(decision.actor(&s), Some(P1));
+        let visible = rl::observe_policy_v5(&s, &surface, P1, 0, 0, 0, 1).unwrap();
+        let menu = visible.projection.exile_order.as_ref().unwrap();
+        assert_eq!((menu.player, menu.source), (P1, walker));
+        assert_eq!(
+            menu.outcomes,
+            [
+                PublicOutcomeV1::Exile,
+                PublicOutcomeV1::ExileWithVoidCounter
+            ]
+        );
+        assert!(public_menu(&s, P0).is_none());
+        let actions = rl::policy_legal_action_candidates_v5(&decision, &surface, &s).unwrap();
+        assert_eq!(actions.len(), 2);
+        let rows = actions.iter().map(|a| a.record.clone()).collect::<Vec<_>>();
+        for row in &rows {
+            assert!(
+                matches!(&row.semantic, ActionSemanticV1::ChooseEffectOption { source, .. }
+                if source.arena_id == walker.0 && source.card_db_id == id("Dauthi Voidwalker"))
+            );
+        }
+        let projected = (visible, rows);
+        if let Some(expected) = previous.replace(projected.clone()) {
+            assert_eq!(expected, projected);
+        }
+        surface
+            .apply(&mut s, actions[usize::from(option)].policy_action.clone())
+            .unwrap();
+        assert_eq!(zone(&s, card), Zone::Exile);
+        assert_eq!(
+            mtg_kernel::eternal_e9b_v1::has_void_counter(&s, card),
+            option == 1
+        );
+    }
+}
+
 fn pass_until(state: &mut GameState, stop: impl Fn(&GameState) -> bool) {
     for _ in 0..3000 {
         let decision = next(state);

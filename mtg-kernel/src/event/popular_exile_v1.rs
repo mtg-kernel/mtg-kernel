@@ -7,6 +7,7 @@
 use super::{GraveyardReplacementV1, ProposedEvent, ReplacementEffectKind};
 use crate::card_def::{CardType, CARD_DEFS};
 use crate::eternal_legacy_e9a_v1::{active_named, battlefield};
+use crate::ids::{ObjectId, PlayerId};
 use crate::state::{AbilitySourceContractV4, GameState, Zone};
 use serde::{Deserialize, Serialize};
 
@@ -19,8 +20,61 @@ pub enum OutcomeV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChoiceV1 {
-    pub victim: AbilitySourceContractV4,
-    pub outcomes: Vec<OutcomeV1>,
+    victim: AbilitySourceContractV4,
+    pub(crate) source: ObjectId,
+    pub(crate) outcomes: Vec<OutcomeV1>,
+}
+
+fn affected_player(zone: Zone, controller: PlayerId, owner: PlayerId) -> PlayerId {
+    match zone {
+        Zone::Battlefield | Zone::Stack => controller,
+        _ => owner,
+    }
+}
+
+impl ChoiceV1 {
+    pub(crate) fn chooser(&self) -> PlayerId {
+        affected_player(self.victim.zone, self.victim.controller, self.victim.owner)
+    }
+}
+
+/// The i-th outcome is the meaning of ChooseEffectOption(i). Never publish
+/// a hidden victim's printing, arena id, zone generation or earlier answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicMenuV1 {
+    pub player: PlayerId,
+    pub source: ObjectId,
+    pub outcomes: Vec<PublicOutcomeV1>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum PublicOutcomeV1 {
+    Exile,
+    ExileWithVoidCounter,
+    ExileWithWolfTrigger { source: ObjectId },
+}
+
+pub fn public_menu(state: &GameState, viewer: PlayerId) -> Option<PublicMenuV1> {
+    let choice = crate::linked_aura_operation_v1::pending_exile_order(state)?;
+    if choice.chooser() != viewer {
+        return None;
+    }
+    Some(PublicMenuV1 {
+        player: viewer,
+        source: choice.source,
+        outcomes: choice
+            .outcomes
+            .iter()
+            .map(|outcome| match outcome {
+                OutcomeV1::Exile => PublicOutcomeV1::Exile,
+                OutcomeV1::Void => PublicOutcomeV1::ExileWithVoidCounter,
+                OutcomeV1::Hunt(head) => PublicOutcomeV1::ExileWithWolfTrigger {
+                    source: head.source,
+                },
+            })
+            .collect(),
+    })
 }
 
 /// Keep the ordinary driver for games without a possible December interaction.
@@ -49,18 +103,25 @@ pub(super) fn menu(state: &GameState, event: &ProposedEvent) -> Option<ChoiceV1>
         return None;
     }
     let live = state.objects.try_get(change.object)?;
-    if live.zone != Zone::Battlefield || live.spell_copy_origin.is_some() {
+    if live.spell_copy_origin.is_some() {
         return None;
     }
-    let heads = state.players[live.controller.opponent().index()]
-        .battlefield
-        .iter()
-        .copied()
-        .filter(|&id| active_named(state, id, crate::popular_w07_v1::HEAD))
-        .filter(|_| crate::engine::object_has_type(state, change.object, CardType::Creature))
-        .map(|id| OutcomeV1::Hunt(AbilitySourceContractV4::capture(state, id)))
-        .collect::<Vec<_>>();
-    let voided = crate::eternal_e9b_v1::voids(state, change);
+    let void_source = crate::eternal_e9b_v1::void_source(state, change);
+    // Only a battlefield creature can die. Sanctifier and Voidwalker
+    // also compete for spells and for cards in zones without controllers.
+    let heads = if live.zone == Zone::Battlefield {
+        state.players[live.controller.opponent().index()]
+            .battlefield
+            .iter()
+            .copied()
+            .filter(|&id| active_named(state, id, crate::popular_w07_v1::HEAD))
+            .filter(|_| crate::engine::object_has_type(state, change.object, CardType::Creature))
+            .map(|id| OutcomeV1::Hunt(AbilitySourceContractV4::capture(state, id)))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let voided = void_source.is_some();
     if heads.is_empty()
         && !(voided
             && (crate::popular_w08_v1::vren_replaces_death(state, change.object)
@@ -75,11 +136,12 @@ pub(super) fn menu(state: &GameState, event: &ProposedEvent) -> Option<ChoiceV1>
     crate::eternal_pauper_e6b_v1::adjust_zone_change(state, &mut other);
     crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, &mut other);
     let plain = other.to_zone == Zone::Exile
-        || live
-            .v4
-            .creature_upgrade
-            .as_ref()
-            .is_some_and(|u| u.finality > 0)
+        || (live.zone == Zone::Battlefield
+            && live
+                .v4
+                .creature_upgrade
+                .as_ref()
+                .is_some_and(|u| u.finality > 0))
         || state.engine.active_replacements.iter().any(|r| {
             matches!(
                 r.kind,
@@ -94,8 +156,16 @@ pub(super) fn menu(state: &GameState, event: &ProposedEvent) -> Option<ChoiceV1>
         outcomes.push(OutcomeV1::Void);
     }
     outcomes.extend(heads);
-    (outcomes.len() > 1).then(|| ChoiceV1 {
+    if outcomes.len() < 2 {
+        return None;
+    }
+    let source = match live.zone {
+        Zone::Battlefield | Zone::Stack => change.object,
+        _ => void_source?,
+    };
+    Some(ChoiceV1 {
         victim: AbilitySourceContractV4::capture(state, change.object),
+        source,
         outcomes,
     })
 }
@@ -116,7 +186,7 @@ pub(super) fn select(
                 || state
                     .objects
                     .try_get(change.object)
-                    .is_none_or(|o| o.controller != player)
+                    .is_none_or(|o| affected_player(o.zone, o.controller, o.owner) != player)
             {
                 continue;
             }

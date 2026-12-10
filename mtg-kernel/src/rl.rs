@@ -1096,6 +1096,11 @@ pub struct PublicObservationProjectionV5 {
     pub meddling_mage_names: Option<Vec<PublicMeddlingMageNameV1>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_entry: Option<crate::copy_entry_v1::PublicMenuV1>,
+    /// In the December catalog, only the player choosing an exile
+    /// replacement receives the public outcome labels in action order.
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exile_order: Option<crate::event::popular_exile_v1::PublicMenuV1>,
     /// Live Layer-3 color-word replacements on battlefield permanents and stack
     /// spells under the public shroud contract (Limited schema 5): seat 0's
     /// battlefield then seat 1's in public battlefield order, then the stack
@@ -2863,6 +2868,8 @@ pub fn observe_premodern_ordered_registered_v1(
                 .then(|| public_shroud_v1(state))
                 .transpose()?,
             copy_entry: pending_copy_entry_v1(state, viewer),
+            #[cfg(feature = "popular-202612-fixtures")]
+            exile_order: None,
             meddling_mage_names: text_mode
                 .accepts_public_shroud()
                 .then(|| public_meddling_mage_names_v1(state))
@@ -3226,6 +3233,19 @@ fn build_observation_common_v2_fishing_v39_conqueror_v49_fake_v50(
         crate::copy_entry_v1::flat_requires_successor(state)
     } else {
         crate::eternal_sideboard_s1b_v1::meddling_mage_entry::requires_successor(state)
+    };
+    // The opt-in exile decision shares the operation checkpoint but does
+    // not expose a name or copy menu. Only the public schema projects it.
+    #[cfg(feature = "popular-202612-fixtures")]
+    let mage_refused = if crate::linked_aura_operation_v1::pending_exile_order(state).is_some() {
+        if text_mode != ObservationTextModeV2::PublicShroudV5Artifact {
+            return Err(RlContractError(
+                "exile order requires the December public session".into(),
+            ));
+        }
+        false
+    } else {
+        mage_refused
     };
     if mage_refused {
         return Err(RlContractError(
@@ -3895,6 +3915,8 @@ fn build_policy_observation_v5(request: PolicyObservationBuildV5<'_>) -> Result<
                 .then(|| public_shroud_v1(state))
                 .transpose()?,
             copy_entry: pending_copy_entry_v1(state, acting_player),
+            #[cfg(feature = "popular-202612-fixtures")]
+            exile_order: crate::event::popular_exile_v1::public_menu(state, acting_player),
             meddling_mage_names: text_mode
                 .accepts_public_shroud()
                 .then(|| public_meddling_mage_names_v1(state))
@@ -6772,6 +6794,8 @@ fn build_policy_observation_storage_common_fishing_v39_conqueror_v49_fake_v50(
             public_shroud,
             meddling_mage_names: None,
             copy_entry: None,
+            #[cfg(feature = "popular-202612-fixtures")]
+            exile_order: None,
             text_color_changes: None,
             turn_schedule,
             ward_payments: None,

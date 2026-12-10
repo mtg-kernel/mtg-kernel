@@ -750,11 +750,8 @@ fn exile_answer(state: &mut GameState, player: PlayerId, victim: ObjectId, index
     } if chooser == player && source == victim),
         "{decision:?}"
     );
-    let menu = mtg_kernel::linked_aura_operation_v1::pending_exile_order(state).unwrap();
-    assert_eq!(
-        (menu.victim.controller, menu.victim.source),
-        (player, victim)
-    );
+    let menu = mtg_kernel::event::popular_exile_v1::public_menu(state, player).unwrap();
+    assert_eq!((menu.player, menu.source), (player, victim));
     assert_eq!(zone(state, victim), Zone::Battlefield);
     assert!(engine::step(&mut state.clone(), Action::ChooseEffectOption(2)).is_err());
     act(state, Action::ChooseEffectOption(index));
@@ -786,11 +783,11 @@ fn head_of_the_hunt_and_vren_choose_per_creature_before_the_batch_moves() {
     );
     let mut replay = s.clone();
     for game in [&mut s, &mut replay] {
-        let choice = mtg_kernel::linked_aura_operation_v1::pending_exile_order(game).unwrap();
+        let choice = mtg_kernel::event::popular_exile_v1::public_menu(game, P1).unwrap();
         assert!(matches!(choice.outcomes.as_slice(), [
-            mtg_kernel::event::popular_exile_v1::OutcomeV1::Exile,
-            mtg_kernel::event::popular_exile_v1::OutcomeV1::Hunt(source),
-        ] if source.source == head));
+            mtg_kernel::event::popular_exile_v1::PublicOutcomeV1::Exile,
+            mtg_kernel::event::popular_exile_v1::PublicOutcomeV1::ExileWithWolfTrigger { source },
+        ] if *source == head));
         exile_answer(game, P1, stolen, 1);
         assert_eq!(zone(game, stolen), Zone::Battlefield);
         assert_eq!(count_permanents(game, P0, "Wolf Token"), 0);

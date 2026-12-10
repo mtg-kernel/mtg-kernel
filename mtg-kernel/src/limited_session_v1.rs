@@ -1903,6 +1903,135 @@ mod tests {
         (state, monolith)
     }
 
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn popular_exile_order_public_session_bolt_answers_and_snapshot_replay() {
+        use crate::event::popular_exile_v1::PublicOutcomeV1;
+        use crate::ids::PlayerId::{P0, P1};
+        use crate::mana::ManaColor;
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::rl::{ActionSemanticV1, PlayerSeatV1, TargetRefV1};
+        use crate::state::Zone;
+
+        fn submit(
+            server: &mut LimitedJsonlServerV1,
+            matches: impl Fn(&ActionSemanticV1) -> bool,
+        ) -> Box<RlSessionDecisionV1> {
+            let RlSessionResponseV1::Decision(before) =
+                server.active.as_ref().unwrap().current_response()
+            else {
+                panic!("missing public decision")
+            };
+            let action = before
+                .legal_actions
+                .iter()
+                .find(|a| matches(&a.semantic))
+                .unwrap_or_else(|| panic!("unexpected actions {:?}", before.legal_actions));
+            let request = LimitedRequestV1::Step {
+                schema_version: LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+                request_id: format!("exile-{}", before.step),
+                episode_id: before.episode_id,
+                expected_step: before.step,
+                selected_index: action.selected_index,
+                selected_action_id: action.stable_id.clone(),
+            };
+            let reply: LimitedReplyV1 = serde_json::from_str(
+                &server.handle_line(&serde_json::to_string(&request).unwrap()),
+            )
+            .unwrap();
+            match reply.body {
+                LimitedReplyBodyV1::Decision { decision } => decision,
+                other => panic!("expected public decision, got {other:?}"),
+            }
+        }
+        let mut server = LimitedJsonlServerV1::new_with_public_shroud_v1();
+        let reset = serde_json::json!({
+            "request_type": "reset",
+            "schema_version": LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+            "request_id": "reset",
+            "episode_id": 1178,
+            "env_seed": 603,
+            "max_physical_decisions": 4096,
+            "max_policy_steps": 4096,
+            "decks": [
+                {"cards": [{"name": "Forest", "count": 40}]},
+                {"cards": [{"name": "Forest", "count": 40}]}
+            ]
+        });
+        let reply: LimitedReplyV1 =
+            serde_json::from_str(&server.handle_line(&reset.to_string())).unwrap();
+        assert!(matches!(reply.body, LimitedReplyBodyV1::Decision { .. }));
+        let mut state = ready_state_for(P1);
+        crate::rl::enable_public_shroud_v1(&mut state);
+        put(&mut state, P0, "Sanctifier en-Vec", Zone::Battlefield);
+        put(&mut state, P0, "Dauthi Voidwalker", Zone::Battlefield);
+        let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
+        state.players[1].mana_pool[ManaColor::R.pool_index()] = 1;
+        server
+            .active
+            .as_mut()
+            .unwrap()
+            .install_fixture_state_preserving_limits_for_test(
+                state,
+                PriorityModeV1::EngineWindowsV1,
+            );
+        submit(
+            &mut server,
+            |a| matches!(a, ActionSemanticV1::CastSpell { source, .. } if source.arena_id == bolt.0),
+        );
+        submit(&mut server, |a| {
+            matches!(
+                a,
+                ActionSemanticV1::ChooseTarget {
+                    target: TargetRefV1::Player {
+                        player: PlayerSeatV1::P0
+                    },
+                    ..
+                }
+            )
+        });
+        submit(&mut server, |a| matches!(a, ActionSemanticV1::Pass { .. }));
+        let at_menu = submit(&mut server, |a| matches!(a, ActionSemanticV1::Pass { .. }));
+        assert_eq!(at_menu.acting_player, PlayerSeatV1::P1);
+        let menu = at_menu.observation.projection.exile_order.as_ref().unwrap();
+        assert_eq!((menu.player, menu.source), (P1, bolt));
+        assert_eq!(
+            menu.outcomes,
+            [
+                PublicOutcomeV1::Exile,
+                PublicOutcomeV1::ExileWithVoidCounter
+            ]
+        );
+        assert!(at_menu.observation.projection.copy_entry.is_none());
+        assert_eq!(at_menu.legal_actions.len(), 2);
+        let checkpoint = server.active.as_ref().unwrap().snapshot_v5();
+        for index in [0u16, 1] {
+            let mut prior = None;
+            for _ in 0..2 {
+                server.active.as_mut().unwrap().restore_v5(&checkpoint);
+                server.last_exchange = None;
+                let decision = submit(&mut server, |a| {
+                    matches!(a, ActionSemanticV1::ChooseEffectOption {
+                    source, option_index, option_count: 2, ..
+                } if *option_index == index && source.arena_id == bolt.0)
+                });
+                let session = server.active.as_ref().unwrap();
+                let state = session.game_state();
+                assert_eq!(state.players[0].life, 17);
+                assert_eq!(state.objects.get(bolt).zone, Zone::Exile);
+                assert_eq!(
+                    crate::eternal_e9b_v1::has_void_counter(state, bolt),
+                    index == 1
+                );
+                assert!(decision.observation.projection.exile_order.is_none());
+                let result = (decision, session.privileged_environment_hash());
+                if let Some(expected) = prior.replace(result.clone()) {
+                    assert_eq!(expected, result);
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "eternal-fixtures")]
     #[test]
     fn tear_asunder_with_only_enchantment_land_skips_kicker_in_limited_session() {
