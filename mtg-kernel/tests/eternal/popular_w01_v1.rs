@@ -1,0 +1,408 @@
+//! Native action tests for December 2026 coverage, lane 1.
+#![cfg(feature = "popular-202612-fixtures")]
+
+use mtg_kernel::card_def::{card_id_by_name, CardDef, Subtype, CARD_DEFS};
+use mtg_kernel::engine::{self, Action, Decision, OptionalCostChoice};
+use mtg_kernel::ids::{ObjectId, PlayerId};
+use mtg_kernel::mana::ManaColor;
+use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
+
+const P0: PlayerId = PlayerId::P0;
+const P1: PlayerId = PlayerId::P1;
+const KIRK: &str = "Captain James T. Kirk";
+const ENCAMPMENT: &str = "Dalkovan Encampment";
+
+fn def(name: &str) -> &'static CardDef {
+    &CARD_DEFS[id(name) as usize]
+}
+
+fn id(name: &str) -> u16 {
+    card_id_by_name(name).unwrap_or_else(|| panic!("{name}"))
+}
+
+fn game(library: &[&str]) -> GameState {
+    let ids: Vec<u16> = library.iter().map(|name| id(name)).collect();
+    let mut state = GameState::new_from_libraries(
+        &ids,
+        &ids,
+        |id| CARD_DEFS[id as usize].object_name.into(),
+        0x2026_1210_0001,
+    );
+    state.active_player = P0;
+    state.priority_player = P0;
+    state.step = Step::Main1;
+    state
+}
+
+fn plains() -> GameState {
+    game(&["Plains"; 20])
+}
+
+fn put(state: &mut GameState, player: PlayerId, name: &str, zone: Zone) -> ObjectId {
+    let card_def = id(name);
+    let object = state.objects.push(GameObject {
+        card_def,
+        name: CARD_DEFS[card_def as usize].object_name.into(),
+        owner: player,
+        controller: player,
+        zone,
+        tapped: false,
+        summoning_sick: false,
+        damage: 0,
+        counters: Default::default(),
+        attachments: Vec::new(),
+        v4: ObjectStateV4::from_card_def(card_def),
+        spell_copy_origin: None,
+        plotted_turn: None,
+        zone_change_count: 0,
+    });
+    let seat = &mut state.players[player.index()];
+    match zone {
+        Zone::Hand => seat.hand.push(object),
+        Zone::Battlefield => seat.battlefield.push(object),
+        Zone::Graveyard => seat.graveyard.push(object),
+        Zone::Exile => state.exile.push(object),
+        Zone::Library => seat.library.insert(0, object),
+        _ => panic!("helper zone"),
+    }
+    object
+}
+
+fn pool(state: &mut GameState, player: PlayerId, colored: &[ManaColor], colorless: u8) {
+    let pool = &mut state.players[player.index()].mana_pool;
+    for color in colored {
+        pool[color.pool_index()] += 1;
+    }
+    pool[ManaColor::C.pool_index()] += colorless;
+}
+
+fn mana(state: &GameState, player: PlayerId, color: ManaColor) -> u8 {
+    state.players[player.index()].mana_pool[color.pool_index()]
+}
+
+fn zone(state: &GameState, object: ObjectId) -> Zone {
+    state.objects.get(object).zone
+}
+
+fn power_toughness(state: &GameState, object: ObjectId) -> (i32, i32) {
+    (
+        engine::effective_power(state, object),
+        engine::effective_toughness(state, object),
+    )
+}
+
+fn next(state: &mut GameState) -> Decision {
+    let decision = engine::advance_until_decision(state);
+    assert!(
+        !matches!(decision, Decision::Halted { .. }),
+        "{decision:?}\nstack: {:#?}\npending triggers: {:#?}",
+        state.stack,
+        state.engine.pending_triggers
+    );
+    decision
+}
+
+fn act(state: &mut GameState, action: Action) {
+    // The answer replies to the decision the driver issues for this world.
+    let _ = engine::advance_until_decision(state);
+    engine::step(state, action.clone()).unwrap_or_else(|error| panic!("{action:?}: {error}"));
+}
+
+fn settle(state: &mut GameState) -> Option<Decision> {
+    for _ in 0..200 {
+        match next(state) {
+            Decision::OrderTriggers { pending, .. } => {
+                act(state, Action::OrderTriggers((0..pending.len()).collect()))
+            }
+            Decision::CastSpellOrPass { .. }
+                if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
+            {
+                return None
+            }
+            Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+            other => return Some(other),
+        }
+    }
+    panic!("did not settle");
+}
+
+fn settled(state: &mut GameState) {
+    if let Some(other) = settle(state) {
+        panic!("unexpected choice: {other:?}");
+    }
+}
+
+fn first_answer(decision: Decision) -> Action {
+    match decision {
+        Decision::ChooseTargets { legal_targets, .. } => Action::ChooseTarget(legal_targets[0]),
+        Decision::ChooseEffectTargets {
+            can_finish: true, ..
+        } => Action::FinishEffectSelection,
+        Decision::ChooseEffectTargets { legal_targets, .. } => {
+            Action::ChooseEffectTarget(legal_targets[0])
+        }
+        Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(0),
+        Decision::ChooseEffectBoolean { .. } => Action::ChooseEffectBoolean(false),
+        Decision::ChooseCostTargets { candidates, .. } => Action::ChooseCostTarget(candidates[0]),
+        Decision::ChooseCastMode { options, .. } => Action::ChooseCastMode(options[0]),
+        Decision::ChooseKicker { .. } => Action::ChooseKicker(false),
+        Decision::ChooseSpellMode { legal_modes, .. } => Action::ChooseSpellMode(legal_modes[0]),
+        Decision::ChooseTriggerMode { legal_modes, .. } => {
+            Action::ChooseTriggerMode(legal_modes[0])
+        }
+        Decision::ChooseOptionalCost { .. } => {
+            Action::ChooseOptionalCost(OptionalCostChoice::Decline)
+        }
+        Decision::Discard { count, choices, .. } => {
+            Action::Discard(choices.into_iter().take(count as usize).collect())
+        }
+        other => panic!("unexpected choice: {other:?}"),
+    }
+}
+
+fn priority(state: &mut GameState) -> (Vec<ObjectId>, Vec<(ObjectId, u8)>) {
+    match next(state) {
+        Decision::CastSpellOrPass {
+            castable_spells,
+            activatable_abilities,
+            ..
+        } => (castable_spells, activatable_abilities),
+        other => panic!("expected priority, got {other:?}"),
+    }
+}
+
+fn castable(state: &mut GameState, spell: ObjectId) -> bool {
+    priority(state).0.contains(&spell)
+}
+
+fn activatable(state: &mut GameState, source: ObjectId, index: u8) -> bool {
+    priority(state).1.contains(&(source, index))
+}
+
+fn choose_target(state: &mut GameState, target: Target) {
+    match next(state) {
+        Decision::ChooseTargets { legal_targets, .. } => {
+            assert!(
+                legal_targets.contains(&target),
+                "{target:?} not in {legal_targets:?}"
+            );
+            act(state, Action::ChooseTarget(target));
+        }
+        Decision::ChooseEffectTargets { legal_targets, .. } => {
+            assert!(
+                legal_targets.contains(&target),
+                "{target:?} not in {legal_targets:?}"
+            );
+            act(state, Action::ChooseEffectTarget(target));
+        }
+        other => panic!("expected targets, got {other:?}"),
+    }
+}
+
+fn cast(state: &mut GameState, spell: ObjectId, targets: &[Target]) {
+    assert!(
+        castable(state, spell),
+        "{} not castable",
+        state.objects.get(spell).name
+    );
+    act(state, Action::CastSpell(spell));
+    for target in targets {
+        choose_target(state, *target);
+    }
+}
+
+fn activate(state: &mut GameState, source: ObjectId, index: u8, targets: &[Target]) {
+    assert!(
+        activatable(state, source, index),
+        "{} ability {index} not activatable",
+        state.objects.get(source).name
+    );
+    act(state, Action::ActivateAbility(source, index));
+    for target in targets {
+        choose_target(state, *target);
+    }
+}
+
+fn run_until(
+    state: &mut GameState,
+    stop: impl Fn(&GameState) -> bool,
+    mut answer: impl FnMut(&GameState, &Decision) -> Option<Action>,
+) {
+    for _ in 0..2000 {
+        let decision = next(state);
+        if stop(state) {
+            return;
+        }
+        if let Some(action) = answer(state, &decision) {
+            act(state, action);
+            continue;
+        }
+        let action = match decision {
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+            Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+            Decision::OrderTriggers { pending, .. } => {
+                Action::OrderTriggers((0..pending.len()).collect())
+            }
+            Decision::ChooseCombatDamageRange { .. } => {
+                Action::ChooseCombatDamageRange { upper_half: true }
+            }
+            Decision::ChooseAttackTarget {
+                player, candidates, ..
+            } => Action::ChooseAttackTarget(
+                if candidates.contains(&Target::Player(player.opponent())) {
+                    Target::Player(player.opponent())
+                } else {
+                    candidates[0]
+                },
+            ),
+            other => first_answer(other),
+        };
+        act(state, action);
+    }
+    panic!("did not reach target state");
+}
+
+fn to_next_turn(state: &mut GameState) {
+    let turn = state.turn;
+    let active = state.active_player;
+    run_until(
+        state,
+        |s| (s.turn != turn || s.active_player != active) && s.step == Step::Main1,
+        |_, _| None,
+    );
+}
+
+fn ours(state: &GameState, name: &str) -> Vec<ObjectId> {
+    state.players[0]
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|&object| state.objects.get(object).card_def == id(name))
+        .collect()
+}
+
+#[test]
+fn kirk_announces_a_single_mode_with_cards_and_discards_before_drawing() {
+    let mut s = plains();
+    let kirk = put(&mut s, P0, KIRK, Zone::Hand);
+    let discard = put(&mut s, P0, "Mountain", Zone::Hand);
+    pool(&mut s, P0, &[ManaColor::R], 2);
+    cast(&mut s, kirk, &[]);
+    assert!(
+        matches!(settle(&mut s), Some(Decision::ChooseTriggerMode { legal_modes, source, .. }) if legal_modes == vec![0,1,2] && source == kirk)
+    );
+    act(&mut s, Action::ChooseTriggerMode(0));
+    assert!(
+        matches!(settle(&mut s),Some(Decision::Discard { choices, count:1,.. }) if choices == vec![discard])
+    );
+    act(&mut s, Action::Discard(vec![discard]));
+    settled(&mut s);
+    assert_eq!(zone(&s, discard), Zone::Graveyard);
+    assert_eq!(s.players[0].hand.len(), 1);
+    assert!(ours(&s, "Officer Token").is_empty());
+    assert_eq!(power_toughness(&s, kirk), (2, 2));
+}
+
+#[test]
+fn kirk_empty_hand_all_subsets_resolve_in_order_and_pump_only_current_creatures() {
+    assert_eq!(def("Officer Token").subtypes, &[Subtype::Officer]);
+    assert_eq!(def("Officer Token").colors, &[ManaColor::R]);
+    for (mode, mask) in [1, 2, 4, 3, 5, 6, 7].into_iter().enumerate() {
+        let mut s = plains();
+        let kirk = put(&mut s, P0, KIRK, Zone::Hand);
+        let other = put(&mut s, P1, "Llanowar Elves", Zone::Battlefield);
+        pool(&mut s, P0, &[ManaColor::R], 2);
+        cast(&mut s, kirk, &[]);
+        assert!(
+            matches!(settle(&mut s),Some(Decision::ChooseTriggerMode {legal_modes,..}) if legal_modes == (0..7).collect::<Vec<u8>>())
+        );
+        act(&mut s, Action::ChooseTriggerMode(mode as u8));
+        settled(&mut s);
+        assert_eq!(s.players[0].hand.len(), usize::from(mask & 1 != 0));
+        let officers = ours(&s, "Officer Token");
+        assert_eq!(officers.len(), usize::from(mask & 2 != 0));
+        let bonus = i32::from(mask & 4 != 0);
+        assert_eq!(power_toughness(&s, kirk), (2 + bonus, 2));
+        for officer in officers {
+            assert_eq!(power_toughness(&s, officer), (1 + bonus, 1));
+        }
+        assert_eq!(power_toughness(&s, other), (1, 1));
+        to_next_turn(&mut s);
+        assert_eq!(power_toughness(&s, kirk), (2, 2));
+    }
+}
+
+#[test]
+fn kirk_attack_is_modal_and_its_new_officer_does_not_attack() {
+    let mut s = plains();
+    let kirk = put(&mut s, P0, KIRK, Zone::Battlefield);
+    run_until(
+        &mut s,
+        |s| s.step == Step::Main2,
+        |_, decision| match decision {
+            Decision::DeclareAttackers { .. } => Some(Action::DeclareAttackers(vec![kirk])),
+            Decision::ChooseTriggerMode { source, .. } if *source == kirk => {
+                Some(Action::ChooseTriggerMode(5))
+            }
+            _ => None,
+        },
+    );
+    assert_eq!(s.players[1].life, 17);
+    assert_eq!(ours(&s, "Officer Token").len(), 1);
+}
+
+#[test]
+fn dalkovan_checks_either_land_subtype_and_taps_for_white() {
+    for (own, tapped) in [
+        ("Plains", true),
+        ("Swamp", false),
+        ("Mountain", false),
+        ("Blood Crypt", false),
+    ] {
+        let mut s = plains();
+        put(&mut s, P0, own, Zone::Battlefield);
+        put(&mut s, P1, "Mountain", Zone::Battlefield);
+        let land = put(&mut s, P0, ENCAMPMENT, Zone::Hand);
+        act(&mut s, Action::PlayLand(land));
+        settled(&mut s);
+        assert_eq!(s.objects.get(land).tapped, tapped, "{own}");
+        if !tapped {
+            act(&mut s, Action::ActivateManaAbility(land));
+            assert_eq!(mana(&s, P0, ManaColor::W), 1);
+            assert!(s.objects.get(land).tapped);
+        }
+    }
+}
+
+#[test]
+fn dalkovan_activation_waits_for_an_attack_and_sacrifices_the_pair_at_end_step() {
+    for attack in [false, true] {
+        let mut s = plains();
+        let land = put(&mut s, P0, ENCAMPMENT, Zone::Battlefield);
+        let elf = put(&mut s, P0, "Llanowar Elves", Zone::Battlefield);
+        pool(&mut s, P0, &[ManaColor::W], 2);
+        activate(&mut s, land, 0, &[]);
+        settled(&mut s);
+        assert!(s.objects.get(land).tapped);
+        assert!(ours(&s, "Warrior Token").is_empty());
+        run_until(
+            &mut s,
+            |s| s.step == Step::Main2,
+            |_, decision| match decision {
+                Decision::DeclareAttackers { .. } if attack => {
+                    Some(Action::DeclareAttackers(vec![elf]))
+                }
+                _ => None,
+            },
+        );
+        let warriors = ours(&s, "Warrior Token");
+        assert_eq!(warriors.len(), if attack { 2 } else { 0 });
+        assert!(warriors
+            .iter()
+            .all(|&id| s.objects.get(id).tapped && power_toughness(&s, id) == (1, 1)));
+        assert_eq!(s.players[1].life, if attack { 17 } else { 20 });
+        to_next_turn(&mut s);
+        assert!(ours(&s, "Warrior Token").is_empty());
+    }
+}
