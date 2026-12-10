@@ -42,6 +42,7 @@ fn put(state: &mut GameState, player: PlayerId, name: &str, zone: Zone) -> Objec
     match zone {
         Zone::Battlefield => seat.battlefield.push(obj),
         Zone::Hand => seat.hand.push(obj),
+        Zone::Library => seat.library.insert(0, obj),
         _ => panic!("helper zone"),
     }
     obj
@@ -233,6 +234,28 @@ fn cori_mountain_monastery_allows_play_through_next_turn_only() {
     assert_eq!(state.objects.get(top).zone, Zone::Exile);
 }
 
+#[test]
+fn cori_mountain_monastery_exiled_spell_still_costs_mana() {
+    let mut state = ready();
+    let land = put(&mut state, P0, "Cori Mountain Monastery", Zone::Battlefield);
+    let ritual = put(&mut state, P0, "Dark Ritual", Zone::Library);
+    pay(&mut state, P0, &[C, C, C, R]);
+    activate(&mut state, land);
+    resolve(&mut state);
+    assert_eq!(state.exile, vec![ritual]);
+    assert!(
+        matches!(priority(&mut state), Decision::CastSpellOrPass { castable_spells, .. } if !castable_spells.contains(&ritual))
+    );
+    pay(&mut state, P0, &[B]);
+    assert!(
+        matches!(priority(&mut state), Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&ritual))
+    );
+    engine::step(&mut state, Action::CastSpell(ritual)).unwrap();
+    resolve(&mut state);
+    assert_eq!(state.objects.get(ritual).zone, Zone::Graveyard);
+    assert_eq!(state.players[0].mana_pool[B.pool_index()], 3);
+}
+
 fn counter_elves(state: &mut GameState) -> Zone {
     let elves = put(state, P0, "Llanowar Elves", Zone::Hand);
     let counter = put(state, P1, "Counterspell", Zone::Hand);
@@ -322,6 +345,15 @@ fn great_hall_colored_mana_costs_life_and_only_pays_for_instants_and_sorceries()
     assert!(
         matches!(priority(&mut state),Decision::CastSpellOrPass {castable_spells,..} if !castable_spells.contains(&elves) && !castable_spells.contains(&aura))
     );
+    // The colored unit cannot even pay a generic part of an activation.
+    pay(&mut state, P0, &[C; 4]);
+    assert!(
+        matches!(priority(&mut state), Decision::CastSpellOrPass { activatable_abilities, .. } if !activatable_abilities.contains(&(hall, 0)))
+    );
+    pay(&mut state, P0, &[C]);
+    activate(&mut state, hall);
+    resolve(&mut state);
+    assert_eq!(state.players[0].restricted_mana_pool.0.len(), 1);
 }
 
 #[test]
