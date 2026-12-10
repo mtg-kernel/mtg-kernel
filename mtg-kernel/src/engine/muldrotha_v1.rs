@@ -562,7 +562,7 @@ pub(super) fn answer(state: &mut GameState, index: u16) -> Result<(), String> {
     state.engine.muldrotha_v1.0 = if permission.is_some() { Some(p) } else { None };
     if o.land {
         let d = &card_def::CARD_DEFS[o.card_def as usize];
-        if let Some(excluded_color) = d.as_enters_choose_color_other_than {
+        if let Some(excluded_color) = d.land_play_choice_key() {
             state.engine.pending_land_play = Some(PendingLandPlay {
                 source: o.card.object,
                 source_zone_change_count: o.card.expected_zone_change_count,

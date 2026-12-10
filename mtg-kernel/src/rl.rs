@@ -8878,25 +8878,16 @@ fn core_surface_action_candidates_fake_scoped_v50(
                 }
                 if let Some(pending) = state.engine.pending_land_play.as_ref() {
                     engine::validate_pending_land_play(state, pending).map_err(RlContractError)?;
+                    let legal_colors = pending.legal_colors();
                     if pending.controller != *player
                         || pending.source.0 != source.arena_id
-                        || *option_count != 4
+                        || usize::from(*option_count) != legal_colors.len()
                     {
                         return Err(RlContractError(
                             "land color-choice decision disagrees with its staged source"
                                 .to_string(),
                         ));
                     }
-                    let legal_colors = [
-                        ManaColor::W,
-                        ManaColor::U,
-                        ManaColor::B,
-                        ManaColor::R,
-                        ManaColor::G,
-                    ]
-                    .into_iter()
-                    .filter(|color| *color != pending.excluded_color)
-                    .collect::<Vec<_>>();
                     for (option_index, color) in legal_colors.into_iter().enumerate() {
                         let option_index =
                             u16::try_from(option_index).expect("four colors fit u16");
@@ -13960,10 +13951,7 @@ fn engine_context_v2_conqueror_inner_v49_fake_v50(
                 choice: Some(PendingEffectChoiceSemanticV4::Color {
                     player: pending.controller.into(),
                     structural_path: Vec::new(),
-                    legal_colors: ManaColor::ALL
-                        .into_iter()
-                        .filter(|color| *color != pending.excluded_color && *color != ManaColor::C)
-                        .collect(),
+                    legal_colors: pending.legal_colors(),
                 }),
             })
         } else {

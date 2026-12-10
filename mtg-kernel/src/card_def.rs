@@ -3608,6 +3608,17 @@ pub enum OtherControlledNontokenDeathDefV1 {
 }
 
 impl CardDef {
+    /// The reserved C key distinguishes a two-face land choice from the Gates'
+    /// four-color prompts. It is never an option or an ability of a Pathway.
+    pub(crate) fn land_play_choice_key(&self) -> Option<ManaColor> {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if crate::popular_w05_v1::is_pathway(self) {
+            return Some(ManaColor::C);
+        }
+        self.as_enters_choose_color_other_than
+            .filter(|&color| color != ManaColor::C)
+    }
+
     /// Printed alternative spell form selected by the shared Omen/Adventure
     /// cast method. Other alternative costs (including Bestow) retain the
     /// ordinary printed mana value and must not use this definition.
@@ -3748,6 +3759,17 @@ impl CardDef {
         chosen_color: Option<ManaColor>,
         out: &mut ManaColorSetV1,
     ) {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if crate::popular_w05_v1::is_pathway(self) {
+            // Definition-only consumers see both faces. A live source always
+            // supplies the selector for its actual battlefield face.
+            if let Some(color) = chosen_color {
+                if self.mana_ability_choices.contains(&color) {
+                    out.push(color);
+                }
+                return;
+            }
+        }
         for &color in self.mana_ability_choices {
             out.push(color);
         }

@@ -3078,7 +3078,7 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
     let live = state.objects.get(object);
     let def = &CARD_DEFS[live.card_def as usize];
     let own_green = def
-        .primary_mana_ability_choices(live.v4.chosen_color)
+        .primary_mana_ability_choices(live.mana_choice_color())
         .contains(&ManaColor::G)
         || def
             .additional_mana_abilities

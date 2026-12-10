@@ -1368,7 +1368,7 @@ impl std::hash::Hash for PendingActivation {
     }
 }
 
-/// A staged land drop waiting for an as-this-enters color choice.
+/// A staged land drop waiting for a color or modal land face choice.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PendingLandPlay {
     pub source: ObjectId,
@@ -1376,6 +1376,19 @@ pub struct PendingLandPlay {
     pub controller: PlayerId,
     pub origin_zone: Zone,
     pub excluded_color: ManaColor,
+}
+
+impl PendingLandPlay {
+    pub(crate) fn legal_colors(&self) -> Vec<ManaColor> {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if self.excluded_color == ManaColor::C {
+            return crate::popular_w05_v1::PATHWAY_COLORS.to_vec();
+        }
+        ManaColor::ALL
+            .into_iter()
+            .filter(|&color| color != self.excluded_color && color != ManaColor::C)
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -19299,7 +19312,7 @@ pub(crate) fn two_object_mana_cost_choices(
     available_mana_ability_choices_unreplaced_into(player, source, state, &mut choices);
     let object = state.objects.get(source);
     let printed = card_def::CARD_DEFS[usize::from(object.card_def)]
-        .primary_mana_ability_choices(object.v4.chosen_color);
+        .primary_mana_ability_choices(object.mana_choice_color());
     let mut result = ManaColorSetV1::new();
     for &color in choices.as_slice() {
         if printed.contains(&color) {
@@ -19446,7 +19459,7 @@ pub(crate) fn mana_ability_cost_targets_for_choice(
     });
     if sacrifices
         && !definition
-            .primary_mana_ability_choices(object.v4.chosen_color)
+            .primary_mana_ability_choices(object.mana_choice_color())
             .contains(&choice)
     {
         sacrificeable_mana_cost_creatures(player, state)
@@ -19594,7 +19607,7 @@ fn available_mana_ability_choices_unreplaced_into(
         return;
     }
     let mut primary = ManaColorSetV1::new();
-    def.primary_mana_ability_choices_into(object.v4.chosen_color, &mut primary);
+    def.primary_mana_ability_choices_into(object.mana_choice_color(), &mut primary);
     let primary_payable = if let Some(rich) = def.mana_ability_def {
         rich_mana_ability_is_payable(player, source, 0, rich, None, state)
     } else {
@@ -19960,7 +19973,7 @@ fn damped_mana_choice(
         return false;
     };
     let rich = if definition
-        .primary_mana_ability_choices(object.v4.chosen_color)
+        .primary_mana_ability_choices(object.mana_choice_color())
         .contains(&choice)
     {
         match definition.mana_ability_def {
@@ -20168,7 +20181,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         return Err(format!("{source} cannot currently produce {choice:?}"));
     }
     let card_def = state.objects.get(source).card_def;
-    let chosen_color = state.objects.get(source).v4.chosen_color;
+    let chosen_color = state.objects.get(source).mana_choice_color();
     let donated_wall =
         crate::full_text_v1::mana_text(state, source).filter(|text| text.is_wall_mana());
     let definition = crate::full_text_v1::mana_definition(state, source)
@@ -22060,7 +22073,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
             return Decision::ChooseEffectOption {
                 player: pending.controller,
                 source: pending.source,
-                option_count: 4,
+                option_count: pending.legal_colors().len() as u16,
             };
         }
         #[cfg(feature = "eternal-fixtures")]
@@ -37579,7 +37592,7 @@ pub(crate) fn step_without_linked_aura_v1(
                 return Ok(());
             }
             let def = &card_def::CARD_DEFS[state.objects.get(id).card_def as usize];
-            if let Some(excluded_color) = def.as_enters_choose_color_other_than {
+            if let Some(excluded_color) = def.land_play_choice_key() {
                 state.engine.pending_land_play = Some(PendingLandPlay {
                     source: id,
                     source_zone_change_count: state.objects.get(id).zone_change_count,
@@ -41095,10 +41108,7 @@ pub(crate) fn validate_pending_land_play(
     let def = card_def::CARD_DEFS
         .get(object.card_def as usize)
         .ok_or("pending land definition is missing")?;
-    if !def.is_playable_land()
-        || def.as_enters_choose_color_other_than != Some(pending.excluded_color)
-        || pending.excluded_color == ManaColor::C
-    {
+    if !def.is_playable_land() || def.land_play_choice_key() != Some(pending.excluded_color) {
         return Err("pending land color-choice definition changed".to_string());
     }
     if !resolution_cast_v1::permit(state, pending.source)
@@ -41129,16 +41139,7 @@ fn apply_choose_land_color(state: &mut GameState, option_index: u16) -> Result<(
         .clone()
         .ok_or("no land color choice is pending")?;
     validate_pending_land_play(state, &pending)?;
-    let legal_colors = [
-        ManaColor::W,
-        ManaColor::U,
-        ManaColor::B,
-        ManaColor::R,
-        ManaColor::G,
-    ]
-    .into_iter()
-    .filter(|color| *color != pending.excluded_color)
-    .collect::<Vec<_>>();
+    let legal_colors = pending.legal_colors();
     let color = *legal_colors
         .get(usize::from(option_index))
         .ok_or("land color-choice option index is outside the printed color set")?;
@@ -41343,7 +41344,14 @@ fn try_play_land(
         .ok_or("native land-play count exceeds u8")?;
     let tinybones_land = tinybones_v72::begin_play(state, id, player, true);
     let ctx = ExecCtx::no_targets(id, player);
-    if crate::doubling_season_v48::requires_successor(state) {
+    #[cfg(feature = "popular-202612-fixtures")]
+    let modal = crate::popular_w05_v1::pathway_entry(state, id, player, chosen_color);
+    #[cfg(not(feature = "popular-202612-fixtures"))]
+    let modal: Option<ProposedEvent> = None;
+    let chosen_color = chosen_color.filter(|_| modal.is_none());
+    if let Some(entry) = modal {
+        event::try_propose_and_commit(state, entry)?;
+    } else if crate::doubling_season_v48::requires_successor(state) {
         // Playing a land remains a special action even under a resolution-time
         // play permission. Its entry is not an effect placing counters.
         let mut event = ProposedEvent::zone_change_to_battlefield_under_controller(id, player);

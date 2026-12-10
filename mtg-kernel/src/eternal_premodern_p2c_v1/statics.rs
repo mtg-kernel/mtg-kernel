@@ -193,7 +193,7 @@ fn land_could_produce(
     {
         return false;
     }
-    def.primary_mana_ability_choices(live.v4.chosen_color)
+    def.primary_mana_ability_choices(live.mana_choice_color())
         .contains(&color)
         || def
             .restricted_mana_abilities

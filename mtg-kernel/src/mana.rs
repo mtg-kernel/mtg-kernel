@@ -1302,7 +1302,7 @@ fn gather_sources_for_spell_restrictions_v1(
             continue;
         }
         let mut choices = if def.is_automatic_payment_mana_source() {
-            def.primary_mana_ability_choices(obj.v4.chosen_color)
+            def.primary_mana_ability_choices(obj.mana_choice_color())
         } else {
             Vec::new()
         };

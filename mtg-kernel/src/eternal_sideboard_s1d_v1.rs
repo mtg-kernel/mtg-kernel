@@ -1995,7 +1995,7 @@ pub(crate) mod statics {
             };
             let granted = if printed_active {
                 let own = def
-                    .primary_mana_ability_choices(live.v4.chosen_color)
+                    .primary_mana_ability_choices(live.mana_choice_color())
                     .contains(&color)
                     || def
                         .additional_mana_abilities
