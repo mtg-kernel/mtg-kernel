@@ -1,5 +1,11 @@
 //! December challenge lands. Keep the generated definition and its identity in sync.
 use super::standard_lands::{self, StandardLandFields};
+use super::{AbilityCostRecipe, AbilityEffectRecipe, ActivatedAbilityRecipe};
+use AbilityCostRecipe::{ManaCost, Tap};
+
+fn either_subtype(first: &str, second: &str) -> String {
+    format!("Some(EntersTappedUnlessControllerDef::ControlsEitherSubtypeV1(Subtype::{first}, Subtype::{second}))")
+}
 
 pub(super) fn land_fields(name: &str, executable: bool) -> StandardLandFields {
     let mut fields = standard_lands::fields(name, executable);
@@ -13,6 +19,15 @@ pub(super) fn land_fields(name: &str, executable: bool) -> StandardLandFields {
         }
         "Sunbillow Verge" => {
             fields.additional_mana_ability_conditions = "&[Some(ManaAbilityConditionDef::ControllerControlsPermanentWithEitherSubtype { first: Subtype::Mountain, second: Subtype::Plains })]".into();
+        }
+        "Cori Mountain Monastery" => {
+            fields.enters_tapped_unless_controller = either_subtype("Plains", "Island")
+        }
+        "Mistrise Village" => {
+            fields.enters_tapped_unless_controller = either_subtype("Mountain", "Forest")
+        }
+        "Dalkovan Encampment" => {
+            fields.enters_tapped_unless_controller = either_subtype("Swamp", "Mountain")
         }
         _ => {}
     }
@@ -32,4 +47,36 @@ pub(super) fn additional_mana_abilities(name: &str) -> Option<String> {
         _ => return None,
     };
     Some(format!("&[AdditionalManaAbilityDef {{ colors: {colors}, mana_cost: Cost {{ pips: &[], generic: 0, x_count: 0 }}, ability: ManaAbilityDef {{ cost: ManaAbilityCostDef::TapSelf, amount: ManaAbilityAmountDef::Fixed(1), controller_damage: 0, max_activations_per_turn: None }} }}]"))
+}
+
+const fn ability(
+    cost: &'static [AbilityCostRecipe],
+    effect: AbilityEffectRecipe,
+) -> ActivatedAbilityRecipe {
+    ActivatedAbilityRecipe {
+        cost,
+        effect,
+        activation_zone: "Battlefield",
+        sorcery_speed_only: false,
+        target_spec: "None",
+        activation_target_filter: "TargetSpecOnly",
+        max_activations_per_turn: None,
+    }
+}
+
+const CORI: [ActivatedAbilityRecipe; 1] = [ability(
+    &[ManaCost("{3}{R}"), Tap],
+    AbilityEffectRecipe::StandardProgram("crate::popular_w05_v1::cori"),
+)];
+const MISTRISE: [ActivatedAbilityRecipe; 1] = [ability(
+    &[ManaCost("{U}"), Tap],
+    AbilityEffectRecipe::StandardProgram("crate::popular_w05_v1::mistrise"),
+)];
+
+pub(super) fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAbilityRecipe] {
+    match name {
+        "Cori Mountain Monastery" => &CORI,
+        "Mistrise Village" => &MISTRISE,
+        _ => &[],
+    }
 }
