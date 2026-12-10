@@ -272,3 +272,42 @@ pub(crate) fn animated_type_match(
             && (represented || universal),
     )
 }
+
+/// Modal land plays reuse the engine's suspended land choice and its two
+/// visible mana options. The card's face, not a second land definition, owns
+/// all later mana decisions. Other zone changes put the front face up.
+pub(crate) const PATHWAY_COLORS: [ManaColor; 2] = [ManaColor::B, ManaColor::G];
+
+pub(crate) fn is_pathway(def: &crate::card_def::CardDef) -> bool {
+    def.name == "Darkbore Pathway"
+        && def.is_playable_land()
+        && def.mana_ability_choices == PATHWAY_COLORS
+        && def.transform_face.as_ref().is_some_and(|face| {
+            face.name == "Slitherbore Pathway" && face.types == [CardType::Land]
+        })
+}
+
+/// Return the entry event for either face of a modal land drop. This uses
+/// the same zone-change interpreter and controller as any other land play.
+pub(crate) fn pathway_entry(
+    state: &GameState,
+    source: ObjectId,
+    controller: PlayerId,
+    color: Option<ManaColor>,
+) -> Option<crate::event::ProposedEvent> {
+    let def = &crate::card_def::CARD_DEFS[state.objects.get(source).card_def as usize];
+    if !is_pathway(def) {
+        return None;
+    }
+    let mut entry = if color == Some(PATHWAY_COLORS[1]) {
+        crate::event::ProposedEvent::transformed_battlefield_return(source, 1, controller)
+    } else {
+        crate::event::ProposedEvent::zone_change_to_battlefield_under_controller(source, controller)
+    };
+    if crate::doubling_season_v48::requires_successor(state) {
+        if let crate::event::ProposedEvent::ZoneChange(change) = &mut entry {
+            change.counter_origin_v48 = Some(crate::doubling_season_v48::CounterOriginV48::Rule);
+        }
+    }
+    Some(entry)
+}

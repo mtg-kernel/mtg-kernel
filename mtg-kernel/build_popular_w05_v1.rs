@@ -113,6 +113,18 @@ pub(super) fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAb
 pub(super) fn trigger_recipe_for(name: &str) -> &'static str {
     match name {
         "Great Hall of the Biblioplex" => "tap_pay_1_life:instant_or_sorcery_mana;animated:controller_cast_instant_or_sorcery:source_plus_1_plus_0_eot",
+        "Darkbore Pathway" => "modal_land:choose_face_on_play:front_tap_b:back_tap_g",
         _ => "",
     }
+}
+
+pub(super) fn transform_face_for(name: &str) -> &'static str {
+    match name {
+        "Darkbore Pathway" => "Some(TransformFaceDef { name: \"Slitherbore Pathway\", types: &[CardType::Land], subtypes: &[], colors: &[], power: None, toughness: None, keywords: Keywords::NONE })",
+        _ => "None",
+    }
+}
+
+pub(super) fn transform_face_name_for(name: &str) -> Option<&'static str> {
+    (name == "Darkbore Pathway").then_some("Slitherbore Pathway")
 }

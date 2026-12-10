@@ -427,3 +427,60 @@ fn mutavault_is_a_colorless_land_creature_of_every_type_for_the_turn() {
         Ok(false)
     );
 }
+
+#[test]
+fn darkbore_pathway_chooses_one_face_before_entry_and_reverts_off_battlefield() {
+    use mtg_kernel::card_def::card_id_by_visible_name;
+    use mtg_kernel::event::{self, ProposedEvent};
+    let front = "Darkbore Pathway";
+    let back = "Slitherbore Pathway";
+    let def = card_id_by_name(front).unwrap();
+    assert_eq!(card_id_by_visible_name(back), Some((def, 1)));
+    for (face, name, color) in [(0, front, B), (1, back, G)] {
+        let mut state = ready();
+        let card = put(&mut state, P0, front, Zone::Hand);
+        priority(&mut state);
+        engine::step(&mut state, Action::PlayLand(card)).unwrap();
+        assert!(
+            matches!(engine::advance_until_decision(&mut state), Decision::ChooseEffectOption { player: P0, source, option_count: 2 } if source == card)
+        );
+        assert_eq!(state.objects.get(card).zone, Zone::Hand);
+        assert_eq!(state.players[0].lands_played_this_turn, 0);
+        let mut illegal = state.clone();
+        assert!(engine::step(&mut illegal, Action::ChooseEffectOption(2)).is_err());
+        engine::step(&mut state, Action::ChooseEffectOption(face)).unwrap();
+        assert_eq!(state.players[0].lands_played_this_turn, 1);
+        assert_eq!(state.objects.get(card).v4.face_index, face as u8);
+        assert_eq!(engine::effective_name(&state, card), name);
+        assert!(!state.objects.get(card).tapped);
+        check_mana(&state, card, &[color]);
+        let elves = put(&mut state, P0, "Llanowar Elves", Zone::Hand);
+        let ritual = put(&mut state, P0, "Dark Ritual", Zone::Hand);
+        let Decision::CastSpellOrPass {
+            castable_spells, ..
+        } = priority(&mut state)
+        else {
+            unreachable!()
+        };
+        assert_eq!(castable_spells.contains(&elves), color == G);
+        assert_eq!(castable_spells.contains(&ritual), color == B);
+        let mut cast = state.clone();
+        engine::step(
+            &mut cast,
+            Action::CastSpell(if color == G { elves } else { ritual }),
+        )
+        .unwrap();
+        resolve(&mut cast);
+        assert!(cast.objects.get(card).tapped);
+        event::propose_and_commit(&mut state, ProposedEvent::zone_change(card, Zone::Hand));
+        assert_eq!(engine::effective_name(&state, card), front);
+        assert_eq!(state.objects.get(card).v4.face_index, 0);
+        // A direct put onto the battlefield gives no face choice.
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(card, Zone::Battlefield),
+        );
+        assert_eq!(engine::effective_name(&state, card), front);
+        check_mana(&state, card, &[B]);
+    }
+}
