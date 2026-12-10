@@ -1110,14 +1110,18 @@ fn b21_verdict_v1(wrong: &mut Vec<String>, label: &str, check: impl FnOnce()) {
 /// copied by the Metamorph, the game holds live and under B21. On the one
 /// batch, each edit of the uncopied sibling's record alone is refused: its
 /// creation index moved to an unrelated earlier event, the two receipt rows
-/// exchanged, and its identity split from the batch's. On the constructed
+/// exchanged, its identity split from the batch's (also refused by
+/// Springheart's trigger conservation: one trigger, two identities), and
+/// an unrelated row moved between the two receipts. On the constructed
 /// four-copy board, with the first or the last sibling copied, the game
 /// holds live and under B21, and each exchange of two other receipts is
 /// refused, adjacent or not. A turn later a second landfall makes two more
 /// copies with the same producer and donor; the first token's record moved
-/// onto the second trigger's identity is refused, and so is a maximal saved
-/// creation index, without an overflow. Every check runs and prints its
-/// verdict; the test fails at the end on any wrong one.
+/// onto the second trigger's identity is refused, so is the uncopied
+/// first-batch sibling's record moved there (a split the conservation
+/// count allows), and so is a maximal saved creation index, without an
+/// overflow. Every check runs and prints its verdict; the test fails at the
+/// end on any wrong one.
 #[test]
 fn flat_v9_springheart_token_copies_share_an_identity_only_within_one_batch() {
     let actor = PlayerId::P0;
@@ -1169,6 +1173,23 @@ fn flat_v9_springheart_token_copies_share_an_identity_only_within_one_batch() {
             &split,
             true,
         );
+        if copied == 0 {
+            // The uncopied sibling's receipt exchanged with the unrelated
+            // row after it, which then lies between the two receipts.
+            let after = receipts[1].0 + 1;
+            let row = serde_json::to_value(state.engine.event_history.get(after).unwrap()).unwrap();
+            let kind = row
+                .as_object()
+                .and_then(|object| object.keys().next().cloned())
+                .or_else(|| row.as_str().map(str::to_string))
+                .unwrap_or_default();
+            verdict_v1(
+                &mut wrong,
+                &format!("{label}: an unrelated row ({kind}) moved between the two receipts"),
+                &with_rows_exchanged_v1(&state, receipts[1].0, after),
+                true,
+            );
+        }
     }
 
     for copied in [0, 3] {
@@ -1224,6 +1245,14 @@ fn flat_v9_springheart_token_copies_share_an_identity_only_within_one_batch() {
         &mut wrong,
         "second landfall: the first token's record moved onto the second trigger's identity",
         &with_token_record_field_v1(&state, copied, "stack_item", (*second).into()),
+        true,
+    );
+    // Two landfall triggers and two copy identities: Springheart's trigger
+    // conservation still balances, so only the batch rule can refuse this.
+    verdict_v1(
+        &mut wrong,
+        "second landfall: the uncopied first-batch sibling moved onto the second trigger's identity",
+        &with_token_record_field_v1(&state, receipts[1].1, "stack_item", (*second).into()),
         true,
     );
     verdict_v1(
