@@ -377,6 +377,39 @@ fn starcage_includes_artifact_lands_returns_or_recycles_only_linked_cards() {
 }
 
 #[test]
+fn starcage_returns_after_every_simultaneous_departure() {
+    use mtg_kernel::event::CommittedEvent;
+    let mut state = plains();
+    let bird = put(&mut state, P0, "Mockingbird", Zone::Battlefield);
+    let cage = cast_starcage(&mut state);
+    assert_eq!(zone(&state, bird), Zone::Exile);
+    let robot = token(&mut state, P0, "Robot Token");
+    let disk = put(&mut state, P0, "Nevinyrral's Disk", Zone::Battlefield);
+    pool(&mut state, P0, &[], 1);
+    act(&mut state, Action::ActivateAbility(disk, 0));
+    // The zero-mana Robot leaves with Starcage. Mockingbird has no copy choice.
+    settled(&mut state);
+    assert_eq!(zone(&state, cage), Zone::Graveyard);
+    assert_eq!(zone(&state, bird), Zone::Battlefield);
+    assert_eq!(power_toughness(&state, bird), (1, 1));
+    let moved = |id, old_zone| {
+        state
+            .engine
+            .event_history
+            .iter()
+            .position(|event| {
+                matches!(event, CommittedEvent::ZoneChange { object, from, .. }
+                if *object == id && *from == old_zone)
+            })
+            .expect("zone change")
+    };
+    let returned = moved(bird, Zone::Exile);
+    for object in [cage, robot, disk] {
+        assert!(moved(object, Zone::Battlefield) < returned);
+    }
+}
+
+#[test]
 fn starcage_graveyard_replacement_makes_no_robot_and_breaks_the_link() {
     let mut state = plains();
     let elf = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);

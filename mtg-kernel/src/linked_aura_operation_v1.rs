@@ -910,6 +910,14 @@ pub(crate) fn begin_batch(state: &mut GameState) {
         runtime.batch_depth += 1;
     }
 }
+pub(crate) fn batched_return_source(card_def: u16) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w08_v1::starcage_definition(card_def) {
+        return true;
+    }
+    crate::banishing_light_v1::owns_definition(card_def)
+}
+
 pub(crate) fn defer_departure(
     state: &mut GameState,
     source: crate::ids::ObjectId,
@@ -918,7 +926,7 @@ pub(crate) fn defer_departure(
     let scoped = state.engine.linked_exile_records.iter().any(|link| {
         link.source.source == source
             && link.source.zone_change_count == generation
-            && crate::banishing_light_v1::owns_definition(link.source.card_def)
+            && batched_return_source(link.source.card_def)
     });
     let Some(runtime) = state.engine.linked_aura_operation_v1.runtime.as_mut() else {
         return false;
@@ -1250,6 +1258,10 @@ pub(crate) fn prepare_hallow_batch(
 }
 
 fn potential_operation(state: &GameState) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w08_v1::starcage_links(state) {
+        return true;
+    }
     if crate::eternal_prevention_order_v1::may_need_choice(state) {
         return true;
     }
@@ -2457,7 +2469,7 @@ pub(crate) fn return_departures(
     crate::step_bound_v1::crossed_v1(state)?;
     let mut records = Vec::new();
     state.engine.linked_exile_records.retain(|record| {
-        let selected = crate::banishing_light_v1::owns_definition(record.source.card_def)
+        let selected = batched_return_source(record.source.card_def)
             && departures.contains(&(record.source.source, record.source.zone_change_count));
         if selected {
             records.push(*record);
@@ -2471,7 +2483,10 @@ pub(crate) fn return_departures(
         let mut reasons = vec![None; records.len()];
         let mut choices = Vec::new();
         for (index, record) in records.iter().copied().enumerate() {
-            if crate::banishing_light_v1::original_token(state, record)? {
+            // Starcage links only nontokens. Banishing Light records tokens
+            // and owns the additional history used for Aura choices.
+            let banishing = crate::banishing_light_v1::owns_definition(record.source.card_def);
+            if banishing && crate::banishing_light_v1::original_token(state, record)? {
                 reasons[index] = Some(NoReturnV1::TokenCannotReturn);
             } else if !state.objects.try_get(record.exiled).is_some_and(|live| {
                 live.zone == Zone::Exile
@@ -2479,9 +2494,10 @@ pub(crate) fn return_departures(
                     && state.exile.contains(&record.exiled)
             }) {
                 reasons[index] = Some(NoReturnV1::RecipientDeparted);
-            } else if crate::card_def::CARD_DEFS[state.objects.get(record.exiled).card_def as usize]
-                .attachment
-                .is_some()
+            } else if banishing
+                && crate::card_def::CARD_DEFS[state.objects.get(record.exiled).card_def as usize]
+                    .attachment
+                    .is_some()
             {
                 let choice = crate::linked_aura_return_v1::prepare(state, record)?;
                 choices.push((index, choice));

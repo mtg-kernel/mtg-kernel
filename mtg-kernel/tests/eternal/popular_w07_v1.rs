@@ -632,6 +632,8 @@ fn deadly_cover_up_evidence_search_selects_any_number_and_replaces_only_hand_car
     for paid in [false, true] {
         let mut s = plains();
         let evidence = put(&mut s, P0, "Gurmag Angler", Zone::Graveyard);
+        // A lone evidence candidate is automatically selected.
+        let spare = put(&mut s, P0, "Plains", Zone::Graveyard);
         let spell = put(&mut s, P0, "Deadly Cover-Up", Zone::Hand);
         let own = put(&mut s, P0, "Llanowar Elves", Zone::Battlefield);
         let victim = put(&mut s, P1, "Llanowar Elves", Zone::Battlefield);
@@ -670,6 +672,7 @@ fn deadly_cover_up_evidence_search_selects_any_number_and_replaces_only_hand_car
         }
         settled(&mut s);
         assert_eq!(zone(&s, own), Zone::Graveyard);
+        assert_eq!(zone(&s, spare), Zone::Graveyard);
         assert_eq!(zone(&s, keep), Zone::Hand);
         assert_eq!(s.players[1].hand.len(), 2);
         for card in [evidence, victim, grave] {
@@ -765,7 +768,8 @@ fn spider_sense_counters_instants_or_sorceries_but_not_permanent_spells() {
 fn spider_sense_web_slinging_returns_only_a_tapped_creature_to_counter_a_trigger() {
     let mut s = plains();
     let inspector = put(&mut s, P0, "Thraben Inspector", Zone::Hand);
-    let creature = put(&mut s, P1, "Llanowar Elves", Zone::Battlefield);
+    // A mana creature could pay the normal spell's generic cost.
+    let creature = put(&mut s, P1, "Thraben Inspector", Zone::Battlefield);
     let sense = put(&mut s, P1, "Spider-Sense", Zone::Hand);
     pool(&mut s, P0, &[ManaColor::W], 0);
     pool(&mut s, P1, &[ManaColor::U], 0);
@@ -817,9 +821,8 @@ fn riverchurn_mills_both_libraries_together_after_each_owner_orders() {
             matches!(decision, Decision::ChooseEffectTargets {player: seat, min_targets: 2, max_targets: 2, ..} if seat == player)
         );
         assert!(s.players.iter().all(|p| p.graveyard.is_empty()));
-        for &object in cards.iter().rev() {
-            choose_target(&mut s, Target::Object(object));
-        }
+        // With one card left, the engine appends the forced final card.
+        choose_target(&mut s, Target::Object(cards[1]));
     }
     settled(&mut s);
     assert_eq!(

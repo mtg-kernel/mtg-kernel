@@ -1223,7 +1223,12 @@ fn riverchurn(
                 }),
                 player,
                 candidates: members.iter().map(|b| Target::Object(b.object)).collect(),
-                bindings: members,
+                // The active player's chosen order remains bound while
+                // the other player answers, outside that player's menu.
+                bindings: members
+                    .into_iter()
+                    .chain(orders[0].iter().flatten().copied())
+                    .collect(),
                 min: count,
                 max: count,
                 ordered: true,

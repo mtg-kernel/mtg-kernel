@@ -20764,12 +20764,10 @@ pub(crate) fn return_cards_exiled_until_source_leaves(
     if crate::linked_aura_operation_v1::defer_departure(state, source, left_zone_change_count) {
         return Ok(());
     }
-    #[cfg(feature = "popular-202612-fixtures")]
-    crate::popular_w08_v1::return_starcage(state, source, left_zone_change_count)?;
     if state.engine.linked_exile_records.iter().any(|record| {
         record.source.source == source
             && record.source.zone_change_count == left_zone_change_count
-            && crate::banishing_light_v1::owns_definition(record.source.card_def)
+            && crate::linked_aura_operation_v1::batched_return_source(record.source.card_def)
     }) {
         // A crossing in the linked return stops this scan of the remaining
         // links before any further work.

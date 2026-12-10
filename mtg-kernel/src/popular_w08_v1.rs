@@ -418,7 +418,17 @@ fn starcage_exile(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
 }
 
 pub(crate) fn starcage_definition(card_def: u16) -> bool {
-    CARD_DEFS[usize::from(card_def)].name == "Pinnacle Starcage"
+    CARD_DEFS
+        .get(usize::from(card_def))
+        .is_some_and(|def| def.name == "Pinnacle Starcage")
+}
+
+pub(crate) fn starcage_links(state: &GameState) -> bool {
+    state
+        .engine
+        .linked_exile_records
+        .iter()
+        .any(|row| starcage_definition(row.source.card_def))
 }
 
 fn linked_cards(state: &GameState, source: ObjectId, generation: u32) -> Vec<ObjectLinkV4> {
@@ -439,33 +449,6 @@ fn linked_cards(state: &GameState, source: ObjectId, generation: u32) -> Vec<Obj
                 })
         })
         .collect()
-}
-
-/// CR 610.3. Return the surviving linked cards simultaneously under their owners.
-pub(crate) fn return_starcage(
-    state: &mut GameState,
-    source: ObjectId,
-    generation: u32,
-) -> ChargeV1 {
-    let cards = linked_cards(state, source, generation);
-    if cards.is_empty() {
-        return Ok(());
-    }
-    state.engine.linked_exile_records.retain(|row| {
-        row.source.source != source
-            || row.source.zone_change_count != generation
-            || !starcage_definition(row.source.card_def)
-    });
-    let events = cards
-        .into_iter()
-        .map(|link| {
-            ProposedEvent::zone_change_to_battlefield_under_controller(
-                link.object,
-                state.objects.get(link.object).owner,
-            )
-        })
-        .collect();
-    event::try_propose_and_commit_batch(state, events)
 }
 
 fn create_tokens(state: &mut GameState, ctx: &ExecCtx, name: &str, count: usize) -> ChargeV1 {
