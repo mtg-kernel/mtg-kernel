@@ -172,11 +172,12 @@ fn pr5_r3_a_k1_failure_is_k2s_prerequisite_never_k2_clearing_advice() {
     let (_, mut spec) = m5_fixture(&root.0);
     lineage_through_k1(&root.0, &spec, true);
     with_gate(&root.0, &mut spec, true);
+    let baseline = spec["baseline"]["pin"].clone();
     with_entry(
         &root.0,
         &mut spec,
         "training_run",
-        json!({"run_id":"m5-train/k1","tripwire":{"mode":"full","baseline":spec["baseline"]["pin"]},
+        json!({"run_id":"m5-train/k1","tripwire":{"mode":"full","baseline":baseline},
             "files":{"run.json":"ab".repeat(32)}}),
     );
     fs::remove_file(root.0.join("k1/run.json")).unwrap();
