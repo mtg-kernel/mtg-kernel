@@ -3019,6 +3019,9 @@ pub enum ManaSpendRestrictionDef {
     /// and every other payment (`mana::plan_noncast_payment_v1`) accept it.
     /// Appended for Vintage Cube wave C3c.
     PowerstoneV1,
+    /// Great Hall of the Biblioplex's colored mana.
+    #[cfg(feature = "popular-202612-fixtures")]
+    InstantOrSorcerySpellV1,
 }
 
 /// A `{T}: Add one mana of a listed color` ability whose mana carries a

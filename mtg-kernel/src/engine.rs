@@ -20687,6 +20687,10 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
     crate::standard_cards_v1::record_floating_mana(state, player, source, choice);
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_vintage_v1::restrict_produced_mana(state, player, source, choice);
+    #[cfg(feature = "popular-202612-fixtures")]
+    if rich.is_some_and(|ability| ability.cost == ManaAbilityCostDef::TapSelfPayLife(1)) {
+        crate::popular_w05_v1::restrict_produced_mana(state, player, source, choice);
+    }
     // The Mightstone and Weakstone's restricted mana (wave C3c).
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c3c_v1::restrict_produced_mana(state, player, source, choice);

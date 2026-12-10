@@ -646,6 +646,10 @@ impl SelectedSpellManaCostsV1 {
             return None;
         }
         let (pips, generic) = self.total_mana_cost(x, state, increase, reduction);
+        #[cfg(feature = "popular-202612-fixtures")]
+        let projection = crate::popular_w05_v1::spell_payment_state(state, player, self.types);
+        #[cfg(feature = "popular-202612-fixtures")]
+        let state = &*projection;
         // Hogaak: creatures and graveyard cards pay; mana never does.
         if self.no_mana {
             if !self.convoke {

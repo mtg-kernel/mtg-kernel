@@ -1216,6 +1216,9 @@ fn restriction_permits(
         // every payment that is not part of casting a spell takes it through
         // `plan_noncast_payment_v1` or `plan_activation_mana_v1`.
         crate::card_def::ManaSpendRestrictionDef::PowerstoneV1 => artifact_spell,
+        // The selected spell face admits eligible units in spell_payment_state.
+        #[cfg(feature = "popular-202612-fixtures")]
+        crate::card_def::ManaSpendRestrictionDef::InstantOrSorcerySpellV1 => false,
     }
 }
 
