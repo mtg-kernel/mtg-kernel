@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -1142,7 +1143,7 @@ def invalid_probe(family: str, docs: list[dict[str, Any]]) -> bool:
     return False
 
 
-def check_publication(root: Path, manifest: dict[str, Any], files: dict[str, Any], *,
+def check_publication(root: Path | None, manifest: dict[str, Any], files: dict[str, Any], *,
                       shakedown_manifest: tuple[Any, ...] | None = None) -> None:
     """Every check a set's publication makes before anything is written, shared by `write_set` and the
     `manifest` command (PR5 round 2, finding 6): `files` maps each manifest file name to its document.
@@ -1155,6 +1156,8 @@ def check_publication(root: Path, manifest: dict[str, Any], files: dict[str, Any
             raise PlanError(f"{manifest['namespace']}/{manifest['run']}/{manifest['set']}: {INVALID_PROBE_REASON}")
     if manifest["namespace"] in RESTART_NAMESPACES:
         import read_sets  # local import avoids module-load cycle
+        if root is None:
+            raise PlanError("a restart namespace's set lies in <root>/<namespace>/<run>/<set>")
         read_sets.verify_d8_v3_against_root(Path(root), manifest, shakedown_manifest=shakedown_manifest)
         if manifest["namespace"] in M5_RESTART_NAMESPACES and manifest["kind"] == "plans":
             spec = shakedown_manifest if isinstance(shakedown_manifest, read_sets.M5ManifestSpec) else None
@@ -1461,7 +1464,11 @@ def main(argv: list[str] | None = None) -> int:
                   if args.m5_manifest is not None else None)
         # PR5 round 2 (finding 6): the same publication checks as write_set, on the documents just hashed.
         files = {f"{folder}/{p.name}": strict_loads(pod_record.read_regular(p)) for p in paths}
-        check_publication(args.set_dir.parents[2], doc, files, shakedown_manifest=sm)
+        # PR5 round 4 (advisory): a short relative --set-dir names the same set as its absolute form. The root of
+        # <root>/<namespace>/<run>/<set> comes from the absolute path, and only a restart namespace needs it.
+        absolute = Path(os.path.abspath(args.set_dir))
+        root = absolute.parents[2] if len(absolute.parents) > 2 else None
+        check_publication(root, doc, files, shakedown_manifest=sm)
         (args.set_dir / "manifest.json").write_bytes(serialize(doc).encode("utf-8"))
         return 0
     text = serialize(doc)

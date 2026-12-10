@@ -19,13 +19,13 @@ use mtg_kernel::cube_pilot_adapter_v1::{
 };
 use mtg_kernel::cube_seat_v1::PilotSampleCounts;
 use mtg_kernel::cube_training_driver_v1::{
-    set_fixture_m5_phases, Checkpoint, M5Phase, M5Sizing, PilotPin,
+    m5_run_id, m5_run_phase, set_fixture_m5_phases, Checkpoint, M5Phase, M5Sizing, PilotPin,
 };
 use mtg_kernel::expanded_deck_training_v1::cube_d9_collector_v1::write_fixture_export_v1;
 use std::collections::BTreeMap;
 
 /// B1 and K1 updates under the short configuration.
-const SHORT: (u64, u64) = (16, 16);
+pub(super) const SHORT: (u64, u64) = (16, 16);
 
 /// The in-process stand-in for P1 while the fixture trains B1 and K1: natural
 /// games with authoritative seats and null-sourced pilot-path counts, which
@@ -97,7 +97,7 @@ fn short_q8() -> Value {
 
 /// The thread's short configuration and host, which every launch of the
 /// fixture's lineage needs on its own thread.
-fn short_thread() {
+pub(super) fn short_thread() {
     set_fixture_m5_phases(Some(SHORT));
     m5_set_host(Some("host-a"));
 }
@@ -110,10 +110,12 @@ fn train(root: &Path, spec: &Value, run: &str) {
     let args = m5_args(root, "m5-run", run);
     let config = m5::config(&args, &inputs, &admitted, run, OpenIntent::Run).unwrap();
     let mut driver = if run.starts_with('b') {
+        // Round 4: lineage n's genesis seed, i<n>.
+        let genesis = format!("i{}", m5_run_phase(run).unwrap().1);
         let init = seed(&[
             SeedPart::Str("m5-train"),
             SeedPart::Str("pod"),
-            SeedPart::Str("i1"),
+            SeedPart::Str(&genesis),
             SeedPart::Int(0),
         ])
         .unwrap();
@@ -136,26 +138,63 @@ fn train(root: &Path, spec: &Value, run: &str) {
 /// their ends, with their training entries. `spec` pins that manifest, whose
 /// prefix is K1's preparation's; `before_k1` is the manifest text without
 /// K1's entry.
-struct Lineage {
-    root: Scratch,
-    spec: Value,
-    before_k1: String,
+pub(super) struct Lineage {
+    pub(super) root: Scratch,
+    pub(super) spec: Value,
+    pub(super) before_k1: String,
+    /// Round 4: the restart lineage n (1, or a restart's 2).
+    pub(super) n: u64,
+}
+
+impl Lineage {
+    /// The lineage's B1 and K1 run ids (b<n>, and k1 or k1r<n>).
+    pub(super) fn runs(&self) -> (String, String) {
+        (
+            m5_run_id(M5Phase::B1, self.n),
+            m5_run_id(M5Phase::K1, self.n),
+        )
+    }
 }
 
 fn trained_lineage() -> Lineage {
+    trained_lineage_of(1)
+}
+
+/// Round 4: lineage `n` trained through K1. A restart lineage (n > 1) starts
+/// under the lead's signed restart entry (6), at its own genesis (seed i<n>).
+pub(super) fn trained_lineage_of(n: u64) -> Lineage {
     let root = Scratch::new();
     let (_, mut spec) = m5_certified_fixture(&root.0);
     short_thread();
+    let (b, k1) = (m5_run_id(M5Phase::B1, n), m5_run_id(M5Phase::K1, n));
+    let note = (n > 1).then(|| {
+        write_pin(
+            &root.0,
+            "entry-6.note.md",
+            format!("Restart lineage {n}.\n\nResearch lead, fixture restart\n").as_bytes(),
+        )
+    });
     let short = |spec: &mut Value, state: &str| {
-        let manifest = m5_manifest_with(spec, json!({}), state, short_q8(), json!({}));
+        let mut manifest = m5_manifest_with(spec, json!({}), state, short_q8(), json!({}));
+        if let Some(note) = &note {
+            append_entry(
+                &mut manifest,
+                6,
+                "restart",
+                json!({"lineage":n,"signature_line":"Research lead, fixture restart",
+                    "note_path":"entry-6.note.md","note_sha256":note["sha256"],
+                    "initial_state_sha256":state}),
+            );
+        }
         m5_use_manifest(&root.0, spec, &manifest);
         spec["initial_state_sha256"] = json!(state);
     };
     short(&mut spec, &"00".repeat(32));
-    let genesis = m5_genesis(&m5_args(&root.0, "m5-prepare", "b1"), &spec);
+    let genesis = m5_genesis_of(&m5_args(&root.0, "m5-prepare", &b), &spec, &b);
     short(&mut spec, &genesis);
     let mut manifest = String::new();
-    for (seq, run) in [(6, "b1"), (7, "k1")] {
+    let first = if n > 1 { 7 } else { 6 };
+    for (seq, run) in [(first, b.as_str()), (first + 1, k1.as_str())] {
         spec["manifest_prefix_sha256"] = spec["manifest"]["sha256"].clone();
         let prepared = m5_launch(&m5_args(&root.0, "m5-prepare", run), &spec)
             .unwrap()
@@ -173,11 +212,12 @@ fn trained_lineage() -> Lineage {
         m5_use_manifest(&root.0, &mut spec, &manifest);
         spec["manifest_prefix_sha256"] = prepared["prefix_sha256"].clone();
         train(&root.0, &spec, run);
-        if run == "k1" {
+        if run == k1 {
             return Lineage {
                 root,
                 spec,
                 before_k1: before,
+                n,
             };
         }
     }
@@ -185,7 +225,7 @@ fn trained_lineage() -> Lineage {
 }
 
 /// Every file and directory under `from`, copied to `to`.
-fn copy_tree(from: &Path, to: &Path) {
+pub(super) fn copy_tree(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -201,9 +241,10 @@ fn copy_tree(from: &Path, to: &Path) {
 
 /// A fresh copy of the lineage root: the stores, the host records and the
 /// pinned inputs the spec names (whose paths stay the template's).
-fn copy_of(lineage: &Lineage) -> Scratch {
+pub(super) fn copy_of(lineage: &Lineage) -> Scratch {
     let copy = Scratch::new();
-    for name in ["b1", "k1", "m5-timing"] {
+    let (b, k1) = lineage.runs();
+    for name in [b.as_str(), k1.as_str(), "m5-timing"] {
         copy_tree(&lineage.root.0.join(name), &copy.0.join(name));
     }
     copy
@@ -215,7 +256,7 @@ fn whole(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
 }
 
 /// The roster K1 hands on, by entry: B1's checkpoints 0 and 16 and K1's 16.
-fn k1_roster(root: &Path) -> Vec<(String, u64, String)> {
+pub(super) fn k1_roster(root: &Path) -> Vec<(String, u64, String)> {
     let last: Checkpoint = serde_json::from_slice(
         &fs::read(root.join(format!(
             "k1/updates/update-{:04}/checkpoint.json",
@@ -241,7 +282,7 @@ fn k1_roster(root: &Path) -> Vec<(String, u64, String)> {
 /// `m5_pilot` entry. Returns the gate's pin and the scripted worker that serves
 /// it.
 #[allow(clippy::type_complexity)]
-fn with_gate_5(
+pub(super) fn with_gate_5(
     root: &Path,
     spec: &mut Value,
 ) -> (
@@ -287,7 +328,9 @@ fn with_gate_5(
 /// whole root unchanged (no lineage lock either); returns the messages.
 /// A refusal's recovery, the run that failed and the run requested (round 3:
 /// a K2 prerequisite's refusal names K1 and K2).
-fn refusal_of(error: &(dyn std::error::Error + 'static)) -> (m5::Recovery, String, String) {
+pub(super) fn refusal_of(
+    error: &(dyn std::error::Error + 'static),
+) -> (m5::Recovery, String, String) {
     let typed = error
         .downcast_ref::<m5::InterruptedPreparation>()
         .or_else(|| {
@@ -352,12 +395,12 @@ fn both_refused(root: &Path, spec: &Value) -> Vec<(String, m5::Recovery, String)
 }
 
 /// K1's final update folder in `root`.
-fn k1_last(root: &Path) -> PathBuf {
+pub(super) fn k1_last(root: &Path) -> PathBuf {
     root.join(format!("k1/updates/update-{:04}", SHORT.1 - 1))
 }
 
 /// K1's copy of B1's update-16 snapshot in `root` (an inherited file).
-fn inherited_b1_16(root: &Path) -> PathBuf {
+pub(super) fn inherited_b1_16(root: &Path) -> PathBuf {
     let roster = k1_roster(root);
     let (_, _, path) = roster
         .iter()
@@ -366,7 +409,7 @@ fn inherited_b1_16(root: &Path) -> PathBuf {
     root.join("k1").join(path)
 }
 
-fn truncate(path: &Path) {
+pub(super) fn truncate(path: &Path) {
     let bytes = fs::read(path).unwrap();
     fs::write(path, &bytes[..bytes.len() / 2]).unwrap();
 }
@@ -704,9 +747,15 @@ fn pr5_r2_k2_on_a_lineage_trained_through_its_snapshots() {
                 "{what}: the message names its expected text"
             );
             if *what == "an unreadable manifest" {
+                // Refinement 8: with the pinned manifest unreadable the
+                // lineage's binding is unknown, so the input refusal for k2
+                // gets the effective kind that resolves the store and clears
+                // nothing (round 4: round 3 expected the input kind itself).
                 assert!(
-                    recovery == m5::Recovery::RestoreInput && run == "k2",
-                    "{what}: an input refusal for k2"
+                    recovery == m5::Recovery::ResolveStore
+                        && run == "k2"
+                        && message.contains("nothing is cleared"),
+                    "{what}: an input refusal for k2 under an unknown binding"
                 );
             } else {
                 assert!(

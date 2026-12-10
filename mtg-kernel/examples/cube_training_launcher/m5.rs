@@ -90,10 +90,10 @@ use mtg_kernel::cube_read_plan_v1::{sha256_hex, verify_m5_panel_pin};
 use mtg_kernel::cube_seat_v1::GamePilot;
 use mtg_kernel::cube_training_driver_v1::{
     load_checkpoint_read_only_bytes_v1, m5_panel_digest, m5_pilot_config_sha256, m5_run_id,
-    m5_run_phase, verify_m5_manifest_bytes, CensusBaselinePin, CensusEvidence, Checkpoint, M5Phase,
-    M5RunBinding, M5Sizing, OpenIntent, PilotPin, PilotProvider, ResumeAuthorization, RunConfig,
-    TrainingDriver, TrainingDriverError, M4_SMOKE_NAMESPACE, M5_CENSUS_DRAFTED_BLOCKS,
-    M5_CENSUS_DRAFTED_GAMES, M5_NAMESPACE,
+    m5_run_phase, verify_m5_manifest_bytes, CensusBaselinePin, CensusEvidence, Checkpoint,
+    ContinuationError, M5Phase, M5RunBinding, M5Sizing, OpenIntent, PilotPin, PilotProvider,
+    ResumeAuthorization, RunConfig, TrainingDriver, TrainingDriverError, M4_SMOKE_NAMESPACE,
+    M5_CENSUS_DRAFTED_BLOCKS, M5_CENSUS_DRAFTED_GAMES, M5_NAMESPACE,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1043,9 +1043,10 @@ pub(super) enum Recovery {
     /// PR5 (rulings Q3): K2 without Gate 5 waits for the gate's signed entry;
     /// nothing is cleared.
     AwaitGate,
-    /// PR5 round 3 (item 1): K2's prerequisite, its lineage's completed K1,
-    /// does not stand; the lead repairs K1 by its own recovery; nothing is
-    /// cleared.
+    /// PR5 round 3 (item 1; round 4 finding 1): a prerequisite of K2, its
+    /// lineage's completed B1 or K1, does not stand; the lead repairs the run
+    /// the refusal names by that run's own recovery; nothing of K2 is cleared
+    /// or resumed.
     Prerequisite,
 }
 
@@ -1132,10 +1133,19 @@ pub(super) fn recovery_advice(
         (Recovery::RecoverReceipt, _) => format!(
             "{requested} is prepared and its files are healthy; only writing the receipt failed: have the lead recover the receipt from the prepared files (run.json and checkpoint 0); nothing is cleared"
         ),
-        (Recovery::Prerequisite, _) => format!(
-            "{requested} needs its lineage's completed K1 ({k1}): have the lead inspect and repair {k1} by its own recovery, then rerun {requested}; nothing is cleared",
-            k1 = m5_run_id(M5Phase::K1, lineage)
-        ),
+        (Recovery::Prerequisite, _) => {
+            let earlier = match phase {
+                M5Phase::B1 => "no earlier run".to_owned(),
+                M5Phase::K1 => format!("its lineage's completed B1 ({builder})"),
+                M5Phase::K2 => format!(
+                    "its lineage's completed B1 ({builder}) and K1 ({})",
+                    m5_run_id(M5Phase::K1, lineage)
+                ),
+            };
+            format!(
+                "{requested} stands on {earlier}: have the lead inspect and repair the run this refusal names by that run's own recovery, then rerun {requested}; nothing is cleared"
+            )
+        }
         (Recovery::AwaitGate, _) => format!(
             "{requested} starts once Gate 5's gate entry is in M5-MANIFEST.md; nothing is cleared"
         ),
@@ -2061,6 +2071,19 @@ struct Plan {
     p1: Option<D9Binding>,
 }
 
+/// Tests (round 4): K2's checked predecessor, as K2's plan reads it, for the
+/// driver's continuation calls on an actual M5 lineage.
+#[cfg(test)]
+pub(super) fn test_checked_k1(
+    args: &Args,
+    inputs: &M5Inputs,
+    admitted: &Admitted,
+    lineage: u64,
+) -> ResultBox<(RunConfig, TrainingDriver)> {
+    let shared = SharedPins::read(inputs, admitted)?;
+    checked_k1(args, inputs, admitted, lineage, &shared)
+}
+
 /// `execute_locked` taking the lineage lock itself (tests; `launch` takes it
 /// before admission and calls `execute_locked`).
 #[cfg(test)]
@@ -2251,7 +2274,7 @@ fn k2_entry(
     }
     let shared = SharedPins::read(inputs, admitted)?;
     if let Err(error) = checked_k1(args, inputs, admitted, lineage, &shared) {
-        return Err(prerequisite(&args.run, &k1_run, binding, error));
+        return Err(prerequisite_failure(&args.run, &k1_run, binding, error));
     }
     Err(Box::new(K2Paused(InterruptedPreparation {
         run: args.run.clone(),
@@ -2263,11 +2286,12 @@ fn k2_entry(
     })))
 }
 
-/// PR5 round 3 (item 1): a K2 launch whose prerequisite, its lineage's K1,
-/// does not stand. It names the requested run (K2), the run that failed (K1)
-/// and the typed cause, which it keeps as its source; its advice sends the lead
-/// to K1 and clears nothing, on both commands. Damage local to K2 is not this:
-/// it keeps K2's own recovery.
+/// PR5 round 3 (item 1; round 4 finding 1): a K2 launch whose prerequisite,
+/// its lineage's completed B1 or K1, does not stand. It names the requested run
+/// (K2), the run that failed (B1 or K1, with its restart suffix: the run whose
+/// files were read) and the typed cause, which it keeps as its source; its
+/// advice sends the lead to that run and clears nothing, on both commands.
+/// Damage local to K2 is not this: it keeps K2's own recovery.
 #[derive(Debug)]
 pub(super) struct PrerequisiteFailure {
     pub(super) refusal: InterruptedPreparation,
@@ -2299,21 +2323,26 @@ fn cause_kind(cause: &(dyn std::error::Error + 'static)) -> &'static str {
     }
 }
 
-/// `cause`, a failure of `k1_run` met while launching `requested`, as its
-/// typed prerequisite refusal.
+/// `cause`, a failure of the prerequisite `run` (B1 or K1) met while launching
+/// `requested`, as its typed prerequisite refusal.
 fn prerequisite(
     requested: &str,
-    k1_run: &str,
+    run: &str,
     binding: Binding,
     cause: Box<dyn std::error::Error>,
 ) -> Box<dyn std::error::Error> {
+    let phase = match m5_run_phase(run) {
+        Some((M5Phase::B1, _)) => "B1",
+        Some((M5Phase::K1, _)) => "K1",
+        _ => "earlier run",
+    };
     let state = format!(
-        "is not a completed K1 that {requested} can continue ({}: {cause})",
+        "is not a completed {phase} that {requested} stands on ({}: {cause})",
         cause_kind(cause.as_ref())
     );
     Box::new(PrerequisiteFailure {
         refusal: InterruptedPreparation {
-            run: k1_run.to_owned(),
+            run: run.to_owned(),
             requested: requested.to_owned(),
             host: None,
             state,
@@ -2322,6 +2351,45 @@ fn prerequisite(
         },
         cause,
     })
+}
+
+/// Round 4 (finding 1): a continuation's failure met launching `requested`. A
+/// predecessor's (the run the driver names: B1 or K1) is the prerequisite
+/// refusal naming that run; the continuation's own keeps its type, for K2's
+/// own classification.
+fn continuation_failure(
+    requested: &str,
+    binding: &Binding,
+    error: ContinuationError,
+) -> Box<dyn std::error::Error> {
+    match error {
+        ContinuationError::Predecessor { run, error } => {
+            prerequisite(requested, &run, binding.clone(), Box::new(error))
+        }
+        ContinuationError::Own(error) => Box::new(error),
+    }
+}
+
+/// Round 4 (finding 1): a failure of [`checked_k1`] met launching `requested`,
+/// as the prerequisite refusal naming the run it read: the run a driver
+/// [`ContinuationError`] names (B1 for a roster origin in B1's store), else K1.
+fn prerequisite_failure(
+    requested: &str,
+    k1_run: &str,
+    binding: Binding,
+    error: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    match error.downcast::<ContinuationError>() {
+        Ok(failure) => match *failure {
+            ContinuationError::Predecessor { run, error } => {
+                prerequisite(requested, &run, binding, Box::new(error))
+            }
+            ContinuationError::Own(error) => {
+                prerequisite(requested, k1_run, binding, Box::new(error))
+            }
+        },
+        Err(error) => prerequisite(requested, k1_run, binding, error),
+    }
 }
 
 /// PR5 round 2 (items 1 to 3): K2's one checked predecessor, read-only, for
@@ -2365,7 +2433,8 @@ fn checked_k1(
     let saved = verify_m5_run(&previous, k1_entry, &admitted.machine_host)?;
     let previous = predecessor_plan(previous, saved);
     previous.preflight_open()?;
-    TrainingDriver::check_predecessor_league(&previous)?;
+    // Round 4 (finding 1): each roster origin's failure names the run read.
+    TrainingDriver::check_predecessor_league_by_run(&previous)?;
     let k1 =
         TrainingDriver::open_existing_pick_phase(previous.clone(), admitted.tables.rows.clone())?;
     Ok((previous, k1))
@@ -2543,12 +2612,24 @@ fn plan(
         )?,
     };
     if (!args.prepare && is_builder) || (args.prepare && !is_builder) {
-        let stored = store_read(&builder_config.root.join("initial/checkpoint.json"))?;
-        // Round 24 finding 4: a truncated or damaged stored checkpoint is
-        // typed store damage.
-        let (stored, _, _) = load_checkpoint_read_only_bytes_v1(&stored, &admitted.tables.table)?;
-        if stored.state_sha256 != expected_initial {
-            return Err("stored builder initial checkpoint state sha256 mismatch".into());
+        let check_stored = || -> ResultBox<()> {
+            let stored = store_read(&builder_config.root.join("initial/checkpoint.json"))?;
+            // Round 24 finding 4: a truncated or damaged stored checkpoint is
+            // typed store damage.
+            let (stored, _, _) =
+                load_checkpoint_read_only_bytes_v1(&stored, &admitted.tables.table)?;
+            if stored.state_sha256 != expected_initial {
+                return Err("stored builder initial checkpoint state sha256 mismatch".into());
+            }
+            Ok(())
+        };
+        match check_stored() {
+            // Round 4 (finding 1): for K2, B1's stored checkpoint 0 is a
+            // prerequisite read; its failure names B1 and clears nothing.
+            Err(error) if phase == M5Phase::K2 => {
+                return Err(prerequisite(run, &builder_run, Binding::ThisHost, error));
+            }
+            checked => checked?,
         }
     }
     // Refinement 7: B1's run.json is built in memory with the driver's own
@@ -2600,13 +2681,15 @@ fn plan(
         // Round 3 item 1: every K1 step is K2's prerequisite: its failure names
         // K1 and its cause, with advice that clears nothing; only the checks
         // of what K2 itself persisted keep K2's own recovery.
+        // Round 4 (finding 1): each read names the run it reads (B1 or K1,
+        // their roster origins, stop records and final endpoints); only what
+        // K2 persisted keeps K2's own recovery.
         let k1_run = m5_run_id(M5Phase::K1, lineage);
-        let k1_failed = |error| prerequisite(run, &k1_run, Binding::ThisHost, error);
-        let (previous, k1) =
-            checked_k1(args, inputs, admitted, lineage, &shared).map_err(k1_failed)?;
-        let files = TrainingDriver::planned_continuation_files(&k1, &config)
-            .map_err(|error| k1_failed(error.into()))?;
+        let (previous, k1) = checked_k1(args, inputs, admitted, lineage, &shared)
+            .map_err(|error| prerequisite_failure(run, &k1_run, Binding::ThisHost, error))?;
+        let failed = |error| continuation_failure(run, &Binding::ThisHost, error);
         if args.prepare {
+            let files = TrainingDriver::planned_continuation_files(&k1, &config).map_err(failed)?;
             for (path, bytes) in files {
                 check_generated(&path, &bytes, machine)?;
                 if path == "run.json" {
@@ -2616,7 +2699,7 @@ fn plan(
                 }
             }
         } else {
-            TrainingDriver::check_continuation_store(&k1, &config)?;
+            TrainingDriver::check_continuation_store(&k1, &config).map_err(failed)?;
         }
         drop(k1);
         Some(previous)
@@ -2794,20 +2877,25 @@ fn apply(
                 // PR5: K2 continues its lineage's completed K1, opened read-only:
                 // a preparation starts the continuation, and a reopen (round 2
                 // item 3) opens only on what that K1 still supports.
-                // Round 3 item 1: K1's open and derivation are K2's
-                // prerequisite; the continuation's own writes and checks keep
-                // K2's recovery.
+                // Round 3 item 1 and round 4 finding 1: K1's open is K2's
+                // prerequisite; the start and the reopen check K1 again
+                // independently of the plan, each predecessor failure naming
+                // the run it read; the continuation's own writes and checks
+                // keep K2's recovery.
                 let k1_run = previous.run.clone();
-                let k1_failed = |error: TrainingDriverError| {
-                    prerequisite(run, &k1_run, Binding::ThisHost, error.into())
-                };
                 let k1 = TrainingDriver::open_existing_pick_phase(previous, rows.clone())
-                    .map_err(k1_failed)?;
-                TrainingDriver::planned_continuation_files(&k1, &config).map_err(k1_failed)?;
+                    .map_err(|error| prerequisite(run, &k1_run, Binding::ThisHost, error.into()))?;
+                let failed = |error| continuation_failure(run, &Binding::ThisHost, error);
+                #[cfg(test)]
+                TEST_AFTER_PLAN.with(|hook| {
+                    if let Some(hook) = hook.borrow().as_ref() {
+                        hook(&args.root);
+                    }
+                });
                 if args.prepare {
-                    TrainingDriver::start_continuation(&k1, config)?
+                    TrainingDriver::start_continuation(&k1, config).map_err(failed)?
                 } else {
-                    TrainingDriver::open_continuation(&k1, config)?
+                    TrainingDriver::open_continuation(&k1, config).map_err(failed)?
                 }
             } else {
                 let builder = open_builder(previous)?;
@@ -2938,6 +3026,16 @@ fn apply(
         }
         Ok(clean)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests (round 4, finding 1): runs on K2's apply, after the plan and K1's
+    /// read-only open, before the continuation's start or reopen checks K1
+    /// again (a change between plan and apply), with the lineage root.
+    #[allow(clippy::type_complexity)]
+    pub(super) static TEST_AFTER_PLAN: std::cell::RefCell<Option<Box<dyn Fn(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]

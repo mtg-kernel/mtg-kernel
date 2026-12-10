@@ -460,6 +460,22 @@ def sample_variance(defined: list[Fraction]) -> Fraction | None:
 SIZING_NO_SPREAD = "fewer than two defined units: no estimable sample spread"
 
 
+def check_one_probe_attempt(read: str, section: dict[str, Any], sets: list[dict[str, Any]]) -> None:
+    """PR5 round 4 (finding 5): a D14 probe reads one declared attempt, checked before any void or count is
+    computed: exactly one set (an interrupted attempt and its replacement are never pooled; a duplicate is no
+    second set), whose declared units are the section's number of units, a restart at its new origin included,
+    and whose plans cover exactly those units. An attempt whose execution is incomplete is still one attempt."""
+    if len(sets) != 1:
+        raise ReadError(f"the probe {read} reads one declared attempt in one set, not {len(sets)} sets")
+    first, end = sets[0]["manifest"]["units"]
+    units = range(first, end)
+    if len(units) != section["units"]:
+        raise ReadError(f"the probe has {section['units']} units in one set")
+    planned = sorted({p["unit"] for p in sets[0]["plans"].values()})
+    if planned != list(units):
+        raise ReadError(f"the probe's plans cover units {planned}, not its declared units [{first}, {end})")
+
+
 def void_probe_sizing(read: str, family: str, records: dict[int, dict[str, Any]],
                       plans: dict[int, dict[str, Any]], reason: str) -> tuple[dict[str, Any], list[Any]]:
     """PR5 round 3 (item 4; A6.18, A6.3, A6.7 and the signed December 10 erratum): a void probe supplies no count,
@@ -468,15 +484,40 @@ def void_probe_sizing(read: str, family: str, records: dict[int, dict[str, Any]]
     of each of its pods was recorded (a partial final pod leaves its unit unavailable, never filled with halts,
     never paired with another unit), and an unplayed game is never imputed. Per scoring: planned, complete,
     unavailable and defined units, and the sample spread when two or more units are defined (a zero spread
-    included). Returns the rows and the complete units' statistics (for the (c) diagnostics)."""
+    included). Returns the rows and the complete units' statistics (for the (c) diagnostics).
+
+    PR5 round 4 (finding 6; A6.3, A6.10-11): an (a) unit's contrasts are available separately. Its two mirrors
+    interleave candidate games (even indices) and stated games (odd indices; read_plans.pairing_games), so the
+    candidate row is complete when, in both mirrors, the recorded candidate games are exactly the planned ones,
+    the stated row likewise, and the interaction needs both. The probe's count statistic is the candidate edge:
+    its complete units give the spread; each contrast's availability is reported by scoring."""
     layout = read_plans.FAMILIES[family]["layout"]
     planned = sorted({p["unit"] for p in plans.values()})
 
     def pods(unit: int) -> tuple[int, ...]:
         return (2 * unit, 2 * unit + 1) if layout == "a" else (unit,)
-    complete = [u for u in planned
-                if all(pod in records and pod in plans and len(records[pod]["games"]) == len(plans[pod]["games"])
-                       for pod in pods(u))]
+
+    def row_complete(unit: int, parity: int) -> bool:
+        for pod in pods(unit):
+            if pod not in records or pod not in plans:
+                return False
+            want = {g["game"] for g in plans[pod]["games"] if g["game"] % 2 == parity}
+            have = [g["game"] for g in records[pod]["games"] if g["game"] % 2 == parity]
+            if len(have) != len(set(have)) or set(have) != want:
+                return False
+        return True
+    contrasts: dict[str, tuple[list[int], Callable]] = {}
+    if layout == "a":
+        candidate = [u for u in planned if row_complete(u, 0)]
+        stated = [u for u in planned if row_complete(u, 1)]
+        contrasts = {"candidate_edge": (candidate, stat_a_candidate),
+                     "stated_edge": (stated, stat_a_stated),
+                     "interaction": ([u for u in candidate if u in stated], stat_a_interaction)}
+        complete = candidate
+    else:
+        complete = [u for u in planned
+                    if all(pod in records and pod in plans
+                           and len(records[pod]["games"]) == len(plans[pod]["games"]) for pod in pods(u))]
     if layout == "a":
         unit_list = units_a(records, plans, complete)
         primary = stat_a_candidate
@@ -499,6 +540,11 @@ def void_probe_sizing(read: str, family: str, records: dict[int, dict[str, Any]]
             row["spread"] = SIZING_NO_SPREAD
         else:
             row["s_squared"] = _num(variance)
+        if contrasts:
+            row["contrasts"] = {
+                name: {"units_complete": len(units), "units_unavailable": len(planned) - len(units),
+                       "units_defined": sum(stat(u, sc) is not None for u in units_a(records, plans, units))}
+                for name, (units, stat) in contrasts.items()}
         rows[sc] = row
     return rows, unit_list
 
@@ -1387,6 +1433,8 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
             shakedown_manifest=shakedown_manifest,
         )
     _check_declared_pins(declaration, family, sets, a6_info)
+    if read in SIZED_GATE:
+        check_one_probe_attempt(read, section, sets)
     if peer_sets is not None:
         if read not in ("b", "c", "b_prime"):
             raise ReadError(f"peer_sets is only valid for reads b, c, or b_prime (not {read!r})")

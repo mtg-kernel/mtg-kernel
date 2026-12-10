@@ -198,6 +198,13 @@ fn k2(scratch: &Scratch) -> RunConfig {
     segment(&scratch.0.join("k2"), "k2", Segment::PickPhase, 1, gate())
 }
 
+/// Round 4 (finding 2): `config` as a fresh, proof-free preparation, the only
+/// open that starts a continuation.
+fn fresh(mut config: RunConfig) -> RunConfig {
+    config.open_intent = OpenIntent::PrepareFresh;
+    config
+}
+
 #[test]
 fn pr5_k2_carries_k1s_final_state_unchanged_and_plays_the_gate() {
     let scratch = Scratch::new("carry");
@@ -209,7 +216,7 @@ fn pr5_k2_carries_k1s_final_state_unchanged_and_plays_the_gate() {
         read_json(&scratch.0.join("k1/updates/update-0001/checkpoint.json")).unwrap();
     let planned = TrainingDriver::planned_continuation_files(&previous, &k2(&scratch)).unwrap();
     let provider = Provider::default();
-    let mut driver = TrainingDriver::start_continuation(&previous, k2(&scratch)).unwrap();
+    let mut driver = TrainingDriver::start_continuation(&previous, fresh(k2(&scratch))).unwrap();
     // The read-only predecessor is untouched.
     drop(previous);
     assert!(
@@ -291,7 +298,7 @@ fn pr5_r3_a_journal_only_continuation_opens_only_on_its_checked_predecessor() {
     lineage(&scratch, 1, 1);
     let previous = completed_k1(&scratch, 1);
     let planned = TrainingDriver::planned_continuation_files(&previous, &k2(&scratch)).unwrap();
-    drop(TrainingDriver::start_continuation(&previous, k2(&scratch)).unwrap());
+    drop(TrainingDriver::start_continuation(&previous, fresh(k2(&scratch))).unwrap());
     let root = scratch.0.join("k2");
     fs::remove_file(root.join("run.json")).unwrap();
     fs::remove_file(root.join("initial/checkpoint.json")).unwrap();
@@ -339,14 +346,14 @@ fn pr5_k2_needs_a_completed_pick_phase_and_writes_nothing_when_refused() {
     same_run.run = "k1".to_owned();
     for config in [with_boundary, other_namespace, same_run] {
         assert!(TrainingDriver::planned_continuation_files(&previous, &config).is_err());
-        assert!(TrainingDriver::start_continuation(&previous, config).is_err());
+        assert!(TrainingDriver::start_continuation(&previous, fresh(config)).is_err());
         assert!(!scratch.0.join("k2").exists());
     }
     // A builder segment is no pick phase to continue.
     let mut builder = segment(&scratch.0.join("b1"), "b1", Segment::BuilderOnly, 1, p1());
     builder.open_intent = OpenIntent::ReadCompletedBuilder;
     let builder = TrainingDriver::open(builder, rows(), 1234).unwrap();
-    assert!(TrainingDriver::start_continuation(&builder, k2(&scratch)).is_err());
+    assert!(TrainingDriver::start_continuation(&builder, fresh(k2(&scratch))).is_err());
     assert!(!scratch.0.join("k2").exists());
 }
 
@@ -360,15 +367,19 @@ fn pr5_k2_refuses_a_predecessor_whose_final_checkpoint_differs() {
     let mut published: Checkpoint = read_json(&path).unwrap();
     published.head_updates.pick += 1;
     fs::write(&path, json_bytes(&published).unwrap()).unwrap();
-    let error = TrainingDriver::start_continuation(&previous, k2(&scratch))
+    let error = TrainingDriver::start_continuation(&previous, fresh(k2(&scratch)))
         .err()
         .unwrap();
     assert!(
         matches!(
-            error,
+            error.error(),
             TrainingDriverError::Damaged(_) | TrainingDriverError::Invalid(_)
         ),
         "the refusal is typed damage or invalid"
+    );
+    assert!(
+        matches!(&error, ContinuationError::Predecessor { run, .. } if run == "k1"),
+        "the refusal is K1's, its final endpoint's"
     );
     assert!(!scratch.0.join("k2").exists());
 }
@@ -461,7 +472,7 @@ fn pr5_r2_a_proof_backed_k2_reopen_checks_its_k1_first() {
     let mut config = k2(&scratch);
     config.update_range = [0, 2];
     config.host_loss_policy = HostLossPolicy::ReplayInterruptedBatch;
-    let mut driver = TrainingDriver::start_continuation(&previous, config.clone()).unwrap();
+    let mut driver = TrainingDriver::start_continuation(&previous, fresh(config.clone())).unwrap();
     run(&mut driver, &provider, 1);
     drop(driver);
     // The host loss: batch 1 pending with partial rows, the marker surviving.
@@ -491,4 +502,210 @@ fn pr5_r2_a_proof_backed_k2_reopen_checks_its_k1_first() {
     assert_eq!(driver.next_update(), 1);
     run(&mut driver, &provider, 1);
     assert!(provider.0.lock().unwrap().iter().all(|pin| *pin == gate()));
+}
+
+#[test]
+fn pr5_r4_a_continuation_starts_only_fresh_and_proof_free() {
+    // Round 4 (finding 2): only a fresh, proof-free preparation starts a
+    // continuation. K2's journal alone stands (its checkpoint 0 re-sealed
+    // without the lineage it inherited): every start refuses before any write
+    // (a run open, a preparation of an existing store, a preparation with a
+    // resume proof), and the full comparison refuses that journal.
+    let scratch = Scratch::new("fresh");
+    lineage(&scratch, 1, 1);
+    let previous = completed_k1(&scratch, 1);
+    drop(TrainingDriver::start_continuation(&previous, fresh(k2(&scratch))).unwrap());
+    let root = scratch.0.join("k2");
+    fs::remove_file(root.join("run.json")).unwrap();
+    fs::remove_file(root.join("initial/checkpoint.json")).unwrap();
+    let journal = root.join("pick-boundary.json");
+    let mut record: BoundaryRecord = read_json(&journal).unwrap();
+    assert!(!record.checkpoint.lineage.is_empty(), "K1 left a lineage");
+    record.checkpoint.lineage.clear();
+    record.checkpoint.refresh_pin().unwrap();
+    fs::write(&journal, json_bytes(&record).unwrap()).unwrap();
+    let mut proved = fresh(k2(&scratch));
+    proved.resume = Some(resume_proof(&scratch.0, "test/k2", 0));
+    let before = tree(&root);
+    for (what, config, says) in [
+        ("a run open", k2(&scratch), "fresh, proof-free"),
+        (
+            "a preparation of an existing store",
+            fresh(k2(&scratch)),
+            "fresh segment directory",
+        ),
+        (
+            "a preparation with a resume proof",
+            proved,
+            "fresh, proof-free",
+        ),
+    ] {
+        let error = TrainingDriver::start_continuation(&previous, config)
+            .err()
+            .expect("the start is refused");
+        assert!(error.to_string().contains(says), "{what}: its refusal");
+        assert!(tree(&root) == before, "{what}: the store is unchanged");
+    }
+    let error = TrainingDriver::open_continuation(&previous, k2(&scratch))
+        .err()
+        .expect("the re-sealed journal is refused");
+    assert!(
+        matches!(
+            error,
+            ContinuationError::Own(TrainingDriverError::Damaged(_))
+        ) && error.to_string().contains("committed endpoint"),
+        "the journal differs from K1's committed endpoint, K2's own damage"
+    );
+    assert!(tree(&root) == before, "the store is unchanged");
+}
+
+#[test]
+fn pr5_r4_a_builder_naming_a_predecessor_ends_the_roster_check() {
+    // Round 4 (finding 4): B1's run.json given K1's boundary (naming B1
+    // itself) is refused as damage, never followed, so the roster check of a
+    // continuation ends.
+    let scratch = Scratch::new("bounded");
+    lineage(&scratch, 1, 1);
+    let previous = completed_k1(&scratch, 1);
+    let k1: RunConfig = read_json(&scratch.0.join("k1/run.json")).unwrap();
+    assert!(k1.boundary.is_some(), "K1 names its builder");
+    let b1_path = scratch.0.join("b1/run.json");
+    let mut b1: RunConfig = read_json(&b1_path).unwrap();
+    b1.boundary = k1.boundary.clone();
+    fs::write(&b1_path, json_bytes(&b1).unwrap()).unwrap();
+    let error = TrainingDriver::planned_continuation_files(&previous, &k2(&scratch))
+        .err()
+        .expect("the continuation's roster check refuses");
+    assert!(
+        matches!(
+            &error,
+            ContinuationError::Predecessor { run, error: TrainingDriverError::Damaged(_) }
+                if run == "b1"
+        ) && error.to_string().contains("a builder inherits nothing"),
+        "the builder's boundary is B1's damage"
+    );
+    assert!(!scratch.0.join("k2").exists());
+}
+
+#[test]
+fn pr5_r4_each_predecessor_failure_names_the_run_it_read() {
+    // Round 4 (finding 1): a continuation's failures name the run they read:
+    // K1's stop records, final endpoint and its own snapshots are K1's, an
+    // origin snapshot in B1's store is B1's; K2's own copy is K2's. Each
+    // change comes after K1 is opened (as after a plan), and each start is
+    // refused before K2 is written.
+    let damage_snapshot = |path: PathBuf| {
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.insert(1, b' ');
+        fs::write(&path, bytes).unwrap();
+    };
+    type Damage = Box<dyn Fn(&Path, &str)>;
+    let cases: Vec<(&str, Damage, &str)> = vec![
+        (
+            "K1's stop ledger holds an unresolved stop",
+            Box::new(|root: &Path, _: &str| {
+                fs::create_dir_all(root.join("k1/stops")).unwrap();
+                fs::write(root.join("k1/stops/stop-0000.json"), b"{}").unwrap();
+            }),
+            "k1",
+        ),
+        (
+            "K1's final checkpoint truncated",
+            Box::new(|root: &Path, _: &str| {
+                let path = root.join("k1/updates/update-0000/checkpoint.json");
+                let bytes = fs::read(&path).unwrap();
+                fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+            }),
+            "k1",
+        ),
+        (
+            "B1's committed snapshot damaged",
+            Box::new(move |root: &Path, snapshot: &str| {
+                damage_snapshot(root.join("b1").join(snapshot))
+            }),
+            "b1",
+        ),
+        (
+            "K1's copy of B1's snapshot damaged",
+            Box::new(move |root: &Path, snapshot: &str| {
+                damage_snapshot(root.join("k1").join(snapshot))
+            }),
+            "k1",
+        ),
+    ];
+    for (what, damage, run) in &cases {
+        let scratch = Scratch::new("attributed");
+        lineage(&scratch, 1, 1);
+        let previous = completed_k1(&scratch, 1);
+        damage(&scratch.0, &previous.league[0].path);
+        let error = TrainingDriver::start_continuation(&previous, fresh(k2(&scratch)))
+            .err()
+            .expect("the start is refused");
+        assert!(
+            matches!(&error, ContinuationError::Predecessor { run: failed, .. } if failed == run),
+            "{what}: the start names the run it read"
+        );
+        assert!(!scratch.0.join("k2").exists(), "{what}: nothing is written");
+    }
+    // K2's own copy of an inherited snapshot: K2's own damage on its reopen.
+    let scratch = Scratch::new("own");
+    lineage(&scratch, 1, 1);
+    let previous = completed_k1(&scratch, 1);
+    drop(TrainingDriver::start_continuation(&previous, fresh(k2(&scratch))).unwrap());
+    let copy = scratch.0.join("k2").join(&previous.league[0].path);
+    let mut bytes = fs::read(&copy).unwrap();
+    bytes.insert(1, b' ');
+    fs::write(&copy, bytes).unwrap();
+    let before = tree(&scratch.0.join("k2"));
+    let error = TrainingDriver::open_continuation(&previous, k2(&scratch))
+        .err()
+        .expect("the reopen is refused");
+    assert!(
+        matches!(
+            error,
+            ContinuationError::Own(TrainingDriverError::Damaged(_))
+        ),
+        "K2's own copy is K2's damage"
+    );
+    assert!(
+        tree(&scratch.0.join("k2")) == before,
+        "the store is unchanged"
+    );
+}
+
+#[test]
+fn pr5_r4_a_proof_backed_reopen_names_k1s_failure() {
+    // Round 4 (finding 1): a K2 reopen recovering an L3 host loss under its
+    // signed resume entry, with K1's final checkpoint lost after K1 was
+    // opened: the refusal is K1's, before recovery writes anything; the
+    // interrupted batch stays pending.
+    let scratch = Scratch::new("proof-k1");
+    lineage(&scratch, 1, 1);
+    let previous = completed_k1(&scratch, 1);
+    let provider = Provider::default();
+    let mut config = k2(&scratch);
+    config.update_range = [0, 2];
+    config.host_loss_policy = HostLossPolicy::ReplayInterruptedBatch;
+    let mut driver = TrainingDriver::start_continuation(&previous, fresh(config.clone())).unwrap();
+    run(&mut driver, &provider, 1);
+    drop(driver);
+    let root = scratch.0.join("k2");
+    fs::create_dir_all(root.join("pending/update-0001/partial")).unwrap();
+    fs::write(root.join("runner-active.json"), b"null\n").unwrap();
+    let mut resumed = config;
+    resumed.resume = Some(resume_proof(&scratch.0, "test/k2", 1));
+    fs::remove_file(scratch.0.join("k1/updates/update-0000/checkpoint.json")).unwrap();
+    let before = tree(&root);
+    let error = TrainingDriver::open_continuation(&previous, resumed)
+        .err()
+        .expect("the reopen is refused");
+    assert!(
+        matches!(&error, ContinuationError::Predecessor { run, .. } if run == "k1"),
+        "the refusal is K1's"
+    );
+    assert!(tree(&root) == before, "nothing is written");
+    assert!(
+        root.join("pending/update-0001/partial").exists(),
+        "the batch stays pending"
+    );
 }

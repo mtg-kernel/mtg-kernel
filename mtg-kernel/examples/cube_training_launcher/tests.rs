@@ -1193,13 +1193,23 @@ fn m5_args(root: &Path, stage: &str, run: &str) -> Args {
 }
 
 fn m5_genesis(args: &Args, spec: &Value) -> String {
+    m5_genesis_of(args, spec, "b1")
+}
+
+/// PR5 round 4: the genesis digest of the B1 `run` of its lineage n, seeded
+/// with i<n> (D11.5 items 1 and 4).
+fn m5_genesis_of(args: &Args, spec: &Value, run: &str) -> String {
     let inputs: m5::M5Inputs = serde_json::from_value(spec.clone()).unwrap();
     let admitted = m5::admit(&inputs).unwrap();
-    let config = m5::config(args, &inputs, &admitted, "b1", OpenIntent::PrepareFresh).unwrap();
+    let config = m5::config(args, &inputs, &admitted, run, OpenIntent::PrepareFresh).unwrap();
+    let lineage = mtg_kernel::cube_training_driver_v1::m5_run_phase(run)
+        .unwrap()
+        .1;
+    let genesis = format!("i{lineage}");
     let init = seed(&[
         SeedPart::Str("m5-train"),
         SeedPart::Str("pod"),
-        SeedPart::Str("i1"),
+        SeedPart::Str(&genesis),
         SeedPart::Int(0),
     ])
     .unwrap();
@@ -3613,6 +3623,8 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
         ("k1", "b1"),
         ("k1r2", "b2"),
         ("k2", "b1"),
+        // Round 4 (finding 1): K2's restart suffix.
+        ("k2r2", "b2"),
     ] {
         let later = !run.starts_with('b');
         for kind in [
@@ -3642,19 +3654,26 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
                     (_, AwaitGate) => format!(
                         "{run} starts once Gate 5's gate entry is in M5-MANIFEST.md; nothing is cleared"
                     ),
-                    // PR5 round 3 (item 1): K2's prerequisite sends the lead to
-                    // the lineage's K1 and clears nothing.
+                    // PR5 round 3 (item 1; round 4 finding 1): a prerequisite
+                    // refusal names the lineage's earlier runs and sends the
+                    // lead to the one it names; nothing is cleared.
                     (_, Prerequisite) => {
-                        let k1 = mtg_kernel::cube_training_driver_v1::m5_run_phase(run)
-                            .map(|(_, lineage)| {
-                                mtg_kernel::cube_training_driver_v1::m5_run_id(
-                                    mtg_kernel::cube_training_driver_v1::M5Phase::K1,
-                                    lineage,
-                                )
-                            })
-                            .unwrap();
+                        use mtg_kernel::cube_training_driver_v1::{m5_run_id, m5_run_phase, M5Phase};
+                        let (phase, lineage) = m5_run_phase(run).unwrap();
+                        let earlier = match phase {
+                            M5Phase::B1 => "no earlier run".to_owned(),
+                            M5Phase::K1 => format!(
+                                "its lineage's completed B1 ({})",
+                                m5_run_id(M5Phase::B1, lineage)
+                            ),
+                            M5Phase::K2 => format!(
+                                "its lineage's completed B1 ({}) and K1 ({})",
+                                m5_run_id(M5Phase::B1, lineage),
+                                m5_run_id(M5Phase::K1, lineage)
+                            ),
+                        };
                         format!(
-                            "{run} needs its lineage's completed K1 ({k1}): have the lead inspect and repair {k1} by its own recovery, then rerun {run}; nothing is cleared"
+                            "{run} stands on {earlier}: have the lead inspect and repair the run this refusal names by that run's own recovery, then rerun {run}; nothing is cleared"
                         )
                     }
                     (_, RecoverReceipt) => format!(
@@ -3670,7 +3689,7 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
             }
         }
     }
-    assert_eq!(expected.len(), 220);
+    assert_eq!(expected.len(), 264);
     for (run, kind, binding, advice) in &expected {
         let row = format!("{run} {kind:?} {binding:?}");
         assert_eq!(
@@ -4645,3 +4664,9 @@ mod pr5_tests;
 #[cfg(feature = "m5-driver-fixtures")]
 #[path = "pr5_r2_tests.rs"]
 mod pr5_r2_tests;
+
+// PR5 round 4: actual M5 cases on trained short lineages (1 and the restart
+// lineage 2): prerequisite attribution, exact K2 binding, bounded rosters.
+#[cfg(feature = "m5-driver-fixtures")]
+#[path = "pr5_r4_tests.rs"]
+mod pr5_r4_tests;
