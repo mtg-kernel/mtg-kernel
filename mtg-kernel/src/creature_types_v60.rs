@@ -701,6 +701,14 @@ pub fn matches_effective_creature(
     let own_animation_record = native.zone == crate::state::Zone::Battlefield
         && native.v4.animation_timestamp.is_some()
         && definition.animation.is_some();
+    #[cfg(feature = "popular-202612-fixtures")]
+    if own_animation_record {
+        if let Some(matches) =
+            crate::popular_w05_v1::animated_type_match(state, object, represented)
+        {
+            return Ok(matches);
+        }
+    }
     if own_animation_record
         || crate::continuous_characteristics_v1::animation(state, object).is_some()
     {
