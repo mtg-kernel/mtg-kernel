@@ -165,6 +165,86 @@ class LagFollow(unittest.TestCase):
             resume()
 
 
+class LagConfigRead(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root / 'seg-00000.json'
+
+    def test_only_exact_new_bytes_skip_the_parse(self):
+        node = Node(self.root)
+        inputs = lag_inputs(node, 'snapshot', 16, 600.0)
+        base = chains.read(inputs['arms']['C']['base'])
+        # A deck marker collision must keep the ordinary sorted JSON and the correct lag value.
+        base['iterations'][0]['episodes'][0]['episode'].update(
+            registered=[{'name': 'A"\n\u03b1'}], label='__w5_deck_array__')
+        jwrite(inputs['arms']['C']['base'], base)
+        _, plan = chains.make_plan(jwrite(node.t / 'inputs.json', inputs))
+        arm = chains.load_arm(plan['arms']['C']['file']['path'])
+        manifest = Path(plan['chains']['c1']['manifest'])
+        ledger = node.ledger_source('c1')
+
+        def prepare(snapshot):
+            return chains.current_segment(arm, chains.read(manifest), manifest, ledger, lag_snapshot=snapshot)
+
+        fresh = chains.Lag16Snapshot()
+        s, path, native = prepare(fresh)
+        cfg = chains.read(path)
+        raw = (json.dumps(cfg, indent=1, sort_keys=True) + '\n').encode()
+        self.assertEqual(path.read_bytes(), raw)
+        self.assertEqual(fresh.raw, raw)
+        with mock.patch.object(json, 'loads', side_effect=AssertionError('unnecessary parse')), \
+                mock.patch.object(chains, 'Reaper') as reaper, \
+                mock.patch.object(chains, 'run_trainer', return_value=(0, False)):
+            chains.run_reaped(arm, path, None, self.root, native, lag_snapshot=fresh)
+            reaper.assert_called_once_with(native, None, True)
+        self.assertIsNone(fresh.raw)
+        restarted = chains.Lag16Snapshot()
+        self.assertEqual(prepare(restarted), (s, path, native))
+        self.assertIsNone(restarted.raw)
+        self.assertTrue(restarted.lagged(path))
+        self.assertEqual(len(chains.read(manifest)['segments']), 1)
+
+    def test_same_size_replacement_and_invalid_json_are_read_from_disk(self):
+        doc = dict(base_doc(), collection_policy_lag_v1=1, note='collection_policy_lag_v1')
+        snapshot = chains.Lag16Snapshot()
+        chains.write(self.path, doc, encode=snapshot.encode)
+        replacement = snapshot.raw.replace(b'"collection_policy_lag_v1": 1', b'"collection_policy_lag_v1": 0')
+        self.path.write_bytes(replacement)
+        self.assertFalse(snapshot.lagged(self.path))
+        chains.write(self.path, doc, encode=snapshot.encode)
+        self.path.write_bytes(snapshot.raw[:-2])
+        with self.assertRaises(json.JSONDecodeError):
+            snapshot.lagged(self.path)
+
+    def test_limit_and_archive_round_trip(self):
+        limit = 16 * 1024 * 1024
+        doc = dict(base_doc(), collection_policy_lag_v1=1, pad='')
+        doc['pad'] = 'x' * (limit - len(json.dumps(doc, indent=1, sort_keys=True)) - 1)
+        snapshot = chains.Lag16Snapshot()
+        chains.write(self.path, doc, encode=snapshot.encode)
+        self.assertEqual(len(snapshot.raw), limit)
+        pin = chains.pin(self.path)
+        self.assertTrue(snapshot.lagged(self.path))
+        raw = self.path.read_bytes()
+        compact = (json.dumps(doc, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        self.assertEqual(json.loads(compact), doc)
+        self.assertNotEqual(compact, raw)
+        with mock.patch.object(chains.os, 'replace', side_effect=OSError('interrupted')), \
+                self.assertRaisesRegex(OSError, 'interrupted'):
+            chains.compress_config(self.path)
+        self.assertEqual(chains.pin(self.path), pin)
+        chains.compress_config(self.path)
+        self.assertEqual(chains.config_bytes(self.path), raw)
+        self.assertEqual(retention.read_config(self.path), doc)
+        self.assertEqual(chains.compress_config(self.path), 0)
+        doc['pad'] += 'x'
+        chains.write(self.path, doc, encode=snapshot.encode)
+        self.assertEqual(self.path.stat().st_size, limit + 1)
+        self.assertIsNone(snapshot.raw)
+
+
 class LagIndexCache(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
