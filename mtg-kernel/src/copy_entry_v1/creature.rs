@@ -268,14 +268,21 @@ fn observes_entry_power(state: &GameState) -> bool {
 
 pub(crate) fn creature_observer_waiting(state: &GameState) -> bool {
     (!state.stack.is_empty() || state.engine.pending_effect.is_some())
-        && observes_entry_power(state)
+        && (observes_entry_power(state)
+            || crate::eternal_e5a_v1::active_permanents(
+                state,
+                crate::eternal_vintage_v1::ANOINTED_PEACEKEEPER,
+                None,
+            )
+            .next()
+            .is_some())
         && state
             .objects
             .iter()
             .any(|(_, live)| has_creature_copy_rule(CARD_DEFS[usize::from(live.card_def)].name))
 }
 
-/// A copied Mage must be named by the native entry owner before the zone
+/// Copied naming abilities need the native entry owner before the zone
 /// change. Event-time power observers likewise require the actual copy.
 pub(crate) fn precommit_creature_menu(
     state: &GameState,
@@ -318,7 +325,9 @@ pub(crate) fn precommit_creature_menu(
             continue;
         }
         needs_owner |=
-            crate::eternal_sideboard_s1b_v1::meddling_mage_entry::owns_definition(values.card_def);
+            crate::eternal_sideboard_s1b_v1::meddling_mage_entry::owns_definition(values.card_def)
+                || CARD_DEFS[usize::from(values.card_def)].name
+                    == crate::eternal_vintage_v1::ANOINTED_PEACEKEEPER;
         options.push(EntryAnswer::CreatureCopy(Some(link)));
     }
     let physical = AbilitySourceContractV4::capture(state, object);
@@ -338,6 +347,8 @@ pub(crate) fn precommit_creature_menu(
 pub(crate) struct CreatureEntryPlanV1 {
     pub(crate) host: ObjectLinkV4,
     pub(crate) chosen: Option<(ObjectLinkV4, CopiableValuesV1)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peacekeeper_name: Option<u16>,
 }
 
 impl CreatureEntryPlanV1 {
@@ -384,7 +395,61 @@ impl CreatureEntryPlanV1 {
         } else {
             None
         };
-        Ok(Self { host, chosen })
+        Ok(Self {
+            host,
+            chosen,
+            peacekeeper_name: None,
+        })
+    }
+
+    /// Anointed Peacekeeper's printed resolution normally owns this private
+    /// look and grouped menu. A copy has no resolution of that spell.
+    pub(crate) fn prepare_name(
+        &mut self,
+        state: &mut GameState,
+        physical: AbilitySourceContractV4,
+        player: PlayerId,
+    ) -> Result<bool, String> {
+        use crate::eternal_vintage_v1 as vintage;
+        use crate::linked_aura_operation_v1::request_copy_option;
+        let Some((donor, values)) = &self.chosen else {
+            return Ok(true);
+        };
+        if CARD_DEFS[usize::from(values.card_def)].name != vintage::ANOINTED_PEACEKEEPER {
+            return Ok(true);
+        }
+        vintage::look_at_peacekeeper_hand(state, player)?;
+        let copied = AbilitySourceContractV4::capture(state, donor.object);
+        let menu = |options| Requirement {
+            physical,
+            copied,
+            player,
+            options,
+        };
+        let groups = vintage::nameable_definitions();
+        let letters = groups
+            .iter()
+            .map(|ids| EntryAnswer::PeacekeeperGroup(ids[0]))
+            .collect();
+        let Some(EntryAnswer::PeacekeeperGroup(first)) = request_copy_option(state, menu(letters))?
+        else {
+            return Ok(false);
+        };
+        let group = groups
+            .iter()
+            .find(|ids| ids[0] == first)
+            .ok_or("missing name group")?;
+        let names = group
+            .iter()
+            .copied()
+            .map(EntryAnswer::PeacekeeperName)
+            .collect();
+        let Some(EntryAnswer::PeacekeeperName(named)) = request_copy_option(state, menu(names))?
+        else {
+            return Ok(false);
+        };
+        self.peacekeeper_name = Some(named);
+        Ok(true)
     }
 
     pub(crate) fn install(&self, state: &mut GameState) {
@@ -403,9 +468,18 @@ impl CreatureEntryPlanV1 {
         if let Some(Self {
             host,
             chosen: Some((donor, values)),
+            peacekeeper_name,
         }) = Self::for_entrant(state, object).cloned()
         {
             record_entry_copy_applied(state, host, donor, values)?;
+            if let Some(named) = peacekeeper_name {
+                state
+                    .eternal_v1
+                    .get_or_insert_with(Default::default)
+                    .vintage
+                    .chosen_names
+                    .push((host, named));
+            }
         }
         Ok(())
     }
@@ -577,6 +651,7 @@ mod tests {
             "Root Maze",
             "Phantasmal Image",
             "Meddling Mage",
+            "Anointed Peacekeeper",
             "Garruk, Curse Breaker",
         ]
         .map(id);
@@ -732,6 +807,63 @@ mod tests {
             vec![(mage, "Lightning Bolt")]
         );
         s1b::meddling_mage_entry::validate_retained(&state).unwrap();
+    }
+
+    #[test]
+    fn copied_peacekeeper_looks_only_after_selection_and_taxes_the_new_name() {
+        use crate::eternal_vintage_v1 as vintage;
+        let mut state = scene();
+        let host = place(&mut state, P0, "Mockingbird", Zone::Hand);
+        place(&mut state, P1, "Anointed Peacekeeper", Zone::Battlefield);
+        let secret = place(&mut state, P1, "Wall of Roots", Zone::Hand);
+        state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
+        advance_until_decision(&mut state);
+        issue_and_step_for_test(&mut state, Action::CastSpell(host)).unwrap();
+        assert!(matches!(advance_until_decision(&mut state),
+            Decision::ChooseEffectOption { source, option_count: 3, .. } if source == host));
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(2)).unwrap();
+        let mut declined = state.clone();
+        copy_choice_in(&mut declined, host, Zone::Stack, 2, 0);
+        assert!(declined.known_hand_cards(P0, P1).is_empty());
+        assert_eq!(declined.objects.get(host).card_def, id("Mockingbird"));
+        assert!(copies::entry_choice_decision(&declined).is_none());
+
+        copy_choice_in(&mut state, host, Zone::Stack, 2, 1);
+        assert!(state
+            .known_hand_cards(P0, P1)
+            .iter()
+            .any(|card| card.object == secret));
+        let groups = vintage::nameable_definitions();
+        let named = id("Wall of Roots");
+        let group = groups.iter().position(|ids| ids.contains(&named)).unwrap();
+        let index = groups[group]
+            .iter()
+            .position(|&card| card == named)
+            .unwrap();
+        copy_choice_in(
+            &mut state,
+            host,
+            Zone::Stack,
+            groups.len() as u16,
+            group as u16,
+        );
+        copy_choice_in(
+            &mut state,
+            host,
+            Zone::Stack,
+            groups[group].len() as u16,
+            index as u16,
+        );
+        assert_eq!(state.objects.get(host).card_def, id("Anointed Peacekeeper"));
+        assert_grant(&state, host);
+        assert_eq!(vintage::spell_tax(&state, "Wall of Roots", P1), 2);
+        assert_eq!(vintage::spell_tax(&state, "Wall of Roots", P0), 0);
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(host, Zone::Graveyard),
+        );
+        assert_eq!(vintage::spell_tax(&state, "Wall of Roots", P1), 0);
     }
 
     #[test]

@@ -297,7 +297,7 @@ const MISHRAS_WORKSHOP: &str = "Mishra's Workshop";
 const TEZZERET: &str = "Tezzeret, Cruel Captain";
 const URZAS_SAGA: &str = "Urza's Saga";
 const WITCH_ENCHANTER: &str = "Witch Enchanter";
-const ANOINTED_PEACEKEEPER: &str = "Anointed Peacekeeper";
+pub(crate) const ANOINTED_PEACEKEEPER: &str = "Anointed Peacekeeper";
 const CHANCELLOR: &str = "Chancellor of the Annex";
 
 /// Cards whose "When this creature enters, you take the initiative" makes
@@ -994,17 +994,9 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let _ = enter_battlefield(ctx, state);
         }
         VintageOpV1::LookAtOpponentHandV1 => {
-            let viewer = ctx.controller;
-            let opponent = viewer.opponent();
-            for card in state.players[opponent.index()].hand.clone() {
-                // spellbench-reviewed-look: the card rules let a player look at the other hand.
-                if state
-                    .reveal_distinct_hand_card(viewer, opponent, card)
-                    .is_err()
-                {
-                    halt(state, ctx.source);
-                    return;
-                }
+            if look_at_peacekeeper_hand(state, ctx.controller).is_err() {
+                halt(state, ctx.source);
+                return;
             }
         }
         VintageOpV1::EnterNamingV1 { named } => {
@@ -1709,6 +1701,18 @@ pub fn nameable_definitions() -> &'static [Vec<u16>] {
         groups.sort_by_key(|(letter, _)| *letter);
         groups.into_iter().map(|(_, ids)| ids).collect()
     })
+}
+
+pub(crate) fn look_at_peacekeeper_hand(
+    state: &mut GameState,
+    viewer: PlayerId,
+) -> Result<(), String> {
+    let opponent = viewer.opponent();
+    for card in state.players[opponent.index()].hand.clone() {
+        // spellbench-reviewed-look: the card rules let a player look at the other hand.
+        state.reveal_distinct_hand_card(viewer, opponent, card)?;
+    }
+    Ok(())
 }
 
 /// Anointed Peacekeeper: "As this creature enters, look at an opponent's

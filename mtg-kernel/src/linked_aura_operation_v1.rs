@@ -4706,7 +4706,7 @@ fn prepare_copy_requirement(
     Ok(copy.entry_answer.is_some())
 }
 
-fn request_copy_option(
+pub(crate) fn request_copy_option(
     state: &mut GameState,
     choice: crate::copy_entry_v1::Requirement,
 ) -> Result<Option<crate::copy_entry_v1::EntryAnswer>, String> {
@@ -4785,6 +4785,7 @@ fn prepare_creature_entries(
     menus.sort_by_key(|menu| menu.player != state.active_player);
     for menu in menus {
         let physical = menu.physical;
+        let player = menu.player;
         let host = crate::state::ObjectLinkV4 {
             object: physical.source,
             zone_change_count: physical
@@ -4798,7 +4799,10 @@ fn prepare_creature_entries(
         let Some(answer) = request_copy_option(state, menu)? else {
             return Ok(false);
         };
-        let plan = crate::copy_entry_v1::CreatureEntryPlanV1::capture(state, physical, answer)?;
+        let mut plan = crate::copy_entry_v1::CreatureEntryPlanV1::capture(state, physical, answer)?;
+        if !plan.prepare_name(state, physical, player)? {
+            return Ok(false);
+        }
         state
             .engine
             .linked_aura_operation_v1

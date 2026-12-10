@@ -1414,6 +1414,10 @@ pub(crate) fn public_menu(state: &GameState, viewer: PlayerId) -> Option<PublicM
             EntryAnswer::Discard(_) => (PublicStepV1::Discard, true),
             #[cfg(feature = "popular-202612-fixtures")]
             EntryAnswer::CreatureCopy(_) => (PublicStepV1::Copy, true),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EntryAnswer::PeacekeeperGroup(_) | EntryAnswer::PeacekeeperName(_) => {
+                (PublicStepV1::Name, false)
+            }
         };
         return Some(PublicMenuV1 {
             player: choice.player,
@@ -1423,6 +1427,17 @@ pub(crate) fn public_menu(state: &GameState, viewer: PlayerId) -> Option<PublicM
                     .options
                     .iter()
                     .filter_map(|option| match option {
+                        #[cfg(feature = "popular-202612-fixtures")]
+                        EntryAnswer::PeacekeeperGroup(id) => CARD_DEFS
+                            .get(usize::from(*id))?
+                            .object_name
+                            .chars()
+                            .next()
+                            .map(|initial| initial.to_ascii_uppercase().to_string()),
+                        #[cfg(feature = "popular-202612-fixtures")]
+                        EntryAnswer::PeacekeeperName(id) => CARD_DEFS
+                            .get(usize::from(*id))
+                            .map(|def| def.object_name.to_owned()),
                         EntryAnswer::NeedleName(id) | EntryAnswer::RevokerName(id) => {
                             crate::card_def::CARD_DEFS
                                 .get(usize::from(*id))
@@ -1498,6 +1513,10 @@ pub enum EntryAnswer {
     Discard(Option<AbilitySourceContractV4>),
     #[cfg(feature = "popular-202612-fixtures")]
     CreatureCopy(Option<ObjectLinkV4>),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PeacekeeperGroup(u16),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PeacekeeperName(u16),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1628,7 +1647,11 @@ pub(crate) fn install_answer(state: &mut GameState, host: ObjectLinkV4, answer: 
             )),
         EntryAnswer::Discard(_) => {}
         #[cfg(feature = "popular-202612-fixtures")]
-        EntryAnswer::CreatureCopy(_) => unreachable!("the copy choice precedes installation"),
+        EntryAnswer::CreatureCopy(_)
+        | EntryAnswer::PeacekeeperGroup(_)
+        | EntryAnswer::PeacekeeperName(_) => {
+            // Consumed only by the creature entry owner, never by Metamorph.
+        }
     }
 }
 
@@ -4197,7 +4220,11 @@ pub(crate) fn installed_values_match(
         .filter(|mods| !mods.is_empty());
     let installed_answer = match copy.entry_answer {
         #[cfg(feature = "popular-202612-fixtures")]
-        Some(EntryAnswer::CreatureCopy(_)) => false,
+        Some(
+            EntryAnswer::CreatureCopy(_)
+            | EntryAnswer::PeacekeeperGroup(_)
+            | EntryAnswer::PeacekeeperName(_),
+        ) => false,
         None | Some(EntryAnswer::Discard(Some(_))) => true,
         Some(EntryAnswer::Discard(None)) => false,
         Some(EntryAnswer::Color(color)) => live.v4.chosen_color == Some(color),
