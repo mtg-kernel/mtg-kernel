@@ -57968,6 +57968,156 @@ mod tests {
         })
     }
 
+    /// #1139 (b), the genuine-play probe. With spellbench neutral choices, a
+    /// Room door unlock is announced like any activation: `begin_activation`
+    /// reserves a stack identity in `spellbench_neutral_v1.pending_activation`.
+    /// The unlock is a special action (116.2), so `finalize_activation`
+    /// returns before `push_paid_activation` takes that row, and the row
+    /// stays until the next activation replaces and takes it. The
+    /// departure-order rule counts the row as still on the stack.
+    ///
+    /// Every decision from the unlock until the row is gone restores and
+    /// offers the live decision: a Lightning Bolt with two sibling copies
+    /// resolving in stack order, then Liquimetal Coating's activation, which
+    /// takes the row. Counting the row only accounts for the identity the
+    /// unlock reserved, which never named a stack object and so never
+    /// removed a copy. Out-of-order departures get the verdict they get
+    /// without the unlock (refused), and an unrecorded ability issued after
+    /// it is still a possible remover (accepted).
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn a_room_door_unlock_leaves_its_announced_row_and_every_decision_restores() {
+        let mut state = ready_game_in_main1(0);
+        state.engine.spellbench_neutral_v1.choices = true;
+        let room = put_on_battlefield(&mut state, PlayerId::P0, "Unholy Annex // Ritual Chamber");
+        let coating = put_on_battlefield(&mut state, PlayerId::P0, "Liquimetal Coating");
+        let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
+        fence_pool(&mut state, PlayerId::P0, &[ManaColor::B], 2);
+        // A save at `decision` restores, passes the restore checks and offers
+        // the same decision.
+        let restores = |state: &GameState, decision: &Decision| {
+            let mut restored = serde_round_trip(state);
+            validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap();
+            assert_eq!(&advance_until_decision(&mut restored), decision);
+        };
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { activatable_abilities, .. }
+                if activatable_abilities.contains(&(room, 0))
+        ));
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(room, 0)).unwrap();
+        let decision = advance_until_decision(&mut state);
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { .. }),
+            "{decision:?}"
+        );
+        assert!(crate::standard_cards_v1::door_unlocked(&state, room, 0));
+        assert!(state.stack.is_empty() && state.engine.pending_activation.is_none());
+        let announced = state
+            .engine
+            .spellbench_neutral_v1
+            .pending_activation
+            .clone()
+            .expect("the unlock's announcement row stays");
+        assert_eq!(announced.source, room);
+        assert_eq!(
+            announced.v4.stack_item_id.0,
+            state.engine.next_stack_item_id
+        );
+        restores(&state, &decision);
+
+        fence_pool(&mut state, PlayerId::P0, &[ManaColor::R], 0);
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        let decision = advance_until_decision(&mut state);
+        restores(&state, &decision);
+        let (first, _) = copy_spell_for(&mut state, bolt, PlayerId::P0).unwrap();
+        let (second, _) = copy_spell_for(&mut state, bolt, PlayerId::P0).unwrap();
+        while state
+            .stack
+            .iter()
+            .any(|row| row.source == first || row.source == second)
+        {
+            let decision = advance_until_decision(&mut state);
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { .. }),
+                "{decision:?}"
+            );
+            restores(&state, &decision);
+            issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        }
+        let decision = advance_until_decision(&mut state);
+        restores(&state, &decision);
+        assert_eq!(
+            state.engine.spellbench_neutral_v1.pending_activation,
+            Some(announced.clone())
+        );
+
+        // The departure-order rule on these copies, departures exchanged
+        // (and their Bolt damage dropped, as in
+        // `spell_copy_departure_order_uses_recorded_removers`).
+        let mut swapped = state.clone();
+        swapped.engine.event_history.retain(|event| {
+            !matches!(event, CommittedEvent::Damage { source, .. }
+                if *source == first || *source == second)
+        });
+        swap_copy_departures(&mut swapped);
+        assert_eq!(
+            validate_spell_copy_departure_order_v1(&swapped)
+                .unwrap_err()
+                .0,
+            first
+        );
+        // That is the verdict without the unlock: the identities it leaves
+        // are the cast, the copies and the unlock's own, which never named a
+        // stack object (`spell_copy_departure_order_uses_recorded_removers`
+        // refuses the same exchange). An unrecorded identity issued after
+        // the unlock is still a possible remover.
+        let announced_id = announced.v4.stack_item_id;
+        let mut ability = swapped.clone();
+        ability.engine.next_stack_item_id += 1;
+        assert!(validate_spell_copy_departure_order_v1(&ability).is_ok());
+
+        // The Bolt resolves; then Liquimetal Coating's activation replaces
+        // the row and takes it.
+        let decision = pass_until_stack_resolves(&mut state);
+        restores(&state, &decision);
+        assert!(
+            matches!(&decision, Decision::CastSpellOrPass { activatable_abilities, .. }
+                if activatable_abilities.contains(&(coating, 0))),
+            "{decision:?}"
+        );
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(coating, 0)).unwrap();
+        let decision = advance_until_decision(&mut state);
+        if let Decision::ChooseTargets { legal_targets, .. } = &decision {
+            assert!(legal_targets.contains(&Target::Object(room)));
+            restores(&state, &decision);
+            issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(room)))
+                .unwrap();
+        }
+        let decision = advance_until_decision(&mut state);
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { .. }),
+            "{decision:?}"
+        );
+        assert!(state
+            .engine
+            .spellbench_neutral_v1
+            .pending_activation
+            .is_none());
+        assert!(state
+            .stack
+            .iter()
+            .any(|row| row.source == coating && row.v4.stack_item_id != announced_id));
+        restores(&state, &decision);
+        let decision = pass_until_stack_resolves(&mut state);
+        restores(&state, &decision);
+    }
+
     /// Copy departures keep the stack's order when the history places all
     /// possible removers. An unresolved row cannot remove a copy. A row
     /// already resolving or an unrecorded ability could.
