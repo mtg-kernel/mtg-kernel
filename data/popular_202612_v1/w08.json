@@ -1,0 +1,37 @@
+{
+ "version": 2,
+ "cards": [
+  {
+   "name": "Mockingbird",
+   "engine_capability": "full",
+   "mana_cost": "{X}{U}",
+   "mana_value": 1,
+   "colors": [
+    "U"
+   ],
+   "types": [
+    "Creature"
+   ],
+   "subtypes": [
+    "Bird",
+    "Bard"
+   ],
+   "supertypes": [],
+   "power": 1,
+   "toughness": 1,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g05"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "flying",
+    "clone",
+    "enters_as_copy",
+    "x_cost"
+   ]
+  }
+ ]
+}
