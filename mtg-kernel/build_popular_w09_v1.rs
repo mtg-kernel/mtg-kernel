@@ -41,6 +41,17 @@ pub(super) fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAb
             activation_target_filter: "TargetSpecOnly",
             max_activations_per_turn: None,
         }],
+        "Hopeless Nightmare" => &[ActivatedAbilityRecipe {
+            cost: &[AbilityCostRecipe::ManaCost("{2}{B}")],
+            effect: AbilityEffectRecipe::StandardProgram(
+                "crate::popular_w09_v1::sacrifice_nightmare",
+            ),
+            activation_zone: "Battlefield",
+            sorcery_speed_only: false,
+            target_spec: "None",
+            activation_target_filter: "TargetSpecOnly",
+            max_activations_per_turn: None,
+        }],
         _ => &[],
     }
 }
@@ -48,6 +59,8 @@ pub(super) fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAb
 pub(super) fn trigger_recipe_for(name: &str) -> &'static str {
     match name {
         "Okiba-Gang Shinobi" => "combat_damage_player:damaged_player_discards_2",
+        "Aviary Mechanic" => "etb:may_return_another_controlled_permanent_to_owners_hand",
+        "Hopeless Nightmare" => "etb:opponent_discards_1_loses_2;left_battlefield_to_graveyard:scry_2;activation:sacrifice_source",
         "Jolted Awake" => "spell:up_to_one_own_graveyard_artifact_or_creature:gain_energy_2:may_pay_mv_energy_to_return;cycling:2",
         _ => "",
     }

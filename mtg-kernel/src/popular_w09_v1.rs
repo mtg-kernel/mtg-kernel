@@ -1,8 +1,11 @@
 //! Two-player card programs for the December 2026 extension, lane 09.
 
 use crate::card_def::{CardType, TargetSpec, CARD_DEFS};
+use crate::effect::EffectObjectBinding;
 use crate::effect::{EffectContinuation, EffectFrame, EffectOp, ExecCtx, ObjectRef, PlayerRef};
+use crate::eternal_cards_v1::e3::{self, E3ChoiceKindV1, E3ChoiceV1};
 use crate::eternal_cards_v1::{self, EternalOpV1};
+use crate::event::{self, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::StandardOpV1;
 use crate::state::{GameState, Target, Zone};
@@ -13,11 +16,12 @@ use serde::{Deserialize, Serialize};
 pub enum OpV1 {
     JoltedAwake,
     PayEnergyAndReturn,
+    AviaryMechanic,
 }
 
 impl OpV1 {
     pub(crate) fn contains_player_choice(&self) -> bool {
-        matches!(self, Self::JoltedAwake)
+        matches!(self, Self::JoltedAwake | Self::AviaryMechanic)
     }
 }
 
@@ -102,6 +106,25 @@ pub(crate) fn drive(
                 );
             }
         }
+        OpV1::AviaryMechanic => {
+            let bindings = aviary_candidates(state, ctx);
+            if bindings.is_empty() {
+                return Ok(false);
+            }
+            let choice = E3ChoiceV1 {
+                kind: E3ChoiceKindV1::PopularW09V1(ChoiceV1::AviaryReturn),
+                player: ctx.controller,
+                candidates: bindings.iter().map(|b| Target::Object(b.object)).collect(),
+                bindings,
+                min: 0,
+                max: 1,
+                ordered: false,
+                path,
+                remaining: continuation.frames.clone(),
+            };
+            e3::offer(continuation, choice);
+            return Ok(true);
+        }
         other => execute(other, ctx, state),
     }
     Ok(false)
@@ -129,7 +152,7 @@ pub(crate) fn execute(leaf: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
                 state,
             );
         }
-        OpV1::JoltedAwake => {
+        OpV1::JoltedAwake | OpV1::AviaryMechanic => {
             state.engine.halted = Some((
                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                 ctx.source,
@@ -165,6 +188,8 @@ const SHINOBI: [TriggeredAbilityDef; 1] = [trigger(
 pub(crate) fn triggers_for(name: &str) -> &'static [TriggeredAbilityDef] {
     match name {
         "Okiba-Gang Shinobi" => &SHINOBI,
+        "Aviary Mechanic" => &AVIARY,
+        "Hopeless Nightmare" => &NIGHTMARE,
         _ => &[],
     }
 }
@@ -174,4 +199,108 @@ pub(crate) fn trigger_target_spec(name: &str, effect: &EffectOp) -> Option<Targe
         .iter()
         .any(|def| (def.effect)() == *effect)
         .then_some(TargetSpec::None)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChoiceV1 {
+    AviaryReturn,
+}
+
+impl ChoiceV1 {
+    pub(crate) fn chooser_private(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn public_purpose(&self) -> crate::rl::TargetSelectionPurposeV4 {
+        crate::rl::TargetSelectionPurposeV4::PermanentSelection
+    }
+}
+
+fn aviary_candidates(state: &GameState, ctx: &ExecCtx) -> Vec<EffectObjectBinding> {
+    crate::eternal_legacy_e9a_v1::battlefield(state)
+        .filter_map(|object| {
+            let live = state.objects.get(object);
+            // A blinked Mechanic is a different permanent even when its arena ID is reused.
+            let same_source = object == ctx.source
+                && ctx
+                    .ability_source_contract
+                    .is_none_or(|source| source.zone_change_count == live.zone_change_count);
+            (live.controller == ctx.controller && !same_source).then_some(EffectObjectBinding {
+                object,
+                expected_zone: Zone::Battlefield,
+                expected_zone_change_count: live.zone_change_count,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn finish_selection(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    choice: &E3ChoiceV1,
+    kind: &ChoiceV1,
+    bindings: Vec<EffectObjectBinding>,
+) -> Result<bool, String> {
+    match kind {
+        ChoiceV1::AviaryReturn => {
+            let ctx = &continuation.ctx;
+            if choice.player != ctx.controller
+                || bindings.len() > 1
+                || choice.bindings != aviary_candidates(state, ctx)
+            {
+                return Err("Aviary Mechanic's return choice changed".into());
+            }
+            if let Some(selected) = bindings.first() {
+                if !choice.bindings.contains(selected) {
+                    return Err("Aviary Mechanic must return another permanent you control".into());
+                }
+                event::propose_and_commit(
+                    state,
+                    ProposedEvent::zone_change_preserving_known_identity(
+                        selected.object,
+                        Zone::Hand,
+                    ),
+                );
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn aviary_mechanic() -> EffectOp {
+    op(OpV1::AviaryMechanic)
+}
+
+const AVIARY: [TriggeredAbilityDef; 1] = [trigger(TriggerCondition::Etb, aviary_mechanic)];
+
+fn nightmare_entry() -> EffectOp {
+    EffectOp::Sequence(vec![
+        EffectOp::DiscardCards {
+            player: PlayerRef::Opponent,
+            count: 1,
+        },
+        EffectOp::LoseLife {
+            player: PlayerRef::Opponent,
+            amount: 2,
+        },
+    ])
+}
+
+fn nightmare_scry() -> EffectOp {
+    EffectOp::Scry {
+        player: PlayerRef::Controller,
+        count: 2,
+    }
+}
+
+const NIGHTMARE: [TriggeredAbilityDef; 2] = [
+    trigger(TriggerCondition::Etb, nightmare_entry),
+    TriggeredAbilityDef {
+        home_zone: Zone::Graveyard,
+        ..trigger(TriggerCondition::LeftBattlefieldToGraveyard, nightmare_scry)
+    },
+];
+
+pub fn sacrifice_nightmare() -> EffectOp {
+    EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::SacrificeSourceV1))
 }

@@ -36,6 +36,42 @@
    "sideboard_only": false,
    "complexity": "moderate",
    "mechanics": ["energy", "reanimate", "cycling"]
+  },
+  {
+   "name": "Aviary Mechanic",
+   "engine_capability": "full",
+   "mana_cost": "{1}{W}",
+   "mana_value": 2,
+   "colors": ["W"],
+   "types": ["Creature"],
+   "subtypes": ["Dwarf", "Artificer"],
+   "supertypes": [],
+   "power": 2,
+   "toughness": 2,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": ["popular-g08"],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": ["etb_trigger", "bounce"]
+  },
+  {
+   "name": "Hopeless Nightmare",
+   "engine_capability": "full",
+   "mana_cost": "{B}",
+   "mana_value": 1,
+   "colors": ["B"],
+   "types": ["Enchantment"],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": ["popular-g08"],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": ["etb_trigger", "discard", "lose_life", "scry", "activated_ability", "sacrifice"]
   }
  ]
 }

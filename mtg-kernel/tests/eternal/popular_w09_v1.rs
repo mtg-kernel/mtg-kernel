@@ -288,3 +288,143 @@ fn jolted_awake_cycles_for_two_without_gaining_energy() {
     assert_eq!(state.players[0].library.len(), 19);
     assert_eq!(mtg_kernel::eternal_cards_v1::energy(&state, P0), 0);
 }
+
+#[test]
+fn aviary_mechanic_offers_another_permanent_only_on_resolution_and_may_decline() {
+    for accept in [true, false] {
+        let mut state = plains();
+        let land = put(&mut state, P0, "Forest", Zone::Battlefield);
+        let enchantment = put(&mut state, P0, "Hopeless Nightmare", Zone::Battlefield);
+        put(&mut state, P1, "Swamp", Zone::Battlefield);
+        let mechanic = put(&mut state, P0, "Aviary Mechanic", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::W], 1);
+        cast(&mut state, mechanic);
+        let Some(Decision::ChooseEffectTargets {
+            player: P0,
+            legal_targets,
+            can_finish: true,
+            max_targets: 1,
+            ..
+        }) = settle(&mut state)
+        else {
+            panic!("optional resolution choice");
+        };
+        assert_eq!(
+            legal_targets,
+            vec![Target::Object(land), Target::Object(enchantment)]
+        );
+        act(
+            &mut state,
+            if accept {
+                Action::ChooseEffectTarget(Target::Object(enchantment))
+            } else {
+                Action::FinishEffectSelection
+            },
+        );
+        settled(&mut state);
+        assert_eq!(zone(&state, mechanic), Zone::Battlefield);
+        assert_eq!(
+            zone(&state, enchantment),
+            if accept {
+                Zone::Hand
+            } else {
+                Zone::Battlefield
+            }
+        );
+    }
+}
+
+#[test]
+fn aviary_mechanic_is_not_a_candidate_itself_and_returns_a_borrowed_land_to_its_owner() {
+    for borrowed in [false, true] {
+        let mut state = plains();
+        let mechanic = put(&mut state, P0, "Aviary Mechanic", Zone::Hand);
+        let land = borrowed.then(|| {
+            let id = put(&mut state, P0, "Island", Zone::Battlefield);
+            state.objects.get_mut(id).owner = P1;
+            id
+        });
+        pool(&mut state, P0, &[ManaColor::W], 1);
+        cast(&mut state, mechanic);
+        if let Some(id) = land {
+            let Some(Decision::ChooseEffectTargets {
+                legal_targets,
+                can_finish: true,
+                ..
+            }) = settle(&mut state)
+            else {
+                panic!("borrowed land")
+            };
+            assert_eq!(legal_targets, vec![Target::Object(id)]);
+            act(&mut state, Action::ChooseEffectTarget(Target::Object(id)));
+        }
+        settled(&mut state);
+        assert_eq!(zone(&state, mechanic), Zone::Battlefield);
+        assert_eq!(state.players[1].hand, land.into_iter().collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn hopeless_nightmare_opponent_discards_then_loses_two_even_if_empty() {
+    for empty in [false, true] {
+        let mut state = plains();
+        let nightmare = put(&mut state, P0, "Hopeless Nightmare", Zone::Hand);
+        let discarded = (!empty).then(|| {
+            put(&mut state, P1, "Forest", Zone::Hand);
+            put(&mut state, P1, "Swamp", Zone::Hand)
+        });
+        pool(&mut state, P0, &[ManaColor::B], 0);
+        cast(&mut state, nightmare);
+        if let Some(card) = discarded {
+            assert!(matches!(
+                settle(&mut state),
+                Some(Decision::Discard {
+                    player: P1,
+                    count: 1,
+                    ..
+                })
+            ));
+            assert_eq!(state.players[1].life, 20);
+            act(&mut state, Action::Discard(vec![card]));
+            assert_eq!(zone(&state, card), Zone::Graveyard);
+        }
+        settled(&mut state);
+        assert_eq!(state.players[1].life, 18);
+        assert_eq!(state.players[0].life, 20);
+        assert_eq!(zone(&state, nightmare), Zone::Battlefield);
+    }
+}
+
+#[test]
+fn hopeless_nightmare_sacrifices_on_resolution_only_once_and_scries_two() {
+    let mut state = plains();
+    let nightmare = put(&mut state, P0, "Hopeless Nightmare", Zone::Battlefield);
+    pool(&mut state, P0, &[ManaColor::B, ManaColor::B], 4);
+    for _ in 0..2 {
+        assert!(activatable(&mut state, nightmare, 0));
+        act(&mut state, Action::ActivateAbility(nightmare, 0));
+        next(&mut state);
+        assert_eq!(zone(&state, nightmare), Zone::Battlefield);
+    }
+    let top = state.players[0].library[0];
+    let second = state.players[0].library[1];
+    let Some(Decision::ChooseEffectTargets {
+        player: P0,
+        max_targets: 2,
+        legal_targets,
+        ..
+    }) = settle(&mut state)
+    else {
+        panic!("scry 2");
+    };
+    assert_eq!(zone(&state, nightmare), Zone::Graveyard);
+    assert_eq!(
+        legal_targets,
+        vec![Target::Object(top), Target::Object(second)]
+    );
+    act(&mut state, Action::ChooseEffectTarget(Target::Object(top)));
+    act(&mut state, Action::FinishEffectSelection);
+    settled(&mut state);
+    assert_eq!(state.players[0].library[0], second);
+    assert_eq!(state.players[0].library.last(), Some(&top));
+}
