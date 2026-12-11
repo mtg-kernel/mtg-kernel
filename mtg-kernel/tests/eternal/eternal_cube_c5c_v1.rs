@@ -12,7 +12,10 @@ use mtg_kernel::event::{self, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::limited_session_v1::{CustomCardCountV1, CustomDeckV1};
 use mtg_kernel::mana::{ManaColor, Pip};
-use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
+use mtg_kernel::state::{
+    AbilitySourceContractV4, GameObject, GameState, ObjectStateV4, StackItemKind, Step, Target,
+    Zone,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -1576,6 +1579,113 @@ fn shifting_woodland_becomes_a_copy_of_the_graveyard_card_until_end_of_turn() {
         woodland,
         CardType::Creature
     ));
+}
+
+/// P0 reaches the end step with eight cards. The creature or enchantment
+/// targeted by Woodland supplies the fourth graveyard type for delirium.
+fn woodland_copy_before_cleanup(controller: PlayerId, name: &str) -> (GameState, ObjectId) {
+    let mut state = plains();
+    for _ in 0..8 {
+        put(&mut state, P0, "Plains", Zone::Hand);
+    }
+    for _ in 0..4 {
+        put(&mut state, controller, "Forest", Zone::Battlefield);
+    }
+    let woodland = put(
+        &mut state,
+        controller,
+        "Shifting Woodland",
+        Zone::Battlefield,
+    );
+    for card in ["Lightning Bolt", "Mind Stone", "Island"] {
+        put(&mut state, controller, card, Zone::Graveyard);
+    }
+    let target = put(&mut state, controller, name, Zone::Graveyard);
+    pass_until(&mut state, |state| {
+        state.step == Step::End && state.priority_player == controller
+    });
+    activate(&mut state, woodland, 0, &[Target::Object(target)]);
+    finish_activation(&mut state, &[]);
+    let ability = state.stack.last().unwrap();
+    assert_eq!(ability.source, woodland);
+    assert_eq!(ability.controller, controller);
+    assert_eq!(ability.targets, [Target::Object(target)]);
+    settled(&mut state);
+    assert_eq!(state.step, Step::End);
+    assert_eq!(state.active_player, P0);
+    assert_eq!(zone(&state, target), Zone::Graveyard);
+    assert_eq!(named(&state, controller, name), [woodland]);
+    assert_eq!(state.players[P0.index()].hand.len(), 8);
+    // Both players pass on the empty stack to enter ordinary cleanup.
+    act(&mut state, Action::Pass);
+    act(&mut state, Action::Pass);
+    (state, woodland)
+}
+
+#[test]
+fn shifting_woodland_as_tourach_gets_its_cleanup_discard_counter_after_reverting() {
+    let (mut state, woodland) = woodland_copy_before_cleanup(P1, "Tourach, Dread Cantor");
+    let Decision::Discard {
+        player: P0,
+        count: 1,
+        choices,
+    } = next(&mut state)
+    else {
+        panic!("expected P0 to discard down to seven");
+    };
+    assert_eq!(state.step, Step::Cleanup);
+    assert_eq!(choices, state.players[P0.index()].hand);
+    let tourach = AbilitySourceContractV4::capture(&state, woodland);
+    assert_eq!(tourach.card_def, id("Tourach, Dread Cantor"));
+    assert_eq!(tourach.controller, P1);
+    let discarded = choices[0];
+    act(&mut state, Action::Discard(vec![discarded]));
+
+    // CR 514.2 ends the copy before anyone gets priority on the trigger.
+    assert!(matches!(
+        next(&mut state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    assert_eq!(state.step, Step::Cleanup);
+    assert_eq!(state.players[P0.index()].hand.len(), 7);
+    assert_eq!(zone(&state, discarded), Zone::Graveyard);
+    assert_eq!(named(&state, P1, "Shifting Woodland"), [woodland]);
+    assert!(engine::object_has_type(&state, woodland, CardType::Land));
+    assert!(!engine::object_has_type(
+        &state,
+        woodland,
+        CardType::Creature
+    ));
+    assert_eq!(
+        state.objects.get(woodland).zone_change_count,
+        tourach.zone_change_count
+    );
+    assert_eq!(state.objects.get(woodland).counters.plus1_plus1, 0);
+    let [trigger] = state.stack.as_slice() else {
+        panic!("expected one Tourach trigger");
+    };
+    assert_eq!(trigger.kind, StackItemKind::TriggeredAbility);
+    assert_eq!(trigger.controller, P1);
+    assert_eq!(trigger.source, woodland);
+    assert_eq!(trigger.v4.ability_source_contract, Some(tourach));
+    assert!(trigger.targets.is_empty());
+    settled(&mut state);
+    assert_eq!(named(&state, P1, "Shifting Woodland"), [woodland]);
+    assert_eq!(state.objects.get(woodland).counters.plus1_plus1, 1);
+}
+
+#[test]
+fn shifting_woodland_as_profts_eidetic_memory_prevents_the_cleanup_discard() {
+    let (mut state, woodland) = woodland_copy_before_cleanup(P0, "Proft's Eidetic Memory");
+    let hand = state.players[P0.index()].hand.clone();
+    assert!(matches!(
+        next(&mut state),
+        Decision::CastSpellOrPass { player: P1, .. }
+    ));
+    assert_eq!(state.active_player, P1);
+    assert_eq!(state.players[P0.index()].hand, hand);
+    assert_eq!(named(&state, P0, "Shifting Woodland"), [woodland]);
+    assert!(engine::object_has_type(&state, woodland, CardType::Land));
 }
 
 #[test]
