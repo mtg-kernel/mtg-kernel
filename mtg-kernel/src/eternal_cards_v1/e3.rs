@@ -2325,7 +2325,7 @@ pub(crate) fn entry_choice_source_at_staging_v1(state: &GameState) -> Option<Obj
                 < usize::from(u16::MAX))
         .then_some(mox.object)
     };
-    mox()
+    let source = mox()
         .or_else(|| live_springs_entry(state).map(|entry| entry.object))
         .or_else(|| crate::eternal_lurrus_v1::needle_needing_name(state))
         .or_else(|| crate::eternal_e5a_v1::statics::emissary_needing_type(state))
@@ -2344,14 +2344,10 @@ pub(crate) fn entry_choice_source_at_staging_v1(state: &GameState) -> Option<Obj
             crate::eternal_cube_c2a_v1::live_passage_pending(state).map(|entry| entry.object)
         })
         .or_else(|| crate::eternal_cube_c7b_v1::pending_combo_mana_source_v1(state))
-        .or_else(|| crate::eternal_cube_c8b_v1::entry_choice_source_at_staging_v1(state))
-        .or_else(|| {
-            #[cfg(feature = "popular-202612-fixtures")]
-            return crate::popular_w02_v1::behold_source(state);
-            #[cfg(not(feature = "popular-202612-fixtures"))]
-            None
-        })
-        .or_else(|| cavern_needing_type(state))
+        .or_else(|| crate::eternal_cube_c8b_v1::entry_choice_source_at_staging_v1(state));
+    #[cfg(feature = "popular-202612-fixtures")]
+    let source = source.or_else(|| crate::popular_w02_v1::behold_source(state));
+    source.or_else(|| cavern_needing_type(state))
 }
 
 /// Which issuer of this chain owns a pending as-enters or Miracle choice
