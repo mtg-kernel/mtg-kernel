@@ -3612,6 +3612,120 @@ fn targeted_after_v1(state: &GameState, from: usize, target: ObjectId) -> usize 
         .expect("the target row")
 }
 
+/// The departed Ragavan game continued (the lead's ruling of 20:58Z on
+/// round 7): `actor` reanimates the opponent's Springheart Nantuko as a
+/// creature, a second battlefield incarnation with no cast, paid receipt or
+/// countered record; on `actor`'s next turn a Forest makes its fallback
+/// Green Insect (Nantuko attached to nothing). With `exchanged`, on the
+/// opponent's following turn Oko, Thief of Crowns' -5 first exchanges a
+/// Food for it. Then Lightning Bolt, cast by its controller, kills it; its
+/// departure row names that controller. The game then plays on to
+/// `actor`'s main phase. Asserts both generations, the fallback, the one
+/// paid receipt and the departure's controller; returns the game.
+fn springheart_ragavan_returned_v1(
+    departed: &GameState,
+    actor: PlayerId,
+    (nantuko, paid): (ObjectId, ObjectId),
+    exchanged: bool,
+) -> GameState {
+    let mut state = departed.clone();
+    let owner = actor.opponent();
+    let first = token_receipt_json_v1(&state, paid)["producer"]["zone_change_count"]
+        .as_u64()
+        .expect("the paid receipt's producer generation");
+    let reanimate = put(&mut state, actor, "Reanimate", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::B, 1)]);
+    cast_v1(&mut state, reanimate, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    let live = state.objects.get(nantuko);
+    assert_eq!(
+        (live.zone, live.owner, live.controller, live.v4.attached_to),
+        (Zone::Battlefield, owner, actor, None),
+        "the opponent's Nantuko reanimated as the actor's creature"
+    );
+    let second = u64::from(live.zone_change_count);
+    assert!(
+        second > first + 1,
+        "two incarnations: {first} then {second}"
+    );
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let insects = token_copies_v1(&state, actor, insect_def).len();
+    next_turn_landfall_v1(&mut state, actor);
+    assert_eq!(
+        token_copies_v1(&state, actor, insect_def).len(),
+        insects + 1,
+        "the second incarnation's fallback Green Insect"
+    );
+    assert_eq!(token_receipts_v1(&state).len(), 1, "one paid receipt");
+    let killer = if exchanged {
+        let thief = put(&mut state, owner, "Oko, Thief of Crowns", Zone::Battlefield);
+        crate::planeswalker_v1::add_loyalty_counters(&mut state, thief, 5);
+        let food = put(&mut state, owner, "Food Token", Zone::Battlefield);
+        state.objects.get_mut(food).v4.is_token = true;
+        run_until_v1(
+            &mut state,
+            |state, decision| {
+                state.active_player == owner
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        activate_v1(
+            &mut state,
+            thief,
+            2,
+            &[Target::Object(food), Target::Object(nantuko)],
+        );
+        settle_choosing_v1(&mut state, None);
+        assert_eq!(
+            state.objects.get(nantuko).controller,
+            owner,
+            "Oko exchanged the Food for Nantuko"
+        );
+        owner
+    } else {
+        actor
+    };
+    let bolt = put(&mut state, killer, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut state, killer, &[(ManaColor::R, 1)]);
+    cast_v1(&mut state, bolt, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    let history = &state.engine.event_history;
+    let departure = (0..history.len())
+        .rev()
+        .find_map(|at| match history.get(at) {
+            Some(CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Battlefield,
+                controller_before,
+                ..
+            }) if *object == nantuko => Some(*controller_before),
+            _ => None,
+        })
+        .expect("the second incarnation's departure");
+    assert_eq!(
+        (departure, state.objects.get(nantuko).zone),
+        (killer, Zone::Graveyard),
+        "its departure row names its controller then"
+    );
+    if exchanged {
+        let turn = state.turn;
+        run_until_v1(
+            &mut state,
+            |state, decision| {
+                state.active_player == actor
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+    }
+    state
+}
+
 /// Round 7 of PR #1173 (independent review of d0c2221e7, the lead's rulings
 /// of 20:35Z). Genuine writer controls and directly checkable receipt
 /// structure, in six groups:
@@ -3619,8 +3733,10 @@ fn targeted_after_v1(state: &GameState, from: usize, target: ObjectId) -> usize 
 ///   from a Sol Ring cast, a copy of the fallback Green Insect. Esika's
 ///   Chariot copies that Servo the same turn: a Green Insect token, and the
 ///   Metamorph copying the paid copy holds, also under B21; with the
-///   Saheeli application's record replaced by an unrelated row it is
-///   refused (the live definition alone proves nothing). After the copy
+///   Saheeli application's record replaced by an unrelated row, its
+///   identity set to zero, or its model moved to the paid copy without the
+///   matching target pair, it is refused (a live or contradictory
+///   application proves nothing). After the copy
 ///   ends at cleanup, the Chariot copies a Servo (holds); with that
 ///   creation recorded as a Green Insect it is refused. Ocelot Pride copies
 ///   such a Servo, entered that turn from an older model, then an unchanged
@@ -3629,11 +3745,16 @@ fn targeted_after_v1(state: &GameState, from: usize, target: ObjectId) -> usize 
 ///   Springheart Nantuko, which `actor` casts bestowed on Llanowar Elves and
 ///   pays for. Holds while attached; holds after Giver of Runes detaches it
 ///   and Lightning Bolt kills it, back in its owner's graveyard, also under
-///   B21; the paid receipt's producer owner set to `actor` is refused.
+///   B21; the paid receipt's producer owner set to `actor` is refused. Then
+///   `actor` reanimates it as a creature (a second incarnation with no cast
+///   or receipt), it makes a fallback Insect and dies again under `actor`,
+///   or after Oko exchanged it to the opponent: both hold.
 /// - Finding 3 (class (b)): three landfalls, the Metamorph copying the first
 ///   paid copy, then a fourth landfall with its trigger pending (spare
 ///   capacity): holds; the second paid receipt's identity set to zero or to
-///   a published cast's identity is refused.
+///   a published cast's identity, its recorded trigger host removed, its
+///   producer's zone the hand, or its producer's owner the opponent, is
+///   refused.
 /// - Finding 4 (class (b)): Esika's Chariot copying the fallback Insect
 ///   holds, also under B21; its trigger's target row moved onto Aether
 ///   Spellbomb's earlier activation identity is refused.
@@ -3644,7 +3765,7 @@ fn targeted_after_v1(state: &GameState, from: usize, target: ObjectId) -> usize 
 ///   protection, the original Bestow target moved to the second Elves (so
 ///   the retarget changed nothing) is refused.
 ///
-/// Every check runs and prints its verdict (twenty-four); the test fails
+/// Every check runs and prints its verdict (thirty-one); the test fails
 /// at the end on any wrong one.
 #[test]
 fn flat_v9_springheart_round7_writer_controls_and_receipt_structure() {
@@ -3672,16 +3793,37 @@ fn flat_v9_springheart_round7_writer_controls_and_receipt_structure() {
             *row = serde_json::json!({"LifeGain": {"player": 1, "amount": 0}});
         })
     };
+    let applied_field = |game: &GameState, field: &str, value: serde_json::Value| {
+        with_history_row_v1(game, applied, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["SaheeliApplied"][field] = value;
+        })
+    };
+    let application_zero: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| applied_field(game, "stack_item", serde_json::json!(0));
+    let model_moved: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        applied_field(
+            game,
+            "model",
+            serde_json::json!({"object": paid.0, "zone_change_count": 0}),
+        )
+    };
     let finished = reanimated_v1(&servo_game, actor, paid);
     let label = "Esika's Chariot copied a Servo that Saheeli made a Green Insect";
     finished_verdicts_v1(
         &mut wrong,
         label,
         &finished,
-        &[(
-            "the Saheeli application's record replaced by an unrelated row",
-            no_application,
-        )],
+        &[
+            (
+                "the Saheeli application's record replaced by an unrelated row",
+                no_application,
+            ),
+            ("the Saheeli application's identity zero", application_zero),
+            (
+                "the Saheeli application's model moved to the paid copy without its target pair",
+                model_moved,
+            ),
+        ],
     );
     finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
 
@@ -3783,6 +3925,17 @@ fn flat_v9_springheart_round7_writer_controls_and_receipt_structure() {
         &[("the paid receipt's producer owner the actor", owner_actor)],
     );
     finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+    let returned_label = "Ragavan's Nantuko reanimated by the actor, its fallback Insect, then";
+    for (exchanged, how) in [(false, "killed"), (true, "exchanged by Oko and killed")] {
+        let returned =
+            springheart_ragavan_returned_v1(&departed, actor, (nantuko, paid), exchanged);
+        finished_verdicts_v1(
+            &mut wrong,
+            &format!("{returned_label} {how}"),
+            &reanimated_v1(&returned, actor, paid),
+            &[],
+        );
+    }
 
     // Finding 3, a pending fourth landfall gives spare trigger capacity.
     let (mut pending, _, _) = springheart_on_its_insect_v1(actor, false);
@@ -3809,6 +3962,38 @@ fn flat_v9_springheart_round7_writer_controls_and_receipt_structure() {
             &mut wrong,
             &format!("{label}: the second paid receipt's identity set to {what}"),
             &with_token_record_field_v1(&pending, receipts[1].1, "stack_item", identity.into()),
+            true,
+        );
+    }
+    let second_paid = receipts[1].1;
+    for (what, altered) in [
+        (
+            "recorded trigger host removed",
+            with_recorded_host_v1(&pending, second_paid, None),
+        ),
+        (
+            "producer's zone the hand",
+            with_receipt_part_field_v1(
+                &pending,
+                second_paid,
+                ("producer", "zone"),
+                serde_json::json!("Hand"),
+            ),
+        ),
+        (
+            "producer's owner the opponent",
+            with_receipt_part_field_v1(
+                &pending,
+                second_paid,
+                ("producer", "owner"),
+                serde_json::json!(1),
+            ),
+        ),
+    ] {
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the second paid receipt's {what}"),
+            &altered,
             true,
         );
     }
