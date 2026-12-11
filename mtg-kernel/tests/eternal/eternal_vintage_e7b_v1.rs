@@ -1730,6 +1730,137 @@ fn chain_of_vapor_copied_twice_restores_after_both_copies_cease() {
     assert!(!matches!(decision, Decision::Halted { .. }), "{decision:?}");
 }
 
+fn continue_chain_of_vapor(
+    state: &mut GameState,
+    resolving: ObjectId,
+    player: PlayerId,
+    land: ObjectId,
+    target: ObjectId,
+) -> ObjectId {
+    for choice in [land, target] {
+        assert!(matches!(
+            settle(state),
+            Some(Decision::ChooseEffectTargets { player: chooser, source, legal_targets, .. })
+                if chooser == player && source == resolving && legal_targets.contains(&Target::Object(choice))
+        ));
+        act(state, Action::ChooseEffectTarget(Target::Object(choice)));
+    }
+    priority(state);
+    assert_eq!(zone(state, land), Zone::Graveyard);
+    assert!(state.engine.event_history.iter().any(|event| matches!(
+        event,
+        CommittedEvent::Sacrificed { object, controller_before, .. }
+            if *object == land && *controller_before == player
+    )));
+    let copy = state.stack.last().expect("continued Chain of Vapor");
+    assert!(copy.is_copy);
+    assert_eq!(name_of(state, copy.source), "Chain of Vapor");
+    assert_eq!(copy.controller, player);
+    assert_eq!(copy.targets, [Target::Object(target)]);
+    copy.source
+}
+
+fn lutri_chain_of_vapor(counter_a: bool) {
+    let ceased = |state: &GameState, id: ObjectId| {
+        state.engine.event_history.iter().any(|event| {
+            matches!(
+                event, CommittedEvent::SpellCopyCeasedV1 { copy, .. } if *copy == id
+            )
+        })
+    };
+    let mut state = islands();
+    let chain = put(&mut state, P0, "Chain of Vapor", Zone::Hand);
+    let strix = put(&mut state, P1, "Baleful Strix", Zone::Battlefield);
+    let delver = put(&mut state, P0, "Delver of Secrets", Zone::Battlefield);
+    let their_land = put(&mut state, P1, "Island", Zone::Battlefield);
+    let my_land = put(&mut state, P0, "Island", Zone::Battlefield);
+    let lutri = put(&mut state, P1, "Lutri, the Spellchaser", Zone::Hand);
+    let counter = counter_a.then(|| put(&mut state, P0, "Counterspell", Zone::Hand));
+    pool(&mut state, P0, &[ManaColor::U; 3], 0);
+    pool(&mut state, P1, &[ManaColor::U; 2], 1);
+
+    // P1 makes A, then flashes in Lutri to copy A before it resolves.
+    cast(&mut state, chain, &[Target::Object(strix)]);
+    let a = continue_chain_of_vapor(&mut state, chain, P1, their_land, delver);
+    assert!(hand_contains(&state, P1, strix));
+    let origin_a = state.objects.get(a).spell_copy_origin.unwrap();
+    assert_eq!(origin_a.parent, chain);
+    assert!(!origin_a.parent_was_copy);
+    act(&mut state, Action::Pass);
+    cast(&mut state, lutri, &[]);
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseTargets { player: P1, spell, legal_targets, .. })
+            if spell == lutri && legal_targets == [Target::Object(a)]
+    ));
+    act(&mut state, Action::ChooseTarget(Target::Object(a)));
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectOption { player: P1, source, .. }) if source == lutri
+    ));
+    act(&mut state, Action::ChooseEffectOption(0)); // B keeps A's target.
+    priority(&mut state);
+    let [lower, upper] = state.stack.as_slice() else {
+        panic!("expected A and Lutri's copy B");
+    };
+    assert_eq!(lower.source, a);
+    assert!(upper.is_copy);
+    assert_eq!(upper.controller, P1);
+    assert_eq!(upper.targets, [Target::Object(delver)]);
+    let b = upper.source;
+    let origin_b = state.objects.get(b).spell_copy_origin.unwrap();
+    assert_eq!(origin_b.parent, a);
+    assert!(origin_b.parent_was_copy);
+
+    if let Some(counter) = counter {
+        // Inheriting B's origin would now name a copy that ceased before C existed.
+        cast(&mut state, counter, &[Target::Object(a)]);
+        act(&mut state, Action::Pass);
+        act(&mut state, Action::Pass);
+        priority(&mut state);
+        assert!(matches!(state.stack.as_slice(), [item] if item.source == b));
+        assert!(ceased(&state, a));
+    }
+
+    // B returns Delver. P0 sacrifices an Island to make C targeting Lutri.
+    let c = continue_chain_of_vapor(&mut state, b, P0, my_land, lutri);
+    assert!(hand_contains(&state, P0, delver));
+    assert_eq!(zone(&state, lutri), Zone::Battlefield);
+    let origin_c = state.objects.get(c).spell_copy_origin.unwrap();
+    assert_eq!(origin_c.parent, b);
+    assert!(origin_c.parent_was_copy);
+    assert_eq!(origin_c.parent_controller, P1);
+    assert_eq!(origin_c.parent_owner, state.objects.get(b).owner);
+    assert!(state.engine.event_history.iter().any(|event| matches!(
+        event, CommittedEvent::SpellCopyCreatedV1 { copy, origin, .. }
+            if *copy == c && *origin == origin_c
+    )));
+
+    let mut live: GameState = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    priority(&mut live);
+    assert_eq!(live.stack, state.stack);
+    assert_eq!(live.stack.iter().any(|item| item.source == a), !counter_a);
+    assert!(ceased(&live, b));
+    assert!(!ceased(&live, c));
+    settled(&mut live);
+    assert!(hand_contains(&live, P1, lutri));
+    let mut done: GameState = serde_json::from_slice(&serde_json::to_vec(&live).unwrap()).unwrap();
+    priority(&mut done);
+    assert!(done.stack.is_empty());
+    assert_eq!(done.objects.get(c).spell_copy_origin, Some(origin_c));
+    assert!(ceased(&done, c));
+}
+
+#[test]
+fn chain_of_vapor_continues_from_lutris_copy_of_a_copy() {
+    lutri_chain_of_vapor(false);
+}
+
+#[test]
+fn chain_of_vapor_continues_from_lutris_copy_after_the_lower_copy_is_countered() {
+    lutri_chain_of_vapor(true);
+}
+
 #[test]
 fn noxious_revival_puts_a_graveyard_card_on_top_of_its_owners_library() {
     let mut state = islands();
