@@ -2165,7 +2165,7 @@ fn chain_of_smog_continues_from_lutris_copy_of_a_live_chain_copy() {
     restore_smog_at_priority(&mut state);
     let d = copy_above_a(&state, c, P1, P0);
     resolve_link(&mut state, d, P0, None);
-    assert_eq!(state.stack, [a.clone()]);
+    assert_eq!(state.stack.as_slice(), std::slice::from_ref(&a));
     assert_eq!(discarded(&state, P0, &p0).len(), 4);
     resolve_link(&mut state, a.source, P0, None);
     restore_smog_at_priority(&mut state);
