@@ -2269,7 +2269,12 @@ fn donor_def_and_face_match(
         return false;
     };
     if live.v4.is_token {
-        if let Some((tok_create_at, tok_values)) =
+        // A receipt is found by its token's object. One naming the object
+        // under another generation contradicts the token (the writer
+        // records generation 0), so it is refused, not passed over as if
+        // the token had no receipt (review of PR #1173 at 12afcb5ff,
+        // finding 1).
+        if let Some((tok, tok_create_at, tok_values)) =
             history.iter().enumerate().rev().find_map(|(_, ev)| {
                 let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
                     return None;
@@ -2283,12 +2288,13 @@ fn donor_def_and_face_match(
                 else {
                     return None;
                 };
-                (*token == donor).then_some((*create_at, values))
+                (token.object == donor.object).then_some((*token, *create_at, values))
             })
         {
             // A saved creation index at or past `at` is refused before the
             // window below is built, so it never overflows.
-            if tok_create_at >= at
+            if tok != donor
+                || tok_create_at >= at
                 || tok_values.card_def != card_def
                 || face_after_transforms_between(
                     state,
@@ -2849,37 +2855,35 @@ fn token_copy_batch_v1(state: &GameState, at: usize) -> Option<std::ops::Range<u
     Some(first..end)
 }
 
-/// Whether the contiguous run of token-copy receipts around the one at `at`
-/// holds a receipt of the same batch (same producer and donor, each
-/// creation before the other's receipt) under another identity: one
-/// resolution's batch has one producer identity (review of PR #1173 at
-/// 873dfc8af).
-fn token_copy_batch_split_v1(
-    state: &GameState,
-    at: usize,
-    create_at: usize,
+/// Whether `other`, the history row at `i`, is a token-copy receipt of
+/// `producer` and `donor` whose creation-to-receipt interval overlaps the
+/// one of the receipt at `at` (creation `create_at`) in recorded
+/// chronology: its creation precedes that receipt, and `create_at` precedes
+/// its receipt. `eternal_cube_c8b_v1::create_token_copy` commits a
+/// resolution's whole batch before any of its receipts, and a later
+/// resolution creates only after them, so receipts of one producer and donor
+/// overlap only within one batch, under any identity (reviews of PR #1173 at
+/// 873dfc8af and 12afcb5ff, finding 2).
+fn token_copy_overlaps_v1(
+    other: &event::CommittedEvent,
+    i: usize,
+    (at, create_at): (usize, usize),
     producer: &AbilitySourceContractV4,
     donor: &ObjectLinkV4,
-    stack_item: crate::ids::StackItemId,
 ) -> bool {
-    let history = &state.engine.event_history;
-    // None ends the run; Some(true) is a same-batch receipt of another identity.
-    let split = |k: usize| match history.get(k) {
-        Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) => match journal.as_ref() {
-            ProvenanceV1::TokenCopyCreated {
-                producer: p,
-                donor: d,
-                stack_item: s,
-                create_at: c,
-                ..
-            } => Some(p == producer && d == donor && *c < at && create_at < k && *s != stack_item),
-            _ => None,
-        },
-        _ => None,
-    };
-    let before = (0..at).rev().map_while(split).any(|split| split);
-    let after = (at + 1..history.len()).map_while(split).any(|split| split);
-    before || after
+    matches!(
+        other,
+        event::CommittedEvent::CopyEntryProvenanceV1 { journal }
+            if matches!(
+                journal.as_ref(),
+                ProvenanceV1::TokenCopyCreated {
+                    producer: p,
+                    donor: d,
+                    create_at: c,
+                    ..
+                } if p == producer && d == donor && *c < at && create_at < i
+            )
+    )
 }
 
 /// Computes the exact authenticated `C8bCopyModsV1` for `link` as of `before`
@@ -3051,8 +3055,16 @@ fn authenticated_mods_for_link(
             else {
                 continue;
             };
-            if *token != link {
+            if token.object != link.object {
                 continue;
+            }
+            // The receipt is found by its token's object. The writer records
+            // every token at generation 0, so a receipt naming this object
+            // under another generation contradicts the token: refused, not
+            // passed over to the receipt-free default below (review of PR
+            // #1173 at 12afcb5ff, finding 1).
+            if *token != link {
+                return None;
             }
             // Each token and each `CreateToken` event can be claimed by at most
             // one `TokenCopyCreated` receipt across all history.
@@ -3061,8 +3073,11 @@ fn authenticated_mods_for_link(
             // Siblings come from one doubled resolution: they share producer,
             // donor and identity, and are the receipts of one creation batch,
             // checked whole (`token_copy_batch_v1`; reviews of PR #1173 at
-            // 8e79bfd27 and 873dfc8af). The same producer and donor in a
-            // later resolution do not share the identity.
+            // 8e79bfd27 and 873dfc8af). Outside that batch, no receipt of the
+            // same producer and donor may overlap this one in recorded
+            // chronology, under any identity (`token_copy_overlaps_v1`;
+            // review at 12afcb5ff, finding 2). The same producer and donor in
+            // a later resolution do not share the identity.
             let batch = token_copy_batch_v1(state, at)?;
             let stack_item_collision =
                 state
@@ -3071,7 +3086,15 @@ fn authenticated_mods_for_link(
                     .iter()
                     .enumerate()
                     .any(|(i, other)| {
-                        !batch.contains(&i) && event_uses_stack_item(other, *stack_item, false)
+                        !batch.contains(&i)
+                            && (event_uses_stack_item(other, *stack_item, false)
+                                || token_copy_overlaps_v1(
+                                    other,
+                                    i,
+                                    (at, *create_at),
+                                    producer,
+                                    donor,
+                                ))
                     });
             // No cast is ordered against `stack_item` by number: a B21
             // rebuild renumbers stack identities consistently but may
@@ -3098,7 +3121,6 @@ fn authenticated_mods_for_link(
                 state, at, *token, *create_at, values, producer,
             ) || !stack_item_in_bounds(state, *stack_item, Some(producer.source))
                 || stack_item_collision
-                || token_copy_batch_split_v1(state, at, *create_at, producer, donor, *stack_item)
                 || broken_create_window
                 || !copy_mods_structurally_valid(copied_def, values.face_index, &values.mods)
             {
