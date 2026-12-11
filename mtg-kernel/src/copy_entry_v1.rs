@@ -3129,35 +3129,44 @@ fn springheart_fallback_runs_v1(
 
 /// How many of the fallback `runs` (Green Insect creation runs before `end`)
 /// a recorded receipt-free copy explains, each run matched at most once to
-/// one opportunity recorded before it, in history order (the lead's ruling
-/// on finding 1 of the review of PR #1173 at edfd38332). Esika's Chariot and
-/// Ocelot Pride copy a token through `standard_cards_v1::try_create_token_copy`
-/// with no receipt, so a copy of a Green Insect token looks like a declined
-/// payment. This is a bounded possibility from recorded evidence, computed
-/// for this bound alone; it never reduces the paid or countered counts.
+/// one opportunity recorded before it (the lead's rulings on finding 1 of
+/// the review of PR #1173 at edfd38332). Esika's Chariot and Ocelot Pride
+/// copy a token through `standard_cards_v1::try_create_token_copy` with no
+/// receipt, so a copy of a Green Insect token looks like a declined payment.
+/// This is a bounded possibility from recorded evidence, computed for this
+/// bound alone; it never reduces the paid or countered counts. Control is
+/// ruled out only by recorded evidence (`may_control_at_v1`), never by the
+/// live controller.
 ///
 /// A run is creditable only when none of its creations is named by any
 /// `TokenCopyCreated` receipt, valid or not, and, where a creation carries a
 /// token replacement request (V48), every creation of the run carries the
 /// same one and it requests copied Green Insect tokens for `controller`.
 ///
-/// Esika's Chariot: a `DeclaredAttacker` of `controller` naming an Esika's
-/// Chariot on the battlefield at that incarnation; then, the same turn
-/// before the end step, a `Targeted` row of `controller` whose identity owns
-/// no other record (not a published spell cast, a counter record or another
-/// owner), naming a Green Insect token of `controller` created earlier and
-/// on the battlefield at the marked generation, still there when the run is
-/// created. Each attack and each identity is used once. No record links the
-/// target row to the trigger, so this is only a possibility.
+/// Esika's Chariot (its windows end at the end step): a `DeclaredAttacker`
+/// of `controller` naming an Esika's Chariot on the battlefield at that
+/// incarnation; then, the same turn before the end step, a `Targeted` row of
+/// `controller` whose identity is a possible allocated trigger identity
+/// (`stack_item_in_bounds`) owning no other live or archived record (not a
+/// published spell cast, a counter record or another owner), naming a Green
+/// Insect token created earlier, on the battlefield at the marked generation
+/// and possibly `controller`'s, still there when the run is created. Each
+/// attack and each identity is used once. No record links the target row to
+/// the trigger, so this is only a possibility.
 ///
-/// Ocelot Pride: `controller`'s end step, with Ocelot Prides of `controller`
-/// on the battlefield there, the city's blessing (a permanent designation,
-/// read live: necessary, with no assumption about when it was acquired),
-/// and per resolution its own Cat Token creation, at most one per Pride, a
-/// life gain of `controller` that turn before it. Each resolution may
-/// explain one run per Green Insect token of `controller` created that turn
-/// before its Cat and on the battlefield then (never its own outputs),
-/// among the runs after its Cat and before the next resolution or turn.
+/// Ocelot Pride: `controller`'s end step after a life gain of `controller`
+/// that turn (the trigger's condition, checked as the end step begins), with
+/// Ocelot Prides possibly `controller`'s on the battlefield there, and the
+/// city's blessing (a permanent designation, read live: necessary, with no
+/// assumption about when it was acquired). Each resolution begins with its
+/// own Cat Token creation; a creation request (V48) is one creation however
+/// many tokens it made, and a Cat that is a copy cannot be told from a new
+/// one, so every Cat creation is a possible start and up to one per Pride is
+/// chosen, keeping the most credits (the least fallback count the evidence
+/// permits). Each chosen resolution may explain one run per Green Insect
+/// token created that turn before its Cat, on the battlefield then and
+/// possibly `controller`'s (never its own outputs), among the runs after
+/// its Cat and before the next chosen one or the next turn.
 fn springheart_external_insect_credits_v1(
     state: &GameState,
     end: usize,
@@ -3218,7 +3227,12 @@ fn springheart_external_insect_credits_v1(
             }
         }
     };
-    let turn_end = |from: usize| {
+    let firsts: Vec<usize> = runs
+        .iter()
+        .filter(|run| creditable(run.as_slice()))
+        .filter_map(|run| run.first().copied())
+        .collect();
+    let next_boundary = |from: usize| {
         (from + 1..end)
             .find(|&at| {
                 matches!(
@@ -3231,17 +3245,16 @@ fn springheart_external_insect_credits_v1(
             })
             .unwrap_or(end)
     };
-    let insect_of = |object: ObjectId, before: usize| {
-        (0..before).any(|at| {
-            matches!(
-                row(at),
-                Some(event::CommittedEvent::CreateToken {
-                    object: created,
-                    token_def,
-                    controller: created_for,
-                    ..
-                }) if *created == object && *token_def == insect && *created_for == controller
-            )
+    // The creator of `object`'s Green Insect token creation before `before`.
+    let insect_creator = |object: ObjectId, before: usize| {
+        (0..before).find_map(|at| match row(at) {
+            Some(event::CommittedEvent::CreateToken {
+                object: created,
+                token_def,
+                controller: creator,
+                ..
+            }) if *created == object && *token_def == insect => Some(*creator),
+            _ => None,
         })
     };
 
@@ -3269,7 +3282,7 @@ fn springheart_external_insect_credits_v1(
         {
             continue;
         }
-        let window = turn_end(attack);
+        let window = next_boundary(attack);
         for marker in attack + 1..window {
             let Some(event::CommittedEvent::Targeted {
                 target,
@@ -3281,9 +3294,18 @@ fn springheart_external_insect_credits_v1(
                 continue;
             };
             if *targeting_controller == controller
-                && insect_of(*target, marker)
+                && insect_creator(*target, marker).is_some_and(|creator| {
+                    may_control_at_v1(
+                        state,
+                        (*target, *target_zone_change_count),
+                        marker,
+                        controller,
+                        Some(creator),
+                    )
+                })
                 && zone_and_zcc_at(state, *target, marker)
                     == Some((battlefield, *target_zone_change_count))
+                && stack_item_in_bounds(state, *targeting_stack_item, None)
                 && !history
                     .iter()
                     .any(|event| event_uses_stack_item(event, *targeting_stack_item, true))
@@ -3299,13 +3321,36 @@ fn springheart_external_insect_credits_v1(
             }
         }
     }
+    let mut used_attacks = std::collections::BTreeSet::new();
+    let mut used_identities = std::collections::BTreeSet::new();
+    let mut chariot_credited = std::collections::BTreeSet::new();
+    for &first in &firsts {
+        let pick = chariot
+            .iter()
+            .filter(|(attack, marker, identity, target, generation, window)| {
+                *marker < first
+                    && first < *window
+                    && !used_attacks.contains(attack)
+                    && !used_identities.contains(identity)
+                    && zone_and_zcc_before(state, *target, first)
+                        == Some((battlefield, *generation))
+            })
+            .min_by_key(|opportunity| opportunity.5)
+            .copied();
+        if let Some(pick) = pick {
+            used_attacks.insert(pick.0);
+            used_identities.insert(pick.2);
+            chariot_credited.insert(first);
+        }
+    }
+    let mut credits = chariot_credited.len();
 
-    // Ocelot Pride resolutions: (Cat row, window end, eligible tokens).
-    let mut pride = Vec::new();
+    // Ocelot Pride resolutions, per end step of `controller`.
     let blessed = state
         .eternal_v1
         .as_ref()
-        .is_some_and(|eternal| eternal.e5b.city_blessing[controller.index()]);
+        .and_then(|eternal| eternal.e5b.city_blessing.get(controller.index()).copied())
+        .unwrap_or(false);
     let cat_token = card_id_by_name("Cat Token");
     if blessed {
         for end_step in 0..end {
@@ -3323,105 +3368,160 @@ fn springheart_external_insect_credits_v1(
             let next_turn = (end_step + 1..end)
                 .find(|&at| matches!(row(at), Some(event::CommittedEvent::UpkeepBegan { .. })))
                 .unwrap_or(end);
+            let gained = (upkeep..end_step).any(|at| {
+                matches!(
+                    row(at),
+                    Some(event::CommittedEvent::LifeGain { player, amount })
+                        if *player == controller && *amount > 0
+                )
+            });
+            if !gained {
+                continue;
+            }
             let prides = state
                 .objects
                 .iter()
-                .filter(|(object, live)| {
-                    live.controller == controller
-                        && object_was_named_on_battlefield_at(
-                            state,
-                            *object,
-                            "Ocelot Pride",
-                            end_step,
+                .filter(|(object, _)| {
+                    object_was_named_on_battlefield_at(state, *object, "Ocelot Pride", end_step)
+                        && zone_and_zcc_at(state, *object, end_step).is_some_and(
+                            |(zone, generation)| {
+                                zone == battlefield
+                                    && may_control_at_v1(
+                                        state,
+                                        (*object, generation),
+                                        end_step,
+                                        controller,
+                                        None,
+                                    )
+                            },
                         )
                 })
                 .count();
-            let cats: Vec<usize> = (end_step + 1..next_turn)
-                .filter(|&at| {
-                    matches!(
-                        row(at),
-                        Some(event::CommittedEvent::CreateToken { token_def, controller: created_for, .. })
-                            if Some(*token_def) == cat_token && *created_for == controller
-                    )
+            if prides == 0 {
+                continue;
+            }
+            let mut requests = std::collections::BTreeSet::new();
+            let starts: Vec<usize> = (end_step + 1..next_turn)
+                .filter(|&at| match row(at) {
+                    Some(event::CommittedEvent::CreateToken {
+                        token_def,
+                        controller: created_for,
+                        replacement_input_v48,
+                        ..
+                    }) if Some(*token_def) == cat_token && *created_for == controller => {
+                        replacement_input_v48
+                            .0
+                            .is_none_or(|request| requests.insert(request))
+                    }
+                    _ => false,
                 })
-                .take(prides)
+                .take(16)
                 .collect();
-            for (index, &cat) in cats.iter().enumerate() {
-                let gained = (upkeep..cat).any(|at| {
-                    matches!(
-                        row(at),
-                        Some(event::CommittedEvent::LifeGain { player, amount })
-                            if *player == controller && *amount > 0
-                    )
-                });
-                if !gained {
-                    continue;
-                }
-                let eligible = (upkeep..cat)
-                    .filter(|&at| {
-                        matches!(
-                            row(at),
+            let eligible: Vec<usize> = starts
+                .iter()
+                .map(|&start| {
+                    (upkeep..start)
+                        .filter(|&at| match row(at) {
                             Some(event::CommittedEvent::CreateToken {
                                 object,
                                 token_def,
-                                controller: created_for,
+                                controller: creator,
                                 ..
-                            }) if *token_def == insect
-                                && *created_for == controller
-                                && zone_and_zcc_at(state, *object, cat) == Some((battlefield, 0))
-                        )
+                            }) => {
+                                *token_def == insect
+                                    && zone_and_zcc_at(state, *object, start)
+                                        == Some((battlefield, 0))
+                                    && may_control_at_v1(
+                                        state,
+                                        (*object, 0),
+                                        start,
+                                        controller,
+                                        Some(*creator),
+                                    )
+                            }
+                            _ => false,
+                        })
+                        .count()
+                })
+                .collect();
+            let window_runs: Vec<usize> = firsts
+                .iter()
+                .copied()
+                .filter(|first| {
+                    end_step < *first && *first < next_turn && !chariot_credited.contains(first)
+                })
+                .collect();
+            let mut best = 0;
+            for mask in 1u32..(1u32 << starts.len()) {
+                if u64::from(mask.count_ones()) > u64::try_from(prides).unwrap_or(u64::MAX) {
+                    continue;
+                }
+                let chosen: Vec<usize> =
+                    (0..starts.len()).filter(|i| mask & (1 << i) != 0).collect();
+                let total: usize = chosen
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &i)| {
+                        let to = chosen.get(k + 1).map_or(next_turn, |&j| starts[j]);
+                        window_runs
+                            .iter()
+                            .filter(|first| starts[i] < **first && **first < to)
+                            .count()
+                            .min(eligible[i])
                     })
-                    .count();
-                let window = cats.get(index + 1).copied().unwrap_or(next_turn);
-                pride.push((cat, window, eligible));
+                    .sum();
+                best = best.max(total);
             }
-        }
-    }
-
-    let mut used_attacks = std::collections::BTreeSet::new();
-    let mut used_identities = std::collections::BTreeSet::new();
-    let mut credits = 0;
-    for run in runs.iter().filter(|run| creditable(run.as_slice())) {
-        let Some(&first) = run.first() else {
-            continue;
-        };
-        let chariot_pick = chariot
-            .iter()
-            .filter(|(attack, marker, identity, target, generation, window)| {
-                *marker < first
-                    && first < *window
-                    && !used_attacks.contains(attack)
-                    && !used_identities.contains(identity)
-                    && zone_and_zcc_before(state, *target, first)
-                        == Some((battlefield, *generation))
-            })
-            .min_by_key(|opportunity| opportunity.5)
-            .copied();
-        let pride_pick = pride
-            .iter()
-            .enumerate()
-            .filter(|(_, (cat, window, eligible))| *cat < first && first < *window && *eligible > 0)
-            .min_by_key(|(_, opportunity)| opportunity.1)
-            .map(|(index, opportunity)| (index, opportunity.1));
-        match (chariot_pick, pride_pick) {
-            (Some(pick), Some((_, pride_window))) if pick.5 <= pride_window => {
-                used_attacks.insert(pick.0);
-                used_identities.insert(pick.2);
-                credits += 1;
-            }
-            (Some(pick), None) => {
-                used_attacks.insert(pick.0);
-                used_identities.insert(pick.2);
-                credits += 1;
-            }
-            (_, Some((index, _))) => {
-                pride[index].2 -= 1;
-                credits += 1;
-            }
-            (None, None) => {}
+            credits += best;
         }
     }
     credits
+}
+
+/// Whether recorded evidence leaves `controller` possibly in control of the
+/// permanent `object` at `generation` at history index `at` (the lead's
+/// ruling on finding 1; neither the live controller nor the creation
+/// controller alone proves control then). A recorded control change
+/// (`OrderedGraveyardControlGainedV1`, kept when graveyard order is
+/// enabled) at or before `at` names the controller then; the first one
+/// after `at` naming `controller` shows it was someone else's then. Where
+/// every control change is recorded, a token with none before `at` keeps
+/// its creator (`created_for`). Otherwise nothing recorded rules it out
+/// (#1166).
+fn may_control_at_v1(
+    state: &GameState,
+    (object, generation): (ObjectId, u32),
+    at: usize,
+    controller: PlayerId,
+    created_for: Option<PlayerId>,
+) -> bool {
+    let changes: Vec<(usize, PlayerId)> = state
+        .engine
+        .event_history
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| match event {
+            event::CommittedEvent::OrderedGraveyardControlGainedV1 {
+                permanent,
+                controller: gained,
+            } if permanent.object == object && permanent.zone_change_count == generation => {
+                Some((index, *gained))
+            }
+            _ => None,
+        })
+        .collect();
+    if let Some(&(_, then)) = changes.iter().rev().find(|(index, _)| *index <= at) {
+        return then == controller;
+    }
+    if changes
+        .iter()
+        .find(|(index, _)| *index > at)
+        .is_some_and(|&(_, next)| next == controller)
+    {
+        return false;
+    }
+    !(crate::graveyard_order_v1::enabled(state)
+        && created_for.is_some_and(|creator| creator != controller))
 }
 
 /// The creation that the Springheart Nantuko receipt at `at` authenticates
