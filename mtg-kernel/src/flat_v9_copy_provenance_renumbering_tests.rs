@@ -2055,29 +2055,42 @@ fn flat_v9_springheart_copy_holds_after_its_bestow_host_gains_protection() {
 }
 
 /// `state` after the opponent's Phyrexian Metamorph is reanimated as a copy
-/// of `donor`, or None if the game halted (a refusal of genuine play).
-fn reanimated_v1(state: &GameState, actor: PlayerId, donor: ObjectId) -> Option<GameState> {
+/// of `donor`. A panic is reported, never hidden: as the engine's halt (a
+/// refusal of genuine play, the game's `halted` set) or as a setup panic
+/// with its message.
+fn reanimated_v1(state: &GameState, actor: PlayerId, donor: ObjectId) -> Result<GameState, String> {
     let mut game = state.clone();
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         reanimate_metamorph_copying_v1(&mut game, actor, donor);
-    }))
-    .ok()
-    .map(|()| game)
+    })) {
+        Ok(()) => Ok(game),
+        Err(payload) => {
+            let text = panic_text_v1(payload.as_ref());
+            let first = text.lines().next().unwrap_or_default().to_string();
+            Err(match game.engine.halted {
+                Some(halt) => format!("the genuine copy halted ({halt:?}; {first})"),
+                None => format!("setup panic, not a halt: {first}"),
+            })
+        }
+    }
 }
 
-/// Records the genuine verdict on `finished` (held), or a wrong one when the
-/// genuine game halted, and then each edit's verdict (refused), or a wrong
-/// "not reached" when there is no finished game to edit.
+/// One edit of a finished genuine game: its label and the edit.
+type GameEditV1<'a> = (&'a str, &'a dyn Fn(&GameState) -> GameState);
+
+/// Records the genuine verdict on `finished` (held), or a wrong one naming
+/// why there is no finished game (a halt or a setup panic), and then each
+/// edit's verdict (refused), or a wrong "not reached" with that reason.
 fn finished_verdicts_v1(
     wrong: &mut Vec<String>,
     label: &str,
-    finished: Option<&GameState>,
-    edits: &[(&str, &dyn Fn(&GameState) -> GameState)],
+    finished: &Result<GameState, String>,
+    edits: &[GameEditV1<'_>],
 ) {
     match finished {
-        Some(game) => verdict_v1(wrong, &format!("{label}: genuine"), game, false),
-        None => {
-            let line = format!("WRONG {label}: genuine: the genuine copy halted");
+        Ok(game) => verdict_v1(wrong, &format!("{label}: genuine"), game, false),
+        Err(reason) => {
+            let line = format!("WRONG {label}: genuine: {reason}");
             println!("{line}");
             wrong.push(line);
         }
@@ -2085,9 +2098,9 @@ fn finished_verdicts_v1(
     for &(edit, apply) in edits {
         let edit_label = format!("{label}: {edit}");
         match finished {
-            Some(game) => verdict_v1(wrong, &edit_label, &apply(game), true),
-            None => {
-                let line = format!("WRONG {edit_label}: not reached, the genuine copy halted");
+            Ok(game) => verdict_v1(wrong, &edit_label, &apply(game), true),
+            Err(reason) => {
+                let line = format!("WRONG {edit_label}: not reached: {reason}");
                 println!("{line}");
                 wrong.push(line);
             }
@@ -2114,9 +2127,10 @@ fn with_recorded_host_v1(
 
 /// The genuine Misdirection board: `actor` controls two Llanowar Elves and
 /// Giver of Runes and casts Springheart Nantuko bestowed on the first; the
-/// opponent's Misdirection changes the Bestow spell's target to the second
-/// (a retarget the engine records under the same identity), so Nantuko
-/// enters attached to it; `actor` plays a Forest and pays for the landfall
+/// opponent, with {3}{U}{U} in pool, casts Misdirection (offered while the
+/// Bestow spell is on the stack) and changes the Bestow spell's target to
+/// the second (a retarget the engine records under the same identity), so
+/// Nantuko enters attached to it; `actor` plays a Forest and pays for the landfall
 /// copy of the second Elves. Returns the game, both Elves, Giver of Runes,
 /// Nantuko and the paid copy.
 fn springheart_retargeted_bestow_v1(
@@ -2147,6 +2161,11 @@ fn springheart_retargeted_bestow_v1(
         }
         other => panic!("expected the Bestow target, got {other:?}"),
     }
+    add_mana_v1(
+        &mut state,
+        actor.opponent(),
+        &[(ManaColor::U, 2), (ManaColor::C, 3)],
+    );
     run_until_v1(
         &mut state,
         |state, decision| {
@@ -2155,12 +2174,26 @@ fn springheart_retargeted_bestow_v1(
         },
         |_, _| None,
     );
-    add_mana_v1(
-        &mut state,
-        actor.opponent(),
-        &[(ManaColor::U, 1), (ManaColor::C, 3)],
+    assert!(
+        state
+            .stack
+            .iter()
+            .any(|item| item.source == nantuko && item.targets == [Target::Object(first)]),
+        "the Bestow spell is on the stack targeting the first Elves: {:#?}",
+        state.stack
+    );
+    let offered = next_v1(&mut state);
+    assert!(
+        matches!(
+            &offered,
+            Decision::CastSpellOrPass { player, castable_spells, .. }
+                if *player == actor.opponent() && castable_spells.contains(&misdirection)
+        ),
+        "the opponent's priority offers Misdirection: {offered:?}"
     );
     act_v1(&mut state, Action::CastSpell(misdirection));
+    let spell_targeted = std::cell::Cell::new(false);
+    let retargeted = std::cell::Cell::new(false);
     run_until_v1(&mut state, idle_v1, |_, decision| match decision {
         Decision::ChooseCastMode { .. } => {
             Some(Action::ChooseCastMode(crate::engine::CastMode::Normal))
@@ -2168,15 +2201,21 @@ fn springheart_retargeted_bestow_v1(
         Decision::ChooseTargets { legal_targets, .. }
             if legal_targets.contains(&Target::Object(nantuko)) =>
         {
+            spell_targeted.set(true);
             Some(Action::ChooseTarget(Target::Object(nantuko)))
         }
         Decision::ChooseEffectTargets { legal_targets, .. }
             if legal_targets.contains(&Target::Object(second)) =>
         {
+            retargeted.set(true);
             Some(Action::ChooseEffectTarget(Target::Object(second)))
         }
         _ => None,
     });
+    assert!(
+        spell_targeted.get() && retargeted.get(),
+        "Misdirection targeted the Bestow spell and its new target was chosen"
+    );
     assert_eq!(
         state
             .objects
@@ -2244,7 +2283,7 @@ fn flat_v9_springheart_historical_bestow_evidence_binds_host_and_entry() {
     finished_verdicts_v1(
         &mut wrong,
         "the host died",
-        reanimated_v1(&departed, actor, copy).as_ref(),
+        &reanimated_v1(&departed, actor, copy),
         &[
             (
                 "the recorded trigger host moved to the second Giver",
@@ -2282,7 +2321,7 @@ fn flat_v9_springheart_historical_bestow_evidence_binds_host_and_entry() {
     finished_verdicts_v1(
         &mut wrong,
         "protection from green",
-        reanimated_v1(&detached, actor, copy).as_ref(),
+        &reanimated_v1(&detached, actor, copy),
         &[(
             "the Nantuko entry row changed from the stack to the hand",
             from_hand,
@@ -2329,7 +2368,7 @@ fn flat_v9_springheart_historical_bestow_evidence_binds_host_and_entry() {
     finished_verdicts_v1(
         &mut wrong,
         "Misdirection's retarget, then protection from green",
-        reanimated_v1(&retargeted, actor, copy).as_ref(),
+        &reanimated_v1(&retargeted, actor, copy),
         &[("the retarget row unbound from the Bestow cast", unbound)],
     );
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
