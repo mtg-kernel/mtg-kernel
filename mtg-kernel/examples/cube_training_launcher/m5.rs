@@ -1466,7 +1466,30 @@ fn read_host_record(path: &Path, lineage: u64) -> ResultBox<Option<String>> {
 
 /// The host the lineage's first preparation committed, outside every hash.
 fn recorded_prepare_host(root: &Path, lineage: u64) -> ResultBox<Option<String>> {
+    #[cfg(test)]
+    if TEST_HOST_READS.with(|reads| match reads.get() {
+        Some(0) => true,
+        Some(left) => {
+            reads.set(Some(left - 1));
+            false
+        }
+        None => false,
+    }) {
+        let path = prepare_host_path(root, lineage);
+        return Err(
+            store_io(&path)(std::io::Error::other("injected host record read failure")).into(),
+        );
+    }
     read_host_record(&prepare_host_path(root, lineage), lineage)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests (round 6, item 2): `Some(n)` lets the committed host record be
+    /// read `n` more times on this thread; every later read fails as a store
+    /// I/O error (a deterministic second-read failure; no record is touched).
+    pub(super) static TEST_HOST_READS: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Syncs a directory and its parent where the platform has directory sync
@@ -1891,7 +1914,7 @@ pub(super) fn launch(
                         let binding = custody(args, lineage, &machine, Ok((dir, entries)))?;
                         let admitted = admit(&inputs)
                             .map_err(|error| external("the M5 admitted inputs", error))?;
-                        k2_entry(args, &inputs, &admitted, lineage, binding)?;
+                        k2_entry(args, &inputs, &admitted, lineage, binding, &machine)?;
                     }
                 }
                 // Round 23 (audit #6): the requested lineage's binding is checked
@@ -2275,12 +2298,19 @@ impl std::error::Error for K2Paused {}
 /// pauses ([`K2Paused`]) only when [`checked_k1`] accepts its lineage's K1;
 /// anything else is that prerequisite's typed failure ([`PrerequisiteFailure`]),
 /// naming K1, K2 and the cause, with advice that clears nothing.
+///
+/// Round 6 (item 2): `binding` is custody's decision for `machine`, signed
+/// replacements resolved; the only successful bindings are absent (refused
+/// below) and this host, the authorized host. K1's configuration takes that
+/// host, so no second read of the committed builder record can fail and be
+/// blamed on K1.
 fn k2_entry(
     args: &Args,
     inputs: &M5Inputs,
     admitted: &Admitted,
     lineage: u64,
     binding: Binding,
+    machine: &str,
 ) -> ResultBox<()> {
     let k1_run = m5_run_id(M5Phase::K1, lineage);
     if binding == Binding::Absent {
@@ -2292,7 +2322,11 @@ fn k2_entry(
         ));
     }
     let shared = SharedPins::read(inputs, admitted)?;
-    if let Err(error) = checked_k1(args, inputs, admitted, lineage, &shared, None) {
+    let authorized = match &binding {
+        Binding::ThisHost => Some(machine.to_owned()),
+        _ => return Err("K2's entry needs its lineage's custody on this host".into()),
+    };
+    if let Err(error) = checked_k1(args, inputs, admitted, lineage, &shared, Some(&authorized)) {
         return Err(prerequisite_failure(&args.run, &k1_run, binding, error));
     }
     Err(Box::new(K2Paused(InterruptedPreparation {

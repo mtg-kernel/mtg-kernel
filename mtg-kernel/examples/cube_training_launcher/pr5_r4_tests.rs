@@ -13,7 +13,9 @@ use super::pr5_r2_tests::{
     trained_lineage_of, truncate, with_gate_5, SHORT,
 };
 use super::*;
-use mtg_kernel::cube_training_driver_v1::ContinuationError;
+use mtg_kernel::cube_training_driver_v1::{
+    m5_run_id, verify_m5_manifest_bytes, ContinuationError, M5Phase,
+};
 
 /// A file's bytes with one space inserted (damage that keeps its length class).
 fn damage(path: &Path) {
@@ -104,7 +106,12 @@ fn fault_provisional(root: &Path, lineage: u64) {
 /// with a resume entry for `run_id` (`last` published, batch `batch`) and its
 /// signed sidecar naming this host. Returns the spec pinning it and the
 /// resume args of `run` on `root`.
-fn with_resume(root: &Path, spec: &Value, run: &str, last: u64, batch: u64) -> (Value, Args) {
+///
+/// Round 6 (item 1): the history the signed resume verification requires, as
+/// PR4's fixture builds it: the pre-resume manifest (with `run`'s training
+/// entry) committed first, then the resume entry appended in one single-parent
+/// commit; the base, the entry, the pin and admission are checked.
+fn with_resume(root: &Path, spec: &Value, run: &str, last: u64, batch: u64) -> (Value, Args, u64) {
     let repo = root.join("records");
     fs::create_dir_all(&repo).unwrap();
     fixture_git(&repo, &["init", "-q", "-b", "lead"]);
@@ -114,7 +121,11 @@ fn with_resume(root: &Path, spec: &Value, run: &str, last: u64, batch: u64) -> (
     fs::create_dir_all(&dir).unwrap();
     let source = PathBuf::from(spec["manifest"]["path"].as_str().unwrap());
     copy_notes(source.parent().unwrap(), &dir);
-    let mut manifest = fs::read_to_string(&source).unwrap();
+    let base = fs::read_to_string(&source).unwrap();
+    fs::write(&path, &base).unwrap();
+    fixture_git(&repo, &["add", "--", relative]);
+    fixture_git(&repo, &["commit", "-qm", "Pin the run"]);
+    let mut manifest = base.clone();
     let seq = manifest.matches("## Entry ").count() + 1;
     append_entry(
         &mut manifest,
@@ -127,8 +138,34 @@ fn with_resume(root: &Path, spec: &Value, run: &str, last: u64, batch: u64) -> (
     write_host_sidecar(&dir, seq as u64, "host-a", true);
     fixture_git(&repo, &["add", "--", relative]);
     fixture_git(&repo, &["commit", "-qm", "Record the host loss"]);
+    assert!(
+        fixture_git_out(&repo, &["show", &format!("HEAD~1:{relative}")]) == base.as_bytes(),
+        "the base commit holds the pre-resume manifest"
+    );
+    let parents = fixture_git_out(&repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert!(
+        String::from_utf8(parents)
+            .unwrap()
+            .split_whitespace()
+            .count()
+            == 2,
+        "the resume entry is appended in one single-parent commit"
+    );
+    let entries = verify_m5_manifest_bytes(manifest.as_bytes()).expect("the extended manifest");
+    assert!(
+        entries.len() == seq
+            && entries[seq - 1]["kind"] == "resume"
+            && entries[seq - 1]["run_id"] == format!("m5-train/{run}"),
+        "the last entry is the resume entry of the run"
+    );
     let mut spec = spec.clone();
     spec["manifest"] = pinned(&path);
+    assert!(
+        spec["manifest"]["sha256"] == json!(sha256_hex(manifest.as_bytes())),
+        "the pin names the extended manifest's bytes"
+    );
+    let inputs: m5::M5Inputs = serde_json::from_value(spec.clone()).unwrap();
+    assert!(m5::admit(&inputs).is_ok(), "the extended manifest admits");
     let args = Args::parse(&[
         "m5-run".into(),
         root.display().to_string(),
@@ -142,7 +179,120 @@ fn with_resume(root: &Path, spec: &Value, run: &str, last: u64, batch: u64) -> (
         repo.display().to_string(),
     ])
     .unwrap();
-    (spec, args)
+    (spec, args, seq as u64)
+}
+
+/// Round 6 (item 1): a git command's output in a fixture repository, with the
+/// fixture's identity and no background maintenance.
+fn fixture_git_out(repo: &Path, args: &[&str]) -> Vec<u8> {
+    let output = std::process::Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@invalid.test",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "maintenance.autoDetach=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "gc.autoDetach=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "a fixture git command");
+    output.stdout
+}
+
+/// Round 6 (item 3): a test-limited launch of `run` stopped after publishing
+/// `update`: its receipt says so, the update's commit names the batch and pins
+/// the published checkpoint, nothing beyond is published and no batch of the
+/// update is left pending.
+fn assert_published(receipts: &[Value], root: &Path, run: &str, update: u64, what: &str) {
+    let exit = receipts.last().expect("a receipt");
+    assert!(
+        exit["status"] == "test-limit" && exit["update"] == update,
+        "{what}: stopped at the test limit after publishing the update"
+    );
+    let updates = root.join(run).join("updates");
+    let folder = updates.join(format!("update-{update:04}"));
+    let commit: Value =
+        serde_json::from_slice(&fs::read(folder.join("commit.json")).unwrap()).unwrap();
+    let checkpoint = fs::read(folder.join("checkpoint.json")).unwrap();
+    assert!(
+        commit["batch_index"] == update
+            && commit["files"]["checkpoint.json"] == json!(sha256_hex(&checkpoint)),
+        "{what}: the commit names the batch and pins the published checkpoint"
+    );
+    assert!(
+        !updates.join(format!("update-{:04}", update + 1)).exists(),
+        "{what}: nothing beyond the update is published"
+    );
+    assert!(
+        !root
+            .join(run)
+            .join(format!("pending/update-{update:04}"))
+            .exists(),
+        "{what}: no batch of the update is left pending"
+    );
+}
+
+/// Round 6 (item 2): both K2 commands without Gate 5, the committed host
+/// record readable once (custody's own read) and failing on any later read:
+/// each pauses (exit 75) with advice that clears nothing, no lineage lock and
+/// the whole tree unchanged. With the first read failing too, custody's own
+/// refusal stands (ResolveStore, naming the builder), the tree unchanged.
+fn pauses_on_one_host_read(root: &Path, spec: &Value, k2: &str, lineage: u64) {
+    let builder = m5_run_id(M5Phase::B1, lineage);
+    for (reads, stage) in [
+        (1, "m5-prepare"),
+        (1, "m5-run"),
+        (0, "m5-prepare"),
+        (0, "m5-run"),
+    ] {
+        fs::write(root.join("m5-inputs"), spec.to_string()).unwrap();
+        let before = tree_of(root);
+        m5::TEST_HOST_READS.with(|left| left.set(Some(reads)));
+        let result = m5_launch_unchecked(&m5_args(root, stage, k2));
+        m5::TEST_HOST_READS.with(|left| left.set(None));
+        let Err(error) = result else {
+            panic!("{stage}: K2 without Gate 5 is never launched");
+        };
+        assert!(tree_of(root) == before, "{stage}: the tree is unchanged");
+        assert!(
+            !m5::lineage_lock_path(root, lineage).exists(),
+            "{stage}: no lineage lock"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("nothing is cleared") && !message.contains("have the lead clear"),
+            "{stage}: the advice clears nothing"
+        );
+        if reads == 1 {
+            assert!(
+                error.is::<m5::K2Paused>() && exit_status(error.as_ref()) == m5::K2_PAUSED_EXIT,
+                "{stage}: a healthy pause on custody's one read, exit 75"
+            );
+        } else {
+            let (recovery, run, requested) = refusal_of(error.as_ref());
+            assert!(
+                recovery == m5::Recovery::ResolveStore && run == builder && requested == k2,
+                "{stage}: custody's first-read refusal, naming the builder"
+            );
+        }
+    }
 }
 
 /// Round 5 (finding 1): `stage` of `requested` on `root`, its lineage's
@@ -190,6 +340,13 @@ fn refused_after_plan(
 #[test]
 fn pr5_r4_k2s_prerequisites_name_the_run_they_read() {
     let lineage = trained_lineage_of(1);
+    // Round 6 (item 2): without Gate 5, both commands pause on custody's one
+    // read of the committed record.
+    {
+        let root = copy_of(&lineage);
+        short_thread();
+        pauses_on_one_host_read(&root.0, &lineage.spec, "k2", 1);
+    }
     let gated = copy_of(&lineage);
     short_thread();
     let mut spec = lineage.spec.clone();
@@ -320,10 +477,7 @@ fn pr5_r4_k2s_prerequisites_name_the_run_they_read() {
     let stores = ["b1", "k1", "k2", "m5-timing"];
     let prepared_only = copy_named(&gated.0, &stores);
     let receipts = m5_launch_writes(&m5_args(&gated.0, "m5-run", "k2"), &spec).unwrap();
-    assert!(
-        receipts.last().unwrap()["status"] == "test-limit",
-        "K2 publishes its first update"
-    );
+    assert_published(&receipts, &gated.0, "k2", 0, "K2's first update");
     // Round 5 (finding 1): a run of K2 with B1's provisional record faulted
     // publishes K2's next update.
     {
@@ -332,9 +486,12 @@ fn pr5_r4_k2s_prerequisites_name_the_run_they_read() {
         fault_provisional(&root.0, 1);
         let receipts = m5_launch_writes(&m5_args(&root.0, "m5-run", "k2"), &spec)
             .expect("B1's provisional record does not decide K2's run");
-        assert!(
-            receipts.last().unwrap()["update"] == 1,
-            "K2 publishes its next update with B1's provisional record faulted"
+        assert_published(
+            &receipts,
+            &root.0,
+            "k2",
+            1,
+            "K2's next update with B1's provisional record faulted",
         );
     }
     // Round 5 (finding 1): the same later read on a run of K2.
@@ -343,9 +500,12 @@ fn pr5_r4_k2s_prerequisites_name_the_run_they_read() {
         short_thread();
         let receipts = launch_after_settlement(&root.0, &spec, "m5-run", "k2", 1)
             .expect("the settled custody carries K2's run");
-        assert!(
-            receipts.last().unwrap()["update"] == 1,
-            "K2 publishes its next update on the settled custody"
+        assert_published(
+            &receipts,
+            &root.0,
+            "k2",
+            1,
+            "K2's next update on the settled custody",
         );
     }
     // Round 5 (advisory 2): an actual M5 K2 opens only on its checked
@@ -392,7 +552,7 @@ fn pr5_r4_k2s_prerequisites_name_the_run_they_read() {
         short_thread();
         fs::create_dir_all(root.0.join("k2/pending/update-0001/partial")).unwrap();
         fs::write(root.0.join("k2/runner-active.json"), b"null\n").unwrap();
-        let (resume_spec, resume_args) = with_resume(&root.0, &spec, "k2", 0, 1);
+        let (resume_spec, resume_args, seq) = with_resume(&root.0, &spec, "k2", 0, 1);
         if damaged {
             truncate(&k1_last(&root.0).join("checkpoint.json"));
             let error = m5_launch(&resume_args, &resume_spec).unwrap_err();
@@ -409,9 +569,19 @@ fn pr5_r4_k2s_prerequisites_name_the_run_they_read() {
         } else {
             let receipts = m5_launch_writes(&resume_args, &resume_spec)
                 .expect("the signed resume recovers K2");
+            assert_published(&receipts, &root.0, "k2", 1, "the replayed batch");
+            let receipt: Value = serde_json::from_slice(
+                &fs::read(root.0.join(format!("k2/resumes/entry-{seq:020}.json")))
+                    .expect("the resume receipt"),
+            )
+            .expect("the resume receipt parses");
             assert!(
-                receipts.last().unwrap()["update"] == 1,
-                "the interrupted batch is replayed and published"
+                receipt.is_object(),
+                "the signed resume leaves its durable receipt"
+            );
+            assert!(
+                !root.0.join("k2/pending/update-0001").exists(),
+                "no interrupted batch is left"
             );
         }
     }
@@ -640,6 +810,12 @@ fn pr5_r4_a_restart_lineage_continues_through_its_checked_k1r2() {
     // before K2r2's preparation names b2; a fresh start and a checked reopen
     // play the gate; K1r2's endpoint lost after a reopen's plan names k1r2.
     let lineage = trained_lineage_of(2);
+    // Round 6 (item 2): the ungated pause on the restart lineage too.
+    {
+        let paused = copy_of(&lineage);
+        short_thread();
+        pauses_on_one_host_read(&paused.0, &lineage.spec, "k2r2", 2);
+    }
     let root = copy_of(&lineage);
     short_thread();
     let mut spec = lineage.spec.clone();
@@ -706,10 +882,7 @@ fn pr5_r4_a_restart_lineage_continues_through_its_checked_k1r2() {
     spec["manifest_prefix_sha256"] = prepared["prefix_sha256"].clone();
     for update in 0..2u64 {
         let receipts = m5_launch_writes(&m5_args(&root.0, "m5-run", "k2r2"), &spec).unwrap();
-        assert!(
-            receipts.last().unwrap()["update"] == update,
-            "K2r2 publishes the next update"
-        );
+        assert_published(&receipts, &root.0, "k2r2", update, "K2r2's next update");
         let receipt: Value = serde_json::from_slice(
             &fs::read(
                 root.0
@@ -730,9 +903,12 @@ fn pr5_r4_a_restart_lineage_continues_through_its_checked_k1r2() {
         short_thread();
         let receipts = launch_after_settlement(&settled.0, &spec, "m5-run", "k2r2", 2)
             .expect("the settled custody carries K2r2's run");
-        assert!(
-            receipts.last().unwrap()["update"] == 2,
-            "K2r2 publishes its next update on the settled custody"
+        assert_published(
+            &receipts,
+            &settled.0,
+            "k2r2",
+            2,
+            "K2r2's next update on the settled custody",
         );
     }
     // Round 5 (finding 1): B2's provisional record faulted does not decide a
@@ -743,9 +919,12 @@ fn pr5_r4_a_restart_lineage_continues_through_its_checked_k1r2() {
         fault_provisional(&faulted.0, 2);
         let receipts = m5_launch_writes(&m5_args(&faulted.0, "m5-run", "k2r2"), &spec)
             .expect("B2's provisional record does not decide K2r2's run");
-        assert!(
-            receipts.last().unwrap()["update"] == 2,
-            "K2r2 publishes its next update with B2's provisional record faulted"
+        assert_published(
+            &receipts,
+            &faulted.0,
+            "k2r2",
+            2,
+            "K2r2's next update with B2's provisional record faulted",
         );
     }
     {
