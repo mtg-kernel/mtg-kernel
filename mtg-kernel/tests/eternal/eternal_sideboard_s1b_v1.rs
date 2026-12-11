@@ -9462,23 +9462,32 @@ fn animate_dead_receipt_then_graveyard() -> (GameState, ObjectId, ObjectId, u32)
     (state, animate, angler, entered)
 }
 
-/// Eldrazi Confluence flickers the Aura from `animate_dead_receipt`. It
-/// returns from exile without being cast and unattached, so its entry
-/// trigger publishes a receipt that no cast identity binds, and state-based
-/// actions then put the Aura into the graveyard (704.5m).
+/// A real uncast entry on a second creature, followed by a separate
+/// departure. The second entry trigger publishes a receipt without a cast.
 fn animate_dead_flickered() -> (GameState, ObjectId) {
-    let (mut state, animate, _, _) = animate_dead_receipt();
+    let (mut state, animate, angler, entered) = animate_dead_receipt();
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
     let before = state.engine.event_history.len();
-    let confluence = put(&mut state, P0, "Eldrazi Confluence", Zone::Hand);
-    pool(&mut state, P0, &[ManaColor::C, ManaColor::C], 2);
-    assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
-    act(&mut state, Action::CastSpell(confluence));
-    settle_with(&mut state, |_, decision| match decision {
-        // Modes [flicker, Scion, Scion].
-        Decision::ChooseSpellMode { .. } => Action::ChooseSpellMode(8),
-        Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(animate)),
-        other => first_answer(other),
-    });
+    cast_confluence_flicker(&mut state, animate);
+    expect_aura_choice(&mut state, P0, &[elves]);
+    act(
+        &mut state,
+        Action::ChooseEffectTarget(Target::Object(elves)),
+    );
+    settled(&mut state);
+    let aura = state.objects.get(animate);
+    assert_eq!(aura.zone_change_count, entered + 2);
+    assert!(aura.tapped);
+    assert_eq!(aura.v4.attached_to.unwrap().object, elves);
+    assert_eq!(zone(&state, angler), Zone::Graveyard);
+    assert_eq!(zone(&state, elves), Zone::Battlefield);
+    assert_eq!(copy_receipts(&state), 2);
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::zone_change(animate, Zone::Graveyard),
+    );
+    settled(&mut state);
+    assert_eq!(zone(&state, elves), Zone::Graveyard);
     let moves = state
         .engine
         .event_history
@@ -9514,6 +9523,239 @@ fn cast_confluence_flicker(state: &mut GameState, target: ObjectId) {
     cast_mode(state, confluence, 8, &[Target::Object(target)]); // Flicker, Scion, Scion.
 }
 
+fn expect_aura_choice(state: &mut GameState, owner: PlayerId, hosts: &[ObjectId]) {
+    let Some(Decision::ChooseEffectTargets {
+        player,
+        selected_count: 0,
+        min_targets: 1,
+        max_targets: 1,
+        can_finish: false,
+        legal_targets,
+        ..
+    }) = settle(state)
+    else {
+        panic!("expected a mandatory choice of an Aura attachment");
+    };
+    assert_eq!(player, owner);
+    assert_eq!(
+        legal_targets,
+        hosts
+            .iter()
+            .copied()
+            .map(Target::Object)
+            .collect::<Vec<_>>()
+    );
+}
+
+fn scions(state: &GameState, player: PlayerId) -> usize {
+    state.players[player.index()]
+        .battlefield
+        .iter()
+        .filter(|&&object| state.objects.get(object).card_def == id("Eldrazi Scion Token"))
+        .count()
+}
+
+#[test]
+fn animate_dead_flicker_without_a_host_stays_exiled_and_finishes_confluence() {
+    use mtg_kernel::event::CommittedEvent;
+
+    let (mut state, animate, angler, entered) = animate_dead_receipt();
+    let before = state.engine.event_history.len();
+    cast_confluence_flicker(&mut state, animate);
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Exile);
+    assert_eq!(state.objects.get(animate).zone_change_count, entered + 1);
+    assert_eq!(copy_receipts(&state), 1);
+    assert_eq!(scions(&state, P0), 2);
+    assert_eq!(zone(&state, angler), Zone::Graveyard);
+    let mut moves = Vec::new();
+    let mut sacrificed = Vec::new();
+    for event in state.engine.event_history.iter().skip(before) {
+        match event {
+            CommittedEvent::ZoneChange {
+                object, from, to, ..
+            } if *object == animate => moves.push((*from, *to)),
+            CommittedEvent::Sacrificed { object, .. } => sacrificed.push(*object),
+            _ => {}
+        }
+    }
+    assert_eq!(moves, [(Zone::Battlefield, Zone::Exile)]);
+    assert_eq!(sacrificed, [angler]);
+}
+
+/// P1 casts Confluence, but P0 owns the Aura. Each graveyard has a legal
+/// card. The second card has already changed zones before Confluence.
+#[test]
+fn animate_dead_flicker_owner_chooses_either_graveyard_without_targeting() {
+    use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
+    let (mut state, animate, angler, entered) = animate_dead_receipt();
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
+    let other = put(&mut state, P1, "Gurmag Angler", Zone::Hand);
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(other, Zone::Graveyard),
+    );
+    assert_eq!(state.objects.get(other).zone_change_count, 1);
+    put(&mut state, P1, "Island", Zone::Graveyard);
+    let confluence = put(&mut state, P1, "Eldrazi Confluence", Zone::Hand);
+    pool(&mut state, P1, &[ManaColor::C, ManaColor::C], 2);
+    act(&mut state, Action::Pass);
+    cast_mode(&mut state, confluence, 8, &[Target::Object(animate)]);
+    expect_aura_choice(&mut state, P0, &[elves, other]);
+    assert_eq!(zone(&state, animate), Zone::Exile);
+    assert_eq!(zone(&state, angler), Zone::Battlefield);
+    assert_eq!(scions(&state, P1), 0);
+    assert_eq!(copy_receipts(&state), 1);
+
+    for (card, untouched) in [(elves, other), (other, elves)] {
+        let original = state.objects.get(card).zone_change_count;
+        let mut live = state.clone();
+        let mut restored = roundtrip_snapshot(&state);
+        for game in [&mut live, &mut restored] {
+            act(game, Action::ChooseEffectTarget(Target::Object(card)));
+            assert!(game
+                .engine
+                .pending_effect
+                .as_ref()
+                .unwrap()
+                .choice
+                .is_none());
+        }
+        let mut answered = roundtrip_snapshot(&restored);
+        for game in [&mut live, &mut restored, &mut answered] {
+            assert!(matches!(
+                next(game),
+                Decision::OrderTriggers { .. } | Decision::CastSpellOrPass { .. }
+            ));
+            assert_eq!(scions(game, P1), 2);
+            assert_eq!(scions(game, P0), 0);
+            let aura = game.objects.get(animate);
+            assert_eq!(
+                (aura.zone, aura.controller, aura.zone_change_count),
+                (Zone::Battlefield, P0, entered + 2)
+            );
+            assert!(aura.tapped);
+            let waiting = &game.eternal_v1.as_ref().unwrap().e7a.animating;
+            assert_eq!(waiting.len(), 1);
+            assert_eq!(
+                (waiting[0].0.object, waiting[0].0.zone_change_count),
+                (animate, entered + 2)
+            );
+            assert_eq!(
+                (waiting[0].1.object, waiting[0].1.zone_change_count),
+                (card, original)
+            );
+            settled(game);
+            let attached = game.objects.get(animate).v4.attached_to.unwrap();
+            assert_eq!(
+                (attached.object, attached.zone_change_count),
+                (card, original + 1)
+            );
+            assert_eq!(game.objects.get(card).controller, P0);
+            assert_eq!(zone(game, card), Zone::Battlefield);
+            assert_eq!(zone(game, angler), Zone::Graveyard);
+            assert_eq!(game.objects.get(untouched), state.objects.get(untouched));
+            assert_eq!(copy_receipts(game), 2);
+            assert!(!game.engine.event_history.iter().any(|event| matches!(
+                event, CommittedEvent::Targeted { target, .. } if *target == card
+            )));
+        }
+        assert_eq!(live.state_hash(), restored.state_hash());
+        assert_eq!(live.state_hash(), answered.state_hash());
+    }
+}
+
+#[test]
+fn animate_dead_flicker_rejects_stale_or_substituted_choices_on_restore() {
+    use mtg_kernel::effect::{
+        validate_pending_effect_choice, EffectAnsweredChoiceGuard, EffectFrame,
+        EffectTargetSelectionPurpose, PendingEffectChoice,
+    };
+    let (mut state, animate, angler, _) = animate_dead_receipt();
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
+    let other = put(&mut state, P1, "Gurmag Angler", Zone::Graveyard);
+    cast_confluence_flicker(&mut state, animate);
+    expect_aura_choice(&mut state, P0, &[elves, other]);
+    validate_pending_effect_choice(&state).unwrap();
+    for card in [animate, elves, other] {
+        let mut stale = roundtrip_snapshot(&state);
+        stale.objects.get_mut(card).zone_change_count += 1;
+        assert!(validate_pending_effect_choice(&stale).is_err());
+    }
+    for change_actor in [false, true] {
+        let mut forged = roundtrip_snapshot(&state);
+        let pending = forged.engine.pending_effect.as_mut().unwrap();
+        let Some(PendingEffectChoice::SelectTargets {
+            player,
+            legal,
+            purpose: EffectTargetSelectionPurpose::EternalV1 { choice },
+            ..
+        }) = pending.choice.as_mut()
+        else {
+            panic!("expected Aura menu")
+        };
+        if change_actor {
+            *player = P1;
+            choice.player = P1;
+        } else {
+            legal.reverse();
+            choice.candidates.reverse();
+            choice.bindings.reverse();
+        }
+        assert!(validate_pending_effect_choice(&forged).is_err());
+    }
+    act(
+        &mut state,
+        Action::ChooseEffectTarget(Target::Object(elves)),
+    );
+    let mut forged = roundtrip_snapshot(&state);
+    validate_pending_effect_choice(&forged).unwrap();
+    let pending = forged.engine.pending_effect.as_mut().unwrap();
+    let [frame] = pending.frames.as_mut_slice() else {
+        panic!("expected one answer")
+    };
+    let EffectFrame::EternalSelectionV1 { selected, .. } = frame else {
+        panic!("expected Aura answer")
+    };
+    selected[0] = Target::Object(angler);
+    pending.answered_choice_guard = Some(EffectAnsweredChoiceGuard::StandardSelection {
+        frame: Box::new(frame.clone()),
+    });
+    assert!(validate_pending_effect_choice(&forged).is_err());
+}
+
+#[test]
+fn animate_dead_flicker_continues_at_the_second_flicker_then_makes_one_scion() {
+    let (mut state, animate, angler, entered) = animate_dead_receipt();
+    let host = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
+    let confluence = put(&mut state, P0, "Eldrazi Confluence", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::C, ManaColor::C], 2);
+    cast_mode(
+        &mut state,
+        confluence,
+        7,
+        &[Target::Object(animate), Target::Object(angler)],
+    );
+    expect_aura_choice(&mut state, P0, &[host]);
+    let old = state.objects.get(angler).zone_change_count;
+    let mut restored = roundtrip_snapshot(&state);
+    for game in [&mut state, &mut restored] {
+        act(game, Action::ChooseEffectTarget(Target::Object(host)));
+        settled(game);
+        assert_eq!(game.objects.get(animate).zone_change_count, entered + 2);
+        assert_eq!(
+            game.objects.get(animate).v4.attached_to.unwrap().object,
+            host
+        );
+        assert_eq!(zone(game, angler), Zone::Battlefield);
+        assert_eq!(game.objects.get(angler).zone_change_count, old + 2);
+        assert_eq!(game.objects.get(angler).controller, P1);
+        assert!(game.objects.get(angler).tapped);
+        assert_eq!(scions(game, P0), 1);
+    }
+    assert_eq!(state.state_hash(), restored.state_hash());
+}
+
 /// P1 has taken control of the Aura alone. Its original leave trigger goes
 /// above P0's triggers in APNAP order, even though the Aura returns to P0.
 fn animate_dead_flicker_leave_on_stack() -> (GameState, ObjectId, u32) {
@@ -9522,13 +9764,22 @@ fn animate_dead_flicker_leave_on_stack() -> (GameState, ObjectId, u32) {
 
     let (mut state, animate, angler, entered) = animate_dead_receipt();
     let generation = state.objects.get(angler).zone_change_count;
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
     state.players[0].battlefield.retain(|&id| id != animate);
     state.players[1].battlefield.push(animate);
     state.objects.get_mut(animate).controller = P1;
 
     cast_confluence_flicker(&mut state, animate);
-    act(&mut state, Action::Pass);
-    act(&mut state, Action::Pass);
+    expect_aura_choice(&mut state, P0, &[elves]);
+    let public = mtg_kernel::eternal_actor_public_v1::capture_v1(&state).unwrap();
+    assert_eq!(public.animate_dead_attached.len(), 1);
+    let departed = &public.animate_dead_attached[0].source;
+    assert_eq!(departed.zone_change_count, entered);
+    assert_eq!(departed.controller, mtg_kernel::rl::PlayerSeatV1::from(P1));
+    act(
+        &mut state,
+        Action::ChooseEffectTarget(Target::Object(elves)),
+    );
     if let Decision::OrderTriggers { pending, .. } = next(&mut state) {
         act(
             &mut state,
@@ -9536,6 +9787,14 @@ fn animate_dead_flicker_leave_on_stack() -> (GameState, ObjectId, u32) {
         );
     }
     priority(&mut state);
+    assert_eq!(state.stack.len(), 2);
+    let entry = &state.stack[0];
+    assert_eq!((entry.source, entry.controller), (animate, P0));
+    assert_eq!(
+        entry.v4.ability_source_contract.unwrap().zone_change_count,
+        entered + 2
+    );
+    assert!(state.objects.get(animate).tapped);
     let leave = state
         .stack
         .last()

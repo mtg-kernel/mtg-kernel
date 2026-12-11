@@ -815,6 +815,10 @@ jobs:
             test_features_v13.SuccessorTests.test_staged_hidden_sources_above_a_stack_target_match_native_and_v12 \
             test_features_v13.SuccessorTests.test_staged_granted_face_down_source_matches_native_and_v12
 
+      - name: Check Animate Dead entry, flicker and publication at the step limit
+        if: matrix.group == 'eternal'
+        run: python python/tools/run_rust_lib_filters.py --features eternal-fixtures animate_dead_entry_crossing_leaves_no_animating_record animate_dead_confluence_crossings_stop_at_exile_return_and_first_scion animate_dead_publication_stops_before_placing_waiting_triggers
+
       # The library tests and all other targets are disjoint, so the two
       # halves of the workspace suite run as parallel jobs: this group runs
       # every target but the library's unit tests, which run in

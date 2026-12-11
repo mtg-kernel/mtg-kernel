@@ -11657,6 +11657,8 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_sideboard_s1a_v1::surgical::validate_continuation(state, pending)?;
     #[cfg(feature = "eternal-fixtures")]
+    crate::eternal_legacy_e5b_v1::confluence_v1::validate(state, pending)?;
+    #[cfg(feature = "eternal-fixtures")]
     crate::eternal_vintage_e7b_v1::dredge::validate_jace_or_hullbreacher(state, pending)?;
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_vintage_e7b_v1::dredge::validate_bauble_draw(state, pending)?;

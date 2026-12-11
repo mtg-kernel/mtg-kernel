@@ -36,6 +36,8 @@ use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod confluence_v1;
+
 // ---- State ------------------------------------------------------------------------
 
 /// Per-game state for this module's cards, kept inside
@@ -263,7 +265,7 @@ impl E5bOpV1 {
                 | Self::StaticPrisonUpkeepV1
                 | Self::HamletChooseNameV1
                 | Self::SandScoutSearchV1
-        )
+        ) || matches!(self, Self::ConfluenceV1 { modes } if modes.contains(&1))
     }
 }
 
@@ -1865,6 +1867,8 @@ pub enum E5bChoiceV1 {
     /// The card cascade casts without paying its mana cost, as a spell whose
     /// mana value is at most `limit` (702.85a: less than the cascade spell's).
     PaidCastBelowV1 { limit: u16 },
+    /// CR 303.4f. Choose what the returning Aura enchants, without targeting.
+    ConfluenceAnimateDeadV1 { aura: EffectObjectBinding },
 }
 
 impl E5bChoiceV1 {
@@ -1875,7 +1879,10 @@ impl E5bChoiceV1 {
 
     pub(crate) fn public_purpose(&self) -> crate::rl::TargetSelectionPurposeV4 {
         match self {
-            Self::SmasherDiscardV1 { .. } | Self::PaidCastV1 | Self::PaidCastBelowV1 { .. } => {
+            Self::SmasherDiscardV1 { .. }
+            | Self::PaidCastV1
+            | Self::PaidCastBelowV1 { .. }
+            | Self::ConfluenceAnimateDeadV1 { .. } => {
                 crate::rl::TargetSelectionPurposeV4::CardSelection
             }
             Self::TerminusOrderV1 { .. } | Self::AjaniKeepV1 { .. } => {
@@ -1888,6 +1895,7 @@ impl E5bChoiceV1 {
     pub(crate) fn referenced_bindings(&self) -> Vec<EffectObjectBinding> {
         match self {
             Self::AjaniKeepV1 { kept, .. } => kept.clone(),
+            Self::ConfluenceAnimateDeadV1 { aura } => vec![*aura],
             _ => Vec::new(),
         }
     }
@@ -2016,6 +2024,9 @@ pub(crate) fn finish_selection(
                 kept,
                 choice.path.clone(),
             )
+        }
+        E5bChoiceV1::ConfluenceAnimateDeadV1 { aura } => {
+            confluence_v1::resume(state, continuation, choice, *aura, &bindings)
         }
         // A cast answer is staged by the interpreter before it gets here.
         E5bChoiceV1::PaidCastV1 | E5bChoiceV1::PaidCastBelowV1 { .. } => Ok(false),
@@ -2277,6 +2288,7 @@ pub(crate) fn drive(
 ) -> Result<bool, String> {
     let controller = continuation.ctx.controller;
     match op {
+        E5bOpV1::ConfluenceV1 { modes } => confluence_v1::drive(state, continuation, *modes, 0),
         E5bOpV1::GalvanicDischargeV1 => {
             crate::effect::execute(
                 &eternal(crate::eternal_cards_v1::EternalOpV1::GainEnergy { amount: 3 }),
@@ -2611,22 +2623,6 @@ fn add_plus_one_counters(
         )?;
     }
     Ok(())
-}
-
-/// Exile `object`, then return it to the battlefield tapped under its
-/// owner's control (Eldrazi Confluence).
-fn flicker_tapped(state: &mut GameState, object: ObjectId) {
-    event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
-    let live = state.objects.get(object);
-    if live.zone != Zone::Exile || live.v4.is_token {
-        return;
-    }
-    let owner = live.owner;
-    let mut proposal = ProposedEvent::zone_change_to_battlefield_under_controller(object, owner);
-    if let ProposedEvent::ZoneChange(change) = &mut proposal {
-        change.force_battlefield_tapped = true;
-    }
-    event::propose_and_commit(state, proposal);
 }
 
 fn counter_target_ability(ctx: &ExecCtx, state: &mut GameState) {
@@ -2968,43 +2964,6 @@ fn lazotep_zombie_copy(ctx: &ExecCtx, state: &mut GameState) {
     upgrade.creature_types = Some((vec![Subtype::Zombie.stable_id()], timestamp));
 }
 
-fn eldrazi_confluence(ctx: &ExecCtx, state: &mut GameState, modes: [u8; 3]) {
-    let spec = confluence_target(modes);
-    let mut creature_slot = 0usize;
-    let mut permanent_slot = modes.iter().filter(|&&mode| mode == 0).count();
-    for mode in modes {
-        match mode {
-            0 => {
-                let slot = creature_slot;
-                creature_slot += 1;
-                if let Some(object) = legal_object_target(ctx, state, slot, spec) {
-                    let binding = EffectObjectBinding {
-                        object,
-                        expected_zone: Zone::Battlefield,
-                        expected_zone_change_count: state.objects.get(object).zone_change_count,
-                    };
-                    crate::effect::install_temporary_boost(state, binding, 3, -3, Keywords::NONE);
-                }
-            }
-            1 => {
-                let slot = permanent_slot;
-                permanent_slot += 1;
-                if let Some(object) = legal_object_target(ctx, state, slot, spec) {
-                    flicker_tapped(state, object);
-                }
-            }
-            _ => crate::effect::execute(
-                &EffectOp::CreateToken {
-                    token_def: token_id(ELDRAZI_SCION_TOKEN),
-                    controller: PlayerRef::Controller,
-                },
-                ctx,
-                state,
-            ),
-        }
-    }
-}
-
 pub(crate) fn execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) {
     if let Err(crossed) = try_execute(op, ctx, state) {
         crossed.settle_at(state, ctx.source);
@@ -3091,7 +3050,12 @@ fn try_execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
             }
         }
         E5bOpV1::LazotepZombieV1 => lazotep_zombie_copy(ctx, state),
-        E5bOpV1::ConfluenceV1 { modes } => eldrazi_confluence(ctx, state, *modes),
+        E5bOpV1::ConfluenceV1 { modes } => {
+            if confluence_v1::resolve(state, ctx, *modes, 0)?.is_some() {
+                // A mandatory choice needs the resumable interpreter.
+                halt(state, ctx.source);
+            }
+        }
         E5bOpV1::ExileTargetV1 => {
             if let Some(object) = bound_battlefield_target(ctx, state, 0) {
                 event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
