@@ -24,6 +24,7 @@ use crate::state::{
 use crate::step_bound_v1::{self, ChargeV1, StopV1};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
+use std::hash::Hash;
 
 pub(crate) mod dungeons;
 
@@ -74,7 +75,7 @@ pub struct E3StateV1 {
     /// Veil of Summer effects, each for the turn it resolved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub veils: Vec<VeilV1>,
-    /// Targets of Storm spells as they were cast, for their copies.
+    /// Targets of each original Storm spell, including subsequent redirects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub storm_casts: Vec<StormCastV1>,
     /// Set only on a projected state: cost quotes of this hand card ask
@@ -113,14 +114,44 @@ pub struct VeilV1 {
     pub permanents: Vec<ObjectLinkV4>,
 }
 
-/// A Storm spell's targets as cast (Flusterstorm), keyed by its stack id.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The original spell's targets, keyed by its cast's stack identity. The same
+/// physical card can be cast again while its first Storm trigger is waiting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StormCastV1 {
     pub item: StackItemId,
     pub target_spec: TargetSpec,
     pub targets: Vec<Target>,
     pub contracts: Vec<StackTargetContractV4>,
+    /// Older saves only have the targets announced at cast time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_v1: Option<StormOriginalV1>,
+}
+
+impl Hash for StormCastV1 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.item.hash(state);
+        self.target_spec.hash(state);
+        self.targets.hash(state);
+        self.contracts.hash(state);
+        if let Some(original) = &self.original_v1 {
+            "storm-original/v1".hash(state);
+            original.hash(state);
+        }
+    }
+}
+
+/// While the spell is live, its own row independently attests its targets.
+/// At departure keep that row's contracts, including each target's original
+/// generation, even if that target has itself already changed zones.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum StormOriginalV1 {
+    Live,
+    Departed {
+        source: ObjectLinkV4,
+        contracts: Vec<StackTargetContractV4>,
+    },
 }
 
 fn no_players(players: &[bool; 2]) -> bool {
@@ -3197,8 +3228,7 @@ pub(crate) fn storm_cast_records_v1(state: &GameState) -> &[StormCastV1] {
         .unwrap_or_default()
 }
 
-/// Records a Storm spell's targets as it is cast, for copies made after it
-/// has left the stack.
+/// Starts a record for the original spell. A copy is never a new cast.
 pub(crate) fn note_cast(state: &mut GameState, stack_item: StackItemId) {
     let Some(item) = state
         .stack
@@ -3218,8 +3248,53 @@ pub(crate) fn note_cast(state: &mut GameState, stack_item: StackItemId) {
         target_spec: item.v4.target_spec.unwrap_or_default(),
         targets: item.targets.clone(),
         contracts: item.v4.target_contracts.clone(),
+        original_v1: (!item.targets.is_empty()).then_some(StormOriginalV1::Live),
     };
     e3_mut(state).storm_casts.push(record);
+}
+
+/// A redirect changes the live original. A stack exit captures its final row
+/// before removal. Neither operation can change the record of a sibling copy
+/// or another cast of the same card.
+pub(crate) fn observe_storm_original(
+    eternal: &mut Option<super::EternalStateV1>,
+    item: &crate::state::StackItem,
+    leaving: bool,
+) {
+    if item.kind != StackItemKind::Spell || item.is_copy || item.targets.is_empty() {
+        return;
+    }
+    let Some(source) = item.v4.source_contract else {
+        return;
+    };
+    let Some(record) = eternal
+        .as_mut()
+        .and_then(|state| state.e3.as_deref_mut())
+        .and_then(|e3| {
+            e3.storm_casts
+                .iter_mut()
+                .find(|record| record.item == item.v4.stack_item_id)
+        })
+    else {
+        return;
+    };
+    // A pre-#1172 save may have been redirected before it was loaded.
+    // Upgrade from the actual row, including on its way off the stack.
+    if !leaving || record.original_v1.is_none() {
+        record.targets.clone_from(&item.targets);
+        record.contracts.clone_from(&item.v4.target_contracts);
+    }
+    record.original_v1 = Some(if leaving {
+        StormOriginalV1::Departed {
+            source: ObjectLinkV4 {
+                object: item.source,
+                zone_change_count: source.zone_change_count,
+            },
+            contracts: item.v4.target_contracts.clone(),
+        }
+    } else {
+        StormOriginalV1::Live
+    });
 }
 
 /// "Storm (When you cast this spell, copy it for each spell cast before it
@@ -3238,6 +3313,14 @@ pub(crate) fn storm_copies(
         || !ctx.targets.is_empty()
     {
         return Err("Storm resolution context changed from its bound trigger".to_string());
+    }
+    // Old saves can still have a live, already redirected original. A
+    // suspended batch does not re-enter this function, so its offered
+    // targets remain exactly as saved.
+    if let Some(original) = state.stack.iter().find(|row| {
+        row.v4.stack_item_id == binding.producing_stack_item && row.kind == StackItemKind::Spell
+    }) {
+        observe_storm_original(&mut state.eternal_v1, original, false);
     }
     let record = e3(state)
         .and_then(|e3| {
