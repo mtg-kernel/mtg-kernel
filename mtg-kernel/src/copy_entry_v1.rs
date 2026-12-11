@@ -3081,6 +3081,349 @@ fn springheart_paid_insects_v1(
         .collect()
 }
 
+/// The Green Insect creation runs before `end` that count as `controller`'s
+/// declined Springheart payments: maximal runs of adjacent Green Insect
+/// creations of `controller` (a doubled creation is one run), skipping the
+/// authenticated paid creations `paid`, less the runs that a recorded
+/// receipt-free copy opportunity explains, matched for this bound alone
+/// (`springheart_external_insect_credits_v1`).
+fn springheart_fallback_runs_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+    paid: &std::collections::BTreeSet<usize>,
+) -> usize {
+    let Some(insect) = card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN) else {
+        return 0;
+    };
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut open = false;
+    for (at, event) in state.engine.event_history[..end].iter().enumerate() {
+        if paid.contains(&at) {
+            continue;
+        }
+        let is_insect = matches!(
+            event,
+            event::CommittedEvent::CreateToken {
+                token_def,
+                controller: created_for,
+                ..
+            } if *token_def == insect && *created_for == controller
+        );
+        if is_insect {
+            match runs.last_mut() {
+                Some(run) if open => run.push(at),
+                _ => runs.push(vec![at]),
+            }
+        }
+        open = is_insect;
+    }
+    if runs.is_empty() {
+        return 0;
+    }
+    runs.len()
+        .saturating_sub(springheart_external_insect_credits_v1(
+            state, end, controller, insect, &runs,
+        ))
+}
+
+/// How many of the fallback `runs` (Green Insect creation runs before `end`)
+/// a recorded receipt-free copy explains, each run matched at most once to
+/// one opportunity recorded before it, in history order (the lead's ruling
+/// on finding 1 of the review of PR #1173 at edfd38332). Esika's Chariot and
+/// Ocelot Pride copy a token through `standard_cards_v1::try_create_token_copy`
+/// with no receipt, so a copy of a Green Insect token looks like a declined
+/// payment. This is a bounded possibility from recorded evidence, computed
+/// for this bound alone; it never reduces the paid or countered counts.
+///
+/// A run is creditable only when none of its creations is named by any
+/// `TokenCopyCreated` receipt, valid or not, and, where a creation carries a
+/// token replacement request (V48), every creation of the run carries the
+/// same one and it requests copied Green Insect tokens for `controller`.
+///
+/// Esika's Chariot: a `DeclaredAttacker` of `controller` naming an Esika's
+/// Chariot on the battlefield at that incarnation; then, the same turn
+/// before the end step, a `Targeted` row of `controller` whose identity owns
+/// no other record (not a published spell cast, a counter record or another
+/// owner), naming a Green Insect token of `controller` created earlier and
+/// on the battlefield at the marked generation, still there when the run is
+/// created. Each attack and each identity is used once. No record links the
+/// target row to the trigger, so this is only a possibility.
+///
+/// Ocelot Pride: `controller`'s end step, with Ocelot Prides of `controller`
+/// on the battlefield there, the city's blessing (a permanent designation,
+/// read live: necessary, with no assumption about when it was acquired),
+/// and per resolution its own Cat Token creation, at most one per Pride, a
+/// life gain of `controller` that turn before it. Each resolution may
+/// explain one run per Green Insect token of `controller` created that turn
+/// before its Cat and on the battlefield then (never its own outputs),
+/// among the runs after its Cat and before the next resolution or turn.
+fn springheart_external_insect_credits_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+    insect: u16,
+    runs: &[Vec<usize>],
+) -> usize {
+    let history = &state.engine.event_history;
+    let row = |at: usize| history.get(at).filter(|_| at < end);
+    let battlefield = crate::state::Zone::Battlefield;
+    let claimed: std::collections::BTreeSet<usize> = history
+        .iter()
+        .filter_map(|event| match event {
+            event::CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
+                ProvenanceV1::TokenCopyCreated { create_at, .. } => Some(*create_at),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let creditable = |run: &[usize]| {
+        if run.iter().any(|at| claimed.contains(at)) {
+            return false;
+        }
+        let requests: Vec<Option<u64>> = run
+            .iter()
+            .map(|&at| match row(at) {
+                Some(event::CommittedEvent::CreateToken {
+                    replacement_input_v48,
+                    ..
+                }) => replacement_input_v48.0,
+                _ => None,
+            })
+            .collect();
+        match requests.first().copied().flatten() {
+            None => requests.iter().all(Option::is_none),
+            Some(index) => {
+                requests.iter().all(|request| *request == Some(index))
+                    && usize::try_from(index)
+                        .ok()
+                        .and_then(row)
+                        .is_some_and(|event| {
+                            matches!(
+                                event,
+                                event::CommittedEvent::TokenCreationInputV48 { input }
+                                    if input.index == index
+                                        && !input.requests.is_empty()
+                                        && input.requests.iter().all(|template| {
+                                            template.definition == insect
+                                                && template.controller == controller
+                                                && template
+                                                    .initialization
+                                                    .as_ref()
+                                                    .is_some_and(|entry| entry.copied)
+                                        })
+                            )
+                        })
+            }
+        }
+    };
+    let turn_end = |from: usize| {
+        (from + 1..end)
+            .find(|&at| {
+                matches!(
+                    row(at),
+                    Some(
+                        event::CommittedEvent::UpkeepBegan { .. }
+                            | event::CommittedEvent::BeginningEndStep { .. }
+                    )
+                )
+            })
+            .unwrap_or(end)
+    };
+    let insect_of = |object: ObjectId, before: usize| {
+        (0..before).any(|at| {
+            matches!(
+                row(at),
+                Some(event::CommittedEvent::CreateToken {
+                    object: created,
+                    token_def,
+                    controller: created_for,
+                    ..
+                }) if *created == object && *token_def == insect && *created_for == controller
+            )
+        })
+    };
+
+    // Chariot opportunities: (attack row, marker row, identity, target,
+    // generation, window end).
+    let mut chariot = Vec::new();
+    for attack in 0..end {
+        let Some(event::CommittedEvent::DeclaredAttacker {
+            source,
+            source_zone_change_count,
+            controller: attacker,
+        }) = row(attack)
+        else {
+            continue;
+        };
+        if *attacker != controller
+            || !object_was_named_on_battlefield_at(
+                state,
+                *source,
+                crate::eternal_cube_c4c_v1::ESIKAS_CHARIOT,
+                attack,
+            )
+            || zone_and_zcc_at(state, *source, attack)
+                != Some((battlefield, *source_zone_change_count))
+        {
+            continue;
+        }
+        let window = turn_end(attack);
+        for marker in attack + 1..window {
+            let Some(event::CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                targeting_controller,
+            }) = row(marker)
+            else {
+                continue;
+            };
+            if *targeting_controller == controller
+                && insect_of(*target, marker)
+                && zone_and_zcc_at(state, *target, marker)
+                    == Some((battlefield, *target_zone_change_count))
+                && !history
+                    .iter()
+                    .any(|event| event_uses_stack_item(event, *targeting_stack_item, true))
+            {
+                chariot.push((
+                    attack,
+                    marker,
+                    *targeting_stack_item,
+                    *target,
+                    *target_zone_change_count,
+                    window,
+                ));
+            }
+        }
+    }
+
+    // Ocelot Pride resolutions: (Cat row, window end, eligible tokens).
+    let mut pride = Vec::new();
+    let blessed = state
+        .eternal_v1
+        .as_ref()
+        .is_some_and(|eternal| eternal.e5b.city_blessing[controller.index()]);
+    let cat_token = card_id_by_name("Cat Token");
+    if blessed {
+        for end_step in 0..end {
+            if !matches!(
+                row(end_step),
+                Some(event::CommittedEvent::BeginningEndStep { active_player, .. })
+                    if *active_player == controller
+            ) {
+                continue;
+            }
+            let upkeep = (0..end_step)
+                .rev()
+                .find(|&at| matches!(row(at), Some(event::CommittedEvent::UpkeepBegan { .. })))
+                .unwrap_or(0);
+            let next_turn = (end_step + 1..end)
+                .find(|&at| matches!(row(at), Some(event::CommittedEvent::UpkeepBegan { .. })))
+                .unwrap_or(end);
+            let prides = state
+                .objects
+                .iter()
+                .filter(|(object, live)| {
+                    live.controller == controller
+                        && object_was_named_on_battlefield_at(
+                            state,
+                            *object,
+                            "Ocelot Pride",
+                            end_step,
+                        )
+                })
+                .count();
+            let cats: Vec<usize> = (end_step + 1..next_turn)
+                .filter(|&at| {
+                    matches!(
+                        row(at),
+                        Some(event::CommittedEvent::CreateToken { token_def, controller: created_for, .. })
+                            if Some(*token_def) == cat_token && *created_for == controller
+                    )
+                })
+                .take(prides)
+                .collect();
+            for (index, &cat) in cats.iter().enumerate() {
+                let gained = (upkeep..cat).any(|at| {
+                    matches!(
+                        row(at),
+                        Some(event::CommittedEvent::LifeGain { player, amount })
+                            if *player == controller && *amount > 0
+                    )
+                });
+                if !gained {
+                    continue;
+                }
+                let eligible = (upkeep..cat)
+                    .filter(|&at| {
+                        matches!(
+                            row(at),
+                            Some(event::CommittedEvent::CreateToken {
+                                object,
+                                token_def,
+                                controller: created_for,
+                                ..
+                            }) if *token_def == insect
+                                && *created_for == controller
+                                && zone_and_zcc_at(state, *object, cat) == Some((battlefield, 0))
+                        )
+                    })
+                    .count();
+                let window = cats.get(index + 1).copied().unwrap_or(next_turn);
+                pride.push((cat, window, eligible));
+            }
+        }
+    }
+
+    let mut used_attacks = std::collections::BTreeSet::new();
+    let mut used_identities = std::collections::BTreeSet::new();
+    let mut credits = 0;
+    for run in runs.iter().filter(|run| creditable(run.as_slice())) {
+        let Some(&first) = run.first() else {
+            continue;
+        };
+        let chariot_pick = chariot
+            .iter()
+            .filter(|(attack, marker, identity, target, generation, window)| {
+                *marker < first
+                    && first < *window
+                    && !used_attacks.contains(attack)
+                    && !used_identities.contains(identity)
+                    && zone_and_zcc_before(state, *target, first)
+                        == Some((battlefield, *generation))
+            })
+            .min_by_key(|opportunity| opportunity.5)
+            .copied();
+        let pride_pick = pride
+            .iter()
+            .enumerate()
+            .filter(|(_, (cat, window, eligible))| *cat < first && first < *window && *eligible > 0)
+            .min_by_key(|(_, opportunity)| opportunity.1)
+            .map(|(index, opportunity)| (index, opportunity.1));
+        match (chariot_pick, pride_pick) {
+            (Some(pick), Some((_, pride_window))) if pick.5 <= pride_window => {
+                used_attacks.insert(pick.0);
+                used_identities.insert(pick.2);
+                credits += 1;
+            }
+            (Some(pick), None) => {
+                used_attacks.insert(pick.0);
+                used_identities.insert(pick.2);
+                credits += 1;
+            }
+            (_, Some((index, _))) => {
+                pride[index].2 -= 1;
+                credits += 1;
+            }
+            (None, None) => {}
+        }
+    }
+    credits
+}
+
 /// The creation that the Springheart Nantuko receipt at `at` authenticates
 /// as its trigger's paid outcome, if it does; never a creation the receipt
 /// merely names. The receipt must pass the same identity and chronology
@@ -3255,12 +3598,16 @@ fn springheart_bestow_target_v1(
                     )
                 })
                 .map_or(0, |at| at + 1);
-            let Some(Some((original_target, original_generation, original_controller))) =
-                (start..cast_at).rev().find_map(|at| target_of(at, cast))
-            else {
-                return false;
-            };
-            if original_controller != receipt.controller {
+            // The original markers, logged before the publication: at least
+            // one, each a possible incarnation, each by the casting controller.
+            let original: Vec<_> = (start..cast_at)
+                .filter_map(|at| target_of(at, cast))
+                .collect();
+            if original.is_empty()
+                || original.iter().any(|marker| {
+                    marker.is_none_or(|(_, _, controller)| controller != receipt.controller)
+                })
+            {
                 return false;
             }
             let Some(entry) = (cast_at + 1..create_at).find(|&at| {
@@ -3282,17 +3629,23 @@ fn springheart_bestow_target_v1(
             ) {
                 return false;
             }
-            let resolved = (cast_at + 1..entry)
-                .rev()
-                .find_map(|at| target_of(at, cast))
-                .unwrap_or(Some((
-                    original_target,
-                    original_generation,
-                    original_controller,
-                )));
-            resolved.is_some_and(|(target, generation, _)| {
-                (target, generation) == (donor.object, donor.zone_change_count)
-            })
+            // Every later same-identity marker before the entry (a legal
+            // retarget, possibly by another controller) is a possible
+            // incarnation too; the last marker before the entry decides.
+            let retargets: Vec<_> = (cast_at + 1..entry)
+                .filter_map(|at| target_of(at, cast))
+                .collect();
+            if retargets.iter().any(Option::is_none) {
+                return false;
+            }
+            retargets
+                .last()
+                .or(original.last())
+                .copied()
+                .flatten()
+                .is_some_and(|(target, generation, _)| {
+                    (target, generation) == (donor.object, donor.zone_change_count)
+                })
         })
 }
 
@@ -3453,12 +3806,13 @@ fn authenticated_mods_for_link(
     // this use (`token_copy_receipt_of_v1`; review of PR #1173 at
     // edfd38332, finding 3); with none, it is an ordinary token.
     if live.v4.is_token {
-        let receipt_at = token_copy_receipt_of_v1(state, link.object, before)?;
-        let receipt =
-            receipt_at.and_then(|at| state.engine.event_history.get(at).map(|event| (at, event)));
-        for (at, ev) in receipt {
-            let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
-                continue;
+        // A selected row that is not this token's receipt is impossible:
+        // refused (fail closed). No receipt at all is the ordinary token.
+        if let Some(at) = token_copy_receipt_of_v1(state, link.object, before)? {
+            let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) =
+                state.engine.event_history.get(at)
+            else {
+                return None;
             };
             let ProvenanceV1::TokenCopyCreated {
                 token,
@@ -3469,10 +3823,10 @@ fn authenticated_mods_for_link(
                 stack_item: _,
             } = journal.as_ref()
             else {
-                continue;
+                return None;
             };
             if token.object != link.object {
-                continue;
+                return None;
             }
             // The receipt is found by its token's object. The writer records
             // every token at generation 0, so a receipt naming this object
@@ -3576,7 +3930,6 @@ fn authenticated_mods_for_link(
                 // Green Insect tokens (both prefix up to `at` and globally).
                 let springheart_id =
                     card_id_by_name(crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO);
-                let insect_id = card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN);
                 let is_controller_landfall = |ev: &event::CommittedEvent| -> bool {
                     match ev {
                         event::CommittedEvent::ZoneChange {
@@ -3686,26 +4039,12 @@ fn authenticated_mods_for_link(
                                 }
                             }
                         }
-                        let mut insect_triggers: usize = 0;
-                        let mut prev_was_insect = false;
-                        for (i, ev) in state.engine.event_history[..insect_end].iter().enumerate() {
-                            if paid_insects.contains(&i) {
-                                continue;
-                            }
-                            let is_insect = matches!(
-                                ev,
-                                event::CommittedEvent::CreateToken {
-                                    token_def,
-                                    controller,
-                                    ..
-                                } if Some(*token_def) == insect_id
-                                    && *controller == producer.controller
-                            );
-                            if is_insect && !prev_was_insect {
-                                insect_triggers = insect_triggers.saturating_add(1);
-                            }
-                            prev_was_insect = is_insect;
-                        }
+                        let insect_triggers = springheart_fallback_runs_v1(
+                            state,
+                            insect_end,
+                            producer.controller,
+                            &paid_insects,
+                        );
                         copy_items
                             .len()
                             .saturating_add(insect_triggers)
