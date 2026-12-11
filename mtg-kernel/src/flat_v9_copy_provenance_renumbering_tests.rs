@@ -2535,6 +2535,9 @@ fn springheart_insect_with_chariot_copy_v1(
 /// that turn, so at its end step each Ocelot Pride makes a Cat and, with the
 /// city's blessing, copies each token that entered this turn, the paid copy
 /// among them: Green Insect tokens with no receipt and no landfall. With
+/// `cats_before`, the engine's writer creates that many Cat Tokens for
+/// `actor` on the paid copy's turn before its landfall, so they entered that
+/// turn too and each Ocelot Pride copies them. With
 /// `oko`, the opponent's Oko, Thief of Crowns (5 loyalty) and Food token were
 /// put at the start, and on the opponent's next turn Oko's -5 exchanges the
 /// Food for the first Ocelot Pride (a control change with no new
@@ -2545,6 +2548,7 @@ fn springheart_insect_with_pride_copy_v1(
     prides: usize,
     doubler: bool,
     oko: bool,
+    cats_before: usize,
 ) -> (GameState, ObjectId) {
     let mut state = ready_v1(actor);
     let pride_objects: Vec<ObjectId> = (0..prides)
@@ -2615,7 +2619,31 @@ fn springheart_insect_with_pride_copy_v1(
     ));
     act_v1(&mut state, Action::ChooseSpellMode(1));
     settle_choosing_v1(&mut state, Some(insect));
-    next_turn_landfall_v1(&mut state, actor);
+    // `next_turn_landfall_v1`, with the Cat Tokens created first.
+    let bestowed = state.turn;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > bestowed
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    let cat_def = crate::card_def::card_id_by_name("Cat Token").unwrap();
+    for _ in 0..cats_before {
+        crate::event::propose_and_commit(
+            &mut state,
+            crate::event::ProposedEvent::create_token(cat_def, actor),
+        );
+    }
+    assert_eq!(
+        token_copies_v1(&state, actor, cat_def).len(),
+        cats_before,
+        "the Cat Tokens entered before the landfall"
+    );
+    springheart_landfall_v1(&mut state, actor, false);
     let receipts = token_receipts_v1(&state);
     let [(_, paid, _)] = receipts.as_slice() else {
         panic!("one paid copy: {receipts:?}");
@@ -2721,9 +2749,9 @@ fn springheart_insect_with_pride_copy_v1(
 /// game, the attack row naming another creature, the trigger's target a Cat,
 /// the attack after the copy, the paid receipt's identity 0, the target at
 /// an impossible generation, the target row under a published spell's
-/// identity or under identity 0; before the Metamorph's entry, a second
-/// Green Insect creation of another token behind a separator in the one
-/// attack's window. On the finished Pride game: no life gained, no Cat
+/// identity or under identity 0; before the Metamorph's entry, the
+/// engine's writer committing a harmless separator and then an ordinary
+/// creation of a new Green Insect token in the one attack's window. On the finished Pride game: no life gained, no Cat
 /// creation, no city's blessing; before the Metamorph's entry, an upkeep
 /// row after the paid receipt (no Insect entered that turn) and the only
 /// life gain moved after the end step began. Further genuine games that
@@ -2731,9 +2759,12 @@ fn springheart_insect_with_pride_copy_v1(
 /// step; and Ocelot Pride's copy followed on the opponent's turn by Oko,
 /// Thief of Crowns exchanging the Pride away. Isolated controls: the first
 /// paid receipt's producer owner the opponent, and the original Bestow
-/// target's controller the opponent.
+/// target's controller the opponent. Last, a genuine game that holds
+/// against the former 16-start cap: two Ocelot Prides, no doubler, with 15
+/// Cat Tokens created that turn before the paid copy, so 16 Cat creations
+/// precede three separated Insect runs.
 ///
-/// Every check runs and prints its verdict (thirty); the test fails at
+/// Every check runs and prints its verdict (thirty-one); the test fails at
 /// the end on any wrong one.
 #[test]
 fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
@@ -2842,31 +2873,83 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
             ),
         ],
     );
-    // Before the Metamorph's entry (a reanimation on the edited game, its
-    // halt caught): a harmless separator and a second Green Insect creation
-    // of another token inserted right after the Chariot's copy, inside the
-    // attack's window, so the one attack would have to explain two runs.
-    let copy_at = copy_of(&chariot_game);
-    let separated = with_history_row_inserted_v1(
-        &chariot_game,
-        copy_at + 1,
-        serde_json::json!({"LifeGain": {"player": 1, "amount": 0}}),
+    // Before the Metamorph's entry (a reanimation on the continued game, its
+    // halt caught): on the genuine pre-entry board (the second main phase
+    // after the one attack), the engine's writer commits a harmless
+    // separator (the opponent gains 1 life) and then an ordinary creation of
+    // a new Green Insect token for `actor`, with no further attack, landfall
+    // or receipt, so the one attack's window holds two separate Insect runs.
+    let mut second_run = chariot_game.clone();
+    let written = second_run.engine.event_history.len();
+    crate::event::propose_and_commit(
+        &mut second_run,
+        crate::event::ProposedEvent::life_gain(actor.opponent(), 1),
     );
-    let second_insect = with_history_row_inserted_v1(
-        &separated,
-        copy_at + 2,
-        serde_json::json!({"CreateToken": {
-            "object": cats[1].0, "token_def": insect_def, "controller": 0
-        }}),
+    crate::event::propose_and_commit(
+        &mut second_run,
+        crate::event::ProposedEvent::create_token(insect_def, actor),
+    );
+    let separator_at = row_of(&second_run, written, &|event| {
+        matches!(event, CommittedEvent::LifeGain { player, amount }
+            if *player == actor.opponent() && *amount == 1)
+    });
+    let created_at = row_of(&second_run, written, &|event| {
+        matches!(event, CommittedEvent::CreateToken { token_def, controller, .. }
+            if *token_def == insect_def && *controller == actor)
+    });
+    let Some(CommittedEvent::CreateToken {
+        object: created, ..
+    }) = second_run.engine.event_history.get(created_at).cloned()
+    else {
+        unreachable!("the new Insect's creation row")
+    };
+    let copy_at = copy_of(&second_run);
+    assert!(
+        copy_at < written && separator_at < created_at,
+        "the separator, then the new creation, after the Chariot's copy: \
+         {copy_at}, {separator_at}, {created_at}"
+    );
+    assert!(
+        ![chariot, insect, paid, cats[0], cats[1]].contains(&created)
+            && !chariot_game.engine.event_history.iter().any(|event| {
+                matches!(event, CommittedEvent::CreateToken { object, .. } if *object == created)
+            }),
+        "a distinct new Insect object"
+    );
+    assert!(
+        (attack_of(&second_run) + 1..=created_at).all(|at| {
+            !matches!(
+                second_run.engine.event_history.get(at),
+                Some(
+                    CommittedEvent::DeclaredAttacker { .. }
+                        | CommittedEvent::BeginningEndStep { .. }
+                        | CommittedEvent::UpkeepBegan { .. }
+                )
+            )
+        }),
+        "no further attack, end step or turn before the new creation"
+    );
+    assert!(
+        (written..second_run.engine.event_history.len()).all(|at| {
+            !matches!(second_run.engine.event_history.get(at),
+                Some(CommittedEvent::ZoneChange { object, to: Zone::Battlefield, .. })
+                    if second_run.objects.get(*object).name == "Forest")
+        }),
+        "no landfall"
+    );
+    assert_eq!(
+        token_receipts_v1(&second_run).len(),
+        1,
+        "no receipt for the new Insect"
     );
     reanimated_verdict_v1(
         &mut wrong,
-        "Esika's Chariot: a second Green Insect creation in the one attack's window, the Metamorph copying the paid copy",
-        (&second_insect, actor, paid),
+        "Esika's Chariot: a new Green Insect created behind a separator in the one attack's window, the Metamorph copying the paid copy",
+        (&second_run, actor, paid),
         true,
     );
 
-    let (pride, paid) = springheart_insect_with_pride_copy_v1(actor, 1, false, false);
+    let (pride, paid) = springheart_insect_with_pride_copy_v1(actor, 1, false, false, 0);
     let gain_of = |game: &GameState| {
         (0..game.engine.event_history.len())
             .rev()
@@ -2949,14 +3032,14 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
         ),
         true,
     );
-    let (two, paid) = springheart_insect_with_pride_copy_v1(actor, 2, true, false);
+    let (two, paid) = springheart_insect_with_pride_copy_v1(actor, 2, true, false, 0);
     finished_verdicts_v1(
         &mut wrong,
         "two Ocelot Prides with Elspeth at their end step copied the paid Insect",
         &reanimated_v1(&two, actor, paid),
         &[],
     );
-    let (exchanged, paid) = springheart_insect_with_pride_copy_v1(actor, 1, false, true);
+    let (exchanged, paid) = springheart_insect_with_pride_copy_v1(actor, 1, false, true, 0);
     finished_verdicts_v1(
         &mut wrong,
         "Ocelot Pride copied the paid Insect, then Oko exchanged it away",
@@ -3113,6 +3196,53 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
                 original_controller,
             ),
         ],
+    );
+
+    // The former 16-start cap (the lead's check of ca7e071aa): two Ocelot
+    // Prides, no doubler, and 15 Cat Tokens created on the paid copy's turn
+    // before its landfall. The first Pride's resolution makes its Cat and
+    // copies those 15 Cats before it copies the Insect, so 16 Cat creations,
+    // each with one eligible Insect, precede the three separated Insect runs;
+    // the second Pride's Cat comes after the first run.
+    let (crowded, paid) = springheart_insect_with_pride_copy_v1(actor, 2, false, false, 15);
+    let cat_def = crate::card_def::card_id_by_name("Cat Token").unwrap();
+    let history = &crowded.engine.event_history;
+    let receipt_at = token_receipts_v1(&crowded)[0].0;
+    let end_step = (receipt_at..history.len())
+        .find(|&at| {
+            matches!(history.get(at), Some(CommittedEvent::BeginningEndStep { active_player, .. })
+                if *active_player == actor)
+        })
+        .expect("the paid copy's end step");
+    let next_turn = (end_step..history.len())
+        .find(|&at| matches!(history.get(at), Some(CommittedEvent::UpkeepBegan { .. })))
+        .expect("the next turn");
+    let (mut cats_first, mut runs, mut cat_after_run, mut open) = (0, 0, false, false);
+    for at in end_step + 1..next_turn {
+        let created = match history.get(at) {
+            Some(CommittedEvent::CreateToken {
+                token_def,
+                controller,
+                ..
+            }) if *controller == actor => Some(*token_def),
+            _ => None,
+        };
+        let is_insect = created == Some(insect_def);
+        runs += usize::from(is_insect && !open);
+        cats_first += usize::from(created == Some(cat_def) && runs == 0);
+        cat_after_run |= created == Some(cat_def) && runs == 1;
+        open = is_insect;
+    }
+    assert!(
+        cats_first >= 16 && runs == 3 && cat_after_run,
+        "16 Cat creations before three separated Insect runs: {cats_first} Cats first, \
+         {runs} runs, a Cat after the first run: {cat_after_run}"
+    );
+    finished_verdicts_v1(
+        &mut wrong,
+        "two Ocelot Prides after 15 Cat Tokens that turn copied the paid Insect",
+        &reanimated_v1(&crowded, actor, paid),
+        &[],
     );
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
