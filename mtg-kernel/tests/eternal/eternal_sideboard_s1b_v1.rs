@@ -9583,6 +9583,39 @@ fn animate_dead_flicker_without_a_host_stays_exiled_and_finishes_confluence() {
     assert_eq!(sacrificed, [angler]);
 }
 
+#[test]
+fn animate_dead_without_a_host_keeps_the_sacrifice_when_another_creature_dies() {
+    use mtg_kernel::event::CommittedEvent;
+
+    let (mut state, animate, angler, _) = animate_dead_receipt();
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    let spell = put(&mut state, P0, "Eldrazi Confluence", Zone::Hand);
+    let before = state.engine.event_history.len();
+    pool(&mut state, P0, &[ManaColor::C, ManaColor::C], 2);
+    cast_mode(
+        &mut state,
+        spell,
+        4,
+        &[Target::Object(elves), Target::Object(animate)],
+    );
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Exile);
+    assert_eq!(zone(&state, elves), Zone::Graveyard);
+    assert_eq!(zone(&state, angler), Zone::Graveyard);
+    assert_eq!(scions(&state, P0), 1);
+    let sacrificed: Vec<_> = state
+        .engine
+        .event_history
+        .iter()
+        .skip(before)
+        .filter_map(|event| match event {
+            CommittedEvent::Sacrificed { object, .. } => Some(*object),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sacrificed, [angler]);
+}
+
 /// P1 casts Confluence, but P0 owns the Aura. Each graveyard has a legal
 /// card. The second card has already changed zones before Confluence.
 #[test]
@@ -9814,10 +9847,67 @@ fn confluence_flicker_binds_both_seer_triggers_in_one_unsuspended_batch() {
 }
 
 #[test]
+fn animate_dead_flicker_waits_for_the_mox_discard_before_choosing_a_host() {
+    for discard in [false, true] {
+        let (mut state, animate, angler, _) = animate_dead_receipt();
+        let mox = put(&mut state, P0, "Mox Diamond", Zone::Battlefield);
+        let host = if discard {
+            put(&mut state, P0, "Dryad Arbor", Zone::Hand)
+        } else {
+            put(&mut state, P0, "Llanowar Elves", Zone::Graveyard)
+        };
+        let spell = put(&mut state, P0, "Eldrazi Confluence", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::C, ManaColor::C], 2);
+        cast_mode(
+            &mut state,
+            spell,
+            7,
+            &[Target::Object(mox), Target::Object(animate)],
+        );
+        assert!(
+            matches!(settle(&mut state), Some(Decision::ChooseEffectOption {
+            player: P0, source, option_count
+        }) if source == mox && option_count == 1 + u16::from(discard))
+        );
+        assert_eq!(zone(&state, animate), Zone::Battlefield);
+        let mut restored = roundtrip_snapshot(&state);
+        for game in [&mut state, &mut restored] {
+            act(game, Action::ChooseEffectOption(u16::from(discard)));
+            let mut answered = roundtrip_snapshot(game);
+            expect_aura_choice(game, P0, &[host]);
+            expect_aura_choice(&mut answered, P0, &[host]);
+            assert_eq!(answered.state_hash(), game.state_hash());
+            assert_eq!(
+                zone(game, mox),
+                if discard {
+                    Zone::Battlefield
+                } else {
+                    Zone::Graveyard
+                }
+            );
+            assert_eq!(zone(game, animate), Zone::Exile);
+            assert_eq!(zone(game, angler), Zone::Battlefield);
+            assert_eq!(scions(game, P0), 0);
+            act(game, Action::ChooseEffectTarget(Target::Object(host)));
+            settled(game);
+            assert_eq!(zone(game, angler), Zone::Graveyard);
+            assert_eq!(zone(game, host), Zone::Battlefield);
+            assert_eq!(
+                game.objects.get(animate).v4.attached_to.unwrap().object,
+                host
+            );
+            assert_eq!(scions(game, P0), 1);
+        }
+        assert_eq!(state.state_hash(), restored.state_hash());
+    }
+}
+
+#[test]
 fn animate_dead_flicker_survives_an_intervening_needle_name() {
     let (mut state, animate, angler, entered) = animate_dead_receipt();
     let host = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
     let needle = put(&mut state, P0, "Pithing Needle", Zone::Battlefield);
+    settle_first(&mut state);
     let confluence = put(&mut state, P0, "Eldrazi Confluence", Zone::Hand);
     pool(&mut state, P0, &[ManaColor::C, ManaColor::C], 2);
     cast_mode(
@@ -9833,6 +9923,7 @@ fn animate_dead_flicker_survives_an_intervening_needle_name() {
     );
     let mut restored = roundtrip_snapshot(&state);
     for game in [&mut state, &mut restored] {
+        assert_eq!(zone(game, animate), Zone::Battlefield);
         act(game, Action::ChooseEffectOption(0));
         expect_aura_choice(game, P0, &[host]);
         assert_eq!(zone(game, animate), Zone::Exile);

@@ -3,7 +3,7 @@
 
 use super::{
     bind, confluence, confluence_target, definition_name, legal_object_target, live_link,
-    targets_of, token_id, E5bChoiceV1, CONFLUENCE_MODES, ELDRAZI_SCION_TOKEN,
+    targets_of, token_id, E5bChoiceV1, E5bOpV1, CONFLUENCE_MODES, ELDRAZI_SCION_TOKEN,
 };
 use crate::card_def::{Keywords, CARD_DEFS};
 use crate::effect::{
@@ -15,7 +15,7 @@ use crate::eternal_legacy_e7a_v1 as e7a;
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::ObjectId;
 use crate::standard_cards_v1::StandardTargetV1;
-use crate::state::{GameState, StackItemKind, StackTargetContractV4, Target, Zone};
+use crate::state::{GameState, StackItem, StackItemKind, StackTargetContractV4, Target, Zone};
 use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1};
 
 fn stopped(state: &GameState) -> bool {
@@ -68,12 +68,40 @@ fn attachment(state: &GameState, object: ObjectId) -> Option<E3ChoiceV1> {
     })
 }
 
+pub(super) enum Pause {
+    Attach(Box<E3ChoiceV1>),
+    Entry(u8),
+}
+
+/// Keep the old link visible to every later trigger collection, even when
+/// no Aura can return and another permanent dies at the SBA checkpoint.
+fn hold_triggers(state: &mut GameState, item: &StackItem) -> ChargeV1 {
+    let captures = crate::trigger::capture_triggers_without_sba_owning(state, item);
+    crossed_v1(state)?;
+    if !stopped(state)
+        && (!captures.is_empty()
+            || crate::eternal_vintage_e7b_v1::dredge::deferring_captures(state))
+    {
+        crate::eternal_vintage_e7b_v1::dredge::defer_captures(state, captures);
+    }
+    Ok(())
+}
+
+fn later_aura(state: &GameState, ctx: &ExecCtx, modes: [u8; 3], slot: usize) -> bool {
+    modes.iter().enumerate().skip(slot + 1).any(|(i, &mode)| {
+        mode == 1
+            && matches!(ctx.targets.get(i), Some(Target::Object(object))
+            if definition_name(state, *object) == Some("Animate Dead"))
+    })
+}
+
 pub(super) fn resolve(
     state: &mut GameState,
     ctx: &ExecCtx,
     modes: [u8; 3],
     first: usize,
-) -> Result<Option<E3ChoiceV1>, BoundCrossedV1> {
+    owner: Option<&StackItem>,
+) -> Result<Option<Pause>, BoundCrossedV1> {
     let spec = confluence_target(modes);
     for (slot, mode) in modes.into_iter().enumerate().skip(first) {
         crossed_v1(state)?;
@@ -107,12 +135,27 @@ pub(super) fn resolve(
             continue;
         }
         if definition_name(state, object) == Some("Animate Dead") {
+            if let Some(item) = owner {
+                hold_triggers(state, item)?;
+                if stopped(state) {
+                    break;
+                }
+            }
             if let Some(choice) = attachment(state, object) {
-                return Ok(Some(choice));
+                return Ok(Some(Pause::Attach(Box::new(choice))));
             }
             continue;
         }
         return_tapped(state, object)?;
+        // An entry answer can change the graveyards. In particular, Mox
+        // Diamond can discard Dryad Arbor, creating the only legal host.
+        if !stopped(state)
+            && later_aura(state, ctx, modes, slot)
+            && matches!(e3::entry_choice_decision(state),
+                Some(crate::engine::Decision::ChooseEffectOption { source, .. }) if source == object)
+        {
+            return Ok(Some(Pause::Entry(slot as u8)));
+        }
     }
     crossed_v1(state)?;
     Ok(None)
@@ -124,24 +167,31 @@ pub(super) fn drive(
     modes: [u8; 3],
     first: usize,
 ) -> Result<bool, String> {
-    let Some(choice) =
-        resolve(state, &pending.ctx, modes, first).map_err(BoundCrossedV1::into_native_v1)?
+    let Some(pause) = resolve(
+        state,
+        &pending.ctx,
+        modes,
+        first,
+        Some(&pending.resolving_item),
+    )
+    .map_err(BoundCrossedV1::into_native_v1)?
     else {
         return Ok(false);
     };
-    // Match the original leave now, while this resolution is suspended.
-    // This also retires a stale host or an unfulfilled entry link. Hold
-    // the triggers for APNAP ordering after all remaining modes resolve.
-    let captures =
-        crate::trigger::capture_triggers_without_sba_owning(state, &pending.resolving_item);
-    crossed_v1(state).map_err(BoundCrossedV1::into_native_v1)?;
-    if stopped(state) {
-        return Ok(false);
+    match pause {
+        Pause::Attach(choice) => e3::offer(pending, *choice),
+        Pause::Entry(slot) => {
+            hold_triggers(state, &pending.resolving_item)
+                .map_err(BoundCrossedV1::into_native_v1)?;
+            if stopped(state) {
+                return Ok(false);
+            }
+            pending.frames.push(EffectFrame::Program {
+                op: super::e5b(E5bOpV1::ConfluenceAfterEntryV1 { slot }),
+                path: Vec::new(),
+            });
+        }
     }
-    if !captures.is_empty() || crate::eternal_vintage_e7b_v1::dredge::deferring_captures(state) {
-        crate::eternal_vintage_e7b_v1::dredge::defer_captures(state, captures);
-    }
-    e3::offer(pending, choice);
     Ok(true)
 }
 
@@ -157,9 +207,81 @@ fn modes(pending: &EffectContinuation) -> Option<[u8; 3]> {
     CONFLUENCE_MODES.get(usize::from(item.mode_chosen)).copied()
 }
 
-/// Reconstruct the interrupted mode from the committed move and the
-/// original target. The pending event batch can already have been drained
-/// when a preceding permanent's as-enters choice is answered.
+/// Authenticate the completed flicker against its original target and both
+/// moves. The entry answer may itself have moved the returned permanent.
+fn entry_slot(state: &GameState, pending: &EffectContinuation) -> Option<usize> {
+    let modes = modes(pending)?;
+    let history = &state.engine.event_history;
+    let (at, object) = history
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, event)| match event {
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Exile,
+                to: Zone::Battlefield,
+                ..
+            } => Some((at, *object)),
+            _ => None,
+        })?;
+    let previous =
+        history.range_v2(..at).iter().rev().find(
+            |ev| matches!(ev, CommittedEvent::ZoneChange { object: id, .. } if *id == object),
+        );
+    if !matches!(
+        previous,
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield,
+            to: Zone::Exile,
+            ..
+        })
+    ) {
+        return None;
+    }
+    let live = state.objects.try_get(object)?;
+    let mut returned = live.zone_change_count;
+    for event in history.range_v2(at + 1..).iter() {
+        if let CommittedEvent::ZoneChange {
+            object: changed, ..
+        } = event
+        {
+            if *changed == object {
+                returned = returned.checked_sub(1)?;
+            } else if pending.ctx.targets.contains(&Target::Object(*changed)) {
+                return None;
+            }
+        }
+    }
+    let slot = pending
+        .ctx
+        .target_contracts
+        .iter()
+        .enumerate()
+        .position(|(slot, contract)| {
+            modes.get(slot) == Some(&1)
+                && pending.ctx.targets.get(slot) == Some(&Target::Object(object))
+                && matches!(contract, StackTargetContractV4::Object {
+                object: target, zone: Zone::Battlefield, zone_change_count, ..
+            } if *target == object && zone_change_count.checked_add(2) == Some(returned))
+        })?;
+    later_aura(state, &pending.ctx, modes, slot).then_some(slot)
+}
+
+pub(super) fn after_entry(
+    state: &mut GameState,
+    pending: &mut EffectContinuation,
+    slot: u8,
+) -> Result<bool, String> {
+    let modes = modes(pending).ok_or("lost resolving Eldrazi Confluence")?;
+    if entry_slot(state, pending) != Some(usize::from(slot)) {
+        return Err("Eldrazi Confluence lost its completed flicker".into());
+    }
+    drive(state, pending, modes, usize::from(slot) + 1)
+}
+
+/// Reconstruct the interrupted Aura mode from its committed departure and
+/// original target. The pending event batch has already been drained.
 fn expected(state: &GameState, pending: &EffectContinuation) -> Option<(usize, E3ChoiceV1)> {
     let modes = modes(pending)?;
     let CommittedEvent::ZoneChange {
@@ -207,6 +329,28 @@ fn is_attachment(choice: &E3ChoiceV1) -> bool {
 }
 
 pub(crate) fn validate(state: &GameState, pending: &EffectContinuation) -> Result<(), String> {
+    if let Some(slot) = pending.frames.iter().find_map(|frame| match frame {
+        EffectFrame::Program {
+            op:
+                EffectOp::StandardV1(crate::standard_cards_v1::StandardOpV1::EternalV1(
+                    crate::eternal_cards_v1::EternalOpV1::E5bV1(E5bOpV1::ConfluenceAfterEntryV1 {
+                        slot,
+                    }),
+                )),
+            ..
+        } => Some(*slot),
+        _ => None,
+    }) {
+        return if pending.choice.is_none()
+            && pending.answered_choice_guard.is_none()
+            && matches!(pending.frames.as_slice(), [EffectFrame::Program { path, .. }] if path.is_empty())
+            && entry_slot(state, pending) == Some(usize::from(slot))
+        {
+            Ok(())
+        } else {
+            Err("Eldrazi Confluence lost its entry continuation".into())
+        };
+    }
     let prompt = matches!(pending.choice.as_ref(), Some(PendingEffectChoice::SelectTargets {
         purpose: EffectTargetSelectionPurpose::EternalV1 { choice }, ..
     }) if is_attachment(choice));

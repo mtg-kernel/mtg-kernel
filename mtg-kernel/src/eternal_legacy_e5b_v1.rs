@@ -243,6 +243,8 @@ pub enum E5bOpV1 {
     /// Wastescape Battlemage's {1}{U} kicker trigger: return target 0 to its
     /// owner's hand.
     BounceTargetV1,
+    /// Internal continuation after a flickered permanent's entry choice.
+    ConfluenceAfterEntryV1 { slot: u8 },
 }
 
 impl E5bOpV1 {
@@ -265,6 +267,7 @@ impl E5bOpV1 {
                 | Self::StaticPrisonUpkeepV1
                 | Self::HamletChooseNameV1
                 | Self::SandScoutSearchV1
+                | Self::ConfluenceAfterEntryV1 { .. }
         ) || matches!(self, Self::ConfluenceV1 { modes } if modes.contains(&1))
     }
 }
@@ -2289,6 +2292,9 @@ pub(crate) fn drive(
     let controller = continuation.ctx.controller;
     match op {
         E5bOpV1::ConfluenceV1 { modes } => confluence_v1::drive(state, continuation, *modes, 0),
+        E5bOpV1::ConfluenceAfterEntryV1 { slot } => {
+            confluence_v1::after_entry(state, continuation, *slot)
+        }
         E5bOpV1::GalvanicDischargeV1 => {
             crate::effect::execute(
                 &eternal(crate::eternal_cards_v1::EternalOpV1::GainEnergy { amount: 3 }),
@@ -3051,7 +3057,7 @@ fn try_execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
         }
         E5bOpV1::LazotepZombieV1 => lazotep_zombie_copy(ctx, state),
         E5bOpV1::ConfluenceV1 { modes } => {
-            if confluence_v1::resolve(state, ctx, *modes, 0)?.is_some() {
+            if confluence_v1::resolve(state, ctx, *modes, 0, None)?.is_some() {
                 // A mandatory choice needs the resumable interpreter.
                 halt(state, ctx.source);
             }
@@ -3080,7 +3086,8 @@ fn try_execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
         | E5bOpV1::GuideMayPayV1
         | E5bOpV1::StaticPrisonUpkeepV1
         | E5bOpV1::HamletChooseNameV1
-        | E5bOpV1::SandScoutSearchV1 => halt(state, ctx.source),
+        | E5bOpV1::SandScoutSearchV1
+        | E5bOpV1::ConfluenceAfterEntryV1 { .. } => halt(state, ctx.source),
     }
     crossed_v1(state)
 }
