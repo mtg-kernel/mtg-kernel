@@ -2378,6 +2378,403 @@ fn flat_v9_springheart_historical_bestow_evidence_binds_host_and_entry() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// `state` with one field of the receipt of the token copy `copy` set
+/// within its `part` (`producer` or `values`).
+fn with_receipt_part_field_v1(
+    state: &GameState,
+    copy: ObjectId,
+    (part, field): (&str, &str),
+    value: serde_json::Value,
+) -> GameState {
+    let mut record = token_receipt_json_v1(state, copy)[part].clone();
+    record[field] = value;
+    with_token_record_field_v1(state, copy, part, record)
+}
+
+/// Test B's genuine game, continued: the fallback Green Insect, Nantuko
+/// bestowed on it and the next turn's paid copy of it; then an attack-ready
+/// Esika's Chariot, crewed by two Green Cat tokens, attacks, and its
+/// trigger copies the fallback Insect: a Green Insect token with no receipt
+/// and no landfall. Returns the game and the paid copy.
+fn springheart_insect_with_chariot_copy_v1(actor: PlayerId) -> (GameState, ObjectId) {
+    let (mut state, nantuko, insect, insect_def) = springheart_insect_v1(actor);
+    let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+    activate_v1(&mut state, bomb, 0, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(insect));
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let paid = *paid;
+    let insects_before = token_copies_v1(&state, actor, insect_def).len();
+    let lands = |state: &GameState| {
+        state
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| {
+                matches!(event, CommittedEvent::ZoneChange { object, to: Zone::Battlefield, .. }
+                    if state.objects.get(*object).name == "Forest")
+            })
+            .count()
+    };
+    let lands_before = lands(&state);
+    let chariot = put(&mut state, actor, "Esika's Chariot", Zone::Battlefield);
+    let cats = [
+        put(&mut state, actor, "Green Cat Token", Zone::Battlefield),
+        put(&mut state, actor, "Green Cat Token", Zone::Battlefield),
+    ];
+    for cat in cats {
+        state.objects.get_mut(cat).v4.is_token = true;
+    }
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::ActivateAbility(chariot, 0));
+    for cat in cats {
+        match next_v1(&mut state) {
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(cat)) =>
+            {
+                act_v1(&mut state, Action::ChooseEffectTarget(Target::Object(cat)));
+            }
+            other => panic!("expected the crew choice of {cat:?}, got {other:?}"),
+        }
+    }
+    match next_v1(&mut state) {
+        Decision::ChooseEffectTargets {
+            can_finish: true, ..
+        } => act_v1(&mut state, Action::FinishEffectSelection),
+        other => panic!("expected the crew to be complete, got {other:?}"),
+    }
+    settle_choosing_v1(&mut state, None);
+    run_until_v1(
+        &mut state,
+        |_, decision| matches!(decision, Decision::DeclareAttackers { .. }),
+        |_, _| None,
+    );
+    act_v1(&mut state, Action::DeclareAttackers(vec![chariot]));
+    let targeted = std::cell::Cell::new(false);
+    run_until_v1(
+        &mut state,
+        |state, decision| state.step == Step::Main2 && idle_v1(state, decision),
+        |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(insect)) =>
+            {
+                targeted.set(true);
+                Some(Action::ChooseTarget(Target::Object(insect)))
+            }
+            _ => None,
+        },
+    );
+    assert!(
+        targeted.get(),
+        "the Chariot's trigger targeted the fallback Insect"
+    );
+    assert_eq!(
+        token_copies_v1(&state, actor, insect_def).len(),
+        insects_before + 1,
+        "the Chariot created a Green Insect token"
+    );
+    assert_eq!(
+        token_receipts_v1(&state).len(),
+        1,
+        "no Springheart receipt for it"
+    );
+    assert_eq!(lands(&state), lands_before, "no further landfall");
+    (state, paid)
+}
+
+/// Test B's genuine game with Ocelot Pride and nine Sol Rings put onto
+/// `actor`'s battlefield before anything happens (nonland permanents for the
+/// city's blessing, no landfall): the fallback Green Insect, Nantuko
+/// bestowed on it, and the next turn's paid copy of it. `actor` gains 1 life
+/// that turn, so at its end step Ocelot Pride makes a Cat and, with the
+/// city's blessing, copies each token that entered this turn, the paid copy
+/// among them: a Green Insect token with no receipt and no landfall. The
+/// game then plays on to `actor`'s next main phase, playing no land.
+/// Returns the game and the paid copy.
+fn springheart_insect_with_pride_copy_v1(actor: PlayerId) -> (GameState, ObjectId) {
+    let mut state = ready_v1(actor);
+    put(&mut state, actor, "Ocelot Pride", Zone::Battlefield);
+    for _ in 0..9 {
+        put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+    }
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    let cast = next_v1(&mut state);
+    assert!(
+        !matches!(cast, Decision::ChooseSpellMode { .. }),
+        "no Bestow target, no mode choice: {cast:?}"
+    );
+    settle_choosing_v1(&mut state, None);
+    springheart_landfall_v1(&mut state, actor, false);
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let insects = token_copies_v1(&state, actor, insect_def);
+    let [insect] = insects.as_slice() else {
+        panic!("one Green Insect: {insects:?}");
+    };
+    let insect = *insect;
+    let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+    activate_v1(&mut state, bomb, 0, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(insect));
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let paid = *paid;
+    let lands = |state: &GameState| {
+        state
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| {
+                matches!(event, CommittedEvent::ZoneChange { object, to: Zone::Battlefield, .. }
+                    if state.objects.get(*object).name == "Forest")
+            })
+            .count()
+    };
+    let lands_before = lands(&state);
+    let insects_before = token_copies_v1(&state, actor, insect_def).len();
+    crate::event::propose_and_commit(&mut state, crate::event::ProposedEvent::life_gain(actor, 1));
+    let turn = state.turn;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    assert_eq!(
+        token_copies_v1(&state, actor, insect_def).len(),
+        insects_before + 1,
+        "Ocelot Pride copied the paid Green Insect"
+    );
+    assert_eq!(
+        token_receipts_v1(&state).len(),
+        1,
+        "no Springheart receipt for it"
+    );
+    assert_eq!(lands(&state), lands_before, "no further landfall");
+    (state, paid)
+}
+
+/// Round 6 of PR #1173 (review of edfd38332). Genuine controls first:
+/// - Esika's Chariot copies the fallback Green Insect in test B's game (a
+///   receipt-free Green Insect, no landfall); the Metamorph copying the paid
+///   copy holds (finding 1).
+/// - Ocelot Pride, with life gained and the city's blessing, copies the paid
+///   Green Insect at that turn's end step (receipt-free, no landfall); on the
+///   next turn the Metamorph copying the paid copy holds (finding 1).
+/// - In the Giver game, Aether Spellbomb returns the Bestow host to hand
+///   and it is recast; the Metamorph copying the paid copy of it holds
+///   (finding 2: a cast moves a card with no zone-change row).
+///
+/// Then four families of edits, each on a finished genuine game (which
+/// holds) and each refused:
+/// - Finding 3, the two-landfall doubled game: the copied first-batch
+///   receipt exchanged with the first second-batch receipt, so it follows
+///   the Metamorph's entry.
+/// - Finding 4, the three-landfall Insect game with the second paid copy
+///   copied: the first paid receipt's recorded trigger host removed; its
+///   producer's zone set to the hand.
+/// - Finding 5: in the doubled Elves game, the uncopied sibling's face set
+///   to 2; in the two-landfall doubled game, the split-plus-CrimeCommitted
+///   edit with the split sibling's producer zone set to the hand.
+/// - Finding 6, the Misdirection game detached by protection: the original
+///   Bestow target's generation set to 1.
+///
+/// Every check runs and prints its verdict (thirteen); the test fails at the
+/// end on any wrong one.
+#[test]
+fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+
+    let (chariot, paid) = springheart_insect_with_chariot_copy_v1(actor);
+    finished_verdicts_v1(
+        &mut wrong,
+        "Esika's Chariot copied the fallback Insect",
+        &reanimated_v1(&chariot, actor, paid),
+        &[],
+    );
+    let (pride, paid) = springheart_insect_with_pride_copy_v1(actor);
+    finished_verdicts_v1(
+        &mut wrong,
+        "Ocelot Pride copied the paid Insect at the end step",
+        &reanimated_v1(&pride, actor, paid),
+        &[],
+    );
+
+    let (mut recast, [host, _], _, nantuko, copy) = springheart_bestowed_with_giver_v1(actor);
+    let host_link = live_link_v1(&recast, host);
+    let bomb = put(&mut recast, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut recast, actor, &[(ManaColor::U, 1)]);
+    activate_v1(&mut recast, bomb, 0, &[Target::Object(host)]);
+    settle_choosing_v1(&mut recast, None);
+    assert_eq!(recast.objects.get(host).zone, Zone::Hand);
+    assert!(recast.objects.get(nantuko).v4.attached_to.is_none());
+    add_mana_v1(&mut recast, actor, &[(ManaColor::G, 1)]);
+    cast_v1(&mut recast, host, &[]);
+    settle_choosing_v1(&mut recast, None);
+    assert!(
+        recast.objects.get(host).zone == Zone::Battlefield
+            && live_link_v1(&recast, host) != host_link,
+        "the host was recast, a later generation"
+    );
+    finished_verdicts_v1(
+        &mut wrong,
+        "the Bestow host returned to hand and recast",
+        &reanimated_v1(&recast, actor, copy),
+        &[],
+    );
+
+    let (mut doubled, receipts, _) = springheart_batch_v1(actor, 0, false);
+    let identities = next_turn_landfall_v1(&mut doubled, actor);
+    let [_, _, second, _] = identities.as_slice() else {
+        panic!("two doubled batches: {identities:?}");
+    };
+    let all = token_receipts_v1(&doubled);
+    assert_eq!(all.len(), 4, "{all:?}");
+    let late: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| with_rows_exchanged_v1(game, all[0].0, all[2].0);
+    let split_in_hand: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let split = with_token_record_field_v1(game, receipts[1].1, "stack_item", (*second).into());
+        let moved = with_rows_exchanged_v1(&split, receipts[1].0, receipts[1].0 + 1);
+        with_receipt_part_field_v1(&moved, receipts[1].1, ("producer", "zone"), "Hand".into())
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "two landfalls, doubled, the first batch's first token copied",
+        &Ok(doubled.clone()),
+        &[
+            (
+                "the copied receipt exchanged with the second batch's first receipt",
+                late,
+            ),
+            (
+                "the split sibling after the CrimeCommitted row, its producer zone the hand",
+                split_in_hand,
+            ),
+        ],
+    );
+
+    let (mut three, _, _) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut three, actor);
+    next_turn_landfall_v1(&mut three, actor);
+    let paid = token_receipts_v1(&three);
+    assert_eq!(paid.len(), 2, "{paid:?}");
+    let first_paid = paid[0].1;
+    let host_removed: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| with_recorded_host_v1(game, first_paid, None);
+    let producer_in_hand: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_receipt_part_field_v1(game, first_paid, ("producer", "zone"), "Hand".into())
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "three landfalls, the second paid copy copied",
+        &reanimated_v1(&three, actor, paid[1].1),
+        &[
+            (
+                "the first paid receipt's recorded trigger host removed",
+                host_removed,
+            ),
+            (
+                "the first paid receipt's producer zone the hand",
+                producer_in_hand,
+            ),
+        ],
+    );
+
+    let (elves, receipts, _) = springheart_batch_v1(actor, 0, false);
+    let sibling = receipts[1].1;
+    let face_two: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_receipt_part_field_v1(
+            game,
+            sibling,
+            ("values", "face_index"),
+            serde_json::json!(2),
+        )
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "doubled Elves, the first token copied",
+        &Ok(elves),
+        &[("the uncopied sibling's face 2", face_two)],
+    );
+
+    let (mut retargeted, [first, second], giver, nantuko, copy) =
+        springheart_retargeted_bestow_v1(actor);
+    giver_protection_v1(&mut retargeted, giver, second, GIVER_GREEN_V1);
+    assert!(retargeted.objects.get(nantuko).v4.attached_to.is_none());
+    let cast = retargeted
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == nantuko => {
+                Some(receipt.stack_item_id)
+            }
+            _ => None,
+        })
+        .expect("Nantuko's Bestow cast");
+    let original = targeted_row_v1(&retargeted, first, cast);
+    let original_generation: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, original, |row| {
+            row["Targeted"]["target_zone_change_count"] = serde_json::json!(1);
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Misdirection's retarget, then protection from green",
+        &reanimated_v1(&retargeted, actor, copy),
+        &[(
+            "the original Bestow target's generation set to 1",
+            original_generation,
+        )],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// The `stack_item` of every copy-entry provenance record of `kind`, in
 /// history order.
 fn provenance_identities_v1(state: &GameState, kind: &str) -> Vec<u64> {
