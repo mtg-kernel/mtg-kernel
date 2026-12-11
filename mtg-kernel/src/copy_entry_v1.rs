@@ -1649,6 +1649,14 @@ pub(crate) fn cannot_transform_in_place(state: &GameState, object: ObjectId) -> 
     )
 }
 
+/// `object`'s zone and generation before history index `start`, rewound from
+/// its live state over every later movement, each counted exactly once as
+/// the incarnation helper counts them (`entered_incarnation_matches`): a
+/// committed zone change, a draw, a finalized cast (the card moves to the
+/// stack with no zone-change row; its validated publication,
+/// `finalized_cast`, names the origin zone) and an announced cast still
+/// pending (`pending_cast_of`). An unvalidated cast row or a token created
+/// after `start` gives None (review of PR #1173 at edfd38332, finding 2).
 fn zone_and_zcc_from(
     state: &GameState,
     object: ObjectId,
@@ -1663,20 +1671,28 @@ fn zone_and_zcc_from(
     }
     let mut first_from = None;
     let mut changes: u32 = 0;
-    for ev in after {
-        if let event::CommittedEvent::ZoneChange {
-            object: moved,
-            from,
-            ..
-        } = ev
-        {
-            if *moved == object {
-                if first_from.is_none() {
-                    first_from = Some(*from);
-                }
-                changes = changes.checked_add(1)?;
+    for (offset, ev) in after.iter().enumerate() {
+        let from = match ev {
+            event::CommittedEvent::ZoneChange {
+                object: moved,
+                from,
+                ..
+            } if *moved == object => *from,
+            event::CommittedEvent::Draw {
+                object: Some(drawn),
+                ..
+            } if *drawn == object => crate::state::Zone::Library,
+            event::CommittedEvent::SpellCast { spell, .. } if *spell == object => {
+                finalized_cast(state, start.checked_add(offset)?, live.owner)?.origin_zone
             }
-        }
+            _ => continue,
+        };
+        first_from.get_or_insert(from);
+        changes = changes.checked_add(1)?;
+    }
+    if pending_cast_of(state, object) {
+        first_from.get_or_insert(live.v4.spell_cast_origin.as_ref()?.origin_zone);
+        changes = changes.checked_add(1)?;
     }
     let zcc_at = live.zone_change_count.checked_sub(changes)?;
     Some((first_from.unwrap_or(live.zone), zcc_at))
@@ -2269,28 +2285,31 @@ fn donor_def_and_face_match(
         return false;
     };
     if live.v4.is_token {
-        // A receipt is found by its token's object. One naming the object
-        // under another generation contradicts the token (the writer
-        // records generation 0), so it is refused, not passed over as if
-        // the token had no receipt (review of PR #1173 at 12afcb5ff,
-        // finding 1).
-        if let Some((tok, tok_create_at, tok_values)) =
-            history.iter().enumerate().rev().find_map(|(_, ev)| {
-                let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
-                    return None;
-                };
-                let ProvenanceV1::TokenCopyCreated {
-                    token,
-                    create_at,
-                    values,
-                    ..
-                } = journal.as_ref()
-                else {
-                    return None;
-                };
-                (token.object == donor.object).then_some((*token, *create_at, values))
-            })
-        {
+        // A receipt is found by its token's object over the complete
+        // history (`token_copy_receipt_of_v1`). One naming the object under
+        // another generation contradicts the token (the writer records
+        // generation 0), so it is refused, not passed over as if the token
+        // had no receipt (reviews of PR #1173 at 12afcb5ff, finding 1, and
+        // edfd38332, finding 3).
+        let Some(receipt_at) = token_copy_receipt_of_v1(state, donor.object, at) else {
+            return false;
+        };
+        if let Some((tok, tok_create_at, tok_values)) = receipt_at.and_then(
+            |receipt_at| match state.engine.event_history.get(receipt_at) {
+                Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) => {
+                    match journal.as_ref() {
+                        ProvenanceV1::TokenCopyCreated {
+                            token,
+                            create_at,
+                            values,
+                            ..
+                        } => Some((*token, *create_at, values)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+        ) {
             // A saved creation index at or past `at` is refused before the
             // window below is built, so it never overflows.
             if tok != donor
@@ -2756,6 +2775,42 @@ fn spider_man_mods() -> C8bCopyModsV1 {
     mods
 }
 
+/// The receipt of the token `object` used at history index `use_at`,
+/// searched over the complete history (review of PR #1173 at edfd38332,
+/// finding 3): `Some(None)` when no `TokenCopyCreated` record names the
+/// object (an ordinary token), `Some(Some(at))` when exactly one does and it
+/// precedes the use, and None when two do or the one does not precede the
+/// use, so a late or second receipt never falls through to the ordinary
+/// token default. The receipt's own creation precedes it
+/// (`token_copy_receipt_owns_its_creation_v1`).
+fn token_copy_receipt_of_v1(
+    state: &GameState,
+    object: ObjectId,
+    use_at: usize,
+) -> Option<Option<usize>> {
+    let mut receipts = state
+        .engine
+        .event_history
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            matches!(
+                event,
+                event::CommittedEvent::CopyEntryProvenanceV1 { journal }
+                    if matches!(
+                        journal.as_ref(),
+                        ProvenanceV1::TokenCopyCreated { token, .. } if token.object == object
+                    )
+            )
+        })
+        .map(|(at, _)| at);
+    match (receipts.next(), receipts.next()) {
+        (None, _) => Some(None),
+        (Some(at), None) if at < use_at => Some(Some(at)),
+        _ => None,
+    }
+}
+
 /// A `TokenCopyCreated` record at `at` binds its own creation (review of PR
 /// #1173 at 873dfc8af): its token is new (generation 0), the creation it
 /// names is a `CreateToken` of that object, with the copied definition,
@@ -2849,6 +2904,7 @@ fn token_copy_batch_v1(state: &GameState, at: usize) -> Option<std::ops::Range<u
         let (token, create_at, _, _, values, _) = member(k)?;
         if create_at >= first
             || previous.is_some_and(|previous| previous >= create_at)
+            || !token_copy_values_structurally_valid_v1(values)
             || (k != at
                 && !token_copy_receipt_owns_its_creation_v1(
                     state, k, token, create_at, values, producer,
@@ -2922,14 +2978,11 @@ fn token_copy_receipt_admissible_v1(
         return None;
     };
     let batch = token_copy_batch_v1(state, at)?;
-    let copied_def = crate::card_def::CARD_DEFS.get(usize::from(values.card_def))?;
     let admissible =
         token_copy_receipt_owns_its_creation_v1(state, at, *token, *create_at, values, producer)
             && !token_copy_window_broken_v1(state, *create_at, at)
             && stack_item_in_bounds(state, *stack_item, Some(producer.source))
-            && (values.face_index == 0
-                || (values.face_index == 1 && copied_def.transform_face.is_some()))
-            && copy_mods_structurally_valid(copied_def, values.face_index, &values.mods)
+            && token_copy_values_structurally_valid_v1(values)
             && !history.iter().enumerate().any(|(i, other)| {
                 !batch.contains(&i)
                     && (event_uses_stack_item(other, *stack_item, false)
@@ -2938,8 +2991,24 @@ fn token_copy_receipt_admissible_v1(
     admissible.then_some(batch)
 }
 
+/// Whether a token-copy receipt's copied values are structurally possible,
+/// read from the values alone: a known definition, face 0 or a transform's
+/// face 1, and modifications that definition and face admit. Checked for
+/// every member of a batch, not only the copied receipt (review of PR #1173
+/// at edfd38332, finding 5).
+fn token_copy_values_structurally_valid_v1(values: &CopiableValuesV1) -> bool {
+    crate::card_def::CARD_DEFS
+        .get(usize::from(values.card_def))
+        .is_some_and(|copied| {
+            (values.face_index == 0 || (values.face_index == 1 && copied.transform_face.is_some()))
+                && copy_mods_structurally_valid(copied, values.face_index, &values.mods)
+        })
+}
+
 /// Whether `other`, the history row at `i`, is a token-copy receipt of
-/// `producer` and `donor` whose creation-to-receipt interval overlaps the
+/// `producer`'s source and incarnation and of `donor` (stable identities,
+/// whatever else its producer contract records: review of PR #1173 at
+/// edfd38332, finding 5) whose creation-to-receipt interval overlaps the
 /// one of the receipt at `at` (creation `create_at`) in recorded
 /// chronology: its creation precedes that receipt, and `create_at` precedes
 /// its receipt. `eternal_cube_c8b_v1::create_token_copy` commits a
@@ -2964,7 +3033,11 @@ fn token_copy_overlaps_v1(
                     donor: d,
                     create_at: c,
                     ..
-                } if p == producer && d == donor && *c < at && create_at < i
+                } if p.source == producer.source
+                    && p.zone_change_count == producer.zone_change_count
+                    && d == donor
+                    && *c < at
+                    && create_at < i
             )
     )
 }
@@ -3090,15 +3163,22 @@ fn springheart_attached_v1(
 ) -> Option<bool> {
     let producer_live = state.objects.try_get(producer.source)?;
     let donor_live = state.objects.try_get(donor.object)?;
+    // The recorded trigger contract itself, on either route: a landfall
+    // trigger of a Springheart Nantuko on the battlefield, its owner the
+    // card's (not necessarily the controller), and its recorded host exactly
+    // the donor (review of PR #1173 at edfd38332, finding 4).
+    if producer.zone != crate::state::Zone::Battlefield
+        || producer.owner != producer_live.owner
+        || producer.attached_to != Some(*donor)
+    {
+        return Some(false);
+    }
     let producer_same = producer_live.zone == crate::state::Zone::Battlefield
         && producer_live.zone_change_count == producer.zone_change_count;
     let donor_same = donor_live.zone == crate::state::Zone::Battlefield
         && donor_live.zone_change_count == donor.zone_change_count;
     if producer_same && producer_live.v4.attached_to == Some(*donor) {
         return Some(true);
-    }
-    if producer.attached_to != Some(*donor) {
-        return Some(false);
     }
     if producer_same
         && donor_same
@@ -3134,13 +3214,21 @@ fn springheart_bestow_target_v1(
     create_at: usize,
 ) -> bool {
     let history = &state.engine.event_history;
+    // A marker of the cast's identity: its target, generation and targeting
+    // controller, refused (Some(None)) unless that incarnation was on the
+    // battlefield at the marker (review of PR #1173 at edfd38332, finding
+    // 6).
     let target_of = |at: usize, cast: crate::ids::StackItemId| match history.get(at) {
         Some(event::CommittedEvent::Targeted {
             target,
             target_zone_change_count,
             targeting_stack_item,
-            ..
-        }) if *targeting_stack_item == cast => Some((*target, *target_zone_change_count)),
+            targeting_controller,
+        }) if *targeting_stack_item == cast => Some(
+            (zone_and_zcc_at(state, *target, at)
+                == Some((crate::state::Zone::Battlefield, *target_zone_change_count)))
+            .then_some((*target, *target_zone_change_count, *targeting_controller)),
+        ),
         _ => None,
     };
     history[..create_at]
@@ -3167,9 +3255,14 @@ fn springheart_bestow_target_v1(
                     )
                 })
                 .map_or(0, |at| at + 1);
-            let Some(original) = (start..cast_at).rev().find_map(|at| target_of(at, cast)) else {
+            let Some(Some((original_target, original_generation, original_controller))) =
+                (start..cast_at).rev().find_map(|at| target_of(at, cast))
+            else {
                 return false;
             };
+            if original_controller != receipt.controller {
+                return false;
+            }
             let Some(entry) = (cast_at + 1..create_at).find(|&at| {
                 matches!(
                     history.get(at),
@@ -3192,8 +3285,14 @@ fn springheart_bestow_target_v1(
             let resolved = (cast_at + 1..entry)
                 .rev()
                 .find_map(|at| target_of(at, cast))
-                .unwrap_or(original);
-            resolved == (donor.object, donor.zone_change_count)
+                .unwrap_or(Some((
+                    original_target,
+                    original_generation,
+                    original_controller,
+                )));
+            resolved.is_some_and(|(target, generation, _)| {
+                (target, generation) == (donor.object, donor.zone_change_count)
+            })
         })
 }
 
@@ -3349,9 +3448,15 @@ fn authenticated_mods_for_link(
         return None;
     }
 
-    // Token copy created by Vaultborn Tyrant or Springheart Nantuko.
+    // Token copy created by Vaultborn Tyrant or Springheart Nantuko. Its
+    // receipt is the one naming its object anywhere in the history, before
+    // this use (`token_copy_receipt_of_v1`; review of PR #1173 at
+    // edfd38332, finding 3); with none, it is an ordinary token.
     if live.v4.is_token {
-        for (at, ev) in history.iter().enumerate().rev() {
+        let receipt_at = token_copy_receipt_of_v1(state, link.object, before)?;
+        let receipt =
+            receipt_at.and_then(|at| state.engine.event_history.get(at).map(|event| (at, event)));
+        for (at, ev) in receipt {
             let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
                 continue;
             };
