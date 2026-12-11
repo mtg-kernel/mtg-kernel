@@ -1298,8 +1298,23 @@ fn overflowing_tap(
                 continue;
             }
             credited[index] += extra;
-            if credited[index] > cap + usize::from(plan.pool_used[index]) {
-                return Some(id);
+            // Restricted mana normally goes first, but spending it leaves
+            // the ordinary pool full. Swap only the required same-color
+            // debits, keeping the earliest eligible restricted units spent.
+            while credited[index] > cap + usize::from(plan.pool_used[index]) {
+                if plan.pool_used[index] >= initial[index] {
+                    return Some(id);
+                }
+                let restricted = &state.players[player.index()].restricted_mana_pool.0;
+                let Some(position) = plan
+                    .restricted_pool_used
+                    .iter()
+                    .rposition(|&unit| restricted[unit].color.pool_index() == index)
+                else {
+                    return Some(id);
+                };
+                plan.restricted_pool_used.remove(position);
+                plan.pool_used[index] += 1;
             }
             peak[index] += extra;
             plan.tap_bonus_needs_wide_commit |= peak[index] > cap;

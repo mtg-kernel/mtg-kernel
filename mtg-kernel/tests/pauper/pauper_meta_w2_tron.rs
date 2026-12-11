@@ -224,6 +224,7 @@ fn active_nine_payment_rows() -> Value {
                     }
                     let plan = mana::can_pay(&def.cost, 0, PlayerId::P0, &state);
                     if let Some(plan) = plan.as_ref() {
+                        assert!(plan.extra_spent.is_empty(), "single-yield sources only");
                         assert_eq!(
                             plan.surplus,
                             [0u8; 6],
@@ -417,6 +418,7 @@ fn automatic_payment_taps_one_tower_for_a_three_generic_spell() {
     );
     assert_eq!(plan.surplus, [0; 6], "nothing is left floating");
     assert_eq!(plan.pool_used, [0; 6]);
+    assert_eq!(plan.extra_spent, vec![(tower, 2)]);
 
     // And the real cast path: Myr Enforcer's {7} (no artifacts on the
     // battlefield, so Affinity reduces nothing) is exactly the three

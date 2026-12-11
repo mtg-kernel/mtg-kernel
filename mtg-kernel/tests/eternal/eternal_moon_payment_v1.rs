@@ -665,9 +665,7 @@ fn deluge_spends_both_mine_units_and_keeps_the_unused_tablet_unit_restricted() {
     );
 }
 
-#[test]
-fn gwenna_mana_leaves_ordinary_room_for_wild_growth_during_an_activation() {
-    let mut state = game(P0);
+fn gwenna_and_figure(mut state: GameState) -> (GameState, ObjectId, ObjectId) {
     let land = put(&mut state, P0, "Mountain", Zone::Battlefield);
     let growth = put(&mut state, P0, "Wild Growth", Zone::Hand);
     pool(&mut state, P0, &[ManaColor::G], 0);
@@ -678,11 +676,18 @@ fn gwenna_mana_leaves_ordinary_room_for_wild_growth_during_an_activation() {
     state.players[0].mana_pool[ManaColor::G.pool_index()] = 253;
     act(&mut state, Action::ActivateAbility(gwenna, 14)); // GG
     assert_eq!(mana(&state, P0, ManaColor::G), 253);
-    let restricted = state.players[0].restricted_mana_pool.0.clone();
+    let restricted = &state.players[0].restricted_mana_pool.0;
     assert_eq!(restricted.len(), 2);
     assert!(restricted
         .iter()
         .all(|unit| unit.color == ManaColor::G && unit.source.object == gwenna));
+    (state, land, figure)
+}
+
+#[test]
+fn gwenna_mana_leaves_ordinary_room_for_wild_growth_during_an_activation() {
+    let (state, land, figure) = gwenna_and_figure(game(P0));
+    let restricted = &state.players[0].restricted_mana_pool.0;
 
     // The Mountain is the only source of {R/W}. The two green units from
     // Gwenna cannot pay that pip and stay in their separate pool.
@@ -706,7 +711,58 @@ fn gwenna_mana_leaves_ordinary_room_for_wild_growth_during_an_activation() {
         } else {
             assert!(!s.objects.get(land).tapped);
         }
-        assert_eq!(s.players[0].restricted_mana_pool.0, restricted);
+        assert_eq!(&s.players[0].restricted_mana_pool.0, restricted);
+    }
+}
+
+#[test]
+fn taxed_figure_spends_ordinary_green_only_when_wild_growth_needs_room() {
+    let mut state = game(P0);
+    let keeper = put(&mut state, P0, "Anointed Peacekeeper", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 2);
+    cast(&mut state, keeper, &[]);
+    let (group, name) = mtg_kernel::eternal_vintage_v1::nameable_definitions()
+        .iter()
+        .enumerate()
+        .find_map(|(group, ids)| {
+            ids.iter()
+                .position(|&id| CARD_DEFS[usize::from(id)].object_name == "Figure of Destiny")
+                .map(|name| (group, name))
+        })
+        .unwrap();
+    for choice in [group, name] {
+        assert!(matches!(
+            settle(&mut state),
+            Some(Decision::ChooseEffectOption { player: P0, .. })
+        ));
+        act(
+            &mut state,
+            Action::ChooseEffectOption(u16::try_from(choice).unwrap()),
+        );
+    }
+    settled(&mut state);
+    assert_eq!(state.objects.get(keeper).zone, Zone::Battlefield);
+
+    // The activation costs {2}{R/W}. At 254 green both restricted units
+    // can pay the tax. At 255 use one ordinary green to fit the bonus.
+    let (state, land, figure) = gwenna_and_figure(state);
+    for (green, left) in [(254, 0), (255, 1)] {
+        let mut s = state.clone();
+        s.players[0].mana_pool[ManaColor::G.pool_index()] = green;
+        assert!(matches!(
+            next(&mut s),
+            Decision::CastSpellOrPass { activatable_abilities, .. }
+                if activatable_abilities.contains(&(figure, 0))
+        ));
+        act(&mut s, Action::ActivateAbility(figure, 0));
+        settled(&mut s);
+        assert_eq!(engine::effective_power(&s, figure), 2);
+        assert!(s.objects.get(land).tapped);
+        assert_eq!(s.players[0].mana_pool, [0, 0, 0, 0, 255, 0]);
+        assert_eq!(
+            s.players[0].restricted_mana_pool.0.as_slice(),
+            &state.players[0].restricted_mana_pool.0[2 - left..]
+        );
     }
 }
 
