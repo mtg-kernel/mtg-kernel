@@ -2731,6 +2731,10 @@ pub struct GameState {
     /// Opt-in pregame state. Absent in every historical reset mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub london_mulligans_v1: Option<crate::london_mulligan_v1::LondonMulligansV1>,
+    /// Limited schema 7 resets pregame draws on completing London. Older
+    /// snapshots and sessions retain their original bytes and hashes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) london_handoff_v1: bool,
     /// Last-known counters of permanents whose leave-the-battlefield
     /// abilities read them (Quirion Beastcaller, Unstoppable Slasher). Selected
     /// Standard abilities and soul-reading source incarnations
@@ -3094,6 +3098,9 @@ impl Hash for GameState {
             "london-mulligans-v1".hash(state);
             pregame.hash(state);
         }
+        if self.london_handoff_v1 {
+            "london-handoff/v1".hash(state);
+        }
         if let Some(lki) = &self.counter_lki_v1 {
             "counter-lki-v1".hash(state);
             lki.hash(state);
@@ -3440,6 +3447,7 @@ impl GameState {
             creature_death_turn_v1: None,
             creatures_attacked_turn_v1: None,
             london_mulligans_v1: None,
+            london_handoff_v1: false,
             counter_lki_v1: None,
             creature_stats_lki_v1: None,
             life_loss_turn_v1: None,

@@ -6903,7 +6903,7 @@ impl RlEpisodeSessionV1 {
         london_mulligans: bool,
         public_shroud: bool,
     ) -> Result<Self, RlSessionError> {
-        Self::reset_with_custom_decks_companions_london_shroud_and_stack_cap_v1(
+        Self::reset_with_custom_decks_companions_london_shroud_stack_cap_and_effect_rows_v1(
             episode_id,
             env_seed,
             max_physical_decisions,
@@ -6918,51 +6918,12 @@ impl RlEpisodeSessionV1 {
             foundations_combat,
             london_mulligans,
             public_shroud,
-        )
-    }
-
-    /// `reset_with_custom_decks_companions_london_and_shroud_v1` with an
-    /// optional session `max_stack_objects` cap applied from the initial
-    /// advance.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn reset_with_custom_decks_companions_london_shroud_and_stack_cap_v1(
-        episode_id: u64,
-        env_seed: u64,
-        max_physical_decisions: u64,
-        max_policy_steps: u64,
-        max_stack_objects: Option<u32>,
-        starting_player: PlayerId,
-        deck_ids: SessionDeckIdsV1,
-        card_ids: [&[u16]; 2],
-        companions: [Option<u16>; 2],
-        outside_the_game: Option<[Vec<u16>; 2]>,
-        priority_mode: crate::surface_v2::PriorityModeV1,
-        foundations_combat: bool,
-        london_mulligans: bool,
-        public_shroud: bool,
-    ) -> Result<Self, RlSessionError> {
-        Self::reset_with_custom_decks_companions_london_shroud_stack_cap_and_effect_rows_v1(
-            episode_id,
-            env_seed,
-            max_physical_decisions,
-            max_policy_steps,
-            max_stack_objects,
-            starting_player,
-            deck_ids,
-            card_ids,
-            companions,
-            outside_the_game,
-            priority_mode,
-            foundations_combat,
-            london_mulligans,
-            public_shroud,
             false,
         )
     }
 
-    /// `reset_with_custom_decks_companions_london_shroud_and_stack_cap_v1`,
-    /// optionally offering effect rows in the canonical form from the first
-    /// advance (Limited schema 6, `rl::canonical_effect_rows_v1`).
+    /// Apply the stack cap and optional canonical effect rows (Limited
+    /// schema 6) from the initial advance, preserving the legacy opening.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reset_with_custom_decks_companions_london_shroud_stack_cap_and_effect_rows_v1(
         episode_id: u64,
@@ -6980,6 +6941,47 @@ impl RlEpisodeSessionV1 {
         london_mulligans: bool,
         public_shroud: bool,
         canonical_effect_rows: bool,
+    ) -> Result<Self, RlSessionError> {
+        Self::reset_with_limited_rules_v1(
+            episode_id,
+            env_seed,
+            max_physical_decisions,
+            max_policy_steps,
+            max_stack_objects,
+            starting_player,
+            deck_ids,
+            card_ids,
+            companions,
+            outside_the_game,
+            priority_mode,
+            foundations_combat,
+            london_mulligans,
+            public_shroud,
+            canonical_effect_rows,
+            false,
+        )
+    }
+
+    /// Bind the Limited rules before the first decision, including schema 7's
+    /// draw reset when London completes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reset_with_limited_rules_v1(
+        episode_id: u64,
+        env_seed: u64,
+        max_physical_decisions: u64,
+        max_policy_steps: u64,
+        max_stack_objects: Option<u32>,
+        starting_player: PlayerId,
+        deck_ids: SessionDeckIdsV1,
+        card_ids: [&[u16]; 2],
+        companions: [Option<u16>; 2],
+        outside_the_game: Option<[Vec<u16>; 2]>,
+        priority_mode: crate::surface_v2::PriorityModeV1,
+        foundations_combat: bool,
+        london_mulligans: bool,
+        public_shroud: bool,
+        canonical_effect_rows: bool,
+        london_handoff: bool,
     ) -> Result<Self, RlSessionError> {
         for cards in card_ids {
             crate::card_def::preflight_fully_supported_deck(cards).map_err(|error| {
@@ -7019,6 +7021,7 @@ impl RlEpisodeSessionV1 {
             if london_mulligans {
                 crate::london_mulligan_v1::enable_london_mulligans_v1(&mut state)
                     .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
+                state.london_handoff_v1 = london_handoff;
             }
             if public_shroud {
                 crate::rl::enable_public_shroud_v1(&mut state);
