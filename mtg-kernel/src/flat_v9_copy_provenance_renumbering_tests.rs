@@ -1833,6 +1833,28 @@ fn with_history_row_v1(
     altered
 }
 
+/// `state` with `row` (as JSON) inserted into the history at `at`, every
+/// later row one place later.
+fn with_history_row_inserted_v1(state: &GameState, at: usize, row: serde_json::Value) -> GameState {
+    let mut altered = state.clone();
+    altered
+        .engine
+        .event_history
+        .insert(at, serde_json::from_value(row).unwrap())
+        .unwrap();
+    altered
+}
+
+/// `state` with the history row at `from` moved to just after the row now
+/// at `after` (`from < after`), the rows between one place earlier.
+fn with_history_row_moved_v1(state: &GameState, from: usize, after: usize) -> GameState {
+    let mut altered = state.clone();
+    let history = &mut altered.engine.event_history;
+    let row = history.remove(from);
+    history.insert(after, row).unwrap();
+    altered
+}
+
 /// The position of the `Targeted` row naming `target` for `stack_item`.
 fn targeted_row_v1(
     state: &GameState,
@@ -2504,21 +2526,50 @@ fn springheart_insect_with_chariot_copy_v1(
     (state, paid, chariot, insect, cats)
 }
 
-/// Test B's genuine game with Ocelot Pride and nine Sol Rings put onto
-/// `actor`'s battlefield before anything happens (nonland permanents for the
-/// city's blessing, no landfall): the fallback Green Insect, Nantuko
-/// bestowed on it, and the next turn's paid copy of it. `actor` gains 1 life
-/// that turn, so at its end step Ocelot Pride makes a Cat and, with the
+/// Test B's genuine game with `prides` Ocelot Prides and Sol Rings put onto
+/// `actor`'s battlefield before anything happens (ten nonland permanents for
+/// the city's blessing, no landfall): the fallback Green Insect, Nantuko
+/// bestowed on it, and the next turn's paid copy of it. With `doubler`,
+/// Elspeth, Storm Slayer is put onto the battlefield once the paid copy
+/// exists, so it doubles the Prides' end-step tokens. `actor` gains 1 life
+/// that turn, so at its end step each Ocelot Pride makes a Cat and, with the
 /// city's blessing, copies each token that entered this turn, the paid copy
-/// among them: a Green Insect token with no receipt and no landfall. The
-/// game then plays on to `actor`'s next main phase, playing no land.
-/// Returns the game and the paid copy.
-fn springheart_insect_with_pride_copy_v1(actor: PlayerId) -> (GameState, ObjectId) {
+/// among them: Green Insect tokens with no receipt and no landfall. With
+/// `oko`, the opponent's Oko, Thief of Crowns (5 loyalty) and Food token were
+/// put at the start, and on the opponent's next turn Oko's -5 exchanges the
+/// Food for the first Ocelot Pride (a control change with no new
+/// incarnation). The game then plays on to `actor`'s next main phase,
+/// playing no land. Returns the game and the paid copy.
+fn springheart_insect_with_pride_copy_v1(
+    actor: PlayerId,
+    prides: usize,
+    doubler: bool,
+    oko: bool,
+) -> (GameState, ObjectId) {
     let mut state = ready_v1(actor);
-    put(&mut state, actor, "Ocelot Pride", Zone::Battlefield);
-    for _ in 0..9 {
+    let pride_objects: Vec<ObjectId> = (0..prides)
+        .map(|_| put(&mut state, actor, "Ocelot Pride", Zone::Battlefield))
+        .collect();
+    for _ in prides..10 {
         put(&mut state, actor, "Sol Ring", Zone::Battlefield);
     }
+    let thief = oko.then(|| {
+        let thief = put(
+            &mut state,
+            actor.opponent(),
+            "Oko, Thief of Crowns",
+            Zone::Battlefield,
+        );
+        crate::planeswalker_v1::add_loyalty_counters(&mut state, thief, 5);
+        let food = put(
+            &mut state,
+            actor.opponent(),
+            "Food Token",
+            Zone::Battlefield,
+        );
+        state.objects.get_mut(food).v4.is_token = true;
+        (thief, food)
+    });
     let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
     add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
     assert!(matches!(
@@ -2570,6 +2621,15 @@ fn springheart_insect_with_pride_copy_v1(actor: PlayerId) -> (GameState, ObjectI
         panic!("one paid copy: {receipts:?}");
     };
     let paid = *paid;
+    if doubler {
+        let walker = put(
+            &mut state,
+            actor,
+            "Elspeth, Storm Slayer",
+            Zone::Battlefield,
+        );
+        crate::planeswalker_v1::add_loyalty_counters(&mut state, walker, 5);
+    }
     let lands = |state: &GameState| {
         state
             .engine
@@ -2585,6 +2645,29 @@ fn springheart_insect_with_pride_copy_v1(actor: PlayerId) -> (GameState, ObjectI
     let insects_before = token_copies_v1(&state, actor, insect_def).len();
     crate::event::propose_and_commit(&mut state, crate::event::ProposedEvent::life_gain(actor, 1));
     let turn = state.turn;
+    if let Some((thief, food)) = thief {
+        run_until_v1(
+            &mut state,
+            |state, decision| {
+                state.active_player == actor.opponent()
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        activate_v1(
+            &mut state,
+            thief,
+            2,
+            &[Target::Object(food), Target::Object(pride_objects[0])],
+        );
+        settle_choosing_v1(&mut state, None);
+        assert_eq!(
+            state.objects.get(pride_objects[0]).controller,
+            actor.opponent(),
+            "Oko exchanged the Food for Ocelot Pride"
+        );
+    }
     run_until_v1(
         &mut state,
         |state, decision| {
@@ -2595,15 +2678,14 @@ fn springheart_insect_with_pride_copy_v1(actor: PlayerId) -> (GameState, ObjectI
         },
         |_, _| None,
     );
-    assert_eq!(
-        token_copies_v1(&state, actor, insect_def).len(),
-        insects_before + 1,
+    assert!(
+        token_copies_v1(&state, actor, insect_def).len() > insects_before,
         "Ocelot Pride copied the paid Green Insect"
     );
     assert_eq!(
         token_receipts_v1(&state).len(),
         1,
-        "no Springheart receipt for it"
+        "no Springheart receipt for the copies"
     );
     assert_eq!(lands(&state), lands_before, "no further landfall");
     (state, paid)
@@ -2635,16 +2717,23 @@ fn springheart_insect_with_pride_copy_v1(actor: PlayerId) -> (GameState, ObjectI
 ///   Bestow target's generation set to 1.
 ///
 /// The Chariot and Pride games also carry the lead's negative controls for
-/// the receipt-free copy deduction, each refused on the finished game: the
-/// attack row naming another creature, the trigger's target a Cat, the
-/// attack after the copy, the paid receipt's identity 0, a second Insect
-/// creation for one attack, the target at an impossible generation and the
-/// target row under a published spell's identity; and for Pride, no life
-/// gained, no Insect entered that turn, no Cat creation and no city's
-/// blessing. Isolated controls: the first paid receipt's producer owner
-/// the opponent, and the original Bestow target's controller the opponent.
+/// the receipt-free copy deduction, each refused: on the finished Chariot
+/// game, the attack row naming another creature, the trigger's target a Cat,
+/// the attack after the copy, the paid receipt's identity 0, the target at
+/// an impossible generation, the target row under a published spell's
+/// identity or under identity 0; before the Metamorph's entry, a second
+/// Green Insect creation of another token behind a separator in the one
+/// attack's window. On the finished Pride game: no life gained, no Cat
+/// creation, no city's blessing; before the Metamorph's entry, an upkeep
+/// row after the paid receipt (no Insect entered that turn) and the only
+/// life gain moved after the end step began. Further genuine games that
+/// hold: two Ocelot Prides with Elspeth, Storm Slayer present at their end
+/// step; and Ocelot Pride's copy followed on the opponent's turn by Oko,
+/// Thief of Crowns exchanging the Pride away. Isolated controls: the first
+/// paid receipt's producer owner the opponent, and the original Bestow
+/// target's controller the opponent.
 ///
-/// Every check runs and prints its verdict (twenty-six); the test fails at
+/// Every check runs and prints its verdict (thirty); the test fails at
 /// the end on any wrong one.
 #[test]
 fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
@@ -2700,16 +2789,6 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
     let paid_identity_zero: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
         with_token_record_field_v1(game, paid, "stack_item", serde_json::json!(0))
     };
-    let attack_reused: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
-        let gap = row_of(game, copy_of(game), &|event| {
-            !matches!(event, CommittedEvent::CreateToken { .. })
-        });
-        with_history_row_v1(game, gap + 1, |row| {
-            *row = serde_json::json!({"CreateToken": {
-                "object": paid.0, "token_def": insect_def, "controller": 0
-            }});
-        })
-    };
     let marker_generation: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
         with_history_row_v1(game, marker_of(game), |row| {
             row["Targeted"]["target_zone_change_count"] = serde_json::json!(1);
@@ -2729,6 +2808,11 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
             row["Targeted"]["targeting_stack_item"] = spell.0.into();
         })
     };
+    let marker_zero: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, marker_of(game), |row| {
+            row["Targeted"]["targeting_stack_item"] = serde_json::json!(0);
+        })
+    };
     finished_verdicts_v1(
         &mut wrong,
         "Esika's Chariot copied the fallback Insect",
@@ -2745,10 +2829,6 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
             ),
             ("the paid receipt's identity 0", paid_identity_zero),
             (
-                "a second Insect creation after the copy, for the one attack",
-                attack_reused,
-            ),
-            (
                 "the Chariot trigger's target at generation 1",
                 marker_generation,
             ),
@@ -2756,10 +2836,37 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
                 "the Chariot trigger's target row under a published spell's identity",
                 spell_marker,
             ),
+            (
+                "the Chariot trigger's target row under identity 0",
+                marker_zero,
+            ),
         ],
     );
+    // Before the Metamorph's entry (a reanimation on the edited game, its
+    // halt caught): a harmless separator and a second Green Insect creation
+    // of another token inserted right after the Chariot's copy, inside the
+    // attack's window, so the one attack would have to explain two runs.
+    let copy_at = copy_of(&chariot_game);
+    let separated = with_history_row_inserted_v1(
+        &chariot_game,
+        copy_at + 1,
+        serde_json::json!({"LifeGain": {"player": 1, "amount": 0}}),
+    );
+    let second_insect = with_history_row_inserted_v1(
+        &separated,
+        copy_at + 2,
+        serde_json::json!({"CreateToken": {
+            "object": cats[1].0, "token_def": insect_def, "controller": 0
+        }}),
+    );
+    reanimated_verdict_v1(
+        &mut wrong,
+        "Esika's Chariot: a second Green Insect creation in the one attack's window, the Metamorph copying the paid copy",
+        (&second_insect, actor, paid),
+        true,
+    );
 
-    let (pride, paid) = springheart_insect_with_pride_copy_v1(actor);
+    let (pride, paid) = springheart_insect_with_pride_copy_v1(actor, 1, false, false);
     let gain_of = |game: &GameState| {
         (0..game.engine.event_history.len())
             .rev()
@@ -2776,16 +2883,6 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
             row["LifeGain"]["amount"] = serde_json::json!(0);
         })
     };
-    let not_this_turn: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
-        let receipt = token_receipts_v1(game)[0].0;
-        assert!(
-            receipt + 1 < gain_of(game),
-            "a row between the paid receipt and the life gain"
-        );
-        with_history_row_v1(game, receipt + 1, |row| {
-            *row = serde_json::json!({"UpkeepBegan": {"player": 0}});
-        })
-    };
     let no_cat: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
         let cat = crate::card_def::card_id_by_name("Cat Token").unwrap();
         let treasure = crate::card_def::card_id_by_name("Treasure Token").unwrap();
@@ -2800,7 +2897,13 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
     };
     let no_blessing: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
         let mut altered = game.clone();
-        altered.eternal_v1.as_mut().unwrap().e5b.city_blessing[actor.index()] = false;
+        if let Some(blessing) = altered
+            .eternal_v1
+            .as_mut()
+            .and_then(|eternal| eternal.e5b.city_blessing.get_mut(actor.index()))
+        {
+            *blessing = false;
+        }
         altered
     };
     finished_verdicts_v1(
@@ -2809,13 +2912,56 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
         &reanimated_v1(&pride, actor, paid),
         &[
             ("the life gain's amount 0", no_gain),
-            (
-                "an upkeep row after the paid copy, so no Insect entered that turn",
-                not_this_turn,
-            ),
             ("Ocelot Pride's Cat creation a Treasure instead", no_cat),
             ("the city's blessing absent", no_blessing),
         ],
+    );
+    // Before the Metamorph's entry (a reanimation on the edited game, its
+    // halt caught): an upkeep row inserted right after the paid receipt, so
+    // no Green Insect entered the Pride's turn; and the only life gain moved
+    // to just after the end step began (the trigger needs it before).
+    let paid_receipt = token_receipts_v1(&pride)[0].0;
+    reanimated_verdict_v1(
+        &mut wrong,
+        "Ocelot Pride: an upkeep row inserted after the paid receipt, so no Insect entered that turn",
+        (
+            &with_history_row_inserted_v1(
+                &pride,
+                paid_receipt + 1,
+                serde_json::json!({"UpkeepBegan": {"player": 0}}),
+            ),
+            actor,
+            paid,
+        ),
+        true,
+    );
+    let gain_at = gain_of(&pride);
+    let end_step_at = row_of(&pride, gain_at, &|event| {
+        matches!(event, CommittedEvent::BeginningEndStep { .. })
+    });
+    reanimated_verdict_v1(
+        &mut wrong,
+        "Ocelot Pride: the only life gain moved to just after the end step began",
+        (
+            &with_history_row_moved_v1(&pride, gain_at, end_step_at),
+            actor,
+            paid,
+        ),
+        true,
+    );
+    let (two, paid) = springheart_insect_with_pride_copy_v1(actor, 2, true, false);
+    finished_verdicts_v1(
+        &mut wrong,
+        "two Ocelot Prides with Elspeth at their end step copied the paid Insect",
+        &reanimated_v1(&two, actor, paid),
+        &[],
+    );
+    let (exchanged, paid) = springheart_insect_with_pride_copy_v1(actor, 1, false, true);
+    finished_verdicts_v1(
+        &mut wrong,
+        "Ocelot Pride copied the paid Insect, then Oko exchanged it away",
+        &reanimated_v1(&exchanged, actor, paid),
+        &[],
     );
 
     let (mut recast, [host, _], _, nantuko, copy) = springheart_bestowed_with_giver_v1(actor);
