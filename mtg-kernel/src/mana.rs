@@ -558,7 +558,7 @@ fn noncast_payment_admits_v1(unit: &RestrictedManaUnitV1) -> bool {
 
 /// Runs `plan` for a payment that is not part of casting a spell. The
 /// restricted units `noncast_payment_admits_v1` admits join a projected
-/// ordinary pool, as `plan_activation_mana_v1` admits ability mana, and the
+/// ordinary pool for this noncast payment, and the
 /// returned plan spends them before ordinary mana of the same color (the
 /// convention of `FloatingPool::record_spending`), so the payment committer
 /// removes exactly those units. Without such units this is `plan` itself.
@@ -2227,8 +2227,11 @@ pub(crate) fn plan_activation_mana_v1(
     {
         return can_pay_excluding_sources(cost, x, player, state, excluded);
     }
-    let mut projected = state.clone();
-    let allowed = state.players[player.index()]
+    // Eligible units can pay for this activation, but never occupy ordinary
+    // pool slots. Keep the real pool for tap bonuses and split the restricted
+    // debit before checking how much room the payment will free.
+    let mut pool = FloatingPool::ordinary(state.players[player.index()].mana_pool);
+    pool.eligible = state.players[player.index()]
         .restricted_mana_pool
         .0
         .iter()
@@ -2244,11 +2247,11 @@ pub(crate) fn plan_activation_mana_v1(
         })
         .map(|(index, unit)| (index, unit.color))
         .collect::<Vec<_>>();
-    for &(_, color) in &allowed {
-        projected.players[player.index()].mana_pool[color.pool_index()] =
-            projected.players[player.index()].mana_pool[color.pool_index()].checked_add(1)?;
+    for &(_, color) in &pool.eligible {
+        let amount = &mut pool.available[color.pool_index()];
+        *amount = amount.checked_add(1)?;
     }
-    let mut sources = gather_sources(player, &projected)
+    let mut sources = gather_sources(player, state)
         .into_iter()
         .filter(|s| !excluded.contains(&s.id))
         .collect::<Vec<_>>();
@@ -2297,37 +2300,14 @@ pub(crate) fn plan_activation_mana_v1(
             }
         }
     }
-    let mut plan = solve_in_state(
+    solve_in_state(
         cost.pips,
         cost.generic_for_x(x),
-        spell_floating_pool(
-            &projected,
-            player,
-            false,
-            false,
-            &[],
-            false,
-            false,
-            false,
-            false,
-            #[cfg(feature = "popular-202612-fixtures")]
-            false,
-        ),
+        pool,
         &sources,
-        &projected,
+        state,
         player,
-    )?;
-    for (index, color) in allowed {
-        let used = &mut plan.pool_used[color.pool_index()];
-        if *used > 0 {
-            *used -= 1;
-            plan.restricted_pool_used.push(index);
-        }
-    }
-    // The payment committer removes indices in reverse order. Preserve the
-    // original vector positions when eligible restrictions are interleaved.
-    plan.restricted_pool_used.sort_unstable();
-    Some(plan)
+    )
 }
 
 #[cfg(test)]

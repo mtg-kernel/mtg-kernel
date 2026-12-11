@@ -641,6 +641,51 @@ fn deluge_spends_both_mine_units_and_keeps_the_unused_tablet_unit_restricted() {
 }
 
 #[test]
+fn gwenna_mana_leaves_ordinary_room_for_wild_growth_during_an_activation() {
+    let mut state = game(P0);
+    let land = put(&mut state, P0, "Mountain", Zone::Battlefield);
+    let growth = put(&mut state, P0, "Wild Growth", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::G], 0);
+    cast(&mut state, growth, &[Target::Object(land)]);
+    settled(&mut state);
+    let figure = put(&mut state, P0, "Figure of Destiny", Zone::Battlefield);
+    let gwenna = put(&mut state, P0, "Gwenna, Eyes of Gaea", Zone::Battlefield);
+    state.players[0].mana_pool[ManaColor::G.pool_index()] = 253;
+    act(&mut state, Action::ActivateAbility(gwenna, 14)); // GG
+    assert_eq!(mana(&state, P0, ManaColor::G), 253);
+    let restricted = state.players[0].restricted_mana_pool.0.clone();
+    assert_eq!(restricted.len(), 2);
+    assert!(restricted
+        .iter()
+        .all(|unit| unit.color == ManaColor::G && unit.source.object == gwenna));
+
+    // The Mountain is the only source of {R/W}. The two green units from
+    // Gwenna cannot pay that pip and stay in their separate pool.
+    for green in [253, 254, 255] {
+        let mut s = state.clone();
+        s.players[0].mana_pool[ManaColor::G.pool_index()] = green;
+        let Decision::CastSpellOrPass {
+            activatable_abilities,
+            ..
+        } = next(&mut s)
+        else {
+            panic!("expected priority");
+        };
+        assert_eq!(activatable_abilities.contains(&(figure, 0)), green < 255);
+        if green < 255 {
+            act(&mut s, Action::ActivateAbility(figure, 0));
+            settled(&mut s);
+            assert_eq!(engine::effective_power(&s, figure), 2);
+            assert!(s.objects.get(land).tapped);
+            assert_eq!(s.players[0].mana_pool, [0, 0, 0, 0, green + 1, 0]);
+        } else {
+            assert!(!s.objects.get(land).tapped);
+        }
+        assert_eq!(s.players[0].restricted_mana_pool.0, restricted);
+    }
+}
+
+#[test]
 fn wide_mine_payment_preserves_growth_and_records_both_colorless_units() {
     let (mut state, [tower, mine, plant]) = urza_lands(P0, false);
     state.objects.get_mut(tower).tapped = true;
