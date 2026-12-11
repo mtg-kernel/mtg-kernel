@@ -996,7 +996,6 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
         VintageOpV1::LookAtOpponentHandV1 => {
             if look_at_peacekeeper_hand(state, ctx.controller).is_err() {
                 halt(state, ctx.source);
-                return;
             }
         }
         VintageOpV1::EnterNamingV1 { named } => {

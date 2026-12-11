@@ -872,8 +872,8 @@ fn note_evoked_casts(state: &mut GameState, events: &[CommittedEvent]) {
             continue;
         };
         let name = definition_name(state, spell);
-        if !matches!(name, Some(VIBRANCE | WISTFULNESS))
-            && !(cfg!(feature = "popular-202612-fixtures") && name == Some("Ingot Chewer"))
+        if !(matches!(name, Some(VIBRANCE | WISTFULNESS))
+            || cfg!(feature = "popular-202612-fixtures") && name == Some("Ingot Chewer"))
         {
             continue;
         }
