@@ -1,0 +1,306 @@
+{
+ "version": 2,
+ "cards": [
+  {
+   "name": "Mockingbird",
+   "engine_capability": "full",
+   "mana_cost": "{X}{U}",
+   "mana_value": 1,
+   "colors": [
+    "U"
+   ],
+   "types": [
+    "Creature"
+   ],
+   "subtypes": [
+    "Bird",
+    "Bard"
+   ],
+   "supertypes": [],
+   "power": 1,
+   "toughness": 1,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g05"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "flying",
+    "clone",
+    "enters_as_copy",
+    "x_cost"
+   ]
+  },
+  {
+   "name": "Salt Vampire",
+   "engine_capability": "full",
+   "mana_cost": "{1}{B}",
+   "mana_value": 2,
+   "colors": [
+    "B"
+   ],
+   "types": [
+    "Creature"
+   ],
+   "subtypes": [
+    "Vampire",
+    "Shapeshifter"
+   ],
+   "supertypes": [],
+   "power": 2,
+   "toughness": 2,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g12"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "lifelink",
+    "etb_trigger",
+    "look_at_hand",
+    "exile",
+    "draw_card"
+   ]
+  },
+  {
+   "name": "Pinnacle Starcage",
+   "engine_capability": "full",
+   "mana_cost": "{1}{W}{W}",
+   "mana_value": 3,
+   "colors": [
+    "W"
+   ],
+   "types": [
+    "Artifact"
+   ],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g32"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "etb_trigger",
+    "exile",
+    "activated_ability",
+    "token_creation",
+    "sacrifice"
+   ]
+  },
+  {
+   "name": "Professor Dellian Fel",
+   "engine_capability": "full",
+   "mana_cost": "{2}{B}{G}",
+   "mana_value": 4,
+   "colors": [
+    "B",
+    "G"
+   ],
+   "types": [
+    "Planeswalker"
+   ],
+   "subtypes": [
+    "Dellian"
+   ],
+   "supertypes": [
+    "Legendary"
+   ],
+   "power": null,
+   "toughness": null,
+   "starting_loyalty": 5,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g12"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "planeswalker",
+    "loyalty_ability",
+    "gain_life",
+    "draw_card",
+    "lose_life",
+    "destroy_creature",
+    "emblem"
+   ]
+  },
+  {
+   "name": "Vren, the Relentless",
+   "engine_capability": "full",
+   "mana_cost": "{2}{U}{B}",
+   "mana_value": 4,
+   "colors": [
+    "B",
+    "U"
+   ],
+   "types": [
+    "Creature"
+   ],
+   "subtypes": [
+    "Rat",
+    "Rogue"
+   ],
+   "supertypes": [
+    "Legendary"
+   ],
+   "power": 3,
+   "toughness": 4,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g35"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "ward",
+    "replacement_effect",
+    "exile",
+    "end_step_trigger",
+    "token_creation"
+   ]
+  },
+  {
+   "name": "Vren Rat Token",
+   "engine_capability": "full",
+   "mana_cost": "",
+   "mana_value": 0,
+   "colors": [
+    "B"
+   ],
+   "types": [
+    "Creature"
+   ],
+   "subtypes": [
+    "Rat"
+   ],
+   "supertypes": [],
+   "power": 1,
+   "toughness": 1,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "static_ability",
+    "power_toughness_boost"
+   ],
+   "is_token": true
+  },
+  {
+   "name": "Captain Marvel, Earth's Protector",
+   "engine_capability": "full",
+   "mana_cost": "{3}{W}{W}",
+   "mana_value": 5,
+   "colors": [
+    "W"
+   ],
+   "types": [
+    "Creature"
+   ],
+   "subtypes": [
+    "Human",
+    "Kree",
+    "Hero"
+   ],
+   "supertypes": [
+    "Legendary"
+   ],
+   "power": 5,
+   "toughness": 4,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g32"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "flash",
+    "flying",
+    "lifelink",
+    "power_up",
+    "activated_ability",
+    "keyword_counters"
+   ]
+  },
+  {
+   "name": "Qarsi Revenant",
+   "engine_capability": "full",
+   "mana_cost": "{1}{B}{B}",
+   "mana_value": 3,
+   "colors": [
+    "B"
+   ],
+   "types": [
+    "Creature"
+   ],
+   "subtypes": [
+    "Vampire"
+   ],
+   "supertypes": [],
+   "power": 3,
+   "toughness": 3,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g36"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "flying",
+    "deathtouch",
+    "lifelink",
+    "renew",
+    "activated_ability",
+    "keyword_counters"
+   ]
+  },
+  {
+   "name": "The Unagi of Kyoshi Island",
+   "engine_capability": "full",
+   "mana_cost": "{3}{U}{U}",
+   "mana_value": 5,
+   "colors": [
+    "U"
+   ],
+   "types": [
+    "Creature"
+   ],
+   "subtypes": [
+    "Serpent"
+   ],
+   "supertypes": [
+    "Legendary"
+   ],
+   "power": 5,
+   "toughness": 5,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g36"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "flash",
+    "ward",
+    "waterbend",
+    "draw_card",
+    "triggered_ability"
+   ]
+  }
+ ]
+}

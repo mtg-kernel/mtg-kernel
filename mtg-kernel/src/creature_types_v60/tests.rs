@@ -650,3 +650,29 @@ fn animation_type_composition_refuses_without_universal_set_provenance_and_resto
         Ok(false)
     );
 }
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn popular_officer_is_an_engine_choice_after_the_frozen_domain() {
+    let choices = CreatureTypeV60::ENGINE_CHOICES;
+    assert_eq!(&choices[..324], CreatureTypeV60::ALL);
+    assert_eq!(choices.len(), 325);
+    assert_eq!(
+        CreatureTypeV60::engine_choice(324),
+        Some(CreatureTypeV60::Officer)
+    );
+    assert_eq!(CreatureTypeV60::engine_choice(325), None);
+    assert_eq!(Subtype::from_stable_id(790), Some(Subtype::Officer));
+    assert!(Subtype::CREATURE_TYPES.contains(&Subtype::Officer));
+    assert_eq!(
+        canonical_native_type(Subtype::Officer),
+        Some(CreatureTypeV60::Officer)
+    );
+    assert_eq!(CreatureTypeV60::from_choice_index(324), None);
+    let wire = serde_json::json!({
+        "schema": DOMAIN_SCHEMA_V60,
+        "domain_sha256": DOMAIN_SHA256_V60,
+        "chosen": "Officer"
+    });
+    assert!(serde_json::from_value::<CreatureTypeChoiceV60>(wire).is_err());
+}

@@ -19,7 +19,8 @@
 //! After b1 completes, prepare k1 under the same ROOT with its new prefix.
 //!
 //! M5 (D11) uses its own stages and inputs:
-//! `cube_training_launcher_v1 m5-prepare|m5-run ROOT b<n>|k1|k1r<n> INPUTS.json --threads N`,
+//! `cube_training_launcher_v1 m5-prepare|m5-run ROOT b<n>|k1|k1r<n>|k2|k2r<n> INPUTS.json --threads N`
+//! (K2 plays the gate and pauses at entry, exit status 75, until Gate 5's signed gate entry),
 //! and `m4-smoke ROOT smoke INPUTS.json --threads N` for D15's isolated uniform smoke.
 //! See `cube_training_launcher/m5.rs` for the M5 inputs and manifest entries.
 //!
@@ -575,7 +576,7 @@ impl Args {
             }
         }
         let [stage, root, run, inputs, threads_flag, threads, rest @ ..] = args else {
-            return Err("usage: prepare|run ROOT b<n>|k<n> INPUTS.json --threads N [--resume-entry SEQ --records-repository PATH] [--typed-uniform-pilot] [--fill-pod-tails] | m5-prepare|m5-run ROOT b<n>|k<n>|k<n>r<m> M5-INPUTS.json --threads N [--resume-entry SEQ --records-repository PATH] (k2 waits for Gate 5) | m4-smoke ROOT RUN M5-INPUTS.json --threads N".into());
+            return Err("usage: prepare|run ROOT b<n>|k<n> INPUTS.json --threads N [--resume-entry SEQ --records-repository PATH] [--typed-uniform-pilot] [--fill-pod-tails] | m5-prepare|m5-run ROOT b<n>|k<n>|k<n>r<m> M5-INPUTS.json --threads N [--resume-entry SEQ --records-repository PATH] (k2 plays the gate; exit 75 while it waits for Gate 5) | m4-smoke ROOT RUN M5-INPUTS.json --threads N".into());
         };
         let threads = threads.parse()?;
         let (mode, prepare) = match stage.as_str() {
@@ -696,17 +697,16 @@ fn verify_run_bytes(config: &RunConfig, entry: &Value, bytes: &[u8]) -> ResultBo
 /// A5 (M5 only): the predecessor opens with the plan its verified run.json
 /// records, keeping only this process's runtime fields (paths, intent, evidence
 /// files, host). D8 keeps its own predecessor rule unchanged.
-fn predecessor_plan(previous: RunConfig, saved: RunConfig) -> RunConfig {
-    RunConfig {
-        open_intent: previous.open_intent,
-        root: previous.root,
-        tripwire_files: previous.tripwire_files,
-        census_evidence: previous.census_evidence,
-        resume: None,
-        fill_pod_tails: previous.fill_pod_tails,
-        runtime_host: previous.runtime_host,
-        ..saved
-    }
+fn predecessor_plan(previous: RunConfig, mut saved: RunConfig) -> RunConfig {
+    // PR5 round 3: assigned field by field (RunConfig has a private runtime field).
+    saved.open_intent = previous.open_intent;
+    saved.root = previous.root;
+    saved.tripwire_files = previous.tripwire_files;
+    saved.census_evidence = previous.census_evidence;
+    saved.resume = None;
+    saved.fill_pod_tails = previous.fill_pod_tails;
+    saved.runtime_host = previous.runtime_host;
+    saved
 }
 
 #[derive(Deserialize)]
@@ -723,6 +723,15 @@ fn emit(value: Value) -> ResultBox<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: `advance` exits cleanly after this many published updates on this
+    /// thread, as a stop between updates does (PR5 round 2: a K2 run of one
+    /// update, then its reopen).
+    pub(crate) static TEST_UPDATE_LIMIT: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn advance(
     driver: &mut TrainingDriver,
     run_id: &str,
@@ -730,6 +739,8 @@ fn advance(
     pilots: &dyn PilotProvider,
     mut output: impl FnMut(Value) -> ResultBox<()>,
 ) -> ResultBox<bool> {
+    #[cfg(test)]
+    let mut published = 0u64;
     loop {
         let outcome = driver.run_next_update(pool, pilots)?;
         let (status, update, stop) = match &outcome {
@@ -746,6 +757,19 @@ fn advance(
             output(receipt.clone())?;
         }
         if matches!(outcome, RunOutcome::Published { .. }) {
+            #[cfg(test)]
+            {
+                published += 1;
+                if TEST_UPDATE_LIMIT
+                    .get()
+                    .is_some_and(|limit| published >= limit)
+                {
+                    receipt["event"] = json!("exit");
+                    receipt["status"] = json!("test-limit");
+                    output(receipt)?;
+                    return Ok(true);
+                }
+            }
             continue;
         }
         receipt["event"] = json!("exit");
@@ -959,14 +983,9 @@ fn execute(
         Ok(true)
     } else {
         // Bind the entry to the record while this process holds runner.lock.
-        let persisted: RunConfig = serde_json::from_slice(&read_regular(&run_path)?)?;
-        verify_run(
-            &RunConfig {
-                root: args.root.join(&args.run),
-                ..persisted
-            },
-            entry.ok_or("missing training_run entry")?,
-        )?;
+        let mut persisted: RunConfig = serde_json::from_slice(&read_regular(&run_path)?)?;
+        persisted.root = args.root.join(&args.run);
+        verify_run(&persisted, entry.ok_or("missing training_run entry")?)?;
         advance(
             &mut driver,
             &format!("shakedown-pods/{}", args.run),
@@ -1026,10 +1045,26 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
-            let _ = emit(failure_receipt(&args, e.as_ref()));
+            let mut receipt = failure_receipt(&args, e.as_ref());
+            let status = exit_status(e.as_ref());
+            if status == m5::K2_PAUSED_EXIT {
+                receipt["status"] = json!("paused");
+            }
+            let _ = emit(receipt);
             eprintln!("{e}");
-            ExitCode::FAILURE
+            ExitCode::from(status)
         }
+    }
+}
+
+/// The launcher's exit statuses: 0 success; 1 a failure or refusal; 75
+/// (`m5::K2_PAUSED_EXIT`) K2 paused at entry for Gate 5 (PR5 rulings Q3), so
+/// an orchestrator tells a pause from a failure.
+fn exit_status(error: &(dyn std::error::Error + 'static)) -> u8 {
+    if error.is::<m5::K2Paused>() {
+        m5::K2_PAUSED_EXIT
+    } else {
+        1
     }
 }
 

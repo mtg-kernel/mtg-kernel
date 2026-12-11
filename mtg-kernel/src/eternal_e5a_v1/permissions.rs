@@ -8,13 +8,14 @@ use super::{
     controls_active, e5a_state, read_state, FutureSightOverloadV1, LibraryCastV1, BOLAS_CITADEL,
     MYSTIC_FORGE,
 };
-use crate::card_def::{CardType, CARD_DEFS};
+use crate::card_def::{CardDef, CardType, CARD_DEFS};
+use crate::eternal_premodern_p2a_v1::FUTURE_SIGHT;
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{
-    AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, SpellCastRouteV4,
-    StackItemKind, Zone,
+    AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, SpellCastOriginV4,
+    SpellCastRouteV4, StackItemKind, Zone,
 };
 
 /// Whether `card` is the top card of `player`'s own library.
@@ -28,10 +29,9 @@ fn is_library_top(state: &GameState, player: PlayerId, card: ObjectId) -> bool {
 
 /// How `player` may cast the top card of their library right now:
 /// `Some(true)` through Bolas's Citadel ("pay life equal to its mana value
-/// rather than pay its mana cost"), `Some(false)` through Mystic Forge
-/// ("You may cast artifact spells and colorless spells from the top of
-/// your library"), `None` if neither applies. A player controlling both
-/// casts through the Citadel while they can pay the life.
+/// rather than pay its mana cost"), `Some(false)` through Future Sight
+/// or Mystic Forge, `None` if no permission applies. Citadel takes
+/// precedence for the normal mode while the player can pay the life.
 pub(crate) fn library_top_cast(
     state: &GameState,
     player: PlayerId,
@@ -49,16 +49,23 @@ pub(crate) fn library_top_cast(
     {
         return Some(true);
     }
-    // Future Sight: "You may play the top card of your library" (Premodern
-    // wave P2a), paying its mana cost.
-    if crate::eternal_premodern_p2a_v1::statics::future_sight(state, player) {
-        return Some(false);
-    }
-    (controls_active(state, player, MYSTIC_FORGE)
-        && (def.has_type(CardType::Artifact)
-            || (def.colors.is_empty()
-                && crate::eternal_legacy_e9a_v1::statics::painter_mask(state) == 0)))
-        .then_some(false)
+    library_mana_source(state, player, def).map(|_| false)
+}
+
+fn forge_can_cast(state: &GameState, def: &CardDef, finalized: bool) -> bool {
+    // A later Painter's Servant cannot revoke a completed cast.
+    def.has_type(CardType::Artifact)
+        || (def.colors.is_empty()
+            && (finalized || crate::eternal_legacy_e9a_v1::statics::painter_mask(state) == 0))
+}
+
+/// The permission to pay the spell's mana cost, independent of Citadel.
+fn library_mana_source(state: &GameState, player: PlayerId, def: &CardDef) -> Option<ObjectId> {
+    crate::eternal_premodern_p2a_v1::statics::future_sight_source(state, player).or_else(|| {
+        super::active_permanents(state, MYSTIC_FORGE, Some(player))
+            .next()
+            .filter(|_| forge_can_cast(state, def, false))
+    })
 }
 
 /// Mystic Forge and Bolas's Citadel: "You may look at the top card of your
@@ -115,7 +122,8 @@ pub(crate) fn note_library_cast(state: &mut GameState, player: PlayerId, card: O
         return;
     };
     let paid_alt_source = library_overload_source(state, player, card)
-        .or_else(|| library_bestow_source(state, player, card));
+        .or_else(|| library_bestow_source(state, player, card))
+        .or_else(|| library_tap_source(state, player, card));
     let cast = LibraryCastV1 {
         card: super::live_link(state, card),
         holder: player,
@@ -164,7 +172,15 @@ fn library_bestow_source(state: &GameState, player: PlayerId, card: ObjectId) ->
     crate::eternal_premodern_p2a_v1::statics::future_sight_source(state, player)
 }
 
-fn future_sight_paid_alt_allowed(
+fn library_tap_source(state: &GameState, player: PlayerId, card: ObjectId) -> Option<ObjectId> {
+    let def = super::definition(state, card)?;
+    if !crate::engine::printed_tap_payment(def) || !is_library_top(state, player, card) {
+        return None;
+    }
+    library_mana_source(state, player, def)
+}
+
+fn library_paid_mode_allowed(
     state: &GameState,
     player: PlayerId,
     card: ObjectId,
@@ -177,69 +193,100 @@ fn future_sight_paid_alt_allowed(
         return match expected_method {
             CastMethodV4::Omen => library_overload_source(state, player, card).is_some(),
             CastMethodV4::Bestow => library_bestow_source(state, player, card).is_some(),
+            CastMethodV4::Alternative => library_tap_source(state, player, card).is_some(),
             _ => false,
         };
     }
-    let Some(origin) = live.v4.spell_cast_origin else {
-        return false;
-    };
+    stack_paid_mode(state, player, card, expected_method).is_some()
+}
+
+fn stack_paid_mode(
+    state: &GameState,
+    player: PlayerId,
+    card: ObjectId,
+    expected_method: CastMethodV4,
+) -> Option<FutureSightOverloadV1> {
+    let live = state.objects.try_get(card)?;
+    let origin = live.v4.spell_cast_origin?;
     if live.zone != Zone::Stack
         || origin.origin_zone != Zone::Library
         || live.owner != player
         || (origin.finalized_method.is_none() && live.controller != player)
         || origin.origin_zone_change_count.checked_add(1) != Some(live.zone_change_count)
-        || !matches!(origin.route, SpellCastRouteV4::LibraryPermissionV1 {
-            holder, permission_zone_change_count
-        } if holder == player && permission_zone_change_count == origin.origin_zone_change_count)
     {
-        return false;
+        return None;
     }
-    recorded_cast(
+    recorded_paid_mode(state, player, card, origin, expected_method)
+}
+
+/// Only a tap payment can use Forge. Bestow and overload require Future Sight.
+fn recorded_paid_mode(
+    state: &GameState,
+    player: PlayerId,
+    card: ObjectId,
+    origin: SpellCastOriginV4,
+    expected_method: CastMethodV4,
+) -> Option<FutureSightOverloadV1> {
+    if !matches!(origin.route, SpellCastRouteV4::LibraryPermissionV1 {
+        holder, permission_zone_change_count
+    } if holder == player && permission_zone_change_count == origin.origin_zone_change_count)
+    {
+        return None;
+    }
+    let cast = recorded_cast(
         state,
         ObjectLinkV4 {
             object: card,
             zone_change_count: origin.origin_zone_change_count,
         },
     )
-    .filter(|cast| cast.holder == player)
-    .and_then(|cast| cast.future_sight_overload)
-    .is_some_and(|permit| {
-        let source = permit.source;
-        source.zone == Zone::Battlefield
-            && source.controller == player
-            && permit.announced_at <= state.engine.event_history.len()
-            && crate::card_def::card_id_by_name(crate::eternal_premodern_p2a_v1::FUTURE_SIGHT)
-                == Some(source.card_def)
-            && state.objects.try_get(source.source).is_some_and(|live| {
-                live.owner == source.owner
-                    && if origin.finalized_method.is_none() {
-                        AbilitySourceContractV4::capture(state, source.source) == source
-                            && state.players[player.index()]
-                                .battlefield
-                                .contains(&source.source)
-                            && crate::eternal_premodern_p2a_v1::active_named(
-                                state,
-                                source.source,
-                                crate::eternal_premodern_p2a_v1::FUTURE_SIGHT,
-                            )
-                    } else if live.zone_change_count == source.zone_change_count {
-                        live.zone == Zone::Battlefield && live.card_def == source.card_def
-                    } else {
-                        origin.finalized_method == Some(expected_method)
-                            && live.zone_change_count > source.zone_change_count
-                            && state
-                                .engine
-                                .event_history
-                                .iter()
-                                .skip(permit.announced_at)
-                                .any(|event| {
-                                    matches!(event, CommittedEvent::ZoneChange {
-                                    object, from: Zone::Battlefield, to, ..
-                                } if *object == source.source && *to != Zone::Battlefield)
-                                })
-                    }
-            })
-    })
+    .filter(|cast| cast.holder == player)?;
+    let permit = cast.future_sight_overload?;
+    let source = permit.source;
+    let name = CARD_DEFS.get(usize::from(source.card_def))?.name;
+    if expected_method == CastMethodV4::Alternative {
+        let def = super::definition(state, card)?;
+        let finalized = origin.finalized_method.is_some();
+        let grants_mana =
+            name == FUTURE_SIGHT || (name == MYSTIC_FORGE && forge_can_cast(state, def, finalized));
+        if !grants_mana || !crate::engine::printed_tap_payment(def) || (cast.pay_life && finalized)
+        {
+            return None;
+        }
+    } else if name != FUTURE_SIGHT {
+        return None;
+    }
+    let live = state.objects.try_get(source.source)?;
+    if source.zone != Zone::Battlefield
+        || source.controller != player
+        || source.owner != live.owner
+        || permit.announced_at > state.engine.event_history.len()
+    {
+        return None;
+    }
+    let valid = if origin.finalized_method.is_none() {
+        AbilitySourceContractV4::capture(state, source.source) == source
+            && state.players[player.index()]
+                .battlefield
+                .contains(&source.source)
+            && super::active_named(state, source.source, name)
+    } else if live.zone_change_count == source.zone_change_count {
+        live.zone == Zone::Battlefield && live.card_def == source.card_def
+    } else {
+        origin.finalized_method == Some(expected_method)
+            && live.zone_change_count > source.zone_change_count
+            && state
+                .engine
+                .event_history
+                .range_v2(permit.announced_at..)
+                .iter()
+                .any(|event| {
+                    matches!(event, CommittedEvent::ZoneChange {
+                    object, from: Zone::Battlefield, to, ..
+                } if *object == source.source && *to != Zone::Battlefield)
+                })
+    };
+    valid.then_some(permit)
 }
 
 /// Future Sight grants a normally paid cast. Overload replaces that mana
@@ -249,18 +296,46 @@ pub(crate) fn library_overload_allowed(
     player: PlayerId,
     card: ObjectId,
 ) -> bool {
-    future_sight_paid_alt_allowed(state, player, card, CastMethodV4::Omen)
+    library_paid_mode_allowed(state, player, card, CastMethodV4::Omen)
 }
 
 /// Future Sight grants a normally paid cast. Bestow replaces that mana
 /// cost even when the ordinary form can instead use Bolas's Citadel.
 pub(crate) fn library_bestow_allowed(state: &GameState, player: PlayerId, card: ObjectId) -> bool {
-    future_sight_paid_alt_allowed(state, player, card, CastMethodV4::Bestow)
+    library_paid_mode_allowed(state, player, card, CastMethodV4::Bestow)
 }
 
-/// Clears Bolas's Citadel's life-payment alternative cost once a library-top
-/// cast commits to Bestow through Future Sight's independent paid permission
-/// (CR 118.9a). Returns whether `pay_life` was cleared.
+/// Convoke and improvise pay the ordinary mana cost even though the
+/// catalog encodes them as the Alternative mode.
+pub(crate) fn library_tap_allowed(state: &GameState, player: PlayerId, card: ObjectId) -> bool {
+    library_paid_mode_allowed(state, player, card, CastMethodV4::Alternative)
+}
+
+/// A finalized spell and a historical contract use the grant captured for
+/// the original library incarnation. When the live spell has a publication,
+/// compare it here too, including on read-only restore and targeting paths.
+pub(crate) fn library_tap_payment_matches(
+    state: &GameState,
+    player: PlayerId,
+    card: ObjectId,
+    origin: SpellCastOriginV4,
+    publication: Option<usize>,
+) -> bool {
+    let Some(permit) = recorded_paid_mode(state, player, card, origin, CastMethodV4::Alternative)
+    else {
+        return false;
+    };
+    origin.finalized_method == Some(CastMethodV4::Alternative)
+        && publication.is_none_or(|at| {
+            permit.announced_at <= at
+                && matches!(state.engine.event_history.get(at),
+                    Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                        if receipt.future_sight_overload == Some(permit))
+        })
+}
+
+/// Clears Citadel's life cost when committing to an independent mana-paying
+/// permission. Returns whether `pay_life` was cleared.
 pub(crate) fn clear_library_citadel_cast(
     state: &mut GameState,
     spell: ObjectId,
@@ -294,7 +369,7 @@ pub(crate) fn clear_library_citadel_cast(
 
 /// Freeze the exact original paid permission before committing costs. Other
 /// library spells keep the original cast-identity receipt shape.
-pub(crate) fn prepare_library_overload_publication(
+pub(crate) fn prepare_paid_library_publication(
     state: &GameState,
     card: ObjectId,
     player: PlayerId,
@@ -307,39 +382,28 @@ pub(crate) fn prepare_library_overload_publication(
     if origin.origin_zone != Zone::Library {
         return Ok(None);
     }
-    let def = &CARD_DEFS[usize::from(live.card_def)];
+    let def = CARD_DEFS
+        .get(usize::from(live.card_def))
+        .ok_or("library spell printing is missing")?;
     let is_library_overload = method == CastMethodV4::Omen
         && crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name);
     let is_library_bestow =
         method == CastMethodV4::Bestow && crate::engine::supported_bestow(def).is_some();
-    if !is_library_overload && !is_library_bestow {
+    if !is_library_overload && !is_library_bestow && method != CastMethodV4::Alternative {
         return Ok(None);
     }
-    let allowed = if is_library_overload {
-        library_overload_allowed(state, player, card)
-    } else {
-        library_bestow_allowed(state, player, card)
-    };
-    if !allowed {
-        return Err("missing original paid Future Sight permission".into());
+    if method == CastMethodV4::Alternative && citadel_cast(state, card, player) {
+        return Err("a library tap payment cannot also pay Citadel life".into());
     }
-    recorded_cast(
-        state,
-        ObjectLinkV4 {
-            object: card,
-            zone_change_count: origin.origin_zone_change_count,
-        },
-    )
-    .and_then(|cast| cast.future_sight_overload)
-    .map(Some)
-    .ok_or_else(|| "missing Future Sight announcement binding".into())
+    stack_paid_mode(state, player, card, method)
+        .map(Some)
+        .ok_or_else(|| "missing original mana-paying library permission".into())
 }
 
 /// The serialized announcement may still be read by ordinary target checks
-/// before publication. At native entry points every completed overload or
-/// bestow cast from the library on the stack must also match its independently
-/// published paid cast.
-pub(crate) fn validate_published_library_overloads(state: &GameState) -> Result<(), String> {
+/// before publication. A completed overload, Bestow, or tap payment must
+/// also match the independently published permission.
+pub(crate) fn validate_published_library_payments(state: &GameState) -> Result<(), String> {
     if !cfg!(feature = "eternal-fixtures") {
         return Ok(());
     }
@@ -351,7 +415,10 @@ pub(crate) fn validate_published_library_overloads(state: &GameState) -> Result<
         let Some(cast_method) = item.v4.cast_method else {
             continue;
         };
-        if !matches!(cast_method, CastMethodV4::Omen | CastMethodV4::Bestow) {
+        if !matches!(
+            cast_method,
+            CastMethodV4::Omen | CastMethodV4::Bestow | CastMethodV4::Alternative
+        ) {
             continue;
         }
         let live = state
@@ -361,22 +428,15 @@ pub(crate) fn validate_published_library_overloads(state: &GameState) -> Result<
         let Some(origin) = live.v4.spell_cast_origin else {
             continue;
         };
-        let definition = CARD_DEFS
-            .get(usize::from(live.card_def))
-            .ok_or("library spell printing is missing")?;
-        let is_library_overload = cast_method == CastMethodV4::Omen
-            && crate::eternal_sideboard_s1d_v1::statics::is_overload(definition.name);
-        let is_library_bestow = cast_method == CastMethodV4::Bestow
-            && crate::engine::supported_bestow(definition).is_some();
-        if origin.origin_zone != Zone::Library || (!is_library_overload && !is_library_bestow) {
+        if origin.origin_zone != Zone::Library {
             continue;
         }
         let caster =
             crate::eternal_vintage_e7b_v1::spell_caster(state, item).unwrap_or(item.controller);
         let Some(permit) =
-            prepare_library_overload_publication(state, item.source, caster, cast_method)?
+            prepare_paid_library_publication(state, item.source, caster, cast_method)?
         else {
-            return Err("library paid alternative cast lost its paid permission".into());
+            continue;
         };
         let mut publications = history
             .scan_for_v1(&[EventKindV1::PublishedCastIdentityV1])

@@ -16,6 +16,27 @@ use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
+#[cfg(feature = "popular-202612-fixtures")]
+mod creature;
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) use creature::{
+    answer_creature_copy, creature_candidates, creature_grant, creature_observer_waiting,
+    named_creature_entry_matches, precommit_creature_menu, CreatureCopyRuleV1, CreatureEntryPlanV1,
+    CreatureGrantV1, CreatureOfferV1, CreatureRosterV1,
+};
+#[cfg(feature = "popular-202612-fixtures")]
+use creature::{creature_inherited_values, entry_rule_for_link};
+
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) fn has_creature_copy_rule(name: &str) -> bool {
+    crate::popular_w08_v1::copy_entry_rule(name).is_some()
+}
+
+#[cfg(not(feature = "popular-202612-fixtures"))]
+pub(crate) fn has_creature_copy_rule(_: &str) -> bool {
+    false
+}
+
 /// Only these native resolution paths own a noncast copy menu in this phase.
 /// Selection programs supply their authenticated hand answer. Ordinary resolving
 /// effects are intercepted at the zone proposal, including simultaneous batches.
@@ -1394,6 +1415,12 @@ pub(crate) fn public_menu(state: &GameState, viewer: PlayerId) -> Option<PublicM
             EntryAnswer::RevokerName(_) | EntryAnswer::NeedleName(_) => (PublicStepV1::Name, false),
             EntryAnswer::CreatureType(_) => (PublicStepV1::CreatureType, false),
             EntryAnswer::Discard(_) => (PublicStepV1::Discard, true),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EntryAnswer::CreatureCopy(_) => (PublicStepV1::Copy, true),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EntryAnswer::PeacekeeperGroup(_) | EntryAnswer::PeacekeeperName(_) => {
+                (PublicStepV1::Name, false)
+            }
         };
         return Some(PublicMenuV1 {
             player: choice.player,
@@ -1403,6 +1430,17 @@ pub(crate) fn public_menu(state: &GameState, viewer: PlayerId) -> Option<PublicM
                     .options
                     .iter()
                     .filter_map(|option| match option {
+                        #[cfg(feature = "popular-202612-fixtures")]
+                        EntryAnswer::PeacekeeperGroup(id) => CARD_DEFS
+                            .get(usize::from(*id))?
+                            .object_name
+                            .chars()
+                            .next()
+                            .map(|initial| initial.to_ascii_uppercase().to_string()),
+                        #[cfg(feature = "popular-202612-fixtures")]
+                        EntryAnswer::PeacekeeperName(id) => CARD_DEFS
+                            .get(usize::from(*id))
+                            .map(|def| def.object_name.to_owned()),
                         EntryAnswer::NeedleName(id) | EntryAnswer::RevokerName(id) => {
                             crate::card_def::CARD_DEFS
                                 .get(usize::from(*id))
@@ -1476,6 +1514,12 @@ pub enum EntryAnswer {
     RevokerName(u16),
     CreatureType(u16),
     Discard(Option<AbilitySourceContractV4>),
+    #[cfg(feature = "popular-202612-fixtures")]
+    CreatureCopy(Option<ObjectLinkV4>),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PeacekeeperGroup(u16),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PeacekeeperName(u16),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1605,6 +1649,12 @@ pub(crate) fn install_answer(state: &mut GameState, host: ObjectLinkV4, answer: 
                 Subtype::from_stable_id(id).expect("validated creature type"),
             )),
         EntryAnswer::Discard(_) => {}
+        #[cfg(feature = "popular-202612-fixtures")]
+        EntryAnswer::CreatureCopy(_)
+        | EntryAnswer::PeacekeeperGroup(_)
+        | EntryAnswer::PeacekeeperName(_) => {
+            // Consumed only by the creature entry owner, never by Metamorph.
+        }
     }
 }
 
@@ -3935,6 +3985,8 @@ impl ControlFactsV1 {
 /// The as-enters copy an entering incarnation made.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EntryCopyKindV1 {
+    #[cfg(feature = "popular-202612-fixtures")]
+    Creature(CreatureCopyRuleV1),
     PhantasmalImage,
     SuperiorSpiderMan,
 }
@@ -4067,8 +4119,8 @@ fn copy_layer_over_v1(state: &GameState, object: ObjectId) -> bool {
 /// battlefield, possibly of the copied definition, as an Illusion that is
 /// sacrificed when targeted; Superior Spider-Man copies a creature card in a
 /// graveyard of that definition on face 0 with exactly his modifications.
-/// Returns that kind; `authenticated_mods_for_link` adds Phantasmal Image's
-/// donor binding.
+/// A mana-bounded creature copy also keeps the grant from its entry rule.
+/// The caller authenticates inherited modifiers for battlefield donors.
 fn entry_application_direct_v1(
     state: &GameState,
     at: usize,
@@ -4082,6 +4134,15 @@ fn entry_application_direct_v1(
     {
         crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE => EntryCopyKindV1::PhantasmalImage,
         crate::eternal_cube_c8b_v1::SUPERIOR_SPIDER_MAN => EntryCopyKindV1::SuperiorSpiderMan,
+        #[cfg(feature = "popular-202612-fixtures")]
+        name => {
+            let rule = crate::popular_w08_v1::copy_entry_rule(name)?;
+            if entry_rule_for_link(state, host) != Some(rule) {
+                return None;
+            }
+            EntryCopyKindV1::Creature(rule)
+        }
+        #[cfg(not(feature = "popular-202612-fixtures"))]
         _ => return None,
     };
     let copied_def = crate::card_def::CARD_DEFS.get(usize::from(values.card_def))?;
@@ -4146,6 +4207,13 @@ fn entry_application_direct_v1(
         return None;
     }
     let origin = match kind {
+        #[cfg(feature = "popular-202612-fixtures")]
+        EntryCopyKindV1::Creature(rule) => {
+            zone_and_zcc_before(state, donor.object, at)
+                == Some((Zone::Battlefield, donor.zone_change_count))
+                && values.mods.creature_grant_v1 == rule.grant()
+                && link_could_have_card_def(state, donor, values.card_def)
+        }
         EntryCopyKindV1::PhantasmalImage => {
             zone_and_zcc_at(state, donor.object, at)
                 == Some((crate::state::Zone::Battlefield, donor.zone_change_count))
@@ -4546,7 +4614,7 @@ fn authenticated_mods_for_link(
         return Some(absorbing_mods(*added_artifact));
     }
 
-    // Phantasmal Image or Superior Spider-Man as-enters copy on `link` (token or nontoken).
+    // As-enters copy on `link` (token or nontoken).
     for (at, ev) in history.iter().enumerate().rev() {
         let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
             continue;
@@ -4562,29 +4630,37 @@ fn authenticated_mods_for_link(
         if *host != link {
             continue;
         }
-        // The checks that read the record and its own history
-        // (`entry_application_direct_v1`, which binds the kind of copy to
-        // the entering card itself, ruling of 22:12Z), then the donor's
-        // binding for Phantasmal Image.
-        match entry_application_direct_v1(state, at, *host, *donor, values)? {
-            EntryCopyKindV1::PhantasmalImage => {
-                if !donor_def_and_face_match(
-                    state,
-                    *donor,
-                    at,
-                    values.card_def,
-                    values.face_index,
-                    depth + 1,
-                ) {
-                    return None;
-                }
-                let mut expected = authenticated_mods_for_link(state, *donor, at, depth + 1)?;
-                expected.merge_subtypes(&[Subtype::Illusion]);
-                expected.illusion_sacrifice = true;
-                return (values.mods == expected).then_some(expected);
+        // Only battlefield copies inherit the donor's modifications.
+        let kind = entry_application_direct_v1(state, at, *host, *donor, values)?;
+        let donor_mods = || {
+            if !donor_def_and_face_match(
+                state,
+                *donor,
+                at,
+                values.card_def,
+                values.face_index,
+                depth + 1,
+            ) {
+                return None;
             }
-            EntryCopyKindV1::SuperiorSpiderMan => return Some(spider_man_mods()),
-        }
+            authenticated_mods_for_link(state, *donor, at, depth + 1)
+        };
+        let expected = match kind {
+            #[cfg(feature = "popular-202612-fixtures")]
+            EntryCopyKindV1::Creature(rule) => {
+                let mut mods = donor_mods()?;
+                rule.grant().apply(&mut mods);
+                mods
+            }
+            EntryCopyKindV1::PhantasmalImage => {
+                let mut mods = donor_mods()?;
+                mods.merge_subtypes(&[Subtype::Illusion]);
+                mods.illusion_sacrifice = true;
+                mods
+            }
+            EntryCopyKindV1::SuperiorSpiderMan => spider_man_mods(),
+        };
+        return (values.mods == expected).then_some(expected);
     }
 
     // Token copy created by Vaultborn Tyrant or Springheart Nantuko. Its
@@ -4923,6 +4999,10 @@ fn authenticated_mods_for_link(
         });
     }
 
+    #[cfg(feature = "popular-202612-fixtures")]
+    if entry_rule_for_link(state, link).is_some() {
+        return None;
+    }
     // Phantasmal Image / Superior Spider-Man that recorded a copy definition
     // must have an `EntryCopyApplied` receipt; only an uncopied instance has
     // empty mods.
@@ -4994,6 +5074,10 @@ fn copy_mods_structurally_valid(
     };
     if mods.illusion_sacrifice {
         expected_subtypes.push(Subtype::Illusion.stable_id());
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(subtype) = mods.creature_grant_v1.subtype() {
+        expected_subtypes.push(subtype.stable_id());
     }
     expected_subtypes.sort_unstable();
     expected_subtypes.dedup();
@@ -5587,6 +5671,10 @@ pub(crate) fn validate_completed_copy(
                 let donor_was_absorbing =
                     link_had_name(state, donor_link, crate::eternal_cube_c8c_v1::ABSORBING_MAN);
                 if donor_was_absorbing {
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    if mods.creature_grant_v1 != live_vals.mods.creature_grant_v1 {
+                        return false;
+                    }
                     if mods.override_name != live_vals.mods.override_name
                         || mods.base_pt != live_vals.mods.base_pt
                         || mods.added_subtypes != live_vals.mods.added_subtypes
@@ -5670,6 +5758,10 @@ pub(crate) fn inherited_values(
     source: AbilitySourceContractV4,
     before: usize,
 ) -> Option<&CopiableValuesV1> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(values) = creature_inherited_values(state, source, before) {
+        return Some(values);
+    }
     noncast_entry(state, source, before)?.values.as_ref()
 }
 
@@ -5712,7 +5804,10 @@ fn noncast_entry(
 /// saved record already restores the underlying subtype list. Recover the
 /// underlying ability flags from the entry instead of extending that record.
 pub(crate) fn set_covered_by_saheeli(state: &mut GameState, object: ObjectId, covered: bool) {
-    if !crate::eternal_vintage_v1::active_copy(state, object) {
+    if !(crate::eternal_vintage_v1::active_copy(state, object)
+        || cfg!(feature = "popular-202612-fixtures")
+            && crate::eternal_cube_c8b_v1::active_copy(state, object))
+    {
         return;
     }
     let source = AbilitySourceContractV4::capture(state, object);
@@ -5758,6 +5853,12 @@ pub(crate) fn installed_values_match(
         .map(|values| &values.mods)
         .filter(|mods| !mods.is_empty());
     let installed_answer = match copy.entry_answer {
+        #[cfg(feature = "popular-202612-fixtures")]
+        Some(
+            EntryAnswer::CreatureCopy(_)
+            | EntryAnswer::PeacekeeperGroup(_)
+            | EntryAnswer::PeacekeeperName(_),
+        ) => false,
         None | Some(EntryAnswer::Discard(Some(_))) => true,
         Some(EntryAnswer::Discard(None)) => false,
         Some(EntryAnswer::Color(color)) => live.v4.chosen_color == Some(color),

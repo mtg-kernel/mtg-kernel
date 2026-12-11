@@ -108,10 +108,20 @@ pub struct C8bCopyModsV1 {
     pub added_legendary: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub added_vigilance: bool,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::copy_entry_v1::CreatureGrantV1::is_empty"
+    )]
+    pub creature_grant_v1: crate::copy_entry_v1::CreatureGrantV1,
 }
 
 impl C8bCopyModsV1 {
     pub(crate) fn is_empty(&self) -> bool {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if !self.creature_grant_v1.is_empty() {
+            return false;
+        }
         !self.added_artifact
             && self.added_subtypes.is_empty()
             && self.override_name.is_none()
@@ -205,10 +215,17 @@ pub struct C8bStateV1 {
     pub death_lki: Vec<C8bDeathCopyLkiV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_token_mods: Option<C8bCopyModsV1>,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub creature_offers_v1: Vec<crate::copy_entry_v1::CreatureOfferV1>,
 }
 
 impl C8bStateV1 {
     pub(crate) fn is_empty(&self) -> bool {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if !self.creature_offers_v1.is_empty() {
+            return false;
+        }
         self.entry_answered.is_empty()
             && self.permanent_copies.is_empty()
             && self.copy_mods.is_empty()
@@ -230,6 +247,11 @@ impl std::hash::Hash for C8bStateV1 {
             self.saheeli_copies.hash(state);
             self.death_lki.hash(state);
             self.pending_token_mods.hash(state);
+            #[cfg(feature = "popular-202612-fixtures")]
+            if !self.creature_offers_v1.is_empty() {
+                b"creature-copy-offers/v1".hash(state);
+                self.creature_offers_v1.hash(state);
+            }
         }
     }
 }
@@ -586,6 +608,15 @@ pub(crate) fn apply_copied_characteristics(
         is_creature_face
             || !Subtype::from_stable_id(id).is_some_and(Subtype::is_native_creature_type)
     }));
+    #[cfg(feature = "popular-202612-fixtures")]
+    if !mods.creature_grant_v1.is_empty() {
+        if face_index == 0 && def.changeling {
+            subtypes.extend(Subtype::CREATURE_TYPES.iter().map(|ty| ty.stable_id()));
+        }
+        if state.objects.get(host).v4.copied_nightmare_v1 {
+            subtypes.push(Subtype::Nightmare.stable_id());
+        }
+    }
     subtypes.sort_unstable();
     subtypes.dedup();
     let name = mods
@@ -609,14 +640,21 @@ pub(crate) fn apply_copied_characteristics(
 
 /// Applies the copied permanent's own "enters tapped", "enters with counters",
 /// planeswalker starting loyalty, and Saga initial lore counter.
-fn apply_copied_entry_effects(
+pub(crate) fn apply_copied_entry_effects(
     state: &mut GameState,
     host: ObjectId,
     copied_def: u16,
     face_index: u8,
 ) {
     let def = &CARD_DEFS[usize::from(copied_def)];
-    if def.enters_battlefield_tapped {
+    let enters_tapped = def.enters_battlefield_tapped;
+    #[cfg(feature = "popular-202612-fixtures")]
+    let enters_tapped = if crate::copy_entry_v1::creature_grant(state, host).is_empty() {
+        enters_tapped
+    } else {
+        event::copied_creature_enters_tapped_v1(state, host)
+    };
+    if enters_tapped {
         state.objects.get_mut(host).tapped = true;
     }
     if let Some(entry) = def.enters_with_plus_one_counters {
@@ -650,6 +688,8 @@ fn apply_copied_entry_effects(
 enum EntryCopyKind {
     PhantasmalImage,
     SuperiorSpiderMan,
+    #[cfg(feature = "popular-202612-fixtures")]
+    FrozenCreature,
 }
 
 fn phantasmal_image_candidates(state: &GameState, entering: ObjectId) -> Vec<ObjectId> {
@@ -717,6 +757,10 @@ fn copy_entry_needing_choice(
         if answered.is_some_and(|done| done.contains(&link)) {
             continue;
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let Some(candidates) = crate::copy_entry_v1::creature_candidates(state, link) {
+            return Some((object, EntryCopyKind::FrozenCreature, candidates));
+        }
         let kind = match CARD_DEFS.get(usize::from(live.card_def)).map(|d| d.name) {
             Some(PHANTASMAL_IMAGE) => EntryCopyKind::PhantasmalImage,
             Some(SUPERIOR_SPIDER_MAN) => EntryCopyKind::SuperiorSpiderMan,
@@ -732,6 +776,8 @@ fn copy_entry_needing_choice(
         let candidates = match kind {
             EntryCopyKind::PhantasmalImage => phantasmal_image_candidates(state, object),
             EntryCopyKind::SuperiorSpiderMan => superior_spider_man_candidates(state),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EntryCopyKind::FrozenCreature => unreachable!("roster already frozen"),
         };
         if !candidates.is_empty() {
             return Some((object, kind, candidates));
@@ -754,6 +800,11 @@ pub(crate) fn defer_triggers(state: &GameState) -> bool {
 /// interposed-authority evidence (design v8 B25). Reads only.
 pub(crate) fn entry_copy_choice_v1(state: &GameState) -> Option<(bool, Vec<ObjectId>)> {
     let (_, kind, candidates) = copy_entry_needing_choice(state)?;
+    // This legacy boolean encodes exactly two FlatV9 issuers.
+    #[cfg(feature = "popular-202612-fixtures")]
+    if matches!(kind, EntryCopyKind::FrozenCreature) {
+        return None;
+    }
     Some((matches!(kind, EntryCopyKind::PhantasmalImage), candidates))
 }
 
@@ -792,6 +843,11 @@ pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<
     };
     let host_link = live_link(state, entering);
     c8b_state(state).entry_answered.push(host_link);
+    #[cfg(feature = "popular-202612-fixtures")]
+    if matches!(kind, EntryCopyKind::FrozenCreature) {
+        crate::copy_entry_v1::answer_creature_copy(state, host_link, chosen)?;
+        return Ok(true);
+    }
     let Some(chosen) = chosen else {
         return Ok(true);
     };
@@ -813,6 +869,8 @@ pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<
     };
 
     match kind {
+        #[cfg(feature = "popular-202612-fixtures")]
+        EntryCopyKind::FrozenCreature => unreachable!("frozen offer already consumed"),
         EntryCopyKind::PhantasmalImage => {
             let chosen_link = live_link(state, chosen);
             let Some(values) = capture_battlefield_copiable_values(state, chosen) else {
@@ -991,7 +1049,7 @@ pub(crate) fn has_saheeli_copy(state: &GameState, object: ObjectId) -> bool {
     )
 }
 
-fn active_copy_mods(state: &GameState, object: ObjectId) -> Option<C8bCopyModsV1> {
+pub(crate) fn active_copy_mods(state: &GameState, object: ObjectId) -> Option<C8bCopyModsV1> {
     let live = state.objects.try_get(object)?;
     if live.zone != Zone::Battlefield {
         return None;
@@ -1181,6 +1239,8 @@ pub(crate) fn end_permanent_copy_before_departure(state: &mut GameState, object:
     let c8b = c8b_state(state);
     c8b.copy_mods.retain(|(host, _)| *host != link);
     c8b.entry_answered.retain(|answered| *answered != link);
+    #[cfg(feature = "popular-202612-fixtures")]
+    c8b.creature_offers_v1.retain(|row| row.host != link);
 }
 
 fn death_lki_referenced(state: &GameState, link: ObjectLinkV4) -> bool {
@@ -1405,7 +1465,7 @@ pub(crate) fn unattach_illegal_bestow(state: &mut GameState) -> bool {
 /// Creates a token copy of `(card_def, face_index, mods, ...)` under
 /// `controller`, applying `mods` during token creation before entry observers
 /// run. Returns whether at least one token was created.
-fn create_token_copy(
+pub(crate) fn create_token_copy(
     state: &mut GameState,
     source: ObjectId,
     controller: PlayerId,

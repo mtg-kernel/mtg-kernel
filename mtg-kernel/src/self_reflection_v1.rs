@@ -229,12 +229,20 @@ pub(crate) fn execute(state: &mut GameState, ctx: &ExecCtx) {
                         return;
                     }
                 };
-            if copied_abilities != 0 || copied_nightmare {
+            #[cfg(feature = "popular-202612-fixtures")]
+            let creature_grant_v1 = crate::copy_entry_v1::creature_grant(state, *object);
+            #[cfg(feature = "popular-202612-fixtures")]
+            let has_grant = !creature_grant_v1.is_empty();
+            #[cfg(not(feature = "popular-202612-fixtures"))]
+            let has_grant = false;
+            if copied_abilities != 0 || copied_nightmare || has_grant {
                 if let crate::event::ProposedEvent::CreateToken(token) = &mut proposal {
                     token.initialization_v48 = Some(crate::doubling_season_v48::TokenEntryV48 {
                         copied: true,
                         copied_end_step_sacrifices_v1: copied_abilities,
                         copied_nightmare_v1: copied_nightmare,
+                        #[cfg(feature = "popular-202612-fixtures")]
+                        creature_grant_v1,
                         ..Default::default()
                     });
                 }

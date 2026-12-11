@@ -596,6 +596,8 @@ fn materialize_validated_copy_snapshot(
         effect::thousand_year_storm_v1::targets::publish_copy(state, owner, spell, &copy)?;
     }
     validate_spell_source_contract_fields(state, &copy)?;
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w04_v1::inherit_casualty_copy(state, spell.source, source);
     state.stack.push(copy);
     log_final_targeting_events(state, id)?;
     if let Err(crossed) = crate::extra_turn_v1::record_publication(state, id) {

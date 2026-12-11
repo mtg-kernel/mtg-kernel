@@ -312,6 +312,19 @@ fn eternal_registry_follows_the_pauper_and_standard_ids() {
     let standard = registry_names("data/standard/magezero_v1/cards_v1.json");
     let eternal = registry_names("data/eternal_v1/cards_v1.json");
     assert_eq!(standard.len(), STANDARD_DEFINITIONS);
+    #[cfg(feature = "popular-202612-fixtures")]
+    let eternal = {
+        let mut names = eternal;
+        let index = read_json("data/popular_202612_v1/index.json");
+        names.extend(
+            index["order"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_owned()),
+        );
+        names
+    };
     let expected: Vec<&String> = pauper.iter().chain(&standard).chain(&eternal).collect();
     assert_eq!(CARD_DEFS.len(), expected.len());
     for (id, name) in expected.into_iter().enumerate() {

@@ -127,8 +127,8 @@ pub struct LibraryCastV1 {
     /// Bolas's Citadel: life equal to its mana value rather than its mana
     /// cost.
     pub pay_life: bool,
-    /// A separately available paid route for the two printed overload
-    /// forms. Citadel's ordinary route may coexist with it.
+    /// The independent mana-paying permission for overload, Bestow, or a
+    /// printed tap payment. Keep the original field name for saved games.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) future_sight_overload: Option<FutureSightOverloadV1>,
 }

@@ -876,6 +876,10 @@ pub(crate) fn execute(op: &P2aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let seat = &mut state.players[player.index()];
             seat.mana_pool = [0; 6];
             seat.restricted_mana_pool.0.clear();
+            // An explicit drain also removes mana that would otherwise
+            // survive a normal step change within this combat.
+            #[cfg(feature = "popular-202612-fixtures")]
+            crate::popular_w03_v1::after_payment(state, player);
         }
         P2aOpV1::UpheavalV1 => {
             let permanents = battlefield(state)

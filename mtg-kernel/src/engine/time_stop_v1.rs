@@ -656,6 +656,13 @@ fn dispose_stack(state: &mut GameState, item: &StackItem) -> Result<(), String> 
         }
         validated_stack_item_target_spec(row, state)?;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::is_ultima(state.objects.get(item.source).card_def) {
+        crate::popular_w04_v1::ultima_destroy(state);
+        if crossed(state) {
+            return Ok(());
+        }
+    }
     // Physical spell cards enter exile together. Ability rows are exiled as
     // stack objects, not as their unrelated battlefield/source cards. Copies
     // also enter exile before the immediate SBA check makes them cease.
@@ -673,6 +680,8 @@ fn dispose_stack(state: &mut GameState, item: &StackItem) -> Result<(), String> 
     }
     state.stack.clear();
     for row in &rows {
+        #[cfg(feature = "eternal-fixtures")]
+        retire_storm_targets_v1(state, row);
         crate::text_color_change_v1::remove_capture(state, row.v4.stack_item_id);
     }
     // A real end-turn resolution replaces any ordinary cleanup priority window.
@@ -919,9 +928,15 @@ fn empty_mana(state: &mut GameState) {
         player.mana_pool = [0; 6];
         player.restricted_mana_pool.0.clear();
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w03_v1::after_pool_clear(state, Step::Cleanup);
 }
 
 pub(crate) fn definition(id: u16) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::is_ultima(id) {
+        return true;
+    }
     cfg!(all(
         feature = "limited-fdn-fixtures",
         not(feature = "standard-magezero-fixtures")

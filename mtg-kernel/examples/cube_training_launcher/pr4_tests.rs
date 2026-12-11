@@ -623,7 +623,7 @@ fn m5_dose_builders_are_the_marks_checkpoint_and_the_lineages_own_checkpoint_0()
 // ---------------------------------------------------------------------------
 
 /// The parity case `name`'s manifest text, with `edits` applied.
-fn parity_manifest(name: &str, edits: &[(&str, &str)]) -> String {
+pub(super) fn parity_manifest(name: &str, edits: &[(&str, &str)]) -> String {
     #[derive(serde::Deserialize)]
     struct Case {
         name: String,
@@ -653,7 +653,7 @@ fn parity_manifest(name: &str, edits: &[(&str, &str)]) -> String {
 /// Round A3 item 4: `text` with its panel digest replaced by the digest of
 /// fresh prep-panel evidence for dose-m5/v1 under `root`, so a read of it
 /// stands on an accepted panel pin.
-fn with_panel_evidence(root: &Path, text: &str) -> String {
+pub(super) fn with_panel_evidence(root: &Path, text: &str) -> String {
     let manifest: Value = serde_json::from_str(text).unwrap();
     let old = manifest["panel_sha256"].as_str().unwrap();
     assert_eq!(text.matches(old).count(), 1);
@@ -662,7 +662,7 @@ fn with_panel_evidence(root: &Path, text: &str) -> String {
 
 /// An `m5-read` of `dose-m5/v1/<set>` on the certified fixture, with the set's
 /// manifest written, its read declaration pinned and Gate 4's panel pin.
-fn read_fixture(root: &Path, set: &str, manifest_text: &str) -> (Args, Value) {
+pub(super) fn read_fixture(root: &Path, set: &str, manifest_text: &str) -> (Args, Value) {
     let (_, mut spec) = m5_certified_fixture(root);
     let set_dir = root.join("dose-m5/v1").join(set);
     fs::create_dir_all(&set_dir).unwrap();
@@ -690,7 +690,12 @@ fn read_fixture(root: &Path, set: &str, manifest_text: &str) -> (Args, Value) {
 
 /// A set's m5_read_set binding on `spec`: its manifest fields, Full mode on the
 /// census, and `pilot` and `config` as the pilot's identity.
-fn read_set_binding(spec: &Value, manifest: &Value, pilot: Value, config: &Value) -> Value {
+pub(super) fn read_set_binding(
+    spec: &Value,
+    manifest: &Value,
+    pilot: Value,
+    config: &Value,
+) -> Value {
     json!({"namespace":manifest["namespace"],"run":manifest["run"],"set":manifest["set"],
         "plan_set_sha256":manifest["plan_set_sha256"],"units":manifest["units"],
         "reserved":manifest["reserved"],"replaces":manifest["replaces"],

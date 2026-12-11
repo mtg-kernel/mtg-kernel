@@ -84,6 +84,7 @@ mod counter_distribution_v1;
 mod spell_costs_v1;
 #[path = "standard_cast_convoke.rs"]
 mod standard_cast_convoke;
+pub(crate) use standard_cast_convoke::printed_tap_payment;
 #[path = "standard_spell_copy.rs"]
 mod standard_spell_copy;
 #[cfg(all(
@@ -769,6 +770,20 @@ pub struct PlayPermission {
     pub expiry: PlayPermissionExpiry,
 }
 
+impl PlayPermission {
+    pub(crate) fn survives_cleanup(&self, active: PlayerId) -> bool {
+        match self.expiry {
+            PlayPermissionExpiry::EndOfTurn => false,
+            PlayPermissionExpiry::UntilHoldersNextTurn {
+                holder_turn_started,
+            } => !(self.holder == active && holder_turn_started),
+            PlayPermissionExpiry::LaterTurn { .. }
+            | PlayPermissionExpiry::UntilHoldersNextEndStep
+            | PlayPermissionExpiry::AsLongAsExiled => true,
+        }
+    }
+}
+
 /// Transparent optional flag; an absent grant retains historical state hashes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -1368,7 +1383,7 @@ impl std::hash::Hash for PendingActivation {
     }
 }
 
-/// A staged land drop waiting for an as-this-enters color choice.
+/// A staged land drop waiting for a color or modal land face choice.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PendingLandPlay {
     pub source: ObjectId,
@@ -1376,6 +1391,19 @@ pub struct PendingLandPlay {
     pub controller: PlayerId,
     pub origin_zone: Zone,
     pub excluded_color: ManaColor,
+}
+
+impl PendingLandPlay {
+    pub(crate) fn legal_colors(&self) -> Vec<ManaColor> {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if self.excluded_color == ManaColor::C {
+            return crate::popular_w05_v1::PATHWAY_COLORS.to_vec();
+        }
+        ManaColor::ALL
+            .into_iter()
+            .filter(|&color| color != self.excluded_color && color != ManaColor::C)
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2146,7 +2174,7 @@ pub(crate) fn decision_offers_v1(state: &GameState, decision: &Decision, action:
             usize::from(*index) < colors.len()
         }
         (Decision::ChooseEntryCreatureTypeV1 { types, .. }, Action::ChooseEffectOption(index)) => {
-            crate::creature_types_v60::CreatureTypeV60::from_choice_index(*index)
+            crate::creature_types_v60::CreatureTypeV60::engine_choice(*index)
                 .is_some_and(|chosen| types.contains(&chosen))
         }
         (
@@ -2248,6 +2276,15 @@ fn mana_action_offered_v1(state: &GameState, player: PlayerId, action: &Action) 
         return false;
     }
     let mut choices = available_mana_ability_choices(player, source, state);
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w07_v1::tablet_choice(state, source, &choices)
+        && matches!(
+            action,
+            Action::ActivateManaAbility(_) | Action::ActivateManaAbilityChoice(_, ManaColor::R)
+        )
+    {
+        return true;
+    }
     let single_choice = choices.len() == 1;
     if let Some(candidates) = two_object_mana_cost_candidates(state, player, source) {
         if let Action::ActivateManaAbilityWithTwoCostTargetsV1(_, choice, [first, second]) = action
@@ -5018,7 +5055,7 @@ fn validate_physical_spell_cast_origin(
             if binding.x_value != item.v4.x_value {
                 return Err("spell X disagrees with its finalized source binding".to_string());
             }
-            if has_chosen_creature_additional_cost(def) {
+            if has_choose_or_reveal_cost(def, Some(item.mode_chosen)) {
                 let Some(chosen) = binding.chosen_creature_cost else {
                     return Err(
                         "chosen-creature cost lost its finalized source binding".to_string()
@@ -5084,7 +5121,7 @@ fn validate_physical_spell_cast_origin(
         (false, None)
             if item.v4.x_value != 0
                 || cast_method == CastMethodV4::Bestow
-                || has_chosen_creature_additional_cost(def) =>
+                || has_choose_or_reveal_cost(def, Some(item.mode_chosen)) =>
         {
             return Err("dynamic spell lost its finalized source binding".to_string())
         }
@@ -5282,7 +5319,17 @@ fn validate_physical_spell_cast_origin(
                 && source.owner == caster
                 && holder == caster
                 && permission_zone_change_count == origin.origin_zone_change_count
-                && (cast_method == CastMethodV4::Normal
+                && ((cast_method == CastMethodV4::Normal && source.v4.convoked_creatures_v1 == 0)
+                    || (!is_pending_placeholder
+                        && cast_method == CastMethodV4::Alternative
+                        && source.v4.convoked_creatures_v1 > 0
+                        && crate::eternal_e5a_v1::permissions::library_tap_payment_matches(
+                            state,
+                            caster,
+                            item.source,
+                            origin,
+                            publication.map(|(at, _)| at),
+                        ))
                     || (!is_pending_placeholder
                         && cast_method == CastMethodV4::Bestow
                         && supported_bestow(def).is_some()
@@ -6192,9 +6239,9 @@ pub(crate) fn has_storm(definition: &card_def::CardDef) -> bool {
             && crate::eternal_cards_v1::e3::has_storm(definition.name))
 }
 
-/// Authenticates Weather the Storm's historical producing cast contract.
-/// The source may still be the unique live spell or may have changed zones
-/// after its independent Storm trigger was put on the stack.
+/// Checks the historical Storm cast contract. The spell may have changed
+/// controller or left the stack. `storm_copy_count_from_binding` authenticates
+/// the live controller separately from the caster.
 fn storm_source_contract_is_structurally_valid(
     state: &GameState,
     contract: StackSourceContractV4,
@@ -6260,6 +6307,15 @@ fn storm_source_contract_is_structurally_valid(
                 && holder == contract.controller
                 && permission_zone_change_count == origin.origin_zone_change_count
                 && (contract.cast_method == CastMethodV4::Normal
+                    || (contract.cast_method == CastMethodV4::Alternative
+                        && contract.owner == holder
+                        && crate::eternal_e5a_v1::permissions::library_tap_payment_matches(
+                            state,
+                            holder,
+                            contract.source,
+                            origin,
+                            None,
+                        ))
                     || (contract.cast_method == CastMethodV4::Bestow
                         && supported_bestow(definition).is_some()
                         && !crate::eternal_e5a_v1::permissions::citadel_cast(
@@ -6381,7 +6437,7 @@ fn storm_source_contract_is_structurally_valid(
         && source.zone_change_count >= contract.zone_change_count
         && (source.zone_change_count != contract.zone_change_count
             || (source.zone == Zone::Stack
-                && source.controller == contract.controller
+                && source.controller.index() < state.players.len()
                 && source.spell_copy_origin == contract.spell_copy_origin
                 && source.v4.spell_cast_origin == contract.spell_cast_origin))
 }
@@ -6747,8 +6803,8 @@ fn storm_live_copies_v1(
 /// printing, owner and controller from the cast; the row, its source
 /// contract and its object are the cast controller's; its target spec
 /// has its spec's shape (`storm_copy_targets_shaped_v1`); and, still
-/// `waiting` for new targets in a targeted batch, it keeps the targets its
-/// cast recorded (`e3.storm_casts`).
+/// `waiting` for new targets in a targeted batch, it keeps the original
+/// spell's targets at the time the batch was made.
 fn storm_copy_provenance_v1(
     state: &GameState,
     binding: StormCopyBindingV1,
@@ -7733,15 +7789,67 @@ fn unguarded_invalid_storm_cast_receipt_v1(state: &GameState) -> Option<(ObjectI
     None
 }
 
+/// A Storm record supplies targets only until the last trigger for the cast
+/// leaves. A later redirect must not keep a returned target in a hidden hand
+/// reachable through the public copy machinery.
+#[cfg(feature = "eternal-fixtures")]
+fn retire_storm_targets_v1(state: &mut GameState, item: &StackItem) {
+    // Resolution can pop a physical spell before committing its zone change.
+    // A pre-#1172 save may still have this spell's completed trigger record.
+    if item.kind == StackItemKind::Spell
+        && !item.is_copy
+        && !item.targets.is_empty()
+        && !crate::eternal_cards_v1::e3::storm_cast_records_v1(state).is_empty()
+        && item.v4.source_contract.is_some_and(|source| {
+            crate::eternal_cards_v1::e3::targeted_storm_printing(source.card_def)
+        })
+    {
+        retire_unused_storm_cast_v1(state, item.v4.stack_item_id);
+        return;
+    }
+    let Some(EffectOp::CreateStormCopies { binding }) = &item.inline_effect else {
+        return;
+    };
+    if !crate::eternal_cards_v1::e3::targeted_storm(binding) {
+        return;
+    }
+    retire_unused_storm_cast_v1(state, binding.producing_stack_item);
+}
+
+/// Old saves retained cast-time targets even after the last trigger left.
+/// When a redirect or departure upgrades such a row, keep it only if a
+/// trigger still needs it. A retarget prompt keeps its trigger on the stack.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn retire_unused_storm_cast_v1(state: &mut GameState, cast: StackItemId) {
+    let needs_targets = |effect: &EffectOp| {
+        matches!(effect, EffectOp::CreateStormCopies { binding }
+            if binding.producing_stack_item == cast)
+    };
+    if state
+        .stack
+        .iter()
+        .any(|row| row.inline_effect.as_ref().is_some_and(needs_targets))
+        || queued_triggers_v1(state).any(|trigger| needs_targets(&trigger.effect))
+    {
+        return;
+    }
+    if let Some(e3) = state
+        .eternal_v1
+        .as_mut()
+        .and_then(|eternal| eternal.e3.as_deref_mut())
+    {
+        e3.storm_casts.retain(|record| record.item != cast);
+    }
+}
+
 /// The recorded targets of each targeted Storm cast whose trigger still
 /// waits or resolves (rounds 8 and 11, audit finding 7): `e3.storm_casts` names each cast once;
 /// a waiting trigger of a targeted printing has its cast's record; the
 /// record's target spec is the printing's, and the producer's while the
 /// producer is on the stack; it holds as many targets as the spec takes, as
 /// a live producer does (round 9), each with a contract of its target's
-/// shape, players in range. A live producer's
-/// targets are not compared: Misdirection can change them after the cast,
-/// and the copies keep the cast's (#1172).
+/// shape, players in range. A redirect changes what the trigger copies.
+/// Check the original's live row or its last-known contracts at departure.
 fn invalid_storm_cast_targets_v1(state: &GameState) -> Option<(ObjectId, &'static str)> {
     let records = crate::eternal_cards_v1::e3::storm_cast_records_v1(state);
     let mut items = std::collections::BTreeSet::new();
@@ -7782,7 +7890,21 @@ fn invalid_storm_cast_targets_v1(state: &GameState) -> Option<(ObjectId, &'stati
             .iter()
             .find(|record| record.item == binding.producing_stack_item)
             .is_some_and(|record| {
+                use crate::eternal_cards_v1::e3::StormOriginalV1;
+                let original_matches = match (&record.original_v1, producer) {
+                    (Some(StormOriginalV1::Live), Some(row)) => {
+                        record.targets == row.targets && record.contracts == row.v4.target_contracts
+                    }
+                    (Some(StormOriginalV1::Departed { item, contracts }), None) => {
+                        *item == binding.producing_stack_item && contracts == &record.contracts
+                    }
+                    // Old saves recorded the cast-time targets only. A live
+                    // original can still supply its targets at resolution.
+                    (None, _) => true,
+                    _ => false,
+                };
                 record.target_spec == spec
+                    && original_matches
                     && storm_targets_shaped_v1(state, spec, &record.targets, &record.contracts)
                     && producer.is_none_or(|producer| {
                         storm_copy_targets_shaped_v1(state, producer, binding)
@@ -7959,10 +8081,17 @@ fn storm_copy_count_from_binding(
         .iter()
         .filter(|item| item.v4.stack_item_id == binding.producing_stack_item);
     if let Some(producer) = memberships.next() {
+        // Commandeer changes only the live contract's controller. The receipt
+        // above binds the trigger to the caster. The physical spell check
+        // below requires a matching caster record when control changed.
+        let live_contract = StackSourceContractV4 {
+            controller: producer.controller,
+            ..contract
+        };
         if memberships.next().is_some()
             || producer.kind != StackItemKind::Spell
-            || producer.source != binding.source_contract.source
-            || producer.v4.source_contract != Some(binding.source_contract)
+            || producer.source != contract.source
+            || producer.v4.source_contract != Some(live_contract)
         {
             return Err("Storm binding lost its unique producing spell".to_string());
         }
@@ -9777,6 +9906,18 @@ fn legal_targets_for_controller_from_source_unframed(
 ) -> Vec<Target> {
     #[allow(unused_mut)]
     let mut legal = legal_targets_unrestricted_v1(spec, targets_chosen, controller, source, state);
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(source) = source {
+        crate::popular_w02_v1::filter_targets(state, source.card_def, spec, &mut legal);
+        if spec == TargetSpec::UpToOneCardInGraveyards {
+            crate::popular_w09_v1::filter_graveyard_targets(
+                state,
+                source.card_def,
+                controller,
+                &mut legal,
+            );
+        }
+    }
     // The Flagbearer obligation (Standard Bearer, Coalition Honor Guard)
     // binds the whole announcement of a cast or activation, so it applies to
     // the final roster in `cast_target_choices` and
@@ -11511,6 +11652,10 @@ fn activation_target_prefix_can_complete(
     targets_chosen: &[Target],
     state: &GameState,
 ) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if !crate::popular_w07_v1::activation_allowed(state, source, ability) {
+        return false;
+    }
     let max = usize::from(target_count(ability.target_spec));
     if targets_chosen.len() > max {
         return false;
@@ -11691,6 +11836,10 @@ fn viable_printed_spell_modes(
         ) {
             modes.push(3 + index as u8);
         }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::has_fuse(def) {
+        modes.retain(|&mode| crate::popular_w04_v1::split_allowed(state, spell, mode));
     }
     // Flame of Anor: two modes only for a caster who controls a Wizard.
     #[cfg(feature = "eternal-fixtures")]
@@ -12239,6 +12388,8 @@ fn activation_total_mana_cost_with_x(
     };
     total.generic = total.generic.saturating_add(tax);
     let total = unfloored_activation_mana_cost(&total, components, player, source, state);
+    #[cfg(feature = "popular-202612-fixtures")]
+    let total = crate::popular_w08_v1::power_up_cost(state, source, components, total);
     // Forensic Gadgeteer (eternal wave C4a): abilities of artifacts cost {1}
     // less, never below one mana.
     let total = crate::eternal_cube_c4a_v1::reduce_artifact_activation(state, source, total);
@@ -14274,8 +14425,7 @@ fn collect_evidence_candidates_excluding(
     Ok(candidates)
 }
 
-/// The permanents a sacrifice-shaped optional additional cost (Bargain,
-/// Casualty) may sacrifice.
+/// Controlled permanents eligible for a single-object optional cost.
 fn bargain_candidates(
     kind: OptionalAdditionalCostDef,
     player: PlayerId,
@@ -14299,10 +14449,17 @@ fn bargain_candidates(
         let def = card_def::CARD_DEFS
             .get(object.card_def as usize)
             .ok_or("Bargain permanent definition is missing")?;
-        if object.v4.is_token != def.is_token {
+        let is_token = def.is_token;
+        #[cfg(feature = "popular-202612-fixtures")]
+        let is_token = is_token || crate::popular_w04_v1::copy_loyalty(state, object_id).is_some();
+        if object.v4.is_token != is_token {
             return Err("Bargain token identity is inconsistent".to_string());
         }
         let eligible = match kind {
+            #[cfg(feature = "popular-202612-fixtures")]
+            OptionalAdditionalCostDef::BlightOneV1 => {
+                crate::popular_w02_v1::blight_total(state, object_id).is_some()
+            }
             OptionalAdditionalCostDef::Casualty(minimum_power) => {
                 object_has_type(state, object_id, CardType::Creature)
                     && effective_power(state, object_id) >= i32::from(minimum_power)
@@ -14375,9 +14532,7 @@ fn optional_additional_cost_is_payable(
             let candidates = collect_evidence_candidates(player, state)?;
             Ok(collect_evidence_mana_value(state, &candidates)? >= u32::from(minimum_mana_value))
         }
-        OptionalAdditionalCostDef::Bargain | OptionalAdditionalCostDef::Casualty(_) => {
-            Ok(!bargain_candidates(kind, player, state)?.is_empty())
-        }
+        _ => Ok(!bargain_candidates(kind, player, state)?.is_empty()),
     }
 }
 
@@ -14471,10 +14626,9 @@ fn optional_additional_cost_selection_is_complete(
         pending.optional_additional_cost_paid,
     ) {
         (None, Some(false)) | (Some(_), Some(false)) => Ok(true),
-        (
-            Some(OptionalAdditionalCostDef::Bargain | OptionalAdditionalCostDef::Casualty(_)),
-            Some(true),
-        ) => {
+        (Some(kind), Some(true))
+            if !matches!(kind, OptionalAdditionalCostDef::CollectEvidence { .. }) =>
+        {
             if let Some(costs) = compound_cast_cost_v1::Costs::pending(state, pending, def)
                 .filter(|costs| costs.pays_optional())
             {
@@ -14494,6 +14648,18 @@ fn spell_optional_paid_refs<'a>(
     kind: OptionalAdditionalCostDef,
 ) -> Result<&'a [PaidCostRefV4], String> {
     let refs = &item.v4.paid_cost_refs;
+    #[cfg(feature = "popular-202612-fixtures")]
+    if kind == OptionalAdditionalCostDef::BlightOneV1 {
+        // A graveyard permission can also require exiling cards. The
+        // optional payment is recorded after the casting route's costs.
+        let (blight, route) = refs.split_last().ok_or("missing blight payment")?;
+        if route.iter().any(|r| r.zone == Zone::Battlefield) {
+            return Err("duplicate blight payment".into());
+        }
+        let paid = std::slice::from_ref(blight);
+        validate_optional_additional_paid_refs(kind, item.controller, paid)?;
+        return Ok(paid);
+    }
     if let Some(costs) = item.v4.cast_method.and_then(|method| {
         compound_cast_cost_v1::Costs::optional_escape(
             def,
@@ -14568,6 +14734,21 @@ fn validate_optional_additional_paid_refs(
             }
             if total < u32::from(minimum_mana_value) {
                 return Err("Collect Evidence paid provenance is below its minimum".to_string());
+            }
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        OptionalAdditionalCostDef::BlightOneV1 => {
+            let [paid] = refs else {
+                return Err("blight requires one payment".into());
+            };
+            if paid.zone != Zone::Battlefield
+                || paid.controller != controller
+                || paid.visible_to_mask != 0b11
+                || !card_def::CARD_DEFS
+                    .get(usize::from(paid.card_def))
+                    .is_some_and(has_permanent_card_type)
+            {
+                return Err("invalid blight payment".into());
             }
         }
         OptionalAdditionalCostDef::Bargain => {
@@ -14857,6 +15038,12 @@ pub(crate) fn permanent_matches_filter(
             object_has_type(state, id, CardType::Creature)
                 && object_color_mask(state, id) & (1 << ManaColor::G.pool_index()) != 0
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        PermanentFilter::NontokenBlackCreatureV1 => {
+            crate::popular_w02_v1::flare_cost_candidate(state, id)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        PermanentFilter::AnyV1 => true,
         PermanentFilter::NontokenArtifactV1 => {
             object_has_type(state, id, CardType::Artifact) && !state.objects.get(id).v4.is_token
         }
@@ -15420,7 +15607,7 @@ pub(crate) fn staged_escape_v1(
     let optional_in_prefix = compound.is_some_and(|costs| costs.pays_optional());
     for (unrecorded, payment) in [
         (
-            has_chosen_creature_additional_cost(def),
+            has_choose_or_reveal_cost(def, pending.mode_chosen),
             "a chosen-creature additional cost",
         ),
         (
@@ -15844,6 +16031,8 @@ fn tappable_controlled_permanents(
 
 fn cost_kind_for_permanent_filter(filter: PermanentFilter) -> CostKind {
     match filter {
+        #[cfg(feature = "popular-202612-fixtures")]
+        PermanentFilter::AnyV1 => CostKind::SacrificePermanents,
         PermanentFilter::WithSubtypeV1(subtype)
             if crate::continuous_characteristics_v1::is_land_subtype(subtype.stable_id()) =>
         {
@@ -15859,6 +16048,8 @@ fn cost_kind_for_permanent_filter(filter: PermanentFilter) -> CostKind {
         | PermanentFilter::WithSubtypeV1(_)
         | PermanentFilter::GreenCreatureV1
         | PermanentFilter::BlueV1 => CostKind::SacrificePermanents,
+        #[cfg(feature = "popular-202612-fixtures")]
+        PermanentFilter::NontokenBlackCreatureV1 => CostKind::SacrificeCreatures,
         PermanentFilter::NonlandV1 | PermanentFilter::AnotherArtifactOrCreatureV1 => {
             CostKind::SacrificePermanents
         }
@@ -15951,6 +16142,16 @@ fn additional_discard_count(
     def.additional_cost.and_then(discard_count_in)
 }
 
+fn has_choose_or_reveal_cost(def: &card_def::CardDef, mode: Option<u8>) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w06_v1::beholds_jace(def, mode) {
+        return true;
+    }
+    #[cfg(not(feature = "popular-202612-fixtures"))]
+    let _ = mode;
+    has_chosen_creature_additional_cost(def)
+}
+
 fn has_chosen_creature_additional_cost(def: &card_def::CardDef) -> bool {
     def.additional_cost.is_some_and(|components| {
         components.iter().any(|component| {
@@ -15960,6 +16161,21 @@ fn has_chosen_creature_additional_cost(def: &card_def::CardDef) -> bool {
             )
         })
     })
+}
+
+fn choose_or_reveal_candidates(
+    pending: &PendingCast,
+    zone: ChosenCreatureCostZoneV1,
+    state: &GameState,
+) -> Vec<EffectObjectBinding> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w06_v1::beholds_jace(
+        &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)],
+        pending.mode_chosen,
+    ) {
+        return crate::popular_w06_v1::jaces(state, pending.controller, zone);
+    }
+    chosen_creature_cost_candidates(pending.controller, zone, state)
 }
 
 fn chosen_creature_cost_candidates(
@@ -16040,6 +16256,10 @@ fn checked_graveyard_exile_candidates(
         .count();
     if owned_cards_in_graveyard != indexed.len() {
         return None;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w03_v1::titan_graveyard_cost(state, source) {
+        return crate::popular_w03_v1::titan_payment_candidates(state, indexed, already_chosen);
     }
     if already_chosen.iter().enumerate().any(|(index, id)| {
         *id == source || !indexed.contains(id) || already_chosen[..index].contains(id)
@@ -17473,6 +17693,17 @@ fn payable_pending_spell_modes(
     modes
 }
 
+/// Both an explicit choice and a forced singleton commit to the same
+/// payment. Tapping for a library spell uses the independent mana permission.
+fn select_pending_cast_mode(state: &mut GameState, mode: CastMode) {
+    let pending = state.engine.pending_cast.as_mut().expect("pending cast");
+    pending.cast_mode = Some(mode);
+    if mode == CastMode::Alternative && pending.origin_zone == Zone::Library {
+        let (spell, player) = (pending.spell, pending.controller);
+        crate::eternal_e5a_v1::permissions::clear_library_citadel_cast(state, spell, player);
+    }
+}
+
 fn payable_cast_modes(
     def: &card_def::CardDef,
     pending: &PendingCast,
@@ -17554,6 +17785,18 @@ fn pending_cast_selected_mana_cost(
         return pending
             .mode_chosen
             .map(|_| crate::eternal_cube_c9a_v1::AIRBEND_CAST_COST);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(cost) = pending
+        .mode_chosen
+        .and_then(|mode| crate::popular_w04_v1::split_cost(def, mode))
+    {
+        return Some(static_adjusted_spell_cost(
+            cost,
+            def.types,
+            pending.controller,
+            state,
+        ));
     }
     match pending.mode_chosen {
         Some(1) if supported_bestow(def).is_some() => supported_bestow(def).map(|b| {
@@ -17989,6 +18232,36 @@ fn minimum_payable_cast_x(
     )))
 }
 
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) fn march_can_omit(state: &GameState, p: &PendingCast, omit: usize) -> bool {
+    let def = &card_def::CARD_DEFS[p.source_contract.card_def as usize];
+    let method = finalized_cast_method(p, p.source_contract.cast_method, def);
+    let Some(mut selected) = spell_costs_v1::selected_spell_mana_costs_for_source_v1(
+        p.spell,
+        def,
+        (method, false, 0),
+        &p.targets_chosen,
+        p.controller,
+        state,
+    ) else {
+        return false;
+    };
+    let (increase, reduction) =
+        spell_cost_generic_modifiers_v1(state, selected.types, p.controller);
+    let omitted = u32::try_from(omit).unwrap_or(u32::MAX).saturating_mul(2);
+    selected.own_generic_reduction = selected.own_generic_reduction.saturating_sub(omitted);
+    selected
+        .payment_plan(
+            p.selected_x_v59().unwrap_or(0),
+            p.controller,
+            state,
+            increase,
+            reduction,
+            &[],
+        )
+        .is_some()
+}
+
 fn maximum_payable_x(
     def: &card_def::CardDef,
     pending: &PendingCast,
@@ -18053,6 +18326,10 @@ fn maximum_payable_x(
 }
 
 fn supports_wide_cast_x_v59(id: u16, def: &card_def::CardDef) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::is_march(def) {
+        return true;
+    }
     crate::rules_meaning_next_five_v59::owns_definition(
         crate::rules_meaning_next_five_v59::FamilyV59::Goblin,
         id,
@@ -18477,10 +18754,15 @@ fn is_castable_with_cost_grant(
     }
 
     let graveyard_payable = || {
-        // A card with a choice between two additional costs (#715) is
-        // castable while either cost is payable; every other card is
-        // quoted in its first mode, as before.
+        // A granted escape cost still includes the chosen additional costs.
+        // A later mode can be payable even if the first needs another blue pip.
+        #[cfg(feature = "popular-202612-fixtures")]
+        let modal_escape = cast_method == CastMethodV4::Escape
+            && crate::popular_w06_v1::mode_generic(def.name, 0).is_some();
+        #[cfg(not(feature = "popular-202612-fixtures"))]
+        let modal_escape = false;
         let modes = if granted_flashback
+            || modal_escape
             || (cast_method == CastMethodV4::Escape
                 && crate::eternal_cube_c1b_v1::additional_discard_count(def, None).is_some())
         {
@@ -19323,7 +19605,7 @@ pub(crate) fn two_object_mana_cost_choices(
     available_mana_ability_choices_unreplaced_into(player, source, state, &mut choices);
     let object = state.objects.get(source);
     let printed = card_def::CARD_DEFS[usize::from(object.card_def)]
-        .primary_mana_ability_choices(object.v4.chosen_color);
+        .primary_mana_ability_choices(object.mana_choice_color());
     let mut result = ManaColorSetV1::new();
     for &color in choices.as_slice() {
         if printed.contains(&color) {
@@ -19470,7 +19752,7 @@ pub(crate) fn mana_ability_cost_targets_for_choice(
     });
     if sacrifices
         && !definition
-            .primary_mana_ability_choices(object.v4.chosen_color)
+            .primary_mana_ability_choices(object.mana_choice_color())
             .contains(&choice)
     {
         sacrificeable_mana_cost_creatures(player, state)
@@ -19501,6 +19783,10 @@ pub(crate) fn mana_ability_condition_holds(
                 effective_supertypes(state, id).contains(&card_def::Supertype::Legendary)
                     && object_color_mask(state, id) & card_def::mana_color_mask(color) != 0
             })
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        card_def::ManaAbilityConditionDef::SourceEnteredThisTurnOrControlsBasicLandV1 => {
+            crate::popular_w05_v1::entered_this_turn_or_controls_basic_land(state, player, source)
         }
         card_def::ManaAbilityConditionDef::SourceEnteredThisTurn => {
             state.objects.get(source).v4.entered_battlefield_this_turn
@@ -19618,14 +19904,25 @@ fn available_mana_ability_choices_unreplaced_into(
         return;
     }
     let mut primary = ManaColorSetV1::new();
-    def.primary_mana_ability_choices_into(object.v4.chosen_color, &mut primary);
+    def.primary_mana_ability_choices_into(object.mana_choice_color(), &mut primary);
     let primary_payable = if let Some(rich) = def.mana_ability_def {
         rich_mana_ability_is_payable(player, source, 0, rich, None, state)
     } else {
         !(object.tapped || creature_summoning_sick(state, source, def))
     };
     if primary_payable {
+        #[cfg(feature = "popular-202612-fixtures")]
+        let amber_mask = crate::popular_w04_v1::amber_mask(state, player, def);
         for &color in primary.as_slice() {
+            // A zero-yield activation uses one canonical, implicit action.
+            #[cfg(feature = "popular-202612-fixtures")]
+            if let Some(mask) = amber_mask {
+                if mask == 0 && color != ManaColor::W
+                    || mask != 0 && mask & card_def::mana_color_mask(color) == 0
+                {
+                    continue;
+                }
+            }
             if crate::heraldic_banner_v1::owns_definition(object.card_def)
                 && state.players[player.index()].mana_pool[color.pool_index()]
                     .checked_add(1)
@@ -19958,6 +20255,8 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         choice,
         cost_targets,
         checkpoint,
+        #[cfg(feature = "popular-202612-fixtures")]
+        false,
     )
 }
 
@@ -19984,7 +20283,7 @@ fn damped_mana_choice(
         return false;
     };
     let rich = if definition
-        .primary_mana_ability_choices(object.v4.chosen_color)
+        .primary_mana_ability_choices(object.mana_choice_color())
         .contains(&choice)
     {
         match definition.mana_ability_def {
@@ -20148,6 +20447,8 @@ fn activate_contaminated_land(
         underlying,
         &[],
         false,
+        #[cfg(feature = "popular-202612-fixtures")]
+        false,
     )?;
     // The underlying activation may have crossed: the pool is not rewritten
     // and no replacement mana follows.
@@ -20182,6 +20483,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
     choice: ManaColor,
     cost_targets: &[ObjectId],
     checkpoint: bool,
+    #[cfg(feature = "popular-202612-fixtures")] tablet_double: bool,
 ) -> Result<(), String> {
     let available_choices = {
         let mut choices = ManaColorSetV1::new();
@@ -20192,7 +20494,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         return Err(format!("{source} cannot currently produce {choice:?}"));
     }
     let card_def = state.objects.get(source).card_def;
-    let chosen_color = state.objects.get(source).v4.chosen_color;
+    let chosen_color = state.objects.get(source).mana_choice_color();
     let donated_wall =
         crate::full_text_v1::mana_text(state, source).filter(|text| text.is_wall_mana());
     let definition = crate::full_text_v1::mana_definition(state, source)
@@ -20687,6 +20989,14 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         let program = definition
             .mana_ability_program_for(choice, chosen_color)
             .expect("validated mana choice has a generated program");
+        #[cfg(feature = "popular-202612-fixtures")]
+        let program = if crate::popular_w04_v1::amber_mask(state, player, definition) == Some(0) {
+            EffectOp::TapObject {
+                object: ObjectRef::ThisSource,
+            }
+        } else {
+            program
+        };
         // Damping Sphere: a conditional yield of two or more adds one {C}
         // instead (Legacy wave S1g).
         let program = if damped
@@ -20706,6 +21016,12 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         } else {
             program
         };
+        #[cfg(feature = "popular-202612-fixtures")]
+        let program = if tablet_double {
+            crate::popular_w07_v1::tablet_double_mana()
+        } else {
+            program
+        };
         let ctx = ExecCtx::no_targets(source, player);
         effect::execute(&program, &ctx, state);
     }
@@ -20713,9 +21029,20 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
     if stop_crossed_at_v1(state, source) {
         return Ok(());
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    let ability_index = if tablet_double {
+        crate::popular_w07_v1::restrict_red(state, player, source, 2);
+        1
+    } else {
+        ability_index
+    };
     crate::standard_cards_v1::record_floating_mana(state, player, source, choice);
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_vintage_v1::restrict_produced_mana(state, player, source, choice);
+    #[cfg(feature = "popular-202612-fixtures")]
+    if rich.is_some_and(|ability| ability.cost == ManaAbilityCostDef::TapSelfPayLife(1)) {
+        crate::popular_w05_v1::restrict_produced_mana(state, player, source, choice);
+    }
     // The Mightstone and Weakstone's restricted mana (wave C3c).
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c3c_v1::restrict_produced_mana(state, player, source, choice);
@@ -20920,6 +21247,10 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
             if !def.is_executable() {
                 continue;
             }
+            #[cfg(feature = "popular-202612-fixtures")]
+            let instant_jace = crate::popular_w06_v1::instant_jace(state, player, id);
+            #[cfg(not(feature = "popular-202612-fixtures"))]
+            let instant_jace = false;
             let full_text = crate::full_text_v1::active_text(state, id);
             let printed = if full_text.is_some() {
                 &[]
@@ -20942,9 +21273,12 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                     || !crate::standard_cards_v1::activation_allowed(state, id, def, i)
                     || (ability.is_loyalty_ability()
                         && ((!sorcery_speed_timing_ok(player, state)
+                            && !instant_jace
                             && !crate::eternal_cube_c6c_v1::emperor_instant_loyalty(state, id))
                             || loyalty_ability_activated_this_turn(state, id)))
-                    || (ability.sorcery_speed_only && !sorcery_speed_timing_ok(player, state))
+                    || (ability.sorcery_speed_only
+                        && !sorcery_speed_timing_ok(player, state)
+                        && !(instant_jace && ability.is_loyalty_ability()))
                     || ability.max_activations_per_turn.is_some_and(|limit| {
                         activated_ability_use_count(state, id, i as u16) >= u16::from(limit)
                     })
@@ -21025,7 +21359,7 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                 {
                     if let Ok(index) = u8::try_from(def.activated_abilities.len()) {
                         if !crate::standard_cards_v1::activations_locked(state, id)
-                            && sorcery_speed_timing_ok(player, state)
+                            && (sorcery_speed_timing_ok(player, state) || instant_jace)
                             && !loyalty_ability_activated_this_turn(state, id)
                             && can_pay_activation_components(granted.cost, player, id, state)
                             && activation_target_prefix_can_complete(id, &granted, &[], state)
@@ -21042,6 +21376,7 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                 {
                     if !crate::standard_cards_v1::activations_locked(state, id)
                         && (sorcery_speed_timing_ok(player, state)
+                            || instant_jace
                             || crate::eternal_cube_c6c_v1::emperor_instant_loyalty(state, id))
                         && !loyalty_ability_activated_this_turn(state, id)
                         && can_pay_activation_components(granted.cost, player, id, state)
@@ -21175,6 +21510,12 @@ fn land_drop_candidates(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
     out.extend(crate::eternal_e5a_v1::permissions::extra_land_candidates(
         state, player,
     ));
+    #[cfg(feature = "popular-202612-fixtures")]
+    for &id in &state.players[player.index()].graveyard {
+        if crate::popular_w07_v1::granted_land(state, player, id) && !out.contains(&id) {
+            out.push(id);
+        }
+    }
     // Icetill Explorer: "You may play lands from your graveyard."
     #[cfg(feature = "eternal-fixtures")]
     for id in crate::eternal_legacy_e7a_v1::extra_land_candidates(state, player) {
@@ -21628,7 +21969,7 @@ fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId
         .and_then(|()| tinybones_v72::validate_state(state))
         .and_then(|()| crate::eternal_opening_v1::validate(state))
         .and_then(|()| {
-            crate::eternal_e5a_v1::permissions::validate_published_library_overloads(state)
+            crate::eternal_e5a_v1::permissions::validate_published_library_payments(state)
         })
     {
         #[cfg(test)]
@@ -22080,7 +22421,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
             return Decision::ChooseEffectOption {
                 player: pending.controller,
                 source: pending.source,
-                option_count: 4,
+                option_count: pending.legal_colors().len() as u16,
             };
         }
         #[cfg(feature = "eternal-fixtures")]
@@ -23302,7 +23643,13 @@ fn apply_validated_discard(
             let _ = resume_owned_pending_effect(state);
         }
         DiscardResume::TimeStopCleanupV1 => unreachable!("owned native end-turn discard"),
-        DiscardResume::None => collect_and_queue_triggers(state),
+        DiscardResume::None => {
+            collect_and_queue_triggers(state);
+            if ordinary_cleanup_v1::after_unstaged_discard(state).is_err() {
+                state.engine.halted =
+                    Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
+            }
+        }
         DiscardResume::FinishResumedSpellDiscard { source } => {
             step_bound_v1::with_processing_object_v1(state, source, collect_and_queue_triggers);
             stop_crossed_at_v1(state, source);
@@ -24196,6 +24543,8 @@ pub(crate) fn validate_pending_cast_metered(
         return Err("pending wide X encoding is noncanonical".into());
     }
 
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w04_v1::validate_march(state, pending)?;
     resolution_cast_v1::validate_pending_child(state, pending)?;
     mandatory_cast_cost_v1::validate_pending(state, pending)?;
     greatwurm_cast_v1::validate_pending(state, pending)?;
@@ -24388,7 +24737,16 @@ pub(crate) fn validate_pending_cast_metered(
                         && permission.controller == pending.controller
                         && !permission.land
                 });
-            // Mystic Forge and Bolas's Citadel: the top card of the library.
+            // A pending mode cannot change the library origin to bypass the
+            // permission and payment checks below.
+            if pending.origin_zone != Zone::Library
+                && pending
+                    .source_contract
+                    .spell_cast_origin
+                    .is_some_and(|origin| origin.origin_zone == Zone::Library)
+            {
+                return Err("pending cast lost its library origin".into());
+            }
             let has_library_permission = cfg!(feature = "eternal-fixtures")
                 && pending.origin_zone == Zone::Library
                 && source.owner == pending.controller
@@ -24810,13 +25168,9 @@ pub(crate) fn validate_pending_cast_metered(
                     );
                 }
             }
-            (
-                Some(
-                    kind @ (OptionalAdditionalCostDef::Bargain
-                    | OptionalAdditionalCostDef::Casualty(_)),
-                ),
-                Some(true),
-            ) => {
+            (Some(kind), Some(true))
+                if !matches!(kind, OptionalAdditionalCostDef::CollectEvidence { .. }) =>
+            {
                 let chosen = &pending.optional_additional_cost_chosen;
                 let eligible = if let Some(costs) = compound.filter(|costs| costs.pays_optional()) {
                     let pick = pending
@@ -25002,7 +25356,7 @@ pub(crate) fn validate_pending_cast_metered(
         );
     }
 
-    let has_chosen_creature_cost = has_chosen_creature_additional_cost(def);
+    let has_chosen_creature_cost = has_choose_or_reveal_cost(def, pending.mode_chosen);
     if !has_chosen_creature_cost {
         if pending.chosen_creature_cost_zone.is_some() || pending.chosen_creature_cost.is_some() {
             return Err("cast without a chosen-creature cost carries its binding".to_string());
@@ -25012,7 +25366,7 @@ pub(crate) fn validate_pending_cast_metered(
             return Err("chosen-creature cost lost its selected zone".to_string());
         }
         if let Some(zone) = pending.chosen_creature_cost_zone {
-            let candidates = chosen_creature_cost_candidates(pending.controller, zone, state);
+            let candidates = choose_or_reveal_candidates(pending, zone, state);
             if let Some(binding) = pending.chosen_creature_cost {
                 if !candidates.contains(&binding) {
                     return Err("chosen-creature cost changed incarnation or legality".to_string());
@@ -25036,13 +25390,28 @@ pub(crate) fn validate_pending_cast_metered(
     } else {
         Some(0)
     };
+    // Older mana-paid library announcements defer the printed cost mode
+    // until after targeting, even when the only payable mode is Normal.
+    // The unresolved seed does not authorize a selected alternative.
+    let library_tap = pending.origin_zone == Zone::Library
+        && crate::eternal_e5a_v1::permissions::library_tap_allowed(
+            state,
+            pending.controller,
+            pending.spell,
+        );
     let has_cast_mode_choice = def.alt_cost.is_some()
         && crate::eternal_pauper_pf1c_v1::beam_me_up_cost(def).is_none()
-        && !citadel_cast
+        && (!citadel_cast || library_tap)
         && !airbent_cast
         && (!resolution_cast_v1::free_cast(state, pending.spell)
             || crate::standard_cards_v1::room_cast_mana_value(def, CastMethodV4::Alternative)
                 .is_some());
+    if pending.origin_zone == Zone::Library
+        && ((!has_cast_mode_choice && pending.cast_mode != Some(CastMode::Normal))
+            || (pending.cast_mode == Some(CastMode::Alternative) && (citadel_cast || !library_tap)))
+    {
+        return Err("library cast lacks a matching tap payment permission".into());
+    }
     let seeded_cast_mode =
         if (method == CastMethodV4::Normal && has_cast_mode_choice) || graveyard_choice {
             None
@@ -25612,7 +25981,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             abort_cast(state, pending, cast_method);
             return None;
         };
-        state.engine.pending_cast.as_mut().unwrap().cast_mode = Some(mode);
+        select_pending_cast_mode(state, mode);
         return drain_pending_cast_or_decide(state);
     }
     if pending.cast_mode == Some(CastMode::Normal)
@@ -26073,8 +26442,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             .expect("a paid optional additional cost remains definition-owned")
         {
             OptionalAdditionalCostDef::CollectEvidence { .. } => {}
-            kind
-            @ (OptionalAdditionalCostDef::Bargain | OptionalAdditionalCostDef::Casualty(_)) => {
+            kind => {
                 if pending.optional_additional_cost_chosen.is_empty() {
                     let candidates = match bargain_candidates(kind, pending.controller, state) {
                         Ok(candidates) => candidates,
@@ -26108,7 +26476,11 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
                             return Some(Decision::ChooseCostTargets {
                                 player: pending.controller,
                                 source: pending.spell,
-                                cost_kind: CostKind::SacrificePermanents,
+                                cost_kind: match kind {
+                                    #[cfg(feature = "popular-202612-fixtures")]
+                                    OptionalAdditionalCostDef::BlightOneV1 => CostKind::PutCounters,
+                                    _ => CostKind::SacrificePermanents,
+                                },
                                 remaining: 1,
                                 candidates: candidates
                                     .into_iter()
@@ -26122,18 +26494,11 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
         }
     }
 
-    if has_chosen_creature_additional_cost(def) {
+    if has_choose_or_reveal_cost(def, pending.mode_chosen) {
         if pending.chosen_creature_cost_zone.is_none() {
-            let battlefield = chosen_creature_cost_candidates(
-                pending.controller,
-                ChosenCreatureCostZoneV1::Battlefield,
-                state,
-            );
-            let hand = chosen_creature_cost_candidates(
-                pending.controller,
-                ChosenCreatureCostZoneV1::Hand,
-                state,
-            );
+            let battlefield =
+                choose_or_reveal_candidates(&pending, ChosenCreatureCostZoneV1::Battlefield, state);
+            let hand = choose_or_reveal_candidates(&pending, ChosenCreatureCostZoneV1::Hand, state);
             match (battlefield.is_empty(), hand.is_empty()) {
                 (true, true) => {
                     let cast_method = finalized_cast_method(&pending, staged_method, def);
@@ -26172,7 +26537,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             let zone = pending
                 .chosen_creature_cost_zone
                 .expect("validated chosen-creature cost retains its zone");
-            let candidates = chosen_creature_cost_candidates(pending.controller, zone, state);
+            let candidates = choose_or_reveal_candidates(&pending, zone, state);
             if candidates.is_empty() {
                 let cast_method = finalized_cast_method(&pending, staged_method, def);
                 let pending = state.engine.pending_cast.take().unwrap();
@@ -26202,6 +26567,10 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
         return decide_cast_x(state, &pending, def, staged_method);
     }
 
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::march_open(state, &pending) {
+        return Some(crate::popular_w04_v1::march_decision(state, &pending));
+    }
     if standard_cast_convoke::active(state, &pending) && !pending.convoke_finished {
         return Some(standard_cast_convoke::decision(state, &pending));
     }
@@ -27377,7 +27746,7 @@ fn pending_trigger_modes(
     pending: &PendingTrigger,
 ) -> Option<Vec<(TargetSpec, EffectOp)>> {
     let source = state.objects.try_get(pending.source)?;
-    trigger::unselected_trigger_modes(
+    let modes = trigger::unselected_trigger_modes(
         match &pending.effect {
             EffectOp::FaebloomTapFromCaptureV43 { source, .. } => source.card_def,
             _ => pending
@@ -27385,7 +27754,18 @@ fn pending_trigger_modes(
                 .map_or(source.card_def, |contract| contract.card_def),
         },
         &pending.effect,
-    )
+    );
+    #[cfg(feature = "popular-202612-fixtures")]
+    let modes = modes.map(|mut choices| {
+        crate::popular_w01_v1::restrict_modes(
+            state,
+            pending.controller,
+            &pending.effect,
+            &mut choices,
+        );
+        choices
+    });
+    modes
 }
 
 /// Pure state check matching [`advance_until_decision`] / [`step`] precedence
@@ -30452,6 +30832,13 @@ fn counter_stack_item_in_zone(
         state.stack.remove(position);
         #[cfg(feature = "eternal-fixtures")]
         {
+            // Counters remove the row before applying its zone change.
+            let _ = crate::eternal_cards_v1::e3::observe_storm_original(
+                &mut state.eternal_v1,
+                &item,
+                true,
+            );
+            retire_storm_targets_v1(state, &item);
             crate::eternal_legacy_e7a_v1::note_countered_stack_item(state, &item);
             crate::step_bound_v1::crossed_v1(state)?;
         }
@@ -30658,6 +31045,8 @@ fn counter_stack_item_in_zone(
 /// Applies the last part of a completed spell resolution. Physical cards
 /// move normally; virtual spell copies cease without entering a card zone.
 fn finish_resolved_stack_item(state: &mut GameState, item: &StackItem) -> Result<(), String> {
+    #[cfg(feature = "eternal-fixtures")]
+    retire_storm_targets_v1(state, item);
     crate::librarian_activation_v1::finish(state, item);
     crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
     if item.inline_effect.is_some() || item.kind != StackItemKind::Spell {
@@ -32266,6 +32655,8 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             if stop_crossed_resolution_v1(state, &item) {
                 return ResolutionProgress::Suspended;
             }
+            #[cfg(feature = "eternal-fixtures")]
+            retire_storm_targets_v1(state, &item);
             crate::banishing_light_v1::finish(state, &item);
             crate::source_power_activation_v1::finish(state, &item);
             crate::librarian_activation_v1::finish(state, &item);
@@ -32574,20 +32965,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
 fn advance_step_native_v1(state: &mut GameState) {
     let result = if ordinary_cleanup_v1::at_priority(state) {
         ordinary_cleanup_v1::repeat(state)
-    } else if state.step == Step::End
-        && (cfg!(all(
-            feature = "limited-fdn-fixtures",
-            not(feature = "standard-magezero-fixtures")
-        )) || state.engine.active_replacements.iter().any(|replacement| {
-            matches!(
-                replacement.kind,
-                event::ReplacementEffectKind::ExileIfDiesUntilEndOfTurnV1 { .. }
-            )
-        }))
-    {
-        // The optional FDN successor and actual Fiery death replacements need
-        // the owned discard-before-expiration boundary. Other default/Standard
-        // games retain their historical transition and physical-state features.
+    } else if state.step == Step::End && ordinary_cleanup_v1::needs_stages(state) {
         ordinary_cleanup_v1::begin(state)
     } else {
         advance_step(state);
@@ -32652,6 +33030,8 @@ fn advance_step(state: &mut GameState) {
         state.players[0].restricted_mana_pool.0.clear();
         state.players[1].mana_pool = [0; 6];
         state.players[1].restricted_mana_pool.0.clear();
+        #[cfg(feature = "popular-202612-fixtures")]
+        crate::popular_w03_v1::after_pool_clear(state, Step::CombatDamage);
         crate::combat_damage_v1::start_normal_wave(state);
         reset_priority(state);
         return;
@@ -32778,6 +33158,8 @@ fn advance_step(state: &mut GameState) {
     state.players[0].restricted_mana_pool.0.clear();
     state.players[1].mana_pool = [0; 6];
     state.players[1].restricted_mana_pool.0.clear();
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w03_v1::after_pool_clear(state, next);
     run_step_entry_action(state, next);
     reset_priority(state);
 }
@@ -32873,6 +33255,8 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             } else {
                 None
             };
+            #[cfg(feature = "popular-202612-fixtures")]
+            let orb = orb.or_else(|| crate::popular_w03_v1::winter_moon(state));
             let mut held_lands = Vec::new();
             for id in permanents {
                 // Undiscovered Paradise returns instead (Premodern wave P2c).
@@ -32891,7 +33275,14 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                     && (!cfg!(feature = "eternal-fixtures")
                         || !crate::eternal_vintage_v1::prevents_untap_step(state, id))
                 {
-                    if orb.is_some() && crate::eternal_premodern_p3e_v1::holds_untap(state, id) {
+                    let held =
+                        orb.is_some() && crate::eternal_premodern_p3e_v1::holds_untap(state, id);
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    let held = held
+                        && orb.is_some_and(|source| {
+                            crate::popular_w03_v1::hold_for_moon(state, source, id)
+                        });
+                    if held {
                         held_lands.push(id);
                     } else {
                         attempt_untap(state, id);
@@ -33050,6 +33441,8 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                 // on the stack after the draw (eternal wave P1a).
                 #[cfg(feature = "eternal-fixtures")]
                 crate::eternal_premodern_p1a_v1::begin_draw_step(state, p);
+                #[cfg(feature = "popular-202612-fixtures")]
+                crate::popular_w04_v1::begin_draw_step(state, p);
                 // Dredge (eternal waves E7a and E7b): the draw waits for its
                 // player's choice to dredge instead.
                 let dredge = cfg!(feature = "eternal-fixtures")
@@ -33211,15 +33604,10 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             collect_and_queue_triggers(state);
         }
         Step::Cleanup => {
-            // 514.1 discard happens before 514.2 cleanup effects expire. The
-            // source engine's shared cleanup path currently performs its
-            // expiration work before the final discard check, so snapshot
-            // this static exception at entry without changing no-Niv games.
-            let niv_mizzet_no_max_hand_size =
-                crate::event::niv_mizzet_visionary_removes_hand_limit_v1(
-                    state,
-                    state.active_player,
-                );
+            // Native decisions with effects to expire go through
+            // ordinary_cleanup_v1. The short path and direct step-entry
+            // callers also check the hand limit before expiration.
+            let count = ordinary_cleanup_v1::discard_count(state);
             // A crossing in the expiration ends this step entry: no discard
             // obligation or turn change follows it.
             if expire_cleanup_effects_v1(state).is_err()
@@ -33227,18 +33615,10 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             {
                 return;
             }
-            let p = state.active_player;
-            let hand_size = state.players[p.index()].hand.len();
-            #[cfg(feature = "eternal-fixtures")]
-            let hand_size = if crate::eternal_cards_v1::no_maximum_hand_size(state, p) {
-                0
-            } else {
-                hand_size
-            };
-            if !niv_mizzet_no_max_hand_size && hand_size > 7 {
+            if count > 0 {
                 state.engine.pending_discard = Some(PendingDiscard {
-                    player: p,
-                    count: (hand_size - 7) as u32,
+                    player: state.active_player,
+                    count: count as u32,
                     resume: DiscardResume::None,
                 });
                 record_unbound_discard_owner_v1(state, None);
@@ -33248,29 +33628,9 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
     }
 }
 
-/// CR 514.2 expiration, separated from the 514.1 discard obligation.
-/// The historical step-entry caller retains its original ordering; ending
-/// the turn can stage the discard first without copying the expiration work.
-/// CR 514.2. Each stage that may charge is followed by a crossing check: a
-/// crossing ends the expiration at once (no later stage, scan or removal),
-/// and the caller, which checks the same latch, stops too.
-fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
-    crate::standard_cards_v1::cleanup(state);
-    if crate::step_bound_v1::work_exceeded_v1(state) {
-        return Ok(());
-    }
-    // Necromancy's cleanup sacrifice, Shifting Woodland's copy ending (wave
-    // C5c), and Saheeli's until-end-of-turn copy ending (wave C8b).
-    #[cfg(feature = "eternal-fixtures")]
-    {
-        crate::eternal_cube_c5c_v1::begin_cleanup(state);
-        crate::eternal_cube_c8b_v1::begin_cleanup(state);
-        crate::eternal_cube_c9a_v1::clear_extra_combat_phases(state);
-        crate::eternal_cube_c9b_v1::begin_cleanup(state);
-    }
-    if crate::step_bound_v1::work_exceeded_v1(state) {
-        return Ok(());
-    }
+// Also used on a private copy for historical Pauper scorer inputs. Keep
+// these field updates separate from trigger, receipt and step processing.
+fn clear_cleanup_characteristics_v1(state: &mut GameState) {
     for player in &mut state.players {
         player.poison_prevention_v1.0 = false;
     }
@@ -33290,6 +33650,48 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
             obj.v4.animation_timestamp = None;
         }
     }
+}
+
+fn clear_cleanup_prevention_and_land_count_v1(state: &mut GameState) {
+    state.engine.active_replacements.retain(|replacement| {
+        !matches!(
+            replacement.kind,
+            event::ReplacementEffectKind::PreventDamageFromColorUntilEndOfTurn { .. }
+                | event::ReplacementEffectKind::PreventCombatDamageToObjectUntilEndOfTurn { .. }
+                | event::ReplacementEffectKind::ExileIfDiesUntilEndOfTurnV1 { .. }
+        )
+    });
+    state.players[state.active_player.index()].lands_played_this_turn = 0;
+}
+
+/// CR 514.2 expiration, separated from the 514.1 discard obligation.
+/// Ordinary and end-turn cleanup both use this after any hand-size discard.
+/// CR 514.2. Each stage that may charge is followed by a crossing check: a
+/// crossing ends the expiration at once (no later stage, scan or removal),
+/// and the caller, which checks the same latch, stops too.
+fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        crate::popular_w05_v1::cleanup(state);
+        crate::popular_w06_v1::cleanup(state);
+    }
+    crate::standard_cards_v1::cleanup(state);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
+    // Necromancy's cleanup sacrifice, Shifting Woodland's copy ending (wave
+    // C5c), and Saheeli's until-end-of-turn copy ending (wave C8b).
+    #[cfg(feature = "eternal-fixtures")]
+    {
+        crate::eternal_cube_c5c_v1::begin_cleanup(state);
+        crate::eternal_cube_c8b_v1::begin_cleanup(state);
+        crate::eternal_cube_c9a_v1::clear_extra_combat_phases(state);
+        crate::eternal_cube_c9b_v1::begin_cleanup(state);
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
+    clear_cleanup_characteristics_v1(state);
     crate::text_color_change_v1::cleanup_animations(state);
     crate::standard_creatures_v1::cleanup(state);
     if crate::step_bound_v1::work_exceeded_v1(state) {
@@ -33360,16 +33762,8 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }
-    state.engine.active_replacements.retain(|replacement| {
-        !matches!(
-            replacement.kind,
-            event::ReplacementEffectKind::PreventDamageFromColorUntilEndOfTurn { .. }
-                | event::ReplacementEffectKind::PreventCombatDamageToObjectUntilEndOfTurn { .. }
-                | event::ReplacementEffectKind::ExileIfDiesUntilEndOfTurnV1 { .. }
-        )
-    });
+    clear_cleanup_prevention_and_land_count_v1(state);
     let p = state.active_player;
-    state.players[p.index()].lands_played_this_turn = 0;
     if effect::chandra_flameshaper_v1::cleanup(state).is_err() {
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
         return Err(());
@@ -33389,15 +33783,7 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     state
         .engine
         .exile_play_permissions
-        .retain(|perm| match perm.expiry {
-            PlayPermissionExpiry::EndOfTurn => false,
-            PlayPermissionExpiry::UntilHoldersNextTurn {
-                holder_turn_started,
-            } => !(perm.holder == p && holder_turn_started),
-            PlayPermissionExpiry::LaterTurn { .. }
-            | PlayPermissionExpiry::UntilHoldersNextEndStep
-            | PlayPermissionExpiry::AsLongAsExiled => true,
-        });
+        .retain(|perm| perm.survives_cleanup(p));
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }
@@ -34117,10 +34503,18 @@ pub fn object_mana_value(state: &GameState, id: ObjectId) -> u16 {
 /// supertypes; the front face Ojer Axonil is legendary. Ability removal does
 /// not remove a supertype, and face-down objects have no supertypes.
 pub fn effective_supertypes(state: &GameState, id: ObjectId) -> &'static [card_def::Supertype] {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w03_v1::avatar_is_legendary(state, id) {
+        return &[card_def::Supertype::Legendary];
+    }
     // The Ring's first ability: "Your Ring-bearer is legendary".
     #[cfg(feature = "eternal-fixtures")]
     if let Some(supertypes) = crate::eternal_pauper_e8b_v1::ring_bearer_supertypes(state, id) {
         return supertypes;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::copy_loyalty(state, id).is_some() {
+        return &[];
     }
     // Absorbing Man copy exception (and C8b copies of it): Legendary in
     // addition to copied supertypes (Vintage Cube waves C8b/C8c).
@@ -34421,6 +34815,8 @@ fn checked_effective_stat(
         Ok(())
     };
     add(effect::fiend_artisan_v1::bonus(state, id)?)?;
+    #[cfg(feature = "popular-202612-fixtures")]
+    add(crate::popular_w08_v1::rat_bonus(state, id))?;
     add(effect::vivien_reid_v1::bonus(state, id))?;
     add(bestow_host_counter_bonus(state, id))?;
     add(select(controlled_subtype_boost(state, id)))?;
@@ -34658,6 +35054,15 @@ pub fn has_effective_keyword(state: &GameState, id: ObjectId, kw: Keywords) -> b
     if printed_active && kw == Keywords::HASTE && obj.v4.copied_end_step_sacrifices_v1 != 0 {
         return true;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if printed_active
+        && crate::copy_entry_v1::creature_grant(state, id)
+            .keywords()
+            .has(kw)
+        && !crate::standard_creatures_v1::printed_keyword_removed(state, id, kw)
+    {
+        return true;
+    }
     if cfg!(feature = "eternal-fixtures")
         && printed_active
         && kw == Keywords::VIGILANCE
@@ -34816,6 +35221,10 @@ pub fn has_effective_keyword(state: &GameState, id: ObjectId, kw: Keywords) -> b
                     .is_some_and(|keyword| keyword.has(kw))
         })
     {
+        return true;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_counters_v1::counter_keywords(state, id).has(kw) {
         return true;
     }
     if kw.has(Keywords::LIFELINK)
@@ -35068,6 +35477,13 @@ fn effective_keywords_unchecked(state: &GameState, id: ObjectId, wanted: Keyword
     if printed_active {
         let removed = crate::standard_creatures_v1::removed_printed_keywords(state, id);
         found = found | Keywords(text.keywords_for_face(text_face).0 & !removed.0);
+        #[cfg(feature = "popular-202612-fixtures")]
+        {
+            found = found
+                | Keywords(
+                    crate::copy_entry_v1::creature_grant(state, id).keywords().0 & !removed.0,
+                );
+        }
     }
     #[cfg(feature = "standard-magezero-fixtures")]
     if asks(Keywords::HASTE) && crate::standard_cards_v1::has_copied_haste(state, id) {
@@ -35153,6 +35569,10 @@ fn effective_keywords_unchecked(state: &GameState, id: ObjectId, wanted: Keyword
                 found = found | keyword;
             }
         }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        found = found | crate::popular_counters_v1::counter_keywords(state, id);
     }
     if asks(Keywords::LIFELINK)
         && obj.v4.lifelink_keyword_counters > 0
@@ -36527,6 +36947,8 @@ enum PendingCastActionStage {
     Discard,
     AwaitEngineAdvance,
     ChooseConvoke,
+    #[cfg(feature = "popular-202612-fixtures")]
+    ChooseMarchExile,
     ChooseMandatoryAdditionalCost,
     ChooseCompoundCostOrder,
     /// Nethergoyf's escape: more graveyard cards after its card types are
@@ -36722,15 +37144,15 @@ fn pending_cast_action_stage_metered(
             {
                 return Ok(PendingCastActionStage::ChooseCollectEvidenceCard);
             }
-            OptionalAdditionalCostDef::Bargain | OptionalAdditionalCostDef::Casualty(_)
-                if pending.optional_additional_cost_chosen.is_empty() =>
+            kind if !matches!(kind, OptionalAdditionalCostDef::CollectEvidence { .. })
+                && pending.optional_additional_cost_chosen.is_empty() =>
             {
                 return Ok(PendingCastActionStage::ChooseBargainPermanent);
             }
             _ => {}
         }
     }
-    if has_chosen_creature_additional_cost(def) {
+    if has_choose_or_reveal_cost(def, pending.mode_chosen) {
         if pending.chosen_creature_cost_zone.is_none() {
             return Ok(PendingCastActionStage::ChooseAdditionalCostZone);
         }
@@ -36740,6 +37162,10 @@ fn pending_cast_action_stage_metered(
     }
     if pending.selected_x_v59().is_none() {
         return Ok(PendingCastActionStage::ChooseXValue);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::march_open(state, pending) {
+        return Ok(PendingCastActionStage::ChooseMarchExile);
     }
     if standard_cast_convoke::active(state, pending) && !pending.convoke_finished {
         return Ok(PendingCastActionStage::ChooseConvoke);
@@ -37234,7 +37660,7 @@ fn step_routed_v1(state: &mut GameState, action: Action) -> Result<(), String> {
 
 fn validate_driver_step_preflight(state: &GameState) -> Result<(), String> {
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_e5a_v1::permissions::validate_published_library_overloads(state)?;
+    crate::eternal_e5a_v1::permissions::validate_published_library_payments(state)?;
     guarded_time_stop_validate_v1(state)?;
     ordinary_cleanup_v1::validate(state)?;
     effect::genesis_wave_v1::validate_state(state)?;
@@ -37449,6 +37875,16 @@ pub(crate) fn step_without_linked_aura_v1(
             return Ok(());
         }
         let stage = stage?;
+        #[cfg(feature = "popular-202612-fixtures")]
+        if stage == PendingCastActionStage::ChooseMarchExile {
+            return match action {
+                Action::ChooseEffectTarget(target) => {
+                    crate::popular_w04_v1::answer_march(state, Some(target))
+                }
+                Action::FinishEffectSelection => crate::popular_w04_v1::answer_march(state, None),
+                _ => Err("March requires a white hand card or a payable finish".into()),
+            };
+        }
         if !action_matches_pending_cast_stage(&action, stage) {
             return Err(format!(
                 "action does not match pending cast stage {stage:?}"
@@ -37586,7 +38022,7 @@ pub(crate) fn step_without_linked_aura_v1(
                 return Ok(());
             }
             let def = &card_def::CARD_DEFS[state.objects.get(id).card_def as usize];
-            if let Some(excluded_color) = def.as_enters_choose_color_other_than {
+            if let Some(excluded_color) = def.land_play_choice_key() {
                 state.engine.pending_land_play = Some(PendingLandPlay {
                     source: id,
                     source_zone_change_count: state.objects.get(id).zone_change_count,
@@ -37602,6 +38038,10 @@ pub(crate) fn step_without_linked_aura_v1(
         Action::ActivateManaAbility(id) => {
             let p = state.priority_player;
             let choices = available_mana_ability_choices(p, id, state);
+            #[cfg(feature = "popular-202612-fixtures")]
+            if crate::popular_w07_v1::tablet_choice(state, id, &choices) {
+                return activate_mana_ability_for(state, p, id, ManaColor::R, None);
+            }
             let [choice] = choices.as_slice() else {
                 return Err(format!(
                     "{id} requires an explicit mana choice from {choices:?}"
@@ -37612,6 +38052,12 @@ pub(crate) fn step_without_linked_aura_v1(
         Action::ActivateManaAbilityChoice(id, choice) => {
             let p = state.priority_player;
             let choices = available_mana_ability_choices(p, id, state);
+            #[cfg(feature = "popular-202612-fixtures")]
+            if choice == ManaColor::R && crate::popular_w07_v1::tablet_choice(state, id, &choices) {
+                return crate::step_bound_v1::with_processing_object_v1(state, id, |state| {
+                    activate_mana_ability_unreplaced_for_with_checkpoint(state, p, id, choice, &[], true, true)
+                });
+            }
             if choices.len() < 2 {
                 return Err(format!(
                     "{id} is a single-color source and uses ActivateManaAbility"
@@ -37793,12 +38239,7 @@ pub(crate) fn step_without_linked_aura_v1(
                     "a cast-mode action requires a currently offered payable mode".to_string(),
                 );
             }
-            state
-                .engine
-                .pending_cast
-                .as_mut()
-                .expect("validated cast remains pending")
-                .cast_mode = Some(mode);
+            select_pending_cast_mode(state, mode);
             Ok(())
         }
         Action::ChooseKicker(kicked) => {
@@ -38635,10 +39076,9 @@ fn apply_choose_cost_target(state: &mut GameState, id: ObjectId) -> Result<(), S
             }
         }
         if pending.optional_additional_cost_paid == Some(true)
-            && matches!(
-                def.optional_additional_cost,
-                Some(OptionalAdditionalCostDef::Bargain | OptionalAdditionalCostDef::Casualty(_))
-            )
+            && def.optional_additional_cost.is_some_and(|kind| {
+                !matches!(kind, OptionalAdditionalCostDef::CollectEvidence { .. })
+            })
             && pending.optional_additional_cost_chosen.is_empty()
         {
             if pending_cast_action_stage_live_v1(state, &pending)?
@@ -38662,11 +39102,13 @@ fn apply_choose_cost_target(state: &mut GameState, id: ObjectId) -> Result<(), S
                 .push(binding);
             return Ok(());
         }
-        if has_chosen_creature_additional_cost(def) && pending.chosen_creature_cost.is_none() {
+        if has_choose_or_reveal_cost(def, pending.mode_chosen)
+            && pending.chosen_creature_cost.is_none()
+        {
             let zone = pending
                 .chosen_creature_cost_zone
                 .ok_or("chosen-creature cost object selected before its branch")?;
-            let candidates = chosen_creature_cost_candidates(pending.controller, zone, state);
+            let candidates = choose_or_reveal_candidates(&pending, zone, state);
             if candidates.is_empty()
                 || (candidates.len() == 1 && !state.engine.spellbench_neutral_v1.choices)
             {
@@ -39175,6 +39617,8 @@ pub(crate) fn copy_spell_for(
     if record_spell_copy_creation_v1(state, copy_source, copy_stack_item).is_err() {
         return None;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w04_v1::inherit_casualty_copy(state, spell, copy_source);
     state.stack.push(copy);
     if crate::extra_turn_v1::record_publication(state, copy_stack_item).is_err() {
         return None;
@@ -39422,6 +39866,12 @@ pub(crate) fn retarget_spell_targets_v1(
         .ok_or("the retargeted spell left the stack")?;
     item.targets = targets.to_vec();
     item.v4.target_contracts = contracts;
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some(cast) =
+        crate::eternal_cards_v1::e3::observe_storm_original(&mut state.eternal_v1, item, false)
+    {
+        retire_unused_storm_cast_v1(state, cast);
+    }
     crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &denial_before)?;
     log_final_targeting_events(state, stack_item)?;
     crate::eternal_cards_v1::owned_draws_v1::portent::record_retarget(
@@ -39448,10 +39898,11 @@ pub(crate) fn legal_spell_targets_for_v1(
     )
 }
 
-/// Chain of Vapor: "they may copy this spell and may choose a new target
-/// for that copy." Puts a copy of the resolving spell `source` on the stack
-/// under `controller` with `target`. Every copy names the physical card at
-/// the root of the chain as its parent.
+/// Chain of Vapor and Chain of Smog put a copy of the resolving spell
+/// `source` on the stack under `controller` with `target`. A plain chain
+/// keeps its physical root. When the resolving spell itself copied a copy,
+/// the next link must name the resolving spell, even if the earlier copy
+/// has already left the stack.
 pub(crate) fn copy_resolving_spell_for_v1(
     state: &mut GameState,
     source: ObjectId,
@@ -39466,11 +39917,8 @@ pub(crate) fn copy_resolving_spell_for_v1(
     let card_def = live.card_def;
     let name = live.name.clone();
     let origin = match live.spell_copy_origin {
-        Some(origin) => SpellCopyOriginV4 {
-            parent_was_copy: false,
-            ..origin
-        },
-        None => {
+        Some(origin) if !origin.parent_was_copy => origin,
+        inherited => {
             if live.zone != Zone::Stack {
                 return Err("the copied spell is no longer on the stack".into());
             }
@@ -39480,22 +39928,27 @@ pub(crate) fn copy_resolving_spell_for_v1(
                 parent_owner: live.owner,
                 parent_controller: live.controller,
                 parent_stack_zone_change_count: live.zone_change_count,
-                parent_was_copy: false,
-                source_types_v1: crate::source_type_hexproof_v1::copy_projection(
-                    card_def,
-                    CastMethodV4::Normal,
+                parent_was_copy: inherited.is_some(),
+                source_types_v1: inherited.map_or_else(
+                    || {
+                        crate::source_type_hexproof_v1::copy_projection(
+                            card_def,
+                            CastMethodV4::Normal,
+                        )
+                    },
+                    |origin| origin.source_types_v1,
                 ),
             }
         }
     };
-    let owner = origin.parent_owner;
     // The copy and its creation record commit together; every exit carries
     // the staged work back (round 21, A1).
     let stack_item_id = crate::step_bound_v1::staged_transaction_v1(state, |staged| {
         let copy_source = staged.objects.push(crate::state::GameObject {
             card_def,
             name,
-            owner,
+            // CR 112.2. The parent keeps its own owner in the origin.
+            owner: controller,
             controller,
             zone: Zone::Stack,
             tapped: false,
@@ -40619,6 +41072,7 @@ fn finish_madness_offer(
             card,
             CastMethodV4::Madness,
             0,
+            0,
         );
     let item = state
         .stack
@@ -40807,6 +41261,9 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
                 || crate::eternal_cube_c8a_v1::observes_attacks(state)
                 // Fear of Missing Out's first-attack-each-turn tracker.
                 || crate::eternal_cube_c9a_v1::observes_attacks(state)));
+    #[cfg(feature = "popular-202612-fixtures")]
+    let another_observes_attacks =
+        another_observes_attacks || crate::popular_w10_v1::observes_attacks(state);
     for source in state.engine.combat.attackers.clone() {
         let object = state.objects.get(source);
         if cfg!(all(
@@ -41099,10 +41556,7 @@ pub(crate) fn validate_pending_land_play(
     let def = card_def::CARD_DEFS
         .get(object.card_def as usize)
         .ok_or("pending land definition is missing")?;
-    if !def.is_playable_land()
-        || def.as_enters_choose_color_other_than != Some(pending.excluded_color)
-        || pending.excluded_color == ManaColor::C
-    {
+    if !def.is_playable_land() || def.land_play_choice_key() != Some(pending.excluded_color) {
         return Err("pending land color-choice definition changed".to_string());
     }
     if !resolution_cast_v1::permit(state, pending.source)
@@ -41133,16 +41587,7 @@ fn apply_choose_land_color(state: &mut GameState, option_index: u16) -> Result<(
         .clone()
         .ok_or("no land color choice is pending")?;
     validate_pending_land_play(state, &pending)?;
-    let legal_colors = [
-        ManaColor::W,
-        ManaColor::U,
-        ManaColor::B,
-        ManaColor::R,
-        ManaColor::G,
-    ]
-    .into_iter()
-    .filter(|color| *color != pending.excluded_color)
-    .collect::<Vec<_>>();
+    let legal_colors = pending.legal_colors();
     let color = *legal_colors
         .get(usize::from(option_index))
         .ok_or("land color-choice option index is outside the printed color set")?;
@@ -41243,8 +41688,8 @@ fn apply_pending_cast_effect_option(
                 ChosenCreatureCostZoneV1::Battlefield => ChosenCreatureCostZoneV1::Hand,
                 ChosenCreatureCostZoneV1::Hand => ChosenCreatureCostZoneV1::Battlefield,
             };
-            if chosen_creature_cost_candidates(pending.controller, zone, state).is_empty()
-                || chosen_creature_cost_candidates(pending.controller, other, state).is_empty()
+            if choose_or_reveal_candidates(&pending, zone, state).is_empty()
+                || choose_or_reveal_candidates(&pending, other, state).is_empty()
             {
                 return Err(
                     "chosen-creature cost branch choice is not currently offered".to_string(),
@@ -41347,7 +41792,14 @@ fn try_play_land(
         .ok_or("native land-play count exceeds u8")?;
     let tinybones_land = tinybones_v72::begin_play(state, id, player, true);
     let ctx = ExecCtx::no_targets(id, player);
-    if crate::doubling_season_v48::requires_successor(state) {
+    #[cfg(feature = "popular-202612-fixtures")]
+    let modal = crate::popular_w05_v1::pathway_entry(state, id, player, chosen_color);
+    #[cfg(not(feature = "popular-202612-fixtures"))]
+    let modal: Option<ProposedEvent> = None;
+    let chosen_color = chosen_color.filter(|_| modal.is_none());
+    if let Some(entry) = modal {
+        event::try_propose_and_commit(state, entry)?;
+    } else if crate::doubling_season_v48::requires_successor(state) {
         // Playing a land remains a special action even under a resolution-time
         // play permission. Its entry is not an effect placing counters.
         let mut event = ProposedEvent::zone_change_to_battlefield_under_controller(id, player);
@@ -41807,7 +42259,10 @@ fn materialize_begin_cast_with_quote_v1(
         if crate::eternal_legacy_e8a_v1::graveyard_life_choice(def, origin_zone, cast_method) {
             None
         } else if (without_mana_cost && !free_room_door_choice)
-            || citadel_cast
+            || (citadel_cast
+                && !crate::eternal_e5a_v1::permissions::library_tap_allowed(
+                    state, player, spell_id,
+                ))
             || airbent_cast
             || hand_free_cast_v1 == Some(HandFreeCastV1::WithoutManaCost)
             || cast_method != CastMethodV4::Normal
@@ -42257,13 +42712,12 @@ fn finalize_owned_cast_in_scope(
     } else {
         None
     };
-    let library_overload =
-        crate::eternal_e5a_v1::permissions::prepare_library_overload_publication(
-            state,
-            pending.spell,
-            pending.controller,
-            cast_method,
-        )?;
+    let library_payment = crate::eternal_e5a_v1::permissions::prepare_paid_library_publication(
+        state,
+        pending.spell,
+        pending.controller,
+        cast_method,
+    )?;
     let x_value = pending.selected_x_v59().unwrap_or(0);
     // The complete local plan was prepared before any real discard or mana
     // payment. Capture provenance inputs before consuming it exactly once.
@@ -42638,7 +43092,7 @@ fn finalize_owned_cast_in_scope(
         state,
         finalized_source_contract,
         stack_item_id,
-        library_overload,
+        library_payment,
         is_life_x_cast.then_some(x_value),
     )
     .is_err()
@@ -42841,6 +43295,8 @@ fn finalize_owned_cast_in_scope(
 /// madness_cast`'s decline branch already has, rather than leaving
 /// `priority_passes` untouched.
 fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMethodV4) {
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w04_v1::clear_march(state, pending.spell, false);
     let to_zone = if cast_method == CastMethodV4::Madness {
         Zone::Graveyard
     } else {
@@ -43605,6 +44061,8 @@ fn push_paid_activation_in_scope(
             pending.source,
             pending.ability_index,
         );
+        #[cfg(feature = "popular-202612-fixtures")]
+        crate::popular_w07_v1::activation_paid(state, frozen.source, &frozen.ability);
         // Invasion Submersible's exhaust record (wave S1q).
         crate::eternal_sideboard_s1q_v1::activation_paid(
             state,
@@ -44225,6 +44683,8 @@ fn pay_spell_plan_wide_v59(
     {
         state.players[player.index()].life -= plan.life_paid;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w03_v1::after_payment(state, player);
     spent
 }
 
@@ -44304,10 +44764,14 @@ pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::Pay
             .0
             .remove(index);
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w03_v1::after_payment(state, player);
     // Eldrazi Temple's mana a colorless Eldrazi spell left over stays
     // restricted.
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_legacy_e5b_v1::restrict_temple_surplus(state, player, plan);
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w07_v1::restrict_tablet_surplus(state, player, plan);
     #[cfg(feature = "standard-magezero-fixtures")]
     if plan.life_paid > 0 {
         event::propose_and_commit(state, ProposedEvent::life_payment(player, plan.life_paid));
@@ -53782,6 +54246,83 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_live_producer_control_change_keeps_the_trigger_and_copies_with_the_caster() {
+        let mut state = brain_freeze_after_two_petals_v1();
+        let (trigger, binding) = storm_trigger_row_v1(&state, 1);
+        let freeze = binding.source_contract.source;
+        assert_eq!(
+            gain_control_of_spell_v1(&mut state, freeze, PlayerId::P1),
+            Some(binding.producing_stack_item)
+        );
+        assert_eq!(storm_copy_count_from_binding(&state, binding).unwrap(), 2);
+        let mut restored = serde_round_trip(&state);
+        validate_storm_cast_receipts_v1(&restored).unwrap();
+        validate_restored_cast_receipts_v1(&mut restored).unwrap();
+
+        drive_storm_v1(&mut restored, "Commandeer", &|state| {
+            state.engine.pending_effect.is_some()
+        });
+        let [original, first, second, resolving] = restored.stack.as_slice() else {
+            panic!("expected Brain Freeze, two copies and the resolving Storm trigger");
+        };
+        assert_eq!(original.source, freeze);
+        assert_eq!(original.controller, PlayerId::P1);
+        assert_eq!(resolving, &trigger);
+        assert_eq!(resolving.controller, PlayerId::P0);
+        for copy in [first, second] {
+            assert!(copy.is_copy);
+            assert_eq!(copy.controller, PlayerId::P0);
+        }
+        let mut prompt = serde_round_trip(&restored);
+        validate_storm_cast_receipts_v1(&prompt).unwrap();
+        validate_restored_cast_receipts_v1(&mut prompt).unwrap();
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_live_producer_control_change_requires_the_receipted_caster() {
+        let mut state = brain_freeze_after_two_petals_v1();
+        let (_, binding) = storm_trigger_row_v1(&state, 1);
+        let freeze = binding.source_contract.source;
+        assert_eq!(
+            gain_control_of_spell_v1(&mut state, freeze, PlayerId::P1),
+            Some(binding.producing_stack_item)
+        );
+        let mut missing = state.clone();
+        crate::eternal_vintage_e7b_v1::e7b_state(&mut missing)
+            .casters
+            .clear();
+        let mut wrong = missing.clone();
+        crate::eternal_vintage_e7b_v1::note_spell_caster(
+            &mut wrong,
+            binding.producing_stack_item,
+            PlayerId::P1,
+        );
+        // Even a consistent rewrite of the whole trigger to the live
+        // controller disagrees with the original cast.
+        let live = state.stack[0].v4.source_contract.unwrap();
+        let trigger = &mut state.stack[1];
+        trigger.controller = live.controller;
+        trigger.v4.source_contract = Some(live);
+        trigger.inline_effect = Some(EffectOp::CreateStormCopies {
+            binding: StormCopyBindingV1 {
+                source_contract: live,
+                ..binding
+            },
+        });
+        for (case, altered) in [
+            ("missing caster", missing),
+            ("wrong caster", wrong),
+            ("rebound trigger", state),
+        ] {
+            let mut restored = serde_round_trip(&altered);
+            validate_storm_cast_receipts_v1(&restored).expect_err(case);
+            validate_restored_cast_receipts_v1(&mut restored).expect_err(case);
+        }
+    }
+
     /// Review of PR #1165 round 10 (Neon, 91e26f44c), finding 1 (round 11).
     /// A record-less retarget queue is the suffix of its cast's live copies:
     /// the flow takes copies from the front. At Brain Freeze's legacy
@@ -53896,8 +54437,8 @@ mod tests {
     /// per cast, the printing's target spec, the producer's target count,
     /// and a contract of each target's shape with players in range. Brain
     /// Freeze's two waiting triggers restore, and so does the second cast
-    /// retargeted on the stack (as Misdirection does; its copies keep the
-    /// cast's targets, #1172). Refused: either cast's record removed, a
+    /// retargeted on the stack (as Misdirection does; its copies inherit
+    /// the new targets). Refused: either cast's record removed, a
     /// record repeated, a player out of range, the spec changed, the target
     /// dropped, or its contract dropped. A player contract names a seat of
     /// the game.
@@ -53995,6 +54536,96 @@ mod tests {
                     ),
                     seated,
                     "{bounce}: {player:?}"
+                );
+            }
+        }
+    }
+
+    /// A legal player and a matching contract are insufficient if they
+    /// disagree with the original, including after Remand or Reprieve and
+    /// a second cast of the very same card.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_players_match_the_live_or_departed_incarnation() {
+        use crate::eternal_cards_v1::e3::{e3_mut, StormOriginalV1};
+        for fixture in brain_freeze_recasts_v1() {
+            let base = &fixture.three_rows;
+            for (trigger, expected, forged) in [
+                (0, PlayerId::P1, PlayerId::P0),
+                (2, PlayerId::P0, PlayerId::P1),
+            ] {
+                let (_, binding) = storm_trigger_row_v1(base, trigger);
+                let mut altered = base.clone();
+                let record = e3_mut(&mut altered)
+                    .storm_casts
+                    .iter_mut()
+                    .find(|record| record.item == binding.producing_stack_item)
+                    .unwrap();
+                assert_eq!(record.targets, [Target::Player(expected)]);
+                assert!(matches!(
+                    (trigger, &record.original_v1),
+                    (0, Some(StormOriginalV1::Departed { .. })) | (2, Some(StormOriginalV1::Live))
+                ));
+                record.targets[0] = Target::Player(forged);
+                record.contracts[0] = StackTargetContractV4::Player(forged);
+                let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(&altered))
+                    .expect_err("a different seated player");
+                assert!(refusal.contains(STORM_CAST_TARGETS_INVALID), "{refusal}");
+            }
+            let mut wrong_cast = base.clone();
+            let Some(StormOriginalV1::Departed { item, .. }) =
+                &mut e3_mut(&mut wrong_cast).storm_casts[0].original_v1
+            else {
+                panic!("the earlier Brain Freeze has left");
+            };
+            *item = storm_trigger_row_v1(base, 2).1.producing_stack_item;
+            assert!(
+                validate_storm_cast_receipts_v1(&serde_round_trip(&wrong_cast))
+                    .unwrap_err()
+                    .contains(STORM_CAST_TARGETS_INVALID)
+            );
+        }
+    }
+
+    /// An old save knows only the cast-time targets. Before resolution
+    /// the live row is authoritative. An already offered batch keeps its
+    /// own starting targets, even when its original had been redirected.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_legacy_redirect_upgrades_before_creation_and_preserves_existing_offers() {
+        use crate::eternal_cards_v1::e3::e3_mut;
+        for made in [false, true] {
+            let mut state = if made {
+                brain_freeze_legacy_prompt_v1()
+            } else {
+                brain_freeze_after_two_petals_v1()
+            };
+            let record = &mut e3_mut(&mut state).storm_casts[0];
+            record.original_v1 = None;
+            let item = record.item;
+            let producer = state
+                .stack
+                .iter_mut()
+                .find(|row| row.v4.stack_item_id == item)
+                .unwrap();
+            producer.targets[0] = Target::Player(PlayerId::P0);
+            producer.v4.target_contracts[0] = StackTargetContractV4::Player(PlayerId::P0);
+            let mut restored = serde_round_trip(&state);
+            validate_storm_cast_receipts_v1(&restored).unwrap();
+            if !made {
+                drive_storm_v1(&mut restored, "legacy redirect", &|s| {
+                    s.engine.pending_effect.is_some()
+                });
+            }
+            validate_storm_cast_receipts_v1(&serde_round_trip(&restored)).unwrap();
+            let expected = if made { PlayerId::P1 } else { PlayerId::P0 };
+            let copies: Vec<_> = restored.stack.iter().filter(|row| row.is_copy).collect();
+            assert_eq!(copies.len(), 2);
+            for row in copies {
+                assert_eq!(row.targets, [Target::Player(expected)]);
+                assert_eq!(
+                    row.v4.target_contracts,
+                    [StackTargetContractV4::Player(expected)]
                 );
             }
         }

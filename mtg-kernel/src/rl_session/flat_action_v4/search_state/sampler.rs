@@ -1125,6 +1125,121 @@ mod tests {
         }
     }
     #[test]
+    fn spell_copy_and_optional_offer_keep_physical_references_in_log_and_history() {
+        use crate::event::CommittedEvent;
+        use crate::ids::StackItemId;
+        use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
+        use crate::state::{
+            CastMethodV4, PaidCostRefV4, SpellCopyOriginV4, StackItemKind, StackStateV4,
+            StackTargetContractV4, Target,
+        };
+
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let mut base = ready_state_with_turn_authority(actor);
+            // Each isolated event uses the actor's known card as its outer
+            // identity. Only nested P1 references can stop the permutation.
+            let source = put(&mut base, actor, "Lightning Bolt", Zone::Hand);
+            for player in [PlayerId::P0, PlayerId::P1] {
+                for name in ["Island", "Forest", "Swamp", "Mountain", "Counterspell"] {
+                    put(&mut base, player, name, Zone::Library);
+                }
+            }
+            let copy = source;
+            let unrelated = base.players[0].library[0];
+            // A stack ID can numerically coincide with a hidden object ID.
+            let stack_item_id = StackItemId(u64::from(unrelated.0));
+            let parent = base.players[1].library[4];
+            let paid = base.players[1].library[1];
+            let target = base.players[1].library[2];
+            let departed = base.players[1].library[3];
+            let old_row = StackItemId(42);
+            base.objects.get_mut(parent).zone_change_count = 2;
+            let created = CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                origin: SpellCopyOriginV4 {
+                    parent,
+                    parent_card_def: base.objects.get(parent).card_def,
+                    parent_owner: PlayerId::P1,
+                    parent_controller: PlayerId::P1,
+                    parent_stack_zone_change_count: 1,
+                    parent_was_copy: false,
+                    source_types_v1: Default::default(),
+                },
+            };
+            let offered = CommittedEvent::SpellResolutionOptionalCostOfferedV1 {
+                stack_item_id,
+                item: Box::new(StackItem {
+                    kind: StackItemKind::Spell,
+                    source,
+                    controller: actor,
+                    targets: vec![Target::Object(target), Target::StackItem(old_row)],
+                    is_copy: false,
+                    inline_effect: None,
+                    discarded: vec![],
+                    is_flashback: false,
+                    mode_chosen: 0,
+                    madness_offer: false,
+                    kicked: false,
+                    v4: StackStateV4 {
+                        stack_item_id,
+                        paid_cost_refs: vec![PaidCostRefV4::capture(&base, paid)],
+                        target_contracts: vec![
+                            StackTargetContractV4::of_object(&base, target),
+                            StackTargetContractV4::StackItem {
+                                stack_item_id: old_row,
+                                source: departed,
+                                card_def: base.objects.get(departed).card_def,
+                                owner: PlayerId::P1,
+                                controller: PlayerId::P1,
+                                source_zone: Zone::Stack,
+                                source_zone_change_count: 1,
+                                kind: StackItemKind::Spell,
+                            },
+                        ],
+                        ..StackStateV4::spell(CastMethodV4::Normal)
+                    },
+                }),
+            };
+            base.objects.get_mut(paid).zone_change_count += 1;
+            base.objects.get_mut(departed).zone_change_count = 2;
+            let ceased = CommittedEvent::PrepareCopyCeasedV1 { stack_item_id };
+
+            for (event, references) in [
+                (created, &[copy, parent][..]),
+                (offered, &[source, paid, target, departed][..]),
+                (ceased, &[][..]),
+            ] {
+                for retained in [false, true] {
+                    let mut state = base.clone();
+                    if retained {
+                        state.engine.event_history.push(event.clone()).unwrap();
+                    } else {
+                        state.engine.event_log.push(event.clone());
+                    }
+                    assert!(!conflicts(&state, &[unrelated], None));
+                    for &id in references {
+                        assert!(
+                            conflicts(&state, &[id], None),
+                            "{id:?}, retained={retained}, event={event:?}"
+                        );
+                    }
+                    let before = state.clone();
+                    let result =
+                        redeterminize_with_library_plan_classified(&mut state, actor, 17, None);
+                    if references.is_empty() {
+                        result.unwrap();
+                        assert_ne!(state.players[0].library, before.players[0].library);
+                    } else {
+                        assert_eq!(result, Err(Error::HiddenReferenceConflict));
+                        assert_eq!(state, before);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fiery_historical_installation_receipt_refuses_hidden_resampling_readonly_after_cleanup() {
         for player in [PlayerId::P0, PlayerId::P1] {
             let mut state = super::super::tests::state(player);

@@ -85,7 +85,7 @@ impl EntryChoiceV1 {
 
     /// Every legal type is offered, independently of visible or hidden cards.
     pub fn choices(&self) -> &'static [CreatureTypeV60] {
-        CreatureTypeV60::ALL
+        CreatureTypeV60::ENGINE_CHOICES
     }
 
     /// Sample creatures in the captured pre-entry scene, then apply the
@@ -95,8 +95,7 @@ impl EntryChoiceV1 {
         if state != &self.original {
             return Err("creature type entry input changed before its answer".into());
         }
-        let chosen =
-            CreatureTypeV60::from_choice_index(index).ok_or("illegal creature type index")?;
+        let chosen = CreatureTypeV60::engine_choice(index).ok_or("illegal creature type index")?;
         if let Some(source) = self.original_source {
             if AbilitySourceContractV4::capture(state, source.source) != source {
                 return Err("entry source incarnation changed".into());

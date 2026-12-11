@@ -463,9 +463,12 @@ pub(super) fn scan_source(text: &str) -> FileScan {
                 .collect();
             if test_only_attribute(&attribute) {
                 if depth == 0 {
+                    // PR5: the file is test code. Its module declarations are
+                    // still read, so what it declares is reached as test code
+                    // too; its hits are dropped at the end.
                     scan.test_file = true;
-                    scan.hits.clear();
-                    return scan;
+                    k = end;
+                    continue;
                 }
                 let mut j = end;
                 let mut open = 0usize;
@@ -663,6 +666,14 @@ pub(super) fn scan_source(text: &str) -> FileScan {
         }
         k += 1;
     }
+    if scan.test_file {
+        // A `#![cfg(test)]` file reads nothing in production, and everything
+        // it declares is test code.
+        scan.hits.clear();
+        for decl in &mut scan.modules {
+            decl.test_only = true;
+        }
+    }
     scan
 }
 
@@ -766,15 +777,18 @@ pub(super) fn test_only_files(crate_root: &Path, files: &[PathBuf]) -> BTreeSet<
     let mut production = BTreeSet::new();
     let mut reached = BTreeSet::new();
     while let Some((file, chain_is_production)) = stack.pop() {
-        let newly_production = chain_is_production && production.insert(file.clone());
+        let scan = scans
+            .entry(file.clone())
+            .or_insert_with(|| scan_source(&fs::read_to_string(&file).unwrap()));
+        // PR5 (PR4 round B5 advisory): a file that is itself `#![cfg(test)]` is
+        // test code however it is declared, so it never enters `production`.
+        let newly_production =
+            chain_is_production && !scan.test_file && production.insert(file.clone());
         let newly_reached = reached.insert(file.clone());
         if !newly_production && !newly_reached {
             continue;
         }
-        let scan = scans
-            .entry(file.clone())
-            .or_insert_with(|| scan_source(&fs::read_to_string(&file).unwrap()));
-        let file_is_production = production.contains(&file) && !scan.test_file;
+        let file_is_production = production.contains(&file);
         for decl in &scan.modules {
             let declared = module_file(crate_root, &file, decl);
             if file != lib {
@@ -1199,7 +1213,52 @@ fn after_inner() { fs::read_to_string(p); }
             },
         ]
     );
-    assert!(scan_source("#![cfg(test)]\nfn f() { fs::read(p); }\n").test_file);
+    let test_file = scan_source("#![cfg(test)]\nfn f() { fs::read(p); }\n");
+    assert!(test_file.test_file);
+    assert!(test_file.hits.is_empty());
+}
+
+/// PR5 (PR4 round B5 advisory): a file that starts with `#![cfg(test)]` is
+/// test code even when a production declaration reaches it, and so is what it
+/// declares; a production file beside it stays scanned.
+#[test]
+fn pr5_a_cfg_test_file_declared_in_production_is_test_code() {
+    let scratch = Scratch::new();
+    let root = &scratch.0;
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("src/lib.rs", "pub mod cube_b;\npub mod cube_c;\n");
+    write(
+        "src/cube_b.rs",
+        "#![cfg(test)]\nmod sub;\nfn t() { fs::read(q); }\n",
+    );
+    write("src/cube_b/sub.rs", "fn s() {}\n");
+    write("src/cube_c.rs", "fn live() { fs::read(q); }\n");
+    fs::create_dir_all(root.join("examples")).unwrap();
+    let files = area_files(root);
+    let test_only: BTreeSet<String> = test_only_files(root, &files)
+        .iter()
+        .map(|file| relative(root, file))
+        .collect();
+    assert_eq!(
+        test_only,
+        BTreeSet::from(["src/cube_b.rs", "src/cube_b/sub.rs"].map(str::to_owned))
+    );
+    // The test file's hits are dropped, and its declarations are read as test
+    // code.
+    let scan = scan_source(&fs::read_to_string(root.join("src/cube_b.rs")).unwrap());
+    assert!(scan.test_file && scan.hits.is_empty());
+    assert_eq!(
+        scan.modules,
+        vec![ModDecl {
+            name: "sub".to_owned(),
+            path: None,
+            test_only: true
+        }]
+    );
 }
 
 /// PR4 round B5 (class B): test files by reachability. A file declared both

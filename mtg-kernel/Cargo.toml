@@ -44,6 +44,8 @@ standard-magezero-fixtures = ["limited-fdn-fixtures"]
 # The registry is the frozen Pauper prefix, the Standard registry unchanged, then
 # `data/eternal_v1/cards_v1.json`, so every Standard card keeps its id and program.
 eternal-fixtures = ["standard-magezero-fixtures"]
+# December challenge cards append to the existing Eternal catalog.
+popular-202612-fixtures = ["eternal-fixtures"]
 # Test builds only: lets the eternal driver tests open an `m5-train` plan without
 # its M5 binding (RunConfig::m5_unbound_fixture). Never enable it in an M5 build.
 m5-driver-fixtures = ["eternal-fixtures"]

@@ -2069,14 +2069,20 @@ pub(crate) fn replace_zone_change(
 /// a card that would be put into a graveyard while an opponent of its owner
 /// controls a Dauthi Voidwalker other than the card itself.
 pub(crate) fn voids(state: &GameState, change: &event::ZoneChangeProposed) -> bool {
+    void_source(state, change).is_some()
+}
+
+/// A public reference for a replacement choice, including when the card
+/// about to leave a library or hand is hidden from a player.
+pub(crate) fn void_source(
+    state: &GameState,
+    change: &event::ZoneChangeProposed,
+) -> Option<ObjectId> {
     if change.to_zone != Zone::Graveyard || !is_card(state, change.object) {
-        return false;
+        return None;
     }
-    let Some(live) = state.objects.try_get(change.object) else {
-        return false;
-    };
-    let owner = live.owner;
-    battlefield(state).any(|object| {
+    let owner = state.objects.try_get(change.object)?.owner;
+    battlefield(state).find(|&object| {
         active_named(state, object, DAUTHI_VOIDWALKER)
             && state.objects.get(object).controller != owner
             && object != change.object

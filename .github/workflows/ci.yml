@@ -767,6 +767,14 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Check Chain and Lutri copy creation and departure at the step limit
+        if: matrix.group == 'eternal'
+        run: |
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
+            chain_of_smog_copy_carries_its_creation_crossing \
+            a_resumed_chain_copy_departure_crossing_settles_as_the_bound_halt \
+            lutri_copy_carries_its_creation_crossing
+
       # This group builds the Eternal catalog library's test binary (the
       # samples above, the checks and the library filters). The integration
       # suites build the plain library instead, in eternal-integration-build,
@@ -788,11 +796,27 @@ jobs:
           # the test build and the small targets.
           cargo clippy --release --locked -p mtg-kernel --lib --features eternal-fixtures -- -D warnings
           cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures,m5-driver-fixtures -- -D warnings
+          # Reuse the Eternal library binary for Storm restore, replay,
+          # controller changes, infoset export and identity renumbering.
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures engine::tests::storm_ a_flusterstorm_copy_aimed_at_its_own_spell_restores_and_plays_on redirected_storm:: storm_copy_finalizations_export_and_restore
           # The FlatV9 exports the parity step below reads, written by tests
           # these filters run (flat_policy_v6::).
           export MTG_KERNEL_FLAT_V9_PARITY_OUT="$PWD/flat-v9-parity.json"
           export MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT="$PWD/flat-v9-cube-coverage.json"
-          python python/tools/run_rust_lib_filters.py --features eternal-fixtures card_def:: issue567_ has_a_fixed_seat_human_prompt full_text_v1::tests:: graveyard_order_v1::tests:: premodern_ordered_public_v1:: eternal_actor_ eternal_cost_choice_v1:: two_forty_card_cube_decks cube_draft_build_v1:: flat_policy_v6:: flat_v9_history_v1:: native_flat_tensorizer_v9:: rl::cube_flat_observation_tests:: flat_v9_portable_arm_e_checkpoint_roundtrips fresh_flat_v9_portable_genesis_restores_with_zero_adam_state cube_pilot_adapter_v1:: cube_d9_collector_tests:: cube_training_driver_v1:: cube_read_plan_v1::m5_tests:: cube_read_plan_v1::m5_a2_api_tests:: cube_read_plan_v1::m5_a3_api_tests:: cube_read_plan_v1::m5_a3_tests::
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures card_def:: issue567_ has_a_fixed_seat_human_prompt full_text_v1::tests:: graveyard_order_v1::tests:: premodern_ordered_public_v1:: eternal_actor_ eternal_cost_choice_v1:: two_forty_card_cube_decks london_handoff cube_draft_build_v1:: flat_policy_v6:: flat_v9_history_v1:: native_flat_tensorizer_v9:: rl::cube_flat_observation_tests:: flat_v9_portable_arm_e_checkpoint_roundtrips fresh_flat_v9_portable_genesis_restores_with_zero_adam_state cube_pilot_adapter_v1:: cube_d9_collector_tests:: cube_training_driver_v1:: cube_read_plan_v1::m5_tests:: cube_read_plan_v1::m5_a2_api_tests:: cube_read_plan_v1::m5_a3_api_tests:: cube_read_plan_v1::m5_a3_tests::
+
+      - name: Check frozen FlatV2 replays with the Eternal catalog
+        if: matrix.group == 'eternal'
+        run: |
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures native_flat_tensorizer_v2::tests::
+
+      - name: Check live and archived optional-cost offers in infoset exports
+        if: matrix.group == 'eternal'
+        run: |
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
+            resolved_hand_offer_exports_only_referenced_handles \
+            reckless_impulse_optional_cost_offer_exports_and_resumes \
+            resolved_retrace_offer_exports_after_reclamation_shuffles_the_discarded_land
 
       - name: Check FlatV9 Cube Rust to Python parity
         if: matrix.group == 'eternal' && runner.os == 'Linux'
@@ -1996,8 +2020,9 @@ jobs:
           python python/tools/run_rust_integration_tests.py standard_integration --features eternal-fixtures
 
       # The Cube training launcher example needs eternal-fixtures (its
-      # required-features in mtg-kernel/Cargo.toml) and links the plain
-      # library of the shared build, so only the example itself compiles here.
+      # required-features in mtg-kernel/Cargo.toml). Its tests also take the
+      # test-only m5-driver-fixtures feature (M5 PR5 round 2: the short trained
+      # lineage K2's launcher tests run on); no M5 build ever enables it.
       # No other job runs an example's tests (#1155).
       - name: Run the Cube training launcher example tests
         if: matrix.group == 'eternal-standard'
@@ -2005,7 +2030,7 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then
             export CARGO_BUILD_JOBS=2
           fi
-          cargo test --release --locked -p mtg-kernel --features eternal-fixtures --example cube_training_launcher_v1
+          cargo test --release --locked -p mtg-kernel --features eternal-fixtures,m5-driver-fixtures --example cube_training_launcher_v1
 
       - name: Upload the names of the tests this part executed
         if: matrix.group != 'eternal-standard'

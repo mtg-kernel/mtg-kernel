@@ -80,6 +80,29 @@ contract refuses a state (for example a pending life-payment Ward), the fast
 session keeps the engine rows and its encoder records a typed refusal; schema
 6 then offers the same engine rows. Schemas 1 to 5 are unchanged.
 
+### London handoff (schema 7)
+
+Pass `--london-handoff-v1` to `kernel_limited_env` and send
+`schema_version: 7` on every reset and step. The Python smoke command accepts
+the same flag and forwards it to the binary. A Python caller using
+`LimitedClientV1` directly passes that flag in the command and sets
+`london_handoff=True`. The outer protocol is `kernel_limited_jsonl`. Replies
+keep the schema 6 rule markers, including `effect_rows: canonical_v1`, and the
+nested policy decision stays at version 5.
+
+Once both players finish London mulligans, the session clears the pending
+opening events and resets both players' turn draw counts before play starts.
+The opening deal and redraws remain in event history. A Miracle card in the
+opening hand no longer prompts a reveal during the first upkeep. A player's
+first draw during a turn can still offer Miracle, including on the opponent's turn.
+
+This matches the fast session's treatment of opening draws. An opt-in version
+keeps existing transcripts replayable with their original schema. Schemas
+1 through 6, the Fast session, training inputs and the signed Cube panel keep
+their existing behavior.
+
+### London decisions
+
 The schema-4 opening menu contains `choose_london_mulligan` actions with
 `mulligan: false` (keep) and `mulligan: true`. Both announcements precede each
 redraw. A mulligan redraws seven, then exposes `choose_london_bottom` actions

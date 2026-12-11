@@ -1427,7 +1427,15 @@ pub(crate) fn try_finish_selection(
             let copied_def = bindings
                 .first()
                 .map(|chosen| state.objects.get(chosen.object).card_def);
+            #[cfg(feature = "popular-202612-fixtures")]
+            let grant = bindings
+                .first()
+                .map(|chosen| crate::copy_entry_v1::creature_grant(state, chosen.object));
             fanatic_return(state, player, card.object, copied_def)?;
+            #[cfg(feature = "popular-202612-fixtures")]
+            if let Some(grant) = grant {
+                grant.install_on_copy(state, card.object);
+            }
             Ok(false)
         }
         C7aChoiceV1::IntiAttackDiscardV1 => {

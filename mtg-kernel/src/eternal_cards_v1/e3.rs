@@ -24,6 +24,7 @@ use crate::state::{
 use crate::step_bound_v1::{self, ChargeV1, StopV1};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
+use std::hash::Hash;
 
 pub(crate) mod dungeons;
 
@@ -74,7 +75,7 @@ pub struct E3StateV1 {
     /// Veil of Summer effects, each for the turn it resolved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub veils: Vec<VeilV1>,
-    /// Targets of Storm spells as they were cast, for their copies.
+    /// Targets of each original Storm spell, including subsequent redirects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub storm_casts: Vec<StormCastV1>,
     /// Set only on a projected state: cost quotes of this hand card ask
@@ -113,14 +114,47 @@ pub struct VeilV1 {
     pub permanents: Vec<ObjectLinkV4>,
 }
 
-/// A Storm spell's targets as cast (Flusterstorm), keyed by its stack id.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The original spell's targets, keyed by its cast's stack identity. The same
+/// physical card can be cast again while its first Storm trigger is waiting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StormCastV1 {
     pub item: StackItemId,
     pub target_spec: TargetSpec,
     pub targets: Vec<Target>,
     pub contracts: Vec<StackTargetContractV4>,
+    /// Older saves only have the targets announced at cast time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_v1: Option<StormOriginalV1>,
+}
+
+impl Hash for StormCastV1 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.item.hash(state);
+        self.target_spec.hash(state);
+        self.targets.hash(state);
+        self.contracts.hash(state);
+        if let Some(original) = &self.original_v1 {
+            "storm-original/v1".hash(state);
+            original.hash(state);
+        }
+    }
+}
+
+/// While the spell is live, its own row independently attests its targets.
+/// At departure keep that row's contracts, including each target's original
+/// generation, even if that target has itself already changed zones.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum StormOriginalV1 {
+    Live,
+    Departed {
+        // The cast's stack id already binds the physical source through
+        // its receipt. A live object link here would pin a returned card
+        // in the opposing player's hand during infoset export.
+        item: StackItemId,
+        contracts: Vec<StackTargetContractV4>,
+    },
 }
 
 fn no_players(players: &[bool; 2]) -> bool {
@@ -348,6 +382,16 @@ pub enum E3ChoiceKindV1 {
     Pf2aV1(crate::eternal_pauper_pf2a_v1::Pf2aChoiceV1),
     /// A Pauper field wave Pf2b choice (`eternal_pauper_pf2b_v1`).
     Pf2bV1(crate::eternal_pauper_pf2b_v1::Pf2bChoiceV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW09V1(crate::popular_w09_v1::ChoiceV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW10V1(crate::popular_w10_v1::ChoiceV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW08V1(crate::popular_w08_v1::ChoiceV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW04V1(crate::popular_w04_v1::ChoiceV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW07V1(crate::popular_w07_v1::ChoiceV1),
 }
 
 /// One staged E3 resolution choice. `candidates` are the offered targets in
@@ -368,6 +412,13 @@ pub struct E3ChoiceV1 {
 
 impl E3ChoiceV1 {
     pub(crate) fn is_extraction_search(&self) -> bool {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if matches!(
+            self.kind,
+            E3ChoiceKindV1::PopularW04V1(crate::popular_w04_v1::ChoiceV1::Vendetta { .. })
+        ) {
+            return true;
+        }
         matches!(
             self.kind,
             E3ChoiceKindV1::SurgicalExtractionV1 | E3ChoiceKindV1::ExtirpateV1
@@ -473,6 +524,26 @@ impl E3ChoiceV1 {
         if let E3ChoiceKindV1::C9cV1(kind) = &self.kind {
             return kind.chooser_private();
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let E3ChoiceKindV1::PopularW09V1(kind) = &self.kind {
+            return kind.chooser_private();
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let E3ChoiceKindV1::PopularW10V1(kind) = &self.kind {
+            return kind.chooser_private();
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let E3ChoiceKindV1::PopularW08V1(kind) = &self.kind {
+            return kind.chooser_private();
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let E3ChoiceKindV1::PopularW04V1(kind) = &self.kind {
+            return kind.chooser_private();
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let E3ChoiceKindV1::PopularW07V1(kind) = &self.kind {
+            return kind.chooser_private();
+        }
         if let E3ChoiceKindV1::Pf2aV1(kind) = &self.kind {
             return kind.chooser_private();
         }
@@ -511,6 +582,10 @@ impl E3ChoiceV1 {
             E3ChoiceKindV1::P2cV1(kind) => kind.library_search(),
             E3ChoiceKindV1::P1aV1(kind) => kind.library_search(),
             E3ChoiceKindV1::C9cV1(kind) => kind.library_search(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularW07V1(kind) => kind.library_search(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularW04V1(kind) => kind.library_search(),
             _ => false,
         }
     }
@@ -585,6 +660,16 @@ impl E3ChoiceV1 {
             E3ChoiceKindV1::C8cV1(kind) => kind.public_purpose(),
             E3ChoiceKindV1::C9aV1(kind) => kind.public_purpose(),
             E3ChoiceKindV1::C9cV1(kind) => kind.public_purpose(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularW09V1(kind) => kind.public_purpose(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularW10V1(kind) => kind.public_purpose(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularW08V1(kind) => kind.public_purpose(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularW04V1(kind) => kind.public_purpose(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularW07V1(kind) => kind.public_purpose(),
             E3ChoiceKindV1::Pf2aV1(kind) => kind.public_purpose(),
             E3ChoiceKindV1::Pf2bV1(kind) => kind.public_purpose(),
         }
@@ -846,11 +931,18 @@ fn try_finish_selection(
             Ok(false)
         }
         E3ChoiceKindV1::RetargetCopyV1 { copy, rest } => {
-            let current = crate::engine::spell_copy_targets(state, *copy);
-            let target = selected
-                .first()
-                .copied()
-                .filter(|target| current.first() != Some(target));
+            // Keeping the inherited target preserves its incarnation. Choosing
+            // the same physical card after a flicker targets a new object.
+            let inherited = state
+                .stack
+                .iter()
+                .find(|row| row.v4.stack_item_id == *copy && row.is_copy)
+                .and_then(|row| row.v4.target_contracts.first());
+            let target = selected.first().copied().filter(|&target| {
+                !inherited.is_some_and(|&contract| {
+                    crate::engine::target_contract_matches_live(state, target, contract)
+                })
+            });
             finalize_storm_copy_targets(state, *copy, target)?;
             stage_copy_retargets(state, continuation, rest.clone(), choice.path.clone())
         }
@@ -1140,6 +1232,26 @@ fn try_finish_selection(
             kind,
             bindings,
         ),
+        #[cfg(feature = "popular-202612-fixtures")]
+        E3ChoiceKindV1::PopularW09V1(kind) => {
+            crate::popular_w09_v1::finish_selection(state, continuation, choice, kind, bindings)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        E3ChoiceKindV1::PopularW10V1(kind) => {
+            crate::popular_w10_v1::finish_selection(state, continuation, choice, kind, bindings)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        E3ChoiceKindV1::PopularW08V1(kind) => {
+            crate::popular_w08_v1::finish_selection(state, continuation, choice, kind, bindings)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        E3ChoiceKindV1::PopularW04V1(kind) => {
+            crate::popular_w04_v1::finish_selection(state, continuation, choice, kind, bindings)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        E3ChoiceKindV1::PopularW07V1(kind) => {
+            crate::popular_w07_v1::finish_selection(state, continuation, choice, kind, bindings)
+        }
         E3ChoiceKindV1::Pf2aV1(kind) => crate::eternal_pauper_pf2a_v1::finish_selection(
             state,
             continuation,
@@ -1285,8 +1397,14 @@ fn try_drive(
         }
         EternalOpV1::DoomsdayPileV1 => {
             let player = continuation.ctx.controller;
-            let cards = state.players[player.index()]
-                .library
+            let library = state.players[player.index()].library.as_slice();
+            #[cfg(feature = "popular-202612-fixtures")]
+            let library = if crate::popular_w09_v1::self_search_blocked(state, player, player) {
+                &[]
+            } else {
+                library
+            };
+            let cards = library
                 .iter()
                 .copied()
                 .chain(graveyard_card_ids(state, player))
@@ -1586,6 +1704,30 @@ fn try_drive(
         EternalOpV1::C9aV1(op) => crate::eternal_cube_c9a_v1::drive(state, continuation, op, path),
         EternalOpV1::C9bV1(op) => crate::eternal_cube_c9b_v1::drive(state, continuation, op, path),
         EternalOpV1::C9cV1(op) => crate::eternal_cube_c9c_v1::drive(state, continuation, op, path),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW09V1(op) => {
+            crate::popular_w09_v1::drive(state, continuation, op, path)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW10V1(op) => {
+            crate::popular_w10_v1::drive(state, continuation, op, path)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW06V1(op) => {
+            crate::popular_w06_v1::drive(state, continuation, op, path)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW08V1(op) => {
+            crate::popular_w08_v1::drive(state, continuation, op, path)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW04V1(op) => {
+            crate::popular_w04_v1::drive(state, continuation, op, path)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW07V1(op) => {
+            crate::popular_w07_v1::drive(state, continuation, op, path)
+        }
         EternalOpV1::Pf2aV1(op) => {
             crate::eternal_pauper_pf2a_v1::drive(state, continuation, op, path)
         }
@@ -1751,6 +1893,10 @@ fn apply_doomsday(
     }
     state.reorder_library_top(player, chosen, &[player])?;
     step_bound_v1::crossed_v1(state)?;
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w09_v1::self_search_blocked(state, player, player) {
+        return Ok(());
+    }
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c8c_v1::note_library_searched(state, player);
     Ok(())
@@ -2220,7 +2366,7 @@ pub(crate) fn entry_choice_source_at_staging_v1(state: &GameState) -> Option<Obj
                 < usize::from(u16::MAX))
         .then_some(mox.object)
     };
-    mox()
+    let source = mox()
         .or_else(|| live_springs_entry(state).map(|entry| entry.object))
         .or_else(|| crate::eternal_lurrus_v1::needle_needing_name(state))
         .or_else(|| crate::eternal_e5a_v1::statics::emissary_needing_type(state))
@@ -2239,8 +2385,10 @@ pub(crate) fn entry_choice_source_at_staging_v1(state: &GameState) -> Option<Obj
             crate::eternal_cube_c2a_v1::live_passage_pending(state).map(|entry| entry.object)
         })
         .or_else(|| crate::eternal_cube_c7b_v1::pending_combo_mana_source_v1(state))
-        .or_else(|| crate::eternal_cube_c8b_v1::entry_choice_source_at_staging_v1(state))
-        .or_else(|| cavern_needing_type(state))
+        .or_else(|| crate::eternal_cube_c8b_v1::entry_choice_source_at_staging_v1(state));
+    #[cfg(feature = "popular-202612-fixtures")]
+    let source = source.or_else(|| crate::popular_w02_v1::behold_source(state));
+    source.or_else(|| cavern_needing_type(state))
 }
 
 /// Which issuer of this chain owns a pending as-enters or Miracle choice
@@ -2363,6 +2511,10 @@ pub(crate) fn entry_choice_issuer_v1(
             None => I::Other,
         };
         return Some((issuer, decision));
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(decision) = crate::popular_w02_v1::behold_decision(state) {
+        return Some((I::Other, decision));
     }
     let cavern = cavern_needing_type(state)?;
     let player = state.objects.get(cavern).controller;
@@ -2519,6 +2671,10 @@ fn answer_entry_choice_inner(state: &mut GameState, option: u16) -> Result<(), S
         return Ok(());
     }
     if crate::eternal_cube_c8b_v1::answer_entry_choice(state, option)? {
+        return Ok(());
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w02_v1::answer_behold(state, option)? {
         return Ok(());
     }
     let cavern = cavern_needing_type(state).ok_or("no as-enters choice is pending")?;
@@ -3082,8 +3238,7 @@ pub(crate) fn storm_cast_records_v1(state: &GameState) -> &[StormCastV1] {
         .unwrap_or_default()
 }
 
-/// Records a Storm spell's targets as it is cast, for copies made after it
-/// has left the stack.
+/// Starts a record for the original spell. A copy is never a new cast.
 pub(crate) fn note_cast(state: &mut GameState, stack_item: StackItemId) {
     let Some(item) = state
         .stack
@@ -3103,8 +3258,48 @@ pub(crate) fn note_cast(state: &mut GameState, stack_item: StackItemId) {
         target_spec: item.v4.target_spec.unwrap_or_default(),
         targets: item.targets.clone(),
         contracts: item.v4.target_contracts.clone(),
+        original_v1: (!item.targets.is_empty()).then_some(StormOriginalV1::Live),
     };
     e3_mut(state).storm_casts.push(record);
+}
+
+/// A redirect changes the live original. A stack exit captures its final row
+/// before removal. Neither operation can change the record of a sibling copy
+/// or another cast of the same card. Return the identity of a legacy record
+/// upgraded here so callers outside Storm resolution can retire it if idle.
+pub(crate) fn observe_storm_original(
+    eternal: &mut Option<super::EternalStateV1>,
+    item: &crate::state::StackItem,
+    leaving: bool,
+) -> Option<StackItemId> {
+    if item.kind != StackItemKind::Spell || item.is_copy || item.targets.is_empty() {
+        return None;
+    }
+    item.v4.source_contract?;
+    let record = eternal
+        .as_mut()
+        .and_then(|state| state.e3.as_deref_mut())
+        .and_then(|e3| {
+            e3.storm_casts
+                .iter_mut()
+                .find(|record| record.item == item.v4.stack_item_id)
+        })?;
+    let legacy = record.original_v1.is_none();
+    // A pre-#1172 save may have been redirected before it was loaded.
+    // Upgrade from the actual row, including on its way off the stack.
+    if !leaving || legacy {
+        record.targets.clone_from(&item.targets);
+        record.contracts.clone_from(&item.v4.target_contracts);
+    }
+    record.original_v1 = Some(if leaving {
+        StormOriginalV1::Departed {
+            item: item.v4.stack_item_id,
+            contracts: item.v4.target_contracts.clone(),
+        }
+    } else {
+        StormOriginalV1::Live
+    });
+    legacy.then_some(record.item)
 }
 
 /// "Storm (When you cast this spell, copy it for each spell cast before it
@@ -3123,6 +3318,15 @@ pub(crate) fn storm_copies(
         || !ctx.targets.is_empty()
     {
         return Err("Storm resolution context changed from its bound trigger".to_string());
+    }
+    // Old saves can still have a live, already redirected original. A
+    // suspended batch does not re-enter this function, so its offered
+    // targets remain exactly as saved.
+    if let Some(original) = state.stack.iter().find(|row| {
+        row.v4.stack_item_id == binding.producing_stack_item && row.kind == StackItemKind::Spell
+    }) {
+        // This trigger itself needs the row until the last copy choice.
+        let _ = observe_storm_original(&mut state.eternal_v1, original, false);
     }
     let record = e3(state)
         .and_then(|e3| {

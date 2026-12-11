@@ -3120,6 +3120,12 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                 if choices.is_empty() {
                     return Err(invalid());
                 }
+                // for_each_mana_action emits Tablet's unrestricted tap before
+                // the color choices, even when red is the only color.
+                #[cfg(feature = "popular-202612-fixtures")]
+                if crate::popular_w07_v1::tablet_choice(state, *object, choices.as_slice()) {
+                    mana_action_count = mana_action_count.checked_add(1).ok_or_else(invalid)?;
+                }
                 for &choice in choices.as_slice() {
                     let cost_target_count = crate::engine::mana_ability_cost_targets_for_choice(
                         *player, *object, choice, state,
@@ -3168,6 +3174,34 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                 if choices.is_empty() {
                     return Err(invalid());
                 }
+                let single_choice = choices.len() == 1;
+                #[cfg(feature = "popular-202612-fixtures")]
+                let single_choice =
+                    if crate::popular_w07_v1::tablet_choice(state, *object, choices.as_slice()) {
+                        let candidate = &candidates[cursor];
+                        if !matches!(
+                            (&candidate.semantic, &candidate.policy_action),
+                            (
+                                ActionSemanticV1::ActivateManaAbility {
+                                    actor,
+                                    source,
+                                    mana_choice: None,
+                                    cost_target: None,
+                                },
+                                PolicyActionV5::Surface(SurfaceAction::Action(
+                                    Action::ActivateManaAbility(action),
+                                )),
+                            ) if actor_matches(*actor, *player)
+                                && flat_ref_matches_object_v1(source, *object)
+                                && action == object
+                        ) {
+                            return Err(invalid());
+                        }
+                        cursor += 1;
+                        false
+                    } else {
+                        single_choice
+                    };
                 for &choice in choices.as_slice() {
                     let cost_targets = crate::engine::mana_ability_cost_targets_for_choice(
                         *player, *object, choice, state,
@@ -3185,7 +3219,7 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                                 PolicyActionV5::Surface(SurfaceAction::Action(
                                     Action::ActivateManaAbility(action),
                                 )),
-                            ) if choices.len() == 1 => {
+                            ) if single_choice => {
                                 actor_matches(*actor, *player)
                                     && flat_ref_matches_object_v1(source, *object)
                                     && *mana_choice == Some(choice)
@@ -3201,7 +3235,7 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                                 PolicyActionV5::Surface(SurfaceAction::Action(
                                     Action::ActivateManaAbilityChoice(action, action_choice),
                                 )),
-                            ) if choices.len() > 1 => {
+                            ) if !single_choice => {
                                 actor_matches(*actor, *player)
                                     && flat_ref_matches_object_v1(source, *object)
                                     && *mana_choice == Some(choice)
@@ -6869,7 +6903,7 @@ impl RlEpisodeSessionV1 {
         london_mulligans: bool,
         public_shroud: bool,
     ) -> Result<Self, RlSessionError> {
-        Self::reset_with_custom_decks_companions_london_shroud_and_stack_cap_v1(
+        Self::reset_with_custom_decks_companions_london_shroud_stack_cap_and_effect_rows_v1(
             episode_id,
             env_seed,
             max_physical_decisions,
@@ -6884,51 +6918,12 @@ impl RlEpisodeSessionV1 {
             foundations_combat,
             london_mulligans,
             public_shroud,
-        )
-    }
-
-    /// `reset_with_custom_decks_companions_london_and_shroud_v1` with an
-    /// optional session `max_stack_objects` cap applied from the initial
-    /// advance.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn reset_with_custom_decks_companions_london_shroud_and_stack_cap_v1(
-        episode_id: u64,
-        env_seed: u64,
-        max_physical_decisions: u64,
-        max_policy_steps: u64,
-        max_stack_objects: Option<u32>,
-        starting_player: PlayerId,
-        deck_ids: SessionDeckIdsV1,
-        card_ids: [&[u16]; 2],
-        companions: [Option<u16>; 2],
-        outside_the_game: Option<[Vec<u16>; 2]>,
-        priority_mode: crate::surface_v2::PriorityModeV1,
-        foundations_combat: bool,
-        london_mulligans: bool,
-        public_shroud: bool,
-    ) -> Result<Self, RlSessionError> {
-        Self::reset_with_custom_decks_companions_london_shroud_stack_cap_and_effect_rows_v1(
-            episode_id,
-            env_seed,
-            max_physical_decisions,
-            max_policy_steps,
-            max_stack_objects,
-            starting_player,
-            deck_ids,
-            card_ids,
-            companions,
-            outside_the_game,
-            priority_mode,
-            foundations_combat,
-            london_mulligans,
-            public_shroud,
             false,
         )
     }
 
-    /// `reset_with_custom_decks_companions_london_shroud_and_stack_cap_v1`,
-    /// optionally offering effect rows in the canonical form from the first
-    /// advance (Limited schema 6, `rl::canonical_effect_rows_v1`).
+    /// Apply the stack cap and optional canonical effect rows (Limited
+    /// schema 6) from the initial advance, preserving the legacy opening.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reset_with_custom_decks_companions_london_shroud_stack_cap_and_effect_rows_v1(
         episode_id: u64,
@@ -6946,6 +6941,47 @@ impl RlEpisodeSessionV1 {
         london_mulligans: bool,
         public_shroud: bool,
         canonical_effect_rows: bool,
+    ) -> Result<Self, RlSessionError> {
+        Self::reset_with_limited_rules_v1(
+            episode_id,
+            env_seed,
+            max_physical_decisions,
+            max_policy_steps,
+            max_stack_objects,
+            starting_player,
+            deck_ids,
+            card_ids,
+            companions,
+            outside_the_game,
+            priority_mode,
+            foundations_combat,
+            london_mulligans,
+            public_shroud,
+            canonical_effect_rows,
+            false,
+        )
+    }
+
+    /// Bind the Limited rules before the first decision, including schema 7's
+    /// draw reset when London completes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reset_with_limited_rules_v1(
+        episode_id: u64,
+        env_seed: u64,
+        max_physical_decisions: u64,
+        max_policy_steps: u64,
+        max_stack_objects: Option<u32>,
+        starting_player: PlayerId,
+        deck_ids: SessionDeckIdsV1,
+        card_ids: [&[u16]; 2],
+        companions: [Option<u16>; 2],
+        outside_the_game: Option<[Vec<u16>; 2]>,
+        priority_mode: crate::surface_v2::PriorityModeV1,
+        foundations_combat: bool,
+        london_mulligans: bool,
+        public_shroud: bool,
+        canonical_effect_rows: bool,
+        london_handoff: bool,
     ) -> Result<Self, RlSessionError> {
         for cards in card_ids {
             crate::card_def::preflight_fully_supported_deck(cards).map_err(|error| {
@@ -6985,6 +7021,7 @@ impl RlEpisodeSessionV1 {
             if london_mulligans {
                 crate::london_mulligan_v1::enable_london_mulligans_v1(&mut state)
                     .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
+                state.london_handoff_v1 = london_handoff;
             }
             if public_shroud {
                 crate::rl::enable_public_shroud_v1(&mut state);

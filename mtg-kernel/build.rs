@@ -97,12 +97,36 @@ mod build_eternal_s1o_v1;
 mod build_eternal_s1q_v1;
 mod build_eternal_v1;
 mod build_eternal_vintage_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w01_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w02_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w03_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w04_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w05_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w06_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w07_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w08_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w09_v1;
 mod build_standard_v1;
 #[allow(dead_code)]
 #[path = "../build_support/native_store_build_capture_v1.rs"]
 mod native_store_build_capture_v1;
 #[path = "../build_support/standard_lands_v1.rs"]
 mod standard_lands;
+#[cfg(feature = "popular-202612-fixtures")]
+use build_popular_w05_v1::land_fields;
+#[cfg(not(feature = "popular-202612-fixtures"))]
+use standard_lands::fields as land_fields;
 #[allow(dead_code)]
 #[path = "src/strict_source_tree_attestation_v1.rs"]
 mod strict_source_tree_attestation_v1;
@@ -2066,6 +2090,8 @@ fn main() {
                 "eternal registry schema mismatch"
             );
             data.cards.extend(eternal.cards);
+            #[cfg(feature = "popular-202612-fixtures")]
+            build_popular_v1::append(&repo_root, &mut data.cards);
         }
     }
 
@@ -3430,6 +3456,8 @@ enum PermanentFilterRecipe {
     Thopter,
     /// A controlled nontoken artifact (Thopter Foundry).
     NontokenArtifact,
+    #[cfg(feature = "popular-202612-fixtures")]
+    Any,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3482,6 +3510,32 @@ fn standard_program_function(name: &str) -> String {
 }
 
 fn special_for(name: &str) -> Special {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w07_v1::special_for(name) {
+        return value;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w04_v1::special_for(name) {
+        return value;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w03_v1::special_for(name) {
+        return value;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w09_v1::special_for(name) {
+        return value;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w01_v1::special_for(name) {
+        return value;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(program) =
+        build_popular_w02_v1::special_for(name).or_else(|| build_popular_w06_v1::special_for(name))
+    {
+        return program;
+    }
     match name {
         "Divine Resilience" => Special::DivineResiliencePrepared,
         // Great Furnace is intentionally explicit: unlike a basic land, its
@@ -4639,6 +4693,14 @@ fn keywords_for(card: &CardJson) -> String {
     }
     keywords.extend(build_standard_v1::keywords_for(&card.name));
     keywords.extend(build_eternal_p2c_v1::keywords_for(&card.name));
+    #[cfg(feature = "popular-202612-fixtures")]
+    keywords.extend(build_popular_w07_v1::keywords_for(&card.name));
+    #[cfg(feature = "popular-202612-fixtures")]
+    keywords.extend(build_popular_w03_v1::keywords_for(&card.name));
+    #[cfg(feature = "popular-202612-fixtures")]
+    keywords.extend(build_popular_w08_v1::keywords_for(&card.name));
+    #[cfg(feature = "popular-202612-fixtures")]
+    keywords.extend(build_popular_w01_v1::keywords_for(&card.name));
     if keywords.is_empty() {
         "Keywords::NONE".to_string()
     } else if keywords.len() == 1 {
@@ -4703,6 +4765,10 @@ fn has_activated_mana_ability(card: &CardJson) -> bool {
 /// materialized from object state. Heap Gate's paid any-color ability is an
 /// additional rich definition, leaving its free colorless ability primary.
 fn primary_mana_ability_colors(card: &CardJson) -> Vec<&str> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(colors) = build_popular_w05_v1::primary_mana_ability_colors(&card.name) {
+        return colors;
+    }
     match card.name.as_str() {
         // One action identifies the whole simultaneous bundle, not a color choice.
         "Bloom Tender" => vec!["G"],
@@ -4811,6 +4877,16 @@ fn as_enters_choose_color_other_than(name: &str) -> &'static str {
 }
 
 fn additional_mana_abilities_for(name: &str) -> String {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        if let Some(abilities) = build_popular_w05_v1::additional_mana_abilities(name) {
+            return abilities;
+        }
+        let abilities = build_popular_w02_v1::additional_mana_abilities_for(name);
+        if !abilities.is_empty() {
+            return abilities.to_owned();
+        }
+    }
     if let Some(src) = standard_lands::additional_mana_abilities(name) {
         return src;
     }
@@ -4833,6 +4909,18 @@ fn additional_mana_abilities_for(name: &str) -> String {
 }
 
 fn object_name_for(name: &str) -> &str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w04_v1::object_name_for(name) {
+        return value;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w08_v1::object_name_for(name) {
+        return value;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w03_v1::object_name_for(name) {
+        return value;
+    }
     match name {
         "Nameless Creature Copy Token" => "",
         "Ajani Cat Token" => "Cat Token",
@@ -4868,6 +4956,20 @@ fn object_name_for(name: &str) -> &str {
 }
 
 fn transform_face_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w03_v1::transform_face_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w05_v1::transform_face_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     match name {
         "The Modern Age" => "Some(TransformFaceDef { name: \"Vector Glider\", types: &[CardType::Enchantment, CardType::Creature], subtypes: &[Subtype::Spirit], colors: &[ManaColor::U], power: Some(2), toughness: Some(3), keywords: Keywords::FLYING })",
         "Delver of Secrets" => "Some(TransformFaceDef { name: \"Insectile Aberration\", types: &[CardType::Creature], subtypes: &[Subtype::Human, Subtype::Insect], colors: &[ManaColor::U], power: Some(3), toughness: Some(2), keywords: Keywords::FLYING })",
@@ -4887,6 +4989,14 @@ fn transform_face_for(name: &str) -> &'static str {
 /// pool's transform cards are few enough that a small hand-kept table is
 /// simpler than parsing the generated struct-literal string back apart).
 fn transform_face_name_for(name: &str) -> Option<&'static str> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w03_v1::transform_face_name_for(name) {
+        return Some(value);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w05_v1::transform_face_name_for(name) {
+        return Some(value);
+    }
     match name {
         "The Modern Age" => Some("Vector Glider"),
         "Delver of Secrets" => Some("Insectile Aberration"),
@@ -4899,6 +5009,13 @@ fn transform_face_name_for(name: &str) -> Option<&'static str> {
 }
 
 fn saga_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w03_v1::saga_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     match name {
         "The Modern Age" => "Some(SagaDef { chapter_effects: &[saga_chapter_modern_age_loot, saga_chapter_modern_age_loot, saga_chapter_modern_age_transform] })",
         _ => match build_standard_v1::saga_for(name) {
@@ -4980,6 +5097,10 @@ fn enters_battlefield_tapped_unless_for(name: &str) -> &'static str {
 /// Java (`KickerAbility`). Only Goblin Bushwhacker has one this increment
 /// ("Kicker {R}").
 fn kicker_cost_for(name: &str) -> String {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(cost) = build_popular_w06_v1::kicker_cost_for(name) {
+        return cost_src(cost);
+    }
     match name {
         "Divine Resilience" => cost_src("{2}{W}"),
         "Goblin Bushwhacker" => cost_src("{R}"),
@@ -5000,6 +5121,13 @@ fn kicker_cost_for(name: &str) -> String {
 }
 
 fn enters_with_plus_one_counters_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w03_v1::enters_with_plus_one_counters_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     match name {
         "Gnarlid Colony" => "Some(EntersWithPlusOneCountersDef { count: 2, if_kicked: true })",
         "Mossborn Hydra" => "Some(EntersWithPlusOneCountersDef { count: 1, if_kicked: false })",
@@ -5044,6 +5172,41 @@ fn game_outcome_protection_for(name: &str) -> &'static str {
 /// ("If you control a Swamp, you may pay 4 life rather than pay Snuff
 /// Out's mana cost.").
 fn alt_cost_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w07_v1::alt_cost_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w04_v1::alt_cost_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w03_v1::alt_cost_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w02_v1::alt_cost_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w01_v1::alt_cost_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     match name {
         "Blasphemous Edict" => "Some(AltCostDef { components: &[CostComponent::Mana(Cost { pips: &[Pip::Colored(ManaColor::B)], generic: 0, x_count: 0 })], condition: AltCostCondition::BattlefieldCreatureCountAtLeast(13) })",
         "Flourishing Bloom-Kin" => "Some(AltCostDef { components: &[CostComponent::Mana(Cost { pips:&[], generic:3, x_count:0 })], condition:AltCostCondition::DisguiseFromHand })",
@@ -5210,6 +5373,20 @@ fn flashback_for(name: &str) -> String {
 /// excluded by the shared cast-cost candidate contract, not by a card-name
 /// branch in the engine.
 fn escape_for(name: &str) -> String {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w02_v1::escape_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w01_v1::escape_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     match name {
         "Sleep of the Dead" => {
             let (pips, generic, x_count) = parse_cost("{2}{U}");
@@ -5241,6 +5418,22 @@ fn escape_for(name: &str) -> String {
 /// hand-zone Islandcycling `{1}` shape: pay mana, discard the exact source,
 /// then resolve the reusable typed library search.
 fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAbilityRecipe] {
+    #[cfg(feature = "popular-202612-fixtures")]
+    for lookup in [
+        build_popular_w02_v1::activated_ability_recipes_for,
+        build_popular_w07_v1::activated_ability_recipes_for,
+        build_popular_w04_v1::activated_ability_recipes_for,
+        build_popular_w08_v1::activated_ability_recipes_for,
+        build_popular_w03_v1::activated_ability_recipes_for,
+        build_popular_w05_v1::activated_ability_recipes_for,
+        build_popular_w01_v1::activated_ability_recipes_for,
+        build_popular_w09_v1::activated_ability_recipes_for,
+    ] {
+        let recipe = lookup(name);
+        if !recipe.is_empty() {
+            return recipe;
+        }
+    }
     if let Some(recipes) = standard_lands::activated_ability_recipes(name) {
         return recipes;
     }
@@ -6712,6 +6905,8 @@ fn permanent_filter_src(filter: PermanentFilterRecipe) -> &'static str {
         PermanentFilterRecipe::Servo => "PermanentFilter::WithSubtypeV1(Subtype::Servo)",
         PermanentFilterRecipe::Thopter => "PermanentFilter::WithSubtypeV1(Subtype::Thopter)",
         PermanentFilterRecipe::NontokenArtifact => "PermanentFilter::NontokenArtifactV1",
+        #[cfg(feature = "popular-202612-fixtures")]
+        PermanentFilterRecipe::Any => "PermanentFilter::AnyV1",
     }
 }
 
@@ -6734,6 +6929,8 @@ fn permanent_filter_token(filter: PermanentFilterRecipe) -> &'static str {
         PermanentFilterRecipe::Servo => "with_subtype:Servo",
         PermanentFilterRecipe::Thopter => "with_subtype:Thopter",
         PermanentFilterRecipe::NontokenArtifact => "nontoken_artifact",
+        #[cfg(feature = "popular-202612-fixtures")]
+        PermanentFilterRecipe::Any => "any",
     }
 }
 
@@ -7119,6 +7316,10 @@ fn signed_fn_token(value: i8) -> String {
 }
 
 fn activated_ability_face_for(name: &str, index: usize) -> Option<u8> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w03_v1::activated_ability_face_for(name, index) {
+        return Some(value);
+    }
     build_standard_v1::activated_ability_face_for(name, index)
         .or_else(|| build_eternal_v1::activated_ability_face_for(name, index))
 }
@@ -7244,6 +7445,27 @@ fn madness_cost_for(name: &str) -> String {
 /// `Some` second-mode source text (`CardDef::mode2`) for the symmetric
 /// Elemental Blast/Pyroblast/Hydroblast family.
 fn mode2_for(name: &str) -> String {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w04_v1::mode2_for(name);
+        if value != "None" {
+            return value.to_string();
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w06_v1::mode2_for(name);
+        if value != "None" {
+            return value.to_string();
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w02_v1::mode2_for(name);
+        if value != "None" {
+            return value.to_string();
+        }
+    }
     if name == "Gix's Command" {
         return "Some(ModeDef { target_spec: TargetSpec::None, effect: crate::effect::standard_selection_v1::gix_pair_1 })".into();
     }
@@ -7286,6 +7508,27 @@ fn mode2_for(name: &str) -> String {
 /// half runs first from `standard_keywords_v1::spree_mode_prelude`, since a
 /// counter-unless-pays program must stay rooted.
 fn mode3_for(name: &str) -> String {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w04_v1::mode3_for(name);
+        if value != "None" {
+            return value.to_string();
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w06_v1::mode3_for(name);
+        if value != "None" {
+            return value.to_string();
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w02_v1::mode3_for(name);
+        if value != "None" {
+            return value.to_string();
+        }
+    }
     if name == "Gix's Command" {
         return "Some(ModeDef { target_spec: TargetSpec::None, effect: crate::effect::standard_selection_v1::gix_pair_2 })".into();
     }
@@ -7337,6 +7580,13 @@ fn omen_effect_recipe_for(name: &str) -> Option<AbilityEffectRecipe> {
 /// exiling the physical card (with `ObjectStateV4::on_adventure = true`)
 /// instead of its ordinary graveyard departure.
 fn adventure_for(name: &str) -> String {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w02_v1::adventure_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     match name {
         "Questing Druid" => "Some(AdventureDef { name: \"Seek the Beast\", cost: Cost { pips: &[Pip::Colored(ManaColor::R)], generic: 1, x_count: 0 }, types: &[CardType::Instant], target_spec: TargetSpec::None, effect: ability_effect_impulse_2_untilownersnextendstep })".to_string(),
         "Mosswood Dreadknight" => "Some(AdventureDef { name: \"Dread Whispers\", cost: Cost { pips: &[Pip::Colored(ManaColor::B)], generic: 1, x_count: 0 }, types: &[CardType::Sorcery], target_spec: TargetSpec::None, effect: ability_effect_draw_1_lose_life_1 })".to_string(),
@@ -7353,6 +7603,10 @@ fn adventure_for(name: &str) -> String {
 }
 
 fn adventure_effect_recipe_for(name: &str) -> Option<AbilityEffectRecipe> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w02_v1::adventure_effect_recipe_for(name) {
+        return Some(value);
+    }
     match name {
         "Questing Druid" => Some(AbilityEffectRecipe::ImpulseDraw {
             count: 2,
@@ -7380,6 +7634,10 @@ fn adventure_effect_recipe_for(name: &str) -> Option<AbilityEffectRecipe> {
 /// distinct from the front (physical) card's own name -- see
 /// `card_id_by_visible_name`'s face-2 arm.
 fn adventure_face_name_for(name: &str) -> Option<&'static str> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w02_v1::adventure_face_name_for(name) {
+        return Some(value);
+    }
     match name {
         "Questing Druid" => Some("Seek the Beast"),
         "Mosswood Dreadknight" => Some("Dread Whispers"),
@@ -7471,6 +7729,13 @@ fn spell_cannot_be_countered_for(card: &CardJson) -> bool {
 }
 
 fn ward_cost_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w08_v1::ward_cost_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     match name {
         "Tolarian Terror" | "Cackling Prowler" => "Some(WardCostDef::Generic(2))",
         "Koma, World-Eater" => "Some(WardCostDef::Generic(4))",
@@ -7539,6 +7804,27 @@ fn attachment_for(name: &str) -> &'static str {
 }
 
 fn optional_additional_cost_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w07_v1::optional_additional_cost_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w04_v1::optional_additional_cost_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w02_v1::optional_additional_cost_for(name);
+        if value != "None" {
+            return value;
+        }
+    }
     match name {
         "Extract a Confession" | "Vitu-Ghazi Inspector" => {
             "Some(OptionalAdditionalCostDef::CollectEvidence { minimum_mana_value: 6 })"
@@ -7565,6 +7851,23 @@ fn delve_for(name: &str) -> bool {
 /// construction lives in trigger.rs, while this token makes each selected
 /// event, target, and effect part of the generated card database identity.
 fn trigger_recipe_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    for lookup in [
+        build_popular_w02_v1::trigger_recipe_for,
+        build_popular_w07_v1::trigger_recipe_for,
+        build_popular_w04_v1::trigger_recipe_for,
+        build_popular_w03_v1::trigger_recipe_for,
+        build_popular_w08_v1::trigger_recipe_for,
+        build_popular_w05_v1::trigger_recipe_for,
+        build_popular_w01_v1::trigger_recipe_for,
+        build_popular_w06_v1::trigger_recipe_for,
+        build_popular_w09_v1::trigger_recipe_for,
+    ] {
+        let recipe = lookup(name);
+        if !recipe.is_empty() {
+            return recipe;
+        }
+    }
     match name {
         "Etali, Primal Storm" => "actual_source_attacks:captured_source_incarnation_controller:non_target:simultaneous_top_card_of_each_player_library_to_exile:empty_library_no_move:lands_remain_exiled:optional_nonland_casts_in_any_order_during_same_resolution:exact_exile_incarnations:free_base_cost_XZero_all_additional_costs_and_targets:decline_leaves_rest_exiled",
         "Thousand-Year Storm" => "ownInstantOrSorceryCast:capturedOriginalSpellAndObserverController:priorOwnCastsThisTurnExcludeCurrentAndCopies:mandatoryCopies:optionalEachTargetSlot",
@@ -7877,6 +8180,13 @@ fn standard_static_recipe_for(name: &str) -> &'static str {
 }
 
 fn combat_static_rules_for(name: &str) -> &'static str {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let value = build_popular_w01_v1::combat_static_rules_for(name);
+        if value != "CombatStaticRulesDef::NONE" {
+            return value;
+        }
+    }
     match name {
         "Flamewake Phoenix" => "CombatStaticRulesDef { must_attack_each_combat: true, cant_be_blocked_by_subtype: None }",
         "Juggernaut" => "CombatStaticRulesDef { must_attack_each_combat: true, cant_be_blocked_by_subtype: Some(Subtype::Wall) }",
@@ -10725,6 +11035,11 @@ fn codegen(cards: &[CardJson]) -> String {
         } else {
             build_eternal_lurrus_v1::additional_modes_for(&c.name)
         };
+        #[cfg(feature = "popular-202612-fixtures")]
+        let extra_modes = match build_popular_w06_v1::additional_modes_for(&c.name) {
+            "&[]" => extra_modes,
+            modes => modes,
+        };
         writeln!(out, "        additional_modes: {extra_modes},").unwrap();
         let kicked_target = if c.name == "Tear Asunder" {
             "Some(TargetSpec::NonlandPermanent)"
@@ -10881,7 +11196,7 @@ fn codegen(cards: &[CardJson]) -> String {
             }
         )
         .unwrap();
-        let standard = standard_lands::fields(&c.name, executable);
+        let standard = land_fields(&c.name, executable);
         writeln!(
             out,
             "        enters_tapped_unless_controller: {},",
@@ -11016,6 +11331,24 @@ fn codegen(cards: &[CardJson]) -> String {
     writeln!(out, "}}").unwrap();
     writeln!(out).unwrap();
 
+    #[cfg(feature = "popular-202612-fixtures")]
+    let deck_aliases = build_popular_v1::deck_aliases(cards);
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        writeln!(
+            out,
+            "pub(crate) fn imported_deck_card_id(name: &str) -> Option<u16> {{"
+        )
+        .unwrap();
+        writeln!(out, "    card_id_by_name(match name {{").unwrap();
+        for (alias, canonical) in &deck_aliases {
+            writeln!(out, "        {alias:?} => {canonical:?},").unwrap();
+        }
+        writeln!(out, "        _ => name,").unwrap();
+        writeln!(out, "    }})").unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+
     // ---- visible name (front/transform-back/adventure face) -> (id, face) --
     // Front names always resolve to face 0; a transforming card's back-face
     // name resolves to face 1 (`ObjectStateV4::face_index`'s meaning). An
@@ -11087,10 +11420,18 @@ fn codegen(cards: &[CardJson]) -> String {
     if eternal_fixtures() {
         // `eternal-fixtures` builds: the Standard catalog plus
         // `data/eternal_v1/cards_v1.json`, versioned separately.
-        canon = String::from("kernel_carddb_eternal/v1\n");
+        canon = String::from(if cfg!(feature = "popular-202612-fixtures") {
+            "kernel_carddb_popular_202612/v1\n"
+        } else {
+            "kernel_carddb_eternal/v1\n"
+        });
     }
     if env::var_os("CARGO_FEATURE_LIMITED_FDN_FIXTURES").is_some() {
         canon.push_str("counter_target_spell_guard=bound_stack_spell_can_be_countered\n");
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    for (alias, canonical) in &deck_aliases {
+        canon.push_str(&format!("deck_alias={alias:?}|{canonical:?}\n"));
     }
     for c in cards {
         canon.push_str(&c.name);
@@ -11372,6 +11713,14 @@ fn codegen(cards: &[CardJson]) -> String {
         canon.push_str(&mode2_for(&c.name));
         canon.push('|');
         canon.push_str(&mode3_for(&c.name));
+        #[cfg(feature = "popular-202612-fixtures")]
+        {
+            let modes = build_popular_w06_v1::additional_modes_for(&c.name);
+            if modes != "&[]" {
+                canon.push_str("|additional_modes=");
+                canon.push_str(modes);
+            }
+        }
         canon.push('|');
         canon.push_str("minimum_blockers=");
         canon.push_str(&minimum_blockers_for(&c.name).to_string());
@@ -11423,7 +11772,7 @@ fn codegen(cards: &[CardJson]) -> String {
         });
         // Fields appended for the Standard lands enter the contract only for
         // a card that sets one, so every earlier catalog line is unchanged.
-        let standard = standard_lands::fields(
+        let standard = land_fields(
             &c.name,
             c.engine_capability != EngineCapabilityJson::NoEffect,
         );
@@ -11734,6 +12083,18 @@ fn subtype_variant(t: &str) -> &'static str {
         "Grist" => "Subtype::Grist",
         "Nissa" => "Subtype::Nissa",
         "Pegasus" => "Subtype::Pegasus",
+        #[cfg(feature = "popular-202612-fixtures")]
+        "Beaver" => "Subtype::Beaver",
+        #[cfg(feature = "popular-202612-fixtures")]
+        "Nixilis" => "Subtype::Nixilis",
+        #[cfg(feature = "popular-202612-fixtures")]
+        "Kree" => "Subtype::Kree",
+        #[cfg(feature = "popular-202612-fixtures")]
+        "Dellian" => "Subtype::Dellian",
+        #[cfg(feature = "popular-202612-fixtures")]
+        "Ashiok" => "Subtype::Ashiok",
+        #[cfg(feature = "popular-202612-fixtures")]
+        "Officer" => "Subtype::Officer",
         other => panic!("cards_v1.json: unknown subtype {other:?}"),
     }
 }

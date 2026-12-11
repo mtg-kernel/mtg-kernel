@@ -161,7 +161,17 @@ pub(crate) fn replace_zone_change(state: &GameState, change: &mut event::ZoneCha
     let is_token = live.v4.is_token;
     match change.to_zone {
         Zone::Graveyard => {
+            #[cfg(feature = "popular-202612-fixtures")]
+            if crate::popular_w08_v1::vren_replaces_death(state, change.object) {
+                change.to_zone = Zone::Exile;
+                return;
+            }
             let owner = live.owner;
+            #[cfg(feature = "popular-202612-fixtures")]
+            if crate::popular_w03_v1::replaces_graveyard_entry(state, change.object) {
+                change.to_zone = Zone::Exile;
+                return;
+            }
             if any_active_controlled_by(state, REST_IN_PEACE, |_| true)
                 || (!is_token
                     && any_active_controlled_by(state, LEYLINE_OF_THE_VOID, |controller| {
@@ -271,6 +281,7 @@ pub(crate) fn cast_prohibited(
     card: ObjectId,
     method: CastMethodV4,
     x: u16,
+    _mode: u8,
 ) -> bool {
     let Some(def) = state
         .objects
@@ -280,6 +291,10 @@ pub(crate) fn cast_prohibited(
         return false;
     };
     if crate::eternal_sideboard_s1b_v1::mage_prohibits(state, def, method) {
+        return true;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w01_v1::cast_prohibited(state, player, def, method) {
         return true;
     }
     // Abeyance (Premodern wave P3d) bars instant and sorcery forms.
@@ -314,6 +329,9 @@ pub(crate) fn cast_prohibited(
     } else {
         (usize::from(def.mana_value), def.cost.x_count)
     };
+    #[cfg(feature = "popular-202612-fixtures")]
+    let base = crate::popular_w04_v1::split_cost(def, _mode)
+        .map_or(base, |cost| usize::from(cost.generic) + cost.pips.len());
     let mana_value = base + usize::from(x) * usize::from(x_count);
     mana_value > lands_controlled_by(state, player)
 }

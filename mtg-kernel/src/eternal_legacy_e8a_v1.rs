@@ -2008,6 +2008,10 @@ pub(crate) fn drive(
             let hand = hand_cards(state, controller, |_| true);
             if hand.is_empty() {
                 // Hellbent: "search your library for a card".
+                #[cfg(feature = "popular-202612-fixtures")]
+                if crate::popular_w09_v1::shuffle_if_blocked(state, controller)? {
+                    return Ok(false);
+                }
                 let cards = library_cards(state, controller, |_| true);
                 if cards.is_empty() {
                     shuffle(state, controller)?;
@@ -2137,6 +2141,11 @@ pub(crate) fn drive(
         E8aOpV1::WishclawSearchV1 => {
             let talisman = live_ability_source(&continuation.ctx, state)
                 .map(|object| live_link(state, object));
+            #[cfg(feature = "popular-202612-fixtures")]
+            if crate::popular_w09_v1::shuffle_if_blocked(state, controller)? {
+                give_talisman(state, talisman, controller)?;
+                return Ok(false);
+            }
             let cards = library_cards(state, controller, |_| true);
             if cards.is_empty() {
                 shuffle(state, controller)?;
@@ -2286,6 +2295,10 @@ pub(crate) fn finish_selection(
             };
             // spellbench-public-reveal: hand card revealed by the card rules.
             state.reveal_hand_card(player.opponent(), player, card.object)?;
+            #[cfg(feature = "popular-202612-fixtures")]
+            if crate::popular_w09_v1::shuffle_if_blocked(state, player)? {
+                return Ok(false);
+            }
             let Some(name) = definition(state, card.object).map(|def| def.object_name) else {
                 return Ok(false);
             };

@@ -1193,13 +1193,23 @@ fn m5_args(root: &Path, stage: &str, run: &str) -> Args {
 }
 
 fn m5_genesis(args: &Args, spec: &Value) -> String {
+    m5_genesis_of(args, spec, "b1")
+}
+
+/// PR5 round 4: the genesis digest of the B1 `run` of its lineage n, seeded
+/// with i<n> (D11.5 items 1 and 4).
+fn m5_genesis_of(args: &Args, spec: &Value, run: &str) -> String {
     let inputs: m5::M5Inputs = serde_json::from_value(spec.clone()).unwrap();
     let admitted = m5::admit(&inputs).unwrap();
-    let config = m5::config(args, &inputs, &admitted, "b1", OpenIntent::PrepareFresh).unwrap();
+    let config = m5::config(args, &inputs, &admitted, run, OpenIntent::PrepareFresh).unwrap();
+    let lineage = mtg_kernel::cube_training_driver_v1::m5_run_phase(run)
+        .unwrap()
+        .1;
+    let genesis = format!("i{lineage}");
     let init = seed(&[
         SeedPart::Str("m5-train"),
         SeedPart::Str("pod"),
-        SeedPart::Str("i1"),
+        SeedPart::Str(&genesis),
         SeedPart::Int(0),
     ])
     .unwrap();
@@ -1264,11 +1274,11 @@ fn m5_launch(args: &Args, spec: &Value) -> ResultBox<Vec<Value>> {
         .map_or(1, |(_, lineage)| lineage);
     let before = m5_snapshot(&args.root, lineage);
     let result = m5_launch_unchecked(args);
-    if let Err(error) = &result {
-        assert_eq!(
-            m5_snapshot(&args.root, lineage),
-            before,
-            "a refused launch changed the lineage root: {error}"
+    if result.is_err() {
+        // PR5 round 3: a fixed label; neither the refusal nor the trees are printed.
+        assert!(
+            m5_snapshot(&args.root, lineage) == before,
+            "a refused launch changed the lineage root"
         );
     }
     result
@@ -1364,11 +1374,15 @@ fn m5_run_ids_reserve_k2_and_never_name_a_k1_restart() {
         .is_err());
     }
 
-    // k2 is admitted only as K2, which waits for Gate 5.
+    // k2 is admitted only as K2, which starts at its lineage's completed K1
+    // (PR5: refused as such first, before any pause for Gate 5).
     let root = Scratch::new();
     let (_, spec) = m5_fixture(&root.0);
     let error = m5_launch(&m5_args(&root.0, "m5-prepare", "k2"), &spec).unwrap_err();
-    assert!(error.to_string().contains("Gate 5"), "{error}");
+    assert!(
+        error.to_string().contains("not a completed K1"),
+        "k2 is refused as no completed K1"
+    );
     assert!(!root.0.join("k2").exists());
 }
 
@@ -2941,9 +2955,17 @@ fn m5_tree(dir: &Path, skip: &Path) -> std::collections::BTreeMap<String, Option
 }
 
 fn m5_refusal(error: &(dyn std::error::Error + 'static)) -> (m5::Recovery, Option<String>) {
+    // PR5 round 3: a K2 prerequisite's refusal and a pause carry their typed
+    // refusal too; a failure prints a fixed label, never the error.
     let typed = error
         .downcast_ref::<m5::InterruptedPreparation>()
-        .unwrap_or_else(|| panic!("a typed refusal, not: {error}"));
+        .or_else(|| {
+            error
+                .downcast_ref::<m5::PrerequisiteFailure>()
+                .map(|failure| &failure.refusal)
+        })
+        .or_else(|| error.downcast_ref::<m5::K2Paused>().map(|paused| &paused.0))
+        .expect("a typed refusal");
     (typed.recovery, typed.host.clone())
 }
 
@@ -3549,8 +3571,8 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
     // later never clearing a host record.
     use m5::Binding::{Absent, OtherHost, ThisHost, Unknown};
     use m5::Recovery::{
-        AuthorizedElsewhere, DropProof, Inspect, LeadClears, RecoverReceipt, ResolveStore,
-        RestoreInput, SignedResume, SupplyProof,
+        AuthorizedElsewhere, AwaitGate, DropProof, Inspect, LeadClears, Prerequisite,
+        RecoverReceipt, ResolveStore, RestoreInput, SignedResume, SupplyProof,
     };
     let supply = |run: &str| {
         format!("have the lead supply the signed resume entry that matches {run}'s next untouched batch, then rerun; nothing is cleared")
@@ -3601,6 +3623,8 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
         ("k1", "b1"),
         ("k1r2", "b2"),
         ("k2", "b1"),
+        // Round 4 (finding 1): K2's restart suffix.
+        ("k2r2", "b2"),
     ] {
         let later = !run.starts_with('b');
         for kind in [
@@ -3613,6 +3637,8 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
             SupplyProof,
             Inspect,
             RecoverReceipt,
+            AwaitGate,
+            Prerequisite,
         ] {
             for binding in [Absent, ThisHost, OtherHost("host-x".to_owned()), Unknown] {
                 let advice = match (&binding, kind) {
@@ -3624,6 +3650,32 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
                     (_, DropProof) => drop_proof(run),
                     (_, SupplyProof) => supply(run),
                     (_, Inspect) => inspect(run, &binding),
+                    // PR5 (rulings Q3): K2's pause clears nothing.
+                    (_, AwaitGate) => format!(
+                        "{run} starts once Gate 5's gate entry is in M5-MANIFEST.md; nothing is cleared"
+                    ),
+                    // PR5 round 3 (item 1; round 4 finding 1): a prerequisite
+                    // refusal names the lineage's earlier runs and sends the
+                    // lead to the one it names; nothing is cleared.
+                    (_, Prerequisite) => {
+                        use mtg_kernel::cube_training_driver_v1::{m5_run_id, m5_run_phase, M5Phase};
+                        let (phase, lineage) = m5_run_phase(run).unwrap();
+                        let earlier = match phase {
+                            M5Phase::B1 => "no earlier run".to_owned(),
+                            M5Phase::K1 => format!(
+                                "its lineage's completed B1 ({})",
+                                m5_run_id(M5Phase::B1, lineage)
+                            ),
+                            M5Phase::K2 => format!(
+                                "its lineage's completed B1 ({}) and K1 ({})",
+                                m5_run_id(M5Phase::B1, lineage),
+                                m5_run_id(M5Phase::K1, lineage)
+                            ),
+                        };
+                        format!(
+                            "{run} stands on {earlier}: have the lead inspect and repair the run this refusal names by that run's own recovery, then rerun {run}; nothing is cleared"
+                        )
+                    }
                     (_, RecoverReceipt) => format!(
                         "{run} is prepared and its files are healthy; only writing the receipt failed: have the lead recover the receipt from the prepared files (run.json and checkpoint 0); nothing is cleared"
                     ),
@@ -3637,7 +3689,7 @@ fn m5_recovery_table_keeps_committed_records_for_later_phases() {
             }
         }
     }
-    assert_eq!(expected.len(), 180);
+    assert_eq!(expected.len(), 264);
     for (run, kind, binding, advice) in &expected {
         let row = format!("{run} {kind:?} {binding:?}");
         assert_eq!(
@@ -4602,3 +4654,19 @@ mod b3_tests;
 // PR4 round B4: one read path, enforced by a scan of the whole area by tokens.
 #[path = "b4_tests.rs"]
 mod b4_tests;
+
+// PR5 part A: Gate 5, K2's pause and pilot, and K2-phase reads under the gate.
+#[path = "pr5_tests.rs"]
+mod pr5_tests;
+
+// PR5 round 2: K2 on a short lineage trained through its league snapshots
+// (the test-only m5-driver-fixtures feature gives the short configuration).
+#[cfg(feature = "m5-driver-fixtures")]
+#[path = "pr5_r2_tests.rs"]
+mod pr5_r2_tests;
+
+// PR5 round 4: actual M5 cases on trained short lineages (1 and the restart
+// lineage 2): prerequisite attribution, exact K2 binding, bounded rosters.
+#[cfg(feature = "m5-driver-fixtures")]
+#[path = "pr5_r4_tests.rs"]
+mod pr5_r4_tests;

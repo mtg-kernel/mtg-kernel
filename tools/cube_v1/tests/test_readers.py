@@ -1964,21 +1964,21 @@ class D13Tests(unittest.TestCase):
 class SizingTests(unittest.TestCase):
     def test_branches(self):
         sizing = DECL["reads"]["c"]["sizing"]
-        out = readers.size_from_probe([F(1, 10), F(-1, 10), F(3, 10), F(-3, 10)], sizing)
+        out = readers.size_from_probe([F(1, 10), F(-1, 10), F(3, 10), F(-3, 10)], sizing, completed=True)
         # s^2 = 2/30 * ... computed exactly: (14/5)^2 * s^2 / (1/50)^2.
         values = [F(1, 10), F(-1, 10), F(3, 10), F(-3, 10)]
         s2 = sum(v * v for v in values) / 3
         self.assertEqual(exact(out["n_raw"]), F(14, 5) ** 2 * s2 / F(1, 50) ** 2)
         self.assertEqual((out["n"], out["flag"]), (512, "cap binds"))
-        small = readers.size_from_probe([F(1, 1000), F(-1, 1000), F(0)], sizing)
+        small = readers.size_from_probe([F(1, 1000), F(-1, 1000), F(0)], sizing, completed=True)
         self.assertEqual((small["n"], small["flag"]), (128, "floor binds"))
-        mid = readers.size_from_probe([F(1, 10), F(-1, 10)], sizing)
+        mid = readers.size_from_probe([F(1, 10), F(-1, 10)], sizing, completed=True)
         # (14/5)^2 * (1/50) / (1/50)^2 = 392 exactly; binary floating point gives 391.99999999999994.
         self.assertNotEqual((1.96 + 0.84) ** 2 * 0.02 / 0.02 ** 2, 392)
         self.assertEqual((exact(mid["n_raw"]), mid["n"], mid["flag"]), (F(392), 392, None))
-        self.assertEqual(readers.size_from_probe([F(1, 5)] * 4, sizing)["flag"], "zero spread: the cap")
-        self.assertEqual(readers.size_from_probe([F(1, 5), None, F(0)], sizing)["flag"], "some units undefined: the cap")
-        self.assertIsNone(readers.size_from_probe([F(1, 5), None], sizing)["n"])
+        self.assertEqual(readers.size_from_probe([F(1, 5)] * 4, sizing, completed=True)["flag"], "zero spread: the cap")
+        self.assertEqual(readers.size_from_probe([F(1, 5), None, F(0)], sizing, completed=True)["flag"], "some units undefined: the cap")
+        self.assertIsNone(readers.size_from_probe([F(1, 5), None], sizing, completed=True)["n"])
 
     def test_size_c_probe_report_and_no_holdout_use(self):
         def outcome(p, g, pos):
@@ -3506,12 +3506,24 @@ class D8V3RestartTests(unittest.TestCase):
                 "units": [32, 64], "reserved": [32, 64], "panel_sha256": p2_sha,
                 "prep_set": "dose-d8/v2/prep-dose-0/exec-0", "replaces": "v1/dose-0", "retired": [[2, 32]],
             }).encode("utf-8"))
+            # PR5 round 5 (advisory 4): the bound restart set through a short relative --set-dir publishes the
+            # bytes the absolute form does, with every construction, binding and restart check on both.
+            with contextlib.chdir(v2_d0_dir.parent):
+                rc_relative = read_plans.main([
+                    "manifest", "--spec", str(spec_d0), "--set-dir", v2_d0_dir.name,
+                    "--shakedown-manifest", str(sm_path), "--shakedown-manifest-sha256", sm_sha,
+                    "--manifest-repo", str(sm_repo2), "--lead-branch", "lead",
+                ])
+            self.assertEqual(rc_relative, 0)
+            relative_bytes = (v2_d0_dir / "manifest.json").read_bytes()
+            (v2_d0_dir / "manifest.json").unlink()
             rc2 = read_plans.main([
                 "manifest", "--spec", str(spec_d0), "--set-dir", str(v2_d0_dir),
                 "--shakedown-manifest", str(sm_path), "--shakedown-manifest-sha256", sm_sha,
                 "--manifest-repo", str(sm_repo2), "--lead-branch", "lead",
             ])
             self.assertEqual(rc2, 0)
+            self.assertEqual((v2_d0_dir / "manifest.json").read_bytes(), relative_bytes)
             d0_man = read_sets.load_manifest(v2_d0_dir)
             self.assertEqual((d0_man["set"], d0_man["replaces"], d0_man["retired"]),
                              ("dose-0-restart-1", "v1/dose-0", [[2, 32]]))

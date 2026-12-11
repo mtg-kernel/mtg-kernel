@@ -357,12 +357,12 @@ def read(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
 
 
-def write(path, doc):
+def write(path, doc, *, encode=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f'{path.name}.{os.getpid()}.{time.time_ns()}.tmp')
     with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
-        f.write(json.dumps(doc, indent=1, sort_keys=True) + '\n')
+        f.write((encode(doc) if encode else json.dumps(doc, indent=1, sort_keys=True)) + '\n')
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
@@ -1417,6 +1417,11 @@ def quarantine(native, dest_root):
     return moved
 
 
+def lag16_schedule(doc, updates):
+    """Limit the fast config path to the 16-update lag-one segments."""
+    return updates == 16 and doc.get('collection_policy_lag_v1') == 1
+
+
 def arm_config(arm, seed_root, offset, updates, native, source=None, ledger_source=None, ladder=None, carry=None):
     """The arm's segment config: EX1's construction keyed by the seed root (xact.build_config), sliced at the
     global update `offset`; `source` replaces the parent for every segment after the first. A CG arm's replaced
@@ -1432,9 +1437,11 @@ def arm_config(arm, seed_root, offset, updates, native, source=None, ledger_sour
     pregame_announcement_step_scale = arm.get('pregame_announcement_step_scale')  # absent otherwise, as keep_offset
     postboard_exposure = arm.get('postboard_exposure')  # absent otherwise, as keep_offset
     try:
-        cfg = xact.build_config(read(arm['base']['path']), parent, native, seed_root, offset,
+        base = read(arm['base']['path'])
+        cfg = xact.build_config(base, parent, native, seed_root, offset,
                                 updates, arm['workers'], x.get('budget'), x.get('coefficient'),
                                 x.get('dose', 'primary'), ledger_source,
+                                consume_iterations=lag16_schedule(base, updates),
                                 prep_workers=arm.get('preparation_workers'), keep_offset=keep_offset,
                                 pregame_advantage=pregame_advantage,
                                 pregame_announcement_step_scale=pregame_announcement_step_scale,
@@ -2579,7 +2586,80 @@ def end_at_stop(a, arm, root, cdir, man):
     return 0
 
 
-def current_segment(arm, man, man_path, ledger_source):
+def segment_json(cfg):
+    """The same sorted, indent-one JSON as write. Large schedules repeat the same deck arrays thousands of
+    times. Format each distinct array once per config, using compact sorted JSON as an exact cache key.
+    Only the two deck fields are factored out. All other values still pass through the ordinary encoder."""
+    marker = '__w5_deck_array__'
+    cache, arrays, iterations = {}, [], []
+    for item in cfg['iterations']:
+        episodes = []
+        for entry in item['episodes']:
+            episode = entry['episode'].copy()
+            # The encoder visits lists in order and these two keys in sorted order. The array is the value
+            # of a field six levels down (config, iterations, item, episodes, entry, episode).
+            for key in ('registered', 'selected'):
+                if key in episode:
+                    decks = episode[key]
+                    compact = json.dumps(decks, sort_keys=True)
+                    if compact not in cache:
+                        cache[compact] = json.dumps(decks, indent=1, sort_keys=True).replace('\n', '\n      ')
+                    arrays.append(cache[compact])
+                    episode[key] = marker
+            episodes.append(dict(entry, episode=episode))
+        iterations.append(dict(item, episodes=episodes))
+    shell = json.dumps(dict(cfg, iterations=iterations), indent=1, sort_keys=True)
+    parts = shell.split(json.dumps(marker))
+    if len(parts) != len(arrays) + 1:  # another field or key contains the marker
+        return json.dumps(cfg, indent=1, sort_keys=True)
+    pieces = [parts[0]]
+    for array, rest in zip(arrays, parts[1:]):
+        pieces.extend((array, rest))
+    return ''.join(pieces)
+
+
+def manifest_json(man):
+    """Render the growing segment list in write's sorted, indent-one format. Rebuild it from the current
+    manifest every time, with the ordinary encoder for the header and any nonstandard segment layout."""
+    rows = []
+    fields = {'config', 'offset', 'root', 'updates'}
+    quote = json.encoder.encode_basestring_ascii
+    for seg in man['segments']:
+        if (type(seg) is not dict or seg.keys() != fields or type(seg['config']) is not str or
+                type(seg['root']) is not str or type(seg['offset']) is not int or type(seg['updates']) is not int):
+            return json.dumps(man, indent=1, sort_keys=True)
+        rows.append(f'  {{\n   "config": {quote(seg["config"])},\n   "offset": {seg["offset"]},\n'
+                    f'   "root": {quote(seg["root"])},\n   "updates": {seg["updates"]}\n  }}')
+    shell = json.dumps(dict(man, segments=[]), indent=1, sort_keys=True)
+    if not rows:
+        return shell
+    # Only a top-level key starts after a literal newline and one space. Newlines in strings are escaped.
+    before, after = shell.split('\n "segments": []')
+    return before + '\n "segments": [\n' + ',\n'.join(rows) + '\n ]' + after
+
+
+class Lag16Snapshot:
+    """One freshly encoded lag-one config, for the scratch reaper's read just before launch."""
+    def __init__(self):
+        self.raw = None
+
+    def encode(self, cfg):
+        text = segment_json(cfg) if sys.version_info < (3, 13) else json.dumps(cfg, indent=1, sort_keys=True)
+        # Both encoders escape non-ASCII characters. Never retain more than the trainer's input limit.
+        capture = cfg.get('collection_policy_lag_v1') == 1 and len(text) < 16 * 1024 * 1024
+        self.raw = (text + '\n').encode('utf-8') if capture else None
+        return text
+
+    def lagged(self, path):
+        # An unfinished config on restart was compared as JSON, not freshly encoded. Always parse it.
+        expected, self.raw = self.raw, None
+        if expected is None:
+            return bool(read(path).get('collection_policy_lag_v1'))
+        data = Path(path).read_bytes()
+        return data == expected or bool(json.loads(data.decode('utf-8')).get('collection_policy_lag_v1'))
+
+
+def current_segment(arm, man, man_path, ledger_source, *, lag_snapshot=None):
     """The segment to run: the manifest's last one while it is unfinished (its config re-derived and compared),
     else a new one appended."""
     cdir = Path(man_path).parent
@@ -2602,12 +2682,20 @@ def current_segment(arm, man, man_path, ledger_source):
     if path.exists():
         require(read(path) == cfg, f'{path} differs from the segment config derived from the pins')
     else:
-        write(path, cfg)
+        # Python 3.13 and later already use the C encoder for indented JSON.
+        encode = None
+        if lag16_schedule(cfg, length):
+            if lag_snapshot is not None:
+                encode = lag_snapshot.encode
+            elif sys.version_info < (3, 13):
+                encode = segment_json
+        write(path, cfg, encode=encode)
     if s == len(segs):
         require(all(seg['offset'] == start + i * length for i, seg in enumerate(segs)),
                 'manifest offsets are not contiguous')
         segs.append({'config': path.as_posix(), 'offset': offset, 'root': native.as_posix(), 'updates': length})
-        write(man_path, man)
+        fast_manifest = sys.version_info < (3, 13) and lag16_schedule(cfg, length)
+        write(man_path, man, encode=manifest_json if fast_manifest else None)
     return s, path, native
 
 
@@ -2767,26 +2855,37 @@ def scratch_kept_state(done, path_at=Path):
     return keep
 
 
-def validate_scratch_stage(stage):
-    """Authenticate retained state before promoting an interrupted copy."""
-    def staged(path):
-        rel = path.relative_to(stage)
-        require('..' not in rel.parts and not any(is_link(stage / p) for p in (rel, *rel.parents)),
+def validate_scratch_stage(stage, *, mounted_cut=None):
+    """Authenticate retained state and, for a still-mounted wall cut, match its receipt prefix before unmount."""
+    def staged(path, root=stage):
+        rel = path.relative_to(root)
+        require('..' not in rel.parts and not any(is_link(root / p) for p in (rel, *rel.parents)),
                 f'{path} leaves the scratch stage or uses a link')
         return path
 
-    try:
-        marker = read(staged(stage / PERSIST_MARKER))
-        its = staged(stage / 'iterations')
+    def completed_prefix(root):
+        its = staged(root / 'iterations', root)
         done = []
         if its.exists():
             for iteration in sorted(its.iterdir()):
-                complete = staged(iteration / 'complete.json')
+                complete = staged(iteration / 'complete.json', root)
                 if complete.exists():
                     require(complete.is_file(), f'invalid completed receipt {complete}')
                     done.append(iteration)
         require([p.name for p in done] == [f'{i:06d}' for i in range(len(done))],
-                f'{stage} has a noncontiguous completed iteration prefix')
+                f'{root} has a noncontiguous completed iteration prefix')
+        return done
+
+    try:
+        marker = read(staged(stage / PERSIST_MARKER))
+        done = completed_prefix(stage)
+        if mounted_cut is not None:
+            live = completed_prefix(mounted_cut)
+            require(not staged(stage / 'completion.json').exists() and len(live) == len(done),
+                    f'{stage} differs from the mounted wall cut')
+            for source, copy in zip(live, done):
+                require((source / 'complete.json').read_bytes() == (copy / 'complete.json').read_bytes(),
+                        f'{copy} receipt differs from the mounted wall cut')
         keep = scratch_kept_state(done, staged)
         expected = {staged(path).relative_to(stage).as_posix(): digest for path, digest in keep.items()}
         require(isinstance(marker, dict) and marker.get('kept') == expected,
@@ -2924,13 +3023,13 @@ def unmount(native, tries=20):
             f'{native} is still mounted or not empty after the unmount')
 
 
-def run_reaped(arm, config_path, deadline, logs, native, follower=None):
+def run_reaped(arm, config_path, deadline, logs, native, follower=None, *, lag_snapshot=None):
     """run_trainer (or the followed trainer's run) with the reaper running beside it in this (the chain's)
     process; returns (code, killed, files reaped)."""
     import threading
     log = monitor_module().opening_log_path(native) if arm.get('mull_monitor') else None
     # collection_policy_lag_v1: the reaper keeps the running update's behaviour state (Reaper).
-    lag = Path(config_path).exists() and bool(read(config_path).get('collection_policy_lag_v1'))
+    lag = Path(config_path).exists() and (lag_snapshot or Lag16Snapshot()).lagged(config_path)
     stop, count, reaper = threading.Event(), [0], Reaper(native, log, lag)
 
     def loop():
@@ -2959,13 +3058,26 @@ def scratch_settle(arm, root, cdir, man, instance=None):
         seg = segs[s]
         native = Path(seg['root'])
         tmp = cdir / f'.{native.name}.persist'
-        if tmp.exists() and not mounted(native) and (not native.exists() or not any(native.iterdir())):
-            marker = tmp / PERSIST_MARKER
-            if marker.exists() or is_link(marker):
-                validate_scratch_stage(tmp)
+        marker = tmp / PERSIST_MARKER
+        # A marked wall cut can be interrupted before unmount. Settle it on this start, or a reset
+        # would leave the copy eligible to advance the boundary on a later start under the same STOP.
+        staged = tmp.exists()
+        on_scratch = staged and mounted(native)
+        marked = staged and (marker.exists() or is_link(marker))
+        cut = marked and on_scratch and s == len(segs) - 1 and not (native / 'completion.json').exists()
+        if cut or (staged and not on_scratch and (not native.exists() or not any(native.iterdir()))):
+            if marked:
+                validate_scratch_stage(tmp, mounted_cut=native if cut else None)
+                if cut:  # the marker may be visible before either sync in persist succeeds
+                    fsync_path(marker)
+                    fsync_path(tmp)
                 with retention.index_lock(cdir / 'chain.json'):
-                    os.rename(tmp, native)  # the driver stopped between the unmount and the rename
+                    if cut:
+                        unmount(native)
+                    os.rename(tmp, native)
                     fsync_path(native.parent)  # as persist: the rename is durable before the commit names it
+                if cut:
+                    shutil.rmtree(scratch_dir(arm, cdir, native), ignore_errors=True)
                 if guarded(man):  # a guarded chain: its tree again before the commit line and the log
                     carried_trees_unlinked(root, cdir.name)
                 record_commit(cdir, man, s, 'scratch-swap', instance)
@@ -3297,7 +3409,8 @@ def drive_locked(a, arm, root, cdir, man_path, follower=None):
             time.sleep(poll)
             continue
         waiting = None
-        s, path, native = current_segment(arm, man, man_path, a.ledger_source)
+        snapshot = Lag16Snapshot() if scratch and arm['segment_updates'] == 16 else None
+        s, path, native = current_segment(arm, man, man_path, a.ledger_source, lag_snapshot=snapshot)
         carried_segment_ok(man, arm, cdir, native)  # a carried chain: before the mount, quarantine and run
         if scratch:
             scratch_link(arm, cdir, native)
@@ -3307,10 +3420,11 @@ def drive_locked(a, arm, root, cdir, man_path, follower=None):
             if attempts_of != s:
                 attempts, attempts_of = [], s
             first = completed(native)  # the iterations this attempt finds complete (none after a scratch reset)
-        if scratch and follower is not None:
-            code, killed, reaped = run_reaped(arm, path, deadline, cdir, native, follower=follower)
-        elif scratch:
-            code, killed, reaped = run_reaped(arm, path, deadline, cdir, native)  # main's call, unchanged
+        if scratch:
+            options = {} if follower is None else {'follower': follower}
+            if snapshot is not None:
+                options['lag_snapshot'] = snapshot
+            code, killed, reaped = run_reaped(arm, path, deadline, cdir, native, **options)
         elif follower is not None:
             code, killed = follower.run(path, deadline)
         else:

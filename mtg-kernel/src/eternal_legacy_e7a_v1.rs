@@ -2071,6 +2071,11 @@ pub(crate) fn drive(
             Ok(true)
         }
         E7aOpV1::GambleV1 => {
+            #[cfg(feature = "popular-202612-fixtures")]
+            if crate::popular_w09_v1::self_search_blocked(state, controller, controller) {
+                gamble_finish(state, controller, None)?;
+                return Ok(false);
+            }
             let cards = library_cards(state, controller, |_| true);
             if cards.is_empty() {
                 gamble_finish(state, controller, None)?;
@@ -2281,6 +2286,10 @@ fn gamble_finish(
         Ok(Some(card)) => crate::engine::commit_discarded_card(state, card),
         Ok(None) => {}
         Err(error) => return Err(format!("Gamble's random discard failed: {error:?}")),
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w09_v1::shuffle_if_blocked(state, player)? {
+        return Ok(());
     }
     shuffle(state, player)
 }
@@ -3078,7 +3087,7 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
     let live = state.objects.get(object);
     let def = &CARD_DEFS[live.card_def as usize];
     let own_green = def
-        .primary_mana_ability_choices(live.v4.chosen_color)
+        .primary_mana_ability_choices(live.mana_choice_color())
         .contains(&ManaColor::G)
         || def
             .additional_mana_abilities

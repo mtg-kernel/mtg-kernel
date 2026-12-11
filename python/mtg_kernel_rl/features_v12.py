@@ -964,6 +964,8 @@ def _validate_legend_menu(observation: dict[str, Any], actions: list[dict[str, A
 FACE_DOWN_SENTINEL_IDS = frozenset({417, 418})
 STACK_TARGET_CARD_ERROR = ("a stack target's action object and its source row carry different cards "
                            "(native InvalidReference)")
+PENDING_EFFECT_SOURCE_CARD_ERROR = ("a pending effect's action source and its record row carry different cards "
+                                    "(native InvalidReference)")
 CARD_REF_KEYS = frozenset({"arena_id", "card_db_id", "owner", "controller", "zone", "zone_change_count"})
 """Face-down creature and Face-down card: the cards a face-down object's
 public reference shows (pinned by the Rust fixture)."""
@@ -2081,6 +2083,16 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
     records = base["extensions"]["historical_public_sources"]
     pending_record = next((index for index, record in enumerate(records)
                            if record["context"]["kind"] == "pending_effect"), None)
+    if pending_record is not None:
+        # flat_visible_action_object_extension_aware_v4 uses the public token
+        # only for a Source matching this exact pending record. The record's
+        # model row uses the actor's private key. validate_cached_tables
+        # rejects a mismatch, even when the granted menu would hide it.
+        public_source = raw["extensions"]["historical_public_sources"][pending_record]["source"]
+        source_node = rule_h.record_nodes[pending_record]
+        if (frozen_v4._card_token(public_source) != object_tokens[source_node]
+                and any(action["semantic"].get("source") == public_source for action in public_actions)):
+            raise FeatureSchemaError(PENDING_EFFECT_SOURCE_CARD_ERROR)
     action_rows, ref_rows, ref_tokens, ref_actions, ref_nodes = [], [], [], [], []
     rows_registry = registry
     if admission.trigger_targets and base["projection"]["engine_context"]["pending_triggers"][0]["source"] is None:

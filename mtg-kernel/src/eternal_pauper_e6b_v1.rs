@@ -1679,7 +1679,7 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
     let own = definition(state, object)
         .map(|def| {
             if printed_active {
-                def.primary_mana_ability_choices(live.v4.chosen_color)
+                def.primary_mana_ability_choices(live.mana_choice_color())
             } else {
                 Vec::new()
             }

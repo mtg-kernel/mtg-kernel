@@ -118,6 +118,11 @@ pub enum GeneralAnswerV36 {
         choice: Box<crate::copy_entry_v1::Requirement>,
         index: u16,
     },
+    #[cfg(feature = "popular-202612-fixtures")]
+    ExileOrderV1 {
+        choice: Box<crate::event::popular_exile_v1::ChoiceV1>,
+        index: u16,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GeneralChoiceV36 {
@@ -164,6 +169,37 @@ pub enum GeneralChoiceV36 {
         choice: Box<crate::copy_entry_v1::Requirement>,
         original_sha256: String,
     },
+    #[cfg(feature = "popular-202612-fixtures")]
+    ExileOrderV1 {
+        choice: Box<crate::event::popular_exile_v1::ChoiceV1>,
+        original_sha256: Option<String>,
+    },
+}
+
+impl GeneralChoiceV36 {
+    // These decisions borrow the operation checkpoint directly, before
+    // any entry journal is required. The digest binds the complete origin.
+    fn replay_origin(&self) -> Option<&str> {
+        match self {
+            Self::ReanimateMetamorphV1 {
+                original_sha256, ..
+            }
+            | Self::CopyEntryOptionV1 {
+                original_sha256, ..
+            }
+            | Self::VialMetamorphV1 {
+                original_sha256, ..
+            }
+            | Self::ShowAndTellV1 {
+                original_sha256, ..
+            } => Some(original_sha256),
+            #[cfg(feature = "popular-202612-fixtures")]
+            Self::ExileOrderV1 {
+                original_sha256, ..
+            } => original_sha256.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// Hallow borrows the existing operation replay without opting into any
@@ -271,6 +307,9 @@ struct RunnerV1 {
     mage_names_v2: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     metamorph_mage_copies: Vec<mage_entry::MetamorphCopyV1>,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    creature_entries: Vec<crate::copy_entry_v1::CreatureEntryPlanV1>,
     #[serde(skip)]
     copy_resolution: Option<Box<CopyResolutionV1>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -720,6 +759,8 @@ pub(crate) fn with_ravenous_replay_borrow_v51(
         mage_plans: Vec::new(),
         mage_names_v2: true,
         metamorph_mage_copies: Vec::new(),
+        #[cfg(feature = "popular-202612-fixtures")]
+        creature_entries: Vec::new(),
         copy_resolution: None,
         show_and_tell_entries: Vec::new(),
         original_stack: enclosing.original_stack.clone(),
@@ -947,6 +988,14 @@ pub(crate) fn begin_batch(state: &mut GameState) {
         runtime.batch_depth += 1;
     }
 }
+pub(crate) fn batched_return_source(card_def: u16) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w08_v1::starcage_definition(card_def) {
+        return true;
+    }
+    crate::banishing_light_v1::owns_definition(card_def)
+}
+
 pub(crate) fn defer_departure(
     state: &mut GameState,
     source: crate::ids::ObjectId,
@@ -955,7 +1004,7 @@ pub(crate) fn defer_departure(
     let scoped = state.engine.linked_exile_records.iter().any(|link| {
         link.source.source == source
             && link.source.zone_change_count == generation
-            && crate::banishing_light_v1::owns_definition(link.source.card_def)
+            && batched_return_source(link.source.card_def)
     });
     let Some(runtime) = state.engine.linked_aura_operation_v1.runtime.as_mut() else {
         return false;
@@ -1287,6 +1336,13 @@ pub(crate) fn prepare_hallow_batch(
 }
 
 fn potential_operation(state: &GameState) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w08_v1::starcage_links(state)
+        || crate::copy_entry_v1::creature_observer_waiting(state)
+        || crate::event::popular_exile_v1::may_need_choice(state)
+    {
+        return true;
+    }
     if crate::eternal_prevention_order_v1::may_need_choice(state) {
         return true;
     }
@@ -1333,6 +1389,10 @@ fn potential_operation(state: &GameState) -> bool {
 
 fn operation_has_color_entry(state: &GameState, operation: &OperationV1) -> bool {
     let selected = |event: &ProposedEvent| {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if crate::copy_entry_v1::precommit_creature_menu(state, event).is_some() {
+            return true;
+        }
         crate::heraldic_banner_v1::choice(state, event, 0).is_ok_and(|choice| choice.is_some())
             || crate::banner_of_kinship_v1::entry::choice(state, event, 0)
                 .is_ok_and(|choice| choice.is_some())
@@ -1947,6 +2007,8 @@ fn replay_general_input_v1(
         mage_start: None,
         mage_plans: Vec::new(),
         metamorph_mage_copies: Vec::new(),
+        #[cfg(feature = "popular-202612-fixtures")]
+        creature_entries: Vec::new(),
         copy_resolution: None,
         show_and_tell_entries: Vec::new(),
         mage_names_v2: mage_names_v2
@@ -2154,15 +2216,7 @@ fn replay_general_input_v1(
                     operation_history_index,
                     used_banner: runner.used_banner,
                 }));
-        } else if runner.mage_start.is_some()
-            || matches!(
-                choice,
-                GeneralChoiceV36::ReanimateMetamorphV1 { .. }
-                    | GeneralChoiceV36::CopyEntryOptionV1 { .. }
-                    | GeneralChoiceV36::VialMetamorphV1 { .. }
-                    | GeneralChoiceV36::ShowAndTellV1 { .. }
-            )
-        {
+        } else if runner.mage_start.is_some() || choice.replay_origin().is_some() {
             let confirmed_show_answers_sha256 = (!answers.is_empty()
                 && matches!(&choice, GeneralChoiceV36::ShowAndTellV1 { choice, .. } if choice.physical.is_none()))
                 .then(|| {
@@ -2494,7 +2548,7 @@ pub(crate) fn return_departures(
     crate::step_bound_v1::crossed_v1(state)?;
     let mut records = Vec::new();
     state.engine.linked_exile_records.retain(|record| {
-        let selected = crate::banishing_light_v1::owns_definition(record.source.card_def)
+        let selected = batched_return_source(record.source.card_def)
             && departures.contains(&(record.source.source, record.source.zone_change_count));
         if selected {
             records.push(*record);
@@ -2508,7 +2562,10 @@ pub(crate) fn return_departures(
         let mut reasons = vec![None; records.len()];
         let mut choices = Vec::new();
         for (index, record) in records.iter().copied().enumerate() {
-            if crate::banishing_light_v1::original_token(state, record)? {
+            // Starcage links only nontokens. Banishing Light records tokens
+            // and owns the additional history used for Aura choices.
+            let banishing = crate::banishing_light_v1::owns_definition(record.source.card_def);
+            if banishing && crate::banishing_light_v1::original_token(state, record)? {
                 reasons[index] = Some(NoReturnV1::TokenCannotReturn);
             } else if !state.objects.try_get(record.exiled).is_some_and(|live| {
                 live.zone == Zone::Exile
@@ -2516,9 +2573,10 @@ pub(crate) fn return_departures(
                     && state.exile.contains(&record.exiled)
             }) {
                 reasons[index] = Some(NoReturnV1::RecipientDeparted);
-            } else if crate::card_def::CARD_DEFS[state.objects.get(record.exiled).card_def as usize]
-                .attachment
-                .is_some()
+            } else if banishing
+                && crate::card_def::CARD_DEFS[state.objects.get(record.exiled).card_def as usize]
+                    .attachment
+                    .is_some()
             {
                 let choice = crate::linked_aura_return_v1::prepare(state, record)?;
                 choices.push((index, choice));
@@ -2720,19 +2778,7 @@ fn validate_entry_checkpoint(
         .linked_aura_operation_v1
         .pending_meddling_mage_v1
     {
-        let names_v2 = if let GeneralChoiceV36::ReanimateMetamorphV1 {
-            original_sha256, ..
-        }
-        | GeneralChoiceV36::CopyEntryOptionV1 {
-            original_sha256, ..
-        }
-        | GeneralChoiceV36::VialMetamorphV1 {
-            original_sha256, ..
-        }
-        | GeneralChoiceV36::ShowAndTellV1 {
-            original_sha256, ..
-        } = &pending.choice
-        {
+        let names_v2 = if let Some(original_sha256) = pending.choice.replay_origin() {
             if pending.operation_history_index.is_some()
                 || !origin_digest_matches(original_sha256, &pending.original)
             {
@@ -2963,6 +3009,8 @@ fn general_choice_source(choice: &GeneralChoiceV36) -> Option<crate::ids::Object
         }
         GeneralChoiceV36::HallowV1 { choice } => Some(hallow_decision_source(choice)),
         GeneralChoiceV36::CopyEntryOptionV1 { choice, .. } => Some(choice.physical.source),
+        #[cfg(feature = "popular-202612-fixtures")]
+        GeneralChoiceV36::ExileOrderV1 { choice, .. } => Some(choice.source),
     }
 }
 
@@ -3050,6 +3098,10 @@ fn decision(state: &GameState) -> Result<Decision, String> {
         .as_ref()
     {
         return Ok(match &pending.choice {
+            #[cfg(feature = "popular-202612-fixtures")]
+            GeneralChoiceV36::ExileOrderV1 { .. } => {
+                return Err("exile order cannot use a Banner checkpoint".into())
+            }
             GeneralChoiceV36::TokenEquipmentV48 { .. }
             | GeneralChoiceV36::FakeAuraV50 { .. }
             | GeneralChoiceV36::KinshipV1 { .. }
@@ -3147,6 +3199,10 @@ fn hallow_choice_offers(choice: &HallowChoiceV1, action: &Action) -> bool {
 
 fn general_choice_offers(choice: &GeneralChoiceV36, action: &Action) -> bool {
     match (choice, action) {
+        #[cfg(feature = "popular-202612-fixtures")]
+        (GeneralChoiceV36::ExileOrderV1 { choice, .. }, Action::ChooseEffectOption(index)) => {
+            choice.outcomes.get(usize::from(*index)).is_some()
+        }
         (GeneralChoiceV36::CopyEntryOptionV1 { choice, .. }, Action::ChooseEffectOption(index)) => {
             choice.options.get(usize::from(*index)).is_some()
         }
@@ -3170,7 +3226,7 @@ fn general_choice_offers(choice: &GeneralChoiceV36, action: &Action) -> bool {
             Action::FinishEffectSelection,
         ) => true,
         (GeneralChoiceV36::KinshipV1 { .. }, Action::ChooseEffectOption(index)) => {
-            crate::creature_types_v60::CreatureTypeV60::from_choice_index(*index).is_some()
+            crate::creature_types_v60::CreatureTypeV60::engine_choice(*index).is_some()
         }
         (
             GeneralChoiceV36::FakeAuraV50 { choice, .. },
@@ -4714,6 +4770,96 @@ fn prepare_copy_requirement(
     let Some(choice) = crate::copy_entry_v1::requirement(state, player, copy)? else {
         return Ok(true);
     };
+    copy.entry_answer = request_copy_option(state, choice)?;
+    Ok(copy.entry_answer.is_some())
+}
+
+/// Public replacements have no hidden targets. Keep the outcome descriptions
+/// adjacent to the driver's option indices, including the trigger source.
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) fn pending_exile_order(
+    state: &GameState,
+) -> Option<&crate::event::popular_exile_v1::ChoiceV1> {
+    let owner = &state.engine.linked_aura_operation_v1;
+    let choice = owner
+        .pending_meddling_mage_v1
+        .as_ref()
+        .map(|p| &p.choice)
+        .or_else(|| owner.pending_kinship_v1.as_ref().map(|p| &p.choice))
+        .or_else(|| {
+            owner
+                .pending_token_attachment_v48
+                .as_ref()
+                .map(|p| &p.choice)
+        })?;
+    let GeneralChoiceV36::ExileOrderV1 { choice, .. } = choice else {
+        return None;
+    };
+    Some(choice)
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) fn choose_exile(
+    state: &mut GameState,
+    choice: crate::event::popular_exile_v1::ChoiceV1,
+) -> Result<Option<crate::event::popular_exile_v1::OutcomeV1>, String> {
+    let runner = state
+        .engine
+        .linked_aura_operation_v1
+        .runtime
+        .as_ref()
+        .ok_or("exile order lacks an enclosing operation")?;
+    if runner.checkpoint.is_some() {
+        return Ok(None);
+    }
+    if let Some(answer) = runner.answers.get(runner.cursor) {
+        let GeneralAnswerV36::ExileOrderV1 {
+            choice: expected,
+            index,
+        } = answer
+        else {
+            return Err("replayed exile answer changed kind".into());
+        };
+        if **expected != choice {
+            return Err("replayed exile choice changed victim or outcomes".into());
+        }
+        let selected = *choice
+            .outcomes
+            .get(usize::from(*index))
+            .ok_or("invalid exile replacement")?;
+        state
+            .engine
+            .linked_aura_operation_v1
+            .runtime
+            .as_mut()
+            .unwrap()
+            .cursor += 1;
+        return Ok(Some(selected));
+    }
+    let snapshot = mage_checkpoint_world(state, runner)?;
+    let choice = GeneralChoiceV36::ExileOrderV1 {
+        choice: Box::new(choice),
+        // If a name journal is already open, the enclosing operation
+        // authenticates against that same journal through all later answers.
+        original_sha256: runner
+            .mage_start
+            .is_none()
+            .then(|| runner.original_sha256.clone()),
+    };
+    state
+        .engine
+        .linked_aura_operation_v1
+        .runtime
+        .as_mut()
+        .unwrap()
+        .checkpoint = Some((Box::new(snapshot), choice));
+    Ok(None)
+}
+
+pub(crate) fn request_copy_option(
+    state: &mut GameState,
+    choice: crate::copy_entry_v1::Requirement,
+) -> Result<Option<crate::copy_entry_v1::EntryAnswer>, String> {
     let runner = state
         .engine
         .linked_aura_operation_v1
@@ -4731,12 +4877,10 @@ fn prepare_copy_requirement(
         if **expected != choice {
             return Err("chained copy menu changed".into());
         }
-        copy.entry_answer = Some(
-            *choice
-                .options
-                .get(usize::from(*index))
-                .ok_or("invalid chained copy answer")?,
-        );
+        let answer = *choice
+            .options
+            .get(usize::from(*index))
+            .ok_or("invalid chained copy answer")?;
         state
             .engine
             .linked_aura_operation_v1
@@ -4744,7 +4888,7 @@ fn prepare_copy_requirement(
             .as_mut()
             .unwrap()
             .cursor += 1;
-        return Ok(true);
+        return Ok(Some(answer));
     }
     let snapshot = mage_checkpoint_world(state, runner)?;
     let original_sha256 = runner.original_sha256.clone();
@@ -4761,7 +4905,64 @@ fn prepare_copy_requirement(
             original_sha256,
         },
     ));
-    Ok(false)
+    Ok(None)
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) fn creature_entry_plan(
+    state: &GameState,
+    host: crate::state::ObjectLinkV4,
+) -> Option<&crate::copy_entry_v1::CreatureEntryPlanV1> {
+    state
+        .engine
+        .linked_aura_operation_v1
+        .runtime
+        .as_ref()?
+        .creature_entries
+        .iter()
+        .find(|plan| plan.host == host)
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+fn prepare_creature_entries(
+    state: &mut GameState,
+    events: &[ProposedEvent],
+) -> Result<bool, String> {
+    let mut menus: Vec<_> = events
+        .iter()
+        .filter_map(|event| crate::copy_entry_v1::precommit_creature_menu(state, event))
+        .collect();
+    menus.sort_by_key(|menu| menu.player != state.active_player);
+    for menu in menus {
+        let physical = menu.physical;
+        let player = menu.player;
+        let host = crate::state::ObjectLinkV4 {
+            object: physical.source,
+            zone_change_count: physical
+                .zone_change_count
+                .checked_add(1)
+                .ok_or("entry generation overflow")?,
+        };
+        if creature_entry_plan(state, host).is_some() {
+            continue;
+        }
+        let Some(answer) = request_copy_option(state, menu)? else {
+            return Ok(false);
+        };
+        let mut plan = crate::copy_entry_v1::CreatureEntryPlanV1::capture(state, physical, answer)?;
+        if !plan.prepare_name(state, physical, player)? {
+            return Ok(false);
+        }
+        state
+            .engine
+            .linked_aura_operation_v1
+            .runtime
+            .as_mut()
+            .ok_or("creature copy lost its replay owner")?
+            .creature_entries
+            .push(plan);
+    }
+    Ok(true)
 }
 
 fn pay_copy_entry_cost(
@@ -4927,6 +5128,10 @@ pub(crate) fn prepare_entry_colors(
                 return Ok(true);
             }
         }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if !prepare_creature_entries(state, events)? {
+        return Ok(false);
     }
     let colors = capture_color_plans(state, events)?;
     let kinship = capture_kinship_plans(state, events)?;
@@ -5411,6 +5616,13 @@ pub(crate) fn commit_entry_color(
 
 fn equipment_decision_v48(choice: &GeneralChoiceV36) -> Result<Decision, String> {
     match choice {
+        #[cfg(feature = "popular-202612-fixtures")]
+        GeneralChoiceV36::ExileOrderV1 { choice, .. } => Ok(Decision::ChooseEffectOption {
+            player: choice.chooser(),
+            source: choice.source,
+            option_count: u16::try_from(choice.outcomes.len())
+                .map_err(|_| "too many exile replacements")?,
+        }),
         GeneralChoiceV36::CopyEntryOptionV1 { choice, .. } => Ok(Decision::ChooseEffectOption {
             player: choice.player,
             source: choice.physical.source,
@@ -5449,7 +5661,7 @@ fn equipment_decision_v48(choice: &GeneralChoiceV36) -> Result<Decision, String>
         GeneralChoiceV36::KinshipV1 { choice, .. } => Ok(Decision::ChooseEntryCreatureTypeV1 {
             player: choice.controller,
             entry_ordinal: choice.ordinal,
-            types: crate::creature_types_v60::CreatureTypeV60::ALL.to_vec(),
+            types: crate::creature_types_v60::CreatureTypeV60::ENGINE_CHOICES.to_vec(),
         }),
         GeneralChoiceV36::FakeAuraV50 { choice, .. } => Ok(Decision::ChooseEffectTargets {
             player: choice.owner,
@@ -5502,6 +5714,15 @@ fn answer_equipment_checkpoint_v48(
     action: Action,
 ) -> Result<GeneralAnswerV36, String> {
     match (choice, action) {
+        #[cfg(feature = "popular-202612-fixtures")]
+        (GeneralChoiceV36::ExileOrderV1 { choice, .. }, Action::ChooseEffectOption(index))
+            if choice.outcomes.get(usize::from(index)).is_some() =>
+        {
+            Ok(GeneralAnswerV36::ExileOrderV1 {
+                choice: choice.clone(),
+                index,
+            })
+        }
         (GeneralChoiceV36::CopyEntryOptionV1 { choice, .. }, Action::ChooseEffectOption(index))
             if choice.options.get(usize::from(index)).is_some() =>
         {
@@ -5570,7 +5791,7 @@ fn answer_equipment_checkpoint_v48(
         (GeneralChoiceV36::KinshipV1 { choice, .. }, Action::ChooseEffectOption(index)) => {
             Ok(GeneralAnswerV36::KinshipV1 {
                 choice: choice.clone(),
-                chosen: crate::creature_types_v60::CreatureTypeV60::from_choice_index(index)
+                chosen: crate::creature_types_v60::CreatureTypeV60::engine_choice(index)
                     .ok_or("Kinship type index outside full legal domain")?,
             })
         }
@@ -6036,6 +6257,8 @@ pub(crate) fn tamper_drake_saved_output_runtime_for_test(state: &mut GameState) 
         original_world_v50: None,
         active_fake_aura_entry_v50: None,
         metamorph_mage_copies: Vec::new(),
+        #[cfg(feature = "popular-202612-fixtures")]
+        creature_entries: Vec::new(),
         copy_resolution: None,
         show_and_tell_entries: Vec::new(),
     };
@@ -6153,6 +6376,8 @@ mod runner_serde_tests {
             mage_plans: Vec::new(),
             mage_names_v2,
             metamorph_mage_copies: Vec::new(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            creature_entries: Vec::new(),
             copy_resolution: None,
             show_and_tell_entries: Vec::new(),
         }

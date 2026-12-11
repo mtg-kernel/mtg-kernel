@@ -170,6 +170,8 @@ pub(crate) fn effect_cond(cond: &EffectCond, env: &Env, out: &mut Collector) {
                     // the read of whether it was paid.
                     let _ = minimum_mana_value;
                 }
+                #[cfg(feature = "popular-202612-fixtures")]
+                OptionalAdditionalCostDef::BlightOneV1 => {}
                 OptionalAdditionalCostDef::Bargain => {}
                 OptionalAdditionalCostDef::Casualty(minimum_power) => {
                     // The sacrificed creature's power bound is a cost fact.
@@ -231,6 +233,8 @@ pub(crate) fn effect_cond(cond: &EffectCond, env: &Env, out: &mut Collector) {
         EffectCond::OpponentLostLifeThisTurn | EffectCond::ControllersTurnV1 => {
             out.atoms.push(Atom::Opaque);
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EffectCond::ControllerGainedLifeAtLeastV1(_) => out.atoms.push(Atom::Opaque),
         EffectCond::ControllerAttackedThisTurn => {
             out.read(
                 RelF::You,
@@ -768,7 +772,11 @@ pub(crate) fn permanent_filter(filter: PermanentFilter) -> (ObjF, Option<RelF>) 
             (ObjF::Typed(CardTypeF::Creature), None)
         }
         // Vocabulary gap: ObjF has no nontoken refinement of a type class.
+        #[cfg(feature = "popular-202612-fixtures")]
+        PermanentFilter::NontokenBlackCreatureV1 => (ObjF::Typed(CardTypeF::Creature), None),
         PermanentFilter::NontokenArtifactV1 => (ObjF::Typed(CardTypeF::Artifact), None),
+        #[cfg(feature = "popular-202612-fixtures")]
+        PermanentFilter::AnyV1 => (ObjF::Permanent, None),
     }
 }
 

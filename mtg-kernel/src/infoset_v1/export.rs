@@ -848,6 +848,55 @@ pub(crate) fn same_name_hand_v1<'a>(
     out
 }
 
+/// A waiting Storm trigger already names both its source and the exact cast
+/// event. Preserve that public link across the observed stack departure, even
+/// though the move starts a new span. A lapse, another move or a finished
+/// trigger gives no such link. The cast's origin stays subject to the usual
+/// projection, including the hidden-hand receipt placeholder.
+fn live_storm_markers_v1(
+    state: &GameState,
+    projection: &ProjectionV1,
+) -> Result<BTreeSet<(usize, ObjectId)>, ExportErrorV1> {
+    let mut markers = BTreeSet::new();
+    for row in &state.stack {
+        let Some(crate::effect::EffectOp::CreateStormCopies { binding }) = &row.inline_effect
+        else {
+            continue;
+        };
+        let contract = binding.source_contract;
+        let spell = contract.source;
+        let at = binding.spell_cast_event_index as usize;
+        let Some(cast) = projection.tracked_at(spell, contract.zone_change_count) else {
+            continue;
+        };
+        let Some(end) = cast.end else {
+            continue;
+        };
+        if end.split
+            && end.from == Zone::Stack
+            && projection
+                .current_span(spell)
+                .is_some_and(|s| s.start_item == end.item)
+            && projection
+                .event_observed
+                .get(at)
+                .is_some_and(|seen| seen.contains(&spell))
+            && state.engine.event_history.get(at)
+                == Some(&crate::event::CommittedEvent::SpellCast {
+                    spell,
+                    controller: contract.controller,
+                })
+        {
+            markers.insert((at, spell));
+        }
+    }
+    if !markers.is_empty() {
+        crate::engine::validate_storm_cast_receipts_v1(state)
+            .map_err(stack_continuation_refusal_v1)?;
+    }
+    Ok(markers)
+}
+
 /// The exported state of one viewer at one decision.
 pub(crate) fn export_v1(
     input: &ExportInputV1<'_>,
@@ -1938,6 +1987,7 @@ fn export_versioned(
             && r.class != ClassV1::Live
             && live_cast_origins.contains(&(r.object, r.generations.clone()))
     };
+    let storm_markers = live_storm_markers_v1(state, &projection)?;
     // Amendment 43.5's tombstones are `H:<e>:<k>`: e numbers past every
     // event and history-like record, k counts them in walk order.
     let paid_e = (state.engine.event_history.len() + record_count_v1(&tagged)) as u32;
@@ -1972,6 +2022,7 @@ fn export_versioned(
                 if r.class == ClassV1::Live
                     || linkable(&r)
                     || live_cast_origin(&r)
+                    || matches!(r.class, ClassV1::Event(e) if storm_markers.contains(&(e, o)))
                     || (raw_history && !pin)
                 {
                     let g = r
@@ -2011,6 +2062,18 @@ fn export_versioned(
                                         .unwrap_or_default()
                                 ),
                             ));
+                        }
+                        // In an archived offer, the cast origin and permission
+                        // inherit the source contract's object. For these
+                        // unlinked epochs the walker writes only the zeros and
+                        // ignores the returned id. No handle is needed.
+                        if r.cast_receipt
+                            && matches!(
+                                state.engine.event_history[e],
+                                crate::event::CommittedEvent::SpellResolutionOptionalCostOfferedV1 { .. }
+                            )
+                        {
+                            return Ok(Some((0, vec![0; r.generations.len()])));
                         }
                     }
                     let named = match r.class {
@@ -2300,6 +2363,8 @@ fn export_versioned(
     }
     let mut out: GameState = serde_json::from_value(tagged)
         .map_err(|e| refuse(RefusalCodeV1::R2, format!("the export does not load: {e}")))?;
+    crate::engine::ordinary_cleanup_v1::bind_exported_hand(state, &mut out)
+        .map_err(|detail| refuse(RefusalCodeV1::R2, detail))?;
     out.resample_future_randomness_for_search_v3(INFOSET_RNG_SEED_V1);
     let has_reveal_knowledge = reveal_evidence_v4.is_some();
     out.reveal_knowledge_v4 = reveal_evidence_v4.map(|evidence| {
@@ -2322,6 +2387,19 @@ fn export_versioned(
     // A reveal refusal's state carries placeholder references, which that
     // check would misread as a broken continuation.
     stack_continuation_assertions(&out)?;
+    // Rebinding the hand can make a cleanup decision exportable even when
+    // a spell's earlier departure became two unrelated history handles.
+    // Advance checks that pair before it can offer the discard. Keep the
+    // visibility refusals above and never join the old and new spans here.
+    if out
+        .engine
+        .pending_discard
+        .as_ref()
+        .is_some_and(|pending| crate::engine::ordinary_cleanup_v1::owns_discard(&out, pending))
+    {
+        crate::controlled_creature_grants_v1::validate_color_history(&out)
+            .map_err(|_| refuse(RefusalCodeV1::R2, R2_CLEANUP_COLOR_HISTORY_DETAIL_V1))?;
+    }
     let schema = if has_reveal_knowledge {
         super::INFOSET_SCHEMA_REVEAL_V4
     } else if recovery_v3 {
@@ -2381,6 +2459,9 @@ fn stack_continuation_refusal_v1(error: String) -> ExportErrorV1 {
 /// authenticate as a target or an ability source after the import.
 pub(crate) const R2_RESOLVED_COPY_DETAIL_V1: &str =
     "a resolved spell copy would not authenticate after the import";
+
+pub(crate) const R2_CLEANUP_COLOR_HISTORY_DETAIL_V1: &str =
+    "source color history would not authenticate before the cleanup discard";
 
 /// Lead ruling 7 (a), R1 `same_name_batch`: the first (epoch, ending span
 /// item, origin zone, twin) at which a live reference's object left a zone
@@ -2809,6 +2890,12 @@ fn rewrite_state(
                 return Err(refuse(RefusalCodeV1::R2, "engine shape"));
             };
             for (ek, ef) in em.iter_mut() {
+                if ek == "ordinary_cleanup_v1" {
+                    // Like players[].hand, this exact-hand snapshot is rebuilt
+                    // from the exported slots. Walking it would pin hidden
+                    // cards and preserve the opponent's native hand order.
+                    ef["hand"] = json!([]);
+                }
                 if ek == "event_history" {
                     if let Some(events) = ef.as_array_mut() {
                         for (e, event) in events.iter_mut().enumerate() {
