@@ -2066,16 +2066,25 @@ mod redirected_storm {
     /// zero-copy batch leaves no public copy requiring the physical card.
     #[test]
     fn a_returned_original_does_not_pin_the_opponents_hand_after_storm() {
+        use crate::eternal_cards_v1::e3::storm_cast_records_v1;
+        use crate::infoset_v1::{export::R1_SAME_NAME_HAND_REVEAL_DETAIL, HandleV1, RefusalCodeV1};
+
         let id = |name: &str| card_id_by_name(name).unwrap();
         let template = super::import_template();
         for (response, pip) in [("Remand", ManaColor::U), ("Reprieve", ManaColor::W)] {
             for before_trigger in [true, false] {
                 let lists = [
-                    vec![id("Brain Freeze"), id("Island"), id("Island")],
+                    vec![
+                        id("Brain Freeze"),
+                        id("Lotus Petal"),
+                        id("Island"),
+                        id("Island"),
+                    ],
                     vec![id(response), id("Island"), id("Island")],
                 ];
-                let mut state = copy_game(&lists, &[P0, P1]);
+                let mut state = copy_game(&lists, &[P0, P1, P0]);
                 let freeze = hand_card(&state, P0, id("Brain Freeze"));
+                let petal = hand_card(&state, P0, id("Lotus Petal"));
                 let bounce = hand_card(&state, P1, id(response));
                 state.players[0].mana_pool[ManaColor::U.pool_index()] = 2;
                 state.players[1].mana_pool[pip.pool_index()] = 2;
@@ -2092,10 +2101,48 @@ mod redirected_storm {
                     .unwrap();
                 super::pass_until_stack_empty(&mut state);
                 assert_eq!(state.objects.get(freeze).zone, Zone::Hand);
+                assert!(storm_cast_records_v1(&state).is_empty());
+                // Vintage retains the earlier stack payment until the next
+                // cast. That independent reference still trips the hand rule.
+                let has_payment = |game: &GameState| {
+                    game.eternal_v1
+                        .as_ref()
+                        .unwrap()
+                        .vintage
+                        .cast_mana
+                        .iter()
+                        .any(|paid| paid.spell.object == freeze)
+                };
+                assert!(has_payment(&state));
+                for (mode, export) in EXPORT_MODES {
+                    super::assert_export_refused(
+                        export(&token_input(&state, P1, &lists)),
+                        RefusalCodeV1::R1,
+                        R1_SAME_NAME_HAND_REVEAL_DETAIL,
+                        &format!("{response}, before trigger {before_trigger}, {mode}"),
+                    );
+                }
+                issue_and_step_for_test(&mut state, Action::CastSpell(petal)).unwrap();
+                super::pass_until_stack_empty(&mut state);
+                assert_eq!(state.objects.get(petal).zone, Zone::Battlefield);
+                assert_eq!(state.players[0].hand, [freeze]);
+                assert!(!has_payment(&state));
                 for (mode, export) in EXPORT_MODES {
                     let at = format!("{response}, before trigger {before_trigger}, {mode}");
                     let exported = export(&token_input(&state, P1, &lists))
                         .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    let slot = exported.state.players[0].hand[0];
+                    assert!(
+                        matches!(
+                            exported.handles[slot.0 as usize],
+                            HandleV1::U {
+                                owner: 0,
+                                pinned: false,
+                                ..
+                            }
+                        ),
+                        "{at}"
+                    );
                     super::import_and_resume(&template, &state, &exported, P1, &at);
                 }
             }
@@ -2147,8 +2194,13 @@ mod redirected_storm {
         // finished and even if the original was later redirected.
         let reload_legacy = |mut game: GameState| -> GameState {
             e3_mut(&mut game).storm_casts.push(old_record.clone());
-            let restored = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
+            let mut restored: GameState =
+                serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
             crate::engine::validate_storm_cast_receipts_v1(&restored).unwrap();
+            // The observer keeps these journals outside the saved game. Carry
+            // the actual observations forward across the legacy reload.
+            restored.observation_journal = game.observation_journal;
+            restored.reveal_meaning_v3 = game.reveal_meaning_v3;
             restored
         };
         let template = super::import_template();
@@ -2288,6 +2340,32 @@ mod redirected_storm {
                         .unwrap_or_else(|error| panic!("{at}: {error}"));
                     let restored = imported.game_state();
                     let trigger = restored.stack.last().unwrap();
+                    let Some(crate::effect::EffectOp::CreateStormCopies { binding }) =
+                        &trigger.inline_effect
+                    else {
+                        panic!("{at}: expected the waiting Storm trigger");
+                    };
+                    let marker = binding.spell_cast_event_index as usize;
+                    assert_eq!(
+                        restored.engine.event_history.get(marker),
+                        Some(&CommittedEvent::SpellCast {
+                            spell: trigger.source,
+                            controller: P0
+                        }),
+                        "{at}"
+                    );
+                    if countered && viewer == P1 {
+                        assert!(
+                            matches!(
+                                restored.engine.event_history.get(marker - 1),
+                                Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                                    if receipt.spell != trigger.source
+                                        && receipt.origin_zone_change_count == 0
+                                        && receipt.stack_zone_change_count == 0
+                            ),
+                            "{at}: the original hand receipt remains projected"
+                        );
+                    }
                     check_choices(
                         &resolve_trigger(restored.clone()),
                         trigger.source,
