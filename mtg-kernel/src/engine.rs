@@ -44502,6 +44502,8 @@ fn pay_spell_plan_wide_v59(
             .0
             .remove(index);
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w07_v1::restrict_tablet_surplus(state, player, plan);
     #[cfg(feature = "standard-magezero-fixtures")]
     if plan.life_paid > 0 {
         event::propose_and_commit(state, ProposedEvent::life_payment(player, plan.life_paid));
@@ -44591,14 +44593,15 @@ pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::Pay
             .0
             .remove(index);
     }
-    #[cfg(feature = "popular-202612-fixtures")]
-    crate::popular_w03_v1::after_payment(state, player);
     // Eldrazi Temple's mana a colorless Eldrazi spell left over stays
     // restricted.
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_legacy_e5b_v1::restrict_temple_surplus(state, player, plan);
     #[cfg(feature = "popular-202612-fixtures")]
     crate::popular_w07_v1::restrict_tablet_surplus(state, player, plan);
+    // Only ordinary red can remain as firebending mana.
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w03_v1::after_payment(state, player);
     #[cfg(feature = "standard-magezero-fixtures")]
     if plan.life_paid > 0 {
         event::propose_and_commit(state, ProposedEvent::life_payment(player, plan.life_paid));

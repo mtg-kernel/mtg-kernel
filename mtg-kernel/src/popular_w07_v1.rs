@@ -430,19 +430,11 @@ pub(crate) fn restrict_red(state: &mut GameState, player: PlayerId, source: Obje
         .extend(std::iter::repeat_n(unit, usize::from(count)));
 }
 
-// Each automatic double tap pays at least one unit. As for Eldrazi Temple,
-// the unspent part of the second unit keeps its restriction.
+// Bind only surviving units. The planner has already distinguished these
+// from the starting pool and from other sources' red mana.
 pub(crate) fn restrict_tablet_surplus(state: &mut GameState, player: PlayerId, plan: &PaymentPlan) {
-    let r = ManaColor::R.pool_index();
-    let mut remaining = plan.surplus[r].saturating_sub(plan.pool_used[r]);
-    for &(source, color) in &plan.taps {
-        if remaining == 0 {
-            break;
-        }
-        if color == ManaColor::R && tablet(state, source) {
-            restrict_red(state, player, source, 1);
-            remaining -= 1;
-        }
+    for &source in &plan.tablet_surplus {
+        restrict_red(state, player, source, 1);
     }
 }
 

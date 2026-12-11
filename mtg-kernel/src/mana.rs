@@ -185,8 +185,9 @@ pub struct PaymentPlan {
     /// Newly tapped sources and the color each was tapped for, in the order
     /// they were committed (provenance).
     pub taps: Vec<(ObjectId, ManaColor)>,
-    /// How much of the already-floating pool was spent, by color ([W, U,
-    /// B, R, G, C], matching `PlayerState::mana_pool`).
+    /// Spending from the running pool ([W, U, B, R, G, C]), including
+    /// credits from earlier taps. Eligible restricted units spent from the
+    /// initial pool are split out into `restricted_pool_used` before commit.
     pub pool_used: [u8; 6],
     /// Life paid for phyrexian pips.
     pub life_paid: i32,
@@ -215,6 +216,10 @@ pub struct PaymentPlan {
     /// records no surplus: the mana was added and spent atomically and
     /// never reaches the pool.
     pub surplus: [u8; 6],
+    /// Physical sources of unspent second red units, in tap order. These
+    /// units are already included in `surplus` and keep their restriction.
+    #[cfg(feature = "popular-202612-fixtures")]
+    pub tablet_surplus: Vec<ObjectId>,
 }
 
 /// One floating restricted unit, retaining its producing incarnation after
@@ -373,6 +378,46 @@ struct SpellSourceChoicesV1 {
     aliases: Vec<ObjectId>,
     convoke: Vec<bool>,
     require_convoke: bool,
+}
+
+/// Spend the initial eligible pool first, then extra red in tap order.
+/// The surviving extras are a suffix of the successful plan's yields. This
+/// also covers generic taps, which start with an empty pool. Only the last
+/// can leave mana. Include other red producers when locating that suffix.
+#[cfg(feature = "popular-202612-fixtures")]
+fn record_tablet_surplus(
+    plan: &mut PaymentPlan,
+    state: &GameState,
+    sources: &[ManaSource],
+    choices: Option<&SpellSourceChoicesV1>,
+    remaining: &[u8; 6],
+) {
+    let red = ManaColor::R.pool_index();
+    let mut unspent = remaining[red].min(plan.surplus[red]);
+    for &(token, color) in plan.taps.iter().rev() {
+        if unspent == 0 {
+            break;
+        }
+        if color != ManaColor::R {
+            continue;
+        }
+        let (source, id) = if let Some(choices) = choices {
+            let index = token.0 as usize;
+            (&sources[index], choices.aliases[index])
+        } else {
+            let source = sources
+                .iter()
+                .find(|source| source.id == token)
+                .expect("each spell tap has a planned source");
+            (source, token)
+        };
+        let kept = unspent.min(source.yield_per_tap.saturating_sub(1));
+        if kept != 0 && crate::popular_w07_v1::tablet(state, id) {
+            plan.tablet_surplus.push(id);
+        }
+        unspent -= kept;
+    }
+    plan.tablet_surplus.reverse();
 }
 
 fn set_spell_source_used_v1(
@@ -830,6 +875,10 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
     ) {
         return None;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if instant_or_sorcery {
+        record_tablet_surplus(&mut plan, state, &sources, None, &pool_remaining);
+    }
     separate_restricted_spending(
         &mut plan,
         state,
@@ -1086,6 +1135,10 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
         PipManaPolicyV72::for_spell(state, grant, any_type_mana),
     ) {
         return None;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if instant_or_sorcery {
+        record_tablet_surplus(&mut plan, state, &sources, Some(&source_choices), &pool);
     }
     let mut convoked = Vec::new();
     plan.taps.retain_mut(|(id, _)| {
@@ -2230,6 +2283,52 @@ mod tests {
         let plan = solve(&cost, 0, [0; 6], &[tower]).expect("payable");
         assert_eq!(plan.taps.len(), 1);
         assert_eq!(plan.surplus[ManaColor::C.pool_index()], 2);
+    }
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn convoke_binds_unspent_red_to_the_second_tablet() {
+        use crate::policy_observation_v6::tests::{put, ready_state};
+        use crate::state::Zone;
+        let mut state = ready_state();
+        let player = PlayerId::P0;
+        let first = put(&mut state, player, "Tablet of Discovery", Zone::Battlefield);
+        let second = put(&mut state, player, "Tablet of Discovery", Zone::Battlefield);
+        let elf = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+        let red = ManaColor::R;
+        state.players[0].mana_pool[red.pool_index()] = 1;
+        // The pips spend the floating red and both units from the first
+        // Tablet. The Elf and the second Tablet pay the generic remainder.
+        for generic in [2, 3] {
+            let (plan, convoked) = plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
+                &[Pip::Colored(red); 3],
+                generic,
+                player,
+                &state,
+                false,
+                &[],
+                0,
+                false,
+                &[],
+                false,
+                None,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+            )
+            .unwrap();
+            assert_eq!(convoked, [elf]);
+            assert_eq!(plan.taps, [(first, red), (second, red)]);
+            assert_eq!(plan.pool_used[red.pool_index()], 2);
+            if generic == 2 {
+                assert_eq!(plan.tablet_surplus, [second]);
+            } else {
+                assert!(plan.tablet_surplus.is_empty());
+            }
+        }
     }
 
     #[test]
