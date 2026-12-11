@@ -27337,11 +27337,22 @@ fn execute_in_departure_scope_v1(
             }
         }
         EffectOp::AddPlusOnePlusOneCounters { object, count } => {
+            // A self-counter follows the triggering permanent, even if its
+            // creature type expired (e.g. a Woodland that copied Tourach).
+            // A later incarnation of that card cannot receive the counter.
+            let on_source = matches!(object, ObjectRef::ThisSource)
+                && ctx.ability_source_contract.is_some_and(|source| {
+                    source.source == ctx.source && source.zone == Zone::Battlefield
+                });
+            if on_source && !eval_cond(&EffectCond::SourceStillInTriggerZone, ctx, state) {
+                return Ok(());
+            }
             let object = ctx.resolve_object(*object);
             if *count == 0
                 || state.objects.try_get(object).is_none_or(|live| {
                     live.zone != Zone::Battlefield
-                        || !crate::engine::object_has_type(state, object, CardType::Creature)
+                        || (!on_source
+                            && !crate::engine::object_has_type(state, object, CardType::Creature))
                 })
             {
                 state.engine.halted = Some((
