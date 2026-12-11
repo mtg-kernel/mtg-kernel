@@ -25264,21 +25264,25 @@ pub(crate) fn validate_pending_cast_metered(
     } else {
         Some(0)
     };
+    // Older mana-paid library announcements defer the printed cost mode
+    // until after targeting, even when the only payable mode is Normal.
+    // The unresolved seed does not authorize a selected alternative.
+    let library_tap = pending.origin_zone == Zone::Library
+        && crate::eternal_e5a_v1::permissions::library_tap_allowed(
+            state,
+            pending.controller,
+            pending.spell,
+        );
     let has_cast_mode_choice = def.alt_cost.is_some()
         && crate::eternal_pauper_pf1c_v1::beam_me_up_cost(def).is_none()
-        && (pending.origin_zone != Zone::Library
-            || crate::eternal_e5a_v1::permissions::library_tap_allowed(
-                state,
-                pending.controller,
-                pending.spell,
-            ))
+        && (!citadel_cast || library_tap)
         && !airbent_cast
         && (!resolution_cast_v1::free_cast(state, pending.spell)
             || crate::standard_cards_v1::room_cast_mana_value(def, CastMethodV4::Alternative)
                 .is_some());
     if pending.origin_zone == Zone::Library
         && ((!has_cast_mode_choice && pending.cast_mode != Some(CastMode::Normal))
-            || (citadel_cast && pending.cast_mode == Some(CastMode::Alternative)))
+            || (pending.cast_mode == Some(CastMode::Alternative) && (citadel_cast || !library_tap)))
     {
         return Err("library cast lacks a matching tap payment permission".into());
     }
@@ -42134,7 +42138,7 @@ fn materialize_begin_cast_with_quote_v1(
         if crate::eternal_legacy_e8a_v1::graveyard_life_choice(def, origin_zone, cast_method) {
             None
         } else if (without_mana_cost && !free_room_door_choice)
-            || (origin_zone == Zone::Library
+            || (citadel_cast
                 && !crate::eternal_e5a_v1::permissions::library_tap_allowed(
                     state, player, spell_id,
                 ))

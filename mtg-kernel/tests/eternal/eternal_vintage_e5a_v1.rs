@@ -723,6 +723,57 @@ fn future_sight_and_citadel_keep_library_convoke_and_life_as_separate_choices() 
     }
 }
 
+#[test]
+fn future_sight_restores_force_of_will_before_targeting_and_charges_full_mana() {
+    use mtg_kernel::engine::CastMode;
+    use mtg_kernel::state::CastMethodV4;
+
+    for blue_in_hand in [false, true] {
+        let mut state = islands();
+        put(&mut state, P0, "Future Sight", Zone::Battlefield);
+        let force = put(&mut state, P0, "Force of Will", Zone::Library);
+        if blue_in_hand {
+            put(&mut state, P0, "Brainstorm", Zone::Hand);
+        }
+        state.priority_player = P1;
+        let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, P1, &[ManaColor::R], 0);
+        cast(&mut state, bolt, &[Target::Player(P0)]);
+        act(&mut state, Action::Pass);
+        pool(&mut state, P0, &[ManaColor::U; 2], 3);
+        cast(&mut state, force, &[]);
+        assert!(
+            matches!(next(&mut state), Decision::ChooseTargets { spell, .. } if spell == force)
+        );
+        // The original announcement records None before target selection.
+        assert_eq!(state.engine.pending_cast.as_ref().unwrap().cast_mode, None);
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let mut forged: GameState = serde_json::from_slice(&bytes).unwrap();
+        forged.engine.pending_cast.as_mut().unwrap().cast_mode = Some(CastMode::Alternative);
+        assert!(matches!(
+            engine::advance_until_decision(&mut forged),
+            Decision::Halted { .. }
+        ));
+
+        let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
+        choose_target(&mut restored, Target::Object(bolt));
+        assert!(matches!(
+            next(&mut restored),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(
+            restored.stack.last().unwrap().v4.cast_method,
+            Some(CastMethodV4::Normal)
+        );
+        assert_eq!(restored.players[0].mana_pool, [0; 6]);
+        settled(&mut restored);
+        assert_eq!(zone(&restored, force), Zone::Graveyard);
+        assert_eq!(zone(&restored, bolt), Zone::Graveyard);
+        assert_eq!(restored.players[0].life, 20);
+        assert_eq!(restored.players[0].hand.len(), usize::from(blue_in_hand));
+    }
+}
+
 /// A spell with its own alternative cost (Force of Will) cast from the top
 /// through Bolas's Citadel pays life equal to its mana value, with no cost
 /// choice, and keeps its target through the cast.
