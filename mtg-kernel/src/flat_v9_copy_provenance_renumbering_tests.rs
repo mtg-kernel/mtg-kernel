@@ -1264,6 +1264,188 @@ fn flat_v9_springheart_token_copies_share_an_identity_only_within_one_batch() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// `actor` casts Springheart Nantuko as a creature (not bestowed) and plays
+/// a Forest: the landfall trigger, with Nantuko attached to nothing, makes
+/// a Green Insect token that no receipt names. Returns the game, Nantuko,
+/// the Insect and the Insect's definition.
+fn springheart_insect_v1(actor: PlayerId) -> (GameState, ObjectId, ObjectId, u16) {
+    let mut state = ready_v1(actor);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(0));
+    settle_choosing_v1(&mut state, None);
+    assert_eq!(state.objects.get(nantuko).zone, Zone::Battlefield);
+    assert!(state.objects.get(nantuko).v4.attached_to.is_none());
+    springheart_landfall_v1(&mut state, actor, false);
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let insects = token_copies_v1(&state, actor, insect_def);
+    let [insect] = insects.as_slice() else {
+        panic!("one Green Insect: {insects:?}");
+    };
+    assert!(
+        token_receipts_v1(&state).is_empty(),
+        "no receipt names the Insect"
+    );
+    (state, nantuko, *insect, insect_def)
+}
+
+/// Plays on to `actor`'s next main phase and makes a second Springheart
+/// landfall there. Returns every token-copy identity, in history order.
+fn next_turn_landfall_v1(state: &mut GameState, actor: PlayerId) -> Vec<u64> {
+    let turn = state.turn;
+    run_until_v1(
+        state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    springheart_landfall_v1(state, actor, false);
+    provenance_identities_v1(state, "TokenCopyCreated")
+}
+
+/// Review of PR #1173 at 12afcb5ff (findings 1 and 2). In the genuine
+/// doubled Springheart game, with either sibling copied by the Metamorph,
+/// the copied token's own receipt moved to generation 1 is refused: the
+/// writer records every token at generation 0, so such a receipt contradicts
+/// the token instead of leaving it receipt-free. After a second landfall a
+/// turn later, the uncopied first-batch sibling's record moved onto the
+/// second trigger's identity, with its receipt also exchanged with the
+/// unrelated row after it, is refused: its creation still precedes the
+/// copied receipt, which no separate resolution allows. An ordinary
+/// receipt-free token (an unattached Springheart's Green Insect) copied by
+/// the Metamorph holds. Every check runs and prints its verdict; the test
+/// fails at the end on any wrong one.
+#[test]
+fn flat_v9_springheart_token_receipts_bind_generation_and_chronology() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for copied in [0, 1] {
+        let (state, receipts, _) = springheart_batch_v1(actor, copied, false);
+        let label = format!("springheart-doubled-siblings-copied-{copied}");
+        verdict_v1(&mut wrong, &format!("{label}: genuine"), &state, false);
+        let token = receipts[copied].1;
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the copied token's own receipt at generation 1"),
+            &with_token_record_field_v1(
+                &state,
+                token,
+                "token",
+                serde_json::json!({"object": token.0, "zone_change_count": 1}),
+            ),
+            true,
+        );
+    }
+
+    let (mut state, receipts, _) = springheart_batch_v1(actor, 0, false);
+    let triggers = next_turn_landfall_v1(&mut state, actor);
+    let [first, _, second, _] = triggers.as_slice() else {
+        panic!("two doubled batches: {triggers:?}");
+    };
+    assert_ne!(first, second);
+    verdict_v1(&mut wrong, "second landfall: genuine", &state, false);
+    let split = with_token_record_field_v1(&state, receipts[1].1, "stack_item", (*second).into());
+    let after = receipts[1].0 + 1;
+    let row = serde_json::to_value(split.engine.event_history.get(after).unwrap()).unwrap();
+    let kind = row
+        .as_object()
+        .and_then(|object| object.keys().next().cloned())
+        .or_else(|| row.as_str().map(str::to_string))
+        .unwrap_or_default();
+    verdict_v1(
+        &mut wrong,
+        &format!(
+            "second landfall: the uncopied first-batch sibling moved onto the second trigger's identity and exchanged with the unrelated row ({kind}) after it"
+        ),
+        &with_rows_exchanged_v1(&split, receipts[1].0, after),
+        true,
+    );
+
+    let (mut state, _, insect, insect_def) = springheart_insect_v1(actor);
+    let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, insect);
+    assert_eq!(state.objects.get(metamorph).card_def, insect_def);
+    verdict_v1(
+        &mut wrong,
+        "an ordinary receipt-free Green Insect copied by the Metamorph",
+        &state,
+        false,
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Review of PR #1173 at 12afcb5ff (legal-play objection; a genuine control
+/// for the lead to classify, kept apart from the tests above). One
+/// Springheart Nantuko, cast as a creature, makes a Green Insect at its
+/// first landfall; Aether Spellbomb returns it to hand; it is bestowed on
+/// that Insect; at the next landfall a turn later its controller pays, and
+/// the copy of the enchanted Insect is itself a Green Insect token, with a
+/// paid-copy receipt. A reanimated Phyrexian Metamorph copies that token,
+/// and the game must hold. Springheart's trigger conservation in
+/// `authenticated_mods_for_link` counts the paid copy's creation as a
+/// declined Insect too (two landfalls, three counted outcomes); that logic
+/// predates this PR and is unchanged until the lead rules.
+#[test]
+fn flat_v9_springheart_paid_copy_of_its_own_insect_holds() {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
+
+    let actor = PlayerId::P0;
+    let (mut state, nantuko, insect, insect_def) = springheart_insect_v1(actor);
+    let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+    activate_v1(&mut state, bomb, 0, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    assert_eq!(state.objects.get(nantuko).zone, Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(insect));
+    assert_eq!(
+        state
+            .objects
+            .get(nantuko)
+            .v4
+            .attached_to
+            .map(|link| link.object),
+        Some(insect),
+        "bestowed on the Insect"
+    );
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, copy, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    assert_eq!(
+        state.objects.get(*copy).card_def,
+        insect_def,
+        "the paid copy is itself a Green Insect token"
+    );
+    let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, *copy);
+    assert_eq!(state.objects.get(metamorph).card_def, insect_def);
+    validate_retained(&state).unwrap_or_else(|error| panic!("genuine: {error}"));
+}
+
 /// The `stack_item` of every copy-entry provenance record of `kind`, in
 /// history order.
 fn provenance_identities_v1(state: &GameState, kind: &str) -> Vec<u64> {
