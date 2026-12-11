@@ -2887,7 +2887,7 @@ fn token_copy_batch_v1(state: &GameState, at: usize) -> Option<std::ops::Range<u
         },
         _ => None,
     };
-    let (_, _, producer, donor, _, stack_item) = receipt(at)?;
+    let (_, _, producer, donor, selected, stack_item) = receipt(at)?;
     let member = |k: usize| {
         receipt(k).filter(|&(_, _, p, d, _, s)| p == producer && d == donor && s == stack_item)
     };
@@ -2902,9 +2902,18 @@ fn token_copy_batch_v1(state: &GameState, at: usize) -> Option<std::ops::Range<u
     let mut earliest = first;
     for k in first..end {
         let (token, create_at, _, _, values, _) = member(k)?;
+        // `eternal_cube_c8b_v1::create_token_copy` stages one set of
+        // modifications, one prototype flag and one token initialization
+        // for the whole batch (round 7 of PR #1173, finding 5): those values
+        // are the selected receipt's on every member. Its definition and
+        // face are each member's own, checked structurally.
         if create_at >= first
             || previous.is_some_and(|previous| previous >= create_at)
             || !token_copy_values_structurally_valid_v1(values)
+            || values.mods != selected.mods
+            || values.prototyped != selected.prototyped
+            || values.copied_end_step_sacrifices_v1 != selected.copied_end_step_sacrifices_v1
+            || values.copied_nightmare_v1 != selected.copied_nightmare_v1
             || (k != at
                 && !token_copy_receipt_owns_its_creation_v1(
                     state, k, token, create_at, values, producer,
@@ -2993,15 +3002,20 @@ fn token_copy_receipt_admissible_v1(
 
 /// Whether a token-copy receipt's copied values are structurally possible,
 /// read from the values alone: a known definition, face 0 or a transform's
-/// face 1, and modifications that definition and face admit. Checked for
-/// every member of a batch, not only the copied receipt (review of PR #1173
-/// at edfd38332, finding 5).
+/// face 1, modifications that definition and face admit, and a prototype
+/// only on face 0 of a prototype card (the guard every copy entry faces,
+/// `validate_completed_copy`). Checked for every member of a batch, not
+/// only the copied receipt (reviews of PR #1173 at edfd38332 and d0c2221e7,
+/// finding 5).
 fn token_copy_values_structurally_valid_v1(values: &CopiableValuesV1) -> bool {
     crate::card_def::CARD_DEFS
         .get(usize::from(values.card_def))
         .is_some_and(|copied| {
             (values.face_index == 0 || (values.face_index == 1 && copied.transform_face.is_some()))
                 && copy_mods_structurally_valid(copied, values.face_index, &values.mods)
+                && (!values.prototyped
+                    || (values.face_index == 0
+                        && crate::eternal_pauper_pf2c_v1::prototype_profile(copied).is_some()))
         })
 }
 
@@ -3148,12 +3162,15 @@ fn springheart_fallback_runs_v1(
 /// incarnation; then, the same turn before the end step, a `Targeted` row of
 /// `controller` whose identity is a possible allocated trigger identity
 /// (`stack_item_in_bounds`) owning no other live or archived record (not a
-/// published spell cast, a counter record or another owner), naming a Green
-/// Insect token created earlier, on the battlefield at the marked generation
-/// and possibly `controller`'s, still there and possibly `controller`'s just
-/// before the run (the Chariot rechecks control as it resolves). Each
-/// attack and each identity is used once. No record links the target row to
-/// the trigger, so this is only a possibility.
+/// published spell cast, a counter record or another owner) and marking
+/// targets only after the attack and before the run (round 7 of PR #1173,
+/// finding 4), naming a token created earlier, on the battlefield at the
+/// marked generation and possibly `controller`'s, still there, possibly
+/// `controller`'s and a Green Insect (`token_def_at_v1`, finding 1) just
+/// before the run: the Chariot rechecks control and copies the live
+/// definition as it resolves. Each attack and each identity is used once.
+/// No record links the target row to the trigger, so this is only a
+/// possibility.
 ///
 /// Ocelot Pride: `controller`'s end step after a life gain of `controller`
 /// that turn (the trigger's condition, checked as the end step begins), with
@@ -3166,10 +3183,11 @@ fn springheart_fallback_runs_v1(
 /// cannot be told from a new one. So every other Cat creation is a possible
 /// start, and up to one per Pride is chosen, keeping the most credits (the
 /// least fallback count the evidence permits) by an exact selector over all
-/// of them (`springheart_pride_selection_v1`). Each chosen resolution may explain one run per Green Insect
-/// token created that turn before its Cat, on the battlefield then and
-/// possibly `controller`'s (never its own outputs), among the runs after
-/// its Cat and before the next chosen one or the next turn.
+/// of them (`springheart_pride_selection_v1`). Each chosen resolution may
+/// explain one run per token created that turn before its Cat that is a
+/// Green Insect then (`token_def_at_v1`, round 7 finding 1), on the
+/// battlefield and possibly `controller`'s (never its own outputs), among
+/// the runs after its Cat and before the next chosen one or the next turn.
 fn springheart_external_insect_credits_v1(
     state: &GameState,
     end: usize,
@@ -3248,17 +3266,33 @@ fn springheart_external_insect_credits_v1(
             })
             .unwrap_or(end)
     };
-    // The creator of `object`'s Green Insect token creation before `before`.
-    let insect_creator = |object: ObjectId, before: usize| {
+    // The creator of `object`'s token creation before `before`, whatever
+    // its definition: the copy writers read the definition as they resolve
+    // (`token_def_at_v1`; round 7 of PR #1173, finding 1).
+    let token_creator = |object: ObjectId, before: usize| {
         (0..before).find_map(|at| match row(at) {
             Some(event::CommittedEvent::CreateToken {
                 object: created,
-                token_def,
                 controller: creator,
                 ..
-            }) if *created == object && *token_def == insect => Some(*creator),
+            }) if *created == object => Some(*creator),
             _ => None,
         })
+    };
+    // The earliest and latest rows marking a target under `identity`
+    // anywhere in the history (round 7, finding 4).
+    let identity_marks = |identity: StackItemId| {
+        let mut rows = history.iter().enumerate().filter_map(|(at, event)| {
+            matches!(
+                event,
+                event::CommittedEvent::Targeted { targeting_stack_item, .. }
+                    | event::CommittedEvent::CrimeCommitted { targeting_stack_item, .. }
+                    if *targeting_stack_item == identity
+            )
+            .then_some(at)
+        });
+        let first = rows.next()?;
+        Some((first, rows.last().unwrap_or(first)))
     };
 
     // Chariot opportunities, each a possible trigger of one attack.
@@ -3269,6 +3303,7 @@ fn springheart_external_insect_credits_v1(
         target: ObjectId,
         generation: u32,
         creator: PlayerId,
+        marked: (usize, usize),
         window: usize,
     }
     let mut chariot = Vec::new();
@@ -3304,7 +3339,10 @@ fn springheart_external_insect_credits_v1(
             else {
                 continue;
             };
-            let Some(creator) = insect_creator(*target, marker) else {
+            let Some(creator) = token_creator(*target, marker) else {
+                continue;
+            };
+            let Some(marked) = identity_marks(*targeting_stack_item) else {
                 continue;
             };
             if *targeting_controller == controller
@@ -3329,6 +3367,7 @@ fn springheart_external_insect_credits_v1(
                     target: *target,
                     generation: *target_zone_change_count,
                     creator,
+                    marked,
                     window,
                 });
             }
@@ -3356,6 +3395,13 @@ fn springheart_external_insect_credits_v1(
                         controller,
                         Some(opportunity.creator),
                     )
+                    // The trigger's identity marks targets only between its
+                    // attack and the copy it resolves into (finding 4).
+                    && opportunity.attack < opportunity.marked.0
+                    && opportunity.marked.1 < first
+                    // The Chariot copies the target's definition as it
+                    // resolves (finding 1).
+                    && token_def_at_v1(state, opportunity.target, first) == Some(insect)
             })
             .min_by_key(|opportunity| opportunity.window);
         if let Some(pick) = pick {
@@ -3418,20 +3464,20 @@ fn springheart_external_insect_credits_v1(
         }
         _ => false,
     };
-    // The Green Insect tokens created from `from` up to `start`, on the
-    // battlefield at `start` at their first generation and possibly
-    // `controller`'s then, counted up to `cap`.
+    // The tokens created from `from` up to `start` that are Green Insects at
+    // `start` (`token_def_at_v1`: the Pride copies each token's definition
+    // as it resolves; round 7, finding 1), on the battlefield then at their
+    // first generation and possibly `controller`'s, counted up to `cap`.
     let eligible = |from: usize, start: usize, cap: usize| {
         (from..start)
             .filter(|&at| match row(at) {
                 Some(event::CommittedEvent::CreateToken {
                     object,
-                    token_def,
                     controller: creator,
                     ..
                 }) => {
-                    *token_def == insect
-                        && zone_and_zcc_at(state, *object, start) == Some((battlefield, 0))
+                    zone_and_zcc_at(state, *object, start) == Some((battlefield, 0))
+                        && token_def_at_v1(state, *object, start) == Some(insect)
                         && may_control_at_v1(state, (*object, 0), start, controller, Some(*creator))
                 }
                 _ => false,
@@ -3565,6 +3611,137 @@ fn springheart_pride_selection_v1(
         std::mem::swap(&mut previous, &mut next);
     }
     previous[total]
+}
+
+/// The definition the token `token` (generation 0, created before `at`)
+/// has at history index `at`, for the receipt-free copy writers that read
+/// the live definition as they resolve (round 7 of PR #1173, finding 1):
+/// its creation's definition, unless a copy effect recorded on this exact
+/// incarnation before `at` still applies there. The latest such application
+/// decides (a later one overwrites an earlier one). A Saheeli, Sublime
+/// Artificer -2 lasts until cleanup, so an upkeep after it ends it (the end
+/// step is not cleanup); an Absorbing Man copy ends at its controller's
+/// next upkeep. The deciding application must agree with the record
+/// itself: the token on the battlefield there, its model or donor another
+/// object, a Saheeli model on the battlefield at its incarnation, and the
+/// model or donor possibly of the applied definition. A present-day or
+/// once-seen definition alone proves nothing, and nothing is authenticated
+/// recursively. None when the creation is not found or the deciding
+/// application disagrees.
+fn token_def_at_v1(state: &GameState, token: ObjectId, at: usize) -> Option<u16> {
+    let history = &state.engine.event_history;
+    let battlefield = crate::state::Zone::Battlefield;
+    let (created_at, created_def) =
+        (0..at.min(history.len())).find_map(|i| match history.get(i) {
+            Some(event::CommittedEvent::CreateToken {
+                object, token_def, ..
+            }) if *object == token => Some((i, *token_def)),
+            _ => None,
+        })?;
+    let link = ObjectLinkV4 {
+        object: token,
+        zone_change_count: 0,
+    };
+    for i in (created_at + 1..at).rev() {
+        let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) = history.get(i) else {
+            continue;
+        };
+        match journal.as_ref() {
+            ProvenanceV1::SaheeliApplied {
+                host,
+                model,
+                values,
+                ..
+            } if *host == link => {
+                if (i + 1..at).any(|k| {
+                    matches!(
+                        history.get(k),
+                        Some(event::CommittedEvent::UpkeepBegan { .. })
+                    )
+                }) {
+                    continue;
+                }
+                let agrees = model.object != token
+                    && zone_and_zcc_at(state, token, i) == Some((battlefield, 0))
+                    && zone_and_zcc_at(state, model.object, i)
+                        == Some((battlefield, model.zone_change_count))
+                    && link_could_have_card_def(state, *model, values.card_def);
+                return agrees.then_some(values.card_def);
+            }
+            ProvenanceV1::AbsorbingCopyApplied {
+                host,
+                donor,
+                until_turn_of,
+                card_def,
+                ..
+            } if *host == link => {
+                if has_player_upkeep_between(state, *until_turn_of, i + 1, at) {
+                    continue;
+                }
+                let agrees = donor.object != token
+                    && zone_and_zcc_at(state, token, i) == Some((battlefield, 0))
+                    && link_could_have_card_def(state, *donor, *card_def);
+                return agrees.then_some(*card_def);
+            }
+            _ => {}
+        }
+    }
+    Some(created_def)
+}
+
+/// Whether records place the Springheart Nantuko incarnation (`object`,
+/// `generation`) under `controller`'s control at some point (round 7 of PR
+/// #1173, finding 2). The controllers recorded for it: that incarnation's
+/// live controller while it is still on the battlefield; the controller of
+/// its own published cast (the stack incarnation it resolved from is
+/// `generation - 1`); and every recorded trigger contract of it, a
+/// Springheart receipt's producer or a countered landfall's. With any
+/// recorded, `controller` must be among them; owner and controller stay
+/// distinct, so an owner whose card another player cast and paid with is
+/// not presumed. Only with none recorded (an effect put it onto the
+/// battlefield, and it left without a recorded trigger) is its owner
+/// presumed. Whether it was theirs at a given landfall is
+/// `may_control_at_v1`'s question.
+fn springheart_control_evidence_v1(
+    state: &GameState,
+    (object, generation): (ObjectId, u32),
+    controller: PlayerId,
+) -> bool {
+    let Some(live) = state.objects.try_get(object) else {
+        return false;
+    };
+    let mut recorded = Vec::new();
+    if live.zone == crate::state::Zone::Battlefield && live.zone_change_count == generation {
+        recorded.push(live.controller);
+    }
+    for event in state.engine.event_history.iter() {
+        match event {
+            event::CommittedEvent::PublishedCastIdentityV1 { receipt }
+                if receipt.spell == object
+                    && receipt.stack_zone_change_count.checked_add(1) == Some(generation) =>
+            {
+                recorded.push(receipt.controller);
+            }
+            event::CommittedEvent::CopyEntryProvenanceV1 { journal } => {
+                if let ProvenanceV1::TokenCopyCreated { producer, .. }
+                | ProvenanceV1::AbilityCountered {
+                    kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+                    ..
+                } = journal.as_ref()
+                {
+                    if producer.source == object && producer.zone_change_count == generation {
+                        recorded.push(producer.controller);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if recorded.is_empty() {
+        live.owner == controller
+    } else {
+        recorded.contains(&controller)
+    }
 }
 
 /// Whether recorded evidence leaves `controller` possibly in control of the
@@ -3787,12 +3964,13 @@ fn springheart_bestow_target_v1(
                     )
                 })
                 .map_or(0, |at| at + 1);
-            // The original markers, logged before the publication: at least
-            // one, each a possible incarnation, each by the casting controller.
+            // The original marker, logged before the publication: exactly one
+            // for this single-target spell (round 7 of PR #1173, finding 6),
+            // a possible incarnation, by the casting controller.
             let original: Vec<_> = (start..cast_at)
                 .filter_map(|at| target_of(at, cast))
                 .collect();
-            if original.is_empty()
+            if original.len() != 1
                 || original.iter().any(|marker| {
                     marker.is_none_or(|(_, _, controller)| controller != receipt.controller)
                 })
@@ -3825,6 +4003,18 @@ fn springheart_bestow_target_v1(
                 .filter_map(|at| target_of(at, cast))
                 .collect();
             if retargets.iter().any(Option::is_none) {
+                return false;
+            }
+            // `retarget_spell_targets_v1` logs a redirect only when the
+            // target changed, compared by object (engine.rs), so each marker
+            // names another object than the one before it; a return to an
+            // earlier target through a different one stays possible.
+            let objects: Vec<_> = original
+                .iter()
+                .chain(&retargets)
+                .map(|marker| marker.map(|(target, _, _)| target))
+                .collect();
+            if objects.windows(2).any(|pair| pair[0] == pair[1]) {
                 return false;
             }
             retargets
@@ -4152,6 +4342,31 @@ fn authenticated_mods_for_link(
                         _ => false,
                     }
                 };
+                // A Springheart Nantuko incarnation is a possible trigger
+                // source of `producer.controller` at a landfall when it is on
+                // the battlefield there, recorded control changes leave it
+                // possibly theirs then (`may_control_at_v1`), and a record
+                // places it under their control at all
+                // (`springheart_control_evidence_v1`). Never the live owner
+                // or controller alone: a departure gives control back to the
+                // owner (round 7 of PR #1173, finding 2).
+                let possible_source = |object: ObjectId, lf_idx: usize| {
+                    zone_and_zcc_at(state, object, lf_idx).is_some_and(|(zone, generation)| {
+                        zone == crate::state::Zone::Battlefield
+                            && may_control_at_v1(
+                                state,
+                                (object, generation),
+                                lf_idx,
+                                producer.controller,
+                                None,
+                            )
+                            && springheart_control_evidence_v1(
+                                state,
+                                (object, generation),
+                                producer.controller,
+                            )
+                    })
+                };
                 let count_springheart_triggers = |end: usize| -> (bool, usize) {
                     let mut producer_saw_landfall = false;
                     let mut triggers: usize = 0;
@@ -4159,23 +4374,30 @@ fn authenticated_mods_for_link(
                         if !is_controller_landfall(ev) {
                             continue;
                         }
+                        // The producer itself witnessed an eligible landfall:
+                        // its exact incarnation, possibly its controller's.
                         if zone_and_zcc_at(state, producer.source, lf_idx)
                             == Some((crate::state::Zone::Battlefield, producer.zone_change_count))
+                            && may_control_at_v1(
+                                state,
+                                (producer.source, producer.zone_change_count),
+                                lf_idx,
+                                producer.controller,
+                                None,
+                            )
                         {
                             producer_saw_landfall = true;
                         }
                         let active_springhearts = state
                             .objects
                             .iter()
-                            .filter(|&(obj_id, obj_live)| {
-                                (obj_live.controller == producer.controller
-                                    || obj_live.owner == producer.controller)
-                                    && object_was_named_on_battlefield_at(
-                                        state,
-                                        obj_id,
-                                        crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO,
-                                        lf_idx,
-                                    )
+                            .filter(|&(obj_id, _)| {
+                                object_was_named_on_battlefield_at(
+                                    state,
+                                    obj_id,
+                                    crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO,
+                                    lf_idx,
+                                ) && possible_source(obj_id, lf_idx)
                             })
                             .count();
                         triggers = triggers.saturating_add(active_springhearts);
@@ -4190,10 +4412,17 @@ fn authenticated_mods_for_link(
                 // receipt counted in the same bound authenticates it
                 // (`springheart_paid_insects_v1`; review of PR #1173 at
                 // 12afcb5ff). Fallback Insects, single or doubled, stay counted.
+                // Every Springheart receipt of this controller in the bound is
+                // present evidence, never an absent one: it must pass the
+                // identity, collision, batch and chronology checks its own copy
+                // would (`token_copy_receipt_admissible_v1`), whether or not it
+                // is the selected donor, before it is counted; otherwise the
+                // copy is refused, whatever spare trigger capacity remains
+                // (round 7 of PR #1173, finding 3).
                 let count_springheart_outcomes =
-                    |copy_end: usize, insect_end: usize, countered_end: usize| -> usize {
+                    |copy_end: usize, insect_end: usize, countered_end: usize| -> Option<usize> {
                         let mut copy_items = std::collections::BTreeSet::new();
-                        for ev in &state.engine.event_history[..copy_end] {
+                        for (i, ev) in state.engine.event_history[..copy_end].iter().enumerate() {
                             if let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev {
                                 if let ProvenanceV1::TokenCopyCreated {
                                     producer: p,
@@ -4204,6 +4433,7 @@ fn authenticated_mods_for_link(
                                     if Some(p.card_def) == springheart_id
                                         && p.controller == producer.controller
                                     {
+                                        token_copy_receipt_admissible_v1(state, i)?;
                                         copy_items.insert(*item);
                                     }
                                 }
@@ -4234,17 +4464,19 @@ fn authenticated_mods_for_link(
                             producer.controller,
                             &paid_insects,
                         );
-                        copy_items
-                            .len()
-                            .saturating_add(insect_triggers)
-                            .saturating_add(countered_items.len())
+                        Some(
+                            copy_items
+                                .len()
+                                .saturating_add(insect_triggers)
+                                .saturating_add(countered_items.len()),
+                        )
                     };
                 let (producer_saw_landfall, prefix_triggers) =
                     count_springheart_triggers(*create_at);
-                let prefix_outcomes = count_springheart_outcomes(at + 1, *create_at, *create_at);
+                let prefix_outcomes = count_springheart_outcomes(at + 1, *create_at, *create_at)?;
                 let full_len = state.engine.event_history.len();
                 let (_, total_triggers) = count_springheart_triggers(full_len);
-                let total_outcomes = count_springheart_outcomes(full_len, full_len, full_len);
+                let total_outcomes = count_springheart_outcomes(full_len, full_len, full_len)?;
                 if !producer_saw_landfall
                     || prefix_triggers < prefix_outcomes
                     || total_triggers < total_outcomes
