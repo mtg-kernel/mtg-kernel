@@ -770,6 +770,20 @@ pub struct PlayPermission {
     pub expiry: PlayPermissionExpiry,
 }
 
+impl PlayPermission {
+    pub(crate) fn survives_cleanup(&self, active: PlayerId) -> bool {
+        match self.expiry {
+            PlayPermissionExpiry::EndOfTurn => false,
+            PlayPermissionExpiry::UntilHoldersNextTurn {
+                holder_turn_started,
+            } => !(self.holder == active && holder_turn_started),
+            PlayPermissionExpiry::LaterTurn { .. }
+            | PlayPermissionExpiry::UntilHoldersNextEndStep
+            | PlayPermissionExpiry::AsLongAsExiled => true,
+        }
+    }
+}
+
 /// Transparent optional flag; an absent grant retains historical state hashes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -33636,15 +33650,7 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     state
         .engine
         .exile_play_permissions
-        .retain(|perm| match perm.expiry {
-            PlayPermissionExpiry::EndOfTurn => false,
-            PlayPermissionExpiry::UntilHoldersNextTurn {
-                holder_turn_started,
-            } => !(perm.holder == p && holder_turn_started),
-            PlayPermissionExpiry::LaterTurn { .. }
-            | PlayPermissionExpiry::UntilHoldersNextEndStep
-            | PlayPermissionExpiry::AsLongAsExiled => true,
-        });
+        .retain(|perm| perm.survives_cleanup(p));
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }

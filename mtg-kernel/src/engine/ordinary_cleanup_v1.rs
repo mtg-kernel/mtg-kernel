@@ -226,6 +226,19 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
     state.players[state.active_player.index()].hand.len() > 7 || needs_fdn_cleanup(state)
 }
 
+/// At the newly staged hand-size decision the legacy policy surface
+/// reported only grants usable beyond this cleanup. No player gets
+/// priority between discard and expiration. Leave the earlier FDN and
+/// Fiery paths, which already showed the pre-expiration state, intact.
+pub(crate) fn projects_post_cleanup_grants(state: &GameState) -> bool {
+    state
+        .engine
+        .pending_discard
+        .as_ref()
+        .is_some_and(|pending| owns_discard(state, pending))
+        && !needs_fdn_cleanup(state)
+}
+
 pub(super) fn discard_count(state: &GameState) -> usize {
     let player = state.active_player;
     let excess = state.players[player.index()].hand.len().saturating_sub(7);
@@ -357,6 +370,28 @@ pub(crate) fn validate(state: &GameState) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Export rebuilds both hands, including the opponent's anonymous slots.
+/// This binding duplicates the whole active hand in zone order. It conveys
+/// no independent knowledge about any particular card.
+pub(crate) fn bind_exported_hand(native: &GameState, out: &mut GameState) -> Result<(), String> {
+    let Some(stage) = &native.engine.ordinary_cleanup_v1.0 else {
+        return Ok(());
+    };
+    // Never turn stale native evidence into a valid new discard.
+    validate(native)?;
+    if stage.phase == PhaseV1::Discard {
+        let hand = current_hand(out, stage.active);
+        let saved = out
+            .engine
+            .ordinary_cleanup_v1
+            .0
+            .as_mut()
+            .ok_or("export lost cleanup")?;
+        saved.hand = hand;
+    }
+    validate(out)
 }
 
 /// The only new hidden references are current hand incarnations. They are

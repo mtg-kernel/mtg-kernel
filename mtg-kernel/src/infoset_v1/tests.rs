@@ -527,6 +527,70 @@ fn copy_game_starting(
     state
 }
 
+/// A cleanup discard binds the complete current hand. Its projected copy
+/// must name the exported hand, including anonymous opponent slots.
+#[test]
+fn cleanup_discard_rebinds_the_exported_hand_for_both_viewers() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    let island = card_id_by_name("Island").unwrap();
+    let snap = card_id_by_name("Snap").unwrap();
+    let lists = [(); 2].map(|()| {
+        vec![
+            island, snap, island, snap, island, snap, island, snap, island,
+        ]
+    });
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = copy_game_starting(&lists, &[actor; 8], actor);
+        for _ in 0..32 {
+            let answer = match advance_until_decision(&mut state) {
+                Decision::Discard {
+                    player, count: 1, ..
+                } if player == actor => break,
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+                decision => panic!("unexpected decision before cleanup: {decision:?}"),
+            };
+            issue_and_step_for_test(&mut state, answer).unwrap();
+        }
+        assert!(!state.engine.ordinary_cleanup_v1.is_empty());
+        let mut stale = state.clone();
+        stale.players[actor.index()].hand.swap(0, 1);
+        for (mode, export) in EXPORT_MODES {
+            for viewer in [actor, actor.opponent()] {
+                let at = format!("{mode}, actor {actor:?}, viewer {viewer:?}");
+                let mut projected = export(&token_input(&state, viewer, &lists))
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"))
+                    .state;
+                let Decision::Discard {
+                    player,
+                    count: 1,
+                    choices,
+                } = advance_until_decision(&mut projected)
+                else {
+                    panic!("{at}: lost cleanup discard")
+                };
+                assert_eq!(player, actor, "{at}");
+                assert_eq!(choices, projected.players[actor.index()].hand, "{at}");
+                assert_eq!(choices.len(), 8, "{at}");
+                issue_and_step_for_test(&mut projected, Action::Discard(vec![choices[0]])).unwrap();
+                assert_eq!(projected.players[actor.index()].hand.len(), 7, "{at}");
+                assert!(
+                    matches!(
+                        export(&token_input(&stale, viewer, &lists)),
+                        Err(ExportErrorV1::Refused {
+                            code: RefusalCodeV1::R2,
+                            ..
+                        })
+                    ),
+                    "{at}: stale native hand was repaired"
+                );
+            }
+        }
+    }
+}
+
 /// Three draws each, alternating from P0.
 const ALTERNATE_THREE: [PlayerId; 6] = [
     PlayerId::P0,
