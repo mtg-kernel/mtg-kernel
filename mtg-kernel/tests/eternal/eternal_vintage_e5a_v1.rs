@@ -671,6 +671,58 @@ fn citadel_life_payment_does_not_offer_a_printed_library_tap_payment() {
     }
 }
 
+#[test]
+fn future_sight_and_citadel_keep_library_convoke_and_life_as_separate_choices() {
+    use mtg_kernel::engine::CastMode;
+    use mtg_kernel::state::CastMethodV4;
+    for player in [P0, P1] {
+        let mut state = islands();
+        state.active_player = player;
+        state.priority_player = player;
+        put(&mut state, player, "Bolas's Citadel", Zone::Battlefield);
+        put(&mut state, player, "Future Sight", Zone::Battlefield);
+        let inspector = put(&mut state, player, "Thraben Inspector", Zone::Battlefield);
+        let soul = put(&mut state, player, "Martyr's Soul", Zone::Library);
+        pool(&mut state, player, &[ManaColor::W], 1);
+        let before = state.players[player.index()].mana_pool;
+        cast(&mut state, soul, &[]);
+        let prompt = next(&mut state);
+        assert!(matches!(&prompt, Decision::ChooseCastMode { options, .. }
+            if options == &[CastMode::Normal, CastMode::Alternative]));
+        let mut normal: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(next(&mut normal), prompt);
+        act(&mut normal, Action::ChooseCastMode(CastMode::Normal));
+        settled(&mut normal);
+        assert_eq!(normal.players[player.index()].life, 17);
+        assert_eq!(normal.players[player.index()].mana_pool, before);
+        assert!(!normal.objects.get(inspector).tapped);
+        assert_eq!(zone(&normal, soul), Zone::Battlefield);
+
+        act(&mut state, Action::ChooseCastMode(CastMode::Alternative));
+        assert!(matches!(next(&mut state), Decision::ChooseEffectTargets {
+            legal_targets, can_finish: false, ..
+        } if legal_targets.contains(&Target::Object(inspector))));
+        act(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(inspector)),
+        );
+        act(&mut state, Action::FinishEffectSelection);
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(
+            state.stack[0].v4.cast_method,
+            Some(CastMethodV4::Alternative)
+        );
+        assert!(state.objects.get(inspector).tapped);
+        assert_eq!(state.players[player.index()].life, 20);
+        assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        settled(&mut restored);
+        assert_eq!(zone(&restored, soul), Zone::Battlefield);
+    }
+}
+
 /// A spell with its own alternative cost (Force of Will) cast from the top
 /// through Bolas's Citadel pays life equal to its mana value, with no cost
 /// choice, and keeps its target through the cast.
