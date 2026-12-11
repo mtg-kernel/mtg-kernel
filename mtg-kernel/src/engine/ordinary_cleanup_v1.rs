@@ -40,7 +40,7 @@ enum PhaseV1 {
     GameOver,
     Finished,
     EndedByTimeStop,
-    /// Native completion of End in a catalog without beginning-End triggers.
+    /// Completion of the empty-stack pass round without an earlier End marker.
     /// This is not a retroactive beginning-of-step occurrence.
     EndCompleted,
 }
@@ -199,15 +199,44 @@ fn current_hand(state: &GameState, player: PlayerId) -> Vec<(ObjectId, u32)> {
         .map(|&id| (id, state.objects.get(id).zone_change_count))
         .collect()
 }
-fn discard_count(state: &GameState) -> usize {
-    if event::niv_mizzet_visionary_removes_hand_limit_v1(state, state.active_player) {
-        0
-    } else {
-        state.players[state.active_player.index()]
-            .hand
-            .len()
-            .saturating_sub(7)
+fn needs_fdn_cleanup(state: &GameState) -> bool {
+    cfg!(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    )) || state.engine.active_replacements.iter().any(|replacement| {
+        matches!(
+            replacement.kind,
+            event::ReplacementEffectKind::ExileIfDiesUntilEndOfTurnV1 { .. }
+        )
+    })
+}
+
+pub(super) fn needs_stages(state: &GameState) -> bool {
+    // Check the raw hand size. Even the ability removing the limit can
+    // expire in 514.2. Necromancy can also open priority and require a
+    // fresh 514.1 check after the player has drawn more cards (514.3a).
+    #[cfg(feature = "eternal-fixtures")]
+    if state
+        .eternal_v1
+        .as_ref()
+        .is_some_and(|eternal| !eternal.c5c.instant_casts.is_empty())
+    {
+        return true;
     }
+    state.players[state.active_player.index()].hand.len() > 7 || needs_fdn_cleanup(state)
+}
+
+pub(super) fn discard_count(state: &GameState) -> usize {
+    let player = state.active_player;
+    let excess = state.players[player.index()].hand.len().saturating_sub(7);
+    if excess == 0 || event::niv_mizzet_visionary_removes_hand_limit_v1(state, player) {
+        return 0;
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    if crate::eternal_cards_v1::no_maximum_hand_size(state, player) {
+        return 0;
+    }
+    excess
 }
 fn last_end_step(state: &GameState) -> Option<usize> {
     let index = state.engine.event_history.iter().rposition(|event| {
@@ -393,12 +422,11 @@ pub(crate) fn begin(state: &mut GameState) -> Result<(), String> {
         None if !cfg!(any(
             feature = "limited-fdn-fixtures",
             feature = "standard-magezero-fixtures"
-        )) =>
+        )) || !needs_fdn_cleanup(state) =>
         {
-            // Default games retain their old history when cleanup is ordinary.
-            // An actual Fiery replacement can be installed during End itself.
-            // Bind its cleanup here, after the genuine empty-stack pass round,
-            // without inventing an earlier BeginningEndStep event.
+            // Default games omit the marker. A Standard or Eternal setup
+            // can also start in End. Bind the completed pass round without
+            // inventing an earlier BeginningEndStep or relaxing FDN checks.
             let index = state.engine.event_history.len();
             let stage = StageV1 {
                 turn: state.turn_key_v1(),
@@ -523,6 +551,16 @@ pub(crate) fn drive(state: &mut GameState) -> Result<bool, String> {
     if super::stop_at_crossing_v1(state) {
         return Ok(true);
     }
+    // Match discard triggers while the 514.1 sources still exist (for
+    // example, Shifting Woodland copying Tourach). Preserve queued Madness
+    // offers and wait until after expiration for SBAs and trigger placement.
+    if !state.engine.event_log.is_empty() {
+        let captured = trigger::capture_triggers_without_sba(state);
+        if super::stop_at_crossing_v1(state) || state.engine.halted.is_some() {
+            return Ok(true);
+        }
+        state.engine.pending_triggers.extend(captured);
+    }
     expire_cleanup_effects_v1(state).map_err(|_| "ordinary cleanup expiration failed")?;
     if super::stop_at_crossing_v1(state) {
         return Ok(true);
@@ -591,4 +629,6 @@ fn empty_mana(state: &mut GameState) {
         player.mana_pool = [0; 6];
         player.restricted_mana_pool.0.clear();
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w03_v1::after_pool_clear(state, Step::Cleanup);
 }

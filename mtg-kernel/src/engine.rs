@@ -32828,20 +32828,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
 fn advance_step_native_v1(state: &mut GameState) {
     let result = if ordinary_cleanup_v1::at_priority(state) {
         ordinary_cleanup_v1::repeat(state)
-    } else if state.step == Step::End
-        && (cfg!(all(
-            feature = "limited-fdn-fixtures",
-            not(feature = "standard-magezero-fixtures")
-        )) || state.engine.active_replacements.iter().any(|replacement| {
-            matches!(
-                replacement.kind,
-                event::ReplacementEffectKind::ExileIfDiesUntilEndOfTurnV1 { .. }
-            )
-        }))
-    {
-        // The optional FDN successor and actual Fiery death replacements need
-        // the owned discard-before-expiration boundary. Other default/Standard
-        // games retain their historical transition and physical-state features.
+    } else if state.step == Step::End && ordinary_cleanup_v1::needs_stages(state) {
         ordinary_cleanup_v1::begin(state)
     } else {
         advance_step(state);
@@ -33480,15 +33467,10 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             collect_and_queue_triggers(state);
         }
         Step::Cleanup => {
-            // 514.1 discard happens before 514.2 cleanup effects expire. The
-            // source engine's shared cleanup path currently performs its
-            // expiration work before the final discard check, so snapshot
-            // this static exception at entry without changing no-Niv games.
-            let niv_mizzet_no_max_hand_size =
-                crate::event::niv_mizzet_visionary_removes_hand_limit_v1(
-                    state,
-                    state.active_player,
-                );
+            // Normal hand-size decisions go through ordinary_cleanup_v1.
+            // Direct step-entry callers also determine the limit before
+            // expiration, while temporary sources still have their abilities.
+            let count = ordinary_cleanup_v1::discard_count(state);
             // A crossing in the expiration ends this step entry: no discard
             // obligation or turn change follows it.
             if expire_cleanup_effects_v1(state).is_err()
@@ -33496,18 +33478,10 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             {
                 return;
             }
-            let p = state.active_player;
-            let hand_size = state.players[p.index()].hand.len();
-            #[cfg(feature = "eternal-fixtures")]
-            let hand_size = if crate::eternal_cards_v1::no_maximum_hand_size(state, p) {
-                0
-            } else {
-                hand_size
-            };
-            if !niv_mizzet_no_max_hand_size && hand_size > 7 {
+            if count > 0 {
                 state.engine.pending_discard = Some(PendingDiscard {
-                    player: p,
-                    count: (hand_size - 7) as u32,
+                    player: state.active_player,
+                    count: count as u32,
                     resume: DiscardResume::None,
                 });
                 record_unbound_discard_owner_v1(state, None);
@@ -33518,8 +33492,7 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
 }
 
 /// CR 514.2 expiration, separated from the 514.1 discard obligation.
-/// The historical step-entry caller retains its original ordering; ending
-/// the turn can stage the discard first without copying the expiration work.
+/// Ordinary and end-turn cleanup both use this after any hand-size discard.
 /// CR 514.2. Each stage that may charge is followed by a crossing check: a
 /// crossing ends the expiration at once (no later stage, scan or removal),
 /// and the caller, which checks the same latch, stops too.
