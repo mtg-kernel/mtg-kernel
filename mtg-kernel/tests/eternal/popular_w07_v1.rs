@@ -588,25 +588,34 @@ fn tablet_ordinary_and_wide_generic_payments_keep_the_surplus_and_events() {
 
 #[test]
 fn tablet_second_tap_owns_the_surplus_after_spending_the_first_double() {
-    let mut s = plains();
-    let first = put(&mut s, P0, TABLET, Zone::Battlefield);
-    let second = put(&mut s, P0, TABLET, Zone::Battlefield);
-    let spell = put(&mut s, P0, "Breath Weapon", Zone::Hand);
-    // The first tap pays {R} and one generic. Only the second tap has
-    // anything left after paying the other generic.
-    cast(&mut s, spell, &[]);
-    settled(&mut s);
-    let taps: Vec<_> = s
-        .engine
-        .event_history
-        .iter()
-        .filter_map(|event| match event {
-            CommittedEvent::Tap { object } => Some(*object),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(taps, [first, second]);
-    assert_tablet_mana(&s, second, 0, 1);
+    for float_first in [false, true] {
+        let mut s = plains();
+        let first = put(&mut s, P0, TABLET, Zone::Battlefield);
+        let second = put(&mut s, P0, TABLET, Zone::Battlefield);
+        let spell = put(&mut s, P0, "Breath Weapon", Zone::Hand);
+        if float_first {
+            act(
+                &mut s,
+                Action::ActivateManaAbilityChoice(first, ManaColor::R),
+            );
+            assert_tablet_mana(&s, first, 0, 2);
+        }
+        // The first tap pays {R} and one generic whether it was activated
+        // explicitly or by the planner. The remaining red belongs to the second.
+        cast(&mut s, spell, &[]);
+        settled(&mut s);
+        let taps: Vec<_> = s
+            .engine
+            .event_history
+            .iter()
+            .filter_map(|event| match event {
+                CommittedEvent::Tap { object } => Some(*object),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(taps, [first, second]);
+        assert_tablet_mana(&s, second, 0, 1);
+    }
 }
 
 #[test]
