@@ -247,10 +247,17 @@ for line in sys.stdin:
             "last_action_source": None, "first_player_seat": seats[0],
             "last_acting_seat": None, "pilot_sample": None}), flush=True)
         continue
+    # play-sampled: every reply carries null-sourced pilot-path counts, which
+    # M5's preselected (1/16) games need (PR5 round 2: K2 plays the gate).
+    sample = None
+    if mode == "play-sampled":
+        sample = {"decisions": 4, "refused_decisions": 0, "offered_decisions_null": 4,
+            "offered_actions_null": 8, "chosen_null": 4, "offered_decisions_by_card": {},
+            "offered_actions_by_card": {}, "chosen_by_card": {}}
     print(json.dumps({"id": request["id"], "decisions": 4, "physical_decisions": 4,
         "policy_steps": 4, "end": {"kind": "natural", "winner_seat": seats[1],
         "reason": "fixture"}, "last_action_source": None, "first_player_seat": seats[0],
-        "last_acting_seat": seats[1], "pilot_sample": None}), flush=True)
+        "last_acting_seat": seats[1], "pilot_sample": sample}), flush=True)
 "#;
 
 pub(super) fn scripted(
@@ -654,7 +661,7 @@ fn m5_checkpoint_loads_bind_the_run_digest_and_the_certified_export() {
 
     let pilots = m5::M5Pilots {
         base: &Fixture,
-        p1: Some(D9Binding::certify(config.clone(), export).unwrap()),
+        bound: Some(D9Binding::certify(config.clone(), export).unwrap()),
     };
     assert!(pilots.load_checkpoint(&config.pin, &config).is_ok());
     let mut negative_zero = config.clone();
@@ -666,7 +673,7 @@ fn m5_checkpoint_loads_bind_the_run_digest_and_the_certified_export() {
     assert!(pilots.load_checkpoint(&other.pin, &config).is_err());
     let without = m5::M5Pilots {
         base: &Fixture,
-        p1: None,
+        bound: None,
     };
     assert!(without.load_checkpoint(&config.pin, &config).is_err());
 }

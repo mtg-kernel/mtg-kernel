@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -1110,15 +1111,64 @@ def build_manifest(kind: str, family: str, namespace: str, set_name: str, declar
     return man
 
 
+INVALID_PROBE_REASON = "invalid: every unit identical by construction in a required contrast"
+
+
+def invalid_probe(family: str, docs: list[dict[str, Any]]) -> bool:
+    """Signed A6.18 and PR5 rulings Q10-a: a D14 probe whose every unit is identical by construction in a
+    required contrast supplies no count. `docs` are the probe's plans (at admission) or its pod records (in the
+    reader), one or more per unit; both carry the chairs and the decks the games are built from.
+    - size_c: in every unit, every paired build's deck_x and deck_y are the same deck bytes, the canonical card
+      order the engine receives (equal multisets in another order shuffle differently, so they are not identical);
+    - size_a and size_a_early: in every unit, the learning chairs carry the same picker identity as the uniform
+      fixture chairs;
+    - size_b has no two-arm contrast, so it is never invalid by construction."""
+    def same_decks(doc: dict[str, Any]) -> bool:
+        cards = {deck["deck"]: deck["cards"] for deck in doc["decks"]}
+        pairs = doc["paired_builds"]
+        return bool(pairs) and all(cards.get(p["deck_x"]) is not None and cards.get(p["deck_x"]) == cards.get(p["deck_y"])
+                                   for p in pairs)
+
+    def same_pickers(doc: dict[str, Any]) -> bool:
+        learning = [c["picker"] for c in doc["chairs"] if c["role"] == "learning"]
+        fixture = [c["picker"] for c in doc["chairs"] if c["role"] != "learning"]
+        return bool(learning) and bool(fixture) and all(p == fixture[0] for p in learning + fixture)
+
+    if not docs:
+        return False
+    if family == "size_c":
+        return all(same_decks(doc) for doc in docs)
+    if family in ("size_a", "size_a_early"):
+        return all(same_pickers(doc) for doc in docs)
+    return False
+
+
+def check_publication(root: Path | None, manifest: dict[str, Any], files: dict[str, Any], *,
+                      shakedown_manifest: tuple[Any, ...] | None = None) -> None:
+    """Every check a set's publication makes before anything is written, shared by `write_set` and the
+    `manifest` command (PR5 round 2, finding 6): `files` maps each manifest file name to its document.
+    - PR5 (rulings Q10-a): an invalid D14 probe is refused at admission, so no game is spent on it.
+    - PR4 round A2 finding 5: a restart namespace's history and binding (dose-m5 by its pinned M5-MANIFEST.md,
+      read_sets.M5ManifestSpec, in place of D0.3b's).
+    - PR5 round 2 (finding 5): every M5 plan plays its admitted binding's pilot and carries its mark."""
+    if manifest["kind"] == "plans" and manifest["family"] in ("size_a", "size_a_early", "size_c"):
+        if invalid_probe(manifest["family"], [files[entry["file"]] for entry in manifest["plans"]]):
+            raise PlanError(f"{manifest['namespace']}/{manifest['run']}/{manifest['set']}: {INVALID_PROBE_REASON}")
+    if manifest["namespace"] in RESTART_NAMESPACES:
+        import read_sets  # local import avoids module-load cycle
+        if root is None:
+            raise PlanError("a restart namespace's set lies in <root>/<namespace>/<run>/<set>")
+        read_sets.verify_d8_v3_against_root(Path(root), manifest, shakedown_manifest=shakedown_manifest)
+        if manifest["namespace"] in M5_RESTART_NAMESPACES and manifest["kind"] == "plans":
+            spec = shakedown_manifest if isinstance(shakedown_manifest, read_sets.M5ManifestSpec) else None
+            read_sets.check_m5_plan_identities(spec, manifest, [files[e["file"]] for e in manifest["plans"]])
+
+
 def write_set(root: Path, manifest: dict[str, Any], files: dict[str, Any], *,
               shakedown_manifest: tuple[Any, ...] | None = None) -> Path:
     """Write a set directory <root>/<namespace>/<run>/<set>/ with its manifest and files."""
     check_d8_v3_manifest_shape(manifest)
-    # PR4 round A2 finding 5: dose-m5 takes its history and binding checks at publication too, with its
-    # pinned M5-MANIFEST.md (read_sets.M5ManifestSpec) in place of D0.3b's.
-    if manifest["namespace"] in RESTART_NAMESPACES:
-        import read_sets  # local import avoids module-load cycle
-        read_sets.verify_d8_v3_against_root(Path(root), manifest, shakedown_manifest=shakedown_manifest)
+    check_publication(root, manifest, files, shakedown_manifest=shakedown_manifest)
     set_dir = Path(root) / manifest["namespace"] / manifest["run"] / manifest["set"]
     for rel, doc in files.items():
         path = set_dir / rel
@@ -1398,8 +1448,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         folder, stem = ("plans", "pod") if spec["kind"] == "plans" else ("requests", "unit")
         paths = sorted((args.set_dir / folder).glob(f"{stem}-*.json"), key=lambda p: int(p.stem.split("-")[1]))
-        entries = [(int(p.stem.split("-")[1]), hashlib.sha256(pod_record.read_regular(p)).hexdigest())
-                   for p in paths]
+        # PR5 round 5 (advisory 4): each file is read once; its hash and its parsed document come from the
+        # same bytes.
+        raw = {p: pod_record.read_regular(p) for p in paths}
+        entries = [(int(p.stem.split("-")[1]), hashlib.sha256(raw[p]).hexdigest()) for p in paths]
         doc = build_manifest(spec["kind"], spec["family"], spec["namespace"], spec["set"],
                              spec["declaration_sha256"], entries, look=spec.get("look"), units=spec["units"],
                              reserved=spec.get("reserved"), pools_with=spec.get("pools_with"),
@@ -1407,13 +1459,18 @@ def main(argv: list[str] | None = None) -> int:
                              replaces=spec.get("replaces"), retired=spec.get("retired"), run=spec.get("run", RUN))
         if (args.m5_manifest is None) != (args.m5_manifest_sha256 is None):
             raise PlanError("--m5-manifest and --m5-manifest-sha256 must be given together")
-        if doc["namespace"] in RESTART_NAMESPACES:
+        if doc["namespace"] in M5_RESTART_NAMESPACES:
             import read_sets
-            if doc["namespace"] in M5_RESTART_NAMESPACES:
-                # PR4 round A2 finding 5: a dose-m5 set is bound by its pinned M5-MANIFEST.md.
-                sm = (read_sets.M5ManifestSpec(args.m5_manifest, args.m5_manifest_sha256)
-                      if args.m5_manifest is not None else None)
-            read_sets.verify_d8_v3_against_root(args.set_dir.parents[2], doc, shakedown_manifest=sm)
+            # PR4 round A2 finding 5: a dose-m5 set is bound by its pinned M5-MANIFEST.md.
+            sm = (read_sets.M5ManifestSpec(args.m5_manifest, args.m5_manifest_sha256)
+                  if args.m5_manifest is not None else None)
+        # PR5 round 2 (finding 6): the same publication checks as write_set, on the documents just hashed.
+        files = {f"{folder}/{p.name}": strict_loads(raw[p]) for p in paths}
+        # PR5 round 4 (advisory): a short relative --set-dir names the same set as its absolute form. The root of
+        # <root>/<namespace>/<run>/<set> comes from the absolute path, and only a restart namespace needs it.
+        absolute = Path(os.path.abspath(args.set_dir))
+        root = absolute.parents[2] if len(absolute.parents) > 2 else None
+        check_publication(root, doc, files, shakedown_manifest=sm)
         (args.set_dir / "manifest.json").write_bytes(serialize(doc).encode("utf-8"))
         return 0
     text = serialize(doc)

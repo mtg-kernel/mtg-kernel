@@ -978,11 +978,12 @@ def _publisher_stage_target(name: str) -> str | None:
     return target if sep and target and dash and digits(pid) and digits(seq) else None
 
 
-def m5_admitted_identities(manifest: bytes, manifest_sha256: str, build_record: bytes) -> dict[str, Any]:
+def m5_admitted_identities(manifest: Path, manifest_sha256: str, build_record: bytes) -> dict[str, Any]:
     """PR4 round A3 item 5: the identities the Rust launcher admits for the ring, for reporting: the
     training launcher's digest from the build record that the pinned M5-MANIFEST.md's one m5_build entry
     binds by its raw digest, and P1's pilot (checkpoint and decoding) from the one m5_pilot entry of role
-    p1. Returns {"binary", "pilot"}, compared as values with every receipt."""
+    p1. Returns {"binary", "pilot"}, compared as values with every receipt. PR5 round 2 (finding 4): the
+    manifest is read by its path, so its signed entries are verified against their notes beside it."""
     import read_sets  # local import keeps the module graph acyclic
     entries = read_sets.m5_manifest_entries(read_sets.M5ManifestSpec(manifest, manifest_sha256))
     record_sha = hashlib.sha256(build_record).hexdigest()
@@ -1254,7 +1255,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         if args.m5_manifest is None or args.m5_manifest_sha256 is None or args.build_record is None:
             raise SystemExit("--calibration reads the admitted identities: --m5-manifest, --m5-manifest-sha256 "
                              "and --build-record")
-        admitted = m5_admitted_identities(pod_record.read_regular(args.m5_manifest), args.m5_manifest_sha256,
+        admitted = m5_admitted_identities(args.m5_manifest, args.m5_manifest_sha256,
                                           pod_record.read_regular(args.build_record))
         report = calibration_summary(args.calibration, admitted=admitted)
         if args.out.exists():

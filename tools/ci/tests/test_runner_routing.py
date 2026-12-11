@@ -691,8 +691,9 @@ class MatrixTests(unittest.TestCase):
         conditional = [line.strip() for line in script[:3]]
         self.assertEqual(conditional, ['if [ "$RUNNER_OS" = Linux ]; then', "export CARGO_BUILD_JOBS=2", "fi"])
         self.assertEqual(script[3].strip(), command)
-        self.assertEqual(command, "cargo test --release --locked -p mtg-kernel --features eternal-fixtures "
-                                  "--example cube_training_launcher_v1")
+        # M5 PR5 round 2: the shared build's features, the test-only m5-driver-fixtures included.
+        self.assertEqual(command, "cargo test --release --locked -p mtg-kernel --features "
+                                  "eternal-fixtures,m5-driver-fixtures --example cube_training_launcher_v1")
         features = command.split("--features ", 1)[1].split()[0].split(",")
         self.assertLessEqual(set(example["required-features"]), set(features))
         # It follows the step that checks the shared build was reused, so it links that build's plain library.
