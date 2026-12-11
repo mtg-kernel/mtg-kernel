@@ -3265,32 +3265,29 @@ pub(crate) fn note_cast(state: &mut GameState, stack_item: StackItemId) {
 
 /// A redirect changes the live original. A stack exit captures its final row
 /// before removal. Neither operation can change the record of a sibling copy
-/// or another cast of the same card.
+/// or another cast of the same card. Return the identity of a legacy record
+/// upgraded here so callers outside Storm resolution can retire it if idle.
 pub(crate) fn observe_storm_original(
     eternal: &mut Option<super::EternalStateV1>,
     item: &crate::state::StackItem,
     leaving: bool,
-) {
+) -> Option<StackItemId> {
     if item.kind != StackItemKind::Spell || item.is_copy || item.targets.is_empty() {
-        return;
+        return None;
     }
-    if item.v4.source_contract.is_none() {
-        return;
-    }
-    let Some(record) = eternal
+    item.v4.source_contract?;
+    let record = eternal
         .as_mut()
         .and_then(|state| state.e3.as_deref_mut())
         .and_then(|e3| {
             e3.storm_casts
                 .iter_mut()
                 .find(|record| record.item == item.v4.stack_item_id)
-        })
-    else {
-        return;
-    };
+        })?;
+    let legacy = record.original_v1.is_none();
     // A pre-#1172 save may have been redirected before it was loaded.
     // Upgrade from the actual row, including on its way off the stack.
-    if !leaving || record.original_v1.is_none() {
+    if !leaving || legacy {
         record.targets.clone_from(&item.targets);
         record.contracts.clone_from(&item.v4.target_contracts);
     }
@@ -3302,6 +3299,7 @@ pub(crate) fn observe_storm_original(
     } else {
         StormOriginalV1::Live
     });
+    legacy.then_some(record.item)
 }
 
 /// "Storm (When you cast this spell, copy it for each spell cast before it
@@ -3327,7 +3325,8 @@ pub(crate) fn storm_copies(
     if let Some(original) = state.stack.iter().find(|row| {
         row.v4.stack_item_id == binding.producing_stack_item && row.kind == StackItemKind::Spell
     }) {
-        observe_storm_original(&mut state.eternal_v1, original, false);
+        // This trigger itself needs the row until the last copy choice.
+        let _ = observe_storm_original(&mut state.eternal_v1, original, false);
     }
     let record = e3(state)
         .and_then(|e3| {

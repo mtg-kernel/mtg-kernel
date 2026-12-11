@@ -7760,13 +7760,33 @@ fn unguarded_invalid_storm_cast_receipt_v1(state: &GameState) -> Option<(ObjectI
 /// reachable through the public copy machinery.
 #[cfg(feature = "eternal-fixtures")]
 fn retire_storm_targets_v1(state: &mut GameState, item: &StackItem) {
+    // Resolution can pop a physical spell before committing its zone change.
+    // A pre-#1172 save may still have this spell's completed trigger record.
+    if item.kind == StackItemKind::Spell
+        && !item.is_copy
+        && !item.targets.is_empty()
+        && !crate::eternal_cards_v1::e3::storm_cast_records_v1(state).is_empty()
+        && item.v4.source_contract.is_some_and(|source| {
+            crate::eternal_cards_v1::e3::targeted_storm_printing(source.card_def)
+        })
+    {
+        retire_unused_storm_cast_v1(state, item.v4.stack_item_id);
+        return;
+    }
     let Some(EffectOp::CreateStormCopies { binding }) = &item.inline_effect else {
         return;
     };
     if !crate::eternal_cards_v1::e3::targeted_storm(binding) {
         return;
     }
-    let cast = binding.producing_stack_item;
+    retire_unused_storm_cast_v1(state, binding.producing_stack_item);
+}
+
+/// Old saves retained cast-time targets even after the last trigger left.
+/// When a redirect or departure upgrades such a row, keep it only if a
+/// trigger still needs it. A retarget prompt keeps its trigger on the stack.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn retire_unused_storm_cast_v1(state: &mut GameState, cast: StackItemId) {
     let needs_targets = |effect: &EffectOp| {
         matches!(effect, EffectOp::CreateStormCopies { binding }
             if binding.producing_stack_item == cast)
@@ -30705,7 +30725,11 @@ fn counter_stack_item_in_zone(
         #[cfg(feature = "eternal-fixtures")]
         {
             // Counters remove the row before applying its zone change.
-            crate::eternal_cards_v1::e3::observe_storm_original(&mut state.eternal_v1, &item, true);
+            let _ = crate::eternal_cards_v1::e3::observe_storm_original(
+                &mut state.eternal_v1,
+                &item,
+                true,
+            );
             retire_storm_targets_v1(state, &item);
             crate::eternal_legacy_e7a_v1::note_countered_stack_item(state, &item);
             crate::step_bound_v1::crossed_v1(state)?;
@@ -39765,7 +39789,11 @@ pub(crate) fn retarget_spell_targets_v1(
     item.targets = targets.to_vec();
     item.v4.target_contracts = contracts;
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_cards_v1::e3::observe_storm_original(&mut state.eternal_v1, item, false);
+    if let Some(cast) =
+        crate::eternal_cards_v1::e3::observe_storm_original(&mut state.eternal_v1, item, false)
+    {
+        retire_unused_storm_cast_v1(state, cast);
+    }
     crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &denial_before)?;
     log_final_targeting_events(state, stack_item)?;
     crate::eternal_cards_v1::owned_draws_v1::portent::record_retarget(

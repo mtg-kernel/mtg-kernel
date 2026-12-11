@@ -1999,7 +1999,7 @@ mod redirected_storm {
     /// turn a creature later returned to hand into a live public reference.
     #[test]
     fn a_finished_trigger_does_not_retain_a_redirected_target_in_hand() {
-        use crate::eternal_cards_v1::e3::storm_cast_records_v1;
+        use crate::eternal_cards_v1::e3::{e3_mut, storm_cast_records_v1};
         use crate::event::{propose_and_commit, ProposedEvent};
         let id = |name: &str| card_id_by_name(name).unwrap();
         let lists = [
@@ -2027,28 +2027,53 @@ mod redirected_storm {
             spell
         };
         let shot = cast(&mut state, P0, "Grapeshot", Target::Player(P1));
-        pass_both(&mut state);
-        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
-        assert!(storm_cast_records_v1(&state).is_empty());
-        cast(&mut state, P1, "Misdirection", Target::Object(shot));
-        pass_both(&mut state);
-        let aim = Target::Object(elves);
-        issue_and_step_for_test(&mut state, Action::ChooseEffectTarget(aim)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player: P0, .. }
         ));
-        assert_eq!(state.stack[0].targets, [aim]);
-        cast(&mut state, P0, "Snap", aim);
-        super::pass_until_stack_empty(&mut state);
-        assert_eq!(state.objects.get(elves).zone, Zone::Hand);
-        assert_eq!(state.objects.get(shot).zone, Zone::Graveyard);
+        let mut old_record = storm_cast_records_v1(&state)[0].clone();
+        old_record.original_v1 = None;
+        pass_both(&mut state);
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(storm_cast_records_v1(&state).is_empty());
+        // Older saves kept the cast-time player target even after Storm
+        // finished and even if the original was later redirected.
+        let reload_legacy = |mut game: GameState| -> GameState {
+            e3_mut(&mut game).storm_casts.push(old_record.clone());
+            let restored = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
+            crate::engine::validate_storm_cast_receipts_v1(&restored).unwrap();
+            restored
+        };
         let template = super::import_template();
-        for (mode, export) in EXPORT_MODES {
-            let exported = export(&token_input(&state, P1, &lists))
-                .unwrap_or_else(|error| panic!("{mode}: {error:?}"));
-            super::import_and_resume(&template, &state, &exported, P1, mode);
+        for reload in ["current", "before redirect", "after redirect"] {
+            let mut game = state.clone();
+            if reload == "before redirect" {
+                game = reload_legacy(game);
+            }
+            cast(&mut game, P1, "Misdirection", Target::Object(shot));
+            pass_both(&mut game);
+            let aim = Target::Object(elves);
+            issue_and_step_for_test(&mut game, Action::ChooseEffectTarget(aim)).unwrap();
+            assert!(matches!(
+                advance_until_decision(&mut game),
+                Decision::CastSpellOrPass { player: P0, .. }
+            ));
+            assert_eq!(game.stack[0].targets, [aim]);
+            assert!(storm_cast_records_v1(&game).is_empty());
+            if reload == "after redirect" {
+                game = reload_legacy(game);
+            }
+            cast(&mut game, P0, "Snap", aim);
+            super::pass_until_stack_empty(&mut game);
+            assert_eq!(game.objects.get(elves).zone, Zone::Hand);
+            assert_eq!(game.objects.get(shot).zone, Zone::Graveyard);
+            assert!(storm_cast_records_v1(&game).is_empty());
+            for (mode, export) in EXPORT_MODES {
+                let at = format!("{reload}, {mode}");
+                let exported = export(&token_input(&game, P1, &lists))
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                super::import_and_resume(&template, &game, &exported, P1, &at);
+            }
         }
     }
 
