@@ -7808,15 +7808,8 @@ fn invalid_storm_cast_targets_v1(state: &GameState) -> Option<(ObjectId, &'stati
                     (Some(StormOriginalV1::Live), Some(row)) => {
                         record.targets == row.targets && record.contracts == row.v4.target_contracts
                     }
-                    (
-                        Some(StormOriginalV1::Departed {
-                            stack_generation,
-                            contracts,
-                        }),
-                        None,
-                    ) => {
-                        *stack_generation == binding.source_contract.zone_change_count
-                            && contracts == &record.contracts
+                    (Some(StormOriginalV1::Departed { item, contracts }), None) => {
+                        *item == binding.producing_stack_item && contracts == &record.contracts
                     }
                     // Old saves recorded the cast-time targets only. A live
                     // original can still supply its targets at resolution.
@@ -54430,16 +54423,15 @@ mod tests {
                     .expect_err("a different seated player");
                 assert!(refusal.contains(STORM_CAST_TARGETS_INVALID), "{refusal}");
             }
-            let mut wrong_generation = base.clone();
-            let Some(StormOriginalV1::Departed {
-                stack_generation, ..
-            }) = &mut e3_mut(&mut wrong_generation).storm_casts[0].original_v1
+            let mut wrong_cast = base.clone();
+            let Some(StormOriginalV1::Departed { item, .. }) =
+                &mut e3_mut(&mut wrong_cast).storm_casts[0].original_v1
             else {
                 panic!("the earlier Brain Freeze has left");
             };
-            *stack_generation += 1;
+            *item = storm_trigger_row_v1(base, 2).1.producing_stack_item;
             assert!(
-                validate_storm_cast_receipts_v1(&serde_round_trip(&wrong_generation))
+                validate_storm_cast_receipts_v1(&serde_round_trip(&wrong_cast))
                     .unwrap_err()
                     .contains(STORM_CAST_TARGETS_INVALID)
             );

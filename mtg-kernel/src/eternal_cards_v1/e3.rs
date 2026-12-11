@@ -152,7 +152,7 @@ pub enum StormOriginalV1 {
         // The cast's stack id already binds the physical source through
         // its receipt. A live object link here would pin a returned card
         // in the opposing player's hand during infoset export.
-        stack_generation: u32,
+        item: StackItemId,
         contracts: Vec<StackTargetContractV4>,
     },
 }
@@ -3267,9 +3267,9 @@ pub(crate) fn observe_storm_original(
     if item.kind != StackItemKind::Spell || item.is_copy || item.targets.is_empty() {
         return;
     }
-    let Some(source) = item.v4.source_contract else {
+    if item.v4.source_contract.is_none() {
         return;
-    };
+    }
     let Some(record) = eternal
         .as_mut()
         .and_then(|state| state.e3.as_deref_mut())
@@ -3289,7 +3289,7 @@ pub(crate) fn observe_storm_original(
     }
     record.original_v1 = Some(if leaving {
         StormOriginalV1::Departed {
-            stack_generation: source.zone_change_count,
+            item: item.v4.stack_item_id,
             contracts: item.v4.target_contracts.clone(),
         }
     } else {
