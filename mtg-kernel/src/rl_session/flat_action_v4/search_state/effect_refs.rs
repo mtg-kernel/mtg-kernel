@@ -30,6 +30,18 @@ impl Scan<'_> {
     fn historical_ability(&self, source: &AbilitySourceContractV4) -> bool {
         self.raw(source.source) || source.attached_to.is_some_and(|link| self.raw(link.object))
     }
+    fn historical_cast(&self, binding: crate::state::FinalizedCastBindingV1) -> bool {
+        binding
+            .chosen_creature_cost
+            .is_some_and(|cost| self.raw(cost.object))
+            || binding.mandatory_additional_cost.is_some_and(|paid| {
+                paid.original_creature
+                    .is_some_and(|creature| self.raw(creature.object))
+                    || paid
+                        .paid_creature
+                        .is_some_and(|creature| self.raw(creature.object))
+            })
+    }
     fn historical_object(&self, object: &crate::state::GameObject) -> bool {
         object.attachments.iter().any(|id| self.raw(*id))
             || object
@@ -43,18 +55,10 @@ impl Scan<'_> {
                 .v4
                 .exiled_by
                 .is_some_and(|link| self.raw(link.object))
-            || object.v4.finalized_cast_binding.is_some_and(|binding| {
-                binding
-                    .chosen_creature_cost
-                    .is_some_and(|cost| self.raw(cost.object))
-                    || binding.mandatory_additional_cost.is_some_and(|paid| {
-                        paid.original_creature
-                            .is_some_and(|creature| self.raw(creature.object))
-                            || paid
-                                .paid_creature
-                                .is_some_and(|creature| self.raw(creature.object))
-                    })
-            })
+            || object
+                .v4
+                .finalized_cast_binding
+                .is_some_and(|binding| self.historical_cast(binding))
             || object.v4.creature_upgrade.as_ref().is_some_and(|upgrade| {
                 upgrade
                     .suppressed_by
@@ -147,6 +151,45 @@ impl Scan<'_> {
                 .and_then(|b| b.chosen_creature_cost)
                 .is_some_and(|r| self.raw(r.object))
     }
+    // An optional resolution cost stores the whole physical spell. Its target
+    // may have left the stack, so walk the saved contracts as well as the
+    // visible targets and payments. A stack item ID alone is not an object.
+    fn optional_spell(&self, spell: &crate::state::StackItem) -> bool {
+        use crate::state::StackTargetContractV4;
+        self.storm_snapshot(spell)
+            || spell.v4.source_contract.is_some_and(|source| {
+                self.raw(source.source)
+                    || source
+                        .spell_copy_origin
+                        .is_some_and(|origin| self.raw(origin.parent))
+                    || source
+                        .finalized_cast_binding
+                        .is_some_and(|binding| self.historical_cast(binding))
+            })
+            || spell.v4.target_contracts.iter().any(|target| match target {
+                StackTargetContractV4::Object {
+                    object,
+                    spell_copy_origin,
+                    ..
+                } => {
+                    self.raw(*object)
+                        || spell_copy_origin.is_some_and(|origin| self.raw(origin.parent))
+                }
+                StackTargetContractV4::StackItem { source, .. } => self.raw(*source),
+                StackTargetContractV4::Player(_) => false,
+            })
+    }
+
+    fn spell_record(&self, event: &crate::event::CommittedEvent) -> bool {
+        use crate::event::CommittedEvent::*;
+        match event {
+            SpellResolutionOptionalCostOfferedV1 { item, .. } => self.optional_spell(item),
+            SpellCopyCreatedV1 { copy, origin, .. } => self.raw(*copy) || self.raw(origin.parent),
+            SpellCopyCeasedV1 { copy, .. } => self.raw(*copy),
+            _ => false,
+        }
+    }
+
     fn op(&self, op: &EffectOp) -> bool {
         use EffectOp::*;
         match op {
@@ -1404,6 +1447,20 @@ fn conflicts_in_scope(
     scope: ReferenceScopeV68,
 ) -> bool {
     let s = Scan { state, pool, scope };
+    // These records are normally written directly to history without ever
+    // passing through the pending event log. Check both before permutation.
+    if state
+        .engine
+        .event_history
+        .of_kinds_v2(&[
+            EventKindV1::SpellResolutionOptionalCostOfferedV1,
+            EventKindV1::SpellCopyCreatedV1,
+            EventKindV1::SpellCopyCeasedV1,
+        ])
+        .any(|(_, event)| s.spell_record(event))
+    {
+        return true;
+    }
     if crate::engine::pending_martyr_reveal_v1(state)
         || crate::controlled_creature_grants_v1::validate_color_history(state).is_err()
         || state
@@ -2248,13 +2305,14 @@ fn conflicts_in_scope(
             // This receipt is history-only. Active snapshot references are
             // already visited through the owning pending continuation above.
             | InspirationResolutionBoundaryV1 { .. }
-            | PrepareCopyCeasedV1 { .. }
-            | SpellResolutionOptionalCostOfferedV1 { .. }
             // Stack identities and a history index only.
+            | PrepareCopyCeasedV1 { .. }
             | StormCopiesCreatedV1 { .. }
             | StormTriggerPlacedV1 { .. }
             | StormCopyTargetsFinalizedV1 { .. } => false,
-            SpellCopyCreatedV1 { copy, .. } | SpellCopyCeasedV1 { copy, .. } => s.raw(*copy),
+            SpellResolutionOptionalCostOfferedV1 { .. }
+            | SpellCopyCreatedV1 { .. }
+            | SpellCopyCeasedV1 { .. } => s.spell_record(event),
             ThousandYearStormV1 { journal } => match journal {
                 crate::effect::thousand_year_storm_v1::JournalV1::Cast { spell, observers, .. } => s.storm_snapshot(spell) || observers.iter().any(|source| s.a(source)),
                 crate::effect::thousand_year_storm_v1::JournalV1::Collected { .. }
