@@ -642,6 +642,8 @@ mod tests {
             // count directly; neither is a card reader.
             ("src/flat_policy_v6.rs", 1),
             ("src/flat_v9_history_v1.rs", 1),
+            // Test-only Burn/Rally replay clone for the base V2 fixtures.
+            ("src/native_flat_tensorizer_v2.rs", 1),
             ("src/rl_session/flat_action_v4/attack_count_v1.rs", 12),
             ("src/infoset_v1/export.rs", 1),
             ("src/regret_census_v1/stage4a.rs", 1),
