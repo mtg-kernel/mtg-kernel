@@ -1277,11 +1277,13 @@ fn springheart_insect_v1(actor: PlayerId) -> (GameState, ObjectId, ObjectId, u16
         Decision::CastSpellOrPass { .. }
     ));
     act_v1(&mut state, Action::CastSpell(nantuko));
-    assert!(matches!(
-        next_v1(&mut state),
-        Decision::ChooseSpellMode { .. }
-    ));
-    act_v1(&mut state, Action::ChooseSpellMode(0));
+    // No creature is on the battlefield, so Bestow has no legal target: the
+    // engine issues no mode choice and casts Nantuko as a creature.
+    let cast = next_v1(&mut state);
+    assert!(
+        !matches!(cast, Decision::ChooseSpellMode { .. }),
+        "no Bestow target, no mode choice: {cast:?}"
+    );
     settle_choosing_v1(&mut state, None);
     assert_eq!(state.objects.get(nantuko).zone, Zone::Battlefield);
     assert!(state.objects.get(nantuko).v4.attached_to.is_none());
@@ -1474,11 +1476,13 @@ fn springheart_on_its_insect_v1(actor: PlayerId, elspeth: bool) -> (GameState, V
         Decision::CastSpellOrPass { .. }
     ));
     act_v1(&mut state, Action::CastSpell(nantuko));
-    assert!(matches!(
-        next_v1(&mut state),
-        Decision::ChooseSpellMode { .. }
-    ));
-    act_v1(&mut state, Action::ChooseSpellMode(0));
+    // No creature is on the battlefield, so Bestow has no legal target: the
+    // engine issues no mode choice and casts Nantuko as a creature.
+    let cast = next_v1(&mut state);
+    assert!(
+        !matches!(cast, Decision::ChooseSpellMode { .. }),
+        "no Bestow target, no mode choice: {cast:?}"
+    );
     settle_choosing_v1(&mut state, None);
     assert!(state.objects.get(nantuko).v4.attached_to.is_none());
     springheart_landfall_v1(&mut state, actor, false);
