@@ -4102,11 +4102,16 @@ fn flat_v9_springheart_round7_writer_controls_and_receipt_structure() {
 }
 
 /// `state` played on by `play` on a clone, a halt caught: the game, or why
-/// there is none (a halt as play went on, or a setup panic with no halt).
-fn continued_v1(state: &GameState, play: impl FnOnce(&mut GameState)) -> Result<GameState, String> {
+/// there is none: a refusal `play` records with its reason, a halt as play
+/// went on, or a setup panic with no halt.
+fn continued_v1(
+    state: &GameState,
+    play: impl FnOnce(&mut GameState) -> Result<(), String>,
+) -> Result<GameState, String> {
     let mut game = state.clone();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| play(&mut game))) {
-        Ok(()) => Ok(game),
+        Ok(Ok(())) => Ok(game),
+        Ok(Err(refusal)) => Err(refusal),
         Err(payload) => {
             let text = panic_text_v1(payload.as_ref());
             let first = text.lines().next().unwrap_or_default().to_string();
@@ -4191,14 +4196,17 @@ fn next_turn_landfall_image_choosing_v1(state: &mut GameState, actor: PlayerId, 
 ///   Elves as its donor (the same definition from an origin Spider-Man
 ///   cannot have) it is refused. Then Aether Spellbomb returns the original
 ///   Spider-Man and it is recast copying the graveyard Image: the
-///   Metamorph's copy of its first incarnation still holds.
+///   Metamorph's copy of its first incarnation still holds, also while the
+///   recast is announced and pending (its retained check read then, a
+///   refusal recorded with its reason). Last (16), the Metamorph's retained
+///   copy naming the donor's next generation is refused.
 ///
 /// Execution order: item 1 (1-5), item 3's branch (6, 7) and its later
 /// incarnation (8), all before the main line's Spider-Man cast, then item
 /// 2: the direct copy of the Image token (9, 10)
 /// and Pride (11 to 15).
 ///
-/// Every check runs and prints its verdict (fifteen); the test fails at the
+/// Every check runs and prints its verdict (sixteen); the test fails at the
 /// end on any wrong one.
 #[test]
 fn flat_v9_springheart_round7_copy_definition_evidence() {
@@ -4370,12 +4378,46 @@ fn flat_v9_springheart_round7_copy_definition_evidence() {
                 Zone::Hand,
                 "Spider-Man returned"
             );
+            let returned = game.objects.get(spider).zone_change_count;
             add_mana_v1(
                 game,
                 actor,
                 &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)],
             );
             cast_v1(game, spider, &[]);
+            // The ruling of 23:39Z: the announced recast, still pending, read
+            // before the driver advances it. Its origin is the hand at the
+            // returned generation, its live incarnation the next; the
+            // retained Metamorph copy of the first incarnation must still
+            // validate here, and a refusal is recorded with its reason.
+            let live = game.objects.get(spider);
+            let origin = live
+                .v4
+                .spell_cast_origin
+                .as_ref()
+                .map(|origin| (origin.origin_zone, origin.origin_zone_change_count));
+            assert!(
+                game.engine
+                    .pending_cast
+                    .as_ref()
+                    .is_some_and(|pending| pending.spell == spider)
+                    && live.zone == Zone::Stack
+                    && origin == Some((Zone::Hand, returned))
+                    && live.zone_change_count == returned + 1,
+                "the recast announced and pending: origin {origin:?}, generation {}",
+                live.zone_change_count
+            );
+            let abilities = crate::event::validate_copied_token_abilities_v1(game);
+            let checkpoint = crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(game);
+            let retained =
+                crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained(game);
+            println!(
+                "the pending recast: retained check {retained:?}, copied token abilities \
+                 {abilities:?}, entry checkpoint in flight {checkpoint}"
+            );
+            retained.map_err(|error| {
+                format!("the retained check refused the pending recast: {error}")
+            })?;
             let chose_image = std::cell::Cell::new(false);
             run_until_v1(game, idle_v1, |state, decision| match decision {
                 Decision::ChooseEffectOption { source, .. } if *source == spider => {
@@ -4399,6 +4441,7 @@ fn flat_v9_springheart_round7_copy_definition_evidence() {
                     && engine::effective_name(game, spider) == "Superior Spider-Man",
                 "a later Spider-Man incarnation copying the graveyard Image"
             );
+            Ok(())
         }),
         Err(reason) => Err(format!("not reached: {reason}")),
     };
@@ -4594,6 +4637,32 @@ fn flat_v9_springheart_round7_copy_definition_evidence() {
             ),
         ],
     );
+    // The ruling of 23:39Z: on the game where the Metamorph still retains
+    // its copy of the Elves-faced Spider-Man, that retained copy naming the
+    // donor's next generation, which never was on the battlefield then.
+    let copied_row = |game: &GameState| {
+        row_where(game, &|row| {
+            row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]["copied"]["source"]
+                .as_u64()
+                == Some(u64::from(spider.0))
+        })
+    };
+    let next_generation: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let generation = game.objects.get(spider).zone_change_count + 1;
+        with_history_row_v1(game, copied_row(game), |row| {
+            row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]["copied"]
+                ["zone_change_count"] = generation.into();
+        })
+    };
+    let label = "the retained Metamorph copy naming Spider-Man's next generation";
+    match &first_copy {
+        Ok(game) => verdict_v1(&mut wrong, label, &next_generation(game), true),
+        Err(reason) => {
+            let line = format!("WRONG {label}: not reached: {reason}");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
