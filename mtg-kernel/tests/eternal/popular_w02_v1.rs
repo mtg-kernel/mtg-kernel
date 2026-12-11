@@ -158,10 +158,16 @@ fn fiery_islet_pays_life_for_each_color_or_sacrifices_to_draw() {
     let mut st = plains();
     let land = put(&mut st, P0, "Fiery Islet", Zone::Battlefield);
     pool(&mut st, P0, &[], 1);
+    let before = st.players[0].hand.len();
     act(&mut st, Action::ActivateAbility(land, 0));
+    // Advance through payment to the priority window before the draw resolves.
+    assert!(matches!(next(&mut st), Decision::CastSpellOrPass { .. }));
+    assert_eq!(st.stack.len(), 1);
     assert_eq!(zone(&st, land), Zone::Graveyard);
+    assert_eq!(st.players[0].mana_pool[ManaColor::C.pool_index()], 0);
+    assert_eq!(st.players[0].hand.len(), before);
     settled(&mut st);
-    assert_eq!(st.players[0].hand.len(), 1);
+    assert_eq!(st.players[0].hand.len(), before + 1);
     assert_eq!(life(&st, P0), 20);
 }
 fn delirium_graveyard(st: &mut GameState, four: bool) {
