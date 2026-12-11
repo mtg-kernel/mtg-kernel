@@ -1372,10 +1372,7 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             {
                 return;
             }
-            if state.objects.get(ctx.source).zone == Zone::Battlefield {
-                let aura = live_link(state, ctx.source);
-                e7a_state(state).animating.push((aura, card));
-            }
+            bind_animate_dead_entry(state, ctx.source, card);
         }
         E7aOpV1::AnimateDeadReturnV1 => {
             let Some(aura) = live_ability_source(ctx, state) else {
@@ -3101,6 +3098,15 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
         return Vec::new();
     }
     vec![ManaColor::G]
+}
+
+/// The spell and a noncast entry both bind the chosen graveyard incarnation
+/// to the new Aura. The previous Aura's leave trigger owns a separate link.
+pub(crate) fn bind_animate_dead_entry(state: &mut GameState, object: ObjectId, card: ObjectLinkV4) {
+    if state.objects.get(object).zone == Zone::Battlefield {
+        let aura = live_link(state, object);
+        e7a_state(state).animating.push((aura, card));
+    }
 }
 
 /// Animate Dead enchants a creature card in a graveyard until its entry

@@ -239,6 +239,62 @@ fn oath_metamorph_prepared_receipt_stops_before_milling_revealed_prefix() {
 /// (step 65,537), placement stops at Animate Dead's source; at step 65,536
 /// the receipt does not cross.
 #[test]
+fn animate_dead_abort_receipt_stops_before_priority_reset() {
+    let mut state = world();
+    let p = PlayerId::P0;
+    let black = crate::mana::ManaColor::B.pool_index();
+    let generic = crate::mana::ManaColor::C.pool_index();
+    put(&mut state, p, "Lurrus of the Dream-Den", Zone::Battlefield);
+    let animate = put(&mut state, p, "Animate Dead", Zone::Hand);
+    let corpse = put(&mut state, p, "Llanowar Elves", Zone::Graveyard);
+    let announce = |state: &mut GameState| {
+        state.players[0].mana_pool[black] = 1;
+        state.players[0].mana_pool[generic] = 1;
+        issue_and_step_for_test(state, Action::CastSpell(animate)).unwrap();
+        issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(corpse))).unwrap();
+    };
+    let resolve = |state: &mut GameState| {
+        for _ in 0..2 {
+            issue_and_step_for_test(state, Action::Pass).unwrap();
+        }
+        assert!(matches!(
+            advance_until_decision(state),
+            Decision::CastSpellOrPass { .. }
+        ));
+    };
+    announce(&mut state);
+    resolve(&mut state);
+    resolve(&mut state);
+    assert_eq!(state.objects.get(corpse).zone, Zone::Battlefield);
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(animate, Zone::Graveyard),
+    );
+    resolve(&mut state);
+    assert_eq!(state.objects.get(corpse).zone, Zone::Graveyard);
+
+    announce(&mut state);
+    state.players[0].mana_pool[black] = 0;
+    state.engine.priority_passes = [true, false];
+    let ((below, ()), (crossed, ())) = around_receipt(
+        &state,
+        |state| {
+            finalize_cast(state, Vec::new()).unwrap();
+        },
+        |event| {
+            matches!(event, CommittedEvent::PaidCostCardCastAbortedV1 { restored }
+        if restored.object == animate && restored.expected_zone == Zone::Graveyard)
+        },
+    );
+    assert_eq!(below.engine.priority_passes, [false, false]);
+    assert_eq!(crossed.engine.priority_passes, [true, false]);
+    assert_eq!(
+        crossed.engine.halted,
+        Some((UnsupportedMechanic::StepBoundExceeded, animate))
+    );
+}
+
+#[test]
 fn animate_dead_publication_stops_before_placing_waiting_triggers() {
     let mut state = world();
     let animate = put(&mut state, PlayerId::P0, "Animate Dead", Zone::Hand);

@@ -936,6 +936,63 @@ fn unstoppable_slasher_returns_once_then_stays_dead() {
 }
 
 #[test]
+fn unstoppable_slasher_checks_each_death_in_one_batch() {
+    use mtg_kernel::state::AbilitySourceContractV4;
+
+    for first_had_counter in [false, true] {
+        let mut state = ready(Step::Main1);
+        let slasher = put(
+            &mut state,
+            PlayerId::P0,
+            "Unstoppable Slasher",
+            Zone::Battlefield,
+        );
+
+        // Defer collection until both deaths and the intervening return have committed.
+        if first_had_counter {
+            state.objects.get_mut(slasher).counters.plus1_plus1 = 1;
+        }
+        let first = AbilitySourceContractV4::capture(&state, slasher);
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(slasher, Zone::Graveyard),
+        );
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(slasher, Zone::Battlefield),
+        );
+        let second = AbilitySourceContractV4::capture(&state, slasher);
+        assert_eq!(second.zone, Zone::Battlefield);
+        assert_eq!(second.zone_change_count, first.zone_change_count + 2);
+        if !first_had_counter {
+            state.objects.get_mut(slasher).counters.plus1_plus1 = 1;
+        }
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(slasher, Zone::Graveyard),
+        );
+
+        let pending = trigger::collect_and_process(&mut state);
+        assert_eq!(pending.len(), 1, "first_had_counter={first_had_counter}");
+        let counterless = if first_had_counter { second } else { first };
+        assert_eq!(pending[0].source_contract, Some(counterless));
+        state.engine.pending_triggers.extend(pending);
+        settled(&mut state);
+
+        let live = state.objects.get(slasher);
+        if first_had_counter {
+            assert_eq!(live.zone, Zone::Battlefield);
+            assert!(live.tapped);
+            assert_eq!(live.counters.stun, 2);
+        } else {
+            // The first death's trigger cannot return the second graveyard incarnation.
+            assert_eq!(live.zone, Zone::Graveyard);
+            assert_eq!(live.zone_change_count, second.zone_change_count + 1);
+        }
+    }
+}
+
+#[test]
 fn unstoppable_slasher_with_a_counter_or_exiled_first_does_not_return() {
     let mut state = ready(Step::Main1);
     let slasher = put(
