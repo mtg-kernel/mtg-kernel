@@ -1387,17 +1387,20 @@ fn flat_v9_springheart_token_receipts_bind_generation_and_chronology() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
-/// Review of PR #1173 at 12afcb5ff (legal-play objection; a genuine control
-/// for the lead to classify, kept apart from the tests above). One
-/// Springheart Nantuko, cast as a creature, makes a Green Insect at its
+/// Review of PR #1173 at 12afcb5ff (legal-play objection, ruled class (a)).
+/// One Springheart Nantuko, cast as a creature, makes a Green Insect at its
 /// first landfall; Aether Spellbomb returns it to hand; it is bestowed on
 /// that Insect; at the next landfall a turn later its controller pays, and
 /// the copy of the enchanted Insect is itself a Green Insect token, with a
 /// paid-copy receipt. A reanimated Phyrexian Metamorph copies that token,
-/// and the game must hold. Springheart's trigger conservation in
-/// `authenticated_mods_for_link` counts the paid copy's creation as a
-/// declined Insect too (two landfalls, three counted outcomes); that logic
-/// predates this PR and is unchanged until the lead rules.
+/// and the game must hold. Springheart's trigger conservation counts each
+/// trigger's outcome once: a paid copy through its receipt's identity, a
+/// declined payment through its fallback Green Insect. The creation of an
+/// authenticated paid copy is not also a fallback Insect
+/// (`copy_entry_v1::springheart_paid_insects_v1`), so two landfalls show two
+/// outcomes. Before that rule (through 4ff2e059d, and at f540c0af3) the
+/// paid copy's creation was counted twice, and the game halted when the
+/// Metamorph entered.
 #[test]
 fn flat_v9_springheart_paid_copy_of_its_own_insect_holds() {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
@@ -1444,6 +1447,225 @@ fn flat_v9_springheart_paid_copy_of_its_own_insect_holds() {
     let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, *copy);
     assert_eq!(state.objects.get(metamorph).card_def, insect_def);
     validate_retained(&state).unwrap_or_else(|error| panic!("genuine: {error}"));
+}
+
+/// The genuine Green Insect board: `actor` casts Springheart Nantuko as a
+/// creature and plays a Forest, so the unattached Nantuko's landfall makes
+/// its fallback Green Insect (two from one creation, under `elspeth`'s
+/// Elspeth, Storm Slayer; their history positions are printed); Aether
+/// Spellbomb returns Nantuko to hand, and it is bestowed on the first
+/// Insect. Returns the game, the fallback Insects and the Green Insect
+/// token's definition.
+fn springheart_on_its_insect_v1(actor: PlayerId, elspeth: bool) -> (GameState, Vec<ObjectId>, u16) {
+    let mut state = ready_v1(actor);
+    if elspeth {
+        let walker = put(
+            &mut state,
+            actor,
+            "Elspeth, Storm Slayer",
+            Zone::Battlefield,
+        );
+        crate::planeswalker_v1::add_loyalty_counters(&mut state, walker, 5);
+    }
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(0));
+    settle_choosing_v1(&mut state, None);
+    assert!(state.objects.get(nantuko).v4.attached_to.is_none());
+    springheart_landfall_v1(&mut state, actor, false);
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let insects = token_copies_v1(&state, actor, insect_def);
+    assert_eq!(insects.len(), if elspeth { 2 } else { 1 }, "{insects:?}");
+    assert!(
+        token_receipts_v1(&state).is_empty(),
+        "fallback Insects only"
+    );
+    let created: Vec<usize> = (0..state.engine.event_history.len())
+        .filter(|&at| {
+            matches!(
+                state.engine.event_history.get(at),
+                Some(CommittedEvent::CreateToken { token_def, .. }) if *token_def == insect_def
+            )
+        })
+        .collect();
+    println!("fallback Green Insect creations at {created:?}");
+    let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+    activate_v1(&mut state, bomb, 0, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    assert_eq!(state.objects.get(nantuko).zone, Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(insects[0]));
+    assert_eq!(
+        state
+            .objects
+            .get(nantuko)
+            .v4
+            .attached_to
+            .map(|link| link.object),
+        Some(insects[0]),
+        "bestowed on the first Insect"
+    );
+    (state, insects, insect_def)
+}
+
+/// The text of a caught panic.
+fn panic_text_v1(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
+        .unwrap_or_default()
+}
+
+/// Records whether reanimating the opponent's Phyrexian Metamorph as a copy
+/// of `donor`, on a clone of `state`, holds against `refuse`, printing it.
+/// The engine validates the copy entry on every advance, so a refusal of
+/// genuine play halts the game as the Metamorph enters; the halt is caught
+/// and recorded, so every check runs on earlier code too. A panic with no
+/// halt recorded is wrong, never a refusal.
+fn reanimated_verdict_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    (state, actor, donor): (&GameState, PlayerId, ObjectId),
+    refuse: bool,
+) {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
+
+    let mut game = state.clone();
+    let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reanimate_metamorph_copying_v1(&mut game, actor, donor);
+    }));
+    let outcome = match played {
+        Ok(()) => match validate_retained(&game) {
+            Ok(()) => "held".to_string(),
+            Err(error) => format!("refused ({error})"),
+        },
+        Err(payload) => {
+            let text = panic_text_v1(payload.as_ref());
+            let first = text.lines().next().unwrap_or_default().to_string();
+            match game.engine.halted {
+                Some(halt) => {
+                    format!("refused (halted as the Metamorph entered: {halt:?}; {first})")
+                }
+                None => format!("setup panic: {first}"),
+            }
+        }
+    };
+    let right = if refuse {
+        outcome.starts_with("refused")
+    } else {
+        outcome == "held"
+    };
+    let expected = if refuse { "refused" } else { "held" };
+    let line = format!(
+        "{} {label}: expected {expected}, {outcome}",
+        if right { "ok" } else { "WRONG" }
+    );
+    println!("{line}");
+    if !right {
+        wrong.push(line);
+    }
+}
+
+/// Review of PR #1173 at 12afcb5ff (legal-play objection, ruled class (a)):
+/// Springheart's trigger conservation counts an authenticated paid copy's
+/// creation once, through its receipt's identity, never also as a declined
+/// payment, while fallback Insects, single or doubled, stay counted.
+/// - Three landfalls: one fallback Insect, then two paid copies of it in
+///   separate resolutions, each itself a Green Insect token. The Metamorph
+///   copying either paid copy holds (prefix and total bounds).
+/// - The same game with the first paid copy's receipt naming the fallback
+///   Insect's creation (a naked claim that binds nothing): the first paid
+///   copy's creation is no longer exempt and the fallback Insect is still
+///   counted, so the Metamorph copying the second paid copy is refused
+///   (four outcomes for three landfalls). Exempting by the claimed position
+///   alone would hold it.
+/// - Doubled under Elspeth, Storm Slayer: two fallback Insects from one
+///   creation (one declined outcome), then a doubled paid copy of one (one
+///   identity, two creations). The Metamorph copying either sibling holds:
+///   every paid creation of the batch is exempt, siblings included. The
+///   creations' positions are printed.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one. Through 4ff2e059d the genuine checks halt.
+#[test]
+fn flat_v9_springheart_paid_insect_copies_are_not_declined_outcomes() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+
+    let (mut state, insects, insect_def) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut state, actor);
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    assert_eq!(receipts.len(), 2, "two paid copies: {receipts:?}");
+    for (k, &(_, copy, _)) in receipts.iter().enumerate() {
+        assert_eq!(state.objects.get(copy).card_def, insect_def);
+        reanimated_verdict_v1(
+            &mut wrong,
+            &format!("three landfalls: the Metamorph copies paid copy {k}"),
+            (&state, actor, copy),
+            false,
+        );
+    }
+    let fallback = (0..receipts[0].2)
+        .rev()
+        .find(|&at| {
+            matches!(
+                state.engine.event_history.get(at),
+                Some(CommittedEvent::CreateToken { object, .. }) if *object == insects[0]
+            )
+        })
+        .expect("the fallback Insect's creation");
+    reanimated_verdict_v1(
+        &mut wrong,
+        "three landfalls: the first paid copy's receipt naming the fallback Insect's creation, the Metamorph copying the second",
+        (
+            &with_token_record_field_v1(&state, receipts[0].1, "create_at", fallback.into()),
+            actor,
+            receipts[1].1,
+        ),
+        true,
+    );
+
+    for copied in [0, 1] {
+        let (mut state, insects, insect_def) = springheart_on_its_insect_v1(actor, true);
+        let identities = next_turn_landfall_v1(&mut state, actor);
+        let receipts = token_receipts_v1(&state);
+        assert!(
+            receipts.len() == 2 && matches!(identities.as_slice(), [a, b] if a == b),
+            "a doubled paid copy under one identity: {receipts:?} {identities:?} ({insects:?})"
+        );
+        assert_eq!(state.objects.get(receipts[copied].1).card_def, insect_def);
+        println!("doubled: paid receipts (position, token, creation) {receipts:?}");
+        reanimated_verdict_v1(
+            &mut wrong,
+            &format!("doubled: the Metamorph copies paid sibling {copied}"),
+            (&state, actor, receipts[copied].1),
+            false,
+        );
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
 /// The `stack_item` of every copy-entry provenance record of `kind`, in
