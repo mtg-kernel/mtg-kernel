@@ -2170,19 +2170,23 @@ pub(crate) fn aura_host_legal(def: &CardDef, host: ObjectId, state: &GameState) 
     })
 }
 
+pub(crate) fn wild_growth_mana(state: &GameState, land: ObjectId) -> usize {
+    if state.objects.get(land).zone != Zone::Battlefield {
+        return 0;
+    }
+    let host = Some(live_link(state, land));
+    battlefield(state)
+        .filter(|&aura| {
+            active_named(state, aura, WILD_GROWTH) && state.objects.get(aura).v4.attached_to == host
+        })
+        .count()
+}
+
 /// Wild Growth: "Whenever enchanted land is tapped for mana, its controller
 /// adds an additional {G}." A triggered mana ability (605.1b): it resolves at
 /// once. Called after `land` was tapped for mana.
 pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
-    if state.objects.get(land).zone != Zone::Battlefield {
-        return;
-    }
-    let host = Some(live_link(state, land));
-    let growths = battlefield(state)
-        .filter(|&aura| {
-            active_named(state, aura, WILD_GROWTH) && state.objects.get(aura).v4.attached_to == host
-        })
-        .count();
+    let growths = wild_growth_mana(state, land);
     if growths == 0 {
         return;
     }

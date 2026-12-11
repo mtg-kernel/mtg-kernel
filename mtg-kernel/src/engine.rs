@@ -44408,6 +44408,10 @@ fn spell_mana_needs_wide_commit_v59(
     player: PlayerId,
     plan: &mana::PaymentPlan,
 ) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if plan.tap_bonus_needs_wide_commit {
+        return true;
+    }
     let Some(spent) = checked_spell_mana_plan_v59(state, player, plan) else {
         return true;
     };

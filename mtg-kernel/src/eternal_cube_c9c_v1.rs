@@ -642,27 +642,31 @@ pub(crate) fn characteristic_defining_toughness(state: &GameState, id: ObjectId)
 
 // ---- Nissa, Who Shakes the World: Forest mana trigger, animation & emblem -----------
 
+pub(crate) fn nissa_mana(state: &GameState, land: ObjectId) -> usize {
+    if !cfg!(feature = "eternal-fixtures") {
+        return 0;
+    }
+    let Some(live) = state.objects.try_get(land) else {
+        return 0;
+    };
+    if live.zone != Zone::Battlefield
+        || !crate::engine::has_effective_subtype(state, land, Subtype::Forest)
+    {
+        return 0;
+    }
+    count_active_controlled(state, live.controller, NISSA)
+}
+
 /// Nissa, Who Shakes the World: "Whenever you tap a Forest for mana, add an
 /// additional {G}." Triggered mana ability (CR 605.1b, resolves without the
 /// stack). Called from `eternal_pauper_e6b_v1::after_tapped_for_mana` on both
 /// manual mana activations and automatic mana payments.
 pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
-    if !cfg!(feature = "eternal-fixtures") {
-        return;
-    }
-    let Some(live) = state.objects.try_get(land) else {
-        return;
-    };
-    if live.zone != Zone::Battlefield
-        || !crate::engine::has_effective_subtype(state, land, Subtype::Forest)
-    {
-        return;
-    }
-    let controller = live.controller;
-    let nissas = count_active_controlled(state, controller, NISSA);
+    let nissas = nissa_mana(state, land);
     if nissas == 0 {
         return;
     }
+    let controller = state.objects.get(land).controller;
     event::propose_and_commit(
         state,
         ProposedEvent::mana_add(controller, vec![ManaColor::G; nissas]),

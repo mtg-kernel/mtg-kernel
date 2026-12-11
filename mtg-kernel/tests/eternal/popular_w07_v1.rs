@@ -706,6 +706,28 @@ fn tablet_memory_deluge_looks_at_four_after_both_red_pay_generic() {
     }
 }
 
+fn cast_max_spree(s: &mut GameState, spell: ObjectId, target: ObjectId, maximum: u16) {
+    cast(s, spell, &[]);
+    let mut chose_count = false;
+    let mut targeted = false;
+    for _ in 0..3 {
+        match next(s) {
+            Decision::ChooseEffectOption { option_count, .. } => {
+                assert_eq!(option_count, maximum + 1);
+                chose_count = true;
+                act(s, Action::ChooseEffectOption(maximum));
+            }
+            Decision::ChooseTargets { .. } => {
+                targeted = true;
+                choose_target(s, Target::Object(target));
+            }
+            Decision::CastSpellOrPass { .. } => break,
+            other => panic!("unexpected Spree cast decision {other:?}"),
+        }
+    }
+    assert!(chose_count && targeted);
+}
+
 #[test]
 fn tablet_shattering_spree_offers_255_replications_and_pays_the_tax() {
     for explicit in [false, true] {
@@ -722,28 +744,47 @@ fn tablet_shattering_spree_offers_255_replications_and_pays_the_tax() {
         }
         // 256 colored pips plus the Sphere's generic tax. The last two
         // units come from the same tap when paying automatically.
-        cast(&mut s, spell, &[]);
-        let mut chose_count = false;
-        let mut targeted = false;
-        for _ in 0..3 {
-            match next(&mut s) {
-                Decision::ChooseEffectOption {
-                    option_count: 256, ..
-                } => {
-                    chose_count = true;
-                    act(&mut s, Action::ChooseEffectOption(255));
-                }
-                Decision::ChooseTargets { .. } => {
-                    targeted = true;
-                    choose_target(&mut s, Target::Object(sphere));
-                }
-                Decision::CastSpellOrPass { .. } => break,
-                other => panic!("unexpected Spree cast decision {other:?}"),
-            }
-        }
-        assert!(chose_count && targeted);
+        cast_max_spree(&mut s, spell, sphere, 255);
         assert_tablet_payment(&s, spell, tablet, 257);
         assert_tablet_mana(&s, tablet, 0, 0);
+    }
+}
+
+#[test]
+fn tablet_skips_an_overflowing_growth_tap_but_keeps_a_payable_replication() {
+    // The Mountain is first in the payment order. Without the tax its
+    // bonus would overflow green. With the tax, spending one green first
+    // leaves room for the triggered unit.
+    for (red, taxed, maximum) in [(254, false, 255), (253, false, 254), (254, true, 255)] {
+        let mut s = plains();
+        let mountain = put(&mut s, P0, "Mountain", Zone::Battlefield);
+        let growth = put(&mut s, P0, "Wild Growth", Zone::Hand);
+        pool(&mut s, P0, &[ManaColor::G], 0);
+        cast(&mut s, growth, &[Target::Object(mountain)]);
+        settled(&mut s);
+        let tablet = put(&mut s, P0, TABLET, Zone::Battlefield);
+        let target = put(
+            &mut s,
+            P1,
+            if taxed {
+                "Sphere of Resistance"
+            } else {
+                "Mind Stone"
+            },
+            Zone::Battlefield,
+        );
+        let spell = put(&mut s, P0, "Shattering Spree", Zone::Hand);
+        s.players[0].mana_pool[ManaColor::R.pool_index()] = red;
+        s.players[0].mana_pool[ManaColor::G.pool_index()] = 255;
+        cast_max_spree(&mut s, spell, target, maximum);
+        assert_eq!(s.objects.get(mountain).tapped, taxed);
+        assert!(s.objects.get(tablet).tapped);
+        assert_eq!(s.players[0].mana_pool[ManaColor::G.pool_index()], 255);
+        assert_eq!(s.players[0].mana_pool[ManaColor::R.pool_index()], 0);
+        assert_eq!(
+            s.players[0].restricted_mana_pool.0.len(),
+            usize::from(taxed)
+        );
     }
 }
 
