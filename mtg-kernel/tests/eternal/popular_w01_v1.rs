@@ -221,6 +221,9 @@ fn activate(state: &mut GameState, source: ObjectId, index: u8, targets: &[Targe
     for target in targets {
         choose_target(state, *target);
     }
+    // The driver pays the costs on the next advance. Stop before resolution.
+    priority(state);
+    assert_eq!(state.stack.last().map(|row| row.source), Some(source));
 }
 
 fn run_until(

@@ -781,12 +781,15 @@ fn adversary_plus_opponent_chooses_discard_and_gain_checks_your_devils() {
             } else {
                 act(&mut s, Action::FinishEffectSelection);
             }
+        }
+        // The choice queues the answer. Its continuation commits the discard.
+        settled(&mut s);
+        if let Some(card) = card {
             assert_eq!(
                 zone(&s, card),
                 if discard { Zone::Graveyard } else { Zone::Hand }
             );
         }
-        settled(&mut s);
         assert_eq!(s.players[0].life, if devil { 22 } else { 20 });
         assert_eq!(s.players[1].life, if discard { 20 } else { 18 });
     }

@@ -156,6 +156,9 @@ fn activate(state: &mut GameState, land: ObjectId) {
         matches!(priority(state), Decision::CastSpellOrPass { activatable_abilities, .. } if activatable_abilities.contains(&(land,0)))
     );
     engine::step(state, Action::ActivateAbility(land, 0)).unwrap();
+    // The driver pays the costs on the next advance. Stop before resolution.
+    priority(state);
+    assert_eq!(state.stack.last().map(|row| row.source), Some(land));
 }
 
 fn resolve(state: &mut GameState) {
