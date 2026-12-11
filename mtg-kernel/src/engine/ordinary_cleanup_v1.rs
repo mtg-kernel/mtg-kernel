@@ -256,17 +256,32 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
         })
 }
 
-/// At the newly staged hand-size decision the legacy policy surface
-/// reported only grants usable beyond this cleanup. No player gets
-/// priority between discard and expiration. Leave the earlier FDN and
-/// Fiery paths, which already showed the pre-expiration state, intact.
-pub(crate) fn projects_post_cleanup_grants(state: &GameState) -> bool {
+/// FDN and Fiery already showed the pre-expiration state at discard.
+pub(crate) fn newly_staged_discard(state: &GameState) -> bool {
     state
         .engine
         .pending_discard
         .as_ref()
         .is_some_and(|pending| owns_discard(state, pending))
         && !needs_fdn_cleanup(state)
+}
+
+/// The original Pauper scorers learned on the post-expiration board at a
+/// discard. Build their inputs from that board before deriving effective
+/// characteristics. Never run a cleanup, advance a meter or alter the live
+/// decision on behalf of a scorer.
+pub(crate) fn pauper_scoring_view(state: &GameState) -> Option<Box<GameState>> {
+    if cfg!(feature = "limited-fdn-fixtures") || !newly_staged_discard(state) {
+        return None;
+    }
+    let mut view = Box::new(state.clone());
+    clear_cleanup_characteristics_v1(&mut view);
+    view.engine.until_end_of_turn.clear();
+    clear_cleanup_prevention_and_land_count_v1(&mut view);
+    view.engine
+        .exile_play_permissions
+        .retain(|grant| grant.survives_cleanup(state.active_player));
+    Some(view)
 }
 
 pub(super) fn discard_count(state: &GameState) -> usize {
