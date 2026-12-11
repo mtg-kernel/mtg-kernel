@@ -4,7 +4,7 @@
 use super::*;
 use spell_costs_v1::SpellManaPaymentV1;
 /// The catalog uses ConvokeMana to encode printed convoke and improvise.
-pub(super) fn printed_tap_payment(def: &card_def::CardDef) -> bool {
+pub(crate) fn printed_tap_payment(def: &card_def::CardDef) -> bool {
     cfg!(feature = "eternal-fixtures")
         && def.alt_cost.is_some_and(|alt| {
             alt.components

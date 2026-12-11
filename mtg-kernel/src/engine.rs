@@ -84,6 +84,7 @@ mod counter_distribution_v1;
 mod spell_costs_v1;
 #[path = "standard_cast_convoke.rs"]
 mod standard_cast_convoke;
+pub(crate) use standard_cast_convoke::printed_tap_payment;
 #[path = "standard_spell_copy.rs"]
 mod standard_spell_copy;
 #[cfg(all(
@@ -5304,7 +5305,17 @@ fn validate_physical_spell_cast_origin(
                 && source.owner == caster
                 && holder == caster
                 && permission_zone_change_count == origin.origin_zone_change_count
-                && (cast_method == CastMethodV4::Normal
+                && ((cast_method == CastMethodV4::Normal && source.v4.convoked_creatures_v1 == 0)
+                    || (!is_pending_placeholder
+                        && cast_method == CastMethodV4::Alternative
+                        && source.v4.convoked_creatures_v1 > 0
+                        && crate::eternal_e5a_v1::permissions::library_tap_payment_matches(
+                            state,
+                            caster,
+                            item.source,
+                            origin,
+                            publication.map(|(at, _)| at),
+                        ))
                     || (!is_pending_placeholder
                         && cast_method == CastMethodV4::Bestow
                         && supported_bestow(def).is_some()
@@ -6282,6 +6293,15 @@ fn storm_source_contract_is_structurally_valid(
                 && holder == contract.controller
                 && permission_zone_change_count == origin.origin_zone_change_count
                 && (contract.cast_method == CastMethodV4::Normal
+                    || (contract.cast_method == CastMethodV4::Alternative
+                        && contract.owner == holder
+                        && crate::eternal_e5a_v1::permissions::library_tap_payment_matches(
+                            state,
+                            holder,
+                            contract.source,
+                            origin,
+                            None,
+                        ))
                     || (contract.cast_method == CastMethodV4::Bestow
                         && supported_bestow(definition).is_some()
                         && !crate::eternal_e5a_v1::permissions::citadel_cast(
@@ -17553,6 +17573,17 @@ fn payable_pending_spell_modes(
     modes
 }
 
+/// Both an explicit choice and a forced singleton commit to the same
+/// payment. Tapping for a library spell uses the independent mana permission.
+fn select_pending_cast_mode(state: &mut GameState, mode: CastMode) {
+    let pending = state.engine.pending_cast.as_mut().expect("pending cast");
+    pending.cast_mode = Some(mode);
+    if mode == CastMode::Alternative && pending.origin_zone == Zone::Library {
+        let (spell, player) = (pending.spell, pending.controller);
+        crate::eternal_e5a_v1::permissions::clear_library_citadel_cast(state, spell, player);
+    }
+}
+
 fn payable_cast_modes(
     def: &card_def::CardDef,
     pending: &PendingCast,
@@ -21818,7 +21849,7 @@ fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId
         .and_then(|()| tinybones_v72::validate_state(state))
         .and_then(|()| crate::eternal_opening_v1::validate(state))
         .and_then(|()| {
-            crate::eternal_e5a_v1::permissions::validate_published_library_overloads(state)
+            crate::eternal_e5a_v1::permissions::validate_published_library_payments(state)
         })
     {
         #[cfg(test)]
@@ -24580,7 +24611,16 @@ pub(crate) fn validate_pending_cast_metered(
                         && permission.controller == pending.controller
                         && !permission.land
                 });
-            // Mystic Forge and Bolas's Citadel: the top card of the library.
+            // A pending mode cannot change the library origin to bypass the
+            // permission and payment checks below.
+            if pending.origin_zone != Zone::Library
+                && pending
+                    .source_contract
+                    .spell_cast_origin
+                    .is_some_and(|origin| origin.origin_zone == Zone::Library)
+            {
+                return Err("pending cast lost its library origin".into());
+            }
             let has_library_permission = cfg!(feature = "eternal-fixtures")
                 && pending.origin_zone == Zone::Library
                 && source.owner == pending.controller
@@ -25224,13 +25264,28 @@ pub(crate) fn validate_pending_cast_metered(
     } else {
         Some(0)
     };
+    // Older mana-paid library announcements defer the printed cost mode
+    // until after targeting, even when the only payable mode is Normal.
+    // The unresolved seed does not authorize a selected alternative.
+    let library_tap = pending.origin_zone == Zone::Library
+        && crate::eternal_e5a_v1::permissions::library_tap_allowed(
+            state,
+            pending.controller,
+            pending.spell,
+        );
     let has_cast_mode_choice = def.alt_cost.is_some()
         && crate::eternal_pauper_pf1c_v1::beam_me_up_cost(def).is_none()
-        && !citadel_cast
+        && (!citadel_cast || library_tap)
         && !airbent_cast
         && (!resolution_cast_v1::free_cast(state, pending.spell)
             || crate::standard_cards_v1::room_cast_mana_value(def, CastMethodV4::Alternative)
                 .is_some());
+    if pending.origin_zone == Zone::Library
+        && ((!has_cast_mode_choice && pending.cast_mode != Some(CastMode::Normal))
+            || (pending.cast_mode == Some(CastMode::Alternative) && (citadel_cast || !library_tap)))
+    {
+        return Err("library cast lacks a matching tap payment permission".into());
+    }
     let seeded_cast_mode =
         if (method == CastMethodV4::Normal && has_cast_mode_choice) || graveyard_choice {
             None
@@ -25800,7 +25855,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             abort_cast(state, pending, cast_method);
             return None;
         };
-        state.engine.pending_cast.as_mut().unwrap().cast_mode = Some(mode);
+        select_pending_cast_mode(state, mode);
         return drain_pending_cast_or_decide(state);
     }
     if pending.cast_mode == Some(CastMode::Normal)
@@ -37493,7 +37548,7 @@ fn step_routed_v1(state: &mut GameState, action: Action) -> Result<(), String> {
 
 fn validate_driver_step_preflight(state: &GameState) -> Result<(), String> {
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_e5a_v1::permissions::validate_published_library_overloads(state)?;
+    crate::eternal_e5a_v1::permissions::validate_published_library_payments(state)?;
     guarded_time_stop_validate_v1(state)?;
     ordinary_cleanup_v1::validate(state)?;
     effect::genesis_wave_v1::validate_state(state)?;
@@ -38072,12 +38127,7 @@ pub(crate) fn step_without_linked_aura_v1(
                     "a cast-mode action requires a currently offered payable mode".to_string(),
                 );
             }
-            state
-                .engine
-                .pending_cast
-                .as_mut()
-                .expect("validated cast remains pending")
-                .cast_mode = Some(mode);
+            select_pending_cast_mode(state, mode);
             Ok(())
         }
         Action::ChooseKicker(kicked) => {
@@ -42088,7 +42138,10 @@ fn materialize_begin_cast_with_quote_v1(
         if crate::eternal_legacy_e8a_v1::graveyard_life_choice(def, origin_zone, cast_method) {
             None
         } else if (without_mana_cost && !free_room_door_choice)
-            || citadel_cast
+            || (citadel_cast
+                && !crate::eternal_e5a_v1::permissions::library_tap_allowed(
+                    state, player, spell_id,
+                ))
             || airbent_cast
             || hand_free_cast_v1 == Some(HandFreeCastV1::WithoutManaCost)
             || cast_method != CastMethodV4::Normal
@@ -42538,13 +42591,12 @@ fn finalize_owned_cast_in_scope(
     } else {
         None
     };
-    let library_overload =
-        crate::eternal_e5a_v1::permissions::prepare_library_overload_publication(
-            state,
-            pending.spell,
-            pending.controller,
-            cast_method,
-        )?;
+    let library_payment = crate::eternal_e5a_v1::permissions::prepare_paid_library_publication(
+        state,
+        pending.spell,
+        pending.controller,
+        cast_method,
+    )?;
     let x_value = pending.selected_x_v59().unwrap_or(0);
     // The complete local plan was prepared before any real discard or mana
     // payment. Capture provenance inputs before consuming it exactly once.
@@ -42919,7 +42971,7 @@ fn finalize_owned_cast_in_scope(
         state,
         finalized_source_contract,
         stack_item_id,
-        library_overload,
+        library_payment,
         is_life_x_cast.then_some(x_value),
     )
     .is_err()
