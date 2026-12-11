@@ -2324,6 +2324,19 @@ fn export_versioned(
     // A reveal refusal's state carries placeholder references, which that
     // check would misread as a broken continuation.
     stack_continuation_assertions(&out)?;
+    // Rebinding the hand can make a cleanup decision exportable even when
+    // a spell's earlier departure became two unrelated history handles.
+    // Advance checks that pair before it can offer the discard. Keep the
+    // visibility refusals above and never join the old and new spans here.
+    if out
+        .engine
+        .pending_discard
+        .as_ref()
+        .is_some_and(|pending| crate::engine::ordinary_cleanup_v1::owns_discard(&out, pending))
+    {
+        crate::controlled_creature_grants_v1::validate_color_history(&out)
+            .map_err(|_| refuse(RefusalCodeV1::R2, R2_CLEANUP_COLOR_HISTORY_DETAIL_V1))?;
+    }
     let schema = if has_reveal_knowledge {
         super::INFOSET_SCHEMA_REVEAL_V4
     } else if recovery_v3 {
@@ -2383,6 +2396,9 @@ fn stack_continuation_refusal_v1(error: String) -> ExportErrorV1 {
 /// authenticate as a target or an ability source after the import.
 pub(crate) const R2_RESOLVED_COPY_DETAIL_V1: &str =
     "a resolved spell copy would not authenticate after the import";
+
+pub(crate) const R2_CLEANUP_COLOR_HISTORY_DETAIL_V1: &str =
+    "source color history would not authenticate before the cleanup discard";
 
 /// Lead ruling 7 (a), R1 `same_name_batch`: the first (epoch, ending span
 /// item, origin zone, twin) at which a live reference's object left a zone
