@@ -1770,7 +1770,7 @@ pub(crate) fn mana_ability_blocked(state: &GameState, source: ObjectId) -> bool 
         && depletion_counters(state, source) == 0
 }
 
-#[cfg(feature = "popular-202612-fixtures")]
+#[cfg(feature = "eternal-fixtures")]
 pub(crate) fn depleted_by_tap(state: &GameState, land: ObjectId) -> bool {
     matches!(
         definition_name(state, land),

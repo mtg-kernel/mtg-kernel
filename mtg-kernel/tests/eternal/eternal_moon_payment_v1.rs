@@ -523,6 +523,11 @@ fn check_deluge_payment(
     }
 
     let top = state.players[0].library[..usize::from(expected_spent)].to_vec();
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    let prompt = settle(state);
+    assert_eq!(settle(&mut restored), prompt);
+    assert_eq!(*state, restored);
     let Some(Decision::ChooseEffectTargets {
         player: P0,
         source,
@@ -531,7 +536,7 @@ fn check_deluge_payment(
         max_targets: 2,
         legal_targets,
         can_finish: false,
-    }) = settle(state)
+    }) = prompt
     else {
         panic!("expected Memory Deluge's two-card selection");
     };
@@ -605,6 +610,81 @@ fn deluge_counts_one_from_an_unassembled_mine() {
         4,
         0,
     );
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn deluge_spends_both_mine_units_and_keeps_the_unused_tablet_unit_restricted() {
+    let (mut state, [tower, mine, plant]) = urza_lands(P0, false);
+    state.objects.get_mut(tower).tapped = true;
+    state.objects.get_mut(plant).tapped = true;
+    let tablet = put(&mut state, P0, "Tablet of Discovery", Zone::Battlefield);
+    put(&mut state, P1, "Sphere of Resistance", Zone::Battlefield);
+    let spell = put(&mut state, P0, "Memory Deluge", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U; 2], 0);
+    cast(&mut state, spell, &[]);
+    assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+    assert!(state.objects.get(mine).tapped && state.objects.get(tablet).tapped);
+    assert_eq!(state.stack.last().unwrap().v4.mana_spent.0, 5);
+    assert_eq!(state.players[0].mana_pool, [0; 6]);
+    let restricted = &state.players[0].restricted_mana_pool.0;
+    assert_eq!(restricted.len(), 1);
+    assert_eq!(restricted[0].source.object, tablet);
+    assert_eq!(restricted[0].color, ManaColor::R);
+    assert_eq!(
+        restricted[0].restriction,
+        mtg_kernel::card_def::ManaSpendRestrictionDef::InstantOrSorcerySpellV1
+    );
+    assert!(
+        matches!(settle(&mut state), Some(Decision::ChooseEffectTargets { legal_targets, .. }) if legal_targets.len() == 5)
+    );
+}
+
+#[test]
+fn wide_mine_payment_preserves_growth_and_records_both_colorless_units() {
+    let (mut state, [tower, mine, plant]) = urza_lands(P0, false);
+    state.objects.get_mut(tower).tapped = true;
+    state.objects.get_mut(plant).tapped = true;
+    let growth = put(&mut state, P0, "Wild Growth", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::G], 0);
+    cast(&mut state, growth, &[Target::Object(mine)]);
+    settled(&mut state);
+    put(&mut state, P1, "Sphere of Resistance", Zone::Battlefield);
+    let quake = put(&mut state, P0, "Earthquake", Zone::Hand);
+    // {255}{R} plus the tax needs all 254 floating colorless and both
+    // Mine units. The mana trigger still adds one green during payment.
+    pool(&mut state, P0, &[ManaColor::R], 254);
+    let start = state.engine.event_history.len();
+    cast(&mut state, quake, &[]);
+    assert!(matches!(
+        next(&mut state),
+        Decision::ChooseEffectOption {
+            option_count: 256,
+            ..
+        }
+    ));
+    act(&mut state, Action::ChooseEffectOption(255));
+    assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+    assert_eq!(state.stack.last().unwrap().v4.x_value, 255);
+    let record = state
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .vintage
+        .cast_mana
+        .iter()
+        .find(|record| record.spell.object == quake)
+        .unwrap();
+    assert_eq!(record.total, 257);
+    assert_eq!(state.players[0].mana_pool, [0, 0, 0, 0, 1, 0]);
+    assert!(state.objects.get(mine).tapped);
+    let mut added = Vec::new();
+    for event in state.engine.event_history.range_v2(start..) {
+        if let CommittedEvent::ManaAdded { player: P0, colors } = event {
+            added.extend_from_slice(colors);
+        }
+    }
+    assert_eq!(added, [ManaColor::C, ManaColor::C, ManaColor::G]);
 }
 
 /// An Urza's Saga whose chapter grants an Alpine Moon removed has only "{T}:

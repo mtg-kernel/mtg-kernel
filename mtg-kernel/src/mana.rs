@@ -227,37 +227,34 @@ pub struct PaymentPlan {
     /// records no surplus: the mana was added and spent atomically and
     /// never reaches the pool.
     pub surplus: [u8; 6],
-    /// Each automatic Tablet tap has one primary red and one further red.
-    /// The latter either pays directly (including two generic in one tap)
-    /// or is in `surplus` with its producing permanent and restriction.
-    #[cfg(feature = "popular-202612-fixtures")]
-    pub tablet_spent: Vec<ObjectId>,
+    /// Extra units spent directly by a single tap, keyed by physical source.
+    /// A tap that pays three generic has one entry with two extra units.
+    /// Credits spent through `pool_used` must not also appear here.
+    pub extra_spent: Vec<(ObjectId, u8)>,
+    /// Each surviving second red keeps its producing Tablet and restriction.
     #[cfg(feature = "popular-202612-fixtures")]
     pub tablet_surplus: Vec<ObjectId>,
     /// A triggered mana ability fits after the planned pool spend, but
     /// would overflow if all taps were credited before the debit.
-    #[cfg(feature = "popular-202612-fixtures")]
+    #[cfg(feature = "eternal-fixtures")]
     pub tap_bonus_needs_wide_commit: bool,
 }
 
 impl PaymentPlan {
-    pub(crate) fn tap_amount(&self, _id: ObjectId) -> u8 {
-        #[cfg(feature = "popular-202612-fixtures")]
-        if self.tablet_spent.contains(&_id) {
-            return 2;
-        }
-        1
+    pub(crate) fn tap_amount(&self, id: ObjectId) -> u8 {
+        self.extra_spent
+            .iter()
+            .find(|(source, _)| *source == id)
+            .map_or(1, |&(_, extra)| 1 + extra)
     }
 
     pub(crate) fn spent_from_taps(&self) -> usize {
-        #[cfg(feature = "popular-202612-fixtures")]
-        {
-            self.taps.len() + self.tablet_spent.len()
-        }
-        #[cfg(not(feature = "popular-202612-fixtures"))]
-        {
-            self.taps.len()
-        }
+        self.taps.len()
+            + self
+                .extra_spent
+                .iter()
+                .map(|&(_, n)| usize::from(n))
+                .sum::<usize>()
     }
 }
 
@@ -438,6 +435,7 @@ fn record_tablet_yields(
     }
     let red = ManaColor::R.pool_index();
     let mut unspent = remaining[red];
+    let first_tablet = plan.extra_spent.len();
     for &(token, color) in plan.taps.iter().rev() {
         if color != ManaColor::R {
             continue;
@@ -455,7 +453,7 @@ fn record_tablet_yields(
         let kept = unspent.min(u32::from(source.yield_per_tap.saturating_sub(1)));
         if source.tablet_double && source.yield_per_tap == 2 {
             if kept == 0 {
-                plan.tablet_spent.push(id);
+                plan.extra_spent.push((id, 1));
             } else {
                 plan.surplus[red] = plan.surplus[red].checked_add(1)?;
                 plan.tablet_surplus.push(id);
@@ -463,7 +461,7 @@ fn record_tablet_yields(
         }
         unspent -= kept;
     }
-    plan.tablet_spent.reverse();
+    plan.extra_spent[first_tablet..].reverse();
     plan.tablet_surplus.reverse();
     Some(())
 }
@@ -1181,11 +1179,11 @@ fn solve_spell_sources(
         floating.record_spending(pool, &mut plan)?;
         Some((plan, convoked))
     };
-    #[cfg(not(feature = "popular-202612-fixtures"))]
+    #[cfg(not(feature = "eternal-fixtures"))]
     {
         solve(&sources)
     }
-    #[cfg(feature = "popular-202612-fixtures")]
+    #[cfg(feature = "eternal-fixtures")]
     {
         let mut sources = sources;
         loop {
@@ -1210,7 +1208,7 @@ fn solve_spell_sources(
 /// Triggered mana is added at the tap, outside the solver's ordinary
 /// yields. Reject a source whose bonus would exceed the final pool, or
 /// use the wide committer if spending the quoted debit first is enough.
-#[cfg(feature = "popular-202612-fixtures")]
+#[cfg(feature = "eternal-fixtures")]
 fn overflowing_tap(
     state: &GameState,
     player: PlayerId,
@@ -1225,7 +1223,10 @@ fn overflowing_tap(
         .iter()
         .map(|p| p.battlefield.len())
         .sum::<usize>();
-    let upper = plan.taps.len().saturating_mul(permanents.saturating_add(2));
+    let upper = plan
+        .taps
+        .len()
+        .saturating_mul(permanents.saturating_add(MAX_YIELD_PER_TAP as usize));
     if plan.taps.is_empty()
         || (0..6).all(|i| {
             (usize::from(initial[i]) + usize::from(plan.surplus[i])).saturating_add(upper) <= cap
@@ -2112,13 +2113,20 @@ fn pay_generic_with_source_choices_v1(
             // remaining requirement joins the running pool and the plan's
             // surplus. For a single-yield source `spent` is 1 and `extra`
             // is 0, which is the pre-yield behavior exactly.
-            let produced = u32::from(sources[i].yield_per_tap.max(1));
-            let spent = produced.min(needed);
-            needed -= spent;
+            let produced = sources[i].yield_per_tap.max(1);
+            let spent = u8::try_from(u32::from(produced).min(needed)).expect("bounded by yield");
+            needed -= u32::from(spent);
+            // Only a generic tap can pay several units directly. Pip taps
+            // credit extras to the running pool. Tablet is finalized once
+            // the successful path is known, including its generic taps.
+            let direct_extra = sources[i].ordinary_credit(spent - 1);
+            if direct_extra != 0 {
+                let id = source_choices.map_or(sources[i].id, |choices| choices.aliases[i]);
+                plan.extra_spent.push((id, direct_extra));
+            }
             let extra = produced - spent;
             if extra > 0 {
                 let pi = c.pool_index();
-                let extra = u8::try_from(extra).expect("yield_per_tap is clamped to 1..=8");
                 pool_remaining[pi] += u32::from(extra);
                 plan.surplus[pi] += sources[i].ordinary_credit(extra);
             }
@@ -2347,6 +2355,69 @@ mod tests {
         let plan = solve(&cost, 0, [0; 6], &[tower]).expect("payable");
         assert_eq!(plan.taps.len(), 1);
         assert_eq!(plan.surplus, [0; 6]);
+        assert_eq!(plan.tap_amount(ObjectId(0)), 3);
+        assert_eq!(plan.spent_from_taps(), 3);
+    }
+
+    #[test]
+    fn multi_mana_taps_split_direct_spend_from_pip_credits() {
+        for color in ManaColor::ALL {
+            for produced in 1..=MAX_YIELD_PER_TAP as u8 {
+                let mut source = src(42, &[color]);
+                source.yield_per_tap = produced;
+                for generic in 1..=produced {
+                    let cost = Cost {
+                        generic,
+                        ..Cost::zero()
+                    };
+                    let plan = solve(&cost, 0, [0; 6], std::slice::from_ref(&source)).unwrap();
+                    assert_eq!(plan.taps, [(source.id, color)]);
+                    assert_eq!(plan.tap_amount(source.id), generic);
+                    assert_eq!(plan.spent_from_taps(), usize::from(generic));
+                    assert_eq!(plan.surplus[color.pool_index()], produced - generic);
+                    assert_eq!(plan.pool_used, [0; 6]);
+                }
+            }
+        }
+        let mut source = src(42, &[ManaColor::C]);
+        source.yield_per_tap = 3;
+        let cost = Cost {
+            pips: &[Pip::Colored(ManaColor::C)],
+            generic: 2,
+            x_count: 0,
+        };
+        let plan = solve(&cost, 0, [0; 6], std::slice::from_ref(&source)).unwrap();
+        assert_eq!(plan.tap_amount(source.id), 1);
+        assert_eq!(plan.spent_from_taps(), 1);
+        assert_eq!(plan.surplus[ManaColor::C.pool_index()], 2);
+        assert_eq!(plan.pool_used[ManaColor::C.pool_index()], 2);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn direct_nonspell_payment_can_spend_both_mine_units_at_the_byte_limit() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::state::Zone;
+        for player in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(player);
+            let mine = put(&mut state, player, "Urza's Mine", Zone::Battlefield);
+            for name in ["Urza's Tower", "Urza's Power Plant"] {
+                let land = put(&mut state, player, name, Zone::Battlefield);
+                state.objects.get_mut(land).tapped = true;
+            }
+            state.players[player.index()].mana_pool[ManaColor::C.pool_index()] = 254;
+            let cost = Cost {
+                pips: &[],
+                generic: 1,
+                x_count: 1,
+            };
+            let plan = can_pay(&cost, 255, player, &state).unwrap();
+            assert_eq!(plan.taps, [(mine, ManaColor::C)]);
+            assert_eq!(plan.tap_amount(mine), 2);
+            assert_eq!(crate::engine::pay_plan(&mut state, player, &plan), 256);
+            assert!(state.objects.get(mine).tapped);
+            assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
+        }
     }
 
     #[test]
@@ -2382,7 +2453,7 @@ mod tests {
             assert_eq!(plan.surplus[red.pool_index()], 1 - generic);
             assert_eq!(plan.spent_from_taps(), 1 + usize::from(generic));
             assert_eq!(plan.tablet_surplus.contains(&tablet.id), generic == 0);
-            assert_eq!(plan.tablet_spent.contains(&tablet.id), generic == 1);
+            assert_eq!(plan.tap_amount(tablet.id), 1 + generic);
         }
     }
 
@@ -2425,10 +2496,10 @@ mod tests {
             assert_eq!(plan.taps, [(first, red), (second, red)]);
             assert_eq!(plan.pool_used[red.pool_index()], 1);
             if generic == 2 {
-                assert_eq!(plan.tablet_spent, [first]);
+                assert_eq!(plan.extra_spent, [(first, 1)]);
                 assert_eq!(plan.tablet_surplus, [second]);
             } else {
-                assert_eq!(plan.tablet_spent, [first, second]);
+                assert_eq!(plan.extra_spent, [(first, 1), (second, 1)]);
                 assert!(plan.tablet_surplus.is_empty());
             }
         }
@@ -3039,6 +3110,8 @@ mod tests {
             Some(&alternatives)
         ));
         assert_eq!(plan.taps, vec![(ObjectId(1), ManaColor::G)]);
+        assert_eq!(plan.tap_amount(ObjectId(50)), 3);
+        assert_eq!(plan.spent_from_taps(), 3);
         assert_eq!(used, [true; 2]);
         assert_eq!(plan.surplus, [0; 6]);
         let mut plan = PaymentPlan::default();
