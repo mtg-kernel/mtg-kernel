@@ -2054,6 +2054,287 @@ fn flat_v9_springheart_copy_holds_after_its_bestow_host_gains_protection() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// `state` after the opponent's Phyrexian Metamorph is reanimated as a copy
+/// of `donor`, or None if the game halted (a refusal of genuine play).
+fn reanimated_v1(state: &GameState, actor: PlayerId, donor: ObjectId) -> Option<GameState> {
+    let mut game = state.clone();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reanimate_metamorph_copying_v1(&mut game, actor, donor);
+    }))
+    .ok()
+    .map(|()| game)
+}
+
+/// Records the genuine verdict on `finished` (held), or a wrong one when the
+/// genuine game halted, and then each edit's verdict (refused), or a wrong
+/// "not reached" when there is no finished game to edit.
+fn finished_verdicts_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    finished: Option<&GameState>,
+    edits: &[(&str, &dyn Fn(&GameState) -> GameState)],
+) {
+    match finished {
+        Some(game) => verdict_v1(wrong, &format!("{label}: genuine"), game, false),
+        None => {
+            let line = format!("WRONG {label}: genuine: the genuine copy halted");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
+    for &(edit, apply) in edits {
+        let edit_label = format!("{label}: {edit}");
+        match finished {
+            Some(game) => verdict_v1(wrong, &edit_label, &apply(game), true),
+            None => {
+                let line = format!("WRONG {edit_label}: not reached, the genuine copy halted");
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
+    }
+}
+
+/// `state` with the paid copy's receipt `copy` naming `attached_to` (a
+/// link, or None to remove it) as the trigger's recorded host.
+fn with_recorded_host_v1(
+    state: &GameState,
+    copy: ObjectId,
+    attached_to: Option<serde_json::Value>,
+) -> GameState {
+    let mut producer = token_receipt_json_v1(state, copy)["producer"].clone();
+    match attached_to {
+        Some(link) => producer["attached_to"] = link,
+        None => {
+            producer.as_object_mut().unwrap().remove("attached_to");
+        }
+    }
+    with_token_record_field_v1(state, copy, "producer", producer)
+}
+
+/// The genuine Misdirection board: `actor` controls two Llanowar Elves and
+/// Giver of Runes and casts Springheart Nantuko bestowed on the first; the
+/// opponent's Misdirection changes the Bestow spell's target to the second
+/// (a retarget the engine records under the same identity), so Nantuko
+/// enters attached to it; `actor` plays a Forest and pays for the landfall
+/// copy of the second Elves. Returns the game, both Elves, Giver of Runes,
+/// Nantuko and the paid copy.
+fn springheart_retargeted_bestow_v1(
+    actor: PlayerId,
+) -> (GameState, [ObjectId; 2], ObjectId, ObjectId, ObjectId) {
+    let mut state = ready_v1(actor);
+    let first = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let second = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let giver = put(&mut state, actor, "Giver of Runes", Zone::Battlefield);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    let misdirection = put(&mut state, actor.opponent(), "Misdirection", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    match next_v1(&mut state) {
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(first)) =>
+        {
+            act_v1(&mut state, Action::ChooseTarget(Target::Object(first)));
+        }
+        other => panic!("expected the Bestow target, got {other:?}"),
+    }
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if *player != actor)
+                && !state.stack.is_empty()
+        },
+        |_, _| None,
+    );
+    add_mana_v1(
+        &mut state,
+        actor.opponent(),
+        &[(ManaColor::U, 1), (ManaColor::C, 3)],
+    );
+    act_v1(&mut state, Action::CastSpell(misdirection));
+    run_until_v1(&mut state, idle_v1, |_, decision| match decision {
+        Decision::ChooseCastMode { .. } => {
+            Some(Action::ChooseCastMode(crate::engine::CastMode::Normal))
+        }
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(nantuko)) =>
+        {
+            Some(Action::ChooseTarget(Target::Object(nantuko)))
+        }
+        Decision::ChooseEffectTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(second)) =>
+        {
+            Some(Action::ChooseEffectTarget(Target::Object(second)))
+        }
+        _ => None,
+    });
+    assert_eq!(
+        state
+            .objects
+            .get(nantuko)
+            .v4
+            .attached_to
+            .map(|link| link.object),
+        Some(second),
+        "Misdirection moved the Bestow spell to the second Elves"
+    );
+    springheart_landfall_v1(&mut state, actor, false);
+    let receipts = token_receipts_v1(&state);
+    let [(_, copy, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    (state, [first, second], giver, nantuko, *copy)
+}
+
+/// Lead's source ruling on 0d61d37a4 (PR #1173). The historical Bestow
+/// evidence binds the trigger's recorded host and the spell's actual entry.
+/// - The host dies to Lightning Bolt: the Metamorph copying the paid copy
+///   holds; on the finished game, the receipt's recorded trigger host moved
+///   to the second Giver, to the host's next generation, or removed, is
+///   each refused, although the cast's target still names the host.
+/// - Giver of Runes' protection detaches Nantuko: the Metamorph copy holds;
+///   the Nantuko entry row changed from the stack to the hand (the cast's
+///   target and publication kept) is refused.
+/// - Misdirection retargets the Bestow spell from the first Elves to the
+///   second (recorded under the same identity), Nantuko enters attached to
+///   the second, pays for a copy of it, and Giver of Runes' protection
+///   detaches it: the Metamorph copy holds; the retarget row unbound from
+///   the cast (so only the original target, the first Elves, remains) is
+///   refused.
+///
+/// Every check runs and prints its verdict (eight); the test fails at the
+/// end on any wrong one.
+#[test]
+fn flat_v9_springheart_historical_bestow_evidence_binds_host_and_entry() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+
+    let (state, [host, _], givers, nantuko, copy) = springheart_bestowed_with_giver_v1(actor);
+    let host_link = live_link_v1(&state, host);
+    let mut departed = state.clone();
+    let bolt = put(&mut departed, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut departed, actor, &[(ManaColor::R, 1)]);
+    cast_v1(&mut departed, bolt, &[Target::Object(host)]);
+    settle_choosing_v1(&mut departed, None);
+    assert!(
+        live_link_v1(&departed, host) != host_link
+            && departed.objects.get(nantuko).v4.attached_to.is_none(),
+        "the host died and Nantuko detached"
+    );
+    let giver_link = serde_json::to_value(live_link_v1(&departed, givers[1])).unwrap();
+    let next_generation = serde_json::json!({
+        "object": host.0,
+        "zone_change_count": host_link.zone_change_count + 1
+    });
+    let to_giver: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| with_recorded_host_v1(game, copy, Some(giver_link.clone()));
+    let to_next: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| with_recorded_host_v1(game, copy, Some(next_generation.clone()));
+    let removed: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| with_recorded_host_v1(game, copy, None);
+    finished_verdicts_v1(
+        &mut wrong,
+        "the host died",
+        reanimated_v1(&departed, actor, copy).as_ref(),
+        &[
+            (
+                "the recorded trigger host moved to the second Giver",
+                to_giver,
+            ),
+            (
+                "the recorded trigger host moved to the host's next generation",
+                to_next,
+            ),
+            ("the recorded trigger host removed", removed),
+        ],
+    );
+
+    let mut detached = state.clone();
+    giver_protection_v1(&mut detached, givers[1], host, GIVER_GREEN_V1);
+    assert!(detached.objects.get(nantuko).v4.attached_to.is_none());
+    let from_hand: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let entry = (0..game.engine.event_history.len())
+            .find(|&at| {
+                matches!(
+                    game.engine.event_history.get(at),
+                    Some(CommittedEvent::ZoneChange {
+                        object,
+                        from: Zone::Stack,
+                        to: Zone::Battlefield,
+                        ..
+                    }) if *object == nantuko
+                )
+            })
+            .expect("Nantuko's entry from the stack");
+        with_history_row_v1(game, entry, |row| {
+            row["ZoneChange"]["from"] = "Hand".into();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "protection from green",
+        reanimated_v1(&detached, actor, copy).as_ref(),
+        &[(
+            "the Nantuko entry row changed from the stack to the hand",
+            from_hand,
+        )],
+    );
+
+    let (mut retargeted, [first, second], giver, nantuko, copy) =
+        springheart_retargeted_bestow_v1(actor);
+    giver_protection_v1(&mut retargeted, giver, second, GIVER_GREEN_V1);
+    assert!(retargeted.objects.get(nantuko).v4.attached_to.is_none());
+    let cast = retargeted
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == nantuko => {
+                Some(receipt.stack_item_id)
+            }
+            _ => None,
+        })
+        .expect("Nantuko's Bestow cast");
+    let unrelated = retargeted
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell != nantuko => {
+                Some(receipt.stack_item_id)
+            }
+            _ => None,
+        })
+        .expect("Misdirection's cast");
+    let original = targeted_row_v1(&retargeted, first, cast);
+    let retarget = targeted_row_v1(&retargeted, second, cast);
+    assert!(
+        original < retarget,
+        "the original target, then the retarget"
+    );
+    let unbound: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, retarget, |row| {
+            row["Targeted"]["targeting_stack_item"] = unrelated.0.into();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Misdirection's retarget, then protection from green",
+        reanimated_v1(&retargeted, actor, copy).as_ref(),
+        &[("the retarget row unbound from the Bestow cast", unbound)],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// The `stack_item` of every copy-entry provenance record of `kind`, in
 /// history order.
 fn provenance_identities_v1(state: &GameState, kind: &str) -> Vec<u64> {
