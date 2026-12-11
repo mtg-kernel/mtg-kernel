@@ -2283,12 +2283,22 @@ mod redirected_storm {
     }
 
     fn resolve_trigger(mut state: GameState) -> GameState {
-        pass_both(&mut state);
-        assert!(matches!(
-            advance_until_decision(&mut state),
-            Decision::ChooseEffectTargets { player: P0, can_finish: true, legal_targets, .. }
-                if legal_targets.contains(&Target::Player(P1))
-        ));
+        // Import advances HarnessV2 through priority windows with no actions.
+        // When Counterspell emptied the last hand, the trigger is still on
+        // top but is already asking whether to retarget the copy below it.
+        let mut decision = advance_until_decision(&mut state);
+        if matches!(decision, Decision::CastSpellOrPass { player: P0, .. }) {
+            pass_both(&mut state);
+            decision = advance_until_decision(&mut state);
+        }
+        assert!(
+            matches!(
+                decision,
+                Decision::ChooseEffectTargets { player: P0, can_finish: true, ref legal_targets, .. }
+                    if legal_targets.contains(&Target::Player(P1))
+            ),
+            "expected the Storm copy's retarget choice, got {decision:?}"
+        );
         state
     }
 
@@ -2385,6 +2395,12 @@ mod redirected_storm {
                         .import()
                         .unwrap_or_else(|error| panic!("{at}: {error}"));
                     let restored = imported.game_state();
+                    if countered {
+                        assert!(
+                            restored.stack.iter().any(|row| row.is_copy),
+                            "{at}: import should pass both empty priority windows"
+                        );
+                    }
                     let trigger = restored.stack.last().unwrap();
                     let Some(crate::effect::EffectOp::CreateStormCopies { binding }) =
                         &trigger.inline_effect
