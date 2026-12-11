@@ -1082,6 +1082,113 @@ fn brain_freeze_storm_keeps_its_controller_after_commandeer() {
 }
 
 #[test]
+fn grapeshot_storm_retargets_a_flickered_creature_only_on_explicit_selection() {
+    let mut state = islands();
+    let petal = put(&mut state, P0, "Lotus Petal", Zone::Hand);
+    let shot = put(&mut state, P0, "Grapeshot", Zone::Hand);
+    let redirect = put(&mut state, P1, "Misdirection", Zone::Hand);
+    let blink = put(&mut state, P0, "Ephemerate", Zone::Hand);
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    let target = Target::Object(elves);
+    pool(&mut state, P0, &[ManaColor::R, ManaColor::W], 1);
+    pool(&mut state, P1, &[ManaColor::U; 2], 3);
+    cast(&mut state, petal, &[]);
+    settled(&mut state);
+    cast(&mut state, shot, &[Target::Player(P1)]);
+    priority(&mut state);
+    assert_eq!(state.stack[0].targets, [Target::Player(P1)]);
+    act(&mut state, Action::Pass);
+    cast(&mut state, redirect, &[Target::Object(shot)]);
+    let choice = settle(&mut state).expect("Misdirection offers a new target");
+    assert!(
+        matches!(
+            &choice,
+            Decision::ChooseEffectTargets { player: P1, source, legal_targets, .. }
+                if *source == redirect && legal_targets.contains(&target)
+        ),
+        "{choice:?}"
+    );
+    act(&mut state, Action::ChooseEffectTarget(target));
+    priority(&mut state);
+    let [original, storm] = state.stack.as_slice() else {
+        panic!("expected Grapeshot under its Storm trigger");
+    };
+    let stale = StackTargetContractV4::of_object(&state, elves);
+    let generation = state.objects.get(elves).zone_change_count;
+    assert_eq!(original.source, shot);
+    assert_eq!(original.targets, [target]);
+    assert_eq!(original.v4.target_contracts, [stale]);
+    assert_eq!(storm.kind, StackItemKind::TriggeredAbility);
+    let original_id = original.v4.stack_item_id;
+    let trigger_id = storm.v4.stack_item_id;
+
+    // The copy inherits the old Elves, but the menu offers the returned ones.
+    cast(&mut state, blink, &[target]);
+    let prompt = settle(&mut state).expect("Storm offers a new target");
+    assert_eq!(state.objects.get(elves).zone, Zone::Battlefield);
+    assert_eq!(state.objects.get(elves).zone_change_count, generation + 2);
+    let returned = StackTargetContractV4::of_object(&state, elves);
+    assert!(
+        matches!(
+            &prompt,
+            Decision::ChooseEffectTargets { player: P0, source, legal_targets, can_finish: true, .. }
+                if *source == shot && legal_targets.contains(&target)
+        ),
+        "{prompt:?}"
+    );
+    let [original, copy, storm] = state.stack.as_slice() else {
+        panic!("only Lotus Petal was cast before Grapeshot");
+    };
+    assert_eq!(storm.v4.stack_item_id, trigger_id);
+    assert_eq!(original.v4.stack_item_id, original_id);
+    assert_eq!(original.v4.target_contracts, [stale]);
+    assert!(copy.is_copy);
+    assert_eq!(copy.controller, P0);
+    assert_eq!(copy.targets, [target]);
+    assert_eq!(copy.v4.target_contracts, [stale]);
+    let copy_id = copy.v4.stack_item_id;
+    let snapshot = serde_json::to_vec(&state).unwrap();
+    for (answer, contract, outcome) in [
+        (Action::FinishEffectSelection, stale, Zone::Battlefield),
+        (
+            Action::ChooseEffectTarget(target),
+            returned,
+            Zone::Graveyard,
+        ),
+    ] {
+        let mut live = state.clone();
+        let mut replay: GameState = serde_json::from_slice(&snapshot).unwrap();
+        for branch in [&mut live, &mut replay] {
+            assert_eq!(next(branch), prompt);
+            act(branch, answer.clone());
+            priority(branch);
+            let [original, copy] = branch.stack.as_slice() else {
+                panic!("expected the copy above the original");
+            };
+            assert_eq!(original.v4.stack_item_id, original_id);
+            assert_eq!(original.targets, [target]);
+            assert_eq!(original.v4.target_contracts, [stale]);
+            assert_eq!(copy.v4.stack_item_id, copy_id);
+            assert_eq!(copy.targets, [target]);
+            assert_eq!(copy.v4.target_contracts, [contract]);
+
+            pass_until(branch, |s| s.stack.len() == 1);
+            assert_eq!(branch.stack[0].v4.stack_item_id, original_id);
+            assert_eq!(branch.objects.get(elves).zone, outcome, "after the copy");
+            settled(branch);
+            assert_eq!(branch.objects.get(shot).zone, Zone::Graveyard);
+            assert_eq!(
+                branch.objects.get(elves).zone,
+                outcome,
+                "after the original"
+            );
+            assert_eq!(branch.players.each_ref().map(|p| p.life), [20, 20]);
+        }
+        assert_eq!(live.state_hash(), replay.state_hash());
+    }
+}
+
+#[test]
 fn flusterstorm_copies_itself_for_each_earlier_spell() {
     let mut state = islands();
     let flusterstorm = put(&mut state, P0, "Flusterstorm", Zone::Hand);
