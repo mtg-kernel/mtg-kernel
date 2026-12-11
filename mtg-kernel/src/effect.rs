@@ -10662,6 +10662,64 @@ fn validate_nonterminal_discard_other_stage(
     pending: &EffectContinuation,
 ) -> Result<(), String> {
     let err = || "nonterminal discard continuation lost its pending hand answer".to_string();
+    // A printed discard and a standalone scry can be distinct triggers
+    // of one permanent (Hopeless Nightmare). The source-wide guard above
+    // must still reject a missing answer to the discard. Accept only the
+    // other printed root's own prompt or its single answered scry frame.
+    #[cfg(feature = "popular-202612-fixtures")]
+    if pending.resolving_item.kind == crate::state::StackItemKind::TriggeredAbility
+        && matches!(
+            pending.resolving_item.inline_effect,
+            Some(EffectOp::Scry { .. })
+        )
+    {
+        let err = || "standalone scry trigger lost its own prompt or answer".to_string();
+        let root = validated_definition_owned_root_effect(state, pending)?;
+        let EffectOp::Scry {
+            player: PlayerRef::Controller,
+            count,
+        } = root.as_ref()
+        else {
+            return Err(err());
+        };
+        let (player, requested_count, canonical_path) =
+            match (&pending.choice, pending.frames.as_slice()) {
+                (
+                    Some(PendingEffectChoice::SelectTargets {
+                        purpose:
+                            EffectTargetSelectionPurpose::ScryLibrary {
+                                player,
+                                requested_count,
+                                canonical_path,
+                                ..
+                            },
+                        ..
+                    }),
+                    [],
+                ) => (player, requested_count, canonical_path),
+                (
+                    None,
+                    [EffectFrame::ScryLibrary {
+                        player,
+                        requested_count,
+                        canonical_path,
+                        path,
+                        ..
+                    }],
+                ) if path == canonical_path => (player, requested_count, canonical_path),
+                _ => return Err(err()),
+            };
+        if *player != pending.ctx.controller
+            || requested_count != count
+            || !canonical_path.is_empty()
+            || pending.answered_choice_guard.is_some()
+        {
+            return Err(err());
+        }
+        // The ordinary scry validator checks the bound library prefix,
+        // candidate order and stage fingerprint.
+        return Ok(());
+    }
     #[cfg(feature = "eternal-fixtures")]
     {
         if state.eternal_owned_draw_progress_v1.is_some() {

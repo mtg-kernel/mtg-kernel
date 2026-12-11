@@ -422,8 +422,30 @@ fn hopeless_nightmare_sacrifices_on_resolution_only_once_and_scries_two() {
         legal_targets,
         vec![Target::Object(top), Target::Object(second)]
     );
+    // The entry trigger on the same printing has a required discard.
+    // Neither its program nor a missing answer may stand in for this scry.
+    use mtg_kernel::effect::{validate_pending_effect_choice, EffectOp, PlayerRef};
+    let mut missing = state.clone();
+    missing.engine.pending_effect.as_mut().unwrap().choice = None;
+    assert!(validate_pending_effect_choice(&missing).is_err());
+    let mut altered = state.clone();
+    let other = EffectOp::Scry {
+        player: PlayerRef::Controller,
+        count: 1,
+    };
+    altered.stack.last_mut().unwrap().inline_effect = Some(other.clone());
+    altered
+        .engine
+        .pending_effect
+        .as_mut()
+        .unwrap()
+        .resolving_item
+        .inline_effect = Some(other);
+    assert!(validate_pending_effect_choice(&altered).is_err());
+
     act(&mut state, Action::ChooseEffectTarget(Target::Object(top)));
     act(&mut state, Action::FinishEffectSelection);
+    validate_pending_effect_choice(&state).unwrap();
     settled(&mut state);
     assert_eq!(state.players[0].library[0], second);
     assert_eq!(state.players[0].library.last(), Some(&top));
