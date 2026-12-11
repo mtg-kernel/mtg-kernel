@@ -633,6 +633,18 @@ impl Hash for GameObject {
 }
 
 impl GameObject {
+    /// Resolve a Pathway's printed mana from the live face, including copies.
+    /// Color-choice sources retain their existing incarnation-local selector.
+    pub(crate) fn mana_choice_color(&self) -> Option<ManaColor> {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if crate::popular_w05_v1::is_pathway(&crate::card_def::CARD_DEFS[self.card_def as usize]) {
+            return crate::popular_w05_v1::PATHWAY_COLORS
+                .get(usize::from(self.v4.face_index))
+                .copied();
+        }
+        self.v4.chosen_color
+    }
+
     fn new_in_library(card_def: u16, name: String, owner: PlayerId) -> GameObject {
         GameObject {
             card_def,
@@ -1478,6 +1490,10 @@ fn stack_target_contract_shape(
                 || (spec == TargetSpec::StandardV1(
                     crate::standard_cards_v1::StandardTargetV1::TriggeredAbilityOrColorlessSpellV1,
                 ) && kind == StackItemKind::TriggeredAbility);
+        #[cfg(feature = "popular-202612-fixtures")]
+        let allowed = allowed
+            || (spec == crate::popular_w07_v1::SPIDER_TARGET
+                && kind == StackItemKind::TriggeredAbility);
         return allowed
             && target_index == 0
             && stack_item_id.0 > 0

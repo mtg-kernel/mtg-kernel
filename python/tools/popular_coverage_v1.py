@@ -35,15 +35,15 @@ def key(name):
     return "".join(c for c in unicodedata.normalize("NFKD", name.casefold()) if c.isalnum())
 
 
-def full_names(path):
+def full_names(path, normalize=key):
     data = read(path)
     if data["version"] != 2:
         raise ValueError(f"expected a v2 registry at {path}")
-    return {key(card["name"]) for card in data["cards"]
+    return {normalize(card["name"]) for card in data["cards"]
             if card["engine_capability"] == "full" and not card.get("is_token")}
 
 
-def extension(index):
+def extension(index, normalize=key):
     if not index.exists():
         return set()
     data = read(index)
@@ -54,7 +54,7 @@ def extension(index):
         path = (index.parent / relative).resolve()
         if Path(relative).is_absolute() or not path.is_relative_to(index.parent.resolve()):
             raise ValueError(f"invalid popular registry path {relative!r}")
-        names.update(full_names(path))
+        names.update(full_names(path, normalize))
     return names
 
 
@@ -155,6 +155,36 @@ def check_fixtures(fixtures, entries, possible, base, targets):
     return len(checked)
 
 
+def exact_import(events, root, possible, identities):
+    """Compare case-sensitive deck keys, with only the engine's exact allowlist."""
+    def literal(name):
+        return name
+
+    index = root / INDEX
+    full = set().union(*(full_names(root / path, literal) for path in REGISTRIES))
+    full.update(extension(index, literal))
+    source = index.with_name("deck_aliases.json")
+    aliases = read(source) if index.exists() and source.exists() else {}
+    for alias, name in aliases.items():
+        if alias in full or name not in full:
+            raise ValueError(f"invalid deck import alias {alias!r} for {name!r}")
+        if identities.get(key(alias), key(alias)) != key(name):
+            raise ValueError(f"deck import changes Oracle identity for {alias!r}")
+
+    def matches(accepted):
+        mains = complete = 0
+        for event in events:
+            for deck in event["decks"]:
+                outside = set(deck["sideboard"])
+                required = set(deck["main"]) | {n for n in outside if key(n) in possible}
+                if required <= accepted:
+                    mains += 1
+                    complete += outside <= accepted
+        return {"main": mains, "complete": complete}
+
+    return {"canonical_only": matches(full), "with_deck_aliases": matches(full | aliases.keys())}
+
+
 def report(inputs, root=ROOT, before_root=None, project=None):
     plan = read(inputs / "mtg-kernel-card-priorities-2026-12-10.json")
     events = read(inputs / "mtgo-challenge-decks-20261201-09.json")["events"]
@@ -192,9 +222,11 @@ def report(inputs, root=ROOT, before_root=None, project=None):
                for group in wave["groups"] for card in group["cards"]}
     return {
         "scope": "Non-token Full name matches only. Main includes possible companions "
-                 "without asserting designation. Complete includes the entire sideboard.",
+                 "without asserting designation. Complete includes the entire sideboard. "
+                 "Raw folds case, punctuation and accents. Exact import uses literal keys.",
         "baseline_commit": BASE,
         "fixtures_checked": check_fixtures(read(root / FIXTURES), raw, possible, base, targets),
+        "exact_import": exact_import(events, root, possible, aliases),
         "raw": measure(raw, {}, raw_checks),
         "alias_resolved": measure(sample(aliases), aliases, alias_checks),
     }

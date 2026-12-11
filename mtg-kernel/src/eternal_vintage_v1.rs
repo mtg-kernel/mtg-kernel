@@ -297,7 +297,7 @@ const MISHRAS_WORKSHOP: &str = "Mishra's Workshop";
 const TEZZERET: &str = "Tezzeret, Cruel Captain";
 const URZAS_SAGA: &str = "Urza's Saga";
 const WITCH_ENCHANTER: &str = "Witch Enchanter";
-const ANOINTED_PEACEKEEPER: &str = "Anointed Peacekeeper";
+pub(crate) const ANOINTED_PEACEKEEPER: &str = "Anointed Peacekeeper";
 const CHANCELLOR: &str = "Chancellor of the Annex";
 
 /// Cards whose "When this creature enters, you take the initiative" makes
@@ -994,17 +994,8 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let _ = enter_battlefield(ctx, state);
         }
         VintageOpV1::LookAtOpponentHandV1 => {
-            let viewer = ctx.controller;
-            let opponent = viewer.opponent();
-            for card in state.players[opponent.index()].hand.clone() {
-                // spellbench-reviewed-look: the card rules let a player look at the other hand.
-                if state
-                    .reveal_distinct_hand_card(viewer, opponent, card)
-                    .is_err()
-                {
-                    halt(state, ctx.source);
-                    return;
-                }
+            if look_at_peacekeeper_hand(state, ctx.controller).is_err() {
+                halt(state, ctx.source);
             }
         }
         VintageOpV1::EnterNamingV1 { named } => {
@@ -1122,6 +1113,8 @@ pub(crate) fn enter_as_copy(
         return;
     }
     let copied_def = original.card_def;
+    #[cfg(feature = "popular-202612-fixtures")]
+    let creature_grant = crate::copy_entry_v1::creature_grant(state, copied.object);
     let copied_prototyped =
         crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, copied.object);
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::MetamorphCopyV1;
@@ -1169,6 +1162,8 @@ pub(crate) fn enter_as_copy(
     live.v4.effective_subtype_ids = base.effective_subtype_ids;
     let own_def = record.card_def;
     vintage_state(state).copies.push(record);
+    #[cfg(feature = "popular-202612-fixtures")]
+    creature_grant.install_on_copy(state, host);
     if copied_prototyped {
         crate::eternal_pauper_pf2c_v1::note_prototyped_entry(state, host);
     }
@@ -1276,6 +1271,11 @@ pub(crate) fn retain_mage_copy_on_entry(
     // Token status is not copiable (CR 707.2). Zone initialization ordinarily
     // sets it from the card definition, which may be a token blueprint here.
     state.objects.get_mut(object).v4.is_token = false;
+    #[cfg(feature = "popular-202612-fixtures")]
+    if copy.physical.zone == Zone::Stack {
+        crate::copy_entry_v1::creature_grant(state, copy.copied.source)
+            .install_on_copy(state, object);
+    }
     if let Some(answer) = copy.entry_answer {
         crate::copy_entry_v1::install_answer(state, host, answer);
     }
@@ -1700,6 +1700,18 @@ pub fn nameable_definitions() -> &'static [Vec<u16>] {
         groups.sort_by_key(|(letter, _)| *letter);
         groups.into_iter().map(|(_, ids)| ids).collect()
     })
+}
+
+pub(crate) fn look_at_peacekeeper_hand(
+    state: &mut GameState,
+    viewer: PlayerId,
+) -> Result<(), String> {
+    let opponent = viewer.opponent();
+    for card in state.players[opponent.index()].hand.clone() {
+        // spellbench-reviewed-look: the card rules let a player look at the other hand.
+        state.reveal_distinct_hand_card(viewer, opponent, card)?;
+    }
+    Ok(())
 }
 
 /// Anointed Peacekeeper: "As this creature enters, look at an opponent's
@@ -2210,6 +2222,10 @@ pub(crate) fn trinisphere_increase(state: &GameState, pips: usize, generic: u32)
 /// Archon of Emeria and Arcane Laboratory (Premodern wave P3g): "Each
 /// player can't cast more than one spell each turn."
 pub(crate) fn cast_prohibited(state: &GameState, player: PlayerId) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w03_v1::cast_prohibited(state, player) {
+        return true;
+    }
     (state.players[player.index()].spells_cast_this_turn >= 1
         && [
             ARCHON_OF_EMERIA,

@@ -341,6 +341,14 @@ fn haunting_echoes_resolve(ctx: &ExecCtx, state: &mut GameState) {
         .filter(|&card| !state.objects.get(card).v4.is_token && !basic_land(state, card))
         .collect::<Vec<_>>();
     exile_all(state, &graveyard);
+    #[cfg(feature = "popular-202612-fixtures")]
+    if player == ctx.controller {
+        match crate::popular_w09_v1::shuffle_if_blocked(state, player) {
+            Ok(true) => return,
+            Err(_) => return halt(state, ctx.source),
+            Ok(false) => {}
+        }
+    }
     // "For each card exiled this way": the names of those now in exile.
     let mut names = graveyard
         .iter()

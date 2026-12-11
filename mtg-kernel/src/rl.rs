@@ -1093,6 +1093,16 @@ pub struct PublicObservationProjectionV5 {
     pub meddling_mage_names: Option<Vec<PublicMeddlingMageNameV1>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_entry: Option<crate::copy_entry_v1::PublicMenuV1>,
+    /// In the December catalog, only the player choosing an exile
+    /// replacement receives the public outcome labels in action order.
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exile_order: Option<crate::event::popular_exile_v1::PublicMenuV1>,
+    /// Public, generation-bound quest and keyword counters. The serialized
+    /// projection feeds the schema 5 hash without changing frozen CountersV1.
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_counters: Vec<crate::popular_counters_v1::PublicCountersV1>,
     /// Live Layer-3 color-word replacements on battlefield permanents and stack
     /// spells under the public shroud contract (Limited schema 5): seat 0's
     /// battlefield then seat 1's in public battlefield order, then the stack
@@ -1207,6 +1217,21 @@ fn public_phased_out_v1(
         });
     }
     Ok(Some(out))
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+fn refuse_unrepresented_named_counters(
+    state: &GameState,
+    text_mode: ObservationTextModeV2,
+) -> Result<()> {
+    if text_mode != ObservationTextModeV2::PublicShroudV5Artifact
+        && !crate::popular_counters_v1::public_counts(state).is_empty()
+    {
+        return Err(RlContractError(
+            "named counters require the December public session".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Every observation but those with the schema 5 public projection
@@ -2586,6 +2611,8 @@ pub fn observe_v1(
     step_index: u64,
 ) -> Result<ObservationV1> {
     refuse_unrepresented_phasing(state, ObservationTextModeV2::FullArtifact)?;
+    #[cfg(feature = "popular-202612-fixtures")]
+    refuse_unrepresented_named_counters(state, ObservationTextModeV2::FullArtifact)?;
     if crate::eternal_opening_v1::requires_successor(state) {
         return Err(RlContractError(
             "Eternal opening actions require their consumer successor".into(),
@@ -2860,6 +2887,10 @@ pub fn observe_premodern_ordered_registered_v1(
                 .then(|| public_shroud_v1(state))
                 .transpose()?,
             copy_entry: pending_copy_entry_v1(state, viewer),
+            #[cfg(feature = "popular-202612-fixtures")]
+            exile_order: None,
+            #[cfg(feature = "popular-202612-fixtures")]
+            named_counters: Vec::new(),
             meddling_mage_names: text_mode
                 .accepts_public_shroud()
                 .then(|| public_meddling_mage_names_v1(state))
@@ -3199,6 +3230,8 @@ fn build_observation_common_v2_fishing_v39_conqueror_v49_fake_v50(
         ));
     }
     refuse_unrepresented_phasing(state, text_mode)?;
+    #[cfg(feature = "popular-202612-fixtures")]
+    refuse_unrepresented_named_counters(state, text_mode)?;
     // Only the schema 5 policy observation and the registered Premodern
     // ordered profile represent Meddling Mage's names (`meddling_mage_names`,
     // wave S1k). They never read a pending entry's saved world or answers, and
@@ -3223,6 +3256,19 @@ fn build_observation_common_v2_fishing_v39_conqueror_v49_fake_v50(
         crate::copy_entry_v1::flat_requires_successor(state)
     } else {
         crate::eternal_sideboard_s1b_v1::meddling_mage_entry::requires_successor(state)
+    };
+    // The opt-in exile decision shares the operation checkpoint but does
+    // not expose a name or copy menu. Only the public schema projects it.
+    #[cfg(feature = "popular-202612-fixtures")]
+    let mage_refused = if crate::linked_aura_operation_v1::pending_exile_order(state).is_some() {
+        if text_mode != ObservationTextModeV2::PublicShroudV5Artifact {
+            return Err(RlContractError(
+                "exile order requires the December public session".into(),
+            ));
+        }
+        false
+    } else {
+        mage_refused
     };
     if mage_refused {
         return Err(RlContractError(
@@ -3892,6 +3938,10 @@ fn build_policy_observation_v5(request: PolicyObservationBuildV5<'_>) -> Result<
                 .then(|| public_shroud_v1(state))
                 .transpose()?,
             copy_entry: pending_copy_entry_v1(state, acting_player),
+            #[cfg(feature = "popular-202612-fixtures")]
+            exile_order: crate::event::popular_exile_v1::public_menu(state, acting_player),
+            #[cfg(feature = "popular-202612-fixtures")]
+            named_counters: crate::popular_counters_v1::public_counts(state),
             meddling_mage_names: text_mode
                 .accepts_public_shroud()
                 .then(|| public_meddling_mage_names_v1(state))
@@ -6769,6 +6819,10 @@ fn build_policy_observation_storage_common_fishing_v39_conqueror_v49_fake_v50(
             public_shroud,
             meddling_mage_names: None,
             copy_entry: None,
+            #[cfg(feature = "popular-202612-fixtures")]
+            exile_order: None,
+            #[cfg(feature = "popular-202612-fixtures")]
+            named_counters: Vec::new(),
             text_color_changes: None,
             turn_schedule,
             ward_payments: None,
@@ -8878,25 +8932,16 @@ fn core_surface_action_candidates_fake_scoped_v50(
                 }
                 if let Some(pending) = state.engine.pending_land_play.as_ref() {
                     engine::validate_pending_land_play(state, pending).map_err(RlContractError)?;
+                    let legal_colors = pending.legal_colors();
                     if pending.controller != *player
                         || pending.source.0 != source.arena_id
-                        || *option_count != 4
+                        || usize::from(*option_count) != legal_colors.len()
                     {
                         return Err(RlContractError(
                             "land color-choice decision disagrees with its staged source"
                                 .to_string(),
                         ));
                     }
-                    let legal_colors = [
-                        ManaColor::W,
-                        ManaColor::U,
-                        ManaColor::B,
-                        ManaColor::R,
-                        ManaColor::G,
-                    ]
-                    .into_iter()
-                    .filter(|color| *color != pending.excluded_color)
-                    .collect::<Vec<_>>();
                     for (option_index, color) in legal_colors.into_iter().enumerate() {
                         let option_index =
                             u16::try_from(option_index).expect("four colors fit u16");
@@ -13960,10 +14005,7 @@ fn engine_context_v2_conqueror_inner_v49_fake_v50(
                 choice: Some(PendingEffectChoiceSemanticV4::Color {
                     player: pending.controller.into(),
                     structural_path: Vec::new(),
-                    legal_colors: ManaColor::ALL
-                        .into_iter()
-                        .filter(|color| *color != pending.excluded_color && *color != ManaColor::C)
-                        .collect(),
+                    legal_colors: pending.legal_colors(),
                 }),
             })
         } else {
@@ -14486,6 +14528,12 @@ fn pending_effect_semantic_v4_akroma_inner_fake_v50(
                         crate::effect::EffectTargetSelectionPurpose::EternalV1 { choice }
                             if choice.is_extraction_search()
                     )) && acting_player != *player;
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    let redact_search_shape = redact_search_shape || (acting_player != *player && matches!(
+                        purpose,
+                        crate::effect::EffectTargetSelectionPurpose::EternalV1 { choice }
+                            if crate::popular_w07_v1::cover_search(choice)
+                    ));
                     let visible_targets = |candidates: &[crate::effect::EffectTargetCandidate]| {
                         if chooser_private {
                             return Ok(Vec::new());
@@ -16438,6 +16486,22 @@ pub(crate) fn for_each_mana_action(
 ) -> Result<()> {
     let mut choices = engine::available_mana_ability_choices(player, source, state);
     let single_choice = choices.len() == 1;
+    // Tablet's one-color outputs differ in both amount and restriction.
+    #[cfg(feature = "popular-202612-fixtures")]
+    let single_choice = if crate::popular_w07_v1::tablet_choice(state, source, &choices) {
+        emit(
+            ActionSemanticV1::ActivateManaAbility {
+                actor,
+                source: card_ref(state, source)?,
+                mana_choice: None,
+                cost_target: None,
+            },
+            Action::ActivateManaAbility(source),
+        )?;
+        false
+    } else {
+        single_choice
+    };
     if let Some(candidates) = engine::two_object_mana_cost_candidates(state, player, source) {
         let pair_choices = engine::two_object_mana_cost_choices(state, player, source);
         for &choice in pair_choices.as_slice() {

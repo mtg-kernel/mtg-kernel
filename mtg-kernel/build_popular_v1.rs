@@ -49,3 +49,24 @@ pub(super) fn append(root: &Path, cards: &mut Vec<CardJson>) {
         pending.keys()
     );
 }
+
+/// Exact spellings observed in the Challenge exports. These are import keys,
+/// never alternate game names, independent definitions or new face IDs.
+pub(super) fn deck_aliases(cards: &[CardJson]) -> BTreeMap<String, String> {
+    let aliases: BTreeMap<String, String> =
+        serde_json::from_str(include_str!("../data/popular_202612_v1/deck_aliases.json"))
+            .expect("invalid December deck import aliases");
+    for (source, target) in &aliases {
+        assert!(
+            !cards.iter().any(|c| c.name == *source),
+            "alias shadows {source}"
+        );
+        assert!(
+            cards.iter().any(|c| c.name == *target
+                && !c.is_token
+                && c.engine_capability == super::EngineCapabilityJson::Full),
+            "alias {source} has no supported deck definition {target}"
+        );
+    }
+    aliases
+}

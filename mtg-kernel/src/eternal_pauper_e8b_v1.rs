@@ -1818,6 +1818,7 @@ pub(crate) fn spell_cost_reduction(
     definition: &CardDef,
     method: CastMethodV4,
     player: PlayerId,
+    _mode: u8,
 ) -> u32 {
     let colors = if method == CastMethodV4::Alternative {
         crate::eternal_pauper_pf2c_v1::prototype_profile(definition).map_or_else(
@@ -1826,6 +1827,12 @@ pub(crate) fn spell_cost_reduction(
         )
     } else {
         crate::card_def::mana_colors_mask(definition.colors)
+    };
+    #[cfg(feature = "popular-202612-fixtures")]
+    let colors = if crate::popular_w04_v1::has_fuse(definition) {
+        crate::popular_w04_v1::mode_colors(_mode)
+    } else {
+        colors
     };
     if colors == 0 {
         return 0;

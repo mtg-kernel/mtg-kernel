@@ -297,6 +297,7 @@ fn spell_floating_pool(
     artifact_spell: bool,
     colorless_eldrazi_spell: bool,
     noncreature_spell: bool,
+    #[cfg(feature = "popular-202612-fixtures")] instant_or_sorcery: bool,
 ) -> [u8; 6] {
     let mut pool = state.players[player.index()].mana_pool;
     for unit in &state.players[player.index()].restricted_mana_pool.0 {
@@ -310,6 +311,8 @@ fn spell_floating_pool(
                 artifact_spell,
                 colorless_eldrazi_spell,
                 noncreature_spell,
+                #[cfg(feature = "popular-202612-fixtures")]
+                instant_or_sorcery,
             )
         {
             pool[unit.color.pool_index()] = pool[unit.color.pool_index()].saturating_add(1);
@@ -330,6 +333,7 @@ fn separate_restricted_spending(
     artifact_spell: bool,
     colorless_eldrazi_spell: bool,
     noncreature_spell: bool,
+    #[cfg(feature = "popular-202612-fixtures")] instant_or_sorcery: bool,
 ) {
     {
         for (index, unit) in state.players[player.index()]
@@ -348,6 +352,8 @@ fn separate_restricted_spending(
                     artifact_spell,
                     colorless_eldrazi_spell,
                     noncreature_spell,
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    instant_or_sorcery,
                 )
             {
                 continue;
@@ -488,6 +494,8 @@ pub fn can_pay_spell(
         false,
         false,
         false,
+        #[cfg(feature = "popular-202612-fixtures")]
+        false,
     );
     let mut plan = solve_with_policy(
         cost,
@@ -507,6 +515,8 @@ pub fn can_pay_spell(
         false,
         false,
         false,
+        false,
+        #[cfg(feature = "popular-202612-fixtures")]
         false,
     );
     Some(plan)
@@ -553,7 +563,19 @@ fn plan_owned_from_sources_v1(
     state: &GameState,
     sources: &[ManaSource],
 ) -> Option<PaymentPlan> {
-    let pool = spell_floating_pool(state, player, false, false, &[], false, false, false, false);
+    let pool = spell_floating_pool(
+        state,
+        player,
+        false,
+        false,
+        &[],
+        false,
+        false,
+        false,
+        false,
+        #[cfg(feature = "popular-202612-fixtures")]
+        false,
+    );
     let mut plan = PaymentPlan::default();
     let mut pool_remaining = pool;
     let mut used = vec![false; sources.len()];
@@ -583,6 +605,8 @@ fn plan_owned_from_sources_v1(
         false,
         false,
         false,
+        false,
+        #[cfg(feature = "popular-202612-fixtures")]
         false,
     );
     life_payment_affordable(plan.life_paid, state.players[player.index()].life).then_some(plan)
@@ -732,6 +756,8 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_v1_typed_v60(
         false,
         false,
         false,
+        #[cfg(feature = "popular-202612-fixtures")]
+        false,
     )
 }
 
@@ -751,6 +777,7 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
     any_type_mana: bool,
     artifact_spell: bool,
     colorless_eldrazi_spell: bool,
+    #[cfg(feature = "popular-202612-fixtures")] instant_or_sorcery: bool,
 ) -> Option<PaymentPlan> {
     let life = i64::from(state.players[player.index()].life);
     if additional_life != 0 && i64::from(additional_life) > life {
@@ -766,6 +793,8 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
         all_creature_types,
         artifact_spell,
         colorless_eldrazi_spell,
+        #[cfg(feature = "popular-202612-fixtures")]
+        instant_or_sorcery,
     )
     .into_iter()
     .filter(|source| !excluded.contains(&source.id))
@@ -780,6 +809,8 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
         artifact_spell,
         colorless_eldrazi_spell,
         !creature_spell,
+        #[cfg(feature = "popular-202612-fixtures")]
+        instant_or_sorcery,
     );
 
     let mut plan = PaymentPlan::default();
@@ -810,6 +841,8 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
         artifact_spell,
         colorless_eldrazi_spell,
         !creature_spell,
+        #[cfg(feature = "popular-202612-fixtures")]
+        instant_or_sorcery,
     );
     let total_life = i64::from(plan.life_paid) + i64::from(additional_life);
     (total_life == 0 || total_life <= i64::from(state.players[player.index()].life)).then_some(plan)
@@ -920,6 +953,8 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_v1_typed_v60(
         false,
         false,
         true,
+        #[cfg(feature = "popular-202612-fixtures")]
+        false,
     )
 }
 
@@ -943,6 +978,7 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
     colorless_eldrazi_spell: bool,
     improvise: bool,
     require_convoke: bool,
+    #[cfg(feature = "popular-202612-fixtures")] instant_or_sorcery: bool,
 ) -> Option<(PaymentPlan, Vec<ObjectId>)> {
     let tapper_type = if improvise {
         crate::card_def::CardType::Artifact
@@ -1009,6 +1045,8 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
         all_creature_types,
         artifact_spell,
         colorless_eldrazi_spell,
+        #[cfg(feature = "popular-202612-fixtures")]
+        instant_or_sorcery,
     ) {
         if excluded.contains(&source.id) {
             continue;
@@ -1031,6 +1069,8 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
         artifact_spell,
         colorless_eldrazi_spell,
         !creature_spell,
+        #[cfg(feature = "popular-202612-fixtures")]
+        instant_or_sorcery,
     );
     let mut used = vec![false; sources.len()];
     if !solve_pips_with_mana_policy_v72(
@@ -1069,6 +1109,8 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
         artifact_spell,
         colorless_eldrazi_spell,
         !creature_spell,
+        #[cfg(feature = "popular-202612-fixtures")]
+        instant_or_sorcery,
     );
     Some((plan, convoked))
 }
@@ -1170,6 +1212,8 @@ pub fn gather_sources_for_spell(
         false,
         false,
         false,
+        #[cfg(feature = "popular-202612-fixtures")]
+        false,
     )
 }
 
@@ -1183,6 +1227,7 @@ fn restriction_permits(
     artifact_spell: bool,
     colorless_eldrazi_spell: bool,
     noncreature_spell: bool,
+    #[cfg(feature = "popular-202612-fixtures")] instant_or_sorcery: bool,
 ) -> bool {
     match restriction {
         crate::card_def::ManaSpendRestrictionDef::Unrestricted => true,
@@ -1216,6 +1261,8 @@ fn restriction_permits(
         // every payment that is not part of casting a spell takes it through
         // `plan_noncast_payment_v1` or `plan_activation_mana_v1`.
         crate::card_def::ManaSpendRestrictionDef::PowerstoneV1 => artifact_spell,
+        #[cfg(feature = "popular-202612-fixtures")]
+        crate::card_def::ManaSpendRestrictionDef::InstantOrSorcerySpellV1 => instant_or_sorcery,
     }
 }
 
@@ -1229,6 +1276,7 @@ fn gather_sources_for_spell_restrictions_v1(
     all_creature_types: bool,
     artifact_spell: bool,
     colorless_eldrazi_spell: bool,
+    #[cfg(feature = "popular-202612-fixtures")] instant_or_sorcery: bool,
 ) -> Vec<ManaSource> {
     let mut sources = Vec::new();
     for &id in &state.players[player.index()].battlefield {
@@ -1299,10 +1347,14 @@ fn gather_sources_for_spell_restrictions_v1(
             continue;
         }
         let mut choices = if def.is_automatic_payment_mana_source() {
-            def.primary_mana_ability_choices(obj.v4.chosen_color)
+            def.primary_mana_ability_choices(obj.mana_choice_color())
         } else {
             Vec::new()
         };
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let Some(mask) = crate::popular_w04_v1::amber_mask(state, player, def) {
+            choices.retain(|&color| crate::card_def::mana_color_mask(color) & mask != 0);
+        }
         for color in granted_colors {
             if !choices.contains(&color) {
                 choices.push(color);
@@ -1345,6 +1397,8 @@ fn gather_sources_for_spell_restrictions_v1(
                         artifact_spell,
                         colorless_eldrazi_spell,
                         false,
+                        #[cfg(feature = "popular-202612-fixtures")]
+                        instant_or_sorcery,
                     )
                 };
                 if !permitted {
@@ -1367,6 +1421,15 @@ fn gather_sources_for_spell_restrictions_v1(
                 colorless_eldrazi_spell,
             )
             .unwrap_or(yield_per_tap);
+            #[cfg(feature = "popular-202612-fixtures")]
+            let yield_per_tap = if instant_or_sorcery
+                && crate::popular_w07_v1::tablet_choice(state, id, &choices)
+            {
+                choices = vec![ManaColor::R];
+                2
+            } else {
+                yield_per_tap
+            };
             sources.push(ManaSource {
                 id,
                 choices,
@@ -1429,7 +1492,19 @@ fn plan_excluding_sources_v1(
     let mut plan = solve_with_policy(
         cost,
         x_value,
-        spell_floating_pool(state, player, false, false, &[], false, false, false, false),
+        spell_floating_pool(
+            state,
+            player,
+            false,
+            false,
+            &[],
+            false,
+            false,
+            false,
+            false,
+            #[cfg(feature = "popular-202612-fixtures")]
+            false,
+        ),
         &sources,
         PipManaPolicyV72::for_state(state),
     )
@@ -1444,6 +1519,8 @@ fn plan_excluding_sources_v1(
         false,
         false,
         false,
+        false,
+        #[cfg(feature = "popular-202612-fixtures")]
         false,
     );
     Some(plan)
@@ -2021,6 +2098,8 @@ pub(crate) fn plan_activation_mana_v1(
             false,
             false,
             false,
+            #[cfg(feature = "popular-202612-fixtures")]
+            false,
         ),
         &sources,
         PipManaPolicyV72::for_state(&projected),
@@ -2036,6 +2115,8 @@ pub(crate) fn plan_activation_mana_v1(
         false,
         false,
         false,
+        false,
+        #[cfg(feature = "popular-202612-fixtures")]
         false,
     );
     for (index, color) in allowed {

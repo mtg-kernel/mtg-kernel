@@ -154,6 +154,16 @@ pub(super) fn effect_op(op: &EffectOp, env: &Env, out: &mut Collector) {
                 | CreatureSacrificeFilter::Nontoken
                 | CreatureSacrificeFilter::PermanentType(_)
                 | CreatureSacrificeFilter::PermanentColorsV1(_) => {}
+                #[cfg(feature = "popular-202612-fixtures")]
+                CreatureSacrificeFilter::GreatestManaValueCreatureOrPlaneswalkerV1
+                | CreatureSacrificeFilter::FlyingCreatureV1 => {
+                    out.read(
+                        player,
+                        Some(ZoneF::Battlefield),
+                        Some(ObjF::Permanent),
+                        AggF::Characteristic,
+                    );
+                }
                 CreatureSacrificeFilter::GreatestPower => {
                     out.read(
                         player,
@@ -170,6 +180,10 @@ pub(super) fn effect_op(op: &EffectOp, env: &Env, out: &mut Collector) {
                     .obj(match filter {
                         CreatureSacrificeFilter::PermanentType(card_type) => {
                             ObjF::Typed((*card_type).into())
+                        }
+                        #[cfg(feature = "popular-202612-fixtures")]
+                        CreatureSacrificeFilter::GreatestManaValueCreatureOrPlaneswalkerV1 => {
+                            ObjF::Permanent
                         }
                         CreatureSacrificeFilter::PermanentColorsV1(_) => ObjF::Permanent,
                         _ => ObjF::Typed(CardTypeF::Creature),

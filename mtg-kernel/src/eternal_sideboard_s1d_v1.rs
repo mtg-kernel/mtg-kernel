@@ -1924,6 +1924,7 @@ pub(crate) mod statics {
             // Vintage Cube wave C1a's overload cards.
             || name == "Damn"
             || name == "Winds of Abandon"
+            || (cfg!(feature = "popular-202612-fixtures") && name == "Break the Ice")
     }
 
     /// Navigator's Compass: the basic land types `object` has gained until
@@ -1995,7 +1996,7 @@ pub(crate) mod statics {
             };
             let granted = if printed_active {
                 let own = def
-                    .primary_mana_ability_choices(live.v4.chosen_color)
+                    .primary_mana_ability_choices(live.mana_choice_color())
                     .contains(&color)
                     || def
                         .additional_mana_abilities
@@ -2117,6 +2118,8 @@ pub(crate) mod targets {
         /// "Target artifact or enchantment" then "up to one other target
         /// artifact or enchantment" (Return to Dust).
         ArtifactOrEnchantmentThenUpToOneOtherV1,
+        #[cfg(feature = "popular-202612-fixtures")]
+        PopularW04V1(crate::popular_w04_v1::TargetV1),
     }
 
     fn kind(target: StandardTargetV1) -> Option<S1dTargetV1> {
@@ -2129,6 +2132,8 @@ pub(crate) mod targets {
     /// How many targets this module's filter takes, and how many at least.
     pub(crate) fn counts(target: StandardTargetV1) -> Option<(u8, u8)> {
         Some(match kind(target)? {
+            #[cfg(feature = "popular-202612-fixtures")]
+            S1dTargetV1::PopularW04V1(filter) => filter.counts(),
             S1dTargetV1::GraveyardCardsOfDistinctTypesV1 => (2, 0),
             S1dTargetV1::ArtifactOrEnchantmentThenUpToOneOtherV1 => (2, 1),
             _ => (1, 1),
@@ -2142,6 +2147,10 @@ pub(crate) mod targets {
 
     /// Whether this module's filter takes spells on the stack.
     pub(crate) fn on_stack(target: StandardTargetV1) -> bool {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let Some(S1dTargetV1::PopularW04V1(filter)) = kind(target) {
+            return filter.on_stack();
+        }
         kind(target) == Some(S1dTargetV1::NonFaerieSpellV1)
     }
 
@@ -2205,6 +2214,8 @@ pub(crate) mod targets {
             return Some(false);
         };
         Some(match kind {
+            #[cfg(feature = "popular-202612-fixtures")]
+            S1dTargetV1::PopularW04V1(filter) => filter.matches(state, controller, object),
             S1dTargetV1::NonFaerieSpellV1 => non_faerie_spell(state, object),
             S1dTargetV1::GraveyardCardsOfDistinctTypesV1 => {
                 graveyard_card(state, controller, object)
@@ -2239,7 +2250,7 @@ pub(crate) mod targets {
             return Some(Vec::new());
         }
         let candidates: Vec<ObjectId> = match kind {
-            S1dTargetV1::NonFaerieSpellV1 => state
+            _ if on_stack(target) => state
                 .stack
                 .iter()
                 .filter(|item| item.kind == StackItemKind::Spell)

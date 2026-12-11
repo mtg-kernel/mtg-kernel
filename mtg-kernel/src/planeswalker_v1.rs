@@ -60,13 +60,17 @@ pub(crate) fn after_zone_change(
     if live.zone == Zone::Battlefield
         && engine::object_has_type(state, object, CardType::Planeswalker)
     {
+        let loyalty = CARD_DEFS[live.card_def as usize]
+            .starting_loyalty
+            .unwrap_or(0);
+        #[cfg(feature = "popular-202612-fixtures")]
+        let loyalty =
+            crate::popular_w04_v1::copy_loyalty(state, object).unwrap_or(i32::from(loyalty));
         let counters = match crate::doubling_season_v48::entry_loyalty_amount(
             state,
             counter_input,
             live.controller,
-            CARD_DEFS[live.card_def as usize]
-                .starting_loyalty
-                .unwrap_or(0),
+            loyalty,
         ) {
             Ok(count) => count,
             Err(_) => {

@@ -3120,6 +3120,12 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                 if choices.is_empty() {
                     return Err(invalid());
                 }
+                // for_each_mana_action emits Tablet's unrestricted tap before
+                // the color choices, even when red is the only color.
+                #[cfg(feature = "popular-202612-fixtures")]
+                if crate::popular_w07_v1::tablet_choice(state, *object, choices.as_slice()) {
+                    mana_action_count = mana_action_count.checked_add(1).ok_or_else(invalid)?;
+                }
                 for &choice in choices.as_slice() {
                     let cost_target_count = crate::engine::mana_ability_cost_targets_for_choice(
                         *player, *object, choice, state,
@@ -3168,6 +3174,34 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                 if choices.is_empty() {
                     return Err(invalid());
                 }
+                let single_choice = choices.len() == 1;
+                #[cfg(feature = "popular-202612-fixtures")]
+                let single_choice =
+                    if crate::popular_w07_v1::tablet_choice(state, *object, choices.as_slice()) {
+                        let candidate = &candidates[cursor];
+                        if !matches!(
+                            (&candidate.semantic, &candidate.policy_action),
+                            (
+                                ActionSemanticV1::ActivateManaAbility {
+                                    actor,
+                                    source,
+                                    mana_choice: None,
+                                    cost_target: None,
+                                },
+                                PolicyActionV5::Surface(SurfaceAction::Action(
+                                    Action::ActivateManaAbility(action),
+                                )),
+                            ) if actor_matches(*actor, *player)
+                                && flat_ref_matches_object_v1(source, *object)
+                                && action == object
+                        ) {
+                            return Err(invalid());
+                        }
+                        cursor += 1;
+                        false
+                    } else {
+                        single_choice
+                    };
                 for &choice in choices.as_slice() {
                     let cost_targets = crate::engine::mana_ability_cost_targets_for_choice(
                         *player, *object, choice, state,
@@ -3185,7 +3219,7 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                                 PolicyActionV5::Surface(SurfaceAction::Action(
                                     Action::ActivateManaAbility(action),
                                 )),
-                            ) if choices.len() == 1 => {
+                            ) if single_choice => {
                                 actor_matches(*actor, *player)
                                     && flat_ref_matches_object_v1(source, *object)
                                     && *mana_choice == Some(choice)
@@ -3201,7 +3235,7 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                                 PolicyActionV5::Surface(SurfaceAction::Action(
                                     Action::ActivateManaAbilityChoice(action, action_choice),
                                 )),
-                            ) if choices.len() > 1 => {
+                            ) if !single_choice => {
                                 actor_matches(*actor, *player)
                                     && flat_ref_matches_object_v1(source, *object)
                                     && *mana_choice == Some(choice)

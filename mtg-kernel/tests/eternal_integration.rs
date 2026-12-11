@@ -223,11 +223,21 @@ mod text_color_change_v1;
 
 #[path = "eternal/popular_decks_v1.rs"]
 mod popular_decks_v1;
+#[path = "eternal/popular_w01_v1.rs"]
+mod popular_w01_v1;
 #[path = "eternal/popular_w02_v1.rs"]
 mod popular_w02_v1;
+#[path = "eternal/popular_w03_v1.rs"]
+mod popular_w03_v1;
+#[path = "eternal/popular_w04_v1.rs"]
+mod popular_w04_v1;
 #[path = "eternal/popular_w05_v1.rs"]
 mod popular_w05_v1;
 #[path = "eternal/popular_w06_v1.rs"]
 mod popular_w06_v1;
+#[path = "eternal/popular_w07_v1.rs"]
+mod popular_w07_v1;
+#[path = "eternal/popular_w08_v1.rs"]
+mod popular_w08_v1;
 #[path = "eternal/popular_w09_v1.rs"]
 mod popular_w09_v1;

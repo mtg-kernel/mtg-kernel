@@ -1685,7 +1685,7 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
     if printed_active
         && (def.mana_ability_def.is_some()
             || def
-                .primary_mana_ability_choices(state.objects.get(object).v4.chosen_color)
+                .primary_mana_ability_choices(state.objects.get(object).mana_choice_color())
                 .contains(&ManaColor::C))
     {
         return Vec::new();

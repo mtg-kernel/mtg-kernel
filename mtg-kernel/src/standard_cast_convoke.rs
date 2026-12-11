@@ -262,6 +262,11 @@ pub(super) fn payment(
                 spell.any_mana_type,
                 spell.types.contains(&CardType::Artifact),
                 spell.colorless_eldrazi,
+                #[cfg(feature = "popular-202612-fixtures")]
+                spell
+                    .types
+                    .iter()
+                    .any(|ty| matches!(ty, CardType::Instant | CardType::Sorcery)),
             );
         }
         let colors = if improvises(state, p) {

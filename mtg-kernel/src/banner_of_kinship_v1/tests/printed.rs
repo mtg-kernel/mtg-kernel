@@ -194,8 +194,11 @@ fn reach_type(state: &mut GameState, actor: PlayerId) {
         let decision = engine::advance_until_decision(state);
         if let Decision::ChooseEntryCreatureTypeV1 { player, types, .. } = &decision {
             assert_eq!(*player, actor);
-            assert_eq!(types.as_slice(), CreatureTypeV60::ALL);
-            assert_eq!(types.len(), 324);
+            assert_eq!(types.as_slice(), CreatureTypeV60::ENGINE_CHOICES);
+            assert_eq!(
+                types.len(),
+                324 + usize::from(cfg!(feature = "popular-202612-fixtures"))
+            );
             crate::effect::validate_pending_effect_choice(state).unwrap();
             return;
         }
@@ -227,7 +230,7 @@ fn paid_banner_complete_domain_original_payment_checkpoint_restore_and_zero_coun
         assert!(pending.stack.iter().any(|item| item.source == banner));
         assert!(crate::drake_public_v53::capture(&pending).is_err());
         for action in [
-            Action::ChooseEffectOption(324),
+            Action::ChooseEffectOption(CreatureTypeV60::ENGINE_CHOICES.len() as u16),
             Action::ChooseEffectOption(u16::MAX),
             Action::Pass,
         ] {
@@ -235,7 +238,7 @@ fn paid_banner_complete_domain_original_payment_checkpoint_restore_and_zero_coun
             assert!(engine::step(&mut rejected, action).is_err());
             assert_eq!(rejected, pending);
         }
-        for &chosen in CreatureTypeV60::ALL {
+        for &chosen in CreatureTypeV60::ENGINE_CHOICES {
             let expected = i32::from(matches!(
                 chosen,
                 CreatureTypeV60::Elf | CreatureTypeV60::Druid

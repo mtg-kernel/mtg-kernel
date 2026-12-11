@@ -508,19 +508,25 @@ pub(crate) fn extension_v1(
 }
 
 /// Restriction classes of restricted mana (state columns 12 to 19).
-fn restriction_class_v1(restriction: ManaSpendRestrictionDef) -> usize {
+fn restriction_class_v1(
+    restriction: ManaSpendRestrictionDef,
+) -> Result<usize, FlatDecisionErrorV2> {
     use ManaSpendRestrictionDef as R;
     match restriction {
         R::CreatureSpell
         | R::CreatureSpellOrCreatureAbility
         | R::CreatureSpellOfChosenTypeV1
-        | R::ChosenCreatureTypeV60(_) => 0,
-        R::ArtifactSpellV1 | R::PowerstoneV1 => 1,
-        R::NoncreatureSpellV1 => 2,
+        | R::ChosenCreatureTypeV60(_) => Ok(0),
+        R::ArtifactSpellV1 | R::PowerstoneV1 => Ok(1),
+        R::NoncreatureSpellV1 => Ok(2),
         R::LegendarySpell
         | R::Unrestricted
         | R::ColorlessEldraziSpellV1
-        | R::SpellWithSubtype(_) => 3,
+        | R::SpellWithSubtype(_) => Ok(3),
+        // features_v12._restriction_name accepts only the frozen roster.
+        // Neither the noncreature nor the other class admits this variant.
+        #[cfg(feature = "popular-202612-fixtures")]
+        R::InstantOrSorcerySpellV1 => Err(FlatDecisionErrorV2::UnsupportedVisibleObservation),
     }
 }
 
@@ -696,7 +702,7 @@ pub(crate) fn columns_v1(
         for (order, &seat) in relative.iter().enumerate() {
             for unit in &pools[seat] {
                 colors[order][unit.color.pool_index()] += 1;
-                classes[order][restriction_class_v1(unit.restriction)] += 1;
+                classes[order][restriction_class_v1(unit.restriction)?] += 1;
             }
         }
         for order in 0..2 {

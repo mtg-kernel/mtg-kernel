@@ -539,6 +539,10 @@ pub(crate) fn unearth_exile_instead(
 /// index. Spree cards are modeled as one printed mode per legal mode set,
 /// so the surcharge is the sum of the chosen modes' `+` costs.
 pub(crate) fn spree_extra_generic(card_name: &str, mode: u8) -> Option<u8> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(extra) = crate::popular_w06_v1::mode_generic(card_name, mode) {
+        return Some(extra);
+    }
     match (card_name, mode) {
         // Spirit only, counter only, both.
         ("Phantom Interference", 0) => Some(3),

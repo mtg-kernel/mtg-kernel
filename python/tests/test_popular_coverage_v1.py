@@ -88,6 +88,32 @@ class PopularCoverage(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unconfirmed companion"):
             check()
 
+    def test_exact_import_does_not_apply_fuzzy_matches_to_deck_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cards = [{"name": name, "engine_capability": "full"}
+                     for name in ["Lorien Revealed", "Wear // Tear", "Spider-Sense"]]
+            for path in coverage.REGISTRIES:
+                registry = root / path
+                registry.parent.mkdir(parents=True, exist_ok=True)
+                registry.write_text(json.dumps({"version": 2, "cards": cards}), encoding="utf-8")
+            index = root / coverage.INDEX
+            index.parent.mkdir(parents=True)
+            index.write_text(json.dumps({"version": 1, "files": []}), encoding="utf-8")
+            aliases = index.with_name("deck_aliases.json")
+            aliases.write_text(json.dumps({"Wear/Tear": "Wear // Tear",
+                                           "Detect Intrusion": "Spider-Sense"}), encoding="utf-8")
+            events = [{"decks": [
+                {"main": {"Lorien Revealed": 1}, "sideboard": {"Wear/Tear": 1}},
+                {"main": {"Detect Intrusion": 1}, "sideboard": {"WearTear": 1}},
+                {"main": {"L\u00f3rien Revealed": 1}, "sideboard": {}},
+            ]}]
+            actual = coverage.exact_import(events, root, set(), {"detectintrusion": "spidersense"})
+            self.assertEqual(actual["canonical_only"], {"main": 1, "complete": 0})
+            self.assertEqual(actual["with_deck_aliases"], {"main": 2, "complete": 1})
+            with self.assertRaisesRegex(ValueError, "Oracle identity"):
+                coverage.exact_import(events, root, set(), {})
+
     def test_only_indexed_non_token_full_names_change_actual_counts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

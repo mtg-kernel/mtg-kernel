@@ -1331,6 +1331,8 @@ fn copy_proposal(state: &GameState, ctx: &ExecCtx) -> Result<Option<event::Propo
                 .checked_add(1)
                 .ok_or("Chandra copied ability count overflow")?,
             copied_nightmare_v1: harvester_v1::copiable_nightmare(state, object)?,
+            #[cfg(feature = "popular-202612-fixtures")]
+            creature_grant_v1: crate::copy_entry_v1::creature_grant(state, object),
             ..Default::default()
         });
     }

@@ -1078,6 +1078,10 @@ pub enum CreatureSacrificeFilter {
     /// A permanent with any of these colors, as a mask (Dystopia: "a green
     /// or white permanent"). Appended for the eternal catalog's wave P3b.
     PermanentColorsV1(u8),
+    #[cfg(feature = "popular-202612-fixtures")]
+    GreatestManaValueCreatureOrPlaneswalkerV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    FlyingCreatureV1,
 }
 
 /// Typed predicate for a private library search. The first consumer is
@@ -1403,6 +1407,9 @@ pub enum EffectCond {
     /// trigger at the beginning of each upkeep is its controller on their
     /// own turn and the opponent otherwise (Dystopia).
     ControllersTurnV1,
+    /// Total life gained this turn by the resolving ability's controller.
+    #[cfg(feature = "popular-202612-fixtures")]
+    ControllerGainedLifeAtLeastV1(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2878,6 +2885,8 @@ pub enum LibraryLookCount {
     /// Twice the number of lands the effect's player controls (Pillage the
     /// Bog, Vintage Cube wave C1c). Clamped to `u8::MAX`.
     ControllerLandsTwiceV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    ControllerLandsV1,
 }
 
 /// The fixed-cardinality selection rule of a pick-from-top partition.
@@ -7478,7 +7487,7 @@ fn generic_mana_cost(generic: u8) -> Cost {
 /// Ward trigger begins resolving, where an earlier Ward may already have
 /// countered the shared targeter.
 #[allow(clippy::too_many_arguments)]
-fn validate_ward_targeter_provenance(
+pub(crate) fn validate_ward_targeter_provenance(
     state: &GameState,
     ward_target: StackTargetContractV4,
     ward_controller: PlayerId,
@@ -7911,6 +7920,13 @@ fn validate_counter_target_unless_pays_program(
         .get(state.objects.get(pending.resolving_item.source).card_def as usize)
         .ok_or("counter-unless-pay resolving definition is missing")?;
     let program = def.printed_mode_effect(pending.resolving_item.mode_chosen);
+    #[cfg(feature = "popular-202612-fixtures")]
+    if program == Some(crate::popular_w07_v1::we_say_thee_nay())
+        && target_spec == crate::card_def::TargetSpec::AnySpellOnStack
+        && generic == crate::popular_w07_v1::teamwork_tax(pending)
+    {
+        return Ok(());
+    }
     if program
         != Some(EffectOp::CounterTargetUnlessPaysGeneric {
             target: TargetRef::Target(0),
@@ -8383,6 +8399,10 @@ fn leaf_staged_draw(
         }
         // K'un-Lun Warrior stages one draw at the leaf after payment.
         E::Pf1aV1(Pf1aOpV1::KunLunV1) => Some((PlayerRef::Controller, 1, Vec::new())),
+        #[cfg(feature = "popular-202612-fixtures")]
+        E::PopularW08V1(crate::popular_w08_v1::OpV1::SaltVampire) => {
+            Some((PlayerRef::Target(0), 1, Vec::new()))
+        }
         // Keep Watch stages one draw per attacking creature at resolution.
         E::Pf2aV1(crate::eternal_pauper_pf2a_v1::Pf2aOpV1::KeepWatchV1) => Some((
             PlayerRef::Controller,
@@ -10642,6 +10662,64 @@ fn validate_nonterminal_discard_other_stage(
     pending: &EffectContinuation,
 ) -> Result<(), String> {
     let err = || "nonterminal discard continuation lost its pending hand answer".to_string();
+    // A printed discard and a standalone scry can be distinct triggers
+    // of one permanent (Hopeless Nightmare). The source-wide guard above
+    // must still reject a missing answer to the discard. Accept only the
+    // other printed root's own prompt or its single answered scry frame.
+    #[cfg(feature = "popular-202612-fixtures")]
+    if pending.resolving_item.kind == crate::state::StackItemKind::TriggeredAbility
+        && matches!(
+            pending.resolving_item.inline_effect,
+            Some(EffectOp::Scry { .. })
+        )
+    {
+        let err = || "standalone scry trigger lost its own prompt or answer".to_string();
+        let root = validated_definition_owned_root_effect(state, pending)?;
+        let EffectOp::Scry {
+            player: PlayerRef::Controller,
+            count,
+        } = root.as_ref()
+        else {
+            return Err(err());
+        };
+        let (player, requested_count, canonical_path) =
+            match (&pending.choice, pending.frames.as_slice()) {
+                (
+                    Some(PendingEffectChoice::SelectTargets {
+                        purpose:
+                            EffectTargetSelectionPurpose::ScryLibrary {
+                                player,
+                                requested_count,
+                                canonical_path,
+                                ..
+                            },
+                        ..
+                    }),
+                    [],
+                ) => (player, requested_count, canonical_path),
+                (
+                    None,
+                    [EffectFrame::ScryLibrary {
+                        player,
+                        requested_count,
+                        canonical_path,
+                        path,
+                        ..
+                    }],
+                ) if path == canonical_path => (player, requested_count, canonical_path),
+                _ => return Err(err()),
+            };
+        if *player != pending.ctx.controller
+            || requested_count != count
+            || !canonical_path.is_empty()
+            || pending.answered_choice_guard.is_some()
+        {
+            return Err(err());
+        }
+        // The ordinary scry validator checks the bound library prefix,
+        // candidate order and stage fingerprint.
+        return Ok(());
+    }
     #[cfg(feature = "eternal-fixtures")]
     {
         if state.eternal_owned_draw_progress_v1.is_some() {
@@ -16565,6 +16643,10 @@ fn drive_resumable_in_departure_scope_v1(
             }
             continue;
         };
+        #[cfg(feature = "popular-202612-fixtures")]
+        if crate::popular_w09_v1::skip_prohibited_search(state, &continuation.ctx, &op)? {
+            continue;
+        }
         match op {
             EffectOp::StandardV1(
                 crate::standard_cards_v1::StandardOpV1::PlayerChoosesControlledPermanent {
@@ -17251,6 +17333,19 @@ fn drive_resumable_in_departure_scope_v1(
                 mut options,
             } => match options.len() {
                 0 => {}
+                #[cfg(feature = "popular-202612-fixtures")]
+                2 if crate::popular_w01_v1::skip_unpayable_sacrifice(
+                    &options,
+                    &continuation.ctx,
+                    state,
+                ) => {
+                    let mut option_path = path;
+                    option_path.push(0);
+                    continuation.frames.push(EffectFrame::Program {
+                        op: options.remove(0),
+                        path: option_path,
+                    });
+                }
                 1 => {
                     let mut option_path = path;
                     option_path.push(0);
@@ -17797,6 +17892,10 @@ fn drive_resumable_in_departure_scope_v1(
                     LibraryLookCount::ControllerArtifacts => {
                         controller_artifact_count(state, player)
                     }
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    LibraryLookCount::ControllerLandsV1 => {
+                        crate::popular_w06_v1::land_count(state, player)
+                    }
                     LibraryLookCount::ControllerLandsTwiceV1 => {
                         controller_lands_twice_count(state, player)
                     }
@@ -17834,6 +17933,10 @@ fn drive_resumable_in_departure_scope_v1(
                     }
                     LibraryLookCount::ControllerArtifacts => {
                         controller_artifact_count(state, player)
+                    }
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    LibraryLookCount::ControllerLandsV1 => {
+                        crate::popular_w06_v1::land_count(state, player)
                     }
                     LibraryLookCount::ControllerLandsTwiceV1 => {
                         controller_lands_twice_count(state, player)
@@ -17901,6 +18004,10 @@ fn drive_resumable_in_departure_scope_v1(
                     return Err("Fiend Artisan changed its exact native root/context/path".into());
                 }
                 fiend_artisan_v1::paid_x(state,&continuation.resolving_item)?;
+                #[cfg(feature = "popular-202612-fixtures")]
+                if crate::popular_w09_v1::shuffle_if_blocked(state, continuation.ctx.controller)? {
+                    continue;
+                }
                 fiend_artisan_v1::start(state,&continuation)?;
                 let player=continuation.ctx.controller;
                 let filter=LibraryCardFilter::CreatureManaValueAtMost(continuation.ctx.x_value);
@@ -18349,6 +18456,14 @@ fn drive_resumable_in_departure_scope_v1(
                     state,
                     native_row,
                 )?;
+                #[cfg(feature = "popular-202612-fixtures")]
+                if crate::popular_w09_v1::self_search_blocked(
+                    state,
+                    continuation.ctx.controller,
+                    player,
+                ) {
+                    continue;
+                }
                 let canonical_path = path.clone();
                 let expected_remaining_frames = continuation.frames.clone();
                 continuation.choice = Some(PendingEffectChoice::ChooseBoolean {
@@ -20672,6 +20787,10 @@ pub(crate) fn linked_hand_exile_kind(card_def: u16) -> Option<LinkedHandExileKin
 }
 
 pub(crate) fn battlefield_exile_until_source_leaves(card_def: u16) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w08_v1::starcage_definition(card_def) {
+        return true;
+    }
     matches!(
         crate::card_def::CARD_DEFS[card_def as usize].name,
         "Brutal Cathar"
@@ -20706,7 +20825,7 @@ pub(crate) fn return_cards_exiled_until_source_leaves(
     if state.engine.linked_exile_records.iter().any(|record| {
         record.source.source == source
             && record.source.zone_change_count == left_zone_change_count
-            && crate::banishing_light_v1::owns_definition(record.source.card_def)
+            && crate::linked_aura_operation_v1::batched_return_source(record.source.card_def)
     }) {
         // A crossing in the linked return stops this scan of the remaining
         // links before any further work.
@@ -20996,6 +21115,20 @@ fn creature_sacrifice_bindings(
             .get(object.card_def as usize)
             .ok_or_else(|| "creature-sacrifice card definition is missing".to_string())?;
         let matches = match filter {
+            #[cfg(feature = "popular-202612-fixtures")]
+            CreatureSacrificeFilter::GreatestManaValueCreatureOrPlaneswalkerV1 => {
+                crate::engine::object_has_type(state, object_id, CardType::Creature)
+                    || crate::engine::object_has_type(state, object_id, CardType::Planeswalker)
+            }
+            #[cfg(feature = "popular-202612-fixtures")]
+            CreatureSacrificeFilter::FlyingCreatureV1 => {
+                crate::engine::object_has_type(state, object_id, CardType::Creature)
+                    && crate::engine::has_effective_keyword(
+                        state,
+                        object_id,
+                        crate::card_def::Keywords::FLYING,
+                    )
+            }
             CreatureSacrificeFilter::PermanentType(card_type) => {
                 crate::engine::object_has_type(state, object_id, card_type)
             }
@@ -21014,6 +21147,18 @@ fn creature_sacrifice_bindings(
                 object: object_id,
                 expected_zone: Zone::Battlefield,
                 expected_zone_change_count: object.zone_change_count,
+            });
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if filter == CreatureSacrificeFilter::GreatestManaValueCreatureOrPlaneswalkerV1 {
+        if let Some(maximum) = bindings
+            .iter()
+            .map(|binding| crate::engine::object_mana_value(state, binding.object))
+            .max()
+        {
+            bindings.retain(|binding| {
+                crate::engine::object_mana_value(state, binding.object) == maximum
             });
         }
     }
@@ -27541,6 +27686,10 @@ fn eval_cond(cond: &EffectCond, ctx: &ExecCtx, state: &GameState) -> bool {
             .is_empty(),
         EffectCond::CreatureDiedThisTurn => state.creature_died_this_turn_v1(),
         EffectCond::ControllersTurnV1 => state.active_player == ctx.controller,
+        #[cfg(feature = "popular-202612-fixtures")]
+        EffectCond::ControllerGainedLifeAtLeastV1(minimum) => {
+            crate::standard_cards_v1::life_gained_this_turn(state, ctx.controller) >= *minimum
+        }
         EffectCond::OpponentLostLifeThisTurn => {
             crate::life_loss_turn_v1::opponent_lost_life(state, ctx.controller).unwrap_or(false)
         }
@@ -31991,6 +32140,8 @@ fn electroduplicate_proposal_v1(
             copied: true,
             copied_end_step_sacrifices_v1: count,
             copied_nightmare_v1: harvester_v1::copiable_nightmare(state, target)?,
+            #[cfg(feature = "popular-202612-fixtures")]
+            creature_grant_v1: crate::copy_entry_v1::creature_grant(state, target),
             ..Default::default()
         });
     }
@@ -32351,6 +32502,8 @@ fn spirit_copy_proposal_v1(
             copied: true,
             copied_end_step_sacrifices_v1: count,
             copied_nightmare_v1: harvester_v1::copiable_nightmare(state, *object)?,
+            #[cfg(feature = "popular-202612-fixtures")]
+            creature_grant_v1: crate::copy_entry_v1::creature_grant(state, *object),
             ..Default::default()
         });
     }

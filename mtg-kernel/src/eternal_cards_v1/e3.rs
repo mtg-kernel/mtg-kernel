@@ -348,6 +348,16 @@ pub enum E3ChoiceKindV1 {
     Pf2aV1(crate::eternal_pauper_pf2a_v1::Pf2aChoiceV1),
     /// A Pauper field wave Pf2b choice (`eternal_pauper_pf2b_v1`).
     Pf2bV1(crate::eternal_pauper_pf2b_v1::Pf2bChoiceV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW09V1(crate::popular_w09_v1::ChoiceV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW10V1(crate::popular_w10_v1::ChoiceV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW08V1(crate::popular_w08_v1::ChoiceV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW04V1(crate::popular_w04_v1::ChoiceV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW07V1(crate::popular_w07_v1::ChoiceV1),
 }
 
 /// One staged E3 resolution choice. `candidates` are the offered targets in
@@ -368,6 +378,13 @@ pub struct E3ChoiceV1 {
 
 impl E3ChoiceV1 {
     pub(crate) fn is_extraction_search(&self) -> bool {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if matches!(
+            self.kind,
+            E3ChoiceKindV1::PopularW04V1(crate::popular_w04_v1::ChoiceV1::Vendetta { .. })
+        ) {
+            return true;
+        }
         matches!(
             self.kind,
             E3ChoiceKindV1::SurgicalExtractionV1 | E3ChoiceKindV1::ExtirpateV1
@@ -473,6 +490,26 @@ impl E3ChoiceV1 {
         if let E3ChoiceKindV1::C9cV1(kind) = &self.kind {
             return kind.chooser_private();
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let E3ChoiceKindV1::PopularW09V1(kind) = &self.kind {
+            return kind.chooser_private();
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let E3ChoiceKindV1::PopularW10V1(kind) = &self.kind {
+            return kind.chooser_private();
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let E3ChoiceKindV1::PopularW08V1(kind) = &self.kind {
+            return kind.chooser_private();
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let E3ChoiceKindV1::PopularW04V1(kind) = &self.kind {
+            return kind.chooser_private();
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let E3ChoiceKindV1::PopularW07V1(kind) = &self.kind {
+            return kind.chooser_private();
+        }
         if let E3ChoiceKindV1::Pf2aV1(kind) = &self.kind {
             return kind.chooser_private();
         }
@@ -511,6 +548,10 @@ impl E3ChoiceV1 {
             E3ChoiceKindV1::P2cV1(kind) => kind.library_search(),
             E3ChoiceKindV1::P1aV1(kind) => kind.library_search(),
             E3ChoiceKindV1::C9cV1(kind) => kind.library_search(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularW07V1(kind) => kind.library_search(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularW04V1(kind) => kind.library_search(),
             _ => false,
         }
     }
@@ -585,6 +626,16 @@ impl E3ChoiceV1 {
             E3ChoiceKindV1::C8cV1(kind) => kind.public_purpose(),
             E3ChoiceKindV1::C9aV1(kind) => kind.public_purpose(),
             E3ChoiceKindV1::C9cV1(kind) => kind.public_purpose(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularW09V1(kind) => kind.public_purpose(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularW10V1(kind) => kind.public_purpose(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularW08V1(kind) => kind.public_purpose(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularW04V1(kind) => kind.public_purpose(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularW07V1(kind) => kind.public_purpose(),
             E3ChoiceKindV1::Pf2aV1(kind) => kind.public_purpose(),
             E3ChoiceKindV1::Pf2bV1(kind) => kind.public_purpose(),
         }
@@ -1140,6 +1191,26 @@ fn try_finish_selection(
             kind,
             bindings,
         ),
+        #[cfg(feature = "popular-202612-fixtures")]
+        E3ChoiceKindV1::PopularW09V1(kind) => {
+            crate::popular_w09_v1::finish_selection(state, continuation, choice, kind, bindings)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        E3ChoiceKindV1::PopularW10V1(kind) => {
+            crate::popular_w10_v1::finish_selection(state, continuation, choice, kind, bindings)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        E3ChoiceKindV1::PopularW08V1(kind) => {
+            crate::popular_w08_v1::finish_selection(state, continuation, choice, kind, bindings)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        E3ChoiceKindV1::PopularW04V1(kind) => {
+            crate::popular_w04_v1::finish_selection(state, continuation, choice, kind, bindings)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        E3ChoiceKindV1::PopularW07V1(kind) => {
+            crate::popular_w07_v1::finish_selection(state, continuation, choice, kind, bindings)
+        }
         E3ChoiceKindV1::Pf2aV1(kind) => crate::eternal_pauper_pf2a_v1::finish_selection(
             state,
             continuation,
@@ -1285,8 +1356,14 @@ fn try_drive(
         }
         EternalOpV1::DoomsdayPileV1 => {
             let player = continuation.ctx.controller;
-            let cards = state.players[player.index()]
-                .library
+            let library = state.players[player.index()].library.as_slice();
+            #[cfg(feature = "popular-202612-fixtures")]
+            let library = if crate::popular_w09_v1::self_search_blocked(state, player, player) {
+                &[]
+            } else {
+                library
+            };
+            let cards = library
                 .iter()
                 .copied()
                 .chain(graveyard_card_ids(state, player))
@@ -1586,6 +1663,30 @@ fn try_drive(
         EternalOpV1::C9aV1(op) => crate::eternal_cube_c9a_v1::drive(state, continuation, op, path),
         EternalOpV1::C9bV1(op) => crate::eternal_cube_c9b_v1::drive(state, continuation, op, path),
         EternalOpV1::C9cV1(op) => crate::eternal_cube_c9c_v1::drive(state, continuation, op, path),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW09V1(op) => {
+            crate::popular_w09_v1::drive(state, continuation, op, path)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW10V1(op) => {
+            crate::popular_w10_v1::drive(state, continuation, op, path)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW06V1(op) => {
+            crate::popular_w06_v1::drive(state, continuation, op, path)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW08V1(op) => {
+            crate::popular_w08_v1::drive(state, continuation, op, path)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW04V1(op) => {
+            crate::popular_w04_v1::drive(state, continuation, op, path)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW07V1(op) => {
+            crate::popular_w07_v1::drive(state, continuation, op, path)
+        }
         EternalOpV1::Pf2aV1(op) => {
             crate::eternal_pauper_pf2a_v1::drive(state, continuation, op, path)
         }
@@ -1751,6 +1852,10 @@ fn apply_doomsday(
     }
     state.reorder_library_top(player, chosen, &[player])?;
     step_bound_v1::crossed_v1(state)?;
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w09_v1::self_search_blocked(state, player, player) {
+        return Ok(());
+    }
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c8c_v1::note_library_searched(state, player);
     Ok(())
@@ -2220,7 +2325,7 @@ pub(crate) fn entry_choice_source_at_staging_v1(state: &GameState) -> Option<Obj
                 < usize::from(u16::MAX))
         .then_some(mox.object)
     };
-    mox()
+    let source = mox()
         .or_else(|| live_springs_entry(state).map(|entry| entry.object))
         .or_else(|| crate::eternal_lurrus_v1::needle_needing_name(state))
         .or_else(|| crate::eternal_e5a_v1::statics::emissary_needing_type(state))
@@ -2239,8 +2344,10 @@ pub(crate) fn entry_choice_source_at_staging_v1(state: &GameState) -> Option<Obj
             crate::eternal_cube_c2a_v1::live_passage_pending(state).map(|entry| entry.object)
         })
         .or_else(|| crate::eternal_cube_c7b_v1::pending_combo_mana_source_v1(state))
-        .or_else(|| crate::eternal_cube_c8b_v1::entry_choice_source_at_staging_v1(state))
-        .or_else(|| cavern_needing_type(state))
+        .or_else(|| crate::eternal_cube_c8b_v1::entry_choice_source_at_staging_v1(state));
+    #[cfg(feature = "popular-202612-fixtures")]
+    let source = source.or_else(|| crate::popular_w02_v1::behold_source(state));
+    source.or_else(|| cavern_needing_type(state))
 }
 
 /// Which issuer of this chain owns a pending as-enters or Miracle choice
@@ -2363,6 +2470,10 @@ pub(crate) fn entry_choice_issuer_v1(
             None => I::Other,
         };
         return Some((issuer, decision));
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(decision) = crate::popular_w02_v1::behold_decision(state) {
+        return Some((I::Other, decision));
     }
     let cavern = cavern_needing_type(state)?;
     let player = state.objects.get(cavern).controller;
@@ -2519,6 +2630,10 @@ fn answer_entry_choice_inner(state: &mut GameState, option: u16) -> Result<(), S
         return Ok(());
     }
     if crate::eternal_cube_c8b_v1::answer_entry_choice(state, option)? {
+        return Ok(());
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w02_v1::answer_behold(state, option)? {
         return Ok(());
     }
     let cavern = cavern_needing_type(state).ok_or("no as-enters choice is pending")?;

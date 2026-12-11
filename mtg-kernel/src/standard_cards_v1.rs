@@ -61,7 +61,7 @@ pub struct StandardStateV1 {
     /// graveyard incarnation, the player who may cast it, and the turn the
     /// grant ends with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    graveyard_casts: Vec<(ObjectId, u32, PlayerId, u32)>,
+    pub(crate) graveyard_casts: Vec<(ObjectId, u32, PlayerId, u32)>,
     /// Discards still owed by a resolving ability after its current
     /// discard lands: the ability, the player and the count.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -506,6 +506,16 @@ pub enum StandardTargetV1 {
     /// Alter Reality (Premodern wave P3i): "target spell or permanent".
     /// Appended to preserve existing target discriminants.
     SpellOrPermanentV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW06V1(crate::popular_w06_v1::TargetsV1),
+    /// Obsidian Charmaw's mandatory target.
+    #[cfg(feature = "popular-202612-fixtures")]
+    OpponentNonbasicLandV1,
+    /// Modular targets a permanent with both types.
+    #[cfg(feature = "popular-202612-fixtures")]
+    ArtifactCreatureV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW07V1(crate::popular_w07_v1::TargetV1),
 }
 
 impl StandardTargetV1 {
@@ -590,6 +600,11 @@ impl StandardTargetV1 {
             return counts;
         }
         match self {
+            #[cfg(feature = "popular-202612-fixtures")]
+            Self::PopularW06V1(filter) => {
+                let count = filter.slots().len() as u8;
+                (count, count)
+            }
             Self::UpToTwoAnyTargets
             | Self::UpToTwoControlledCreatures
             | Self::UpToTwoControlledArtifactsOrCreatures => (2, 0),
@@ -702,6 +717,18 @@ impl StandardTargetV1 {
     /// type target slot `slot` takes, or `None` for a player slot.
     pub(crate) fn slot_kind(self, slot: usize) -> Option<Option<CardType>> {
         match (self, slot) {
+            #[cfg(feature = "popular-202612-fixtures")]
+            (Self::PopularW06V1(filter), index)
+                if matches!(
+                    filter.slots().get(index),
+                    Some(
+                        crate::card_def::TargetSpec::AnyPlayer
+                            | crate::card_def::TargetSpec::AnyTarget
+                    )
+                ) =>
+            {
+                Some(None)
+            }
             (Self::PlayerThenArtifactV1 | Self::PlayerThenCreatureV1, 0)
             | (Self::PlayerThenPlayerV1, 0 | 1)
             | (Self::PlayerThenGraveyardCardsV1, 0)
@@ -765,6 +792,10 @@ impl StandardTargetV1 {
 
     /// Filters whose targets are spells on the stack.
     fn on_stack(self) -> bool {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let Self::PopularW06V1(filter) = self {
+            return filter.stack_only();
+        }
         matches!(
             self,
             Self::InstantOrSorcerySpellV1
@@ -779,6 +810,10 @@ impl StandardTargetV1 {
 
 /// The zone a `TargetSpec::StandardV1` target is chosen in.
 pub(crate) fn target_zone(target: StandardTargetV1) -> Zone {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let StandardTargetV1::PopularW07V1(filter) = target {
+        return filter.zone();
+    }
     if target.in_graveyard() {
         Zone::Graveyard
     } else if target.on_stack() {
@@ -791,6 +826,15 @@ pub(crate) fn target_zone(target: StandardTargetV1) -> Zone {
 /// Whether an object target of `target` may be in `zone`. Sink into
 /// Stupor's filter takes a spell or a permanent.
 pub(crate) fn target_zone_allows(target: StandardTargetV1, zone: Zone) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let StandardTargetV1::PopularW06V1(filter) = target {
+        return filter.slots().iter().any(|slot| match slot {
+            crate::card_def::TargetSpec::AnySpellOnStack => zone == Zone::Stack,
+            crate::card_def::TargetSpec::StandardV1(inner) => target_zone_allows(*inner, zone),
+            crate::card_def::TargetSpec::AnyTarget => zone == Zone::Battlefield,
+            _ => false,
+        });
+    }
     zone == target_zone(target)
         || crate::eternal_cube_c1c_v1::targets::zone_allows(target, zone)
         || crate::eternal_cube_c1a_v1::targets::zone_allows(target, zone)
@@ -1006,6 +1050,14 @@ pub(crate) fn legal_targets(
     prefix: &[Target],
     state: &GameState,
 ) -> Vec<Target> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let StandardTargetV1::PopularW06V1(filter) = target {
+        return filter.legal(controller, source, text_color_origin, prefix.len(), state);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let StandardTargetV1::PopularW07V1(filter) = target {
+        return filter.legal(controller, source, prefix, state);
+    }
     if let Some(targets) =
         crate::eternal_sideboard_s1d_v1::targets::legal_targets(target, controller, prefix, state)
     {
@@ -1379,6 +1431,10 @@ pub(crate) fn target_matches(
     let Some(live) = state.objects.try_get(object) else {
         return false;
     };
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let StandardTargetV1::PopularW07V1(filter) = target {
+        return filter.matches(controller, object, state);
+    }
     if let Some(matches) =
         crate::eternal_sideboard_s1d_v1::targets::target_matches(target, controller, object, state)
     {
@@ -1628,6 +1684,15 @@ pub(crate) fn target_matches(
         | StandardTargetV1::OneToThreeDistinctAnyTargetsV1 => {
             has(CardType::Creature) || has(CardType::Planeswalker)
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        StandardTargetV1::ArtifactCreatureV1 => has(CardType::Artifact) && has(CardType::Creature),
+        #[cfg(feature = "popular-202612-fixtures")]
+        StandardTargetV1::OpponentNonbasicLandV1 => {
+            live.controller != controller
+                && has(CardType::Land)
+                && !crate::engine::effective_supertypes(state, object)
+                    .contains(&crate::card_def::Supertype::Basic)
+        }
         StandardTargetV1::NonbasicLandV1 => {
             has(CardType::Land)
                 && !crate::engine::effective_supertypes(state, object)
@@ -1800,6 +1865,8 @@ pub(crate) fn target_matches(
         StandardTargetV1::C4cV1(_) => false,
         // Answered by `eternal_cube_c4a_v1::targets` above.
         StandardTargetV1::C4aV1(_) => false,
+        #[cfg(feature = "popular-202612-fixtures")]
+        StandardTargetV1::PopularW07V1(_) => false,
         // Answered by `eternal_sideboard_s1o_v1::targets` above.
         StandardTargetV1::S1oV1(_) => false,
         // Answered by `eternal_sideboard_s1q_v1::targets` above.
@@ -1818,6 +1885,12 @@ pub(crate) fn target_matches(
         | StandardTargetV1::C9aV1(_)
         | StandardTargetV1::C9cV1(_) => false,
         StandardTargetV1::SpellOrPermanentV1 => true,
+        #[cfg(feature = "popular-202612-fixtures")]
+        StandardTargetV1::PopularW06V1(filter) => (0..filter.slots().len()).any(|index| {
+            filter
+                .legal(controller, None, None, index, state)
+                .contains(&Target::Object(object))
+        }),
     }
 }
 
@@ -2858,6 +2931,8 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
                     token.initialization_v48 = Some(crate::doubling_season_v48::TokenEntryV48 {
                         copied: true,
                         copied_nightmare_v1: copied_nightmare,
+                        #[cfg(feature = "popular-202612-fixtures")]
+                        creature_grant_v1: crate::copy_entry_v1::creature_grant(state, object),
                         haste_until_end_of_turn: true,
                         sacrifice_at_end_step: Some(source),
                         copied_end_step_sacrifices_v1: match event::copiable_token_abilities_v1(
@@ -3046,11 +3121,18 @@ pub(crate) fn try_create_token_copy_without_banner_owner(
     else {
         return Ok(None);
     };
+    #[cfg(feature = "popular-202612-fixtures")]
+    let creature_grant_v1 = crate::copy_entry_v1::creature_grant(state, original);
+    #[cfg(feature = "popular-202612-fixtures")]
+    let has_grant = !creature_grant_v1.is_empty();
+    #[cfg(not(feature = "popular-202612-fixtures"))]
+    let has_grant = false;
     if crate::doubling_season_v48::requires_successor(state)
         || (cfg!(feature = "eternal-fixtures")
             && crate::eternal_cube_c9c_v1::token_doubler_count(state, controller) > 0)
         || copied_abilities != 0
         || copied_nightmare
+        || has_grant
     {
         let (card_def, face) = if live.v4.face_down_v1.is_some() {
             let Some(anonymous) =
@@ -3072,6 +3154,8 @@ pub(crate) fn try_create_token_copy_without_banner_owner(
                 copied: true,
                 copied_end_step_sacrifices_v1: copied_abilities,
                 copied_nightmare_v1: copied_nightmare,
+                #[cfg(feature = "popular-202612-fixtures")]
+                creature_grant_v1,
                 ..Default::default()
             });
         }
@@ -3196,6 +3280,10 @@ pub(crate) fn materialize_event(
     event: &CommittedEvent,
     state: &GameState,
 ) -> Option<EffectOp> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(bound) = crate::popular_w07_v1::materialize_event(effect, event, state) {
+        return Some(bound);
+    }
     if *effect == crate::standard_legends_v1::jodah::template() {
         return crate::standard_legends_v1::jodah::materialize(state, event);
     }
@@ -3905,6 +3993,12 @@ pub fn blue_suns_twilight() -> EffectOp {
 /// "Target creature with mana value X or less": Blue Sun's Twilight, and
 /// Dominate in eternal builds (wave P3c).
 pub(crate) fn x_bounded_creature_target(def: &CardDef) -> bool {
+    // March reuses the same mana-value bound. Its own target predicate
+    // admits artifacts and enchantments as well as creatures.
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::is_march(def) {
+        return true;
+    }
     (def.cost.x_count != 0 && def.name == BLUE_SUNS_TWILIGHT)
         || (cfg!(feature = "eternal-fixtures")
             && crate::eternal_premodern_p3c_v1::statics::x_bounded_creature_target(def))
@@ -4822,6 +4916,13 @@ pub(crate) fn scale_loyalty_counters_v48(
 
 /// Whether `object` has any counters on it.
 fn has_counters(state: &GameState, object: ObjectId) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_counters_v1::CounterV1::ALL
+        .into_iter()
+        .any(|kind| crate::popular_counters_v1::counter_count(state, object, kind) > 0)
+    {
+        return true;
+    }
     let live = state.objects.get(object);
     let counters = &live.counters;
     counters.plus1_plus1 > 0
@@ -5787,7 +5888,7 @@ pub(crate) fn archived_copy_printing(
                         d.name,
                         crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE
                             | crate::eternal_cube_c8b_v1::SUPERIOR_SPIDER_MAN
-                    )
+                    ) || crate::copy_entry_v1::has_creature_copy_rule(d.name)
                 }
             }))
         .then_some(card_def);
@@ -6404,6 +6505,9 @@ pub(crate) fn cauldron_activation_allowed(
     if !activation_allowed(state, host, def, usize::from(local)) {
         return false;
     }
+    let once = def.name == "Surge Engine" && local == 2;
+    #[cfg(feature = "popular-202612-fixtures")]
+    let once = once || (def.name == crate::popular_w08_v1::CAPTAIN && local == 0);
     let used = state.standard_v1.as_ref().map_or(0, |standard| {
         standard
             .cauldron_uses
@@ -6414,8 +6518,7 @@ pub(crate) fn cauldron_activation_allowed(
                     && d.object == donor
                     && d.zone_change_count == state.objects.get(donor).zone_change_count
                     && *i == local
-                    && ((def.name == "Surge Engine" && local == 2)
-                        || (*t == state.turn_key_v1() && *p == state.active_player))
+                    && (once || (*t == state.turn_key_v1() && *p == state.active_player))
             })
             .count()
     });
@@ -6430,6 +6533,8 @@ pub(crate) fn cauldron_activation_allowed(
             !crate::engine::has_effective_keyword(state, host, Keywords::DEFENDER)
         }
         ("Surge Engine", 2) => crate::engine::object_color_mask(state, host) & 2 != 0 && used == 0,
+        #[cfg(feature = "popular-202612-fixtures")]
+        (crate::popular_w08_v1::CAPTAIN, 0) => used == 0,
         ("Hired Claw", 0) => {
             state.player_lost_life_this_turn_v1(state.objects.get(host).controller.opponent())
         }
