@@ -4101,6 +4101,23 @@ fn flat_v9_springheart_round7_writer_controls_and_receipt_structure() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// `state` played on by `play` on a clone, a halt caught: the game, or why
+/// there is none (a halt as play went on, or a setup panic with no halt).
+fn continued_v1(state: &GameState, play: impl FnOnce(&mut GameState)) -> Result<GameState, String> {
+    let mut game = state.clone();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| play(&mut game))) {
+        Ok(()) => Ok(game),
+        Err(payload) => {
+            let text = panic_text_v1(payload.as_ref());
+            let first = text.lines().next().unwrap_or_default().to_string();
+            Err(match game.engine.halted {
+                Some(halt) => format!("the genuine play halted ({halt:?}; {first})"),
+                None => format!("setup panic, not a halt: {first}"),
+            })
+        }
+    }
+}
+
 /// Plays on to `actor`'s next main phase and makes a Springheart landfall
 /// there, as `next_turn_landfall_v1`, answering the entering Phantasmal
 /// Image token's as-enters copy choice with `model`.
@@ -4146,7 +4163,8 @@ fn next_turn_landfall_image_choosing_v1(state: &mut GameState, actor: PlayerId, 
 ///   Saheeli application's recorded face set to 2, its values prototyped,
 ///   its source's zone the hand, or its source's owner the opponent, each
 ///   alone, is refused (a contradictory application buys no credit).
-/// - Item 2: the fallback Insect, Nantuko bestowed on it and the next
+/// - Item 2 (it runs after item 3's branch): the fallback Insect, Nantuko
+///   bestowed on it and the next
 ///   turn's paid copy of it; Lightning Bolt kills the fallback Insect and
 ///   Aether Spellbomb returns Nantuko; Superior Spider-Man enters as a copy
 ///   of Phantasmal Image from the graveyard (a 4/4 named Superior
@@ -4157,15 +4175,25 @@ fn next_turn_landfall_image_choosing_v1(state: &mut GameState, actor: PlayerId, 
 ///   blessing, copies that token at the end step: a receipt-free Green
 ///   Insect, no other Insect having entered that turn. The Metamorph copying
 ///   the earlier paid Insect holds; with the token's entry application
-///   naming the exiled Image card as its donor it is refused.
+///   naming the exiled Image card as its donor, or with the token's receipt
+///   and entry application rows exchanged, it is refused. Before Pride, on a
+///   clone, a Metamorph copying the Image token itself holds (its receipt
+///   describes the creation, its entry application the values in use);
+///   with that receipt's identity zero it is refused.
 /// - Item 3: on a clone right after Superior Spider-Man copies the
 ///   graveyard Image, a reanimated Metamorph copies the 4/4 directly: holds;
 ///   with Spider-Man's entry application naming the paid Insect on the
 ///   battlefield as its donor (an origin Spider-Man cannot have) it is
-///   refused.
+///   refused. Then Aether Spellbomb returns the original Spider-Man and it
+///   is recast as a copy of Llanowar Elves from the graveyard: the
+///   Metamorph's copy of its first incarnation still holds.
 ///
-/// Every check runs and prints its verdict (nine); the test fails at the
-/// end on any wrong one.
+/// Execution order: item 1 (1-5), item 3's branch (6, 7) and its later
+/// incarnation (8), then item 2: the direct copy of the Image token (9, 10)
+/// and Pride (11, 12, 13).
+///
+/// Every check runs and prints its verdict (thirteen); the test fails at
+/// the end on any wrong one.
 #[test]
 fn flat_v9_springheart_round7_copy_definition_evidence() {
     let actor = PlayerId::P0;
@@ -4299,6 +4327,59 @@ fn flat_v9_springheart_round7_copy_definition_evidence() {
             spider_origin,
         )],
     );
+    // The ruling of 22:21Z, item 3: Aether Spellbomb returns the original
+    // Spider-Man and it is recast as a copy of Llanowar Elves from the
+    // graveyard (a later incarnation borrowing another definition); the
+    // Metamorph's earlier copy of the first incarnation still holds.
+    let elves_def = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
+    let recast = match &branch {
+        Ok(game) => continued_v1(game, |game| {
+            let first = game.objects.get(spider).zone_change_count;
+            let elves = put(game, actor, "Llanowar Elves", Zone::Graveyard);
+            let bomb = put(game, actor, "Aether Spellbomb", Zone::Battlefield);
+            add_mana_v1(game, actor, &[(ManaColor::U, 1)]);
+            activate_v1(game, bomb, 0, &[Target::Object(spider)]);
+            settle_choosing_v1(game, None);
+            assert_eq!(
+                game.objects.get(spider).zone,
+                Zone::Hand,
+                "Spider-Man returned"
+            );
+            add_mana_v1(
+                game,
+                actor,
+                &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)],
+            );
+            cast_v1(game, spider, &[]);
+            run_until_v1(game, idle_v1, |state, decision| match decision {
+                Decision::ChooseEffectOption { source, .. } if *source == spider => {
+                    let (_, candidates) = crate::eternal_cube_c8b_v1::entry_copy_choice_v1(state)?;
+                    let index = candidates
+                        .iter()
+                        .position(|&candidate| candidate == elves)?;
+                    Some(Action::ChooseEffectOption(
+                        u16::try_from(index + 1).unwrap(),
+                    ))
+                }
+                _ => None,
+            });
+            let live = game.objects.get(spider);
+            assert!(
+                live.zone == Zone::Battlefield
+                    && live.zone_change_count > first
+                    && live.card_def == elves_def
+                    && engine::effective_name(game, spider) == "Superior Spider-Man",
+                "a later Spider-Man incarnation copying Llanowar Elves"
+            );
+        }),
+        Err(reason) => Err(format!("not reached: {reason}")),
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Superior Spider-Man returned and recast as Llanowar Elves after the Metamorph copied it",
+        &recast,
+        &[],
+    );
 
     // Item 2, continued: bestow, the Image token's entry choice, Pride.
     add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
@@ -4346,6 +4427,18 @@ fn flat_v9_springheart_round7_copy_definition_evidence() {
         "the Image token's creation, receipt (as the Image), then its entry application (copying \
          the earlier paid Insect), and a Green Insect now"
     );
+    // The ruling of 22:21Z, item 1, on a clone before Pride: the Metamorph
+    // copies the Image token itself (an as-enters choice, no targeting); its
+    // receipt describes the creation, its entry application the values now.
+    let direct_zero: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_token_record_field_v1(game, token, "stack_item", serde_json::json!(0))
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "the Metamorph copied the Image token that entered copying the earlier paid Insect",
+        &reanimated_v1(&state, actor, token),
+        &[("the Image token's receipt identity zero", direct_zero)],
+    );
     let upkeep = (0..create_at)
         .rev()
         .find(|&at| {
@@ -4391,6 +4484,8 @@ fn flat_v9_springheart_round7_copy_definition_evidence() {
         cat_at.is_some_and(|cat| insect_rows.len() == 1 && insect_rows[0] > cat),
         "Ocelot Pride's Cat, then its one Green Insect copy of the Image token: {made:?}"
     );
+    let swapped: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| with_rows_exchanged_v1(game, receipt_at, entry_at);
     let image_donor: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
         let exiled = live_link_v1(game, image_card);
         with_history_row_v1(game, entry_at, |row| {
@@ -4402,10 +4497,16 @@ fn flat_v9_springheart_round7_copy_definition_evidence() {
         &mut wrong,
         "Ocelot Pride copied the Image token that entered copying the earlier paid Insect",
         &reanimated_v1(&state, actor, earlier),
-        &[(
-            "the Image token's entry application naming the exiled Image card as its donor",
-            image_donor,
-        )],
+        &[
+            (
+                "the Image token's entry application naming the exiled Image card as its donor",
+                image_donor,
+            ),
+            (
+                "the Image token's receipt and entry application rows exchanged",
+                swapped,
+            ),
+        ],
     );
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
