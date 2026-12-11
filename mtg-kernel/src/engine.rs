@@ -33511,6 +33511,42 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
     }
 }
 
+// Also used on a private copy for historical Pauper scorer inputs. Keep
+// these field updates separate from trigger, receipt and step processing.
+fn clear_cleanup_characteristics_v1(state: &mut GameState) {
+    for player in &mut state.players {
+        player.poison_prevention_v1.0 = false;
+    }
+    // CR 514.2: damage is removed and effects with this duration end.
+    // The caller owns the separately ordered discard obligation.
+    for (_, obj) in state.objects.iter_mut() {
+        obj.damage = 0;
+        obj.v4.deathtouch_damage = false;
+        obj.v4.temporary_base_pt_v1 = None;
+        obj.v4.skrelv_grants_v1 = None;
+        obj.v4.melira_protection_v1 = None;
+        // Only effects with an explicit duration expire at cleanup.
+        if card_def::CARD_DEFS[obj.card_def as usize]
+            .animation
+            .is_some_and(|animation| animation.until_end_of_turn)
+        {
+            obj.v4.animation_timestamp = None;
+        }
+    }
+}
+
+fn clear_cleanup_prevention_and_land_count_v1(state: &mut GameState) {
+    state.engine.active_replacements.retain(|replacement| {
+        !matches!(
+            replacement.kind,
+            event::ReplacementEffectKind::PreventDamageFromColorUntilEndOfTurn { .. }
+                | event::ReplacementEffectKind::PreventCombatDamageToObjectUntilEndOfTurn { .. }
+                | event::ReplacementEffectKind::ExileIfDiesUntilEndOfTurnV1 { .. }
+        )
+    });
+    state.players[state.active_player.index()].lands_played_this_turn = 0;
+}
+
 /// CR 514.2 expiration, separated from the 514.1 discard obligation.
 /// Ordinary and end-turn cleanup both use this after any hand-size discard.
 /// CR 514.2. Each stage that may charge is followed by a crossing check: a
@@ -33538,25 +33574,7 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }
-    for player in &mut state.players {
-        player.poison_prevention_v1.0 = false;
-    }
-    // CR 514.2: damage is removed and effects with this duration end.
-    // The caller owns the separately ordered discard obligation.
-    for (_, obj) in state.objects.iter_mut() {
-        obj.damage = 0;
-        obj.v4.deathtouch_damage = false;
-        obj.v4.temporary_base_pt_v1 = None;
-        obj.v4.skrelv_grants_v1 = None;
-        obj.v4.melira_protection_v1 = None;
-        // Only effects with an explicit duration expire at cleanup.
-        if card_def::CARD_DEFS[obj.card_def as usize]
-            .animation
-            .is_some_and(|animation| animation.until_end_of_turn)
-        {
-            obj.v4.animation_timestamp = None;
-        }
-    }
+    clear_cleanup_characteristics_v1(state);
     crate::text_color_change_v1::cleanup_animations(state);
     crate::standard_creatures_v1::cleanup(state);
     if crate::step_bound_v1::work_exceeded_v1(state) {
@@ -33627,16 +33645,8 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }
-    state.engine.active_replacements.retain(|replacement| {
-        !matches!(
-            replacement.kind,
-            event::ReplacementEffectKind::PreventDamageFromColorUntilEndOfTurn { .. }
-                | event::ReplacementEffectKind::PreventCombatDamageToObjectUntilEndOfTurn { .. }
-                | event::ReplacementEffectKind::ExileIfDiesUntilEndOfTurnV1 { .. }
-        )
-    });
+    clear_cleanup_prevention_and_land_count_v1(state);
     let p = state.active_player;
-    state.players[p.index()].lands_played_this_turn = 0;
     if effect::chandra_flameshaper_v1::cleanup(state).is_err() {
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
         return Err(());

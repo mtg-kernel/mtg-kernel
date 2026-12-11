@@ -533,72 +533,102 @@ fn copy_game_starting(
 fn cleanup_discard_rebinds_the_exported_hand_for_both_viewers() {
     use crate::card_def::card_id_by_name;
     use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::event::{install_color_damage_prevention, propose_and_commit, ProposedEvent};
     use crate::mana::ManaColor;
+    use crate::state::Zone;
     let island = card_id_by_name("Island").unwrap();
     let snap = card_id_by_name("Snap").unwrap();
     let strands = card_id_by_name("Prismatic Strands").unwrap();
     let lists = [(); 2].map(|()| {
         vec![
-            strands, island, snap, island, snap, island, snap, island, snap, island,
+            island, snap, island, snap, island, snap, island, snap, strands, island,
         ]
     });
     for actor in [PlayerId::P0, PlayerId::P1] {
-        let mut state = copy_game_starting(&lists, &[actor; 9], actor);
-        // Resolve an actual until-end-of-turn replacement. The eight
-        // remaining cards must be projected before the shield expires.
-        let source = hand_card(&state, actor, strands);
-        state.players[actor.index()].mana_pool[ManaColor::W.pool_index()] = 3;
-        issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
-        for _ in 0..32 {
-            let answer = match advance_until_decision(&mut state) {
-                Decision::ChooseEffectOption {
-                    source: id,
-                    option_count: 5,
-                    ..
-                } if id == source => Action::ChooseEffectOption(3),
-                Decision::Discard {
-                    player, count: 1, ..
-                } if player == actor => break,
-                Decision::CastSpellOrPass { .. } => Action::Pass,
-                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
-                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
-                decision => panic!("unexpected decision before cleanup: {decision:?}"),
+        for cast_from_hand in [false, true] {
+            let draws = if cast_from_hand { 9 } else { 8 };
+            let mut state = copy_game_starting(&lists, &[actor; 9][..draws], actor);
+            let source = if cast_from_hand {
+                let id = hand_card(&state, actor, strands);
+                state.players[actor.index()].mana_pool[ManaColor::W.pool_index()] = 3;
+                issue_and_step_for_test(&mut state, Action::CastSpell(id)).unwrap();
+                id
+            } else {
+                // Isolate the hidden-hand binding from the shield's epochless
+                // source. Put Strands straight into public view without a hand
+                // transition and install the same red prevention effect.
+                let id = state.players[actor.index()].library[0];
+                assert_eq!(state.objects.get(id).card_def, strands);
+                propose_and_commit(&mut state, ProposedEvent::zone_change(id, Zone::Graveyard));
+                install_color_damage_prevention(&mut state, id, ManaColor::R).unwrap();
+                id
             };
-            issue_and_step_for_test(&mut state, answer).unwrap();
-        }
-        assert!(!state.engine.ordinary_cleanup_v1.is_empty());
-        assert_eq!(state.engine.active_replacements.len(), 1);
-        let mut stale = state.clone();
-        stale.players[actor.index()].hand.swap(0, 1);
-        for (mode, export) in EXPORT_MODES {
-            for viewer in [actor, actor.opponent()] {
-                let at = format!("{mode}, actor {actor:?}, viewer {viewer:?}");
-                let mut projected = export(&token_input(&state, viewer, &lists))
-                    .unwrap_or_else(|error| panic!("{at}: {error:?}"))
-                    .state;
-                let Decision::Discard {
-                    player,
-                    count: 1,
-                    choices,
-                } = advance_until_decision(&mut projected)
-                else {
-                    panic!("{at}: lost cleanup discard")
+            for _ in 0..32 {
+                let answer = match advance_until_decision(&mut state) {
+                    Decision::ChooseEffectOption {
+                        source: id,
+                        option_count: 5,
+                        ..
+                    } if id == source => Action::ChooseEffectOption(3),
+                    Decision::Discard {
+                        player, count: 1, ..
+                    } if player == actor => break,
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+                    Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+                    decision => panic!("unexpected decision before cleanup: {decision:?}"),
                 };
-                assert_eq!(player, actor, "{at}");
-                assert_eq!(choices, projected.players[actor.index()].hand, "{at}");
-                assert_eq!(choices.len(), 8, "{at}");
-                issue_and_step_for_test(&mut projected, Action::Discard(vec![choices[0]])).unwrap();
-                assert_eq!(projected.players[actor.index()].hand.len(), 7, "{at}");
-                assert!(
-                    matches!(
-                        export(&token_input(&stale, viewer, &lists)),
-                        Err(ExportErrorV1::Refused {
-                            code: RefusalCodeV1::R2,
-                            ..
-                        })
-                    ),
-                    "{at}: stale native hand was repaired"
-                );
+                issue_and_step_for_test(&mut state, answer).unwrap();
+            }
+            assert!(!state.engine.ordinary_cleanup_v1.is_empty());
+            assert_eq!(state.engine.active_replacements.len(), 1);
+            let mut stale = state.clone();
+            stale.players[actor.index()].hand.swap(0, 1);
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [actor, actor.opponent()] {
+                    let at = format!(
+                        "{mode}, actor {actor:?}, viewer {viewer:?}, cast {cast_from_hand}"
+                    );
+                    if cast_from_hand && viewer != actor {
+                        // The active replacement names the spell that left the
+                        // opponent's hand. Rebinding the discard must never
+                        // authorize that separate live reference.
+                        assert_export_refused(
+                            export(&token_input(&state, viewer, &lists)),
+                            RefusalCodeV1::R1,
+                            super::export::R1_SAME_NAME_HAND_DETAIL,
+                            &at,
+                        );
+                        continue;
+                    }
+                    let mut projected = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"))
+                        .state;
+                    let Decision::Discard {
+                        player,
+                        count: 1,
+                        choices,
+                    } = advance_until_decision(&mut projected)
+                    else {
+                        panic!("{at}: lost cleanup discard")
+                    };
+                    assert_eq!(player, actor, "{at}");
+                    assert_eq!(choices, projected.players[actor.index()].hand, "{at}");
+                    assert_eq!(choices.len(), 8, "{at}");
+                    issue_and_step_for_test(&mut projected, Action::Discard(vec![choices[0]]))
+                        .unwrap();
+                    assert_eq!(projected.players[actor.index()].hand.len(), 7, "{at}");
+                    assert!(
+                        matches!(
+                            export(&token_input(&stale, viewer, &lists)),
+                            Err(ExportErrorV1::Refused {
+                                code: RefusalCodeV1::R2,
+                                ..
+                            })
+                        ),
+                        "{at}: stale native hand was repaired"
+                    );
+                }
             }
         }
     }
