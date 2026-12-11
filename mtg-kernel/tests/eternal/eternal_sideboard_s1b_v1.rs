@@ -10044,6 +10044,33 @@ fn every_priority_action_applies(state: &mut GameState) {
     }
 }
 
+#[test]
+fn animate_dead_flicker_cannot_reuse_the_first_entry_for_its_second_receipt() {
+    let (state, _) = animate_dead_flickered();
+    let mut snapshot = serde_json::to_value(&state).unwrap();
+    let mut genuine: GameState = serde_json::from_value(snapshot.clone()).unwrap();
+    every_priority_action_applies(&mut genuine);
+
+    let mut publications = snapshot["engine"]["event_history"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .filter_map(|event| event.get_mut("CopyProducerAbilityPublishedV1"))
+        .map(|receipt| &mut receipt["publication"]);
+    let first = publications.next().unwrap();
+    let second = publications.next().unwrap();
+    assert!(publications.next().is_none());
+    assert_ne!(first["item"], second["item"]);
+    assert_ne!(first["evidence_at"], second["evidence_at"]);
+    assert_ne!(
+        first["source"]["zone_change_count"],
+        second["source"]["zone_change_count"]
+    );
+    second["evidence_at"] = first["evidence_at"].clone();
+    second["source"]["zone_change_count"] = first["source"]["zone_change_count"].clone();
+    assert_copy_restore_refused(snapshot, Action::Pass);
+}
+
 /// The T13 technical stops: the receipt counts the Aura's ZoneChange moves,
 /// but drawing it again also bumps its incarnation, with a Draw event.
 #[test]

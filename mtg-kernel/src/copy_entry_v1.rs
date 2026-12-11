@@ -260,6 +260,29 @@ pub(crate) fn record_activated_ability(
     Ok(())
 }
 
+fn latest_battlefield_entry(
+    state: &GameState,
+    source: ObjectId,
+    published_at: usize,
+) -> Option<usize> {
+    state
+        .engine
+        .event_history
+        .get_range_v2(..published_at)?
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, event)| match event {
+            CommittedEvent::ZoneChange {
+                object,
+                from,
+                to: Zone::Battlefield,
+                ..
+            } if *object == source && *from != Zone::Battlefield => Some(at),
+            _ => None,
+        })
+}
+
 #[cfg(feature = "eternal-fixtures")]
 pub(crate) fn record_triggered_ability(
     state: &mut GameState,
@@ -295,19 +318,7 @@ pub(crate) fn record_triggered_ability(
                 })
                 .ok_or("Oath of Druids trigger has no upkeep event")?
         }
-        "Animate Dead" => history
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(at, event)| match event {
-                CommittedEvent::ZoneChange {
-                    object,
-                    from,
-                    to: Zone::Battlefield,
-                    ..
-                } if *object == source.source && *from != Zone::Battlefield => Some(at),
-                _ => None,
-            })
+        "Animate Dead" => latest_battlefield_entry(state, source.source, history.len())
             .ok_or("Animate Dead trigger has no battlefield entry event")?,
         _ => return Err("unknown copy-producer triggered ability".into()),
     };
@@ -410,15 +421,8 @@ pub(crate) fn ability_publication_evidence_matches(
             };
             publication.targets.is_empty()
                 && live.owner == publication.source.owner
-                && matches!(
-                    history.get(publication.evidence_at),
-                    Some(CommittedEvent::ZoneChange {
-                        object,
-                        from,
-                        to: Zone::Battlefield,
-                        ..
-                    }) if *object == publication.source.source && *from != Zone::Battlefield
-                )
+                && latest_battlefield_entry(state, publication.source.source, published_at)
+                    == Some(publication.evidence_at)
                 && entered_incarnation_matches(state, publication)
         }
         _ => false,
