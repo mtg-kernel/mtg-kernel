@@ -7,7 +7,9 @@ use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::event::{self, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
-use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
+use mtg_kernel::state::{
+    GameObject, GameState, ObjectStateV4, StackItemKind, StackTargetContractV4, Step, Target, Zone,
+};
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -924,7 +926,160 @@ fn veil_of_summer_cast_in_the_opponents_turn_ends_before_its_controllers_turn() 
     }
 }
 
-// ---- Flusterstorm ---------------------------------------------------------------------------------
+// ---- Storm ---------------------------------------------------------------------------------------
+
+/// One earlier cast earns one copy. P1 changes the original's target while
+/// P0's Storm trigger waits, before any copy exists.
+fn redirect_brain_freeze(
+    state: &mut GameState,
+    redirect: &str,
+    generic: u8,
+    original_controller: PlayerId,
+) -> ObjectId {
+    let petal = put(state, P0, "Lotus Petal", Zone::Hand);
+    let freeze = put(state, P0, "Brain Freeze", Zone::Hand);
+    let redirect = put(state, P1, redirect, Zone::Hand);
+    pool(state, P0, &[ManaColor::U; 2], 0);
+    pool(state, P1, &[ManaColor::U; 2], generic);
+    cast(state, petal, &[]);
+    settled(state);
+    cast(state, freeze, &[Target::Player(P1)]);
+    assert!(matches!(
+        next(state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    let [spell, storm] = state.stack.as_slice() else {
+        panic!("expected Brain Freeze under its Storm trigger");
+    };
+    assert_eq!(spell.source, freeze);
+    assert_eq!(spell.targets, [Target::Player(P1)]);
+    assert_eq!(storm.kind, StackItemKind::TriggeredAbility);
+    assert_eq!(storm.source, freeze);
+    assert_eq!(storm.controller, P0);
+    let trigger = storm.v4.stack_item_id;
+
+    act(state, Action::Pass);
+    assert!(matches!(
+        next(state),
+        Decision::CastSpellOrPass { player: P1, .. }
+    ));
+    cast(state, redirect, &[Target::Object(freeze)]);
+    assert!(matches!(
+        settle(state),
+        Some(Decision::ChooseEffectTargets {
+            player: P1, source, legal_targets, can_finish: false, ..
+        }) if source == redirect && legal_targets.contains(&Target::Player(P0))
+    ));
+    act(state, Action::ChooseEffectTarget(Target::Player(P0)));
+    assert!(matches!(
+        next(state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    assert_eq!(state.objects.get(redirect).zone, Zone::Graveyard);
+    let [spell, storm] = state.stack.as_slice() else {
+        panic!("the original and its trigger should still be waiting");
+    };
+    assert_eq!(spell.source, freeze);
+    assert_eq!(spell.controller, original_controller);
+    assert_eq!(spell.targets, [Target::Player(P0)]);
+    assert_eq!(
+        spell.v4.target_contracts,
+        [StackTargetContractV4::Player(P0)]
+    );
+    assert_eq!(storm.v4.stack_item_id, trigger);
+    assert_eq!(storm.controller, P0);
+    freeze
+}
+
+fn check_brain_freeze_storm(state: &mut GameState, freeze: ObjectId, original_mill: usize) {
+    let before = state.players.each_ref().map(|p| p.library.len());
+    // Restore first with the trigger waiting, then at the copy's target choice.
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    let prompt = settle(state).expect("Storm offers a new target");
+    assert_eq!(settle(&mut restored), Some(prompt.clone()));
+    assert_eq!(state.state_hash(), restored.state_hash());
+    assert!(matches!(
+        &prompt,
+        Decision::ChooseEffectTargets {
+            player: P0, source, legal_targets, can_finish: true, ..
+        } if *source == freeze && legal_targets.contains(&Target::Player(P1))
+    ));
+    let mut copies = state.stack.iter().filter(|item| item.is_copy);
+    let copy = copies.next().expect("one earlier spell");
+    assert!(copies.next().is_none(), "later responses do not count");
+    assert_eq!(copy.controller, P0);
+    assert_eq!(copy.targets, [Target::Player(P0)]);
+    assert_eq!(
+        copy.v4.target_contracts,
+        [StackTargetContractV4::Player(P0)]
+    );
+    let copy_id = copy.v4.stack_item_id;
+    let snapshot = serde_json::to_vec(state).unwrap();
+    for (answer, target, milled) in [
+        (Action::FinishEffectSelection, P0, [original_mill + 3, 0]),
+        (
+            Action::ChooseEffectTarget(Target::Player(P1)),
+            P1,
+            [original_mill, 3],
+        ),
+    ] {
+        let mut live = state.clone();
+        let mut replay: GameState = serde_json::from_slice(&snapshot).unwrap();
+        for branch in [&mut live, &mut replay] {
+            assert_eq!(next(branch), prompt);
+            act(branch, answer.clone());
+            priority(branch);
+            let top = branch.stack.last().unwrap();
+            assert_eq!(top.v4.stack_item_id, copy_id);
+            assert_eq!(top.targets, [Target::Player(target)]);
+            assert_eq!(
+                top.v4.target_contracts,
+                [StackTargetContractV4::Player(target)]
+            );
+            settle_declining_selections(branch);
+            assert_eq!(branch.objects.get(freeze).zone, Zone::Graveyard);
+            for seat in [0, 1] {
+                assert_eq!(
+                    branch.players[seat].library.len(),
+                    before[seat] - milled[seat]
+                );
+            }
+        }
+        assert_eq!(live.state_hash(), replay.state_hash());
+    }
+}
+
+#[test]
+fn brain_freeze_storm_copies_the_target_changed_by_misdirection() {
+    let mut state = game(&["Island"; 8]);
+    let freeze = redirect_brain_freeze(&mut state, "Misdirection", 3, P0);
+    check_brain_freeze_storm(&mut state, freeze, 3);
+}
+
+#[test]
+fn brain_freeze_storm_uses_the_last_target_after_counterspell() {
+    let mut state = game(&["Island"; 8]);
+    let counter = put(&mut state, P0, "Counterspell", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U; 2], 0);
+    let freeze = redirect_brain_freeze(&mut state, "Misdirection", 3, P0);
+    cast(&mut state, counter, &[Target::Object(freeze)]);
+    pass_until(&mut state, |s| {
+        s.objects.get(counter).zone == Zone::Graveyard
+    });
+    assert_eq!(state.objects.get(freeze).zone, Zone::Graveyard);
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].kind, StackItemKind::TriggeredAbility);
+    assert_eq!(state.stack[0].source, freeze);
+    check_brain_freeze_storm(&mut state, freeze, 0);
+}
+
+#[test]
+fn brain_freeze_storm_keeps_its_controller_after_commandeer() {
+    let mut state = game(&["Island"; 8]);
+    let freeze = redirect_brain_freeze(&mut state, "Commandeer", 5, P1);
+    check_brain_freeze_storm(&mut state, freeze, 3);
+}
 
 #[test]
 fn flusterstorm_copies_itself_for_each_earlier_spell() {
