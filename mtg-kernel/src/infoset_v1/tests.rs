@@ -1955,6 +1955,46 @@ mod redirected_storm {
         (state, lists)
     }
 
+    /// A returned original is no longer a public object. In particular a
+    /// zero-copy batch leaves no public copy requiring the physical card.
+    #[test]
+    fn a_returned_original_does_not_pin_the_opponents_hand_after_storm() {
+        let id = |name: &str| card_id_by_name(name).unwrap();
+        let template = super::import_template();
+        for (response, pip) in [("Remand", ManaColor::U), ("Reprieve", ManaColor::W)] {
+            for before_trigger in [true, false] {
+                let lists = [
+                    vec![id("Brain Freeze"), id("Island"), id("Island")],
+                    vec![id(response), id("Island"), id("Island")],
+                ];
+                let mut state = copy_game(&lists, &[P0, P1]);
+                let freeze = hand_card(&state, P0, id("Brain Freeze"));
+                let bounce = hand_card(&state, P1, id(response));
+                state.players[0].mana_pool[ManaColor::U.pool_index()] = 2;
+                state.players[1].mana_pool[pip.pool_index()] = 2;
+                issue_and_step_for_test(&mut state, Action::CastSpell(freeze)).unwrap();
+                issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Player(P1)))
+                    .unwrap();
+                if !before_trigger {
+                    pass_both(&mut state);
+                }
+                issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+                assert_eq!(state.stack.len(), if before_trigger { 2 } else { 1 });
+                issue_and_step_for_test(&mut state, Action::CastSpell(bounce)).unwrap();
+                issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(freeze)))
+                    .unwrap();
+                super::pass_until_stack_empty(&mut state);
+                assert_eq!(state.objects.get(freeze).zone, Zone::Hand);
+                for (mode, export) in EXPORT_MODES {
+                    let at = format!("{response}, before trigger {before_trigger}, {mode}");
+                    let exported = export(&token_input(&state, P1, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    super::import_and_resume(&template, &state, &exported, P1, &at);
+                }
+            }
+        }
+    }
+
     fn resolve_trigger(mut state: GameState) -> GameState {
         pass_both(&mut state);
         assert!(matches!(

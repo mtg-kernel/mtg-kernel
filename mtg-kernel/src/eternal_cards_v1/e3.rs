@@ -149,7 +149,10 @@ impl Hash for StormCastV1 {
 pub enum StormOriginalV1 {
     Live,
     Departed {
-        source: ObjectLinkV4,
+        // The cast's stack id already binds the physical source through
+        // its receipt. A live object link here would pin a returned card
+        // in the opposing player's hand during infoset export.
+        stack_generation: u32,
         contracts: Vec<StackTargetContractV4>,
     },
 }
@@ -3286,10 +3289,7 @@ pub(crate) fn observe_storm_original(
     }
     record.original_v1 = Some(if leaving {
         StormOriginalV1::Departed {
-            source: ObjectLinkV4 {
-                object: item.source,
-                zone_change_count: source.zone_change_count,
-            },
+            stack_generation: source.zone_change_count,
             contracts: item.v4.target_contracts.clone(),
         }
     } else {

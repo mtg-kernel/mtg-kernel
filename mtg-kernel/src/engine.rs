@@ -7808,9 +7808,14 @@ fn invalid_storm_cast_targets_v1(state: &GameState) -> Option<(ObjectId, &'stati
                     (Some(StormOriginalV1::Live), Some(row)) => {
                         record.targets == row.targets && record.contracts == row.v4.target_contracts
                     }
-                    (Some(StormOriginalV1::Departed { source, contracts }), None) => {
-                        source.object == binding.source_contract.source
-                            && source.zone_change_count == binding.source_contract.zone_change_count
+                    (
+                        Some(StormOriginalV1::Departed {
+                            stack_generation,
+                            contracts,
+                        }),
+                        None,
+                    ) => {
+                        *stack_generation == binding.source_contract.zone_change_count
                             && contracts == &record.contracts
                     }
                     // Old saves recorded the cast-time targets only. A live
@@ -54426,12 +54431,13 @@ mod tests {
                 assert!(refusal.contains(STORM_CAST_TARGETS_INVALID), "{refusal}");
             }
             let mut wrong_generation = base.clone();
-            let Some(StormOriginalV1::Departed { source, .. }) =
-                &mut e3_mut(&mut wrong_generation).storm_casts[0].original_v1
+            let Some(StormOriginalV1::Departed {
+                stack_generation, ..
+            }) = &mut e3_mut(&mut wrong_generation).storm_casts[0].original_v1
             else {
                 panic!("the earlier Brain Freeze has left");
             };
-            source.zone_change_count += 1;
+            *stack_generation += 1;
             assert!(
                 validate_storm_cast_receipts_v1(&serde_round_trip(&wrong_generation))
                     .unwrap_err()
