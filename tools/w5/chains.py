@@ -2855,26 +2855,37 @@ def scratch_kept_state(done, path_at=Path):
     return keep
 
 
-def validate_scratch_stage(stage):
-    """Authenticate retained state before promoting an interrupted copy."""
-    def staged(path):
-        rel = path.relative_to(stage)
-        require('..' not in rel.parts and not any(is_link(stage / p) for p in (rel, *rel.parents)),
+def validate_scratch_stage(stage, *, mounted_cut=None):
+    """Authenticate retained state and, for a still-mounted wall cut, match its receipt prefix before unmount."""
+    def staged(path, root=stage):
+        rel = path.relative_to(root)
+        require('..' not in rel.parts and not any(is_link(root / p) for p in (rel, *rel.parents)),
                 f'{path} leaves the scratch stage or uses a link')
         return path
 
-    try:
-        marker = read(staged(stage / PERSIST_MARKER))
-        its = staged(stage / 'iterations')
+    def completed_prefix(root):
+        its = staged(root / 'iterations', root)
         done = []
         if its.exists():
             for iteration in sorted(its.iterdir()):
-                complete = staged(iteration / 'complete.json')
+                complete = staged(iteration / 'complete.json', root)
                 if complete.exists():
                     require(complete.is_file(), f'invalid completed receipt {complete}')
                     done.append(iteration)
         require([p.name for p in done] == [f'{i:06d}' for i in range(len(done))],
-                f'{stage} has a noncontiguous completed iteration prefix')
+                f'{root} has a noncontiguous completed iteration prefix')
+        return done
+
+    try:
+        marker = read(staged(stage / PERSIST_MARKER))
+        done = completed_prefix(stage)
+        if mounted_cut is not None:
+            live = completed_prefix(mounted_cut)
+            require(not staged(stage / 'completion.json').exists() and len(live) == len(done),
+                    f'{stage} differs from the mounted wall cut')
+            for source, copy in zip(live, done):
+                require((source / 'complete.json').read_bytes() == (copy / 'complete.json').read_bytes(),
+                        f'{copy} receipt differs from the mounted wall cut')
         keep = scratch_kept_state(done, staged)
         expected = {staged(path).relative_to(stage).as_posix(): digest for path, digest in keep.items()}
         require(isinstance(marker, dict) and marker.get('kept') == expected,
@@ -3047,13 +3058,26 @@ def scratch_settle(arm, root, cdir, man, instance=None):
         seg = segs[s]
         native = Path(seg['root'])
         tmp = cdir / f'.{native.name}.persist'
-        if tmp.exists() and not mounted(native) and (not native.exists() or not any(native.iterdir())):
-            marker = tmp / PERSIST_MARKER
-            if marker.exists() or is_link(marker):
-                validate_scratch_stage(tmp)
+        marker = tmp / PERSIST_MARKER
+        # A marked wall cut can be interrupted before unmount. Settle it on this start, or a reset
+        # would leave the copy eligible to advance the boundary on a later start under the same STOP.
+        staged = tmp.exists()
+        on_scratch = staged and mounted(native)
+        marked = staged and (marker.exists() or is_link(marker))
+        cut = marked and on_scratch and s == len(segs) - 1 and not (native / 'completion.json').exists()
+        if cut or (staged and not on_scratch and (not native.exists() or not any(native.iterdir()))):
+            if marked:
+                validate_scratch_stage(tmp, mounted_cut=native if cut else None)
+                if cut:  # the marker may be visible before either sync in persist succeeds
+                    fsync_path(marker)
+                    fsync_path(tmp)
                 with retention.index_lock(cdir / 'chain.json'):
-                    os.rename(tmp, native)  # the driver stopped between the unmount and the rename
+                    if cut:
+                        unmount(native)
+                    os.rename(tmp, native)
                     fsync_path(native.parent)  # as persist: the rename is durable before the commit names it
+                if cut:
+                    shutil.rmtree(scratch_dir(arm, cdir, native), ignore_errors=True)
                 if guarded(man):  # a guarded chain: its tree again before the commit line and the log
                     carried_trees_unlinked(root, cdir.name)
                 record_commit(cdir, man, s, 'scratch-swap', instance)
