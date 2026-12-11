@@ -2300,7 +2300,7 @@ fn donor_def_and_face_match(
     }
     // If `donor` had an `EntryCopyApplied` (Phantasmal Image / Superior
     // Spider-Man) before `at`, bind `card_def` and `face_index` to that entry copy.
-    if let Some((entry_at, entry_values)) = history.iter().enumerate().rev().find_map(|(i, ev)| {
+    let entry = history.iter().enumerate().rev().find_map(|(i, ev)| {
         let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
             return None;
         };
@@ -2308,7 +2308,8 @@ fn donor_def_and_face_match(
             return None;
         };
         (*host == donor).then_some((i, values))
-    }) {
+    });
+    if let Some((entry_at, entry_values)) = entry {
         if entry_values.card_def != card_def
             || face_after_transforms_between(
                 state,
@@ -2352,18 +2353,38 @@ fn donor_def_and_face_match(
         ) {
             // A saved creation index at or past `at` is refused before the
             // window below is built, so it never overflows.
-            if tok != donor
-                || tok_create_at >= at
-                || tok_values.card_def != card_def
-                || face_after_transforms_between(
-                    state,
-                    donor.object,
-                    tok_values.face_index,
-                    tok_create_at + 1,
-                    at,
-                ) != Some(face_index)
-            {
+            if tok != donor || tok_create_at >= at {
                 return false;
+            }
+            match entry {
+                // An as-enters copy (a Phantasmal Image token) followed the
+                // creation: the receipt, written before it, describes the
+                // creation, and the entry application bound above describes
+                // the values in use (round 7 of PR #1173, ruling of 22:21Z).
+                Some((entry_at, _)) => {
+                    if receipt_at.is_none_or(|receipt_at| receipt_at >= entry_at)
+                        || !matches!(
+                            state.engine.event_history.get(tok_create_at),
+                            Some(event::CommittedEvent::CreateToken { object, token_def, .. })
+                                if *object == donor.object && *token_def == tok_values.card_def
+                        )
+                    {
+                        return false;
+                    }
+                }
+                None => {
+                    if tok_values.card_def != card_def
+                        || face_after_transforms_between(
+                            state,
+                            donor.object,
+                            tok_values.face_index,
+                            tok_create_at + 1,
+                            at,
+                        ) != Some(face_index)
+                    {
+                        return false;
+                    }
+                }
             }
         }
     }
@@ -3919,17 +3940,17 @@ enum EntryCopyKindV1 {
 }
 
 /// The definition `host` entered the battlefield as, before any as-enters
-/// copy applied (round 7 of PR #1173, ruling of 22:12Z): the physical card
-/// saved when the copy applied, while that incarnation keeps it; a token's
-/// creation; otherwise the card's own definition once that incarnation has
-/// left (its copy ended). Never the definitions it had, which hold both the
-/// entering card's and the copied one's. None when unknown.
+/// copy applied (round 7 of PR #1173, rulings of 22:12Z and 22:21Z). A
+/// token's creation. The physical card saved when the copy applied, while
+/// that incarnation keeps it. Otherwise that incarnation's own cast: the
+/// checked public printing of the publication it resolved from
+/// (`cast_identity_v1::checked_printing`). With no cast (an effect put it
+/// there), the card's own definition as it is now known: the physical card
+/// saved for its current copy, or its live definition when no copy effect
+/// applies to it. Never a definition a later incarnation borrowed, nor the
+/// definitions it had, which hold both the entering card's and the copied
+/// one's. None when unknown.
 fn entering_definition_v1(state: &GameState, host: ObjectLinkV4) -> Option<u16> {
-    if let Some(saved) = read_state(state)
-        .and_then(|c8b| c8b.permanent_copies.iter().find(|saved| saved.host == host))
-    {
-        return Some(saved.card_def);
-    }
     let live = state.objects.try_get(host.object)?;
     if live.v4.is_token {
         return state
@@ -3943,9 +3964,46 @@ fn entering_definition_v1(state: &GameState, host: ObjectLinkV4) -> Option<u16> 
                 _ => None,
             });
     }
-    (live.zone != crate::state::Zone::Battlefield
-        || live.zone_change_count != host.zone_change_count)
-        .then_some(live.card_def)
+    let c8b = read_state(state);
+    if let Some(saved) =
+        c8b.and_then(|c8b| c8b.permanent_copies.iter().find(|saved| saved.host == host))
+    {
+        return Some(saved.card_def);
+    }
+    let history = &state.engine.event_history;
+    let cast = history
+        .iter()
+        .enumerate()
+        .find_map(|(at, event)| match event {
+            event::CommittedEvent::PublishedCastIdentityV1 { receipt }
+                if receipt.spell == host.object
+                    && receipt.stack_zone_change_count.checked_add(1)
+                        == Some(host.zone_change_count) =>
+            {
+                Some((at, receipt))
+            }
+            _ => None,
+        });
+    if let Some((at, receipt)) = cast {
+        return crate::cast_identity_v1::checked_printing(state, at, receipt, live.owner)
+            .ok()
+            .flatten();
+    }
+    let link = ObjectLinkV4 {
+        object: host.object,
+        zone_change_count: live.zone_change_count,
+    };
+    if let Some(saved) =
+        c8b.and_then(|c8b| c8b.permanent_copies.iter().find(|saved| saved.host == link))
+    {
+        return Some(saved.card_def);
+    }
+    let copied_now = live.zone == crate::state::Zone::Battlefield
+        && (crate::eternal_cube_c8b_v1::has_saheeli_copy(state, host.object)
+            || crate::standard_cards_v1::active_aegis_copy(state, host.object)
+            || crate::eternal_legacy_e7a_v1::active_copy(state, host.object)
+            || crate::eternal_cube_c8c_v1::active_copy(state, host.object));
+    (!copied_now).then_some(live.card_def)
 }
 
 /// The checks of an `EntryCopyApplied` record at `at` that read the record
@@ -3993,7 +4051,21 @@ fn entry_application_direct_v1(
         live.zone == crate::state::Zone::Battlefield
             && live.zone_change_count == host.zone_change_count
     });
+    // A token's receipt, where the writer made one, is unique, written
+    // before this application, and owns the token's creation and generation
+    // with its identity and batch checks (`token_copy_receipt_admissible_v1`;
+    // ruling of 22:21Z, item 2). A token the writer gave no receipt needs none.
+    let receipt_contradicts = state
+        .objects
+        .try_get(host.object)
+        .is_some_and(|live| live.v4.is_token)
+        && match token_copy_receipt_of_v1(state, host.object, at) {
+            None => true,
+            Some(None) => false,
+            Some(Some(receipt_at)) => token_copy_receipt_admissible_v1(state, receipt_at).is_none(),
+        };
     if duplicate
+        || receipt_contradicts
         || host.object == donor.object
         || zone_and_zcc_at(state, host.object, at)
             != Some((crate::state::Zone::Battlefield, host.zone_change_count))
