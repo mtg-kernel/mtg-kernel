@@ -122,6 +122,7 @@ pub enum OpV1 {
     TabletMill,
     ThorExile,
     ThorDamage { mana_value: Option<u16> },
+    TabletRestrictedRed,
 }
 
 fn op(value: OpV1) -> EffectOp {
@@ -304,6 +305,22 @@ pub(crate) fn execute(value: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
             ));
         }
         OpV1::TabletMill => mill_and_grant(state, ctx),
+        OpV1::TabletRestrictedRed => {
+            let unit = RestrictedManaUnitV1 {
+                color: ManaColor::R,
+                restriction: crate::card_def::ManaSpendRestrictionDef::InstantOrSorcerySpellV1,
+                source: live_link(state, ctx.source),
+                source_card_def: state.objects.get(ctx.source).card_def,
+            };
+            event::propose_and_commit(
+                state,
+                ProposedEvent::RestrictedManaAdd {
+                    player: ctx.controller,
+                    units: vec![unit; 2],
+                    touched_by: Vec::new(),
+                },
+            );
+        }
         OpV1::ThorExile => {
             let Some(&Target::Object(card)) = ctx.targets.first() else {
                 return;
@@ -404,15 +421,17 @@ pub(crate) fn tablet_choice(state: &GameState, source: ObjectId, choices: &[Mana
     choices.contains(&ManaColor::R) && tablet(state, source)
 }
 
+// The explicit red choice remains available even when the bare tap cannot fit.
+pub(crate) fn tablet_single_fits(state: &GameState, player: PlayerId) -> bool {
+    state.players[player.index()].mana_pool[ManaColor::R.pool_index()] < u8::MAX
+}
+
 pub(crate) fn tablet_double_mana() -> EffectOp {
     EffectOp::Sequence(vec![
         EffectOp::TapObject {
             object: crate::effect::ObjectRef::ThisSource,
         },
-        EffectOp::AddMana {
-            player: crate::effect::PlayerRef::Controller,
-            colors: vec![ManaColor::R; 2],
-        },
+        op(OpV1::TabletRestrictedRed),
     ])
 }
 

@@ -3120,10 +3120,12 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                 if choices.is_empty() {
                     return Err(invalid());
                 }
-                // for_each_mana_action emits Tablet's unrestricted tap before
-                // the color choices, even when red is the only color.
+                // for_each_mana_action emits Tablet's unrestricted tap first
+                // when it fits. The restricted tap always has an explicit color.
                 #[cfg(feature = "popular-202612-fixtures")]
-                if crate::popular_w07_v1::tablet_choice(state, *object, choices.as_slice()) {
+                if crate::popular_w07_v1::tablet_choice(state, *object, choices.as_slice())
+                    && crate::popular_w07_v1::tablet_single_fits(state, *player)
+                {
                     mana_action_count = mana_action_count.checked_add(1).ok_or_else(invalid)?;
                 }
                 for &choice in choices.as_slice() {
@@ -3178,26 +3180,28 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                 #[cfg(feature = "popular-202612-fixtures")]
                 let single_choice =
                     if crate::popular_w07_v1::tablet_choice(state, *object, choices.as_slice()) {
-                        let candidate = &candidates[cursor];
-                        if !matches!(
-                            (&candidate.semantic, &candidate.policy_action),
-                            (
-                                ActionSemanticV1::ActivateManaAbility {
-                                    actor,
-                                    source,
-                                    mana_choice: None,
-                                    cost_target: None,
-                                },
-                                PolicyActionV5::Surface(SurfaceAction::Action(
-                                    Action::ActivateManaAbility(action),
-                                )),
-                            ) if actor_matches(*actor, *player)
-                                && flat_ref_matches_object_v1(source, *object)
-                                && action == object
-                        ) {
-                            return Err(invalid());
+                        if crate::popular_w07_v1::tablet_single_fits(state, *player) {
+                            let candidate = &candidates[cursor];
+                            if !matches!(
+                                (&candidate.semantic, &candidate.policy_action),
+                                (
+                                    ActionSemanticV1::ActivateManaAbility {
+                                        actor,
+                                        source,
+                                        mana_choice: None,
+                                        cost_target: None,
+                                    },
+                                    PolicyActionV5::Surface(SurfaceAction::Action(
+                                        Action::ActivateManaAbility(action),
+                                    )),
+                                ) if actor_matches(*actor, *player)
+                                    && flat_ref_matches_object_v1(source, *object)
+                                    && action == object
+                            ) {
+                                return Err(invalid());
+                            }
+                            cursor += 1;
                         }
-                        cursor += 1;
                         false
                     } else {
                         single_choice
@@ -17292,6 +17296,41 @@ mod tests {
                 crate::engine::Action::ActivateManaAbility(source)
             )) if *source == mountain
         ));
+    }
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn flat_v2_full_red_pool_keeps_only_the_explicit_tablet_action() {
+        let mut state = crate::policy_observation_v6::tests::ready_state();
+        // Leave a priority window open after using Tablet.
+        add_battlefield_object(&mut state, PlayerId::P0, "Plains");
+        let tablet = add_battlefield_object(&mut state, PlayerId::P0, "Tablet of Discovery");
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = u8::MAX;
+        let mut session = FastActorSessionV1::from_v2_fixture_state(state);
+        let binding = session
+            .native_full_trajectory_current_binding_v2(flat_current_decision(&session))
+            .unwrap();
+        let menu = session.diagnostic_current_action_semantics().unwrap();
+        let mut rows = menu
+            .iter()
+            .enumerate()
+            .filter_map(|(index, action)| match action {
+                ActionSemanticV1::ActivateManaAbility {
+                    source,
+                    mana_choice,
+                    ..
+                } if source.arena_id == tablet.0 => Some((index, *mana_choice)),
+                _ => None,
+            });
+        let (index, choice) = rows.next().unwrap();
+        assert_eq!(choice, Some(ManaColor::R));
+        assert!(rows.next().is_none());
+        session
+            .consume_current_flat_action_slice_v2(binding, index as u32)
+            .unwrap();
+        let seat = &session.game_state().players[0];
+        assert_eq!(seat.mana_pool[ManaColor::R.pool_index()], u8::MAX);
+        assert_eq!(seat.restricted_mana_pool.0.len(), 2);
     }
 
     /// Pauper meta wave 2 Task 3, brief Step 4: Barrels of Blasting Jelly's

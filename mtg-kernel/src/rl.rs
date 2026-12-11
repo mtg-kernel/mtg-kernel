@@ -16489,15 +16489,17 @@ pub(crate) fn for_each_mana_action(
     // Tablet's one-color outputs differ in both amount and restriction.
     #[cfg(feature = "popular-202612-fixtures")]
     let single_choice = if crate::popular_w07_v1::tablet_choice(state, source, &choices) {
-        emit(
-            ActionSemanticV1::ActivateManaAbility {
-                actor,
-                source: card_ref(state, source)?,
-                mana_choice: None,
-                cost_target: None,
-            },
-            Action::ActivateManaAbility(source),
-        )?;
+        if crate::popular_w07_v1::tablet_single_fits(state, player) {
+            emit(
+                ActionSemanticV1::ActivateManaAbility {
+                    actor,
+                    source: card_ref(state, source)?,
+                    mana_choice: None,
+                    cost_target: None,
+                },
+                Action::ActivateManaAbility(source),
+            )?;
+        }
         false
     } else {
         single_choice

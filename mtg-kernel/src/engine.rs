@@ -2262,13 +2262,14 @@ fn mana_action_offered_v1(state: &GameState, player: PlayerId, action: &Action) 
     }
     let mut choices = available_mana_ability_choices(player, source, state);
     #[cfg(feature = "popular-202612-fixtures")]
-    if crate::popular_w07_v1::tablet_choice(state, source, &choices)
-        && matches!(
-            action,
-            Action::ActivateManaAbility(_) | Action::ActivateManaAbilityChoice(_, ManaColor::R)
-        )
-    {
-        return true;
+    if crate::popular_w07_v1::tablet_choice(state, source, &choices) {
+        match action {
+            Action::ActivateManaAbility(_) => {
+                return crate::popular_w07_v1::tablet_single_fits(state, player);
+            }
+            Action::ActivateManaAbilityChoice(_, ManaColor::R) => return true,
+            _ => {}
+        }
     }
     let single_choice = choices.len() == 1;
     if let Some(candidates) = two_object_mana_cost_candidates(state, player, source) {
@@ -20879,12 +20880,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         return Ok(());
     }
     #[cfg(feature = "popular-202612-fixtures")]
-    let ability_index = if tablet_double {
-        crate::popular_w07_v1::restrict_red(state, player, source, 2);
-        1
-    } else {
-        ability_index
-    };
+    let ability_index = if tablet_double { 1 } else { ability_index };
     crate::standard_cards_v1::record_floating_mana(state, player, source, choice);
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_vintage_v1::restrict_produced_mana(state, player, source, choice);
@@ -37873,6 +37869,9 @@ pub(crate) fn step_without_linked_aura_v1(
             let choices = available_mana_ability_choices(p, id, state);
             #[cfg(feature = "popular-202612-fixtures")]
             if crate::popular_w07_v1::tablet_choice(state, id, &choices) {
+                if !crate::popular_w07_v1::tablet_single_fits(state, p) {
+                    return Err("mana ability result exceeds the pool capacity".into());
+                }
                 return activate_mana_ability_for(state, p, id, ManaColor::R, None);
             }
             let [choice] = choices.as_slice() else {
@@ -55528,6 +55527,52 @@ mod tests {
         assert_eq!(state.engine.priority_passes, [false, false]);
         assert_eq!(state.engine.mana_ability_activations, 1);
         assert_eq!(state.engine.last_mana_ability_activator, Some(PlayerId::P0));
+    }
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn tablet_double_red_stops_on_tap_or_mana_with_a_full_pool() {
+        use crate::step_bound_v1::receipt_tests_v1::around_receipt;
+
+        let mut state = ready_game_in_main1(1);
+        let tablet = put_on_battlefield(&mut state, PlayerId::P0, "Tablet of Discovery");
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = u8::MAX;
+        state.engine.priority_passes = [false, true];
+        for on_mana in [false, true] {
+            let (_, (stopped, result)) = around_receipt(
+                &state,
+                |s| {
+                    step_without_linked_aura_v1(
+                        s,
+                        Action::ActivateManaAbilityChoice(tablet, ManaColor::R),
+                    )
+                },
+                |event| match event {
+                    CommittedEvent::Tap { object } => !on_mana && *object == tablet,
+                    CommittedEvent::ManaAdded { player, colors } => {
+                        on_mana && *player == PlayerId::P0 && colors.as_slice() == [ManaColor::R; 2]
+                    }
+                    _ => false,
+                },
+            );
+            result.unwrap();
+            assert_eq!(
+                stopped.engine.halted,
+                Some((UnsupportedMechanic::StepBoundExceeded, tablet))
+            );
+            assert!(stopped.objects.get(tablet).tapped);
+            assert_eq!(stopped.players[0].mana_pool, state.players[0].mana_pool);
+            let units = &stopped.players[0].restricted_mana_pool.0;
+            assert_eq!(units.len(), if on_mana { 2 } else { 0 });
+            assert!(stopped
+                .objects
+                .get(tablet)
+                .v4
+                .ability_uses_this_turn
+                .is_empty());
+            assert_eq!(stopped.engine.mana_ability_activations, 0);
+            assert_eq!(stopped.engine.priority_passes, state.engine.priority_passes);
+        }
     }
 
     // ================== Rally at the Hornburg increment ==================
