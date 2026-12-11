@@ -1995,6 +1995,63 @@ mod redirected_storm {
         }
     }
 
+    /// Changing targets after a zero-copy trigger has finished must not
+    /// turn a creature later returned to hand into a live public reference.
+    #[test]
+    fn a_finished_trigger_does_not_retain_a_redirected_target_in_hand() {
+        use crate::eternal_cards_v1::e3::storm_cast_records_v1;
+        use crate::event::{propose_and_commit, ProposedEvent};
+        let id = |name: &str| card_id_by_name(name).unwrap();
+        let lists = [
+            vec![
+                id("Grapeshot"),
+                id("Llanowar Elves"),
+                id("Snap"),
+                id("Island"),
+            ],
+            vec![id("Misdirection"), id("Island"), id("Island")],
+        ];
+        let mut state = copy_game(&lists, &[P0, P1, P0, P0]);
+        let elves = hand_card(&state, P0, id("Llanowar Elves"));
+        propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(elves, Zone::Battlefield),
+        );
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 2;
+        state.players[0].mana_pool[ManaColor::U.pool_index()] = 3;
+        state.players[1].mana_pool[ManaColor::U.pool_index()] = 5;
+        let cast = |state: &mut GameState, player, name, target| {
+            let spell = hand_card(state, player, id(name));
+            issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
+            issue_and_step_for_test(state, Action::ChooseTarget(target)).unwrap();
+            spell
+        };
+        let shot = cast(&mut state, P0, "Grapeshot", Target::Player(P1));
+        pass_both(&mut state);
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        assert!(storm_cast_records_v1(&state).is_empty());
+        cast(&mut state, P1, "Misdirection", Target::Object(shot));
+        pass_both(&mut state);
+        let aim = Target::Object(elves);
+        issue_and_step_for_test(&mut state, Action::ChooseEffectTarget(aim)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { player: P0, .. }
+        ));
+        assert_eq!(state.stack[0].targets, [aim]);
+        cast(&mut state, P0, "Snap", aim);
+        super::pass_until_stack_empty(&mut state);
+        assert_eq!(state.objects.get(elves).zone, Zone::Hand);
+        assert_eq!(state.objects.get(shot).zone, Zone::Graveyard);
+        assert!(storm_cast_records_v1(&state).is_empty());
+        let template = super::import_template();
+        for (mode, export) in EXPORT_MODES {
+            let exported = export(&token_input(&state, P1, &lists))
+                .unwrap_or_else(|error| panic!("{mode}: {error:?}"));
+            super::import_and_resume(&template, &state, &exported, P1, mode);
+        }
+    }
+
     fn resolve_trigger(mut state: GameState) -> GameState {
         pass_both(&mut state);
         assert!(matches!(
@@ -2044,6 +2101,7 @@ mod redirected_storm {
             let top = state.stack.last().unwrap();
             assert_eq!(top.v4.stack_item_id, copy_id);
             assert_eq!(top.targets, [Target::Player(target)]);
+            assert!(crate::eternal_cards_v1::e3::storm_cast_records_v1(&state).is_empty());
             pass_both(&mut state);
             // The owner may have to order the three cards in the graveyard.
             for _ in 0..3 {

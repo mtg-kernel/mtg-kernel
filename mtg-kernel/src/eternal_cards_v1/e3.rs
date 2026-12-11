@@ -931,11 +931,18 @@ fn try_finish_selection(
             Ok(false)
         }
         E3ChoiceKindV1::RetargetCopyV1 { copy, rest } => {
-            let current = crate::engine::spell_copy_targets(state, *copy);
-            let target = selected
-                .first()
-                .copied()
-                .filter(|target| current.first() != Some(target));
+            // Keeping the inherited target preserves its incarnation. Choosing
+            // the same physical card after a flicker targets a new object.
+            let inherited = state
+                .stack
+                .iter()
+                .find(|row| row.v4.stack_item_id == *copy && row.is_copy)
+                .and_then(|row| row.v4.target_contracts.first());
+            let target = selected.first().copied().filter(|&target| {
+                !inherited.is_some_and(|&contract| {
+                    crate::engine::target_contract_matches_live(state, target, contract)
+                })
+            });
             finalize_storm_copy_targets(state, *copy, target)?;
             stage_copy_retargets(state, continuation, rest.clone(), choice.path.clone())
         }

@@ -7755,6 +7755,39 @@ fn unguarded_invalid_storm_cast_receipt_v1(state: &GameState) -> Option<(ObjectI
     None
 }
 
+/// A Storm record supplies targets only until the last trigger for the cast
+/// leaves. A later redirect must not keep a returned target in a hidden hand
+/// reachable through the public copy machinery.
+#[cfg(feature = "eternal-fixtures")]
+fn retire_storm_targets_v1(state: &mut GameState, item: &StackItem) {
+    let Some(EffectOp::CreateStormCopies { binding }) = &item.inline_effect else {
+        return;
+    };
+    if !crate::eternal_cards_v1::e3::targeted_storm(binding) {
+        return;
+    }
+    let cast = binding.producing_stack_item;
+    let needs_targets = |effect: &EffectOp| {
+        matches!(effect, EffectOp::CreateStormCopies { binding }
+            if binding.producing_stack_item == cast)
+    };
+    if state
+        .stack
+        .iter()
+        .any(|row| row.inline_effect.as_ref().is_some_and(needs_targets))
+        || queued_triggers_v1(state).any(|trigger| needs_targets(&trigger.effect))
+    {
+        return;
+    }
+    if let Some(e3) = state
+        .eternal_v1
+        .as_mut()
+        .and_then(|eternal| eternal.e3.as_deref_mut())
+    {
+        e3.storm_casts.retain(|record| record.item != cast);
+    }
+}
+
 /// The recorded targets of each targeted Storm cast whose trigger still
 /// waits or resolves (rounds 8 and 11, audit finding 7): `e3.storm_casts` names each cast once;
 /// a waiting trigger of a targeted printing has its cast's record; the
@@ -30673,6 +30706,7 @@ fn counter_stack_item_in_zone(
         {
             // Counters remove the row before applying its zone change.
             crate::eternal_cards_v1::e3::observe_storm_original(&mut state.eternal_v1, &item, true);
+            retire_storm_targets_v1(state, &item);
             crate::eternal_legacy_e7a_v1::note_countered_stack_item(state, &item);
             crate::step_bound_v1::crossed_v1(state)?;
         }
@@ -30879,6 +30913,8 @@ fn counter_stack_item_in_zone(
 /// Applies the last part of a completed spell resolution. Physical cards
 /// move normally; virtual spell copies cease without entering a card zone.
 fn finish_resolved_stack_item(state: &mut GameState, item: &StackItem) -> Result<(), String> {
+    #[cfg(feature = "eternal-fixtures")]
+    retire_storm_targets_v1(state, item);
     crate::librarian_activation_v1::finish(state, item);
     crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
     if item.inline_effect.is_some() || item.kind != StackItemKind::Spell {
@@ -32487,6 +32523,8 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             if stop_crossed_resolution_v1(state, &item) {
                 return ResolutionProgress::Suspended;
             }
+            #[cfg(feature = "eternal-fixtures")]
+            retire_storm_targets_v1(state, &item);
             crate::banishing_light_v1::finish(state, &item);
             crate::source_power_activation_v1::finish(state, &item);
             crate::librarian_activation_v1::finish(state, &item);
