@@ -15,10 +15,7 @@ use crate::eternal_legacy_e7a_v1 as e7a;
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::ObjectId;
 use crate::standard_cards_v1::StandardTargetV1;
-use crate::state::{
-    AbilitySourceContractV4, GameState, ObjectLinkV4, StackItemKind, StackTargetContractV4, Target,
-    Zone,
-};
+use crate::state::{GameState, StackItemKind, StackTargetContractV4, Target, Zone};
 use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1};
 
 fn stopped(state: &GameState) -> bool {
@@ -132,6 +129,18 @@ pub(super) fn drive(
     else {
         return Ok(false);
     };
+    // Match the original leave now, while this resolution is suspended.
+    // This also retires a stale host or an unfulfilled entry link. Hold
+    // the triggers for APNAP ordering after all remaining modes resolve.
+    let captures =
+        crate::trigger::capture_triggers_without_sba_owning(state, &pending.resolving_item);
+    crossed_v1(state).map_err(BoundCrossedV1::into_native_v1)?;
+    if stopped(state) {
+        return Ok(false);
+    }
+    if !captures.is_empty() || crate::eternal_vintage_e7b_v1::dredge::deferring_captures(state) {
+        crate::eternal_vintage_e7b_v1::dredge::defer_captures(state, captures);
+    }
     e3::offer(pending, choice);
     Ok(true)
 }
@@ -148,78 +157,11 @@ fn modes(pending: &EffectContinuation) -> Option<[u8; 3]> {
     CONFLUENCE_MODES.get(usize::from(item.mode_chosen)).copied()
 }
 
-/// Resolve the cursor from the spell's original target contract. Repeating
-/// a target cannot repeat its flicker once its incarnation has changed.
-fn departure(
-    state: &GameState,
-    pending: &EffectContinuation,
-    aura: ObjectLinkV4,
-) -> Option<(usize, AbilitySourceContractV4)> {
-    let modes = modes(pending)?;
-    let live = state.objects.try_get(aura.object)?;
-    let moves = match live.zone {
-        Zone::Exile => 1,
-        Zone::Battlefield => 2,
-        _ => return None,
-    };
-    if live.v4.is_token
-        || definition_name(state, aura.object)? != "Animate Dead"
-        || aura.zone_change_count.checked_add(moves)? != live.zone_change_count
-    {
-        return None;
-    }
-    let slot = pending
-        .ctx
-        .target_contracts
-        .iter()
-        .enumerate()
-        .position(|(i, contract)| {
-            modes.get(i) == Some(&1)
-                && pending.ctx.targets.get(i) == Some(&Target::Object(aura.object))
-                && matches!(contract, StackTargetContractV4::Object {
-                object, zone: Zone::Battlefield, zone_change_count, ..
-            } if *object == aura.object && *zone_change_count == aura.zone_change_count)
-        })?;
-    let controller = state
-        .engine
-        .event_log
-        .iter()
-        .rev()
-        .find_map(|event| match event {
-            CommittedEvent::ZoneChange {
-                object,
-                from: Zone::Battlefield,
-                to: Zone::Exile,
-                controller_before,
-            } if *object == aura.object => Some(*controller_before),
-            _ => None,
-        })?;
-    Some((
-        slot,
-        AbilitySourceContractV4 {
-            source: aura.object,
-            owner: live.owner,
-            card_def: live.card_def,
-            controller,
-            zone: Zone::Battlefield,
-            zone_change_count: aura.zone_change_count,
-            attached_to: None,
-        },
-    ))
-}
-
-/// Until resolution finishes the departure is still in the event batch,
-/// before APNAP places the leave trigger. Preserve its public source even
-/// when a later flicker of the same Confluence is awaiting a choice.
-pub(crate) fn leaving_source(
-    state: &GameState,
-    aura: ObjectLinkV4,
-) -> Option<AbilitySourceContractV4> {
-    let pending = state.engine.pending_effect.as_ref()?;
-    departure(state, pending, aura).map(|(_, contract)| contract)
-}
-
+/// Reconstruct the interrupted mode from the committed move and the
+/// original target. The pending event batch can already have been drained
+/// when a preceding permanent's as-enters choice is answered.
 fn expected(state: &GameState, pending: &EffectContinuation) -> Option<(usize, E3ChoiceV1)> {
+    let modes = modes(pending)?;
     let CommittedEvent::ZoneChange {
         object,
         from: Zone::Battlefield,
@@ -227,7 +169,7 @@ fn expected(state: &GameState, pending: &EffectContinuation) -> Option<(usize, E
         ..
     } = state
         .engine
-        .event_log
+        .event_history
         .iter()
         .rev()
         .find(|event| matches!(event, CommittedEvent::ZoneChange { .. }))?
@@ -235,17 +177,25 @@ fn expected(state: &GameState, pending: &EffectContinuation) -> Option<(usize, E
         return None;
     };
     let live = state.objects.try_get(*object)?;
-    if live.zone != Zone::Exile {
+    if live.zone != Zone::Exile
+        || live.v4.is_token
+        || definition_name(state, *object)? != "Animate Dead"
+    {
         return None;
     }
-    let (slot, _) = departure(
-        state,
-        pending,
-        ObjectLinkV4 {
-            object: *object,
-            zone_change_count: live.zone_change_count.checked_sub(1)?,
-        },
-    )?;
+    let departed = live.zone_change_count.checked_sub(1)?;
+    let slot = pending
+        .ctx
+        .target_contracts
+        .iter()
+        .enumerate()
+        .position(|(i, contract)| {
+            modes.get(i) == Some(&1)
+                && pending.ctx.targets.get(i) == Some(&Target::Object(*object))
+                && matches!(contract, StackTargetContractV4::Object {
+                    object: target, zone: Zone::Battlefield, zone_change_count, ..
+                } if target == object && *zone_change_count == departed)
+        })?;
     Some((slot, attachment(state, *object)?))
 }
 

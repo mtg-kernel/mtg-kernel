@@ -361,9 +361,6 @@ fn animate_dead_link(
         Some(live) => live,
         None => {
             let frozen = crate::eternal_legacy_e7a_v1::animate_dead_leaves_source(state, source)
-                .or_else(|| {
-                    crate::eternal_legacy_e5b_v1::confluence_v1::leaving_source(state, source)
-                })
                 .ok_or_else(|| {
                     RlContractError("departed Eternal link needs public historical source".into())
                 })?;
