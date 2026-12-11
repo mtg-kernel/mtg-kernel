@@ -4101,6 +4101,315 @@ fn flat_v9_springheart_round7_writer_controls_and_receipt_structure() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Plays on to `actor`'s next main phase and makes a Springheart landfall
+/// there, as `next_turn_landfall_v1`, answering the entering Phantasmal
+/// Image token's as-enters copy choice with `model`.
+fn next_turn_landfall_image_choosing_v1(state: &mut GameState, actor: PlayerId, model: ObjectId) {
+    let turn = state.turn;
+    run_until_v1(
+        state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    let forest = put(state, actor, "Forest", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+    act_v1(state, Action::PlayLand(forest));
+    let chose = std::cell::Cell::new(false);
+    run_until_v1(state, idle_v1, |state, decision| match decision {
+        Decision::ChooseEffectOption { source, .. } if state.objects.get(*source).v4.is_token => {
+            let (image, candidates) = crate::eternal_cube_c8b_v1::entry_copy_choice_v1(state)?;
+            let index = candidates
+                .iter()
+                .position(|&candidate| candidate == model)?;
+            chose.set(image);
+            Some(Action::ChooseEffectOption(
+                u16::try_from(index + 1).unwrap(),
+            ))
+        }
+        Decision::ChooseLegendPermanent { candidates, .. } => {
+            Some(Action::ChooseLegendPermanent(candidates[0]))
+        }
+        _ => None,
+    });
+    assert!(chose.get(), "the entering Image token chose {model:?}");
+}
+
+/// The rulings of 21:19Z and 22:12Z on round 7, outside the 31 verdicts of
+/// `flat_v9_springheart_round7_writer_controls_and_receipt_structure`:
+/// - Item 1: in the same-turn Servo game Esika's Chariot copies, the
+///   Saheeli application's recorded face set to 2, its values prototyped,
+///   its source's zone the hand, or its source's owner the opponent, each
+///   alone, is refused (a contradictory application buys no credit).
+/// - Item 2: the fallback Insect, Nantuko bestowed on it and the next
+///   turn's paid copy of it; Lightning Bolt kills the fallback Insect and
+///   Aether Spellbomb returns Nantuko; Superior Spider-Man enters as a copy
+///   of Phantasmal Image from the graveyard (a 4/4 named Superior
+///   Spider-Man); Nantuko is cast bestowed on it. A turn later the paid
+///   landfall copy of it enters as a Phantasmal Image token and copies the
+///   earlier paid Insect (creation, receipt, then its entry application, in
+///   writer order); `actor` gains life and Ocelot Pride, with the city's
+///   blessing, copies that token at the end step: a receipt-free Green
+///   Insect, no other Insect having entered that turn. The Metamorph copying
+///   the earlier paid Insect holds; with the token's entry application
+///   naming the exiled Image card as its donor it is refused.
+/// - Item 3: on a clone right after Superior Spider-Man copies the
+///   graveyard Image, a reanimated Metamorph copies the 4/4 directly: holds;
+///   with Spider-Man's entry application naming the paid Insect on the
+///   battlefield as its donor (an origin Spider-Man cannot have) it is
+///   refused.
+///
+/// Every check runs and prints its verdict (nine); the test fails at the
+/// end on any wrong one.
+#[test]
+fn flat_v9_springheart_round7_copy_definition_evidence() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let image_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE).unwrap();
+    let row_where = |game: &GameState, test: &dyn Fn(&serde_json::Value) -> bool| {
+        (0..game.engine.event_history.len())
+            .find(|&at| {
+                test(&serde_json::to_value(game.engine.event_history.get(at).unwrap()).unwrap())
+            })
+            .expect("the evidence row")
+    };
+
+    // Item 1: the Saheeli application's directly checkable fields.
+    let (servo_game, paid, _, _) = springheart_servo_chariot_v1(actor, false);
+    let applied = row_where(&servo_game, &|row| {
+        row["CopyEntryProvenanceV1"]["journal"]["SaheeliApplied"].is_object()
+    });
+    let applied_part = |game: &GameState, (part, field): (&str, &str), value: serde_json::Value| {
+        with_history_row_v1(game, applied, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["SaheeliApplied"][part][field] = value;
+        })
+    };
+    let face_two: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| applied_part(game, ("values", "face_index"), serde_json::json!(2));
+    let prototyped: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| applied_part(game, ("values", "prototyped"), serde_json::json!(true));
+    let source_in_hand: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| applied_part(game, ("source", "zone"), serde_json::json!("Hand"));
+    let source_owner: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| applied_part(game, ("source", "owner"), serde_json::json!(1));
+    finished_verdicts_v1(
+        &mut wrong,
+        "Esika's Chariot copied a Servo that Saheeli made a Green Insect",
+        &reanimated_v1(&servo_game, actor, paid),
+        &[
+            ("the Saheeli application's values on face 2", face_two),
+            ("the Saheeli application's values prototyped", prototyped),
+            (
+                "the Saheeli application's source in the hand",
+                source_in_hand,
+            ),
+            (
+                "the Saheeli application's source owned by the opponent",
+                source_owner,
+            ),
+        ],
+    );
+
+    // Item 2: Superior Spider-Man as Phantasmal Image, bestowed and copied.
+    let (mut state, insects, insect_def) = springheart_on_its_insect_v1(actor, false);
+    let nantuko = state.players[actor.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&object| state.objects.get(object).name == "Springheart Nantuko")
+        .expect("Nantuko bestowed on the fallback Insect");
+    put(&mut state, actor, "Ocelot Pride", Zone::Battlefield);
+    for _ in 0..6 {
+        put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+    }
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, earlier, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let earlier = *earlier;
+    let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::R, 1)]);
+    cast_v1(&mut state, bolt, &[Target::Object(insects[0])]);
+    settle_choosing_v1(&mut state, None);
+    let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+    activate_v1(&mut state, bomb, 0, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    assert_eq!(
+        state.objects.get(nantuko).zone,
+        Zone::Hand,
+        "Nantuko returned"
+    );
+    let image_card = put(&mut state, actor, "Phantasmal Image", Zone::Graveyard);
+    let spider = put(&mut state, actor, "Superior Spider-Man", Zone::Hand);
+    add_mana_v1(
+        &mut state,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)],
+    );
+    cast_v1(&mut state, spider, &[]);
+    let copied = std::cell::Cell::new(false);
+    run_until_v1(&mut state, idle_v1, |state, decision| match decision {
+        Decision::ChooseEffectOption { source, .. } if *source == spider => {
+            let (_, candidates) = crate::eternal_cube_c8b_v1::entry_copy_choice_v1(state)?;
+            let index = candidates
+                .iter()
+                .position(|&candidate| candidate == image_card)?;
+            copied.set(true);
+            Some(Action::ChooseEffectOption(
+                u16::try_from(index + 1).unwrap(),
+            ))
+        }
+        _ => None,
+    });
+    assert!(
+        copied.get()
+            && state.objects.get(spider).card_def == image_def
+            && engine::effective_name(&state, spider) == "Superior Spider-Man",
+        "Superior Spider-Man entered as a 4/4 copy of the graveyard Image"
+    );
+
+    // Item 3, on a clone: the Metamorph copies the 4/4 directly.
+    let branch = reanimated_v1(&state, actor, spider);
+    let spider_applied = |game: &GameState| {
+        row_where(game, &|row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["host"]["object"].as_u64()
+                == Some(u64::from(spider.0))
+        })
+    };
+    let spider_origin: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, spider_applied(game), |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["donor"] =
+                serde_json::json!({"object": earlier.0, "zone_change_count": 0});
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "the Metamorph copied Superior Spider-Man entered as the graveyard Image",
+        &branch,
+        &[(
+            "Spider-Man's entry application naming the paid Insect on the battlefield as its donor",
+            spider_origin,
+        )],
+    );
+
+    // Item 2, continued: bestow, the Image token's entry choice, Pride.
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(spider));
+    assert_eq!(
+        state
+            .objects
+            .get(nantuko)
+            .v4
+            .attached_to
+            .map(|link| link.object),
+        Some(spider),
+        "Nantuko bestowed on Superior Spider-Man"
+    );
+    next_turn_landfall_image_choosing_v1(&mut state, actor, earlier);
+    let receipts = token_receipts_v1(&state);
+    let [_, (receipt_at, token, create_at)] = receipts.as_slice() else {
+        panic!("two paid copies: {receipts:?}");
+    };
+    let (receipt_at, token, create_at) = (*receipt_at, *token, *create_at);
+    let entry_at = row_where(&state, &|row| {
+        row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["host"]["object"].as_u64()
+            == Some(u64::from(token.0))
+    });
+    let entry = serde_json::to_value(state.engine.event_history.get(entry_at).unwrap()).unwrap()
+        ["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]
+        .clone();
+    assert!(
+        create_at < receipt_at
+            && receipt_at < entry_at
+            && token_receipt_json_v1(&state, token)["values"]["card_def"].as_u64()
+                == Some(u64::from(image_def))
+            && entry["donor"]["object"].as_u64() == Some(u64::from(earlier.0))
+            && state.objects.get(token).card_def == insect_def,
+        "the Image token's creation, receipt (as the Image), then its entry application (copying \
+         the earlier paid Insect), and a Green Insect now"
+    );
+    let upkeep = (0..create_at)
+        .rev()
+        .find(|&at| {
+            matches!(
+                state.engine.event_history.get(at),
+                Some(CommittedEvent::UpkeepBegan { .. })
+            )
+        })
+        .expect("the turn's upkeep");
+    crate::event::propose_and_commit(&mut state, crate::event::ProposedEvent::life_gain(actor, 1));
+    let turn = state.turn;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    let cat_def = crate::card_def::card_id_by_name("Cat Token").unwrap();
+    let made: Vec<(usize, u16)> = (upkeep..state.engine.event_history.len())
+        .filter_map(|at| match state.engine.event_history.get(at) {
+            Some(CommittedEvent::CreateToken {
+                token_def,
+                controller,
+                ..
+            }) if *controller == actor => Some((at, *token_def)),
+            _ => None,
+        })
+        .collect();
+    let cat_at = made
+        .iter()
+        .find(|&&(_, def)| def == cat_def)
+        .map(|&(at, _)| at);
+    let insect_rows: Vec<usize> = made
+        .iter()
+        .filter(|&&(_, def)| def == insect_def)
+        .map(|&(at, _)| at)
+        .collect();
+    assert!(
+        cat_at.is_some_and(|cat| insect_rows.len() == 1 && insect_rows[0] > cat),
+        "Ocelot Pride's Cat, then its one Green Insect copy of the Image token: {made:?}"
+    );
+    let image_donor: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let exiled = live_link_v1(game, image_card);
+        with_history_row_v1(game, entry_at, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["donor"] =
+                serde_json::to_value(exiled).unwrap();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Ocelot Pride copied the Image token that entered copying the earlier paid Insect",
+        &reanimated_v1(&state, actor, earlier),
+        &[(
+            "the Image token's entry application naming the exiled Image card as its donor",
+            image_donor,
+        )],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// The `stack_item` of every copy-entry provenance record of `kind`, in
 /// history order.
 fn provenance_identities_v1(state: &GameState, kind: &str) -> Vec<u64> {
