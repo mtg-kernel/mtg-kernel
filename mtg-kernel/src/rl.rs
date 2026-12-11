@@ -13585,7 +13585,14 @@ fn exile_play_permissions_public_v2(
     acting_player: PlayerId,
 ) -> Result<Vec<ExilePlayPermissionPublicV2>> {
     let mut out = Vec::new();
+    // The Cube policy counts grants that survive to the next priority
+    // window. Pauper projects the entire board separately for scoring.
+    let after_cleanup = cfg!(feature = "standard-magezero-fixtures")
+        && crate::engine::ordinary_cleanup_v1::newly_staged_discard(state);
     for perm in &state.engine.exile_play_permissions {
+        if after_cleanup && !perm.survives_cleanup(state.active_player) {
+            continue;
+        }
         // Validate this grant's incarnation. Looking up any active grant for
         // the same holder/object can incorrectly revive an older grant when
         // the card leaves exile and later returns with a fresh permission.

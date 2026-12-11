@@ -1110,14 +1110,15 @@ impl FastActorSessionV1 {
         })
     }
 
-    /// The observation the FlatV3 scorer encodes: the raw observation below
-    /// with an unread per-turn attack count omitted
-    /// (`flat_action_v4::attack_count_v1`, #454).
+    /// Preserve the scorer's cleanup board (#1118) and omit the unread
+    /// per-turn attack count (`flat_action_v4::attack_count_v1`, #454).
     pub(crate) fn flat_policy_observation_v3(
         &self,
         expected: FastActorDecisionV1,
     ) -> Result<ObservationV6, FlatActionDecisionSliceErrorV1> {
-        let mut observation = self.flat_policy_observation_raw_v3(expected)?;
+        self.validated_v3_cache(expected)?;
+        let mut observation =
+            self.observe_validated_flat_decision(self.current.as_ref().unwrap(), true)?;
         if self.is_cube_v1() && observation.projection.public_shroud.is_some() {
             return Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic);
         }
@@ -1132,7 +1133,16 @@ impl FastActorSessionV1 {
         expected: FastActorDecisionV1,
     ) -> Result<ObservationV6, FlatActionDecisionSliceErrorV1> {
         self.validated_v3_cache(expected)?;
-        let current = self.current.as_ref().unwrap();
+        self.observe_validated_flat_decision(self.current.as_ref().unwrap(), false)
+    }
+
+    /// V3 and V4 validate different action bindings against the native
+    /// world. Only after that check may their scorers project the board.
+    pub(super) fn observe_validated_flat_decision(
+        &self,
+        current: &FastActorCurrentDecisionV1,
+        scoring: bool,
+    ) -> Result<ObservationV6, FlatActionDecisionSliceErrorV1> {
         let observation = if self.is_cube_v1() {
             crate::rl::observe_policy_v6_unhashed_for_cube_flat_policy(
                 &self.state,
@@ -1144,8 +1154,13 @@ impl FastActorSessionV1 {
                 current.substep_count,
             )
         } else {
+            let board = if scoring {
+                crate::engine::ordinary_cleanup_v1::pauper_scoring_view(&self.state)
+            } else {
+                None
+            };
             crate::rl::observe_policy_v6_unhashed_for_flat_policy(
-                &self.state,
+                board.as_deref().unwrap_or(&self.state),
                 &self.surface,
                 current.actor,
                 self.policy_step_count,
@@ -1600,6 +1615,73 @@ mod tests {
             FastActorResponseV1::Decision(decision) => decision,
             _ => panic!("fixture must have an active decision"),
         }
+    }
+
+    #[cfg(not(feature = "limited-fdn-fixtures"))]
+    #[test]
+    fn pauper_discard_keeps_live_damage_and_pump_but_scores_the_expired_board() {
+        use crate::engine::{self, Action, EffectDuration, Layers, UntilEndOfTurnEffect};
+        use crate::policy_observation_v6::tests::{advance_to_end_for, put, ready_state};
+        use crate::state::Step;
+        let mut state = ready_state();
+        let actor = PlayerId::P0;
+        let creature = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        for _ in 0..4 {
+            put(&mut state, actor, "Island", Zone::Hand);
+            put(&mut state, actor, "Snap", Zone::Hand);
+        }
+        state.players[0].lands_played_this_turn = 1;
+        state.objects.get_mut(creature).damage = 2;
+        let timestamp = engine::next_timestamp(&mut state);
+        state
+            .engine
+            .until_end_of_turn
+            .push(UntilEndOfTurnEffect::ResolvedSetEffect {
+                object_ids: vec![creature],
+                layer: Layers::POWER_TOUGHNESS,
+                timestamp,
+                duration: EffectDuration::EndOfTurn,
+                power: 3,
+                toughness: 3,
+                grant_haste: false,
+            });
+        advance_to_end_for(&mut state, actor);
+        for _ in 0..2 {
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        }
+        let session = FastActorSessionV1::from_v3_fixture_state(state);
+        let decision = expected(&session);
+        assert_eq!(session.state.step, Step::Cleanup);
+        let before = session.state.clone();
+        let raw = session.flat_policy_observation_raw_v3(decision).unwrap();
+        assert_eq!(
+            raw,
+            session.flat_policy_observation_raw_v4(decision).unwrap()
+        );
+        let surface = &raw.projection.surface;
+        assert_eq!(surface.hand_counts[0], 8);
+        assert_eq!(surface.player_status[0].lands_played_this_turn, 1);
+        assert_eq!(surface.battlefield[0][0].damage, 2);
+        assert_eq!(
+            surface.battlefield[0][0].characteristics.effective_power,
+            Some(7)
+        );
+        assert!(!surface.continuous_effects.is_empty());
+        let scored = session.flat_policy_observation_v3(decision).unwrap();
+        assert_eq!(
+            scored,
+            session.flat_policy_observation_v4(decision).unwrap()
+        );
+        let surface = &scored.projection.surface;
+        assert_eq!(surface.hand_counts[0], 8);
+        assert_eq!(surface.player_status[0].lands_played_this_turn, 0);
+        assert_eq!(surface.battlefield[0][0].damage, 0);
+        assert_eq!(
+            surface.battlefield[0][0].characteristics.effective_power,
+            Some(4)
+        );
+        assert!(surface.continuous_effects.is_empty());
+        assert_eq!(session.state, before);
     }
 
     fn encoded(

@@ -770,6 +770,20 @@ pub struct PlayPermission {
     pub expiry: PlayPermissionExpiry,
 }
 
+impl PlayPermission {
+    pub(crate) fn survives_cleanup(&self, active: PlayerId) -> bool {
+        match self.expiry {
+            PlayPermissionExpiry::EndOfTurn => false,
+            PlayPermissionExpiry::UntilHoldersNextTurn {
+                holder_turn_started,
+            } => !(self.holder == active && holder_turn_started),
+            PlayPermissionExpiry::LaterTurn { .. }
+            | PlayPermissionExpiry::UntilHoldersNextEndStep
+            | PlayPermissionExpiry::AsLongAsExiled => true,
+        }
+    }
+}
+
 /// Transparent optional flag; an absent grant retains historical state hashes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -23523,7 +23537,13 @@ fn apply_validated_discard(
             let _ = resume_owned_pending_effect(state);
         }
         DiscardResume::TimeStopCleanupV1 => unreachable!("owned native end-turn discard"),
-        DiscardResume::None => collect_and_queue_triggers(state),
+        DiscardResume::None => {
+            collect_and_queue_triggers(state);
+            if ordinary_cleanup_v1::after_unstaged_discard(state).is_err() {
+                state.engine.halted =
+                    Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
+            }
+        }
         DiscardResume::FinishResumedSpellDiscard { source } => {
             step_bound_v1::with_processing_object_v1(state, source, collect_and_queue_triggers);
             stop_crossed_at_v1(state, source);
@@ -32828,20 +32848,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
 fn advance_step_native_v1(state: &mut GameState) {
     let result = if ordinary_cleanup_v1::at_priority(state) {
         ordinary_cleanup_v1::repeat(state)
-    } else if state.step == Step::End
-        && (cfg!(all(
-            feature = "limited-fdn-fixtures",
-            not(feature = "standard-magezero-fixtures")
-        )) || state.engine.active_replacements.iter().any(|replacement| {
-            matches!(
-                replacement.kind,
-                event::ReplacementEffectKind::ExileIfDiesUntilEndOfTurnV1 { .. }
-            )
-        }))
-    {
-        // The optional FDN successor and actual Fiery death replacements need
-        // the owned discard-before-expiration boundary. Other default/Standard
-        // games retain their historical transition and physical-state features.
+    } else if state.step == Step::End && ordinary_cleanup_v1::needs_stages(state) {
         ordinary_cleanup_v1::begin(state)
     } else {
         advance_step(state);
@@ -33480,15 +33487,10 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             collect_and_queue_triggers(state);
         }
         Step::Cleanup => {
-            // 514.1 discard happens before 514.2 cleanup effects expire. The
-            // source engine's shared cleanup path currently performs its
-            // expiration work before the final discard check, so snapshot
-            // this static exception at entry without changing no-Niv games.
-            let niv_mizzet_no_max_hand_size =
-                crate::event::niv_mizzet_visionary_removes_hand_limit_v1(
-                    state,
-                    state.active_player,
-                );
+            // Native decisions with effects to expire go through
+            // ordinary_cleanup_v1. The short path and direct step-entry
+            // callers also check the hand limit before expiration.
+            let count = ordinary_cleanup_v1::discard_count(state);
             // A crossing in the expiration ends this step entry: no discard
             // obligation or turn change follows it.
             if expire_cleanup_effects_v1(state).is_err()
@@ -33496,18 +33498,10 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             {
                 return;
             }
-            let p = state.active_player;
-            let hand_size = state.players[p.index()].hand.len();
-            #[cfg(feature = "eternal-fixtures")]
-            let hand_size = if crate::eternal_cards_v1::no_maximum_hand_size(state, p) {
-                0
-            } else {
-                hand_size
-            };
-            if !niv_mizzet_no_max_hand_size && hand_size > 7 {
+            if count > 0 {
                 state.engine.pending_discard = Some(PendingDiscard {
-                    player: p,
-                    count: (hand_size - 7) as u32,
+                    player: state.active_player,
+                    count: count as u32,
                     resume: DiscardResume::None,
                 });
                 record_unbound_discard_owner_v1(state, None);
@@ -33517,9 +33511,44 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
     }
 }
 
+// Also used on a private copy for historical Pauper scorer inputs. Keep
+// these field updates separate from trigger, receipt and step processing.
+fn clear_cleanup_characteristics_v1(state: &mut GameState) {
+    for player in &mut state.players {
+        player.poison_prevention_v1.0 = false;
+    }
+    // CR 514.2: damage is removed and effects with this duration end.
+    // The caller owns the separately ordered discard obligation.
+    for (_, obj) in state.objects.iter_mut() {
+        obj.damage = 0;
+        obj.v4.deathtouch_damage = false;
+        obj.v4.temporary_base_pt_v1 = None;
+        obj.v4.skrelv_grants_v1 = None;
+        obj.v4.melira_protection_v1 = None;
+        // Only effects with an explicit duration expire at cleanup.
+        if card_def::CARD_DEFS[obj.card_def as usize]
+            .animation
+            .is_some_and(|animation| animation.until_end_of_turn)
+        {
+            obj.v4.animation_timestamp = None;
+        }
+    }
+}
+
+fn clear_cleanup_prevention_and_land_count_v1(state: &mut GameState) {
+    state.engine.active_replacements.retain(|replacement| {
+        !matches!(
+            replacement.kind,
+            event::ReplacementEffectKind::PreventDamageFromColorUntilEndOfTurn { .. }
+                | event::ReplacementEffectKind::PreventCombatDamageToObjectUntilEndOfTurn { .. }
+                | event::ReplacementEffectKind::ExileIfDiesUntilEndOfTurnV1 { .. }
+        )
+    });
+    state.players[state.active_player.index()].lands_played_this_turn = 0;
+}
+
 /// CR 514.2 expiration, separated from the 514.1 discard obligation.
-/// The historical step-entry caller retains its original ordering; ending
-/// the turn can stage the discard first without copying the expiration work.
+/// Ordinary and end-turn cleanup both use this after any hand-size discard.
 /// CR 514.2. Each stage that may charge is followed by a crossing check: a
 /// crossing ends the expiration at once (no later stage, scan or removal),
 /// and the caller, which checks the same latch, stops too.
@@ -33545,25 +33574,7 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }
-    for player in &mut state.players {
-        player.poison_prevention_v1.0 = false;
-    }
-    // CR 514.2: damage is removed and effects with this duration end.
-    // The caller owns the separately ordered discard obligation.
-    for (_, obj) in state.objects.iter_mut() {
-        obj.damage = 0;
-        obj.v4.deathtouch_damage = false;
-        obj.v4.temporary_base_pt_v1 = None;
-        obj.v4.skrelv_grants_v1 = None;
-        obj.v4.melira_protection_v1 = None;
-        // Only effects with an explicit duration expire at cleanup.
-        if card_def::CARD_DEFS[obj.card_def as usize]
-            .animation
-            .is_some_and(|animation| animation.until_end_of_turn)
-        {
-            obj.v4.animation_timestamp = None;
-        }
-    }
+    clear_cleanup_characteristics_v1(state);
     crate::text_color_change_v1::cleanup_animations(state);
     crate::standard_creatures_v1::cleanup(state);
     if crate::step_bound_v1::work_exceeded_v1(state) {
@@ -33634,16 +33645,8 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }
-    state.engine.active_replacements.retain(|replacement| {
-        !matches!(
-            replacement.kind,
-            event::ReplacementEffectKind::PreventDamageFromColorUntilEndOfTurn { .. }
-                | event::ReplacementEffectKind::PreventCombatDamageToObjectUntilEndOfTurn { .. }
-                | event::ReplacementEffectKind::ExileIfDiesUntilEndOfTurnV1 { .. }
-        )
-    });
+    clear_cleanup_prevention_and_land_count_v1(state);
     let p = state.active_player;
-    state.players[p.index()].lands_played_this_turn = 0;
     if effect::chandra_flameshaper_v1::cleanup(state).is_err() {
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
         return Err(());
@@ -33663,15 +33666,7 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     state
         .engine
         .exile_play_permissions
-        .retain(|perm| match perm.expiry {
-            PlayPermissionExpiry::EndOfTurn => false,
-            PlayPermissionExpiry::UntilHoldersNextTurn {
-                holder_turn_started,
-            } => !(perm.holder == p && holder_turn_started),
-            PlayPermissionExpiry::LaterTurn { .. }
-            | PlayPermissionExpiry::UntilHoldersNextEndStep
-            | PlayPermissionExpiry::AsLongAsExiled => true,
-        });
+        .retain(|perm| perm.survives_cleanup(p));
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }

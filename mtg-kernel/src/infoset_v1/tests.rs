@@ -527,6 +527,159 @@ fn copy_game_starting(
     state
 }
 
+/// A cleanup discard binds the complete current hand. Its projected copy
+/// must name the exported hand, including anonymous opponent slots.
+#[test]
+fn cleanup_discard_rebinds_the_exported_hand_for_both_viewers() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{
+        advance_until_decision, issue_and_step_for_test, ordinary_cleanup_v1, Action, Decision,
+    };
+    use crate::event::{install_color_damage_prevention, propose_and_commit, ProposedEvent};
+    use crate::mana::ManaColor;
+    use crate::state::{GameState, Zone};
+
+    fn play_discard(state: &mut GameState, actor: PlayerId, at: &str) {
+        let decision = advance_until_decision(state);
+        let Decision::Discard {
+            player,
+            count: 1,
+            choices,
+        } = decision
+        else {
+            panic!("{at}: expected cleanup discard, got {decision:?}")
+        };
+        assert_eq!(player, actor, "{at}");
+        assert_eq!(choices, state.players[actor.index()].hand, "{at}");
+        assert_eq!(choices.len(), 8, "{at}");
+        assert_eq!(state.engine.active_replacements.len(), 1, "{at}");
+        issue_and_step_for_test(state, Action::Discard(vec![choices[0]])).unwrap();
+        assert_eq!(state.players[actor.index()].hand.len(), 7, "{at}");
+        assert!(
+            matches!(
+                advance_until_decision(state),
+                Decision::CastSpellOrPass { .. }
+            ),
+            "{at}"
+        );
+        assert!(state.engine.active_replacements.is_empty(), "{at}");
+    }
+
+    let island = card_id_by_name("Island").unwrap();
+    let snap = card_id_by_name("Snap").unwrap();
+    let strands = card_id_by_name("Prismatic Strands").unwrap();
+    let lists = [(); 2].map(|()| {
+        vec![
+            island, snap, island, snap, island, snap, island, snap, strands, island,
+        ]
+    });
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for cast_from_hand in [false, true] {
+            let draws = if cast_from_hand { 9 } else { 8 };
+            let mut state = copy_game_starting(&lists, &[actor; 9][..draws], actor);
+            let source = if cast_from_hand {
+                let id = hand_card(&state, actor, strands);
+                state.players[actor.index()].mana_pool[ManaColor::W.pool_index()] = 3;
+                issue_and_step_for_test(&mut state, Action::CastSpell(id)).unwrap();
+                id
+            } else {
+                // Isolate the hidden-hand binding from the shield's epochless
+                // source. Put Strands straight into public view without a hand
+                // transition and install the same red prevention effect.
+                let id = state.players[actor.index()].library[0];
+                assert_eq!(state.objects.get(id).card_def, strands);
+                propose_and_commit(&mut state, ProposedEvent::zone_change(id, Zone::Graveyard));
+                install_color_damage_prevention(&mut state, id, ManaColor::R).unwrap();
+                id
+            };
+            for _ in 0..32 {
+                let answer = match advance_until_decision(&mut state) {
+                    Decision::ChooseEffectOption {
+                        source: id,
+                        option_count: 5,
+                        ..
+                    } if id == source => Action::ChooseEffectOption(3),
+                    Decision::Discard {
+                        player, count: 1, ..
+                    } if player == actor => break,
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+                    Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+                    decision => panic!("unexpected decision before cleanup: {decision:?}"),
+                };
+                issue_and_step_for_test(&mut state, answer).unwrap();
+            }
+            assert!(!state.engine.ordinary_cleanup_v1.is_empty());
+            assert_eq!(state.engine.active_replacements.len(), 1);
+            // A real cast must resume through the native save in every catalog,
+            // including the FDN stack-departure snapshot.
+            let mut restored =
+                serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            play_discard(&mut restored, actor, "native restore");
+            let mut stale = state.clone();
+            stale.players[actor.index()].hand.swap(0, 1);
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [actor, actor.opponent()] {
+                    let at = format!(
+                        "{mode}, actor {actor:?}, viewer {viewer:?}, cast {cast_from_hand}"
+                    );
+                    if cast_from_hand && viewer != actor {
+                        // The active replacement names the spell that left the
+                        // opponent's hand. Rebinding the discard must never
+                        // authorize that separate live reference.
+                        assert_export_refused(
+                            export(&token_input(&state, viewer, &lists)),
+                            RefusalCodeV1::R1,
+                            super::export::R1_SAME_NAME_HAND_DETAIL,
+                            &at,
+                        );
+                        continue;
+                    }
+                    assert_export_refused(
+                        export(&token_input(&stale, viewer, &lists)),
+                        RefusalCodeV1::R2,
+                        "ordinary cleanup discard lost its exact current hand obligation",
+                        &at,
+                    );
+                    let result = export(&token_input(&state, viewer, &lists));
+                    if cast_from_hand && crate::source_type_hexproof_v1::enabled() {
+                        // #1129. FDN binds a private color snapshot to the
+                        // stack departure. Projecting those separately would
+                        // publish a game that halts on its first advance.
+                        assert_export_refused(
+                            result,
+                            RefusalCodeV1::R2,
+                            super::export::R2_CLEANUP_COLOR_HISTORY_DETAIL_V1,
+                            &at,
+                        );
+                        continue;
+                    }
+                    let exported = result.unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    let mut projected = exported.state;
+                    let hand = &projected.players[actor.index()].hand;
+                    assert_eq!(hand.len(), 8, "{at}");
+                    if viewer != actor {
+                        for id in hand {
+                            assert!(
+                                matches!(
+                                    exported.handles[id.0 as usize],
+                                    HandleV1::U { owner, pinned: false, known_name: false, .. }
+                                        if owner == actor.0
+                                ),
+                                "{at}: disclosed an anonymous hand slot"
+                            );
+                        }
+                    }
+                    let pending = projected.engine.pending_discard.as_ref().unwrap();
+                    assert_eq!((pending.player, pending.count), (actor, 1), "{at}");
+                    ordinary_cleanup_v1::validate_discard(&projected, pending).unwrap();
+                    play_discard(&mut projected, actor, &at);
+                }
+            }
+        }
+    }
+}
+
 /// Three draws each, alternating from P0.
 const ALTERNATE_THREE: [PlayerId; 6] = [
     PlayerId::P0,
