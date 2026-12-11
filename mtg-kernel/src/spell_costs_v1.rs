@@ -1716,6 +1716,14 @@ fn selected_spell_quote_branch_grant_v1(
     {
         return None;
     }
+    // Both the top-card offer and the pending mode menu use this quote.
+    // Only printed convoke/improvise can take the Alternative branch here.
+    if method == CastMethodV4::Alternative
+        && origin_zone == crate::state::Zone::Library
+        && !crate::eternal_e5a_v1::permissions::library_tap_allowed(state, player, source)
+    {
+        return None;
+    }
     if method == CastMethodV4::Alternative
         && !super::alt_cost_condition_met(
             definition.alt_cost?.condition,

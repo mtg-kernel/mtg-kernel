@@ -84,6 +84,7 @@ mod counter_distribution_v1;
 mod spell_costs_v1;
 #[path = "standard_cast_convoke.rs"]
 mod standard_cast_convoke;
+pub(crate) use standard_cast_convoke::printed_tap_payment;
 #[path = "standard_spell_copy.rs"]
 mod standard_spell_copy;
 #[cfg(all(
@@ -767,6 +768,20 @@ pub struct PlayPermission {
     pub zone_change_generation: u32,
     pub play_or_cast: PlayOrCast,
     pub expiry: PlayPermissionExpiry,
+}
+
+impl PlayPermission {
+    pub(crate) fn survives_cleanup(&self, active: PlayerId) -> bool {
+        match self.expiry {
+            PlayPermissionExpiry::EndOfTurn => false,
+            PlayPermissionExpiry::UntilHoldersNextTurn {
+                holder_turn_started,
+            } => !(self.holder == active && holder_turn_started),
+            PlayPermissionExpiry::LaterTurn { .. }
+            | PlayPermissionExpiry::UntilHoldersNextEndStep
+            | PlayPermissionExpiry::AsLongAsExiled => true,
+        }
+    }
 }
 
 /// Transparent optional flag; an absent grant retains historical state hashes.
@@ -5305,7 +5320,17 @@ fn validate_physical_spell_cast_origin(
                 && source.owner == caster
                 && holder == caster
                 && permission_zone_change_count == origin.origin_zone_change_count
-                && (cast_method == CastMethodV4::Normal
+                && ((cast_method == CastMethodV4::Normal && source.v4.convoked_creatures_v1 == 0)
+                    || (!is_pending_placeholder
+                        && cast_method == CastMethodV4::Alternative
+                        && source.v4.convoked_creatures_v1 > 0
+                        && crate::eternal_e5a_v1::permissions::library_tap_payment_matches(
+                            state,
+                            caster,
+                            item.source,
+                            origin,
+                            publication.map(|(at, _)| at),
+                        ))
                     || (!is_pending_placeholder
                         && cast_method == CastMethodV4::Bestow
                         && supported_bestow(def).is_some()
@@ -6215,9 +6240,9 @@ pub(crate) fn has_storm(definition: &card_def::CardDef) -> bool {
             && crate::eternal_cards_v1::e3::has_storm(definition.name))
 }
 
-/// Authenticates Weather the Storm's historical producing cast contract.
-/// The source may still be the unique live spell or may have changed zones
-/// after its independent Storm trigger was put on the stack.
+/// Checks the historical Storm cast contract. The spell may have changed
+/// controller or left the stack. `storm_copy_count_from_binding` authenticates
+/// the live controller separately from the caster.
 fn storm_source_contract_is_structurally_valid(
     state: &GameState,
     contract: StackSourceContractV4,
@@ -6283,6 +6308,15 @@ fn storm_source_contract_is_structurally_valid(
                 && holder == contract.controller
                 && permission_zone_change_count == origin.origin_zone_change_count
                 && (contract.cast_method == CastMethodV4::Normal
+                    || (contract.cast_method == CastMethodV4::Alternative
+                        && contract.owner == holder
+                        && crate::eternal_e5a_v1::permissions::library_tap_payment_matches(
+                            state,
+                            holder,
+                            contract.source,
+                            origin,
+                            None,
+                        ))
                     || (contract.cast_method == CastMethodV4::Bestow
                         && supported_bestow(definition).is_some()
                         && !crate::eternal_e5a_v1::permissions::citadel_cast(
@@ -6404,7 +6438,7 @@ fn storm_source_contract_is_structurally_valid(
         && source.zone_change_count >= contract.zone_change_count
         && (source.zone_change_count != contract.zone_change_count
             || (source.zone == Zone::Stack
-                && source.controller == contract.controller
+                && source.controller.index() < state.players.len()
                 && source.spell_copy_origin == contract.spell_copy_origin
                 && source.v4.spell_cast_origin == contract.spell_cast_origin))
 }
@@ -6770,8 +6804,8 @@ fn storm_live_copies_v1(
 /// printing, owner and controller from the cast; the row, its source
 /// contract and its object are the cast controller's; its target spec
 /// has its spec's shape (`storm_copy_targets_shaped_v1`); and, still
-/// `waiting` for new targets in a targeted batch, it keeps the targets its
-/// cast recorded (`e3.storm_casts`).
+/// `waiting` for new targets in a targeted batch, it keeps the original
+/// spell's targets at the time the batch was made.
 fn storm_copy_provenance_v1(
     state: &GameState,
     binding: StormCopyBindingV1,
@@ -7756,15 +7790,67 @@ fn unguarded_invalid_storm_cast_receipt_v1(state: &GameState) -> Option<(ObjectI
     None
 }
 
+/// A Storm record supplies targets only until the last trigger for the cast
+/// leaves. A later redirect must not keep a returned target in a hidden hand
+/// reachable through the public copy machinery.
+#[cfg(feature = "eternal-fixtures")]
+fn retire_storm_targets_v1(state: &mut GameState, item: &StackItem) {
+    // Resolution can pop a physical spell before committing its zone change.
+    // A pre-#1172 save may still have this spell's completed trigger record.
+    if item.kind == StackItemKind::Spell
+        && !item.is_copy
+        && !item.targets.is_empty()
+        && !crate::eternal_cards_v1::e3::storm_cast_records_v1(state).is_empty()
+        && item.v4.source_contract.is_some_and(|source| {
+            crate::eternal_cards_v1::e3::targeted_storm_printing(source.card_def)
+        })
+    {
+        retire_unused_storm_cast_v1(state, item.v4.stack_item_id);
+        return;
+    }
+    let Some(EffectOp::CreateStormCopies { binding }) = &item.inline_effect else {
+        return;
+    };
+    if !crate::eternal_cards_v1::e3::targeted_storm(binding) {
+        return;
+    }
+    retire_unused_storm_cast_v1(state, binding.producing_stack_item);
+}
+
+/// Old saves retained cast-time targets even after the last trigger left.
+/// When a redirect or departure upgrades such a row, keep it only if a
+/// trigger still needs it. A retarget prompt keeps its trigger on the stack.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn retire_unused_storm_cast_v1(state: &mut GameState, cast: StackItemId) {
+    let needs_targets = |effect: &EffectOp| {
+        matches!(effect, EffectOp::CreateStormCopies { binding }
+            if binding.producing_stack_item == cast)
+    };
+    if state
+        .stack
+        .iter()
+        .any(|row| row.inline_effect.as_ref().is_some_and(needs_targets))
+        || queued_triggers_v1(state).any(|trigger| needs_targets(&trigger.effect))
+    {
+        return;
+    }
+    if let Some(e3) = state
+        .eternal_v1
+        .as_mut()
+        .and_then(|eternal| eternal.e3.as_deref_mut())
+    {
+        e3.storm_casts.retain(|record| record.item != cast);
+    }
+}
+
 /// The recorded targets of each targeted Storm cast whose trigger still
 /// waits or resolves (rounds 8 and 11, audit finding 7): `e3.storm_casts` names each cast once;
 /// a waiting trigger of a targeted printing has its cast's record; the
 /// record's target spec is the printing's, and the producer's while the
 /// producer is on the stack; it holds as many targets as the spec takes, as
 /// a live producer does (round 9), each with a contract of its target's
-/// shape, players in range. A live producer's
-/// targets are not compared: Misdirection can change them after the cast,
-/// and the copies keep the cast's (#1172).
+/// shape, players in range. A redirect changes what the trigger copies.
+/// Check the original's live row or its last-known contracts at departure.
 fn invalid_storm_cast_targets_v1(state: &GameState) -> Option<(ObjectId, &'static str)> {
     let records = crate::eternal_cards_v1::e3::storm_cast_records_v1(state);
     let mut items = std::collections::BTreeSet::new();
@@ -7805,7 +7891,21 @@ fn invalid_storm_cast_targets_v1(state: &GameState) -> Option<(ObjectId, &'stati
             .iter()
             .find(|record| record.item == binding.producing_stack_item)
             .is_some_and(|record| {
+                use crate::eternal_cards_v1::e3::StormOriginalV1;
+                let original_matches = match (&record.original_v1, producer) {
+                    (Some(StormOriginalV1::Live), Some(row)) => {
+                        record.targets == row.targets && record.contracts == row.v4.target_contracts
+                    }
+                    (Some(StormOriginalV1::Departed { item, contracts }), None) => {
+                        *item == binding.producing_stack_item && contracts == &record.contracts
+                    }
+                    // Old saves recorded the cast-time targets only. A live
+                    // original can still supply its targets at resolution.
+                    (None, _) => true,
+                    _ => false,
+                };
                 record.target_spec == spec
+                    && original_matches
                     && storm_targets_shaped_v1(state, spec, &record.targets, &record.contracts)
                     && producer.is_none_or(|producer| {
                         storm_copy_targets_shaped_v1(state, producer, binding)
@@ -7982,10 +8082,17 @@ fn storm_copy_count_from_binding(
         .iter()
         .filter(|item| item.v4.stack_item_id == binding.producing_stack_item);
     if let Some(producer) = memberships.next() {
+        // Commandeer changes only the live contract's controller. The receipt
+        // above binds the trigger to the caster. The physical spell check
+        // below requires a matching caster record when control changed.
+        let live_contract = StackSourceContractV4 {
+            controller: producer.controller,
+            ..contract
+        };
         if memberships.next().is_some()
             || producer.kind != StackItemKind::Spell
-            || producer.source != binding.source_contract.source
-            || producer.v4.source_contract != Some(binding.source_contract)
+            || producer.source != contract.source
+            || producer.v4.source_contract != Some(live_contract)
         {
             return Err("Storm binding lost its unique producing spell".to_string());
         }
@@ -17556,6 +17663,17 @@ fn payable_pending_spell_modes(
     modes
 }
 
+/// Both an explicit choice and a forced singleton commit to the same
+/// payment. Tapping for a library spell uses the independent mana permission.
+fn select_pending_cast_mode(state: &mut GameState, mode: CastMode) {
+    let pending = state.engine.pending_cast.as_mut().expect("pending cast");
+    pending.cast_mode = Some(mode);
+    if mode == CastMode::Alternative && pending.origin_zone == Zone::Library {
+        let (spell, player) = (pending.spell, pending.controller);
+        crate::eternal_e5a_v1::permissions::clear_library_citadel_cast(state, spell, player);
+    }
+}
+
 fn payable_cast_modes(
     def: &card_def::CardDef,
     pending: &PendingCast,
@@ -21816,7 +21934,7 @@ fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId
         .and_then(|()| tinybones_v72::validate_state(state))
         .and_then(|()| crate::eternal_opening_v1::validate(state))
         .and_then(|()| {
-            crate::eternal_e5a_v1::permissions::validate_published_library_overloads(state)
+            crate::eternal_e5a_v1::permissions::validate_published_library_payments(state)
         })
     {
         #[cfg(test)]
@@ -23490,7 +23608,13 @@ fn apply_validated_discard(
             let _ = resume_owned_pending_effect(state);
         }
         DiscardResume::TimeStopCleanupV1 => unreachable!("owned native end-turn discard"),
-        DiscardResume::None => collect_and_queue_triggers(state),
+        DiscardResume::None => {
+            collect_and_queue_triggers(state);
+            if ordinary_cleanup_v1::after_unstaged_discard(state).is_err() {
+                state.engine.halted =
+                    Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
+            }
+        }
         DiscardResume::FinishResumedSpellDiscard { source } => {
             step_bound_v1::with_processing_object_v1(state, source, collect_and_queue_triggers);
             stop_crossed_at_v1(state, source);
@@ -24578,7 +24702,16 @@ pub(crate) fn validate_pending_cast_metered(
                         && permission.controller == pending.controller
                         && !permission.land
                 });
-            // Mystic Forge and Bolas's Citadel: the top card of the library.
+            // A pending mode cannot change the library origin to bypass the
+            // permission and payment checks below.
+            if pending.origin_zone != Zone::Library
+                && pending
+                    .source_contract
+                    .spell_cast_origin
+                    .is_some_and(|origin| origin.origin_zone == Zone::Library)
+            {
+                return Err("pending cast lost its library origin".into());
+            }
             let has_library_permission = cfg!(feature = "eternal-fixtures")
                 && pending.origin_zone == Zone::Library
                 && source.owner == pending.controller
@@ -25222,13 +25355,28 @@ pub(crate) fn validate_pending_cast_metered(
     } else {
         Some(0)
     };
+    // Older mana-paid library announcements defer the printed cost mode
+    // until after targeting, even when the only payable mode is Normal.
+    // The unresolved seed does not authorize a selected alternative.
+    let library_tap = pending.origin_zone == Zone::Library
+        && crate::eternal_e5a_v1::permissions::library_tap_allowed(
+            state,
+            pending.controller,
+            pending.spell,
+        );
     let has_cast_mode_choice = def.alt_cost.is_some()
         && crate::eternal_pauper_pf1c_v1::beam_me_up_cost(def).is_none()
-        && !citadel_cast
+        && (!citadel_cast || library_tap)
         && !airbent_cast
         && (!resolution_cast_v1::free_cast(state, pending.spell)
             || crate::standard_cards_v1::room_cast_mana_value(def, CastMethodV4::Alternative)
                 .is_some());
+    if pending.origin_zone == Zone::Library
+        && ((!has_cast_mode_choice && pending.cast_mode != Some(CastMode::Normal))
+            || (pending.cast_mode == Some(CastMode::Alternative) && (citadel_cast || !library_tap)))
+    {
+        return Err("library cast lacks a matching tap payment permission".into());
+    }
     let seeded_cast_mode =
         if (method == CastMethodV4::Normal && has_cast_mode_choice) || graveyard_choice {
             None
@@ -25798,7 +25946,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             abort_cast(state, pending, cast_method);
             return None;
         };
-        state.engine.pending_cast.as_mut().unwrap().cast_mode = Some(mode);
+        select_pending_cast_mode(state, mode);
         return drain_pending_cast_or_decide(state);
     }
     if pending.cast_mode == Some(CastMode::Normal)
@@ -30649,6 +30797,13 @@ fn counter_stack_item_in_zone(
         state.stack.remove(position);
         #[cfg(feature = "eternal-fixtures")]
         {
+            // Counters remove the row before applying its zone change.
+            let _ = crate::eternal_cards_v1::e3::observe_storm_original(
+                &mut state.eternal_v1,
+                &item,
+                true,
+            );
+            retire_storm_targets_v1(state, &item);
             crate::eternal_legacy_e7a_v1::note_countered_stack_item(state, &item);
             crate::step_bound_v1::crossed_v1(state)?;
         }
@@ -30855,6 +31010,8 @@ fn counter_stack_item_in_zone(
 /// Applies the last part of a completed spell resolution. Physical cards
 /// move normally; virtual spell copies cease without entering a card zone.
 fn finish_resolved_stack_item(state: &mut GameState, item: &StackItem) -> Result<(), String> {
+    #[cfg(feature = "eternal-fixtures")]
+    retire_storm_targets_v1(state, item);
     crate::librarian_activation_v1::finish(state, item);
     crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
     if item.inline_effect.is_some() || item.kind != StackItemKind::Spell {
@@ -32463,6 +32620,8 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             if stop_crossed_resolution_v1(state, &item) {
                 return ResolutionProgress::Suspended;
             }
+            #[cfg(feature = "eternal-fixtures")]
+            retire_storm_targets_v1(state, &item);
             crate::banishing_light_v1::finish(state, &item);
             crate::source_power_activation_v1::finish(state, &item);
             crate::librarian_activation_v1::finish(state, &item);
@@ -32771,20 +32930,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
 fn advance_step_native_v1(state: &mut GameState) {
     let result = if ordinary_cleanup_v1::at_priority(state) {
         ordinary_cleanup_v1::repeat(state)
-    } else if state.step == Step::End
-        && (cfg!(all(
-            feature = "limited-fdn-fixtures",
-            not(feature = "standard-magezero-fixtures")
-        )) || state.engine.active_replacements.iter().any(|replacement| {
-            matches!(
-                replacement.kind,
-                event::ReplacementEffectKind::ExileIfDiesUntilEndOfTurnV1 { .. }
-            )
-        }))
-    {
-        // The optional FDN successor and actual Fiery death replacements need
-        // the owned discard-before-expiration boundary. Other default/Standard
-        // games retain their historical transition and physical-state features.
+    } else if state.step == Step::End && ordinary_cleanup_v1::needs_stages(state) {
         ordinary_cleanup_v1::begin(state)
     } else {
         advance_step(state);
@@ -33423,15 +33569,10 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             collect_and_queue_triggers(state);
         }
         Step::Cleanup => {
-            // 514.1 discard happens before 514.2 cleanup effects expire. The
-            // source engine's shared cleanup path currently performs its
-            // expiration work before the final discard check, so snapshot
-            // this static exception at entry without changing no-Niv games.
-            let niv_mizzet_no_max_hand_size =
-                crate::event::niv_mizzet_visionary_removes_hand_limit_v1(
-                    state,
-                    state.active_player,
-                );
+            // Native decisions with effects to expire go through
+            // ordinary_cleanup_v1. The short path and direct step-entry
+            // callers also check the hand limit before expiration.
+            let count = ordinary_cleanup_v1::discard_count(state);
             // A crossing in the expiration ends this step entry: no discard
             // obligation or turn change follows it.
             if expire_cleanup_effects_v1(state).is_err()
@@ -33439,18 +33580,10 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             {
                 return;
             }
-            let p = state.active_player;
-            let hand_size = state.players[p.index()].hand.len();
-            #[cfg(feature = "eternal-fixtures")]
-            let hand_size = if crate::eternal_cards_v1::no_maximum_hand_size(state, p) {
-                0
-            } else {
-                hand_size
-            };
-            if !niv_mizzet_no_max_hand_size && hand_size > 7 {
+            if count > 0 {
                 state.engine.pending_discard = Some(PendingDiscard {
-                    player: p,
-                    count: (hand_size - 7) as u32,
+                    player: state.active_player,
+                    count: count as u32,
                     resume: DiscardResume::None,
                 });
                 record_unbound_discard_owner_v1(state, None);
@@ -33461,8 +33594,7 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
 }
 
 /// CR 514.2 expiration, separated from the 514.1 discard obligation.
-/// The historical step-entry caller retains its original ordering; ending
-/// the turn can stage the discard first without copying the expiration work.
+/// Ordinary and end-turn cleanup both use this after any hand-size discard.
 /// CR 514.2. Each stage that may charge is followed by a crossing check: a
 /// crossing ends the expiration at once (no later stage, scan or removal),
 /// and the caller, which checks the same latch, stops too.
@@ -33606,15 +33738,7 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     state
         .engine
         .exile_play_permissions
-        .retain(|perm| match perm.expiry {
-            PlayPermissionExpiry::EndOfTurn => false,
-            PlayPermissionExpiry::UntilHoldersNextTurn {
-                holder_turn_started,
-            } => !(perm.holder == p && holder_turn_started),
-            PlayPermissionExpiry::LaterTurn { .. }
-            | PlayPermissionExpiry::UntilHoldersNextEndStep
-            | PlayPermissionExpiry::AsLongAsExiled => true,
-        });
+        .retain(|perm| perm.survives_cleanup(p));
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }
@@ -37491,7 +37615,7 @@ fn step_routed_v1(state: &mut GameState, action: Action) -> Result<(), String> {
 
 fn validate_driver_step_preflight(state: &GameState) -> Result<(), String> {
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_e5a_v1::permissions::validate_published_library_overloads(state)?;
+    crate::eternal_e5a_v1::permissions::validate_published_library_payments(state)?;
     guarded_time_stop_validate_v1(state)?;
     ordinary_cleanup_v1::validate(state)?;
     effect::genesis_wave_v1::validate_state(state)?;
@@ -38073,12 +38197,7 @@ pub(crate) fn step_without_linked_aura_v1(
                     "a cast-mode action requires a currently offered payable mode".to_string(),
                 );
             }
-            state
-                .engine
-                .pending_cast
-                .as_mut()
-                .expect("validated cast remains pending")
-                .cast_mode = Some(mode);
+            select_pending_cast_mode(state, mode);
             Ok(())
         }
         Action::ChooseKicker(kicked) => {
@@ -39705,6 +39824,12 @@ pub(crate) fn retarget_spell_targets_v1(
         .ok_or("the retargeted spell left the stack")?;
     item.targets = targets.to_vec();
     item.v4.target_contracts = contracts;
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some(cast) =
+        crate::eternal_cards_v1::e3::observe_storm_original(&mut state.eternal_v1, item, false)
+    {
+        retire_unused_storm_cast_v1(state, cast);
+    }
     crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &denial_before)?;
     log_final_targeting_events(state, stack_item)?;
     crate::eternal_cards_v1::owned_draws_v1::portent::record_retarget(
@@ -39731,10 +39856,11 @@ pub(crate) fn legal_spell_targets_for_v1(
     )
 }
 
-/// Chain of Vapor: "they may copy this spell and may choose a new target
-/// for that copy." Puts a copy of the resolving spell `source` on the stack
-/// under `controller` with `target`. Every copy names the physical card at
-/// the root of the chain as its parent.
+/// Chain of Vapor and Chain of Smog put a copy of the resolving spell
+/// `source` on the stack under `controller` with `target`. A plain chain
+/// keeps its physical root. When the resolving spell itself copied a copy,
+/// the next link must name the resolving spell, even if the earlier copy
+/// has already left the stack.
 pub(crate) fn copy_resolving_spell_for_v1(
     state: &mut GameState,
     source: ObjectId,
@@ -39749,11 +39875,8 @@ pub(crate) fn copy_resolving_spell_for_v1(
     let card_def = live.card_def;
     let name = live.name.clone();
     let origin = match live.spell_copy_origin {
-        Some(origin) => SpellCopyOriginV4 {
-            parent_was_copy: false,
-            ..origin
-        },
-        None => {
+        Some(origin) if !origin.parent_was_copy => origin,
+        inherited => {
             if live.zone != Zone::Stack {
                 return Err("the copied spell is no longer on the stack".into());
             }
@@ -39763,22 +39886,27 @@ pub(crate) fn copy_resolving_spell_for_v1(
                 parent_owner: live.owner,
                 parent_controller: live.controller,
                 parent_stack_zone_change_count: live.zone_change_count,
-                parent_was_copy: false,
-                source_types_v1: crate::source_type_hexproof_v1::copy_projection(
-                    card_def,
-                    CastMethodV4::Normal,
+                parent_was_copy: inherited.is_some(),
+                source_types_v1: inherited.map_or_else(
+                    || {
+                        crate::source_type_hexproof_v1::copy_projection(
+                            card_def,
+                            CastMethodV4::Normal,
+                        )
+                    },
+                    |origin| origin.source_types_v1,
                 ),
             }
         }
     };
-    let owner = origin.parent_owner;
     // The copy and its creation record commit together; every exit carries
     // the staged work back (round 21, A1).
     let stack_item_id = crate::step_bound_v1::staged_transaction_v1(state, |staged| {
         let copy_source = staged.objects.push(crate::state::GameObject {
             card_def,
             name,
-            owner,
+            // CR 112.2. The parent keeps its own owner in the origin.
+            owner: controller,
             controller,
             zone: Zone::Stack,
             tapped: false,
@@ -42089,7 +42217,10 @@ fn materialize_begin_cast_with_quote_v1(
         if crate::eternal_legacy_e8a_v1::graveyard_life_choice(def, origin_zone, cast_method) {
             None
         } else if (without_mana_cost && !free_room_door_choice)
-            || citadel_cast
+            || (citadel_cast
+                && !crate::eternal_e5a_v1::permissions::library_tap_allowed(
+                    state, player, spell_id,
+                ))
             || airbent_cast
             || hand_free_cast_v1 == Some(HandFreeCastV1::WithoutManaCost)
             || cast_method != CastMethodV4::Normal
@@ -42539,13 +42670,12 @@ fn finalize_owned_cast_in_scope(
     } else {
         None
     };
-    let library_overload =
-        crate::eternal_e5a_v1::permissions::prepare_library_overload_publication(
-            state,
-            pending.spell,
-            pending.controller,
-            cast_method,
-        )?;
+    let library_payment = crate::eternal_e5a_v1::permissions::prepare_paid_library_publication(
+        state,
+        pending.spell,
+        pending.controller,
+        cast_method,
+    )?;
     let x_value = pending.selected_x_v59().unwrap_or(0);
     // The complete local plan was prepared before any real discard or mana
     // payment. Capture provenance inputs before consuming it exactly once.
@@ -42920,7 +43050,7 @@ fn finalize_owned_cast_in_scope(
         state,
         finalized_source_contract,
         stack_item_id,
-        library_overload,
+        library_payment,
         is_life_x_cast.then_some(x_value),
     )
     .is_err()
@@ -43217,13 +43347,9 @@ fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMeth
 
 /// Issue #1030 (CR 400.7): an aborted cast moves its card to the stack and
 /// back, two zone changes that commit no `ZoneChange` or `SpellCast` event.
-/// A copy parent's payment check reconstructs a paid card's generation from
-/// later history (`object_zone_changes_after`), so an abort of a card that a
-/// stack item's `paid_cost_refs` names writes `PaidCostCardCastAbortedV1`
-/// for the incarnation it restored. Harvester's rollback marker, written
-/// since `rollback_from`, already counts the same two changes. An abort of
-/// any other card writes nothing, so a game whose aborted casts never name
-/// a live payment keeps its history bytes.
+/// Record the restored incarnation when a stack payment or a retained
+/// copy-producer publication (#1107) needs to reconstruct these moves.
+/// Harvester's reversal since `rollback_from` already covers both moves.
 fn record_paid_cost_card_cast_abort_v1(
     state: &mut GameState,
     spell: ObjectId,
@@ -43244,7 +43370,19 @@ fn record_paid_cost_card_cast_abort_v1(
             matches!(event, CommittedEvent::HarvesterCastReversedV1 { restored, .. }
                 if restored.object == spell)
         });
-    if !paid || reversed {
+    if reversed {
+        return;
+    }
+    if !paid
+        && !state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::CopyProducerAbilityPublishedV1])
+            .any(|(_, event)| {
+                matches!(event, CommittedEvent::CopyProducerAbilityPublishedV1 { publication }
+            if publication.source.source == spell)
+            })
+    {
         return;
     }
     let live = state.objects.get(spell);
@@ -54088,6 +54226,83 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_live_producer_control_change_keeps_the_trigger_and_copies_with_the_caster() {
+        let mut state = brain_freeze_after_two_petals_v1();
+        let (trigger, binding) = storm_trigger_row_v1(&state, 1);
+        let freeze = binding.source_contract.source;
+        assert_eq!(
+            gain_control_of_spell_v1(&mut state, freeze, PlayerId::P1),
+            Some(binding.producing_stack_item)
+        );
+        assert_eq!(storm_copy_count_from_binding(&state, binding).unwrap(), 2);
+        let mut restored = serde_round_trip(&state);
+        validate_storm_cast_receipts_v1(&restored).unwrap();
+        validate_restored_cast_receipts_v1(&mut restored).unwrap();
+
+        drive_storm_v1(&mut restored, "Commandeer", &|state| {
+            state.engine.pending_effect.is_some()
+        });
+        let [original, first, second, resolving] = restored.stack.as_slice() else {
+            panic!("expected Brain Freeze, two copies and the resolving Storm trigger");
+        };
+        assert_eq!(original.source, freeze);
+        assert_eq!(original.controller, PlayerId::P1);
+        assert_eq!(resolving, &trigger);
+        assert_eq!(resolving.controller, PlayerId::P0);
+        for copy in [first, second] {
+            assert!(copy.is_copy);
+            assert_eq!(copy.controller, PlayerId::P0);
+        }
+        let mut prompt = serde_round_trip(&restored);
+        validate_storm_cast_receipts_v1(&prompt).unwrap();
+        validate_restored_cast_receipts_v1(&mut prompt).unwrap();
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_live_producer_control_change_requires_the_receipted_caster() {
+        let mut state = brain_freeze_after_two_petals_v1();
+        let (_, binding) = storm_trigger_row_v1(&state, 1);
+        let freeze = binding.source_contract.source;
+        assert_eq!(
+            gain_control_of_spell_v1(&mut state, freeze, PlayerId::P1),
+            Some(binding.producing_stack_item)
+        );
+        let mut missing = state.clone();
+        crate::eternal_vintage_e7b_v1::e7b_state(&mut missing)
+            .casters
+            .clear();
+        let mut wrong = missing.clone();
+        crate::eternal_vintage_e7b_v1::note_spell_caster(
+            &mut wrong,
+            binding.producing_stack_item,
+            PlayerId::P1,
+        );
+        // Even a consistent rewrite of the whole trigger to the live
+        // controller disagrees with the original cast.
+        let live = state.stack[0].v4.source_contract.unwrap();
+        let trigger = &mut state.stack[1];
+        trigger.controller = live.controller;
+        trigger.v4.source_contract = Some(live);
+        trigger.inline_effect = Some(EffectOp::CreateStormCopies {
+            binding: StormCopyBindingV1 {
+                source_contract: live,
+                ..binding
+            },
+        });
+        for (case, altered) in [
+            ("missing caster", missing),
+            ("wrong caster", wrong),
+            ("rebound trigger", state),
+        ] {
+            let mut restored = serde_round_trip(&altered);
+            validate_storm_cast_receipts_v1(&restored).expect_err(case);
+            validate_restored_cast_receipts_v1(&mut restored).expect_err(case);
+        }
+    }
+
     /// Review of PR #1165 round 10 (Neon, 91e26f44c), finding 1 (round 11).
     /// A record-less retarget queue is the suffix of its cast's live copies:
     /// the flow takes copies from the front. At Brain Freeze's legacy
@@ -54202,8 +54417,8 @@ mod tests {
     /// per cast, the printing's target spec, the producer's target count,
     /// and a contract of each target's shape with players in range. Brain
     /// Freeze's two waiting triggers restore, and so does the second cast
-    /// retargeted on the stack (as Misdirection does; its copies keep the
-    /// cast's targets, #1172). Refused: either cast's record removed, a
+    /// retargeted on the stack (as Misdirection does; its copies inherit
+    /// the new targets). Refused: either cast's record removed, a
     /// record repeated, a player out of range, the spec changed, the target
     /// dropped, or its contract dropped. A player contract names a seat of
     /// the game.
@@ -54301,6 +54516,96 @@ mod tests {
                     ),
                     seated,
                     "{bounce}: {player:?}"
+                );
+            }
+        }
+    }
+
+    /// A legal player and a matching contract are insufficient if they
+    /// disagree with the original, including after Remand or Reprieve and
+    /// a second cast of the very same card.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_players_match_the_live_or_departed_incarnation() {
+        use crate::eternal_cards_v1::e3::{e3_mut, StormOriginalV1};
+        for fixture in brain_freeze_recasts_v1() {
+            let base = &fixture.three_rows;
+            for (trigger, expected, forged) in [
+                (0, PlayerId::P1, PlayerId::P0),
+                (2, PlayerId::P0, PlayerId::P1),
+            ] {
+                let (_, binding) = storm_trigger_row_v1(base, trigger);
+                let mut altered = base.clone();
+                let record = e3_mut(&mut altered)
+                    .storm_casts
+                    .iter_mut()
+                    .find(|record| record.item == binding.producing_stack_item)
+                    .unwrap();
+                assert_eq!(record.targets, [Target::Player(expected)]);
+                assert!(matches!(
+                    (trigger, &record.original_v1),
+                    (0, Some(StormOriginalV1::Departed { .. })) | (2, Some(StormOriginalV1::Live))
+                ));
+                record.targets[0] = Target::Player(forged);
+                record.contracts[0] = StackTargetContractV4::Player(forged);
+                let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(&altered))
+                    .expect_err("a different seated player");
+                assert!(refusal.contains(STORM_CAST_TARGETS_INVALID), "{refusal}");
+            }
+            let mut wrong_cast = base.clone();
+            let Some(StormOriginalV1::Departed { item, .. }) =
+                &mut e3_mut(&mut wrong_cast).storm_casts[0].original_v1
+            else {
+                panic!("the earlier Brain Freeze has left");
+            };
+            *item = storm_trigger_row_v1(base, 2).1.producing_stack_item;
+            assert!(
+                validate_storm_cast_receipts_v1(&serde_round_trip(&wrong_cast))
+                    .unwrap_err()
+                    .contains(STORM_CAST_TARGETS_INVALID)
+            );
+        }
+    }
+
+    /// An old save knows only the cast-time targets. Before resolution
+    /// the live row is authoritative. An already offered batch keeps its
+    /// own starting targets, even when its original had been redirected.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_legacy_redirect_upgrades_before_creation_and_preserves_existing_offers() {
+        use crate::eternal_cards_v1::e3::e3_mut;
+        for made in [false, true] {
+            let mut state = if made {
+                brain_freeze_legacy_prompt_v1()
+            } else {
+                brain_freeze_after_two_petals_v1()
+            };
+            let record = &mut e3_mut(&mut state).storm_casts[0];
+            record.original_v1 = None;
+            let item = record.item;
+            let producer = state
+                .stack
+                .iter_mut()
+                .find(|row| row.v4.stack_item_id == item)
+                .unwrap();
+            producer.targets[0] = Target::Player(PlayerId::P0);
+            producer.v4.target_contracts[0] = StackTargetContractV4::Player(PlayerId::P0);
+            let mut restored = serde_round_trip(&state);
+            validate_storm_cast_receipts_v1(&restored).unwrap();
+            if !made {
+                drive_storm_v1(&mut restored, "legacy redirect", &|s| {
+                    s.engine.pending_effect.is_some()
+                });
+            }
+            validate_storm_cast_receipts_v1(&serde_round_trip(&restored)).unwrap();
+            let expected = if made { PlayerId::P1 } else { PlayerId::P0 };
+            let copies: Vec<_> = restored.stack.iter().filter(|row| row.is_copy).collect();
+            assert_eq!(copies.len(), 2);
+            for row in copies {
+                assert_eq!(row.targets, [Target::Player(expected)]);
+                assert_eq!(
+                    row.v4.target_contracts,
+                    [StackTargetContractV4::Player(expected)]
                 );
             }
         }

@@ -18,10 +18,24 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 6 distinguishes Tablet of Discovery's two mana abilities and accounts
+/// for both red units and their spending restriction (#1186).
+///
+/// 5 binds departures, Aura returns and recasts to the correct incarnation
+/// (#1110, #1195, #1107 and #1108).
+///
+/// 4 preserves redirected Storm targets and the immediate parent and owner
+/// of nested Chain copies (#1172 and #1125).
+///
+/// 3 keeps temporary effects active through the hand-size discard and
+/// captures discard triggers before cleanup removes those effects (#1118).
+///
+/// 2 permits printed convoke and improvise with library mana permissions (#1049).
+///
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 1;
+pub const ENGINE_RULES_VERSION_V1: u32 = 6;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

@@ -11657,6 +11657,8 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_sideboard_s1a_v1::surgical::validate_continuation(state, pending)?;
     #[cfg(feature = "eternal-fixtures")]
+    crate::eternal_legacy_e5b_v1::confluence_v1::validate(state, pending)?;
+    #[cfg(feature = "eternal-fixtures")]
     crate::eternal_vintage_e7b_v1::dredge::validate_jace_or_hullbreacher(state, pending)?;
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_vintage_e7b_v1::dredge::validate_bauble_draw(state, pending)?;
@@ -27337,11 +27339,22 @@ fn execute_in_departure_scope_v1(
             }
         }
         EffectOp::AddPlusOnePlusOneCounters { object, count } => {
+            // A self-counter follows the triggering permanent, even if its
+            // creature type expired (e.g. a Woodland that copied Tourach).
+            // A later incarnation of that card cannot receive the counter.
+            let on_source = matches!(object, ObjectRef::ThisSource)
+                && ctx.ability_source_contract.is_some_and(|source| {
+                    source.source == ctx.source && source.zone == Zone::Battlefield
+                });
+            if on_source && !eval_cond(&EffectCond::SourceStillInTriggerZone, ctx, state) {
+                return Ok(());
+            }
             let object = ctx.resolve_object(*object);
             if *count == 0
                 || state.objects.try_get(object).is_none_or(|live| {
                     live.zone != Zone::Battlefield
-                        || !crate::engine::object_has_type(state, object, CardType::Creature)
+                        || (!on_source
+                            && !crate::engine::object_has_type(state, object, CardType::Creature))
                 })
             {
                 state.engine.halted = Some((

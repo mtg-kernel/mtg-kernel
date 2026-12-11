@@ -260,6 +260,29 @@ pub(crate) fn record_activated_ability(
     Ok(())
 }
 
+fn latest_battlefield_entry(
+    state: &GameState,
+    source: ObjectId,
+    published_at: usize,
+) -> Option<usize> {
+    state
+        .engine
+        .event_history
+        .get_range_v2(..published_at)?
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, event)| match event {
+            CommittedEvent::ZoneChange {
+                object,
+                from,
+                to: Zone::Battlefield,
+                ..
+            } if *object == source && *from != Zone::Battlefield => Some(at),
+            _ => None,
+        })
+}
+
 #[cfg(feature = "eternal-fixtures")]
 pub(crate) fn record_triggered_ability(
     state: &mut GameState,
@@ -295,19 +318,7 @@ pub(crate) fn record_triggered_ability(
                 })
                 .ok_or("Oath of Druids trigger has no upkeep event")?
         }
-        "Animate Dead" => history
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(at, event)| match event {
-                CommittedEvent::ZoneChange {
-                    object,
-                    from,
-                    to: Zone::Battlefield,
-                    ..
-                } if *object == source.source && *from != Zone::Battlefield => Some(at),
-                _ => None,
-            })
+        "Animate Dead" => latest_battlefield_entry(state, source.source, history.len())
             .ok_or("Animate Dead trigger has no battlefield entry event")?,
         _ => return Err("unknown copy-producer triggered ability".into()),
     };
@@ -410,24 +421,15 @@ pub(crate) fn ability_publication_evidence_matches(
             };
             publication.targets.is_empty()
                 && live.owner == publication.source.owner
-                && matches!(
-                    history.get(publication.evidence_at),
-                    Some(CommittedEvent::ZoneChange {
-                        object,
-                        from,
-                        to: Zone::Battlefield,
-                        ..
-                    }) if *object == publication.source.source && *from != Zone::Battlefield
-                )
+                && latest_battlefield_entry(state, publication.source.source, published_at)
+                    == Some(publication.evidence_at)
                 && entered_incarnation_matches(state, publication)
         }
         _ => false,
     }
 }
 
-/// Whether an Animate Dead receipt names the battlefield incarnation its
-/// evidenced entry created. Only three events name the card here: a
-/// `ZoneChange` of it, a `Draw` of it and a `SpellCast` of it.
+/// Does the Animate Dead receipt name the incarnation created by its entry?
 ///
 /// - The card's first such event after the entry, if any, is a zone change
 ///   from the battlefield to another zone. With none, the live card still
@@ -438,11 +440,8 @@ pub(crate) fn ability_publication_evidence_matches(
 ///   published identity passes the engine's own validator
 ///   (`cast_identity_v1::checked_printing`) with the receipt's owner and
 ///   names the stack incarnation directly before the receipt's.
-/// - For every entry, the live incarnation minus the receipt's equals the
-///   card's zone changes, draws and finalized casts after the entry, plus one
-///   while a validated pending cast of it is announced and not finalized.
-///
-/// Aborted casts are not counted, as at the merge base (#1107).
+/// - Rewind later movement to the entry, including both moves of a
+///   reversed cast and the one move of a validated pending cast.
 fn entered_incarnation_matches(state: &GameState, publication: &AbilityPublicationV1) -> bool {
     let source = publication.source.source;
     let generation = publication.source.zone_change_count;
@@ -463,6 +462,8 @@ fn entered_incarnation_matches(state: &GameState, publication: &AbilityPublicati
             ..
         } => *drawn == source,
         CommittedEvent::SpellCast { spell, .. } => *spell == source,
+        CommittedEvent::PaidCostCardCastAbortedV1 { restored }
+        | CommittedEvent::HarvesterCastReversedV1 { restored, .. } => restored.object == source,
         _ => false,
     };
     let later = history.range_v2(publication.evidence_at + 1..);
@@ -492,13 +493,10 @@ fn entered_incarnation_matches(state: &GameState, publication: &AbilityPublicati
         }
         _ => true,
     };
-    let counted = u32::try_from(later.iter().filter(|event| names_source(event)).count())
-        .ok()
-        .and_then(|moves| moves.checked_add(u32::from(pending_cast_of(state, source))));
     departed_or_unmoved
         && cast_entry_matches
-        && counted.is_some()
-        && live.zone_change_count.checked_sub(generation) == counted
+        && zone_and_zcc_at(state, source, publication.evidence_at)
+            == Some((Zone::Battlefield, generation))
 }
 
 /// Whether the engine's pending cast is a validated announced cast of
@@ -1702,31 +1700,80 @@ fn zone_and_zcc_from(
     start: usize,
 ) -> Option<(crate::state::Zone, u32)> {
     let live = state.objects.try_get(object)?;
-    let after = state.engine.event_history.get(start..)?;
-    if after.iter().any(|ev| {
-        matches!(ev, event::CommittedEvent::CreateToken { object: created, .. } if *created == object)
-    }) {
-        return None;
+    let history = &state.engine.event_history;
+    // The engine parks phased-out permanents in Command. Phasing creates
+    // no zone change, so rewind from their battlefield incarnation.
+    let mut zone =
+        if live.zone == Zone::Command && crate::state::object_is_phased_out(state, object) {
+            Zone::Battlefield
+        } else {
+            live.zone
+        };
+    let mut generation = live.zone_change_count;
+    if pending_cast_of(state, object) {
+        zone = live.v4.spell_cast_origin.as_ref()?.origin_zone;
+        generation = generation.checked_sub(1)?;
     }
-    let mut first_from = None;
-    let mut changes: u32 = 0;
-    for ev in after {
-        if let event::CommittedEvent::ZoneChange {
-            object: moved,
-            from,
-            ..
-        } = ev
-        {
-            if *moved == object {
-                if first_from.is_none() {
-                    first_from = Some(*from);
-                }
-                changes = changes.checked_add(1)?;
+    // Walk backwards so each rollback has to name the exact incarnation
+    // restored at that point, even after another cast or a later draw.
+    for (offset, event) in history.get_range_v2(start..)?.iter().enumerate().rev() {
+        let (from, moves) = match event {
+            CommittedEvent::CreateToken {
+                object: created, ..
+            } if *created == object => return None,
+            CommittedEvent::ZoneChange {
+                object: moved,
+                from,
+                ..
+            } if *moved == object => (*from, 1),
+            CommittedEvent::Draw {
+                object: Some(drawn),
+                ..
+            } if *drawn == object => (Zone::Library, 1),
+            CommittedEvent::SpellCast { spell, .. } if *spell == object => {
+                let cast = finalized_cast(state, start.checked_add(offset)?, live.owner)?;
+                (cast.origin_zone, 1)
             }
-        }
+            CommittedEvent::PaidCostCardCastAbortedV1 { restored }
+            | CommittedEvent::HarvesterCastReversedV1 { restored, .. }
+                if restored.object == object =>
+            {
+                if restored.expected_zone_change_count != generation
+                    || restored.expected_zone != zone
+                    || !matches!(
+                        zone,
+                        Zone::Hand | Zone::Library | Zone::Graveyard | Zone::Exile
+                    )
+                {
+                    return None;
+                }
+                // The matching Harvester announcement has no separate move.
+                // Madness can restore to a different zone from the origin.
+                let origin =
+                    if let CommittedEvent::HarvesterCastReversedV1 { announcement, .. } = event {
+                        let at = usize::try_from(*announcement).ok()?;
+                        let CommittedEvent::HarvesterCastAnnouncedV1 { cast } = history.get(at)?
+                        else {
+                            return None;
+                        };
+                        if at >= start.checked_add(offset)?
+                            || cast.source != object
+                            || cast.stack_generation.checked_add(1) != Some(generation)
+                        {
+                            return None;
+                        }
+                        cast.origin.origin_zone
+                    } else {
+                        zone
+                    };
+                (origin, 2)
+            }
+            _ => continue,
+        };
+        generation = generation.checked_sub(moves)?;
+        zone = from;
     }
-    let zcc_at = live.zone_change_count.checked_sub(changes)?;
-    Some((first_from.unwrap_or(live.zone), zcc_at))
+    Some((zone, generation))
 }
 
 fn zone_and_zcc_at(

@@ -613,6 +613,167 @@ fn bolas_citadel_casts_from_the_top_paying_life_and_plays_lands_from_it() {
     assert_eq!(state.players[1].life, 10);
 }
 
+#[test]
+fn citadel_life_payment_does_not_offer_a_printed_library_tap_payment() {
+    use mtg_kernel::state::CastMethodV4;
+
+    for (name, payer, color) in [
+        ("Martyr's Soul", "Thraben Inspector", ManaColor::W),
+        ("Kappa Cannoneer", "Voltaic Key", ManaColor::U),
+    ] {
+        let mut state = islands();
+        put(&mut state, P0, "Bolas's Citadel", Zone::Battlefield);
+        let tapper = put(&mut state, P0, payer, Zone::Battlefield);
+        let spell = put(&mut state, P0, name, Zone::Library);
+        // Either printed tap payment would be affordable with an ordinary
+        // permission. The Citadel alone only permits the life payment.
+        pool(&mut state, P0, &[color], 4);
+        let mana_before = state.players[0].mana_pool;
+        let life_after = state.players[0].life - i32::from(def(name).mana_value);
+        cast(&mut state, spell, &[]);
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(state.stack[0].v4.cast_method, Some(CastMethodV4::Normal));
+        assert_eq!(state.players[0].life, life_after);
+        assert_eq!(state.players[0].mana_pool, mana_before);
+        assert!(!state.objects.get(tapper).tapped);
+
+        // Keep the recorded life payment and relabel every live copy of
+        // the method. A printed tap cost cannot justify this cast.
+        let mut changed = state.clone();
+        let item = &mut changed.stack[0].v4;
+        item.cast_method = Some(CastMethodV4::Alternative);
+        let contract = item.source_contract.as_mut().unwrap();
+        contract.cast_method = CastMethodV4::Alternative;
+        contract
+            .spell_cast_origin
+            .as_mut()
+            .unwrap()
+            .finalized_method = item.cast_method;
+        changed
+            .objects
+            .get_mut(spell)
+            .v4
+            .spell_cast_origin
+            .as_mut()
+            .unwrap()
+            .finalized_method = item.cast_method;
+        assert!(matches!(
+            engine::advance_until_decision(&mut changed),
+            Decision::Halted { .. }
+        ));
+
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        settled(&mut restored);
+        assert_eq!(zone(&restored, spell), Zone::Battlefield);
+        assert_eq!(restored.players[0].mana_pool, mana_before);
+        assert_eq!(restored.players[0].life, life_after);
+    }
+}
+
+#[test]
+fn future_sight_and_citadel_keep_library_convoke_and_life_as_separate_choices() {
+    use mtg_kernel::engine::CastMode;
+    use mtg_kernel::state::CastMethodV4;
+    for player in [P0, P1] {
+        let mut state = islands();
+        state.active_player = player;
+        state.priority_player = player;
+        put(&mut state, player, "Bolas's Citadel", Zone::Battlefield);
+        put(&mut state, player, "Future Sight", Zone::Battlefield);
+        let inspector = put(&mut state, player, "Thraben Inspector", Zone::Battlefield);
+        let soul = put(&mut state, player, "Martyr's Soul", Zone::Library);
+        pool(&mut state, player, &[ManaColor::W], 1);
+        let before = state.players[player.index()].mana_pool;
+        cast(&mut state, soul, &[]);
+        let prompt = next(&mut state);
+        assert!(matches!(&prompt, Decision::ChooseCastMode { options, .. }
+            if options == &[CastMode::Normal, CastMode::Alternative]));
+        let mut normal: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(next(&mut normal), prompt);
+        act(&mut normal, Action::ChooseCastMode(CastMode::Normal));
+        settled(&mut normal);
+        assert_eq!(normal.players[player.index()].life, 17);
+        assert_eq!(normal.players[player.index()].mana_pool, before);
+        assert!(!normal.objects.get(inspector).tapped);
+        assert_eq!(zone(&normal, soul), Zone::Battlefield);
+
+        act(&mut state, Action::ChooseCastMode(CastMode::Alternative));
+        assert!(matches!(next(&mut state), Decision::ChooseEffectTargets {
+            legal_targets, can_finish: false, ..
+        } if legal_targets.contains(&Target::Object(inspector))));
+        act(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(inspector)),
+        );
+        act(&mut state, Action::FinishEffectSelection);
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(
+            state.stack[0].v4.cast_method,
+            Some(CastMethodV4::Alternative)
+        );
+        assert!(state.objects.get(inspector).tapped);
+        assert_eq!(state.players[player.index()].life, 20);
+        assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        settled(&mut restored);
+        assert_eq!(zone(&restored, soul), Zone::Battlefield);
+    }
+}
+
+#[test]
+fn future_sight_restores_force_of_will_before_targeting_and_charges_full_mana() {
+    use mtg_kernel::engine::CastMode;
+    use mtg_kernel::state::CastMethodV4;
+
+    for blue_in_hand in [false, true] {
+        let mut state = islands();
+        put(&mut state, P0, "Future Sight", Zone::Battlefield);
+        let force = put(&mut state, P0, "Force of Will", Zone::Library);
+        if blue_in_hand {
+            put(&mut state, P0, "Brainstorm", Zone::Hand);
+        }
+        state.priority_player = P1;
+        let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, P1, &[ManaColor::R], 0);
+        cast(&mut state, bolt, &[Target::Player(P0)]);
+        act(&mut state, Action::Pass);
+        pool(&mut state, P0, &[ManaColor::U; 2], 3);
+        cast(&mut state, force, &[]);
+        assert!(
+            matches!(next(&mut state), Decision::ChooseTargets { spell, .. } if spell == force)
+        );
+        // The original announcement records None before target selection.
+        assert_eq!(state.engine.pending_cast.as_ref().unwrap().cast_mode, None);
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let mut forged: GameState = serde_json::from_slice(&bytes).unwrap();
+        forged.engine.pending_cast.as_mut().unwrap().cast_mode = Some(CastMode::Alternative);
+        assert!(matches!(
+            engine::advance_until_decision(&mut forged),
+            Decision::Halted { .. }
+        ));
+
+        let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
+        choose_target(&mut restored, Target::Object(bolt));
+        assert!(matches!(
+            next(&mut restored),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(
+            restored.stack.last().unwrap().v4.cast_method,
+            Some(CastMethodV4::Normal)
+        );
+        assert_eq!(restored.players[0].mana_pool, [0; 6]);
+        settled(&mut restored);
+        assert_eq!(zone(&restored, force), Zone::Graveyard);
+        assert_eq!(zone(&restored, bolt), Zone::Graveyard);
+        assert_eq!(restored.players[0].life, 20);
+        assert_eq!(restored.players[0].hand.len(), usize::from(blue_in_hand));
+    }
+}
+
 /// A spell with its own alternative cost (Force of Will) cast from the top
 /// through Bolas's Citadel pays life equal to its mana value, with no cost
 /// choice, and keeps its target through the cast.

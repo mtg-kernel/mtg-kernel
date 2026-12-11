@@ -767,6 +767,14 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Check Chain and Lutri copy creation and departure at the step limit
+        if: matrix.group == 'eternal'
+        run: |
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
+            chain_of_smog_copy_carries_its_creation_crossing \
+            a_resumed_chain_copy_departure_crossing_settles_as_the_bound_halt \
+            lutri_copy_carries_its_creation_crossing
+
       # This group builds the Eternal catalog library's test binary (the
       # samples above, the checks and the library filters). The integration
       # suites build the plain library instead, in eternal-integration-build,
@@ -788,6 +796,9 @@ jobs:
           # the test build and the small targets.
           cargo clippy --release --locked -p mtg-kernel --lib --features eternal-fixtures -- -D warnings
           cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures,m5-driver-fixtures -- -D warnings
+          # Reuse the Eternal library binary for Storm restore, replay,
+          # controller changes, infoset export and identity renumbering.
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures engine::tests::storm_ a_flusterstorm_copy_aimed_at_its_own_spell_restores_and_plays_on redirected_storm:: storm_copy_finalizations_export_and_restore
           # The FlatV9 exports the parity step below reads, written by tests
           # these filters run (flat_policy_v6::).
           export MTG_KERNEL_FLAT_V9_PARITY_OUT="$PWD/flat-v9-parity.json"
@@ -814,6 +825,10 @@ jobs:
             test_features_v12.RustParityTests test_features_v12_action_coverage test_features_v12_validator_copy \
             test_features_v13.SuccessorTests.test_staged_hidden_sources_above_a_stack_target_match_native_and_v12 \
             test_features_v13.SuccessorTests.test_staged_granted_face_down_source_matches_native_and_v12
+
+      - name: Check Animate Dead entry, flicker and publication at the step limit
+        if: matrix.group == 'eternal'
+        run: python python/tools/run_rust_lib_filters.py --features eternal-fixtures animate_dead_entry_crossing_leaves_no_animating_record animate_dead_confluence_crossings_stop_at_exile_return_and_first_scion animate_dead_publication_stops_before_placing_waiting_triggers animate_dead_abort_receipt_stops_before_priority_reset
 
       # The library tests and all other targets are disjoint, so the two
       # halves of the workspace suite run as parallel jobs: this group runs
