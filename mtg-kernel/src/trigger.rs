@@ -5946,10 +5946,12 @@ fn triggers_from_events(
     collect!(crate::fishing_pole_v39::lifecycle::collect);
     collect!(crate::arahbo_v1::collect);
     if events.is_empty() {
-        // Nothing can match an empty batch; only the use-ledger pruning
-        // above is observable. Premodern wave P1a's hooks queue triggers
-        // without an event (Goblin Vandal's "attacks and isn't blocked", as
-        // blockers are declared), so its queue is drained here too.
+        // Guide of Souls pays energy without committing an event. Its
+        // reflexive ability joins this checkpoint before priority (603.12).
+        #[cfg(feature = "eternal-fixtures")]
+        new_triggers.extend(crate::eternal_legacy_e5b_v1::take_queued_triggers(state));
+        // Goblin Vandal queues "attacks and isn't blocked" as blockers
+        // are declared, also without a committed event (Premodern wave P1a).
         #[cfg(feature = "eternal-fixtures")]
         new_triggers.extend(crate::eternal_premodern_p1a_v1::delayed_triggers(
             state, events,

@@ -992,9 +992,7 @@ fn guide_of_souls_counter_crossing_grants_no_flying_or_angel_type() {
     state.eternal_v1.get_or_insert_with(Default::default).energy[0] = 3;
     declare_attack(&mut state, vec![angler]);
     // Pay {E}{E}{E}; the reflexive trigger targets the attacking Angler.
-    // The engine places the queued reflexive trigger at its next trigger
-    // collection (the payment commits no event of its own), so the players
-    // pass and declare no blockers until it is on the stack.
+    // Targeting and the counter crossing both happen before blockers.
     let answers = Answers {
         x: Some(0),
         target: Some(Target::Object(angler)),
@@ -1017,7 +1015,6 @@ fn guide_of_souls_counter_crossing_grants_no_flying_or_angel_type() {
             .answer(&decision)
             .unwrap_or_else(|| match &decision {
                 Decision::CastSpellOrPass { .. } => Action::Pass,
-                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
                 Decision::OrderTriggers { pending, .. } => {
                     Action::OrderTriggers((0..pending.len()).collect())
                 }
@@ -1034,6 +1031,7 @@ fn guide_of_souls_counter_crossing_grants_no_flying_or_angel_type() {
         issue_and_step_for_test(&mut state, action).unwrap();
     }
     assert!(reached, "the reflexive trigger never reached the stack");
+    assert_eq!(state.step, Step::DeclareAttackers);
     assert!(state.engine.combat.attackers.contains(&angler));
     let counter = |event: &CommittedEvent| matches!(event, CommittedEvent::PlusOneCountersAdded { object, .. } if *object == angler);
     let angel = |scene: &GameState| {

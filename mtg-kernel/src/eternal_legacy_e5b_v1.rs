@@ -1421,6 +1421,12 @@ pub(crate) fn delayed_triggers(
     note_land_cards_to_graveyard(state, events);
     note_city_blessing(state);
     end_step_triggers(state, events);
+    take_queued_triggers(state)
+}
+
+/// Some resolving instructions queue an ability without committing an event.
+/// Collect those abilities even when there is no event bookkeeping to do.
+pub(crate) fn take_queued_triggers(state: &mut GameState) -> Vec<PendingTrigger> {
     let Some(eternal) = state.eternal_v1.as_mut() else {
         return Vec::new();
     };
