@@ -6541,7 +6541,13 @@ fn ordinary_convoke_from_the_graveyard_uses_bilbo_and_trinisphere_totals() {
 
 /// Pay the top card's printed cost with one tap and the remaining mana.
 /// The first priority decision after payment used to halt on this route.
-fn library_cast_with_one_tap(state: &mut GameState, spell: ObjectId, tapper: ObjectId, total: u16) {
+fn library_cast_with_one_tap(
+    state: &mut GameState,
+    spell: ObjectId,
+    grant: ObjectId,
+    tapper: ObjectId,
+    total: u16,
+) {
     use mtg_kernel::state::{CastMethodV4, SpellCastRouteV4};
 
     assert_eq!(state.players[0].library.first(), Some(&spell));
@@ -6603,6 +6609,37 @@ fn library_cast_with_one_tap(state: &mut GameState, spell: ObjectId, tapper: Obj
         public_observation(&restored).unwrap(),
         public_observation(state).unwrap()
     );
+    // A completed cast retains its original permission if the permanent
+    // leaves. A missing or mismatched announcement must still fail.
+    let mut departed = state.clone();
+    mtg_kernel::event::propose_and_commit(
+        &mut departed,
+        mtg_kernel::event::ProposedEvent::zone_change(grant, Zone::Graveyard),
+    );
+    let mut departed: GameState =
+        serde_json::from_slice(&serde_json::to_vec(&departed).unwrap()).unwrap();
+    for change in 0..3 {
+        let mut invalid = departed.clone();
+        let casts = &mut invalid.eternal_v1.as_mut().unwrap().e5a.library_casts;
+        let index = casts
+            .iter()
+            .position(|cast| cast.card.object == spell)
+            .unwrap();
+        match change {
+            0 => {
+                casts.remove(index);
+            }
+            1 => casts[index].card.zone_change_count += 1,
+            _ => casts[index].holder = P1,
+        }
+        assert!(matches!(
+            engine::advance_until_decision(&mut invalid),
+            Decision::Halted { .. }
+        ));
+    }
+    settled(&mut departed);
+    assert_eq!(zone(&departed, grant), Zone::Graveyard);
+    assert_eq!(zone(&departed, spell), Zone::Battlefield);
     settled(state);
     settled(&mut restored);
     assert_eq!(zone(state, spell), Zone::Battlefield);
@@ -6628,7 +6665,7 @@ fn future_sight_convokes_martyrs_soul_from_the_library_and_restores_on_stack() {
 
     // Bilbo reduces {2}{W} to {1}{W}. Only the Inspector needs to tap.
     pool(&mut state, P0, &[ManaColor::W], 0);
-    library_cast_with_one_tap(&mut state, soul, inspector, 2);
+    library_cast_with_one_tap(&mut state, soul, sight, inspector, 2);
     assert!(!state.objects.get(bilbo).tapped);
     assert_eq!(power_toughness(&state, soul), (5, 4), "no tapped lands");
 }
@@ -6645,6 +6682,6 @@ fn mystic_forge_improvises_kappa_cannoneer_from_the_library_and_restores_on_stac
 
     // The Forge itself is the only artifact available to pay the last {1}.
     pool(&mut state, P0, &[ManaColor::U], 4);
-    library_cast_with_one_tap(&mut state, kappa, forge, 6);
+    library_cast_with_one_tap(&mut state, kappa, forge, forge, 6);
     assert_eq!(power_toughness(&state, kappa), (5, 5), "its own entry");
 }

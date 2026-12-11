@@ -613,6 +613,64 @@ fn bolas_citadel_casts_from_the_top_paying_life_and_plays_lands_from_it() {
     assert_eq!(state.players[1].life, 10);
 }
 
+#[test]
+fn citadel_life_payment_does_not_offer_a_printed_library_tap_payment() {
+    use mtg_kernel::state::CastMethodV4;
+
+    for (name, payer, color) in [
+        ("Martyr's Soul", "Thraben Inspector", ManaColor::W),
+        ("Kappa Cannoneer", "Voltaic Key", ManaColor::U),
+    ] {
+        let mut state = islands();
+        put(&mut state, P0, "Bolas's Citadel", Zone::Battlefield);
+        let tapper = put(&mut state, P0, payer, Zone::Battlefield);
+        let spell = put(&mut state, P0, name, Zone::Library);
+        // Either printed tap payment would be affordable with an ordinary
+        // permission. The Citadel alone only permits the life payment.
+        pool(&mut state, P0, &[color], 4);
+        let mana_before = state.players[0].mana_pool;
+        let life_after = state.players[0].life - i32::from(def(name).mana_value);
+        cast(&mut state, spell, &[]);
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(state.stack[0].v4.cast_method, Some(CastMethodV4::Normal));
+        assert_eq!(state.players[0].life, life_after);
+        assert_eq!(state.players[0].mana_pool, mana_before);
+        assert!(!state.objects.get(tapper).tapped);
+
+        // Keep the recorded life payment and relabel every live copy of
+        // the method. A printed tap cost cannot justify this cast.
+        let mut changed = state.clone();
+        let item = &mut changed.stack[0].v4;
+        item.cast_method = Some(CastMethodV4::Alternative);
+        let contract = item.source_contract.as_mut().unwrap();
+        contract.cast_method = CastMethodV4::Alternative;
+        contract
+            .spell_cast_origin
+            .as_mut()
+            .unwrap()
+            .finalized_method = item.cast_method;
+        changed
+            .objects
+            .get_mut(spell)
+            .v4
+            .spell_cast_origin
+            .as_mut()
+            .unwrap()
+            .finalized_method = item.cast_method;
+        assert!(matches!(
+            engine::advance_until_decision(&mut changed),
+            Decision::Halted { .. }
+        ));
+
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        settled(&mut restored);
+        assert_eq!(zone(&restored, spell), Zone::Battlefield);
+        assert_eq!(restored.players[0].mana_pool, mana_before);
+        assert_eq!(restored.players[0].life, life_after);
+    }
+}
+
 /// A spell with its own alternative cost (Force of Will) cast from the top
 /// through Bolas's Citadel pays life equal to its mana value, with no cost
 /// choice, and keeps its target through the cast.
