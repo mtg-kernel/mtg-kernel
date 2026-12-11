@@ -799,6 +799,14 @@ jobs:
         run: |
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures native_flat_tensorizer_v2::tests::
 
+      - name: Check live and archived optional-cost offers in infoset exports
+        if: matrix.group == 'eternal'
+        run: |
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
+            resolved_hand_offer_exports_only_referenced_handles \
+            reckless_impulse_optional_cost_offer_exports_and_resumes \
+            resolved_retrace_offer_exports_after_reclamation_shuffles_the_discarded_land
+
       - name: Check FlatV9 Cube Rust to Python parity
         if: matrix.group == 'eternal' && runner.os == 'Linux'
         run: |
