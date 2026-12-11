@@ -265,6 +265,43 @@ fn sanitize_clears_exactly_the_flat_v9_fields() {
     assert_eq!(serde_json::to_value(&dirty).unwrap(), before);
 }
 
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn popular_restricted_mana_preserves_flat_v9_classes_and_refuses_unlisted_units() {
+    use crate::card_def::ManaSpendRestrictionDef as R;
+    use crate::mana::ManaColor;
+    use crate::rl::PublicRestrictedManaV1;
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (session, mut observation) = observation_fixture_v1(actor);
+        let extension = extension_v1(session.game_state(), &observation).unwrap();
+        let unit = |restriction| PublicRestrictedManaV1 {
+            color: ManaColor::R,
+            restriction,
+            source_card_def: 1,
+            source: None,
+        };
+        let mut pools = [Vec::new(), Vec::new()];
+        pools[actor.index()] = vec![unit(R::CreatureSpell), unit(R::PowerstoneV1)];
+        pools[actor.opponent().index()] =
+            vec![unit(R::NoncreatureSpellV1), unit(R::LegendarySpell)];
+        observation.projection.restricted_mana = Some(pools);
+        assert_eq!(
+            columns_v1(&observation, &extension).unwrap().state[12..20],
+            [0.1, 0.1, 0.0, 0.0, 0.0, 0.0, 0.1, 0.1]
+        );
+        for seat in [PlayerId::P0, PlayerId::P1] {
+            let mut unsupported = observation.clone();
+            unsupported.projection.restricted_mana.as_mut().unwrap()[seat.index()]
+                .push(unit(R::InstantOrSorcerySpellV1));
+            assert_eq!(
+                columns_v1(&unsupported, &extension).unwrap_err(),
+                FlatDecisionErrorV2::UnsupportedVisibleObservation
+            );
+        }
+    }
+}
+
 #[test]
 fn flat_v9_columns_read_each_public_field() {
     for actor in [PlayerId::P0, PlayerId::P1] {
