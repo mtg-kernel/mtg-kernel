@@ -1,4 +1,5 @@
 //! Native rules scenarios for the December field sample, lane W03.
+#![cfg(feature = "popular-202612-fixtures")]
 use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::event::{self, ProposedEvent};
