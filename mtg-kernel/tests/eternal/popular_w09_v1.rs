@@ -384,6 +384,9 @@ fn hopeless_nightmare_opponent_discards_then_loses_two_even_if_empty() {
                     ..
                 })
             ));
+            let mut missing = state.clone();
+            missing.engine.pending_discard = None;
+            assert!(mtg_kernel::effect::validate_pending_effect_choice(&missing).is_err());
             assert_eq!(state.players[1].life, 20);
             act(&mut state, Action::Discard(vec![card]));
             assert_eq!(zone(&state, card), Zone::Graveyard);
@@ -392,6 +395,34 @@ fn hopeless_nightmare_opponent_discards_then_loses_two_even_if_empty() {
         assert_eq!(state.players[1].life, 18);
         assert_eq!(state.players[0].life, 20);
         assert_eq!(zone(&state, nightmare), Zone::Battlefield);
+
+        // Play through the separate death trigger with only one activation,
+        // as in the G07/G08 public game. Restore the prompt and the answer.
+        let first = state.players[0].library[0];
+        let second = state.players[0].library[1];
+        pool(&mut state, P0, &[ManaColor::B], 2);
+        act(&mut state, Action::ActivateAbility(nightmare, 0));
+        assert!(matches!(
+            settle(&mut state),
+            Some(Decision::ChooseEffectTargets {
+                player: P0,
+                max_targets: 2,
+                ..
+            })
+        ));
+        assert_eq!(zone(&state, nightmare), Zone::Graveyard);
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        for game in [&mut state, &mut restored] {
+            act(game, Action::ChooseEffectTarget(Target::Object(second)));
+            act(game, Action::FinishEffectSelection);
+        }
+        restored = serde_json::from_slice(&serde_json::to_vec(&restored).unwrap()).unwrap();
+        settled(&mut restored);
+        settled(&mut state);
+        assert_eq!(state.players[0].library[0], first);
+        assert_eq!(state.players[0].library.last(), Some(&second));
+        assert_eq!(restored.players, state.players);
     }
 }
 
