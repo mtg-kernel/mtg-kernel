@@ -3,6 +3,7 @@
 
 use mtg_kernel::card_def::{card_id_by_name, Keywords, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, Decision, OptionalCostChoice};
+use mtg_kernel::event::CommittedEvent;
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
@@ -501,6 +502,155 @@ fn tablet_leftover_red_can_pay_for_a_sorcery_but_not_a_permanent() {
     assert_eq!(s.players[0].restricted_mana_pool.0.len(), 1);
     assert!(!castable(&mut s, artifact));
     assert!(castable(&mut s, chain));
+}
+
+fn assert_tablet_mana(state: &GameState, tablet: ObjectId, ordinary: u8, restricted: usize) {
+    use mtg_kernel::card_def::ManaSpendRestrictionDef;
+    use mtg_kernel::mana::RestrictedManaUnitV1;
+    use mtg_kernel::state::ObjectLinkV4;
+
+    let mut expected = [0; 6];
+    expected[ManaColor::R.pool_index()] = ordinary;
+    assert_eq!(state.players[0].mana_pool, expected);
+    let red = RestrictedManaUnitV1 {
+        color: ManaColor::R,
+        restriction: ManaSpendRestrictionDef::InstantOrSorcerySpellV1,
+        source: ObjectLinkV4 {
+            object: tablet,
+            zone_change_count: state.objects.get(tablet).zone_change_count,
+        },
+        source_card_def: id(TABLET),
+    };
+    assert_eq!(
+        state.players[0].restricted_mana_pool.0,
+        vec![red; restricted]
+    );
+}
+
+#[test]
+fn tablet_floating_red_pays_the_pip_and_leaves_one_restricted_red() {
+    let mut s = plains();
+    let tablet = put(&mut s, P0, TABLET, Zone::Battlefield);
+    let strike = put(&mut s, P0, "Lightning Strike", Zone::Hand);
+    let star = put(&mut s, P0, "Chromatic Star", Zone::Hand);
+    let bolt = put(&mut s, P0, "Lightning Bolt", Zone::Hand);
+    pool(&mut s, P0, &[ManaColor::R], 0);
+
+    cast(&mut s, strike, &[Target::Player(P1)]);
+    settled(&mut s);
+    assert!(s.objects.get(tablet).tapped);
+    assert_tablet_mana(&s, tablet, 0, 1);
+    assert!(!castable(&mut s, star));
+    assert!(engine::step(&mut s, Action::CastSpell(star)).is_err());
+    cast(&mut s, bolt, &[Target::Player(P1)]);
+    settled(&mut s);
+    assert_eq!(life(&s, P1), 14);
+    assert_tablet_mana(&s, tablet, 0, 0);
+}
+
+#[test]
+fn tablet_ordinary_and_wide_generic_payments_keep_the_surplus_and_events() {
+    use CommittedEvent::{ManaAdded, Tap};
+
+    // Exsanguinate is FDN-only. Day of Black Sun has the same {X}{B}{B}
+    // cost here. At X = 255, floating red plus the double tap reaches 256.
+    for (x, floating) in [(2, 1), (255, 254)] {
+        let mut s = plains();
+        let tablet = put(&mut s, P0, TABLET, Zone::Battlefield);
+        let spell = put(&mut s, P0, "Day of Black Sun", Zone::Hand);
+        let bolt = put(&mut s, P0, "Lightning Bolt", Zone::Hand);
+        pool(&mut s, P0, &[ManaColor::B; 2], 0);
+        s.players[0].mana_pool[ManaColor::R.pool_index()] = floating;
+
+        cast_with_x(&mut s, spell, x, &[]);
+        assert_eq!(s.stack.last().unwrap().v4.x_value, x);
+        assert!(s.objects.get(tablet).tapped);
+        assert_tablet_mana(&s, tablet, 0, 1);
+        let events: Vec<_> = s
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| matches!(event, Tap { .. } | ManaAdded { .. }))
+            .cloned()
+            .collect();
+        let red = ManaAdded {
+            player: P0,
+            colors: vec![ManaColor::R],
+        };
+        assert_eq!(events, [Tap { object: tablet }, red.clone(), red]);
+        settled(&mut s);
+        cast(&mut s, bolt, &[Target::Player(P1)]);
+        settled(&mut s);
+        assert_eq!(life(&s, P1), 17);
+        assert_tablet_mana(&s, tablet, 0, 0);
+    }
+}
+
+#[test]
+fn tablet_second_tap_owns_the_surplus_after_spending_the_first_double() {
+    let mut s = plains();
+    let first = put(&mut s, P0, TABLET, Zone::Battlefield);
+    let second = put(&mut s, P0, TABLET, Zone::Battlefield);
+    let spell = put(&mut s, P0, "Breath Weapon", Zone::Hand);
+    // The first tap pays {R} and one generic. Only the second tap has
+    // anything left after paying the other generic.
+    cast(&mut s, spell, &[]);
+    settled(&mut s);
+    let taps: Vec<_> = s
+        .engine
+        .event_history
+        .iter()
+        .filter_map(|event| match event {
+            CommittedEvent::Tap { object } => Some(*object),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(taps, [first, second]);
+    assert_tablet_mana(&s, second, 0, 1);
+}
+
+#[test]
+fn tablet_manual_taps_preserve_floating_red_near_the_pool_limit() {
+    use mtg_kernel::state::{AbilityKindV4, AbilityUseV4};
+
+    for (floating, double) in [(254, false), (254, true), (255, true)] {
+        let mut s = plains();
+        let tablet = put(&mut s, P0, TABLET, Zone::Battlefield);
+        s.players[0].mana_pool[ManaColor::R.pool_index()] = floating;
+        let action = if double {
+            Action::ActivateManaAbilityChoice(tablet, ManaColor::R)
+        } else {
+            Action::ActivateManaAbility(tablet)
+        };
+        act(&mut s, action);
+        assert!(s.engine.halted.is_none());
+        assert!(s.stack.is_empty());
+        let source = s.objects.get(tablet);
+        assert!(source.tapped);
+        assert_eq!(
+            source.v4.ability_uses_this_turn,
+            [AbilityUseV4 {
+                ability_kind: AbilityKindV4::Mana,
+                ability_index: u16::from(double),
+                uses: 1,
+            }]
+        );
+        assert_eq!(
+            &s.engine.event_history[..],
+            &[
+                CommittedEvent::Tap { object: tablet },
+                CommittedEvent::ManaAdded {
+                    player: P0,
+                    colors: vec![ManaColor::R; if double { 2 } else { 1 }],
+                },
+            ]
+        );
+        if double {
+            assert_tablet_mana(&s, tablet, floating, 2);
+        } else {
+            assert_tablet_mana(&s, tablet, 255, 0);
+        }
+    }
 }
 
 fn cast_with_x(state: &mut GameState, spell: ObjectId, x: u16, targets: &[Target]) {
