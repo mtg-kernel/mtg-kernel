@@ -291,6 +291,46 @@ fn authenticated_restricted_unit_v60(state: &GameState, unit: &RestrictedManaUni
     }
 }
 
+/// Ordinary and restricted mana live in separate stores. A spell may use
+/// more than 255 of one color across those stores, even though each ordinary
+/// lane is a byte. Keep the running balance wide until the solution is known.
+struct FloatingPool {
+    available: [u32; 6],
+    eligible: Vec<(usize, ManaColor)>,
+}
+
+impl FloatingPool {
+    fn ordinary(pool: [u8; 6]) -> Self {
+        Self {
+            available: pool.map(u32::from),
+            eligible: Vec::new(),
+        }
+    }
+
+    /// Each tap's primary unit was spent directly. Only its surplus was
+    /// credited to the running balance. Spend eligible restricted units in
+    /// their original order before narrowing the ordinary portion of the plan.
+    fn record_spending(self, remaining: [u32; 6], plan: &mut PaymentPlan) -> Option<()> {
+        let mut spent = self.available;
+        for (i, count) in spent.iter_mut().enumerate() {
+            *count = count
+                .checked_add(u32::from(plan.surplus[i]))?
+                .checked_sub(remaining[i])?;
+        }
+        for (index, color) in self.eligible {
+            let count = &mut spent[color.pool_index()];
+            if *count > 0 {
+                *count -= 1;
+                plan.restricted_pool_used.push(index);
+            }
+        }
+        for (amount, count) in plan.pool_used.iter_mut().zip(spent) {
+            *amount = u8::try_from(count).ok()?;
+        }
+        Some(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spell_floating_pool(
     state: &GameState,
@@ -303,9 +343,15 @@ fn spell_floating_pool(
     colorless_eldrazi_spell: bool,
     noncreature_spell: bool,
     #[cfg(feature = "popular-202612-fixtures")] instant_or_sorcery: bool,
-) -> [u8; 6] {
-    let mut pool = state.players[player.index()].mana_pool;
-    for unit in &state.players[player.index()].restricted_mana_pool.0 {
+) -> FloatingPool {
+    let seat = &state.players[player.index()];
+    let mut pool = FloatingPool::ordinary(seat.mana_pool);
+    // Only the opt-in instant/sorcery payment path admits Tablet's double.
+    // Preserve the existing pool limit for the other payment contracts.
+    let limit = u32::from(u8::MAX);
+    #[cfg(feature = "popular-202612-fixtures")]
+    let limit = if instant_or_sorcery { u32::MAX } else { limit };
+    for (index, unit) in seat.restricted_mana_pool.0.iter().enumerate() {
         if authenticated_restricted_unit_v60(state, unit)
             && restriction_permits(
                 unit.restriction,
@@ -320,56 +366,12 @@ fn spell_floating_pool(
                 instant_or_sorcery,
             )
         {
-            pool[unit.color.pool_index()] = pool[unit.color.pool_index()].saturating_add(1);
+            let amount = &mut pool.available[unit.color.pool_index()];
+            *amount = amount.saturating_add(1).min(limit);
+            pool.eligible.push((index, unit.color));
         }
     }
     pool
-}
-
-#[allow(clippy::too_many_arguments)]
-fn separate_restricted_spending(
-    plan: &mut PaymentPlan,
-    state: &GameState,
-    player: PlayerId,
-    creature_spell: bool,
-    legendary_spell: bool,
-    spell_subtypes: &[u16],
-    all_creature_types: bool,
-    artifact_spell: bool,
-    colorless_eldrazi_spell: bool,
-    noncreature_spell: bool,
-    #[cfg(feature = "popular-202612-fixtures")] instant_or_sorcery: bool,
-) {
-    {
-        for (index, unit) in state.players[player.index()]
-            .restricted_mana_pool
-            .0
-            .iter()
-            .enumerate()
-        {
-            if !authenticated_restricted_unit_v60(state, unit)
-                || !restriction_permits(
-                    unit.restriction,
-                    creature_spell,
-                    legendary_spell,
-                    spell_subtypes,
-                    all_creature_types,
-                    artifact_spell,
-                    colorless_eldrazi_spell,
-                    noncreature_spell,
-                    #[cfg(feature = "popular-202612-fixtures")]
-                    instant_or_sorcery,
-                )
-            {
-                continue;
-            }
-            let used = &mut plan.pool_used[unit.color.pool_index()];
-            if *used > 0 {
-                *used -= 1;
-                plan.restricted_pool_used.push(index);
-            }
-        }
-    }
 }
 
 /// Parallel source alternatives may refer to the same physical permanent:
@@ -390,10 +392,10 @@ fn record_tablet_surplus(
     state: &GameState,
     sources: &[ManaSource],
     choices: Option<&SpellSourceChoicesV1>,
-    remaining: &[u8; 6],
+    remaining: &[u32; 6],
 ) {
     let red = ManaColor::R.pool_index();
-    let mut unspent = remaining[red].min(plan.surplus[red]);
+    let mut unspent = remaining[red].min(u32::from(plan.surplus[red]));
     for &(token, color) in plan.taps.iter().rev() {
         if unspent == 0 {
             break;
@@ -411,7 +413,7 @@ fn record_tablet_surplus(
                 .expect("each spell tap has a planned source");
             (source, token)
         };
-        let kept = unspent.min(source.yield_per_tap.saturating_sub(1));
+        let kept = unspent.min(u32::from(source.yield_per_tap.saturating_sub(1)));
         if kept != 0 && crate::popular_w07_v1::tablet(state, id) {
             plan.tablet_surplus.push(id);
         }
@@ -463,7 +465,7 @@ fn noncast_payment_admits_v1(unit: &RestrictedManaUnitV1) -> bool {
 /// restricted units `noncast_payment_admits_v1` admits join a projected
 /// ordinary pool, as `plan_activation_mana_v1` admits ability mana, and the
 /// returned plan spends them before ordinary mana of the same color (the
-/// convention of `separate_restricted_spending`), so the payment committer
+/// convention of `FloatingPool::record_spending`), so the payment committer
 /// removes exactly those units. Without such units this is `plan` itself.
 pub(crate) fn plan_noncast_payment_v1(
     state: &GameState,
@@ -542,29 +544,14 @@ pub fn can_pay_spell(
         #[cfg(feature = "popular-202612-fixtures")]
         false,
     );
-    let mut plan = solve_with_policy(
+    solve_with_policy(
         cost,
         x_value,
         pool,
         &sources,
         PipManaPolicyV72::for_state(state),
     )
-    .filter(|plan| life_payment_affordable(plan.life_paid, state.players[player.index()].life))?;
-    separate_restricted_spending(
-        &mut plan,
-        state,
-        player,
-        creature_spell,
-        false,
-        &[],
-        false,
-        false,
-        false,
-        false,
-        #[cfg(feature = "popular-202612-fixtures")]
-        false,
-    );
-    Some(plan)
+    .filter(|plan| life_payment_affordable(plan.life_paid, state.players[player.index()].life))
 }
 
 /// Owned-pip counterpart to `can_pay` for serialized resolution-time costs.
@@ -622,7 +609,7 @@ fn plan_owned_from_sources_v1(
         false,
     );
     let mut plan = PaymentPlan::default();
-    let mut pool_remaining = pool;
+    let mut pool_remaining = pool.available;
     let mut used = vec![false; sources.len()];
     if !solve_pips(
         pips,
@@ -640,20 +627,7 @@ fn plan_owned_from_sources_v1(
     ) {
         return None;
     }
-    separate_restricted_spending(
-        &mut plan,
-        state,
-        player,
-        false,
-        false,
-        &[],
-        false,
-        false,
-        false,
-        false,
-        #[cfg(feature = "popular-202612-fixtures")]
-        false,
-    );
+    pool.record_spending(pool_remaining, &mut plan)?;
     life_payment_affordable(plan.life_paid, state.players[player.index()].life).then_some(plan)
 }
 
@@ -859,7 +833,7 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
     );
 
     let mut plan = PaymentPlan::default();
-    let mut pool_remaining = pool;
+    let mut pool_remaining = pool.available;
     let mut used = vec![false; sources.len()];
     if !solve_pips_with_mana_policy_v72(
         pips,
@@ -879,20 +853,7 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
     if instant_or_sorcery {
         record_tablet_surplus(&mut plan, state, &sources, None, &pool_remaining);
     }
-    separate_restricted_spending(
-        &mut plan,
-        state,
-        player,
-        creature_spell,
-        legendary_spell,
-        spell_subtypes,
-        all_creature_types,
-        artifact_spell,
-        colorless_eldrazi_spell,
-        !creature_spell,
-        #[cfg(feature = "popular-202612-fixtures")]
-        instant_or_sorcery,
-    );
+    pool.record_spending(pool_remaining, &mut plan)?;
     let total_life = i64::from(plan.life_paid) + i64::from(additional_life);
     (total_life == 0 || total_life <= i64::from(state.players[player.index()].life)).then_some(plan)
 }
@@ -1108,7 +1069,7 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
         sources.push(source);
     }
     let mut plan = PaymentPlan::default();
-    let mut pool = spell_floating_pool(
+    let floating = spell_floating_pool(
         state,
         player,
         creature_spell,
@@ -1121,6 +1082,7 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
         #[cfg(feature = "popular-202612-fixtures")]
         instant_or_sorcery,
     );
+    let mut pool = floating.available;
     let mut used = vec![false; sources.len()];
     if !solve_pips_with_mana_policy_v72(
         pips,
@@ -1151,20 +1113,7 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
             true
         }
     });
-    separate_restricted_spending(
-        &mut plan,
-        state,
-        player,
-        creature_spell,
-        legendary_spell,
-        spell_subtypes,
-        all_creature_types,
-        artifact_spell,
-        colorless_eldrazi_spell,
-        !creature_spell,
-        #[cfg(feature = "popular-202612-fixtures")]
-        instant_or_sorcery,
-    );
+    floating.record_spending(pool, &mut plan)?;
     Some((plan, convoked))
 }
 
@@ -1542,7 +1491,7 @@ fn plan_excluding_sources_v1(
         .into_iter()
         .filter(|source| !excluded.contains(&source.id))
         .collect::<Vec<_>>();
-    let mut plan = solve_with_policy(
+    solve_with_policy(
         cost,
         x_value,
         spell_floating_pool(
@@ -1561,22 +1510,7 @@ fn plan_excluding_sources_v1(
         &sources,
         PipManaPolicyV72::for_state(state),
     )
-    .filter(|plan| life_payment_affordable(plan.life_paid, state.players[player.index()].life))?;
-    separate_restricted_spending(
-        &mut plan,
-        state,
-        player,
-        false,
-        false,
-        &[],
-        false,
-        false,
-        false,
-        false,
-        #[cfg(feature = "popular-202612-fixtures")]
-        false,
-    );
-    Some(plan)
+    .filter(|plan| life_payment_affordable(plan.life_paid, state.players[player.index()].life))
 }
 
 /// One-source convenience wrapper for paid mana abilities whose own tap cost
@@ -1604,19 +1538,25 @@ pub fn solve(
     pool: [u8; 6],
     sources: &[ManaSource],
 ) -> Option<PaymentPlan> {
-    solve_with_policy(cost, x_value, pool, sources, PipManaPolicyV72::Ordinary)
+    solve_with_policy(
+        cost,
+        x_value,
+        FloatingPool::ordinary(pool),
+        sources,
+        PipManaPolicyV72::Ordinary,
+    )
 }
 
 /// `solve` with the spending permission `policy` grants the pips.
 fn solve_with_policy(
     cost: &Cost,
     x_value: u8,
-    pool: [u8; 6],
+    pool: FloatingPool,
     sources: &[ManaSource],
     policy: PipManaPolicyV72,
 ) -> Option<PaymentPlan> {
     let mut plan = PaymentPlan::default();
-    let mut pool_remaining = pool;
+    let mut pool_remaining = pool.available;
     let mut used = vec![false; sources.len()];
 
     if !solve_pips(
@@ -1641,6 +1581,7 @@ fn solve_with_policy(
         return None;
     }
 
+    pool.record_spending(pool_remaining, &mut plan)?;
     Some(plan)
 }
 
@@ -1650,7 +1591,7 @@ fn solve_pips(
     pips: &[Pip],
     sources: &[ManaSource],
     used: &mut [bool],
-    pool_remaining: &mut [u8; 6],
+    pool_remaining: &mut [u32; 6],
     plan: &mut PaymentPlan,
     policy: PipManaPolicyV72,
 ) -> bool {
@@ -1677,7 +1618,7 @@ fn solve_pips_with_life_budget_v1(
     idx: usize,
     sources: &[ManaSource],
     used: &mut [bool],
-    pool_remaining: &mut [u8; 6],
+    pool_remaining: &mut [u32; 6],
     plan: &mut PaymentPlan,
     max_life_payment: i64,
     generic_needed: Option<u32>,
@@ -1739,7 +1680,7 @@ fn solve_pips_with_mana_policy_v72(
     idx: usize,
     sources: &[ManaSource],
     used: &mut [bool],
-    pool_remaining: &mut [u8; 6],
+    pool_remaining: &mut [u32; 6],
     plan: &mut PaymentPlan,
     max_life_payment: i64,
     generic_needed: Option<u32>,
@@ -1811,7 +1752,6 @@ fn solve_pips_with_mana_policy_v72(
         let pi = c.pool_index();
         if pool_remaining[pi] > 0 {
             pool_remaining[pi] -= 1;
-            plan.pool_used[pi] += 1;
             if solve_pips_with_mana_policy_v72(
                 pips,
                 idx + 1,
@@ -1827,7 +1767,6 @@ fn solve_pips_with_mana_policy_v72(
                 return true;
             }
             pool_remaining[pi] += 1;
-            plan.pool_used[pi] -= 1;
         }
     }
 
@@ -1858,7 +1797,7 @@ fn solve_pips_with_mana_policy_v72(
             let pi = c.pool_index();
             set_spell_source_used_v1(used, i, true, source_choices);
             plan.taps.push((sources[i].id, c));
-            pool_remaining[pi] += extra;
+            pool_remaining[pi] += u32::from(extra);
             plan.surplus[pi] += extra;
             if solve_pips_with_mana_policy_v72(
                 pips,
@@ -1875,7 +1814,7 @@ fn solve_pips_with_mana_policy_v72(
                 return true;
             }
             plan.surplus[pi] -= extra;
-            pool_remaining[pi] -= extra;
+            pool_remaining[pi] -= u32::from(extra);
             plan.taps.pop();
             set_spell_source_used_v1(used, i, false, source_choices);
         }
@@ -1914,7 +1853,7 @@ fn finish_spell_generic_payment_v1(
     generic: u32,
     sources: &[ManaSource],
     used: &mut [bool],
-    pool: &mut [u8; 6],
+    pool: &mut [u32; 6],
     plan: &mut PaymentPlan,
     choices: Option<&SpellSourceChoicesV1>,
 ) -> bool {
@@ -1971,7 +1910,7 @@ fn pay_generic(
     needed: u32,
     sources: &[ManaSource],
     used: &mut [bool],
-    pool_remaining: &mut [u8; 6],
+    pool_remaining: &mut [u32; 6],
     plan: &mut PaymentPlan,
 ) -> bool {
     pay_generic_with_source_choices_v1(needed, sources, used, pool_remaining, plan, None)
@@ -1981,18 +1920,16 @@ fn pay_generic_with_source_choices_v1(
     mut needed: u32,
     sources: &[ManaSource],
     used: &mut [bool],
-    pool_remaining: &mut [u8; 6],
+    pool_remaining: &mut [u32; 6],
     plan: &mut PaymentPlan,
     source_choices: Option<&SpellSourceChoicesV1>,
 ) -> bool {
     for color in GENERIC_POOL_PAYMENT_ORDER {
         let pi = color.pool_index();
         let amt = &mut pool_remaining[pi];
-        while needed > 0 && *amt > 0 {
-            *amt -= 1;
-            plan.pool_used[pi] += 1;
-            needed -= 1;
-        }
+        let spent = needed.min(*amt);
+        *amt -= spent;
+        needed -= spent;
     }
     let order = source_choices.map(|_| {
         let mut order = (0..sources.len()).collect::<Vec<_>>();
@@ -2029,7 +1966,7 @@ fn pay_generic_with_source_choices_v1(
             if extra > 0 {
                 let pi = c.pool_index();
                 let extra = u8::try_from(extra).expect("yield_per_tap is clamped to 1..=8");
-                pool_remaining[pi] += extra;
+                pool_remaining[pi] += u32::from(extra);
                 plan.surplus[pi] += extra;
             }
         }
@@ -2158,20 +2095,6 @@ pub(crate) fn plan_activation_mana_v1(
         PipManaPolicyV72::for_state(&projected),
     )
     .filter(|p| life_payment_affordable(p.life_paid, projected.players[player.index()].life))?;
-    separate_restricted_spending(
-        &mut plan,
-        &projected,
-        player,
-        false,
-        false,
-        &[],
-        false,
-        false,
-        false,
-        false,
-        #[cfg(feature = "popular-202612-fixtures")]
-        false,
-    );
     for (index, color) in allowed {
         let used = &mut plan.pool_used[color.pool_index()];
         if *used > 0 {
@@ -2766,9 +2689,10 @@ mod tests {
                      life,
                      policy| {
             let mut plan = PaymentPlan::default();
-            let mut remaining = pool;
+            let floating = FloatingPool::ordinary(pool);
+            let mut remaining = floating.available;
             let mut used = vec![false; sources.len()];
-            solve_pips_with_mana_policy_v72(
+            if !solve_pips_with_mana_policy_v72(
                 pips,
                 0,
                 sources,
@@ -2779,8 +2703,11 @@ mod tests {
                 Some(generic),
                 choices,
                 policy,
-            )
-            .then_some(plan)
+            ) {
+                return None;
+            }
+            floating.record_spending(remaining, &mut plan)?;
+            Some(plan)
         };
         let red = [src(0, &[ManaColor::R])];
         assert!(solve(

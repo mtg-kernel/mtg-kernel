@@ -587,6 +587,47 @@ fn tablet_ordinary_and_wide_generic_payments_keep_the_surplus_and_events() {
 }
 
 #[test]
+fn tablet_earthquake_uses_all_256_red_whether_floated_or_paid_automatically() {
+    for floating in [253_u8, 254, 255] {
+        for explicit in [false, true] {
+            let mut s = plains();
+            let tablet = put(&mut s, P0, TABLET, Zone::Battlefield);
+            let spell = put(&mut s, P0, "Earthquake", Zone::Hand);
+            s.players[0].mana_pool[ManaColor::R.pool_index()] = floating;
+            if explicit {
+                act(
+                    &mut s,
+                    Action::ActivateManaAbilityChoice(tablet, ManaColor::R),
+                );
+                assert_tablet_mana(&s, tablet, floating, 2);
+            }
+
+            // Earthquake costs {X}{R}. With 253 already floating, X = 254
+            // exhausts the pool. With 254 or 255, the menu reaches X = 255.
+            let x = (u16::from(floating) + 1).min(255);
+            act(&mut s, Action::CastSpell(spell));
+            assert!(matches!(
+                next(&mut s),
+                Decision::ChooseEffectOption { option_count, .. } if option_count == x + 1
+            ));
+            act(&mut s, Action::ChooseEffectOption(x));
+            let _ = next(&mut s);
+            assert_eq!(s.stack.last().unwrap().v4.x_value, x);
+            assert!(s.objects.get(tablet).tapped);
+            // Already-floating restricted red is spent first. Autopay
+            // spends the ordinary pool before tapping for the final unit.
+            let excess = floating == 255;
+            assert_tablet_mana(
+                &s,
+                tablet,
+                u8::from(excess && explicit),
+                usize::from(excess && !explicit),
+            );
+        }
+    }
+}
+
+#[test]
 fn tablet_second_tap_owns_the_surplus_after_spending_the_first_double() {
     for float_first in [false, true] {
         let mut s = plains();
