@@ -1657,7 +1657,7 @@ pub(crate) fn cannot_transform_in_place(state: &GameState, object: ObjectId) -> 
 /// `finalized_cast`, names the origin zone) and an announced cast still
 /// pending (`pending_cast_of`). An unvalidated cast row or a token created
 /// after `start` gives None (review of PR #1173 at edfd38332, finding 2).
-fn zone_and_zcc_from(
+pub(crate) fn zone_and_zcc_from(
     state: &GameState,
     object: ObjectId,
     start: usize,
