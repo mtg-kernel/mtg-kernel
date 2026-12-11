@@ -1701,7 +1701,14 @@ fn zone_and_zcc_from(
 ) -> Option<(crate::state::Zone, u32)> {
     let live = state.objects.try_get(object)?;
     let history = &state.engine.event_history;
-    let mut zone = live.zone;
+    // The engine parks phased-out permanents in Command. Phasing creates
+    // no zone change, so rewind from their battlefield incarnation.
+    let mut zone =
+        if live.zone == Zone::Command && crate::state::object_is_phased_out(state, object) {
+            Zone::Battlefield
+        } else {
+            live.zone
+        };
     let mut generation = live.zone_change_count;
     if pending_cast_of(state, object) {
         zone = live.v4.spell_cast_origin.as_ref()?.origin_zone;
