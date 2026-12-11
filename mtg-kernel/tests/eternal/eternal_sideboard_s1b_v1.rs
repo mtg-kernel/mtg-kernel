@@ -10118,6 +10118,78 @@ fn animate_dead_receipt_survives_recasting_its_aura_from_the_graveyard() {
     every_priority_action_applies(&mut state);
 }
 
+#[test]
+fn animate_dead_receipt_survives_an_aborted_graveyard_cast_and_a_funded_retry() {
+    use mtg_kernel::event::CommittedEvent;
+
+    let (mut state, animate, angler, entered) = animate_dead_receipt_then_graveyard();
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    cast(&mut state, animate, &[Target::Object(angler)]);
+    assert_eq!(zone(&state, animate), Zone::Stack);
+    assert_eq!(state.objects.get(animate).zone_change_count, entered + 2);
+
+    // The public driver has accepted the final target. Stage a shortfall
+    // before it computes payment, so the real cast rollback runs.
+    state.players[P0.index()].mana_pool[ManaColor::B.pool_index()] = 0;
+    assert!(matches!(
+        next(&mut state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    assert_eq!(zone(&state, animate), Zone::Graveyard);
+    assert_eq!(state.objects.get(animate).zone_change_count, entered + 3);
+    assert_eq!(zone(&state, angler), Zone::Graveyard);
+    assert_eq!(copy_receipts(&state), 1);
+    let mut markers = state
+        .engine
+        .event_history
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::PaidCostCardCastAbortedV1 { restored }
+                if restored.object == animate =>
+            {
+                Some((at, *restored))
+            }
+            _ => None,
+        });
+    let (at, restored) = markers.next().unwrap();
+    assert!(markers.next().is_none());
+    assert_eq!(restored.expected_zone, Zone::Graveyard);
+    assert_eq!(restored.expected_zone_change_count, entered + 3);
+    let snapshot = serde_json::to_value(&state).unwrap();
+    for mutation in 0..4 {
+        let mut altered = snapshot.clone();
+        let history = altered["engine"]["event_history"].as_array_mut().unwrap();
+        match mutation {
+            0 => {
+                history.remove(at);
+            }
+            1 => history.insert(at, history[at].clone()),
+            2 => {
+                history[at]["PaidCostCardCastAbortedV1"]["restored"]["expected_zone_change_count"] =
+                    serde_json::json!(entered + 2)
+            }
+            _ => {
+                history[at]["PaidCostCardCastAbortedV1"]["restored"]["expected_zone"] =
+                    serde_json::json!(Zone::Hand)
+            }
+        }
+        assert_copy_restore_refused(altered, Action::Pass);
+    }
+
+    let mut retry = roundtrip_snapshot(&state);
+    every_priority_action_applies(&mut retry);
+    pool(&mut retry, P0, &[ManaColor::B], 0);
+    every_priority_action_applies(&mut retry);
+    cast(&mut retry, animate, &[Target::Object(angler)]);
+    settled(&mut retry);
+    assert_eq!(zone(&retry, animate), Zone::Battlefield);
+    assert_eq!(zone(&retry, angler), Zone::Battlefield);
+    assert_eq!(retry.objects.get(animate).zone_change_count, entered + 5);
+    assert_eq!(copy_receipts(&retry), 2);
+    every_priority_action_applies(&mut roundtrip_snapshot(&retry));
+}
+
 /// Control: a first cast from the graveyard has no earlier receipt.
 #[test]
 fn a_first_animate_dead_cast_from_the_graveyard_publishes_one_receipt() {

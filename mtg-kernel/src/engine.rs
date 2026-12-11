@@ -43216,13 +43216,9 @@ fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMeth
 
 /// Issue #1030 (CR 400.7): an aborted cast moves its card to the stack and
 /// back, two zone changes that commit no `ZoneChange` or `SpellCast` event.
-/// A copy parent's payment check reconstructs a paid card's generation from
-/// later history (`object_zone_changes_after`), so an abort of a card that a
-/// stack item's `paid_cost_refs` names writes `PaidCostCardCastAbortedV1`
-/// for the incarnation it restored. Harvester's rollback marker, written
-/// since `rollback_from`, already counts the same two changes. An abort of
-/// any other card writes nothing, so a game whose aborted casts never name
-/// a live payment keeps its history bytes.
+/// Record the restored incarnation when a stack payment or a retained
+/// copy-producer publication (#1107) needs to reconstruct these moves.
+/// Harvester's reversal since `rollback_from` already covers both moves.
 fn record_paid_cost_card_cast_abort_v1(
     state: &mut GameState,
     spell: ObjectId,
@@ -43243,7 +43239,19 @@ fn record_paid_cost_card_cast_abort_v1(
             matches!(event, CommittedEvent::HarvesterCastReversedV1 { restored, .. }
                 if restored.object == spell)
         });
-    if !paid || reversed {
+    if reversed {
+        return;
+    }
+    if !paid
+        && !state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::CopyProducerAbilityPublishedV1])
+            .any(|(_, event)| {
+                matches!(event, CommittedEvent::CopyProducerAbilityPublishedV1 { publication }
+            if publication.source.source == spell)
+            })
+    {
         return;
     }
     let live = state.objects.get(spell);
