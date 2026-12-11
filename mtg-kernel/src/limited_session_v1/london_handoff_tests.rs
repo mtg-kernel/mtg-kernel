@@ -33,6 +33,18 @@ fn london_handoff_preserves_schema_6_markers_and_refuses_cross_schema_resets() {
     opening["schema_version"] = json!(6);
     assert_eq!(opening, legacy);
 
+    // A saved opening must still know which handoff to perform. The old
+    // state has no new field, and the new mode is the only state difference.
+    let current = server.active.as_ref().unwrap().game_state();
+    let old = canonical.active.as_ref().unwrap().game_state();
+    assert_ne!(current.diagnostic_state_hash(), old.diagnostic_state_hash());
+    let mut saved = serde_json::to_value(current).unwrap();
+    assert_eq!(
+        saved.as_object_mut().unwrap().remove("london_handoff_v1"),
+        Some(json!(true))
+    );
+    assert_eq!(saved, serde_json::to_value(old).unwrap());
+
     for (schema, mut old) in [
         (5, LimitedJsonlServerV1::new_with_public_shroud_v1()),
         (6, canonical),

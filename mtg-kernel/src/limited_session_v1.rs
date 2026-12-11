@@ -760,6 +760,9 @@ impl LimitedJsonlServerV1 {
 }
 
 #[cfg(test)]
+mod london_handoff_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
