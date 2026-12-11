@@ -2058,21 +2058,23 @@ fn link_could_have_card_def(state: &GameState, link: ObjectLinkV4, card_def: u16
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_absorbing_provenance(
+/// The checks of an Absorbing Man copy record at `at` that read the record
+/// and its own history only, never another copy's provenance (round 7 of
+/// PR #1173, the lead's corrections of 20:58Z): its identity in bounds and
+/// unshared, its host an Absorbing Man that had the copied definition, host
+/// and donor on the battlefield there, its targets ending on the donor
+/// within the turn, and, while the host is unchanged and unexpired, the
+/// live copy. `validate_absorbing_provenance` adds the donor's binding.
+fn absorbing_application_direct_v1(
     state: &GameState,
     at: usize,
     host: ObjectLinkV4,
     donor: ObjectLinkV4,
     until_turn_of: PlayerId,
     card_def: u16,
-    face_index: u8,
-    added_artifact: bool,
     stack_item: crate::ids::StackItemId,
-    depth: u8,
 ) -> bool {
-    if depth > 8
-        || host.object == donor.object
+    if host.object == donor.object
         || !stack_item_in_bounds(state, stack_item, Some(host.object))
         || stack_item_collides_in_history(state, stack_item, at, true)
         || !link_had_name(state, host, crate::eternal_cube_c8c_v1::ABSORBING_MAN)
@@ -2140,15 +2142,6 @@ fn validate_absorbing_provenance(
     {
         return false;
     }
-    // The trigger is placed in time by its `Targeted` records and this
-    // record, never by its `StackItemId` number: a B21 rebuild renumbers
-    // stack identities consistently but may reverse their order (#1151).
-    // Casts published before its first target or after it resolved are
-    // ordered by their history positions alone, and none shares its
-    // identity (`stack_item_collides_in_history`).
-    if !donor_def_and_face_match(state, donor, at, card_def, face_index, depth + 1) {
-        return false;
-    }
     let Some(live) = state.objects.try_get(host.object) else {
         return false;
     };
@@ -2158,6 +2151,44 @@ fn validate_absorbing_provenance(
         && !has_player_upkeep_between(state, until_turn_of, at + 1, history.len())
         && !crate::eternal_cube_c8c_v1::active_copy(state, host.object)
     {
+        return false;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_absorbing_provenance(
+    state: &GameState,
+    at: usize,
+    host: ObjectLinkV4,
+    donor: ObjectLinkV4,
+    until_turn_of: PlayerId,
+    card_def: u16,
+    face_index: u8,
+    added_artifact: bool,
+    stack_item: crate::ids::StackItemId,
+    depth: u8,
+) -> bool {
+    if depth > 8
+        || !absorbing_application_direct_v1(
+            state,
+            at,
+            host,
+            donor,
+            until_turn_of,
+            card_def,
+            stack_item,
+        )
+    {
+        return false;
+    }
+    // The trigger is placed in time by its `Targeted` records and this
+    // record, never by its `StackItemId` number: a B21 rebuild renumbers
+    // stack identities consistently but may reverse their order (#1151).
+    // Casts published before its first target or after it resolved are
+    // ordered by their history positions alone, and none shares its
+    // identity (`stack_item_collides_in_history`).
+    if !donor_def_and_face_match(state, donor, at, card_def, face_index, depth + 1) {
         return false;
     }
     authenticated_mods_for_link(state, donor, at, depth + 1)
@@ -2356,8 +2387,16 @@ fn donor_def_and_face_match(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_saheeli_provenance(
+/// The checks of a Saheeli, Sublime Artificer -2 record at `saheeli_at`
+/// that read the record and its own history only, never another copy's
+/// provenance (round 7 of PR #1173, the lead's corrections of 20:58Z): its
+/// identity in bounds and unshared, an artifact-adding copy onto a host that
+/// had the copied definition, host and model on the battlefield there, one
+/// activation of that Saheeli per turn, its exact ordered host and model
+/// target pair by her controller within the turn, sorcery timing, and,
+/// while that turn lasts, Saheeli's recorded use of the ability.
+/// `validate_saheeli_provenance` adds the model's binding.
+fn saheeli_application_direct_v1(
     state: &GameState,
     saheeli_at: usize,
     source: AbilitySourceContractV4,
@@ -2365,10 +2404,8 @@ fn validate_saheeli_provenance(
     host: ObjectLinkV4,
     model: ObjectLinkV4,
     values: &CopiableValuesV1,
-    depth: u8,
 ) -> bool {
-    if depth > 8
-        || host.object == model.object
+    if host.object == model.object
         || !values.mods.added_artifact
         || !stack_item_in_bounds(state, stack_item, Some(source.source))
         || stack_item_collides_in_history(state, stack_item, saheeli_at, true)
@@ -2518,6 +2555,44 @@ fn validate_saheeli_provenance(
             return false;
         }
     }
+    // Same-turn live activation check on Saheeli herself.
+    if !has_upkeep_between(state, saheeli_at + 1, state.engine.event_history.len())
+        && state.step != crate::state::Step::Untap
+    {
+        if let Some(saheeli_live) = state.objects.try_get(source.source) {
+            if saheeli_live.zone == crate::state::Zone::Battlefield
+                && saheeli_live.zone_change_count == source.zone_change_count
+                && !saheeli_live.v4.ability_uses_this_turn.iter().any(|entry| {
+                    entry.ability_kind == crate::state::AbilityKindV4::Activated
+                        && entry.ability_index == 0
+                        && entry.uses > 0
+                })
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_saheeli_provenance(
+    state: &GameState,
+    saheeli_at: usize,
+    source: AbilitySourceContractV4,
+    stack_item: crate::ids::StackItemId,
+    host: ObjectLinkV4,
+    model: ObjectLinkV4,
+    values: &CopiableValuesV1,
+    depth: u8,
+) -> bool {
+    if depth > 8
+        || !saheeli_application_direct_v1(
+            state, saheeli_at, source, stack_item, host, model, values,
+        )
+    {
+        return false;
+    }
     // Bind `values` to `model` at `saheeli_at`.
     if !donor_def_and_face_match(
         state,
@@ -2536,23 +2611,6 @@ fn validate_saheeli_provenance(
     expected_mods.added_artifact = true;
     if values.mods != expected_mods {
         return false;
-    }
-    // Same-turn live activation check on Saheeli herself.
-    if !has_upkeep_between(state, saheeli_at + 1, state.engine.event_history.len())
-        && state.step != crate::state::Step::Untap
-    {
-        if let Some(saheeli_live) = state.objects.try_get(source.source) {
-            if saheeli_live.zone == crate::state::Zone::Battlefield
-                && saheeli_live.zone_change_count == source.zone_change_count
-                && !saheeli_live.v4.ability_uses_this_turn.iter().any(|entry| {
-                    entry.ability_kind == crate::state::AbilityKindV4::Activated
-                        && entry.ability_index == 0
-                        && entry.uses > 0
-                })
-            {
-                return false;
-            }
-        }
     }
     let host_still_same = state.objects.try_get(host.object).is_some_and(|live| {
         live.zone == crate::state::Zone::Battlefield
@@ -3292,7 +3350,7 @@ fn springheart_external_insect_credits_v1(
             .then_some(at)
         });
         let first = rows.next()?;
-        Some((first, rows.last().unwrap_or(first)))
+        Some((first, rows.next_back().unwrap_or(first)))
     };
 
     // Chariot opportunities, each a possible trigger of one attack.
@@ -3621,16 +3679,18 @@ fn springheart_pride_selection_v1(
 /// decides (a later one overwrites an earlier one). A Saheeli, Sublime
 /// Artificer -2 lasts until cleanup, so an upkeep after it ends it (the end
 /// step is not cleanup); an Absorbing Man copy ends at its controller's
-/// next upkeep. The deciding application must agree with the record
-/// itself: the token on the battlefield there, its model or donor another
-/// object, a Saheeli model on the battlefield at its incarnation, and the
-/// model or donor possibly of the applied definition. A present-day or
-/// once-seen definition alone proves nothing, and nothing is authenticated
-/// recursively. None when the creation is not found or the deciding
-/// application disagrees.
+/// next upkeep. The deciding application must pass its writer's direct
+/// checks (`saheeli_application_direct_v1`, `absorbing_application_direct_v1`:
+/// identity, ordered targets, timing, zones, the added artifact type), and
+/// its model or donor could have had the applied definition; the model's or
+/// donor's own provenance is never authenticated here, which would recurse
+/// into the same count. A contradictory deciding application gives None,
+/// with no fallback to an earlier one. A present-day or once-seen definition
+/// alone proves nothing. None too when the creation is not found. Entry
+/// copies (`EntryCopyApplied`) and `eternal_legacy_e7a_v1::become_copy`
+/// definitions are not reconstructed (#1166).
 fn token_def_at_v1(state: &GameState, token: ObjectId, at: usize) -> Option<u16> {
     let history = &state.engine.event_history;
-    let battlefield = crate::state::Zone::Battlefield;
     let (created_at, created_def) =
         (0..at.min(history.len())).find_map(|i| match history.get(i) {
             Some(event::CommittedEvent::CreateToken {
@@ -3648,10 +3708,11 @@ fn token_def_at_v1(state: &GameState, token: ObjectId, at: usize) -> Option<u16>
         };
         match journal.as_ref() {
             ProvenanceV1::SaheeliApplied {
+                source,
+                stack_item,
                 host,
                 model,
                 values,
-                ..
             } if *host == link => {
                 if (i + 1..at).any(|k| {
                     matches!(
@@ -3661,11 +3722,15 @@ fn token_def_at_v1(state: &GameState, token: ObjectId, at: usize) -> Option<u16>
                 }) {
                     continue;
                 }
-                let agrees = model.object != token
-                    && zone_and_zcc_at(state, token, i) == Some((battlefield, 0))
-                    && zone_and_zcc_at(state, model.object, i)
-                        == Some((battlefield, model.zone_change_count))
-                    && link_could_have_card_def(state, *model, values.card_def);
+                let agrees = saheeli_application_direct_v1(
+                    state,
+                    i,
+                    *source,
+                    *stack_item,
+                    *host,
+                    *model,
+                    values,
+                ) && link_could_have_card_def(state, *model, values.card_def);
                 return agrees.then_some(values.card_def);
             }
             ProvenanceV1::AbsorbingCopyApplied {
@@ -3673,14 +3738,21 @@ fn token_def_at_v1(state: &GameState, token: ObjectId, at: usize) -> Option<u16>
                 donor,
                 until_turn_of,
                 card_def,
+                stack_item,
                 ..
             } if *host == link => {
                 if has_player_upkeep_between(state, *until_turn_of, i + 1, at) {
                     continue;
                 }
-                let agrees = donor.object != token
-                    && zone_and_zcc_at(state, token, i) == Some((battlefield, 0))
-                    && link_could_have_card_def(state, *donor, *card_def);
+                let agrees = absorbing_application_direct_v1(
+                    state,
+                    i,
+                    *host,
+                    *donor,
+                    *until_turn_of,
+                    *card_def,
+                    *stack_item,
+                ) && link_could_have_card_def(state, *donor, *card_def);
                 return agrees.then_some(*card_def);
             }
             _ => {}
@@ -3689,58 +3761,123 @@ fn token_def_at_v1(state: &GameState, token: ObjectId, at: usize) -> Option<u16>
     Some(created_def)
 }
 
-/// Whether records place the Springheart Nantuko incarnation (`object`,
-/// `generation`) under `controller`'s control at some point (round 7 of PR
-/// #1173, finding 2). The controllers recorded for it: that incarnation's
-/// live controller while it is still on the battlefield; the controller of
-/// its own published cast (the stack incarnation it resolved from is
-/// `generation - 1`); and every recorded trigger contract of it, a
-/// Springheart receipt's producer or a countered landfall's. With any
-/// recorded, `controller` must be among them; owner and controller stay
-/// distinct, so an owner whose card another player cast and paid with is
-/// not presumed. Only with none recorded (an effect put it onto the
-/// battlefield, and it left without a recorded trigger) is its owner
-/// presumed. Whether it was theirs at a given landfall is
-/// `may_control_at_v1`'s question.
-fn springheart_control_evidence_v1(
-    state: &GameState,
-    (object, generation): (ObjectId, u32),
-    controller: PlayerId,
-) -> bool {
-    let Some(live) = state.objects.try_get(object) else {
-        return false;
-    };
-    let mut recorded = Vec::new();
-    if live.zone == crate::state::Zone::Battlefield && live.zone_change_count == generation {
-        recorded.push(live.controller);
-    }
-    for event in state.engine.event_history.iter() {
-        match event {
-            event::CommittedEvent::PublishedCastIdentityV1 { receipt }
-                if receipt.spell == object
-                    && receipt.stack_zone_change_count.checked_add(1) == Some(generation) =>
-            {
-                recorded.push(receipt.controller);
-            }
-            event::CommittedEvent::CopyEntryProvenanceV1 { journal } => {
-                if let ProvenanceV1::TokenCopyCreated { producer, .. }
-                | ProvenanceV1::AbilityCountered {
-                    kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
-                    ..
-                } = journal.as_ref()
-                {
-                    if producer.source == object && producer.zone_change_count == generation {
-                        recorded.push(producer.controller);
+/// Recorded control facts of permanent incarnations, keyed by (object,
+/// generation), read once per check (round 7 of PR #1173, the lead's
+/// corrections of 20:58Z on finding 2). Only where every control change is
+/// recorded (`graveyard_order_v1::enabled`) can they rule a controller out:
+/// elsewhere control can change with no row, and a controller observed at
+/// another time disproves nothing.
+struct ControlFactsV1 {
+    /// Recorded control changes (`OrderedGraveyardControlGainedV1`): the
+    /// position and the new controller.
+    changes: BTreeMap<(ObjectId, u32), Vec<(usize, PlayerId)>>,
+    /// Positions where the incarnation's controller is observed: its own
+    /// published cast (the controller it enters under), a Springheart trigger
+    /// contract (a receipt's producer or a countered landfall's), its
+    /// departure from the battlefield (`controller_before`), and the live
+    /// controller of an incarnation still on the battlefield.
+    observed: BTreeMap<(ObjectId, u32), Vec<(usize, PlayerId)>>,
+}
+
+impl ControlFactsV1 {
+    fn read(state: &GameState) -> Self {
+        let history = &state.engine.event_history;
+        let mut facts = Self {
+            changes: BTreeMap::new(),
+            observed: BTreeMap::new(),
+        };
+        for (i, event) in history.iter().enumerate() {
+            match event {
+                event::CommittedEvent::OrderedGraveyardControlGainedV1 {
+                    permanent,
+                    controller,
+                } => facts
+                    .changes
+                    .entry((permanent.object, permanent.zone_change_count))
+                    .or_default()
+                    .push((i, *controller)),
+                event::CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                    if let Some(generation) = receipt.stack_zone_change_count.checked_add(1) {
+                        facts
+                            .observed
+                            .entry((receipt.spell, generation))
+                            .or_default()
+                            .push((i, receipt.controller));
                     }
                 }
+                event::CommittedEvent::CopyEntryProvenanceV1 { journal } => {
+                    if let ProvenanceV1::TokenCopyCreated { producer, .. }
+                    | ProvenanceV1::AbilityCountered {
+                        kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+                        ..
+                    } = journal.as_ref()
+                    {
+                        facts
+                            .observed
+                            .entry((producer.source, producer.zone_change_count))
+                            .or_default()
+                            .push((i, producer.controller));
+                    }
+                }
+                event::CommittedEvent::ZoneChange {
+                    object,
+                    from: crate::state::Zone::Battlefield,
+                    controller_before,
+                    ..
+                } => {
+                    if let Some((crate::state::Zone::Battlefield, generation)) =
+                        zone_and_zcc_before(state, *object, i)
+                    {
+                        facts
+                            .observed
+                            .entry((*object, generation))
+                            .or_default()
+                            .push((i, *controller_before));
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
+        for (object, live) in state.objects.iter() {
+            if live.zone == crate::state::Zone::Battlefield {
+                facts
+                    .observed
+                    .entry((object, live.zone_change_count))
+                    .or_default()
+                    .push((history.len(), live.controller));
+            }
+        }
+        facts
     }
-    if recorded.is_empty() {
-        live.owner == controller
-    } else {
-        recorded.contains(&controller)
+
+    /// Whether `controller` possibly controlled `incarnation` at `at`, every
+    /// control change being recorded: the latest change at or before `at`
+    /// names the controller then; otherwise the controller observed in the
+    /// same unchanged interval (before the next change), if any, must be
+    /// `controller` (among them, where observations disagree), and a next
+    /// change to `controller` shows it was someone else's before. With no
+    /// observation in the interval nothing rules it out.
+    fn possible(&self, incarnation: (ObjectId, u32), at: usize, controller: PlayerId) -> bool {
+        let changes = self
+            .changes
+            .get(&incarnation)
+            .map_or(&[][..], Vec::as_slice);
+        if let Some(&(_, then)) = changes.iter().rev().find(|(i, _)| *i <= at) {
+            return then == controller;
+        }
+        let next = changes.iter().find(|(i, _)| *i > at).copied();
+        let bound = next.map_or(usize::MAX, |(i, _)| i);
+        let mut observed = self
+            .observed
+            .get(&incarnation)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter(|(i, _)| *i < bound)
+            .peekable();
+        if observed.peek().is_none() {
+            return next.is_none_or(|(_, to)| to != controller);
+        }
+        observed.any(|&(_, seen)| seen == controller)
     }
 }
 
@@ -3815,10 +3952,48 @@ fn springheart_paid_insect_claim_v1(state: &GameState, at: usize) -> Option<usiz
     else {
         return None;
     };
-    token_copy_receipt_admissible_v1(state, at)?;
-    let authenticated = producer.source != donor.object
+    let authenticated = springheart_receipt_direct_v1(state, at)
+        && link_could_have_card_def(state, *donor, values.card_def)
+        && springheart_attached_v1(state, producer, donor, *create_at) == Some(true);
+    authenticated.then_some(*create_at)
+}
+
+/// The direct checks every Springheart Nantuko `TokenCopyCreated` receipt at
+/// `at` faces, whether or not its token is the one copied (round 7 of PR
+/// #1173, finding 3, and the lead's corrections of 20:58Z): its structure
+/// (`token_copy_receipt_admissible_v1`), and its recorded trigger contract
+/// as the writer records it, a landfall trigger of a Springheart Nantuko on
+/// the battlefield whose owner is the card's and whose recorded host is the
+/// donor, another object; the producer that incarnation and a Springheart
+/// Nantuko at the creation, the donor on the battlefield there. Nothing is
+/// authenticated recursively, and no attachment today and no later receipt
+/// is required.
+fn springheart_receipt_direct_v1(state: &GameState, at: usize) -> bool {
+    let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) =
+        state.engine.event_history.get(at)
+    else {
+        return false;
+    };
+    let ProvenanceV1::TokenCopyCreated {
+        create_at,
+        producer,
+        donor,
+        ..
+    } = journal.as_ref()
+    else {
+        return false;
+    };
+    let battlefield = crate::state::Zone::Battlefield;
+    token_copy_receipt_admissible_v1(state, at).is_some()
+        && producer.zone == battlefield
+        && producer.attached_to == Some(*donor)
+        && producer.source != donor.object
+        && state
+            .objects
+            .try_get(producer.source)
+            .is_some_and(|live| live.owner == producer.owner)
         && zone_and_zcc_at(state, producer.source, *create_at)
-            == Some((crate::state::Zone::Battlefield, producer.zone_change_count))
+            == Some((battlefield, producer.zone_change_count))
         && object_was_named_on_battlefield_at(
             state,
             producer.source,
@@ -3826,10 +4001,7 @@ fn springheart_paid_insect_claim_v1(state: &GameState, at: usize) -> Option<usiz
             *create_at,
         )
         && zone_and_zcc_at(state, donor.object, *create_at)
-            == Some((crate::state::Zone::Battlefield, donor.zone_change_count))
-        && link_could_have_card_def(state, *donor, values.card_def)
-        && springheart_attached_v1(state, producer, donor, *create_at) == Some(true);
-    authenticated.then_some(*create_at)
+            == Some((battlefield, donor.zone_change_count))
 }
 
 /// Whether a cast, an upkeep or an end step lies between a token's creation
@@ -4344,27 +4516,18 @@ fn authenticated_mods_for_link(
                 };
                 // A Springheart Nantuko incarnation is a possible trigger
                 // source of `producer.controller` at a landfall when it is on
-                // the battlefield there, recorded control changes leave it
-                // possibly theirs then (`may_control_at_v1`), and a record
-                // places it under their control at all
-                // (`springheart_control_evidence_v1`). Never the live owner
-                // or controller alone: a departure gives control back to the
-                // owner (round 7 of PR #1173, finding 2).
-                let possible_source = |object: ObjectId, lf_idx: usize| {
-                    zone_and_zcc_at(state, object, lf_idx).is_some_and(|(zone, generation)| {
-                        zone == crate::state::Zone::Battlefield
-                            && may_control_at_v1(
-                                state,
-                                (object, generation),
-                                lf_idx,
-                                producer.controller,
-                                None,
-                            )
-                            && springheart_control_evidence_v1(
-                                state,
-                                (object, generation),
-                                producer.controller,
-                            )
+                // the battlefield there and possibly theirs then: the most
+                // opportunities consistent with the record. Only recorded
+                // control intervals rule a controller out (`ControlFactsV1`,
+                // read once); where changes go unrecorded, a present
+                // controller, one at departure or a missing grant disproves
+                // nothing, and the owner is never presumed (round 7 of PR
+                // #1173, finding 2, and the lead's corrections of 20:58Z).
+                let recorded_control =
+                    crate::graveyard_order_v1::enabled(state).then(|| ControlFactsV1::read(state));
+                let possible_source = |object: ObjectId, generation: u32, lf_idx: usize| {
+                    recorded_control.as_ref().is_none_or(|facts| {
+                        facts.possible((object, generation), lf_idx, producer.controller)
                     })
                 };
                 let count_springheart_triggers = |end: usize| -> (bool, usize) {
@@ -4378,13 +4541,7 @@ fn authenticated_mods_for_link(
                         // its exact incarnation, possibly its controller's.
                         if zone_and_zcc_at(state, producer.source, lf_idx)
                             == Some((crate::state::Zone::Battlefield, producer.zone_change_count))
-                            && may_control_at_v1(
-                                state,
-                                (producer.source, producer.zone_change_count),
-                                lf_idx,
-                                producer.controller,
-                                None,
-                            )
+                            && possible_source(producer.source, producer.zone_change_count, lf_idx)
                         {
                             producer_saw_landfall = true;
                         }
@@ -4397,7 +4554,12 @@ fn authenticated_mods_for_link(
                                     obj_id,
                                     crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO,
                                     lf_idx,
-                                ) && possible_source(obj_id, lf_idx)
+                                ) && zone_and_zcc_at(state, obj_id, lf_idx).is_some_and(
+                                    |(zone, generation)| {
+                                        zone == crate::state::Zone::Battlefield
+                                            && possible_source(obj_id, generation, lf_idx)
+                                    },
+                                )
                             })
                             .count();
                         triggers = triggers.saturating_add(active_springhearts);
@@ -4414,11 +4576,12 @@ fn authenticated_mods_for_link(
                 // 12afcb5ff). Fallback Insects, single or doubled, stay counted.
                 // Every Springheart receipt of this controller in the bound is
                 // present evidence, never an absent one: it must pass the
-                // identity, collision, batch and chronology checks its own copy
-                // would (`token_copy_receipt_admissible_v1`), whether or not it
-                // is the selected donor, before it is counted; otherwise the
-                // copy is refused, whatever spare trigger capacity remains
-                // (round 7 of PR #1173, finding 3).
+                // direct checks its own copy would, its structure and its
+                // recorded producer and host (`springheart_receipt_direct_v1`),
+                // whether or not it is the selected donor, before it is
+                // counted; otherwise the copy is refused, whatever spare
+                // trigger capacity remains (round 7 of PR #1173, finding 3,
+                // and the lead's corrections of 20:58Z).
                 let count_springheart_outcomes =
                     |copy_end: usize, insect_end: usize, countered_end: usize| -> Option<usize> {
                         let mut copy_items = std::collections::BTreeSet::new();
@@ -4433,7 +4596,9 @@ fn authenticated_mods_for_link(
                                     if Some(p.card_def) == springheart_id
                                         && p.controller == producer.controller
                                     {
-                                        token_copy_receipt_admissible_v1(state, i)?;
+                                        if !springheart_receipt_direct_v1(state, i) {
+                                            return None;
+                                        }
                                         copy_items.insert(*item);
                                     }
                                 }
