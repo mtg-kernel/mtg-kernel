@@ -304,6 +304,49 @@ fn sanctifier_protects_sweeps_both_graveyards_and_replaces_later_moves() {
 }
 
 #[test]
+fn sanctifier_and_voidwalker_pause_the_aura_sweep_after_its_host_leaves() {
+    use mtg_kernel::event::popular_exile_v1::{public_menu, PublicOutcomeV1};
+    let mut s = plains();
+    // Exercise the single-Aura SBA path, independently of ordered death batches.
+    assert!(!s.engine.runtime_rules.order_graveyard_batches_v1);
+    put(&mut s, P1, "Sanctifier en-Vec", Zone::Battlefield);
+    put(&mut s, P1, "Dauthi Voidwalker", Zone::Battlefield);
+    let elf = put(&mut s, P0, "Llanowar Elves", Zone::Graveyard);
+    let aura = put(&mut s, P0, "Animate Dead", Zone::Hand);
+    pool(&mut s, P0, &[ManaColor::B], 1);
+    cast(&mut s, aura, &[Target::Object(elf)]);
+    settled(&mut s);
+    assert_eq!(zone(&s, elf), Zone::Battlefield);
+    assert!(s.objects.get(elf).attachments.contains(&aura));
+
+    let swords = put(&mut s, P0, "Swords to Plowshares", Zone::Hand);
+    pool(&mut s, P0, &[ManaColor::W], 0);
+    cast(&mut s, swords, &[Target::Object(elf)]);
+    assert!(matches!(settle(&mut s), Some(Decision::ChooseEffectOption {
+        player: P0, source, option_count: 2,
+    }) if source == aura));
+    assert_eq!(zone(&s, elf), Zone::Exile);
+    assert_eq!(zone(&s, aura), Zone::Battlefield);
+    assert_eq!(
+        public_menu(&s, P0).unwrap().outcomes,
+        [
+            PublicOutcomeV1::Exile,
+            PublicOutcomeV1::ExileWithVoidCounter,
+        ]
+    );
+    for index in [0, 1] {
+        let mut answered = s.clone();
+        act(&mut answered, Action::ChooseEffectOption(index));
+        settled(&mut answered);
+        assert_eq!(zone(&answered, aura), Zone::Exile);
+        assert_eq!(
+            mtg_kernel::eternal_e9b_v1::has_void_counter(&answered, aura),
+            index == 1
+        );
+    }
+}
+
+#[test]
 fn sanctifier_and_voidwalker_never_publish_a_hidden_library_card() {
     use mtg_kernel::event::popular_exile_v1::{public_menu, PublicOutcomeV1};
     use mtg_kernel::policy_surface_v5::PolicySurfaceV5;

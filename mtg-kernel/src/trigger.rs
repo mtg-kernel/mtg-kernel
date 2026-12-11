@@ -5132,6 +5132,14 @@ pub(crate) fn invalid_sba_aura(
     !valid
 }
 
+// A replacement choice leaves the affected permanent on the battlefield.
+// Stop before reporting a departure or starting another sweep. The linked
+// operation will replay this checkpoint once the player answers.
+fn sba_departure_suspended(state: &GameState) -> bool {
+    cfg!(feature = "popular-202612-fixtures")
+        && crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
+}
+
 fn sba_fixed_point_with_protected_triggers(
     state: &mut GameState,
     protected_triggers: &[PendingTrigger],
@@ -5261,6 +5269,9 @@ fn sba_fixed_point_with_protected_triggers(
             if crate::graveyard_order_v1::paused(state) {
                 return true;
             }
+            if sba_departure_suspended(state) {
+                return any_changed || changed;
+            }
             changed = true;
         }
 
@@ -5324,6 +5335,9 @@ fn sba_fixed_point_with_protected_triggers(
                     state,
                     crate::event::ProposedEvent::zone_change(id, Zone::Graveyard),
                 );
+                if sba_departure_suspended(state) {
+                    return any_changed || changed;
+                }
                 changed = true;
                 if crate::step_bound_v1::work_exceeded_v1(state) {
                     return true;
@@ -5377,6 +5391,9 @@ fn sba_fixed_point_with_protected_triggers(
                 state,
                 crate::event::ProposedEvent::zone_change(id, Zone::Graveyard),
             );
+            if sba_departure_suspended(state) {
+                return any_changed || changed;
+            }
             changed = true;
             if crate::step_bound_v1::work_exceeded_v1(state) {
                 return true;
@@ -5428,6 +5445,9 @@ fn sba_fixed_point_with_protected_triggers(
                 state,
                 crate::event::ProposedEvent::zone_change(id, Zone::Graveyard),
             );
+            if sba_departure_suspended(state) {
+                return any_changed || changed;
+            }
             changed = true;
             if crate::step_bound_v1::work_exceeded_v1(state) {
                 return true;
@@ -5689,6 +5709,7 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
     // the fixed point, then order both batches together under 603.3b.
     let sba_changed = sba_fixed_point_with_protected_triggers(state, &new_triggers);
     if state.engine.halted.is_some()
+        || sba_departure_suspended(state)
         || state.pending_legend_rule_v1.is_some()
         || crate::step_bound_v1::work_exceeded_v1(state)
     {
