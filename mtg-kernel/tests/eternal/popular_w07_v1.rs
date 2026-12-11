@@ -586,6 +586,110 @@ fn tablet_ordinary_and_wide_generic_payments_keep_the_surplus_and_events() {
     }
 }
 
+fn assert_tablet_payment(s: &GameState, spell: ObjectId, tablet: ObjectId, total: u16) {
+    let records = &s.eternal_v1.as_ref().unwrap().vintage.cast_mana;
+    let record = records.iter().find(|r| r.spell.object == spell).unwrap();
+    assert_eq!(
+        record.spell.zone_change_count,
+        s.objects.get(spell).zone_change_count
+    );
+    assert_eq!(record.total, total);
+    assert!(record.colored);
+    let mut taps = Vec::new();
+    let mut added = Vec::new();
+    for event in &s.engine.event_history {
+        match event {
+            CommittedEvent::Tap { object } => taps.push(*object),
+            CommittedEvent::ManaAdded { player: P0, colors } => added.extend_from_slice(colors),
+            _ => {}
+        }
+    }
+    assert_eq!(taps, [tablet]);
+    assert_eq!(added, [ManaColor::R; 2]);
+}
+
+#[test]
+fn tablet_memory_deluge_looks_at_four_after_both_red_pay_generic() {
+    for explicit in [false, true] {
+        let mut s = plains();
+        let tablet = put(&mut s, P0, TABLET, Zone::Battlefield);
+        let spell = put(&mut s, P0, "Memory Deluge", Zone::Hand);
+        pool(&mut s, P0, &[ManaColor::U; 2], 0);
+        if explicit {
+            act(
+                &mut s,
+                Action::ActivateManaAbilityChoice(tablet, ManaColor::R),
+            );
+        }
+        cast(&mut s, spell, &[]);
+        assert!(matches!(next(&mut s), Decision::CastSpellOrPass { .. }));
+        assert_tablet_payment(&s, spell, tablet, 4);
+        assert_tablet_mana(&s, tablet, 0, 0);
+        assert_eq!(s.stack.last().unwrap().v4.mana_spent.0, 4);
+        let top = s.players[0].library[..4].to_vec();
+        for (i, card) in [top[0], top[3]].into_iter().enumerate() {
+            let Some(Decision::ChooseEffectTargets {
+                min_targets: 2,
+                max_targets: 2,
+                legal_targets,
+                selected_count,
+                ..
+            }) = settle(&mut s)
+            else {
+                panic!("expected Memory Deluge selection")
+            };
+            assert_eq!(usize::from(selected_count), i);
+            assert_eq!(legal_targets.len(), 4 - i);
+            assert!(legal_targets.contains(&Target::Object(card)));
+            act(&mut s, Action::ChooseEffectTarget(Target::Object(card)));
+        }
+        settled(&mut s);
+        assert_eq!(zone(&s, top[0]), Zone::Hand);
+        assert_eq!(zone(&s, top[3]), Zone::Hand);
+    }
+}
+
+#[test]
+fn tablet_shattering_spree_offers_255_replications_and_pays_the_tax() {
+    for explicit in [false, true] {
+        let mut s = plains();
+        let tablet = put(&mut s, P0, TABLET, Zone::Battlefield);
+        let sphere = put(&mut s, P1, "Sphere of Resistance", Zone::Battlefield);
+        let spell = put(&mut s, P0, "Shattering Spree", Zone::Hand);
+        s.players[0].mana_pool[ManaColor::R.pool_index()] = 255;
+        if explicit {
+            act(
+                &mut s,
+                Action::ActivateManaAbilityChoice(tablet, ManaColor::R),
+            );
+        }
+        // 256 colored pips plus the Sphere's generic tax. The last two
+        // units come from the same tap when paying automatically.
+        cast(&mut s, spell, &[]);
+        let mut chose_count = false;
+        let mut targeted = false;
+        for _ in 0..3 {
+            match next(&mut s) {
+                Decision::ChooseEffectOption {
+                    option_count: 256, ..
+                } => {
+                    chose_count = true;
+                    act(&mut s, Action::ChooseEffectOption(255));
+                }
+                Decision::ChooseTargets { .. } => {
+                    targeted = true;
+                    choose_target(&mut s, Target::Object(sphere));
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected Spree cast decision {other:?}"),
+            }
+        }
+        assert!(chose_count && targeted);
+        assert_tablet_payment(&s, spell, tablet, 257);
+        assert_tablet_mana(&s, tablet, 0, 0);
+    }
+}
+
 #[test]
 fn tablet_earthquake_uses_all_256_red_whether_floated_or_paid_automatically() {
     for floating in [253_u8, 254, 255] {
@@ -614,6 +718,7 @@ fn tablet_earthquake_uses_all_256_red_whether_floated_or_paid_automatically() {
             let _ = next(&mut s);
             assert_eq!(s.stack.last().unwrap().v4.x_value, x);
             assert!(s.objects.get(tablet).tapped);
+            assert_tablet_payment(&s, spell, tablet, x + 1);
             // Already-floating restricted red is spent first. Autopay
             // spends the ordinary pool before tapping for the final unit.
             let excess = floating == 255;

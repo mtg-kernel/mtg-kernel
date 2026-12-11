@@ -177,6 +177,20 @@ pub struct ManaSource {
     /// pre-existing source. Clamped to `1..=8` at the sampling site so an
     /// evaluator fault can never make a source free or unboundedly rich.
     pub yield_per_tap: u8,
+    /// A Tablet's second red is accounted for directly, never through the
+    /// ordinary byte-sized pool. A one-unit alias (e.g. Convoke) has no bonus.
+    #[cfg(feature = "popular-202612-fixtures")]
+    pub tablet_double: bool,
+}
+
+impl ManaSource {
+    fn ordinary_credit(&self, extra: u8) -> u8 {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if self.tablet_double {
+            return 0;
+        }
+        extra
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -191,19 +205,16 @@ pub struct PaymentPlan {
     pub pool_used: [u8; 6],
     /// Life paid for phyrexian pips.
     pub life_paid: i32,
-    /// Mana this plan's taps added beyond what their own tap paid for, by
-    /// color. Always `[0; 6]` for a plan built only from `yield_per_tap ==
-    /// 1` sources, which is every source in the pool except assembled Tron,
-    /// so existing plans are bit-identical to their pre-yield shape.
+    /// Extra yield credited to the pool, by color. Single-yield sources
+    /// never add to this array.
     ///
     /// Accounting contract, relied on by `engine::pay_plan`. Writing
-    /// `taps(c)` for the number of taps whose color is `c`:
+    /// `taps(c)` for the sum of directly spent `tap_amount`s of color `c`:
     ///
     /// * the taps add `taps(c) + surplus[c]` mana of color `c` in total
-    ///   (one "primary" mana per tap plus whatever the extra yield credited
-    ///   here);
+    ///   (direct payment plus credits);
     /// * the cost consumes `taps(c) + pool_used[c]` of color `c` (each
-    ///   tap's primary mana, plus every unit drawn out of the running
+    ///   tap's direct payment, plus every unit drawn out of the running
     ///   pool, whether that unit was already floating or was credited by an
     ///   earlier tap in this same plan);
     /// * so the net effect on the controller's floating pool is exactly
@@ -216,10 +227,30 @@ pub struct PaymentPlan {
     /// records no surplus: the mana was added and spent atomically and
     /// never reaches the pool.
     pub surplus: [u8; 6],
-    /// Physical sources of unspent second red units, in tap order. These
-    /// units are already included in `surplus` and keep their restriction.
+    /// Each automatic Tablet tap has one primary red and one further red.
+    /// The latter either pays directly (including two generic in one tap)
+    /// or is in `surplus` with its producing permanent and restriction.
+    #[cfg(feature = "popular-202612-fixtures")]
+    pub tablet_spent: Vec<ObjectId>,
     #[cfg(feature = "popular-202612-fixtures")]
     pub tablet_surplus: Vec<ObjectId>,
+}
+
+impl PaymentPlan {
+    pub(crate) fn tap_amount(&self, _id: ObjectId) -> u8 {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if self.tablet_spent.contains(&_id) {
+            return 2;
+        }
+        1
+    }
+
+    pub(crate) fn spent_from_taps(&self) -> usize {
+        let count = self.taps.len();
+        #[cfg(feature = "popular-202612-fixtures")]
+        let count = count + self.tablet_spent.len();
+        count
+    }
 }
 
 /// One floating restricted unit, retaining its producing incarnation after
@@ -307,7 +338,7 @@ impl FloatingPool {
         }
     }
 
-    /// Each tap's primary unit was spent directly. Only its surplus was
+    /// Each tap's direct contribution is already spent. Only its surplus was
     /// credited to the running balance. Spend eligible restricted units in
     /// their original order before narrowing the ordinary portion of the plan.
     fn record_spending(self, remaining: [u32; 6], plan: &mut PaymentPlan) -> Option<()> {
@@ -387,19 +418,15 @@ struct SpellSourceChoicesV1 {
 /// also covers generic taps, which start with an empty pool. Only the last
 /// can leave mana. Include other red producers when locating that suffix.
 #[cfg(feature = "popular-202612-fixtures")]
-fn record_tablet_surplus(
+fn record_tablet_yields(
     plan: &mut PaymentPlan,
-    state: &GameState,
     sources: &[ManaSource],
     choices: Option<&SpellSourceChoicesV1>,
     remaining: &[u32; 6],
-) {
+) -> Option<()> {
     let red = ManaColor::R.pool_index();
-    let mut unspent = remaining[red].min(u32::from(plan.surplus[red]));
+    let mut unspent = remaining[red];
     for &(token, color) in plan.taps.iter().rev() {
-        if unspent == 0 {
-            break;
-        }
         if color != ManaColor::R {
             continue;
         }
@@ -414,12 +441,19 @@ fn record_tablet_surplus(
             (source, token)
         };
         let kept = unspent.min(u32::from(source.yield_per_tap.saturating_sub(1)));
-        if kept != 0 && crate::popular_w07_v1::tablet(state, id) {
-            plan.tablet_surplus.push(id);
+        if source.tablet_double && source.yield_per_tap == 2 {
+            if kept == 0 {
+                plan.tablet_spent.push(id);
+            } else {
+                plan.surplus[red] = plan.surplus[red].checked_add(1)?;
+                plan.tablet_surplus.push(id);
+            }
         }
         unspent -= kept;
     }
+    plan.tablet_spent.reverse();
     plan.tablet_surplus.reverse();
+    Some(())
 }
 
 fn set_spell_source_used_v1(
@@ -851,7 +885,7 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
     }
     #[cfg(feature = "popular-202612-fixtures")]
     if instant_or_sorcery {
-        record_tablet_surplus(&mut plan, state, &sources, None, &pool_remaining);
+        record_tablet_yields(&mut plan, &sources, None, &pool_remaining)?;
     }
     pool.record_spending(pool_remaining, &mut plan)?;
     let total_life = i64::from(plan.life_paid) + i64::from(additional_life);
@@ -1042,6 +1076,8 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
             id: ObjectId(u32::try_from(sources.len()).ok()?),
             choices,
             yield_per_tap: 1,
+            #[cfg(feature = "popular-202612-fixtures")]
+            tablet_double: false,
         });
         source_choices.aliases.push(creature);
         source_choices.convoke.push(true);
@@ -1100,7 +1136,7 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
     }
     #[cfg(feature = "popular-202612-fixtures")]
     if instant_or_sorcery {
-        record_tablet_surplus(&mut plan, state, &sources, Some(&source_choices), &pool);
+        record_tablet_yields(&mut plan, &sources, Some(&source_choices), &pool)?;
     }
     let mut convoked = Vec::new();
     plan.taps.retain_mut(|(id, _)| {
@@ -1295,6 +1331,8 @@ fn gather_sources_for_spell_restrictions_v1(
                     id,
                     choices: vec![ManaColor::C],
                     yield_per_tap: 1,
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    tablet_double: false,
                 });
             }
             continue;
@@ -1317,6 +1355,8 @@ fn gather_sources_for_spell_restrictions_v1(
                     id,
                     choices,
                     yield_per_tap: 1,
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    tablet_double: false,
                 });
             }
             continue;
@@ -1424,9 +1464,10 @@ fn gather_sources_for_spell_restrictions_v1(
             )
             .unwrap_or(yield_per_tap);
             #[cfg(feature = "popular-202612-fixtures")]
-            let yield_per_tap = if instant_or_sorcery
-                && crate::popular_w07_v1::tablet_choice(state, id, &choices)
-            {
+            let tablet_double =
+                instant_or_sorcery && crate::popular_w07_v1::tablet_choice(state, id, &choices);
+            #[cfg(feature = "popular-202612-fixtures")]
+            let yield_per_tap = if tablet_double {
                 choices = vec![ManaColor::R];
                 2
             } else {
@@ -1436,6 +1477,8 @@ fn gather_sources_for_spell_restrictions_v1(
                 id,
                 choices,
                 yield_per_tap,
+                #[cfg(feature = "popular-202612-fixtures")]
+                tablet_double,
             });
         }
     }
@@ -1788,8 +1831,9 @@ fn solve_pips_with_mana_policy_v72(
             }
             // One mana of the tap pays this pip; a multi-yield source's
             // remaining mana joins the running pool (so later pips and the
-            // generic pass can spend it) and is recorded as surplus (so
-            // `engine::pay_plan` can float whatever survives). Both are
+            // generic pass can spend it). Record ordinary surplus now.
+            // Tablet's second unit is split into direct spend or restricted
+            // surplus once the successful path is known. Both updates are
             // undone on backtrack, exactly like the tap itself. `extra` is
             // zero for every single-yield source, which keeps this branch
             // bit-identical to its pre-yield form for the whole pool.
@@ -1798,7 +1842,7 @@ fn solve_pips_with_mana_policy_v72(
             set_spell_source_used_v1(used, i, true, source_choices);
             plan.taps.push((sources[i].id, c));
             pool_remaining[pi] += u32::from(extra);
-            plan.surplus[pi] += extra;
+            plan.surplus[pi] += sources[i].ordinary_credit(extra);
             if solve_pips_with_mana_policy_v72(
                 pips,
                 idx + 1,
@@ -1813,7 +1857,7 @@ fn solve_pips_with_mana_policy_v72(
             ) {
                 return true;
             }
-            plan.surplus[pi] -= extra;
+            plan.surplus[pi] -= sources[i].ordinary_credit(extra);
             pool_remaining[pi] -= u32::from(extra);
             plan.taps.pop();
             set_spell_source_used_v1(used, i, false, source_choices);
@@ -1967,7 +2011,7 @@ fn pay_generic_with_source_choices_v1(
                 let pi = c.pool_index();
                 let extra = u8::try_from(extra).expect("yield_per_tap is clamped to 1..=8");
                 pool_remaining[pi] += u32::from(extra);
-                plan.surplus[pi] += extra;
+                plan.surplus[pi] += sources[i].ordinary_credit(extra);
             }
         }
     }
@@ -2117,6 +2161,8 @@ mod tests {
             id: ObjectId(id),
             choices: choices.to_vec(),
             yield_per_tap: 1,
+            #[cfg(feature = "popular-202612-fixtures")]
+            tablet_double: false,
         }
     }
 
@@ -2245,10 +2291,12 @@ mod tests {
             .unwrap();
             assert_eq!(convoked, [elf]);
             assert_eq!(plan.taps, [(first, red), (second, red)]);
-            assert_eq!(plan.pool_used[red.pool_index()], 2);
+            assert_eq!(plan.pool_used[red.pool_index()], 1);
             if generic == 2 {
+                assert_eq!(plan.tablet_spent, [first]);
                 assert_eq!(plan.tablet_surplus, [second]);
             } else {
+                assert_eq!(plan.tablet_spent, [first, second]);
                 assert!(plan.tablet_surplus.is_empty());
             }
         }

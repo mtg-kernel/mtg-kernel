@@ -12442,6 +12442,8 @@ fn effect_mana_plan(
             id,
             choices,
             yield_per_tap: 1,
+            #[cfg(feature = "popular-202612-fixtures")]
+            tablet_double: false,
         });
     }
     let plan = mana::can_pay_owned_from_sources(
@@ -44388,7 +44390,7 @@ fn checked_spell_mana_plan_v59(
     player: PlayerId,
     plan: &mana::PaymentPlan,
 ) -> Option<u32> {
-    let primary = u32::try_from(plan.taps.len()).ok()?;
+    let primary = u32::try_from(plan.spent_from_taps()).ok()?;
     let restricted = u32::try_from(plan.restricted_pool_used.len()).ok()?;
     let spent = primary
         .checked_add(restricted)?
@@ -44415,7 +44417,8 @@ fn spell_mana_needs_wide_commit_v59(
                 .taps
                 .iter()
                 .filter(|(_, color)| color.pool_index() == index)
-                .count();
+                .map(|&(id, _)| usize::from(plan.tap_amount(id)))
+                .sum::<usize>();
             usize::from(state.players[player.index()].mana_pool[index])
                 + taps
                 + usize::from(plan.surplus[index])
@@ -44454,20 +44457,21 @@ fn pay_spell_plan_wide_v59(
             return 0;
         }
         let index = color.pool_index();
-        // At a full lane, consume an indistinguishable existing unit first;
-        // the incoming primary unit replaces it rather than requiring 256 slots.
-        let spent_before_add = state.players[player.index()].mana_pool[index] == u8::MAX;
-        if spent_before_add {
-            state.players[player.index()].mana_pool[index] -= 1;
-        }
-        if event::try_propose_and_commit(state, ProposedEvent::mana_add(player, vec![color]))
-            .is_err()
+        // Make just enough room for the directly spent yield. The receipt
+        // still contains every unit, even if the pool started at 255.
+        let amount = plan.tap_amount(id);
+        let space = u8::MAX - state.players[player.index()].mana_pool[index];
+        let spent_before_add = amount.saturating_sub(space);
+        state.players[player.index()].mana_pool[index] -= spent_before_add;
+        if event::try_propose_and_commit(
+            state,
+            ProposedEvent::mana_add(player, vec![color; usize::from(amount)]),
+        )
+        .is_err()
         {
             return 0;
         }
-        if !spent_before_add {
-            state.players[player.index()].mana_pool[index] -= 1;
-        }
+        state.players[player.index()].mana_pool[index] -= amount - spent_before_add;
     }
     for (index, &amount) in plan.surplus.iter().enumerate() {
         if amount != 0 {
@@ -44527,8 +44531,11 @@ pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::Pay
     crate::standard_cards_v1::remember_payment_sources(state, player, plan);
     for &(id, color) in &plan.taps {
         if event::try_propose_and_commit(state, ProposedEvent::tap(id)).is_err()
-            || event::try_propose_and_commit(state, ProposedEvent::mana_add(player, vec![color]))
-                .is_err()
+            || event::try_propose_and_commit(
+                state,
+                ProposedEvent::mana_add(player, vec![color; usize::from(plan.tap_amount(id))]),
+            )
+            .is_err()
         {
             return 0;
         }
@@ -44546,12 +44553,8 @@ pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::Pay
             }
         }
     }
-    // A multi-yield source (an assembled Urza land) added more than the one
-    // mana its own tap paid for. `PaymentPlan::surplus` is exactly the part
-    // of that extra yield the cost did not consume, so adding it here
-    // completes the pool arithmetic: the taps above contributed
-    // `taps(color)`, this contributes `surplus[color]`, and together they
-    // are the full yield that survives the payment. Every addition runs
+    // The taps above added their directly spent units. Credit any extra
+    // yield that entered the running pool as well. Every addition runs
     // before any subtraction, so the pool never dips below zero even when
     // the cost spends surplus credited by an earlier tap in the same plan.
     // `surplus` is `[0; 6]` for every single-yield plan, so this loop is a
@@ -44574,14 +44577,13 @@ pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::Pay
     if crate::step_bound_v1::crossed_v1(state).is_err() {
         return 0;
     }
-    // Spend: every newly-tapped mana's own unit is consumed by this cost by
-    // construction (the solver only taps what it needs), plus whatever
+    // Spend every tap's direct contribution to this cost, plus whatever
     // running pool the plan says to use. `pool_used` can exceed the mana
     // that was floating before this payment, because the solver may have
     // spent surplus credited above; it can never exceed
     // `floating + surplus`, which is why this stays non-negative.
-    for &(_, color) in &plan.taps {
-        state.players[player.index()].mana_pool[color.pool_index()] -= 1;
+    for &(id, color) in &plan.taps {
+        state.players[player.index()].mana_pool[color.pool_index()] -= plan.tap_amount(id);
     }
     for (i, &amt) in plan.pool_used.iter().enumerate() {
         state.players[player.index()].mana_pool[i] -= amt;
@@ -44611,7 +44613,7 @@ pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::Pay
         state.players[player.index()].life -= plan.life_paid;
     }
     let pool_spent: u16 = plan.pool_used.iter().map(|&amount| u16::from(amount)).sum();
-    u16::try_from(plan.taps.len() + plan.restricted_pool_used.len())
+    u16::try_from(plan.spent_from_taps() + plan.restricted_pool_used.len())
         .unwrap_or(u16::MAX)
         .saturating_add(pool_spent)
 }
