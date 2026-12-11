@@ -2810,7 +2810,12 @@ fn token_copy_receipt_owns_its_creation_v1(
 /// increase at every adjacent pair of receipts across the whole run, and
 /// every other member binds its own creation
 /// (`token_copy_receipt_owns_its_creation_v1`, not a recursive provenance
-/// check). None when the run is not a batch.
+/// check). One resolution commits the whole batch, so no cast, upkeep or end
+/// step and no permanent entering the battlefield lies between its earliest
+/// creation (or the earliest replacement request a creation records) and
+/// its first receipt (review of PR #1173 at 12afcb5ff: a claimed batch
+/// across separate resolutions is a recorded contradiction). Batches of any
+/// size. None when the run is not a batch.
 fn token_copy_batch_v1(state: &GameState, at: usize) -> Option<std::ops::Range<usize>> {
     let history = &state.engine.event_history;
     let receipt = |k: usize| match history.get(k) {
@@ -2839,6 +2844,7 @@ fn token_copy_batch_v1(state: &GameState, at: usize) -> Option<std::ops::Range<u
         .find(|&k| member(k).is_none())
         .unwrap_or(history.len());
     let mut previous: Option<usize> = None;
+    let mut earliest = first;
     for k in first..end {
         let (token, create_at, _, _, values, _) = member(k)?;
         if create_at >= first
@@ -2851,8 +2857,85 @@ fn token_copy_batch_v1(state: &GameState, at: usize) -> Option<std::ops::Range<u
             return None;
         }
         previous = Some(create_at);
+        earliest = earliest.min(create_at);
+        if let Some(event::CommittedEvent::CreateToken {
+            replacement_input_v48,
+            ..
+        }) = history.get(create_at)
+        {
+            if let Some(input) = replacement_input_v48
+                .0
+                .and_then(|input| usize::try_from(input).ok())
+            {
+                earliest = earliest.min(input);
+            }
+        }
     }
-    Some(first..end)
+    let separate_resolution = (earliest + 1..first).any(|i| {
+        matches!(
+            history.get(i),
+            Some(
+                event::CommittedEvent::PublishedCastIdentityV1 { .. }
+                    | event::CommittedEvent::SpellCast { .. }
+                    | event::CommittedEvent::UpkeepBegan { .. }
+                    | event::CommittedEvent::BeginningEndStep { .. }
+                    | event::CommittedEvent::ZoneChange {
+                        to: crate::state::Zone::Battlefield,
+                        ..
+                    }
+            )
+        )
+    });
+    (!separate_resolution).then_some(first..end)
+}
+
+/// The identity and chronology checks every `TokenCopyCreated` receipt at
+/// `at` faces, shared by its own authentication and by Springheart's
+/// paid-Insect exemption, without recursion (reviews of PR #1173 at
+/// 8e79bfd27, 873dfc8af and 12afcb5ff): its batch is well formed
+/// (`token_copy_batch_v1`); it binds its own creation
+/// (`token_copy_receipt_owns_its_creation_v1`), so `create_at < at` holds
+/// before the window between them is read, and no cast, upkeep or end step
+/// lies in it; its identity is in bounds, off the live stack and unclaimed,
+/// the producer's own resolving ability excepted (`stack_item_in_bounds`);
+/// outside the batch no history row uses its identity and no receipt of the
+/// same producer and donor overlaps it (`token_copy_overlaps_v1`); and its
+/// copied definition, face and modifications are structurally possible.
+/// Returns the batch.
+fn token_copy_receipt_admissible_v1(
+    state: &GameState,
+    at: usize,
+) -> Option<std::ops::Range<usize>> {
+    let history = &state.engine.event_history;
+    let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) = history.get(at) else {
+        return None;
+    };
+    let ProvenanceV1::TokenCopyCreated {
+        token,
+        create_at,
+        producer,
+        donor,
+        values,
+        stack_item,
+    } = journal.as_ref()
+    else {
+        return None;
+    };
+    let batch = token_copy_batch_v1(state, at)?;
+    let copied_def = crate::card_def::CARD_DEFS.get(usize::from(values.card_def))?;
+    let admissible =
+        token_copy_receipt_owns_its_creation_v1(state, at, *token, *create_at, values, producer)
+            && !token_copy_window_broken_v1(state, *create_at, at)
+            && stack_item_in_bounds(state, *stack_item, Some(producer.source))
+            && (values.face_index == 0
+                || (values.face_index == 1 && copied_def.transform_face.is_some()))
+            && copy_mods_structurally_valid(copied_def, values.face_index, &values.mods)
+            && !history.iter().enumerate().any(|(i, other)| {
+                !batch.contains(&i)
+                    && (event_uses_stack_item(other, *stack_item, false)
+                        || token_copy_overlaps_v1(other, i, (at, *create_at), producer, donor))
+            });
+    admissible.then_some(batch)
 }
 
 /// Whether `other`, the history row at `i`, is a token-copy receipt of
@@ -2927,60 +3010,43 @@ fn springheart_paid_insects_v1(
 
 /// The creation that the Springheart Nantuko receipt at `at` authenticates
 /// as its trigger's paid outcome, if it does; never a creation the receipt
-/// merely names. The same recorded evidence that authenticates a Springheart
-/// copy, without recursion: the receipt binds its own creation
-/// (`token_copy_receipt_owns_its_creation_v1`: object, generation,
-/// definition, controller, uniqueness, chronology); no cast, upkeep or end
-/// step lies between the creation and the receipt; the producer, a
-/// different object from the donor, was a Springheart Nantuko on the
-/// battlefield at the creation, with the donor on the battlefield and the
-/// producer shown attached to it (`springheart_attached_v1`); and the
-/// receipt belongs to a well-formed batch (`token_copy_batch_v1`) with no
-/// receipt of its identity outside it.
+/// merely names. The receipt must pass the same identity and chronology
+/// checks its own copy would (`token_copy_receipt_admissible_v1`), and the
+/// same non-recursive producer evidence: the producer, a different object
+/// from the donor, was a Springheart Nantuko on the battlefield at the
+/// creation, with the donor on the battlefield there, the donor could have
+/// had the copied definition, and the producer is shown attached to it
+/// (`springheart_attached_v1`). Provenance is never re-entered.
 fn springheart_paid_insect_claim_v1(state: &GameState, at: usize) -> Option<usize> {
-    let history = &state.engine.event_history;
-    let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) = history.get(at) else {
+    let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) =
+        state.engine.event_history.get(at)
+    else {
         return None;
     };
     let ProvenanceV1::TokenCopyCreated {
-        token,
         create_at,
         producer,
         donor,
         values,
-        stack_item,
+        ..
     } = journal.as_ref()
     else {
         return None;
     };
-    let batch = token_copy_batch_v1(state, at)?;
-    let authenticated =
-        token_copy_receipt_owns_its_creation_v1(state, at, *token, *create_at, values, producer)
-            && !token_copy_window_broken_v1(state, *create_at, at)
-            && producer.source != donor.object
-            && zone_and_zcc_at(state, producer.source, *create_at)
-                == Some((crate::state::Zone::Battlefield, producer.zone_change_count))
-            && object_was_named_on_battlefield_at(
-                state,
-                producer.source,
-                crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO,
-                *create_at,
-            )
-            && zone_and_zcc_at(state, donor.object, *create_at)
-                == Some((crate::state::Zone::Battlefield, donor.zone_change_count))
-            && springheart_attached_v1(state, producer, donor, *create_at) == Some(true)
-            && !history.iter().enumerate().any(|(i, other)| {
-                !batch.contains(&i)
-                    && matches!(
-                        other,
-                        event::CommittedEvent::CopyEntryProvenanceV1 { journal }
-                            if matches!(
-                                journal.as_ref(),
-                                ProvenanceV1::TokenCopyCreated { stack_item: s, .. }
-                                    if s == stack_item
-                            )
-                    )
-            });
+    token_copy_receipt_admissible_v1(state, at)?;
+    let authenticated = producer.source != donor.object
+        && zone_and_zcc_at(state, producer.source, *create_at)
+            == Some((crate::state::Zone::Battlefield, producer.zone_change_count))
+        && object_was_named_on_battlefield_at(
+            state,
+            producer.source,
+            crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO,
+            *create_at,
+        )
+        && zone_and_zcc_at(state, donor.object, *create_at)
+            == Some((crate::state::Zone::Battlefield, donor.zone_change_count))
+        && link_could_have_card_def(state, *donor, values.card_def)
+        && springheart_attached_v1(state, producer, donor, *create_at) == Some(true);
     authenticated.then_some(*create_at)
 }
 
@@ -3221,7 +3287,7 @@ fn authenticated_mods_for_link(
                 producer,
                 donor,
                 values,
-                stack_item,
+                stack_item: _,
             } = journal.as_ref()
             else {
                 continue;
@@ -3237,56 +3303,17 @@ fn authenticated_mods_for_link(
             if *token != link {
                 return None;
             }
-            // Each token and each `CreateToken` event can be claimed by at most
-            // one `TokenCopyCreated` receipt across all history.
-            // `stack_item` must be in bounds, not on the live stack, not
-            // countered, and must not collide with any non-sibling history item.
-            // Siblings come from one doubled resolution: they share producer,
-            // donor and identity, and are the receipts of one creation batch,
-            // checked whole (`token_copy_batch_v1`; reviews of PR #1173 at
-            // 8e79bfd27 and 873dfc8af). Outside that batch, no receipt of the
-            // same producer and donor may overlap this one in recorded
-            // chronology, under any identity (`token_copy_overlaps_v1`;
-            // review at 12afcb5ff, finding 2). The same producer and donor in
-            // a later resolution do not share the identity.
-            let batch = token_copy_batch_v1(state, at)?;
-            let stack_item_collision =
-                state
-                    .engine
-                    .event_history
-                    .iter()
-                    .enumerate()
-                    .any(|(i, other)| {
-                        !batch.contains(&i)
-                            && (event_uses_stack_item(other, *stack_item, false)
-                                || token_copy_overlaps_v1(
-                                    other,
-                                    i,
-                                    (at, *create_at),
-                                    producer,
-                                    donor,
-                                ))
-                    });
-            // No cast is ordered against `stack_item` by number: a B21
-            // rebuild renumbers stack identities consistently but may
-            // reverse their order (#1151). The creation window below and
+            // The receipt passes the identity and chronology checks every
+            // token-copy receipt faces (`token_copy_receipt_admissible_v1`,
+            // shared with Springheart's paid-Insect exemption): its batch is
+            // checked whole, it binds its own creation, its identity is in
+            // bounds and used by nothing outside the batch, and no receipt of
+            // the same producer and donor overlaps it (reviews of PR #1173 at
+            // 8e79bfd27, 873dfc8af and 12afcb5ff). No cast is ordered against
+            // `stack_item` by number: a B21 rebuild renumbers stack identities
+            // consistently but may reverse their order (#1151); the window and
             // the collision check place the producer by history position.
-            // `create_at < at` first, so the window below never overflows
-            // or wraps on an out-of-range saved index.
-            if *create_at >= at {
-                return None;
-            }
-            let broken_create_window = token_copy_window_broken_v1(state, *create_at, at);
-            let copied_def = crate::card_def::CARD_DEFS.get(usize::from(values.card_def))?;
-            if !token_copy_receipt_owns_its_creation_v1(
-                state, at, *token, *create_at, values, producer,
-            ) || !stack_item_in_bounds(state, *stack_item, Some(producer.source))
-                || stack_item_collision
-                || broken_create_window
-                || !copy_mods_structurally_valid(copied_def, values.face_index, &values.mods)
-            {
-                return None;
-            }
+            token_copy_receipt_admissible_v1(state, at)?;
             if card_id_by_name(crate::eternal_cube_c8b_v1::VAULTBORN_TYRANT)
                 == Some(producer.card_def)
             {
