@@ -490,12 +490,20 @@ fn check_deluge_payment(
     let spell = put(state, P0, "Memory Deluge", Zone::Hand);
     pool(state, P0, &[ManaColor::U; 2], 0);
     let start = state.engine.event_history.len();
-    if let Some(mine) = float_mine {
-        act(state, Action::ActivateManaAbility(mine));
-        assert_eq!(state.players[0].mana_pool, [0, 2, 0, 0, 0, 2]);
+    // Replaying from before payment must reproduce the tap, the full mana
+    // events and the cast receipt for this particular way of paying.
+    let mut replay: GameState =
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    for game in [&mut *state, &mut replay] {
+        if let Some(mine) = float_mine {
+            act(game, Action::ActivateManaAbility(mine));
+            assert_eq!(game.players[0].mana_pool, [0, 2, 0, 0, 0, 2]);
+        }
+        cast(game, spell, &[]);
+        assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
     }
-    cast(state, spell, &[]);
-    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    assert_eq!(*state, replay);
+    assert_eq!(state.state_hash(), replay.state_hash());
     let item = state.stack.last().unwrap();
     assert_eq!(item.source, spell);
     let spent = item.v4.mana_spent.0;
@@ -526,6 +534,7 @@ fn check_deluge_payment(
     let mut restored: GameState =
         serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
     let prompt = settle(state);
+    assert_eq!(settle(&mut replay), prompt);
     assert_eq!(settle(&mut restored), prompt);
     assert_eq!(*state, restored);
     let Some(Decision::ChooseEffectTargets {
@@ -553,6 +562,22 @@ fn check_deluge_payment(
     let mut expected = expected_mana.to_vec();
     expected.sort_by_key(|color| color.pool_index());
     assert_eq!(added, expected);
+
+    // Selecting the last card makes the observed look count matter. The
+    // remaining cards go to the bottom in a deterministic random order.
+    let last = *top.last().unwrap();
+    for game in [&mut *state, &mut replay, &mut restored] {
+        act(game, Action::ChooseEffectTarget(Target::Object(top[0])));
+        act(game, Action::ChooseEffectTarget(Target::Object(last)));
+        settled(game);
+        assert_eq!(game.objects.get(spell).zone, Zone::Graveyard);
+        assert!(game.players[0].hand.contains(&top[0]));
+        assert!(game.players[0].hand.contains(&last));
+    }
+    assert_eq!(*state, replay);
+    assert_eq!(*state, restored);
+    assert_eq!(state.state_hash(), replay.state_hash());
+    assert_eq!(state.state_hash(), restored.state_hash());
 }
 
 #[test]
