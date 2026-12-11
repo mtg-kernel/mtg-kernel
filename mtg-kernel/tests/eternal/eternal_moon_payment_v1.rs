@@ -1,13 +1,13 @@
-//! The automatic payment planner for a permanent whose printed abilities an
-//! effect removed and that has granted mana abilities instead (Blood Moon,
-//! Harbinger of the Seas, Spreading Seas, Alpine Moon): it plans the
-//! permanent only for what tapping it by hand adds, one mana a tap (305.7).
+//! Automatic payment must account for what tapping a permanent by hand adds.
+//! Assembled Urza lands produce multiple mana. When Blood Moon, Harbinger of
+//! the Seas, Spreading Seas or Alpine Moon replaces printed abilities with
+//! granted mana abilities, the planner counts one mana per tap (305.7).
 #![cfg(feature = "eternal-fixtures")]
 
 use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::eternal_sideboard_s1g_v1::{alpine_name_options, alpine_option_name};
-use mtg_kernel::event::{self, ProposedEvent};
+use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::{self, ManaColor};
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
@@ -475,6 +475,136 @@ fn urza_lands_under_blood_moon_pay_one_red_each_both_seats() {
         settled(&mut state);
         assert!(lands.iter().all(|&land| state.objects.get(land).tapped));
     }
+}
+
+/// Start with {U}{U} and check both the cast and the actual choice Deluge offers.
+/// Count mana units across events without requiring a particular event grouping.
+fn check_deluge_payment(
+    state: &mut GameState,
+    float_mine: Option<ObjectId>,
+    expected_taps: &[ObjectId],
+    expected_mana: &[ManaColor],
+    expected_spent: u16,
+    remaining_colorless: u8,
+) {
+    let spell = put(state, P0, "Memory Deluge", Zone::Hand);
+    pool(state, P0, &[ManaColor::U; 2], 0);
+    let start = state.engine.event_history.len();
+    if let Some(mine) = float_mine {
+        act(state, Action::ActivateManaAbility(mine));
+        assert_eq!(state.players[0].mana_pool, [0, 2, 0, 0, 0, 2]);
+    }
+    cast(state, spell, &[]);
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    let item = state.stack.last().unwrap();
+    assert_eq!(item.source, spell);
+    let spent = item.v4.mana_spent.0;
+    assert_eq!(
+        state.players[0].mana_pool,
+        [0, 0, 0, 0, 0, remaining_colorless]
+    );
+    assert!(state.players[0].restricted_mana_pool.0.is_empty());
+
+    let mut taps = Vec::new();
+    let mut added = Vec::new();
+    for event in state.engine.event_history.range_v2(start..) {
+        match event {
+            CommittedEvent::Tap { object } => taps.push(*object),
+            CommittedEvent::ManaAdded { player, colors } => {
+                assert_eq!(*player, P0);
+                added.extend_from_slice(colors);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(taps.len(), expected_taps.len());
+    for land in expected_taps {
+        assert!(taps.contains(land) && state.objects.get(*land).tapped);
+    }
+
+    let top = state.players[0].library[..usize::from(expected_spent)].to_vec();
+    let Some(Decision::ChooseEffectTargets {
+        player: P0,
+        source,
+        selected_count: 0,
+        min_targets: 2,
+        max_targets: 2,
+        legal_targets,
+        can_finish: false,
+    }) = settle(state)
+    else {
+        panic!("expected Memory Deluge's two-card selection");
+    };
+    assert_eq!(source, spell);
+    assert_eq!(
+        (spent, legal_targets.len()),
+        (expected_spent, top.len()),
+        "floated Mine {float_mine:?}"
+    );
+    assert!(top
+        .iter()
+        .all(|&id| legal_targets.contains(&Target::Object(id))));
+    added.sort_by_key(|color| color.pool_index());
+    let mut expected = expected_mana.to_vec();
+    expected.sort_by_key(|color| color.pool_index());
+    assert_eq!(added, expected);
+}
+
+#[test]
+fn deluge_looks_at_four_with_automatic_or_explicit_mine_payment() {
+    for float in [true, false] {
+        let (mut state, [tower, mine, plant]) = urza_lands(P0, false);
+        state.objects.get_mut(tower).tapped = true;
+        state.objects.get_mut(plant).tapped = true;
+        check_deluge_payment(
+            &mut state,
+            float.then_some(mine),
+            &[mine],
+            &[ManaColor::C; 2],
+            4,
+            0,
+        );
+    }
+}
+
+#[test]
+fn deluge_pays_three_generic_with_mine_and_mountain_under_sphere() {
+    let (mut state, [tower, mine, plant]) = urza_lands(P0, false);
+    state.objects.get_mut(tower).tapped = true;
+    state.objects.get_mut(plant).tapped = true;
+    put(&mut state, P1, "Sphere of Resistance", Zone::Battlefield);
+    let mountain = put(&mut state, P0, "Mountain", Zone::Battlefield);
+    check_deluge_payment(
+        &mut state,
+        None,
+        &[mine, mountain],
+        &[ManaColor::C, ManaColor::C, ManaColor::R],
+        5,
+        0,
+    );
+}
+
+#[test]
+fn deluge_spends_only_two_of_towers_three_mana() {
+    let (mut state, [tower, mine, plant]) = urza_lands(P0, false);
+    state.objects.get_mut(mine).tapped = true;
+    state.objects.get_mut(plant).tapped = true;
+    check_deluge_payment(&mut state, None, &[tower], &[ManaColor::C; 3], 4, 1);
+}
+
+#[test]
+fn deluge_counts_one_from_an_unassembled_mine() {
+    let mut state = game(P0);
+    let mine = put(&mut state, P0, "Urza's Mine", Zone::Battlefield);
+    let mountain = put(&mut state, P0, "Mountain", Zone::Battlefield);
+    check_deluge_payment(
+        &mut state,
+        None,
+        &[mine, mountain],
+        &[ManaColor::C, ManaColor::R],
+        4,
+        0,
+    );
 }
 
 /// An Urza's Saga whose chapter grants an Alpine Moon removed has only "{T}:
