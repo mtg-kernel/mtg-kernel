@@ -4,6 +4,15 @@ Run commander_registration.py --deck DECK.json --facts FACTS.json or call
 validate_deck(deck, facts). The only deck keys are commanders and main, each a
 list of {"name": str, "count": int}. No sideboard, companion or house rules.
 
+Use --export or export_registration(deck, facts) for commander-registration/v1.
+Each row retains the deck name and the whole English printed_name. Commander
+slots follow deck order, starting at zero, with individual WUBRG identities.
+deck_sha256 and facts_sha256 cover the complete respective input objects,
+including the snapshot date and unused facts. Hash compact strict JSON in
+UTF-8 with sorted object keys, arrays in input order, no ASCII escaping and
+no trailing newline. Consumers must independently pin and authenticate the
+export. Input digests alone cannot authenticate the roster.
+
 Supply {"as_of": "YYYY-MM-DD", "cards": {deck_name: Scryfall_card, ...}}.
 Use the exact English card name or the first face's name. Keep name, oracle_id
 (the same UUID for interchangeable names), layout, type_line, color_identity,
@@ -25,6 +34,7 @@ import argparse
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -220,8 +230,7 @@ def _pair(a: _Card, b: _Card, *, oathbreaker: bool = False) -> bool:
     return False
 
 
-def validate_deck(deck: dict, facts: dict) -> dict:
-    """Return a registration summary. Raise ValueError for invalid or unproven input."""
+def _validate(deck: dict, facts: dict) -> tuple[dict, dict[str, _Card]]:
     if not isinstance(facts, dict) or not isinstance(facts.get("cards"), dict):
         raise ValueError("expected a dated cards index")
     as_of = _string(facts, "as_of")
@@ -235,6 +244,7 @@ def validate_deck(deck: dict, facts: dict) -> dict:
         raise ValueError("expected one or two commanders and main only")
 
     commanders = []
+    resolved = {}
     cards = {}
     names = {}
     copies = Counter()
@@ -249,6 +259,7 @@ def validate_deck(deck: dict, facts: dict) -> dict:
                 card = _read_card(name, facts["cards"].get(name))
             except ValueError as error:
                 raise ValueError(f"{name}: {error}") from error
+            resolved[name] = card
             if cards.setdefault(card.oracle_id, card) != card:
                 raise ValueError(f"{name}: conflicting facts for one oracle_id")
             if names.setdefault(card.name, card.oracle_id) != card.oracle_id:
@@ -274,8 +285,59 @@ def validate_deck(deck: dict, facts: dict) -> dict:
             raise ValueError(f"{card.name}: basic land type produces off-color mana")
         if not card.identity <= identity:
             raise ValueError(f"{card.name}: outside commander color identity")
-    return {"legal": True, "as_of": as_of, "total_cards": total,
-            "color_identity": [c for c in COLORS if c in identity]}
+    summary = {"legal": True, "as_of": as_of, "total_cards": total,
+               "color_identity": [c for c in COLORS if c in identity]}
+    return summary, resolved
+
+
+def validate_deck(deck: dict, facts: dict) -> dict:
+    """Return a registration summary. Raise ValueError for invalid or unproven input."""
+    summary, _ = _validate(deck, facts)
+    return summary
+
+
+def _digest(value: dict) -> str:
+    # json.dumps silently converts non-string keys and tuples for Python callers.
+    def check_types(item: object) -> None:
+        if isinstance(item, dict):
+            for key, child in item.items():
+                if not isinstance(key, str):
+                    raise ValueError("expected JSON string key")
+                check_types(child)
+        elif isinstance(item, list):
+            for child in item:
+                check_types(child)
+        elif item is not None and not isinstance(item, (str, int, float, bool)):
+            raise ValueError("expected JSON value")
+
+    check_types(value)
+    data = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return sha256(data.encode("utf-8")).hexdigest()
+
+
+def export_registration(deck: dict, facts: dict) -> dict:
+    """Export a validated roster for a consumer that independently pins the result."""
+    summary, resolved = _validate(deck, facts)
+
+    def entry(name: str) -> dict:
+        return {"name": name, "printed_name": facts["cards"][name]["name"],
+                "oracle_id": str(resolved[name].oracle_id)}
+
+    commanders = []
+    for slot, row in enumerate(deck["commanders"]):
+        name = row["name"]
+        identity = resolved[name].identity
+        commanders.append({"slot": slot, **entry(name),
+                           "color_identity": [c for c in COLORS if c in identity]})
+    return {
+        "schema": "commander-registration/v1",
+        "rules_effective": RULES_EFFECTIVE,
+        "as_of": summary["as_of"],
+        "deck_sha256": _digest(deck),
+        "facts_sha256": _digest(facts),
+        "commanders": commanders,
+        "main": [{**entry(row["name"]), "count": row["count"]} for row in deck["main"]],
+    }
 
 
 def _unique(pairs: list) -> dict:
@@ -289,11 +351,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--deck", type=Path, required=True)
     parser.add_argument("--facts", type=Path, required=True)
+    parser.add_argument("--export", action="store_true", help="emit the versioned registration record")
     args = parser.parse_args(argv)
     try:
         deck, facts = (json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
                        for path in (args.deck, args.facts))
-        result = validate_deck(deck, facts)
+        result = export_registration(deck, facts) if args.export else validate_deck(deck, facts)
     except (OSError, ValueError) as error:
         print(json.dumps({"legal": False, "error": str(error)}))
         return 1
