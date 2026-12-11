@@ -2300,6 +2300,8 @@ fn export_versioned(
     }
     let mut out: GameState = serde_json::from_value(tagged)
         .map_err(|e| refuse(RefusalCodeV1::R2, format!("the export does not load: {e}")))?;
+    crate::engine::ordinary_cleanup_v1::bind_exported_hand(state, &mut out)
+        .map_err(|detail| refuse(RefusalCodeV1::R2, detail))?;
     out.resample_future_randomness_for_search_v3(INFOSET_RNG_SEED_V1);
     let has_reveal_knowledge = reveal_evidence_v4.is_some();
     out.reveal_knowledge_v4 = reveal_evidence_v4.map(|evidence| {
@@ -2809,6 +2811,12 @@ fn rewrite_state(
                 return Err(refuse(RefusalCodeV1::R2, "engine shape"));
             };
             for (ek, ef) in em.iter_mut() {
+                if ek == "ordinary_cleanup_v1" {
+                    // Like players[].hand, this exact-hand snapshot is rebuilt
+                    // from the exported slots. Walking it would pin hidden
+                    // cards and preserve the opponent's native hand order.
+                    ef["hand"] = json!([]);
+                }
                 if ek == "event_history" {
                     if let Some(events) = ef.as_array_mut() {
                         for (e, event) in events.iter_mut().enumerate() {

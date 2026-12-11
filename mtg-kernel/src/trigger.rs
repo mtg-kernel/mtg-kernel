@@ -6576,19 +6576,36 @@ fn triggers_from_events(
                                         def.condition,
                                     )) =>
                             {
-                                let Some(zone_change_count) = obj.zone_change_count.checked_sub(1)
-                                else {
-                                    continue;
+                                let contract = if let Some(source) = copied_departure {
+                                    source
+                                } else {
+                                    let Some(zone_change_count) = generation_before_move(
+                                        id,
+                                        obj.zone_change_count,
+                                        &events[i..],
+                                    ) else {
+                                        continue;
+                                    };
+                                    AbilitySourceContractV4 {
+                                        source: id,
+                                        card_def: obj.card_def,
+                                        owner: obj.owner,
+                                        controller: *controller_before,
+                                        zone: *from,
+                                        zone_change_count,
+                                        attached_to: None,
+                                    }
                                 };
-                                Some(copied_departure.unwrap_or(AbilitySourceContractV4 {
-                                    source: id,
-                                    card_def: obj.card_def,
-                                    owner: obj.owner,
-                                    controller: *controller_before,
-                                    zone: *from,
-                                    zone_change_count,
-                                    attached_to: None,
-                                }))
+                                // Check the counters on the same incarnation that
+                                // supplies the ability, even after a second death.
+                                if def.condition == TriggerCondition::DiesWithoutCounters
+                                    && state
+                                        .counter_lki_for(id, contract.zone_change_count)
+                                        .is_some()
+                                {
+                                    continue;
+                                }
+                                Some(contract)
                             }
                             _ if obj.zone == Zone::Stack => None,
                             _ => {
@@ -7122,6 +7139,29 @@ pub(crate) fn per_turn_trigger_cap(condition: TriggerCondition) -> Option<u16> {
     }
 }
 
+/// Rewind this move and all later moves of the same object in the undrained
+/// batch. A flicker changes zones twice before the next trigger collection.
+/// Draws and casts move the physical card without a separate ZoneChange.
+fn generation_before_move(
+    source: ObjectId,
+    live_generation: u32,
+    from_move: &[CommittedEvent],
+) -> Option<u32> {
+    let moves = from_move
+        .iter()
+        .filter(|event| match event {
+            CommittedEvent::ZoneChange { object, .. }
+            | CommittedEvent::Draw {
+                object: Some(object),
+                ..
+            }
+            | CommittedEvent::SpellCast { spell: object, .. } => *object == source,
+            _ => false,
+        })
+        .count();
+    live_generation.checked_sub(u32::try_from(moves).ok()?)
+}
+
 fn trigger_matches(
     cond: TriggerCondition,
     ev: &CommittedEvent,
@@ -7581,7 +7621,9 @@ fn trigger_matches(
             },
         ) => *player == controller && draws_this_turn_at_event == n,
         (
-            TriggerCondition::LeftBattlefieldToGraveyard,
+            // DiesWithoutCounters checks its counter snapshot when the
+            // source contract for this particular death is built.
+            TriggerCondition::LeftBattlefieldToGraveyard | TriggerCondition::DiesWithoutCounters,
             CommittedEvent::ZoneChange {
                 object,
                 from: Zone::Battlefield,
@@ -7598,23 +7640,6 @@ fn trigger_matches(
             },
         ) => *object == source,
         (TriggerCondition::DiesUnlessSubtype(_), _) => false,
-        (
-            TriggerCondition::DiesWithoutCounters,
-            CommittedEvent::ZoneChange {
-                object,
-                from: Zone::Battlefield,
-                to: Zone::Graveyard,
-                ..
-            },
-        ) => {
-            *object == source
-                && state
-                    .objects
-                    .get(source)
-                    .zone_change_count
-                    .checked_sub(1)
-                    .is_some_and(|departed| state.counter_lki_for(source, departed).is_none())
-        }
         (
             TriggerCondition::SacrificeAnotherWithSubtype(subtype),
             CommittedEvent::Sacrificed {
@@ -8031,9 +8056,8 @@ pub(crate) fn pending_trigger_frozen_source_v4(
 /// `source_contract` (`PendingTrigger::source_contract`'s doc), including
 /// ordinary triggers whose source never left the battlefield and
 /// leaves-the-battlefield triggers whose frozen contract deliberately
-/// freezes the *departure* zone/generation (`trigger.rs`'s
-/// `uses_leave_lki` triggers capture `zone: from` and `zone_change_count:
-/// live - 1`) even though the source is now public in the graveyard. Only
+/// freezes the zone and generation immediately before that particular
+/// departure even though the source is now public in the graveyard. Only
 /// `pending_triggers[0]` is ever considered, so no previously-succeeding
 /// decision -- an `OrderTriggers` decision, a `ChooseTargets` for a
 /// trigger whose source is still visible on the battlefield or in the

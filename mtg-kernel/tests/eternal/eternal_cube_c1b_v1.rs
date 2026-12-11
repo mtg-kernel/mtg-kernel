@@ -1957,6 +1957,12 @@ fn bone_shards_destroys_a_planeswalker_and_still_pays_when_it_fizzles() {
 
 // ---- Chain of Smog ---------------------------------------------------------------
 
+/// Deserializing makes the next decision check both live and ceased copies.
+fn restore_smog_at_priority(state: &mut GameState) {
+    *state = serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    priority(state);
+}
+
 #[test]
 fn chain_of_smog_makes_the_target_discard_two_of_their_choice_and_may_decline_the_copy() {
     let mut state = swamps();
@@ -2055,10 +2061,127 @@ fn chain_of_smog_copies_bounce_between_the_players_with_new_targets() {
         other => first_answer(other),
     });
     assert_eq!(offers, vec![P1, P0, P1]);
+    restore_smog_at_priority(&mut state);
     // P1 discarded for the original and for the copy P0 made; P0 for P1's.
     assert_eq!(state.players[1].hand.len(), HAND.len() - 4);
     assert_eq!(state.players[0].hand.len(), 3 - 2);
     assert!(state.stack.is_empty());
+}
+
+#[test]
+fn chain_of_smog_continues_from_lutris_copy_of_a_live_chain_copy() {
+    // Resolve just this link, discarding the first two cards when given a choice.
+    fn resolve_link(
+        state: &mut GameState,
+        spell: ObjectId,
+        target: PlayerId,
+        copy_to: Option<PlayerId>,
+    ) {
+        let mut choice = settle(state);
+        while let Some(discard @ Decision::ChooseEffectTargets { min_targets: 2, .. }) = choice {
+            act(state, first_answer(discard));
+            choice = settle(state);
+        }
+        assert!(matches!(
+            choice,
+            Some(Decision::ChooseEffectTargets {
+                source, player, min_targets: 0, can_finish: true, ..
+            }) if source == spell && player == target
+        ));
+        if let Some(player) = copy_to {
+            choose_target(state, Target::Player(player));
+        } else {
+            act(state, Action::FinishEffectSelection);
+        }
+        priority(state);
+    }
+
+    let mut state = swamps();
+    let p0 = stock_hand(&mut state, P0, &HAND);
+    let p1 = stock_hand(&mut state, P1, &HAND[..4]);
+    let lutri = put(&mut state, P1, "Lutri, the Spellchaser", Zone::Hand);
+    let smog = put(&mut state, P0, "Chain of Smog", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    pool(&mut state, P1, &[ManaColor::U, ManaColor::U], 1);
+    cast(&mut state, smog, &[Target::Player(P1)]);
+    resolve_link(&mut state, smog, P1, Some(P0));
+    assert_eq!(zone(&state, smog), Zone::Graveyard);
+    assert_eq!(state.stack.len(), 1);
+    let a = state.stack[0].clone();
+    assert!(a.is_copy);
+    assert_eq!(a.controller, P1);
+    assert_eq!(state.objects.get(a.source).owner, P1);
+    assert_eq!(a.v4.source_contract.unwrap().owner, P1);
+    assert_eq!(a.targets, [Target::Player(P0)]);
+    let origin = state.objects.get(a.source).spell_copy_origin.unwrap();
+    assert_eq!(origin.parent, smog);
+    assert_eq!(origin.parent_owner, P0);
+    assert!(!origin.parent_was_copy);
+
+    // P0 passes. P1 flashes in Lutri and keeps A's target for B.
+    act(&mut state, Action::Pass);
+    cast(&mut state, lutri, &[]);
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseTargets { player: P1, legal_targets, .. })
+            if legal_targets == [Target::Object(a.source)]
+    ));
+    choose_target(&mut state, Target::Object(a.source));
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectOption { source, player: P1, .. }) if source == lutri
+    ));
+    act(&mut state, Action::ChooseEffectOption(0));
+    priority(&mut state);
+
+    let copy_above_a = |state: &GameState, parent, controller, target| {
+        assert_eq!(state.stack.len(), 2);
+        assert_eq!(state.stack[0], a);
+        let copy = &state.stack[1];
+        assert!(copy.is_copy);
+        assert_eq!(copy.controller, controller);
+        assert_eq!(state.objects.get(copy.source).owner, controller);
+        assert_eq!(copy.targets, [Target::Player(target)]);
+        let origin = state.objects.get(copy.source).spell_copy_origin.unwrap();
+        assert_eq!(origin.parent, parent);
+        assert_eq!(origin.parent_owner, state.objects.get(parent).owner);
+        assert!(origin.parent_was_copy);
+        let contract = copy.v4.source_contract.unwrap();
+        assert_eq!(contract.owner, controller);
+        assert_eq!(contract.spell_copy_origin, Some(origin));
+        copy.source
+    };
+    let b = copy_above_a(&state, a.source, P1, P0);
+    resolve_link(&mut state, b, P0, Some(P1));
+    assert_eq!(discarded(&state, P0, &p0).len(), 2);
+
+    // B has ceased. C must name B, even though A is still on the stack.
+    restore_smog_at_priority(&mut state);
+    let c = copy_above_a(&state, b, P0, P1);
+    resolve_link(&mut state, c, P1, Some(P0));
+    assert_eq!(discarded(&state, P1, &p1), p1);
+
+    // Continue once more with both B and C gone, then let A resolve last.
+    restore_smog_at_priority(&mut state);
+    let d = copy_above_a(&state, c, P1, P0);
+    resolve_link(&mut state, d, P0, None);
+    assert_eq!(state.stack, [a.clone()]);
+    assert_eq!(discarded(&state, P0, &p0).len(), 4);
+    resolve_link(&mut state, a.source, P0, None);
+    restore_smog_at_priority(&mut state);
+    assert!(state.stack.is_empty());
+    assert_eq!(discarded(&state, P0, &p0), p0);
+    assert_eq!(zone(&state, lutri), Zone::Battlefield);
+    let ceased: Vec<_> = state
+        .engine
+        .event_history
+        .iter()
+        .filter_map(|event| match event {
+            event::CommittedEvent::SpellCopyCeasedV1 { copy, .. } => Some(*copy),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ceased, [b, c, d, a.source]);
 }
 
 #[test]
