@@ -1735,6 +1735,325 @@ fn flat_v9_springheart_paid_insect_copies_are_not_declined_outcomes() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Giver of Runes' protection choices: green, and colorless (white, blue,
+/// black, red, green, then colorless).
+const GIVER_GREEN_V1: u16 = 4;
+const GIVER_COLORLESS_V1: u16 = 5;
+
+/// The genuine Giver of Runes board. `actor` controls two Llanowar Elves (the
+/// host and a bystander) and two Giver of Runes, and casts Springheart
+/// Nantuko bestowed on the host. The first Giver then gives the bystander
+/// protection from colorless (a recorded target of another stack item,
+/// logged after Nantuko resolved and before its landfall copy). `actor`
+/// plays a Forest and pays for the landfall copy of the host. Returns the
+/// game, the host, the bystander, the first Giver, the second Giver,
+/// Nantuko and the paid copy.
+#[allow(clippy::type_complexity)]
+fn springheart_bestowed_with_giver_v1(
+    actor: PlayerId,
+) -> (GameState, [ObjectId; 2], [ObjectId; 2], ObjectId, ObjectId) {
+    let mut state = ready_v1(actor);
+    let host = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let bystander = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let givers = [
+        put(&mut state, actor, "Giver of Runes", Zone::Battlefield),
+        put(&mut state, actor, "Giver of Runes", Zone::Battlefield),
+    ];
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(host));
+    giver_protection_v1(&mut state, givers[0], bystander, GIVER_COLORLESS_V1);
+    springheart_landfall_v1(&mut state, actor, false);
+    let receipts = token_receipts_v1(&state);
+    let [(_, copy, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    (state, [host, bystander], givers, nantuko, *copy)
+}
+
+/// `giver` gives `creature` protection from the choice `option`; the game
+/// then plays on until idle.
+fn giver_protection_v1(state: &mut GameState, giver: ObjectId, creature: ObjectId, option: u16) {
+    activate_v1(state, giver, 0, &[Target::Object(creature)]);
+    run_until_v1(state, idle_v1, |_, decision| {
+        matches!(decision, Decision::ChooseEffectOption { .. })
+            .then_some(Action::ChooseEffectOption(option))
+    });
+}
+
+/// The live link of `object` (its current generation).
+fn live_link_v1(state: &GameState, object: ObjectId) -> crate::state::ObjectLinkV4 {
+    crate::state::ObjectLinkV4 {
+        object,
+        zone_change_count: state.objects.get(object).zone_change_count,
+    }
+}
+
+/// The `TokenCopyCreated` record of `token`, as JSON.
+fn token_receipt_json_v1(state: &GameState, token: ObjectId) -> serde_json::Value {
+    state
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| {
+            let value = serde_json::to_value(event).unwrap();
+            let record = value["CopyEntryProvenanceV1"]["journal"]["TokenCopyCreated"].clone();
+            (record["token"]["object"].as_u64() == Some(u64::from(token.0))).then_some(record)
+        })
+        .expect("the token's receipt")
+}
+
+/// `state` with the history row at `at` rewritten by `edit` (as JSON).
+fn with_history_row_v1(
+    state: &GameState,
+    at: usize,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> GameState {
+    let mut altered = state.clone();
+    let history = &mut altered.engine.event_history;
+    let mut row = serde_json::to_value(history.remove(at)).unwrap();
+    edit(&mut row);
+    history
+        .insert(at, serde_json::from_value(row).unwrap())
+        .unwrap();
+    altered
+}
+
+/// The position of the `Targeted` row naming `target` for `stack_item`.
+fn targeted_row_v1(
+    state: &GameState,
+    target: ObjectId,
+    stack_item: crate::ids::StackItemId,
+) -> usize {
+    (0..state.engine.event_history.len())
+        .find(|&at| {
+            matches!(
+                state.engine.event_history.get(at),
+                Some(CommittedEvent::Targeted { target: named, targeting_stack_item, .. })
+                    if *named == target && *targeting_stack_item == stack_item
+            )
+        })
+        .expect("the target row")
+}
+
+/// Ruling of 2026-12-11 on PR #1173 (class (a)). Springheart Nantuko,
+/// bestowed on Llanowar Elves, pays for its landfall copy of them; the
+/// receipt records the Elves as the donor and, in its producer contract, as
+/// the trigger's host. Giver of Runes then gives the Elves protection from
+/// green: Nantuko detaches into a creature (`unattach_illegal_bestow`, CR
+/// 702.103e), both attachment links cleared, both objects the same
+/// incarnations, no history row. A reanimated Phyrexian Metamorph copying
+/// the paid copy holds while the protection lasts and after it ends: the
+/// detached producer is reconciled with the trigger's recorded host and the
+/// Bestow cast's recorded target (logged before its publication). It also
+/// holds when the host instead dies to Lightning Bolt. On the finished
+/// genuine game each edit is refused: the trigger's recorded host moved to
+/// the second Giver, to the host's next generation, or removed; the Bestow
+/// cast's original target moved to the second Giver, or unbound from the
+/// cast; that wrong original target with the first Giver's later target row
+/// rewritten to name the host under the Bestow cast's identity (logged once
+/// Nantuko was on the battlefield, so it cannot stand in); and Nantuko
+/// attached to the second Giver on the live board. Every check runs and
+/// prints its verdict; the test fails at the end on any wrong one. Through
+/// e7a846468 the genuine checks halt.
+#[test]
+fn flat_v9_springheart_copy_holds_after_its_bestow_host_gains_protection() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let (mut state, [host, bystander], givers, nantuko, copy) =
+        springheart_bestowed_with_giver_v1(actor);
+    let (host_link, nantuko_link) = (live_link_v1(&state, host), live_link_v1(&state, nantuko));
+    let receipt = token_receipt_json_v1(&state, copy);
+    println!("the paid copy's receipt: {receipt}");
+    assert_eq!(
+        receipt["donor"],
+        serde_json::to_value(host_link).unwrap(),
+        "the receipt's donor is the host"
+    );
+    assert_eq!(
+        receipt["producer"]["attached_to"],
+        serde_json::to_value(host_link).unwrap(),
+        "the trigger's recorded host is the host, this generation"
+    );
+    assert_eq!(
+        (
+            receipt["producer"]["source"].as_u64(),
+            receipt["producer"]["zone_change_count"].as_u64()
+        ),
+        (
+            Some(u64::from(nantuko.0)),
+            Some(u64::from(nantuko_link.zone_change_count))
+        ),
+        "the producer is this Nantuko"
+    );
+
+    let mut departed = state.clone();
+    let bolt = put(&mut departed, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut departed, actor, &[(ManaColor::R, 1)]);
+    cast_v1(&mut departed, bolt, &[Target::Object(host)]);
+    settle_choosing_v1(&mut departed, None);
+    assert!(
+        live_link_v1(&departed, host) != host_link
+            && departed.objects.get(nantuko).v4.attached_to.is_none()
+            && live_link_v1(&departed, nantuko) == nantuko_link,
+        "the host died; Nantuko is detached, the same incarnation"
+    );
+    reanimated_verdict_v1(
+        &mut wrong,
+        "the host died: the Metamorph copies the paid copy",
+        (&departed, actor, copy),
+        false,
+    );
+
+    giver_protection_v1(&mut state, givers[1], host, GIVER_GREEN_V1);
+    let detached = |state: &GameState| {
+        state.objects.get(nantuko).v4.attached_to.is_none()
+            && !state.objects.get(host).attachments.contains(&nantuko)
+            && state.objects.get(nantuko).zone == Zone::Battlefield
+            && state.objects.get(host).zone == Zone::Battlefield
+            && live_link_v1(state, host) == host_link
+            && live_link_v1(state, nantuko) == nantuko_link
+    };
+    assert!(
+        detached(&state),
+        "protection from green detaches Nantuko, both the same incarnations"
+    );
+    reanimated_verdict_v1(
+        &mut wrong,
+        "protection from green: the Metamorph copies the paid copy",
+        (&state, actor, copy),
+        false,
+    );
+    let mut later = state.clone();
+    let turn = later.turn;
+    run_until_v1(
+        &mut later,
+        |state, decision| {
+            state.turn > turn && state.step == Step::Main1 && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    assert!(detached(&later), "still detached after the protection ends");
+    reanimated_verdict_v1(
+        &mut wrong,
+        "after the protection ends: the Metamorph copies the paid copy",
+        (&later, actor, copy),
+        false,
+    );
+
+    let mut finished = state.clone();
+    let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reanimate_metamorph_copying_v1(&mut finished, actor, copy);
+    }));
+    let cast = finished
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == nantuko => {
+                Some(receipt.stack_item_id)
+            }
+            _ => None,
+        })
+        .expect("Nantuko's Bestow cast");
+    let original = targeted_row_v1(&finished, host, cast);
+    let first_giver = finished
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::Targeted {
+                target,
+                targeting_stack_item,
+                ..
+            } if *target == bystander => Some(*targeting_stack_item),
+            _ => None,
+        })
+        .expect("the first Giver's target row");
+    let later_row = targeted_row_v1(&finished, bystander, first_giver);
+    let producer_with = |attached_to: Option<serde_json::Value>| {
+        let mut producer = token_receipt_json_v1(&finished, copy)["producer"].clone();
+        match attached_to {
+            Some(link) => producer["attached_to"] = link,
+            None => {
+                producer.as_object_mut().unwrap().remove("attached_to");
+            }
+        }
+        with_token_record_field_v1(&finished, copy, "producer", producer)
+    };
+    let wrong_original = with_history_row_v1(&finished, original, |row| {
+        row["Targeted"]["target"] = givers[1].0.into();
+    });
+    let substituted = with_history_row_v1(&wrong_original, later_row, |row| {
+        row["Targeted"]["target"] = host.0.into();
+        row["Targeted"]["target_zone_change_count"] = host_link.zone_change_count.into();
+        row["Targeted"]["targeting_stack_item"] = cast.0.into();
+    });
+    let mut attached_elsewhere = finished.clone();
+    attached_elsewhere.objects.get_mut(nantuko).v4.attached_to =
+        Some(live_link_v1(&finished, givers[1]));
+    attached_elsewhere
+        .objects
+        .get_mut(givers[1])
+        .attachments
+        .push(nantuko);
+    let negatives = [
+        (
+            "the trigger's recorded host moved to the second Giver",
+            producer_with(Some(
+                serde_json::to_value(live_link_v1(&finished, givers[1])).unwrap(),
+            )),
+        ),
+        (
+            "the trigger's recorded host moved to the host's next generation",
+            producer_with(Some(serde_json::json!({
+                "object": host.0,
+                "zone_change_count": host_link.zone_change_count + 1
+            }))),
+        ),
+        ("the trigger's recorded host removed", producer_with(None)),
+        (
+            "the Bestow cast's original target moved to the second Giver",
+            wrong_original,
+        ),
+        (
+            "the Bestow cast's original target unbound from the cast",
+            with_history_row_v1(&finished, original, |row| {
+                row["Targeted"]["targeting_stack_item"] = first_giver.0.into();
+            }),
+        ),
+        (
+            "that wrong original target, with the first Giver's later target row naming the host under the Bestow cast's identity",
+            substituted,
+        ),
+        (
+            "Nantuko attached to the second Giver on the live board",
+            attached_elsewhere,
+        ),
+    ];
+    for (edit, altered) in negatives {
+        let label = format!("after genuine play: {edit}");
+        if played.is_err() {
+            let line = format!("WRONG {label}: not reached, the genuine copy halted");
+            println!("{line}");
+            wrong.push(line);
+        } else {
+            verdict_v1(&mut wrong, &label, &altered, true);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// The `stack_item` of every copy-entry provenance record of `kind`, in
 /// history order.
 fn provenance_identities_v1(state: &GameState, kind: &str) -> Vec<u64> {
