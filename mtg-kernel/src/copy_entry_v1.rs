@@ -2061,10 +2061,12 @@ fn link_could_have_card_def(state: &GameState, link: ObjectLinkV4, card_def: u16
 /// The checks of an Absorbing Man copy record at `at` that read the record
 /// and its own history only, never another copy's provenance (round 7 of
 /// PR #1173, the lead's corrections of 20:58Z): its identity in bounds and
-/// unshared, its host an Absorbing Man that had the copied definition, host
+/// unshared, a known copied definition on a face it has, its host an
+/// Absorbing Man that had the copied definition, host
 /// and donor on the battlefield there, its targets ending on the donor
 /// within the turn, and, while the host is unchanged and unexpired, the
 /// live copy. `validate_absorbing_provenance` adds the donor's binding.
+#[allow(clippy::too_many_arguments)]
 fn absorbing_application_direct_v1(
     state: &GameState,
     at: usize,
@@ -2072,9 +2074,15 @@ fn absorbing_application_direct_v1(
     donor: ObjectLinkV4,
     until_turn_of: PlayerId,
     card_def: u16,
+    face_index: u8,
     stack_item: crate::ids::StackItemId,
 ) -> bool {
     if host.object == donor.object
+        || !crate::card_def::CARD_DEFS
+            .get(usize::from(card_def))
+            .is_some_and(|copied| {
+                face_index == 0 || (face_index == 1 && copied.transform_face.is_some())
+            })
         || !stack_item_in_bounds(state, stack_item, Some(host.object))
         || stack_item_collides_in_history(state, stack_item, at, true)
         || !link_had_name(state, host, crate::eternal_cube_c8c_v1::ABSORBING_MAN)
@@ -2177,6 +2185,7 @@ fn validate_absorbing_provenance(
             donor,
             until_turn_of,
             card_def,
+            face_index,
             stack_item,
         )
     {
@@ -2390,8 +2399,11 @@ fn donor_def_and_face_match(
 /// The checks of a Saheeli, Sublime Artificer -2 record at `saheeli_at`
 /// that read the record and its own history only, never another copy's
 /// provenance (round 7 of PR #1173, the lead's corrections of 20:58Z): its
-/// identity in bounds and unshared, an artifact-adding copy onto a host that
-/// had the copied definition, host and model on the battlefield there, one
+/// identity in bounds and unshared, its source a loyalty ability of Saheeli on
+/// the battlefield owned by her live owner, an artifact-adding copy of
+/// structurally possible values (`token_copy_values_structurally_valid_v1`:
+/// definition, face, modifications, prototype) onto a host that had the
+/// copied definition, host and model on the battlefield there, one
 /// activation of that Saheeli per turn, its exact ordered host and model
 /// target pair by her controller within the turn, sorcery timing, and,
 /// while that turn lasts, Saheeli's recorded use of the ability.
@@ -2406,6 +2418,11 @@ fn saheeli_application_direct_v1(
     values: &CopiableValuesV1,
 ) -> bool {
     if host.object == model.object
+        || source.zone != crate::state::Zone::Battlefield
+        || state
+            .objects
+            .try_get(source.source)
+            .is_none_or(|live| live.owner != source.owner)
         || !values.mods.added_artifact
         || !stack_item_in_bounds(state, stack_item, Some(source.source))
         || stack_item_collides_in_history(state, stack_item, saheeli_at, true)
@@ -2423,10 +2440,9 @@ fn saheeli_application_direct_v1(
     {
         return false;
     }
-    let Some(def) = crate::card_def::CARD_DEFS.get(usize::from(values.card_def)) else {
-        return false;
-    };
-    if !copy_mods_structurally_valid(def, values.face_index, &values.mods) {
+    // A known definition, its face, modifications and prototype as the
+    // writer can record them (round 7, ruling of 21:19Z).
+    if !token_copy_values_structurally_valid_v1(values) {
         return false;
     }
     // Planeswalker loyalty abilities can be activated at most once per turn per
@@ -3686,9 +3702,10 @@ fn springheart_pride_selection_v1(
 /// donor's own provenance is never authenticated here, which would recurse
 /// into the same count. A contradictory deciding application gives None,
 /// with no fallback to an earlier one. A present-day or once-seen definition
-/// alone proves nothing. None too when the creation is not found. Entry
-/// copies (`EntryCopyApplied`) and `eternal_legacy_e7a_v1::become_copy`
-/// definitions are not reconstructed (#1166).
+/// alone proves nothing. None too when the creation is not found. A recorded
+/// as-enters copy (`EntryCopyApplied`, `entry_application_direct_v1`) lasts
+/// as long as the incarnation. `eternal_legacy_e7a_v1::become_copy`
+/// definitions leave no record and are not reconstructed (#1166).
 fn token_def_at_v1(state: &GameState, token: ObjectId, at: usize) -> Option<u16> {
     let history = &state.engine.event_history;
     let (created_at, created_def) =
@@ -3733,11 +3750,23 @@ fn token_def_at_v1(state: &GameState, token: ObjectId, at: usize) -> Option<u16>
                 ) && link_could_have_card_def(state, *model, values.card_def);
                 return agrees.then_some(values.card_def);
             }
+            // An as-enters copy lasts as long as the incarnation (finding 1,
+            // the ruling of 21:19Z): it decides unless a later application
+            // still applies.
+            ProvenanceV1::EntryCopyApplied {
+                host,
+                donor,
+                values,
+            } if *host == link => {
+                return entry_application_direct_v1(state, i, *host, *donor, values)
+                    .map(|_| values.card_def);
+            }
             ProvenanceV1::AbsorbingCopyApplied {
                 host,
                 donor,
                 until_turn_of,
                 card_def,
+                face_index,
                 stack_item,
                 ..
             } if *host == link => {
@@ -3751,6 +3780,7 @@ fn token_def_at_v1(state: &GameState, token: ObjectId, at: usize) -> Option<u16>
                     *donor,
                     *until_turn_of,
                     *card_def,
+                    *face_index,
                     *stack_item,
                 ) && link_could_have_card_def(state, *donor, *card_def);
                 return agrees.then_some(*card_def);
@@ -3879,6 +3909,127 @@ impl ControlFactsV1 {
         }
         observed.any(|&(_, seen)| seen == controller)
     }
+}
+
+/// The as-enters copy an entering incarnation made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryCopyKindV1 {
+    PhantasmalImage,
+    SuperiorSpiderMan,
+}
+
+/// The definition `host` entered the battlefield as, before any as-enters
+/// copy applied (round 7 of PR #1173, ruling of 22:12Z): the physical card
+/// saved when the copy applied, while that incarnation keeps it; a token's
+/// creation; otherwise the card's own definition once that incarnation has
+/// left (its copy ended). Never the definitions it had, which hold both the
+/// entering card's and the copied one's. None when unknown.
+fn entering_definition_v1(state: &GameState, host: ObjectLinkV4) -> Option<u16> {
+    if let Some(saved) = read_state(state)
+        .and_then(|c8b| c8b.permanent_copies.iter().find(|saved| saved.host == host))
+    {
+        return Some(saved.card_def);
+    }
+    let live = state.objects.try_get(host.object)?;
+    if live.v4.is_token {
+        return state
+            .engine
+            .event_history
+            .iter()
+            .find_map(|event| match event {
+                event::CommittedEvent::CreateToken {
+                    object, token_def, ..
+                } if *object == host.object => Some(*token_def),
+                _ => None,
+            });
+    }
+    (live.zone != crate::state::Zone::Battlefield
+        || live.zone_change_count != host.zone_change_count)
+        .then_some(live.card_def)
+}
+
+/// The checks of an `EntryCopyApplied` record at `at` that read the record
+/// and its own history only, never the donor's provenance (round 7 of PR
+/// #1173, rulings of 21:19Z and 22:12Z): the record unique for its host,
+/// host and donor different, the host on the battlefield there and having
+/// had the copied definition, structurally possible values
+/// (`token_copy_values_structurally_valid_v1`), the live saved copy while
+/// that incarnation lasts, and the origin the entering card itself allows
+/// (`entering_definition_v1`): Phantasmal Image copies a creature on the
+/// battlefield, possibly of the copied definition, as an Illusion that is
+/// sacrificed when targeted; Superior Spider-Man copies a creature card in a
+/// graveyard of that definition on face 0 with exactly his modifications.
+/// Returns that kind; `authenticated_mods_for_link` adds Phantasmal Image's
+/// donor binding.
+fn entry_application_direct_v1(
+    state: &GameState,
+    at: usize,
+    host: ObjectLinkV4,
+    donor: ObjectLinkV4,
+    values: &CopiableValuesV1,
+) -> Option<EntryCopyKindV1> {
+    let kind = match crate::card_def::CARD_DEFS
+        .get(usize::from(entering_definition_v1(state, host)?))?
+        .name
+    {
+        crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE => EntryCopyKindV1::PhantasmalImage,
+        crate::eternal_cube_c8b_v1::SUPERIOR_SPIDER_MAN => EntryCopyKindV1::SuperiorSpiderMan,
+        _ => return None,
+    };
+    let copied_def = crate::card_def::CARD_DEFS.get(usize::from(values.card_def))?;
+    let history = &state.engine.event_history;
+    let duplicate = history.iter().enumerate().any(|(i, other)| {
+        i != at
+            && matches!(
+                other,
+                event::CommittedEvent::CopyEntryProvenanceV1 { journal }
+                    if matches!(
+                        journal.as_ref(),
+                        ProvenanceV1::EntryCopyApplied { host: h, .. } if *h == host
+                    )
+            )
+    });
+    let host_still_same = state.objects.try_get(host.object).is_some_and(|live| {
+        live.zone == crate::state::Zone::Battlefield
+            && live.zone_change_count == host.zone_change_count
+    });
+    if duplicate
+        || host.object == donor.object
+        || zone_and_zcc_at(state, host.object, at)
+            != Some((crate::state::Zone::Battlefield, host.zone_change_count))
+        || !crate::standard_cards_v1::had_card_def(
+            state,
+            host.object,
+            host.zone_change_count,
+            values.card_def,
+        )
+        || !token_copy_values_structurally_valid_v1(values)
+        || (host_still_same
+            && !read_state(state)
+                .is_some_and(|c8b| c8b.permanent_copies.iter().any(|saved| saved.host == host)))
+    {
+        return None;
+    }
+    let origin = match kind {
+        EntryCopyKindV1::PhantasmalImage => {
+            zone_and_zcc_at(state, donor.object, at)
+                == Some((crate::state::Zone::Battlefield, donor.zone_change_count))
+                && values.mods.illusion_sacrifice
+                && link_could_have_card_def(state, donor, values.card_def)
+        }
+        EntryCopyKindV1::SuperiorSpiderMan => {
+            values.face_index == 0
+                && zone_and_zcc_at(state, donor.object, at)
+                    == Some((crate::state::Zone::Graveyard, donor.zone_change_count))
+                && state
+                    .objects
+                    .try_get(donor.object)
+                    .is_some_and(|card| card.card_def == values.card_def)
+                && crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(copied_def)
+                && values.mods == spider_man_mods()
+        }
+    };
+    origin.then_some(kind)
 }
 
 /// Whether recorded evidence leaves `controller` possibly in control of the
@@ -4276,80 +4427,29 @@ fn authenticated_mods_for_link(
         if *host != link {
             continue;
         }
-        // Each battlefield incarnation enters at most once, so `EntryCopyApplied`
-        // must be unique per `host` link across all history.
-        let duplicate_entry_copy =
-            state
-                .engine
-                .event_history
-                .iter()
-                .enumerate()
-                .any(|(i, other)| {
-                    i != at
-                        && matches!(
-                            other,
-                            event::CommittedEvent::CopyEntryProvenanceV1 { journal }
-                                if matches!(
-                                    journal.as_ref(),
-                                    ProvenanceV1::EntryCopyApplied { host: h, .. } if *h == *host
-                                )
-                        )
-                });
-        let copied_def = crate::card_def::CARD_DEFS.get(usize::from(values.card_def))?;
-        let host_still_same = live.zone == crate::state::Zone::Battlefield
-            && live.zone_change_count == host.zone_change_count;
-        if duplicate_entry_copy
-            || host.object == donor.object
-            || zone_and_zcc_at(state, host.object, at)
-                != Some((crate::state::Zone::Battlefield, host.zone_change_count))
-            || !crate::standard_cards_v1::had_card_def(
-                state,
-                host.object,
-                host.zone_change_count,
-                values.card_def,
-            )
-            || !copy_mods_structurally_valid(copied_def, values.face_index, &values.mods)
-            || (host_still_same
-                && !read_state(state)
-                    .is_some_and(|c8b| c8b.permanent_copies.iter().any(|s| s.host == *host)))
-        {
-            return None;
-        }
-        if link_had_name(state, link, crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE) {
-            if zone_and_zcc_at(state, donor.object, at)
-                != Some((crate::state::Zone::Battlefield, donor.zone_change_count))
-                || !donor_def_and_face_match(
+        // The checks that read the record and its own history
+        // (`entry_application_direct_v1`, which binds the kind of copy to
+        // the entering card itself, ruling of 22:12Z), then the donor's
+        // binding for Phantasmal Image.
+        match entry_application_direct_v1(state, at, *host, *donor, values)? {
+            EntryCopyKindV1::PhantasmalImage => {
+                if !donor_def_and_face_match(
                     state,
                     *donor,
                     at,
                     values.card_def,
                     values.face_index,
                     depth + 1,
-                )
-            {
-                return None;
+                ) {
+                    return None;
+                }
+                let mut expected = authenticated_mods_for_link(state, *donor, at, depth + 1)?;
+                expected.merge_subtypes(&[Subtype::Illusion]);
+                expected.illusion_sacrifice = true;
+                return (values.mods == expected).then_some(expected);
             }
-            let mut expected = authenticated_mods_for_link(state, *donor, at, depth + 1)?;
-            expected.merge_subtypes(&[Subtype::Illusion]);
-            expected.illusion_sacrifice = true;
-            return (values.mods == expected).then_some(expected);
+            EntryCopyKindV1::SuperiorSpiderMan => return Some(spider_man_mods()),
         }
-        if link_had_name(state, link, crate::eternal_cube_c8b_v1::SUPERIOR_SPIDER_MAN) {
-            if values.face_index != 0
-                || zone_and_zcc_at(state, donor.object, at)
-                    != Some((crate::state::Zone::Graveyard, donor.zone_change_count))
-                || state
-                    .objects
-                    .try_get(donor.object)
-                    .is_none_or(|d| d.card_def != values.card_def)
-                || !crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(copied_def)
-            {
-                return None;
-            }
-            let expected = spider_man_mods();
-            return (values.mods == expected).then_some(expected);
-        }
-        return None;
     }
 
     // Token copy created by Vaultborn Tyrant or Springheart Nantuko. Its
