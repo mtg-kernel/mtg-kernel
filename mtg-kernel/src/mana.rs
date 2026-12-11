@@ -246,10 +246,14 @@ impl PaymentPlan {
     }
 
     pub(crate) fn spent_from_taps(&self) -> usize {
-        let count = self.taps.len();
         #[cfg(feature = "popular-202612-fixtures")]
-        let count = count + self.tablet_spent.len();
-        count
+        {
+            self.taps.len() + self.tablet_spent.len()
+        }
+        #[cfg(not(feature = "popular-202612-fixtures"))]
+        {
+            self.taps.len()
+        }
     }
 }
 
@@ -377,8 +381,9 @@ fn spell_floating_pool(
 ) -> FloatingPool {
     let seat = &state.players[player.index()];
     let mut pool = FloatingPool::ordinary(seat.mana_pool);
-    // Only the opt-in instant/sorcery payment path admits Tablet's double.
-    // Preserve the existing pool limit for the other payment contracts.
+    // Count both stores for the opt-in instant/sorcery contract, including
+    // previously floated red from Tablet or Great Hall. Other contracts
+    // keep their existing limit.
     let limit = u32::from(u8::MAX);
     #[cfg(feature = "popular-202612-fixtures")]
     let limit = if instant_or_sorcery { u32::MAX } else { limit };
@@ -424,6 +429,9 @@ fn record_tablet_yields(
     choices: Option<&SpellSourceChoicesV1>,
     remaining: &[u32; 6],
 ) -> Option<()> {
+    if !sources.iter().any(|source| source.tablet_double) {
+        return Some(());
+    }
     let red = ManaColor::R.pool_index();
     let mut unspent = remaining[red];
     for &(token, color) in plan.taps.iter().rev() {
@@ -661,6 +669,8 @@ fn plan_owned_from_sources_v1(
     ) {
         return None;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    record_tablet_yields(&mut plan, sources, None, &pool_remaining)?;
     pool.record_spending(pool_remaining, &mut plan)?;
     life_payment_affordable(plan.life_paid, state.players[player.index()].life).then_some(plan)
 }
@@ -1624,6 +1634,8 @@ fn solve_with_policy(
         return None;
     }
 
+    #[cfg(feature = "popular-202612-fixtures")]
+    record_tablet_yields(&mut plan, sources, None, &pool_remaining)?;
     pool.record_spending(pool_remaining, &mut plan)?;
     Some(plan)
 }
@@ -2252,6 +2264,29 @@ mod tests {
         let plan = solve(&cost, 0, [0; 6], &[tower]).expect("payable");
         assert_eq!(plan.taps.len(), 1);
         assert_eq!(plan.surplus[ManaColor::C.pool_index()], 2);
+    }
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn solve_separates_a_tablet_credit_from_the_floating_pool() {
+        let red = ManaColor::R;
+        let mut tablet = src(9, &[red]);
+        tablet.yield_per_tap = 2;
+        tablet.tablet_double = true;
+        for generic in [0, 1] {
+            let cost = Cost {
+                pips: &[Pip::Colored(ManaColor::R)],
+                generic,
+                x_count: 0,
+            };
+            let plan = solve(&cost, 0, [0; 6], std::slice::from_ref(&tablet)).unwrap();
+            assert_eq!(plan.taps, [(tablet.id, red)]);
+            assert_eq!(plan.pool_used, [0; 6]);
+            assert_eq!(plan.surplus[red.pool_index()], 1 - generic);
+            assert_eq!(plan.spent_from_taps(), 1 + usize::from(generic));
+            assert_eq!(plan.tablet_surplus.contains(&tablet.id), generic == 0);
+            assert_eq!(plan.tablet_spent.contains(&tablet.id), generic == 1);
+        }
     }
 
     #[cfg(feature = "popular-202612-fixtures")]

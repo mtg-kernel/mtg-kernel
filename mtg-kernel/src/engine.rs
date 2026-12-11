@@ -44425,13 +44425,25 @@ fn spell_mana_needs_wide_commit_v59(
                 > usize::from(u8::MAX)
         })
 }
-/// Private synchronous accounting for the same already-checked payment. This
-/// cursor does not change CR601.2g/h: mana abilities precede payment of costs.
-/// The admitted Tap/ManaAdded path has no pool observer, replacement, priority,
-/// SBA or trigger callback. Existing linked ownership retains only the complete
-/// outer operation; loss-empty Conqueror temporary captures are discarded.
-/// Preserve every original Tap/ManaAdded and surplus vector, then the exact
-/// final pool. Already representable plans use the unchanged pay_plan below.
+
+/// Stop at the first observer to cross the step bound, before another
+/// observer, tap or surplus credit can run.
+#[cfg(feature = "eternal-fixtures")]
+fn observe_payment_tap(
+    state: &mut GameState,
+    player: PlayerId,
+    id: ObjectId,
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::eternal_e5a_v1::note_tapped_for_mana(state, player, id);
+    crate::step_bound_v1::crossed_v1(state)?;
+    crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, id);
+    crate::step_bound_v1::crossed_v1(state)
+}
+
+/// Private synchronous accounting for the same already-checked payment.
+/// Make room for each yield without changing the tap or mana receipts.
+/// A Tablet can move a mixed plan onto this path, so the other sources
+/// still have to run their mana abilities and queue their triggers.
 fn pay_spell_plan_wide_v59(
     state: &mut GameState,
     player: PlayerId,
@@ -44472,6 +44484,10 @@ fn pay_spell_plan_wide_v59(
             return 0;
         }
         state.players[player.index()].mana_pool[index] -= amount - spent_before_add;
+        #[cfg(feature = "popular-202612-fixtures")]
+        if observe_payment_tap(state, player, id).is_err() {
+            return 0;
+        }
     }
     for (index, &amount) in plan.surplus.iter().enumerate() {
         if amount != 0 {
@@ -44539,18 +44555,9 @@ pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::Pay
         {
             return 0;
         }
-        // Each tap observer may itself be the crossing: the payment stops
-        // right after it, before the next tap or any surplus mana.
         #[cfg(feature = "eternal-fixtures")]
-        {
-            crate::eternal_e5a_v1::note_tapped_for_mana(state, player, id);
-            if crate::step_bound_v1::crossed_v1(state).is_err() {
-                return 0;
-            }
-            crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, id);
-            if crate::step_bound_v1::crossed_v1(state).is_err() {
-                return 0;
-            }
+        if observe_payment_tap(state, player, id).is_err() {
+            return 0;
         }
     }
     // The taps above added their directly spent units. Credit any extra

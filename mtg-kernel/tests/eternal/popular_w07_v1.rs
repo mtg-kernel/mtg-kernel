@@ -609,6 +609,63 @@ fn assert_tablet_payment(s: &GameState, spell: ObjectId, tablet: ObjectId, total
 }
 
 #[test]
+fn tablet_mixed_payments_keep_orchard_triggers_and_wild_growth_mana() {
+    // Sphere raises X to X + 1 generic. The land pays the second black
+    // pip and Tablet pays two generic in both the ordinary and wide plans.
+    for x in [2_u16, 255] {
+        for orchard in [false, true] {
+            let mut s = plains();
+            let land = put(
+                &mut s,
+                P0,
+                if orchard {
+                    "Forbidden Orchard"
+                } else {
+                    "Swamp"
+                },
+                Zone::Battlefield,
+            );
+            if !orchard {
+                let aura = put(&mut s, P0, "Wild Growth", Zone::Hand);
+                pool(&mut s, P0, &[ManaColor::G], 0);
+                cast(&mut s, aura, &[Target::Object(land)]);
+                settled(&mut s);
+                assert_eq!(s.objects.get(aura).v4.attached_to.unwrap().object, land);
+            }
+            let tablet = put(&mut s, P0, TABLET, Zone::Battlefield);
+            put(&mut s, P1, "Sphere of Resistance", Zone::Battlefield);
+            let spell = put(&mut s, P0, "Day of Black Sun", Zone::Hand);
+            pool(&mut s, P0, &[ManaColor::B], 0);
+            s.players[0].mana_pool[ManaColor::R.pool_index()] = (x - 1) as u8;
+            cast_with_x(&mut s, spell, x, &[]);
+            assert!(s.objects.get(land).tapped && s.objects.get(tablet).tapped);
+            assert_eq!(s.stack[0].source, spell);
+            assert_eq!(s.stack[0].v4.x_value, x);
+            assert!(s.players[0].restricted_mana_pool.is_empty());
+            let mut expected = [0; 6];
+            expected[ManaColor::G.pool_index()] = u8::from(!orchard);
+            assert_eq!(s.players[0].mana_pool, expected);
+            if orchard {
+                // Observe the Spirit before the sweeper resolves.
+                assert_eq!(s.stack.len(), 2);
+                assert_eq!(s.stack[1].source, land);
+                act(&mut s, Action::Pass);
+                act(&mut s, Action::Pass);
+                assert!(matches!(next(&mut s), Decision::CastSpellOrPass { .. }));
+                assert_eq!(s.stack.len(), 1);
+                assert!(s.players[1].battlefield.iter().any(|&object| s
+                    .objects
+                    .get(object)
+                    .card_def
+                    == id("Colorless Spirit Token")));
+            }
+            settled(&mut s);
+            assert_eq!(zone(&s, spell), Zone::Graveyard);
+        }
+    }
+}
+
+#[test]
 fn tablet_memory_deluge_looks_at_four_after_both_red_pay_generic() {
     for explicit in [false, true] {
         let mut s = plains();
