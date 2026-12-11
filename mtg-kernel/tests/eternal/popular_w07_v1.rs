@@ -309,6 +309,130 @@ fn thor_retains_mana_value_after_a_counterspell() {
 const TABLET: &str = "Tablet of Discovery";
 
 #[test]
+fn tablet_menu_encodes_and_consumes_both_red_abilities() {
+    use mtg_kernel::card_def::ManaSpendRestrictionDef;
+    use mtg_kernel::rl::ActionSemanticV1;
+    use mtg_kernel::rl_session::{
+        FastActorResponseV1, FastActorSessionV1, FlatActionDecisionSliceBuffersV2, FlatActionKindV1,
+    };
+
+    // This environment seed deals the single Tablet to P0. Play it on turn
+    // three, then use the next main phase, after its graveyard grant expires.
+    let mountains = vec![id("Mountain"); 60];
+    let mut deck = mountains.clone();
+    deck[0] = id(TABLET);
+    let mut session = FastActorSessionV1::reset_with_explicit_decks_and_limits_flat_action_v2_environment_v2_with_starting_player_v1(
+        1178, 1186, 128, 128, ["tablet".into(), "mountains".into()], [deck, mountains], P0,
+    )
+    .unwrap();
+    let opening = session.game_state();
+    let tablet = *opening.players[0]
+        .hand
+        .iter()
+        .find(|&&object| opening.objects.get(object).card_def == id(TABLET))
+        .expect("the seeded opening hand contains Tablet");
+    let (header, menu) = loop {
+        let FastActorResponseV1::Decision(header) = session.current_response() else {
+            panic!(
+                "no Tablet priority window: {:?}",
+                session.current_response()
+            );
+        };
+        let state = session.game_state();
+        let menu = session.diagnostic_current_action_semantics().unwrap();
+        let board = &state.players[0].battlefield;
+        if header.acting_player == P0.into()
+            && state.active_player == P0
+            && state.step == Step::Main1
+            && board.contains(&tablet)
+            && board
+                .iter()
+                .all(|&object| !state.objects.get(object).tapped)
+        {
+            break (header, menu);
+        }
+        let index = menu
+            .iter()
+            .position(|a| {
+                matches!(
+                    a,
+                    ActionSemanticV1::PlayLand { .. } | ActionSemanticV1::CastSpell { .. }
+                )
+            })
+            .or_else(|| {
+                menu.iter()
+                    .position(|a| matches!(a, ActionSemanticV1::Pass { .. }))
+            })
+            .unwrap_or_else(|| panic!("unexpected setup decision: {menu:?}"));
+        session
+            .step(header.episode_id, header.step, index as u32)
+            .unwrap();
+    };
+
+    // The ordinary tap has no choice. The second, explicit red row must
+    // survive both cache construction and consume-time relation validation.
+    let mut actions = vec![Default::default(); menu.len()];
+    let slice = session
+        .encode_current_flat_action_slice_v2(
+            header,
+            &mut FlatActionDecisionSliceBuffersV2 {
+                actions: &mut actions,
+                refs: &mut vec![Default::default(); menu.len()],
+                objects: &mut vec![Default::default(); menu.len()],
+            },
+        )
+        .unwrap();
+    let mut rows = Vec::new();
+    let mut mountain_count = 0;
+    for (index, action) in menu.iter().enumerate() {
+        if let ActionSemanticV1::ActivateManaAbility {
+            actor,
+            source,
+            mana_choice,
+            cost_target,
+        } = action
+        {
+            assert_eq!(*actor, header.acting_player);
+            assert!(cost_target.is_none());
+            assert_eq!(actions[index].kind, FlatActionKindV1::ActivateManaAbility);
+            if ObjectId(source.arena_id) == tablet {
+                rows.push((index, *mana_choice));
+            } else {
+                assert_eq!(source.card_db_id, id("Mountain"));
+                assert_eq!(*mana_choice, Some(ManaColor::R));
+                assert_eq!(actions[index].mana_choice, 4);
+                mountain_count += 1;
+            }
+        }
+    }
+    assert_eq!(mountain_count, 3);
+    let [(ordinary, None), (double, Some(ManaColor::R))] = rows.as_slice() else {
+        panic!("unexpected Tablet rows: {rows:?}");
+    };
+    assert_eq!(*double, ordinary + 1);
+    assert_eq!(actions[*ordinary].mana_choice, 0);
+    assert_eq!(actions[*double].mana_choice, 4);
+    for (index, red, restricted) in [(*ordinary, 1, 0), (*double, 0, 2)] {
+        let mut branch = session.clone();
+        branch
+            .consume_current_flat_action_slice_v2(slice.binding, index as u32)
+            .unwrap();
+        let state = branch.game_state();
+        assert!(state.objects.get(tablet).tapped);
+        let seat = &state.players[0];
+        assert_eq!(seat.mana_pool[ManaColor::R.pool_index()], red);
+        assert_eq!(seat.restricted_mana_pool.0.len(), restricted);
+        assert!(seat
+            .restricted_mana_pool
+            .0
+            .iter()
+            .all(|unit| unit.color == ManaColor::R
+                && unit.source.object == tablet
+                && unit.restriction == ManaSpendRestrictionDef::InstantOrSorcerySpellV1));
+    }
+}
+
+#[test]
 fn tablet_mills_and_allows_one_specific_land_this_turn() {
     let mut s = plains();
     let other = put(&mut s, P0, "Mountain", Zone::Graveyard);
