@@ -4175,8 +4175,10 @@ fn next_turn_landfall_image_choosing_v1(state: &mut GameState, actor: PlayerId, 
 ///   blessing, copies that token at the end step: a receipt-free Green
 ///   Insect, no other Insect having entered that turn. The Metamorph copying
 ///   the earlier paid Insect holds; with the token's entry application
-///   naming the exiled Image card as its donor, or with the token's receipt
-///   and entry application rows exchanged, it is refused. Before Pride, on a
+///   naming the exiled Image card as its donor, with the token's receipt and
+///   entry application rows exchanged, with its saved physical card
+///   Llanowar Elves, or with its entry application's values adding the
+///   artifact type its installed copy lacks, it is refused. Before Pride, on a
 ///   clone, a Metamorph copying the Image token itself holds (its receipt
 ///   describes the creation, its entry application the values in use);
 ///   with that receipt's identity zero it is refused.
@@ -4190,10 +4192,10 @@ fn next_turn_landfall_image_choosing_v1(state: &mut GameState, actor: PlayerId, 
 ///
 /// Execution order: item 1 (1-5), item 3's branch (6, 7) and its later
 /// incarnation (8), then item 2: the direct copy of the Image token (9, 10)
-/// and Pride (11, 12, 13).
+/// and Pride (11 to 15).
 ///
-/// Every check runs and prints its verdict (thirteen); the test fails at
-/// the end on any wrong one.
+/// Every check runs and prints its verdict (fifteen); the test fails at the
+/// end on any wrong one.
 #[test]
 fn flat_v9_springheart_round7_copy_definition_evidence() {
     let actor = PlayerId::P0;
@@ -4486,6 +4488,29 @@ fn flat_v9_springheart_round7_copy_definition_evidence() {
     );
     let swapped: &dyn Fn(&GameState) -> GameState =
         &|game: &GameState| with_rows_exchanged_v1(game, receipt_at, entry_at);
+    // The ruling of 22:28Z: the live evidence of that token's entry copy.
+    let saved_elves: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let mut altered = game.clone();
+        altered
+            .eternal_v1
+            .as_mut()
+            .and_then(|eternal| {
+                eternal
+                    .c8b
+                    .permanent_copies
+                    .iter_mut()
+                    .find(|saved| saved.host.object == token)
+            })
+            .expect("the Image token's saved physical card")
+            .card_def = elves_def;
+        altered
+    };
+    let entry_artifact: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, entry_at, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["values"]["mods"]
+                ["added_artifact"] = true.into();
+        })
+    };
     let image_donor: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
         let exiled = live_link_v1(game, image_card);
         with_history_row_v1(game, entry_at, |row| {
@@ -4505,6 +4530,14 @@ fn flat_v9_springheart_round7_copy_definition_evidence() {
             (
                 "the Image token's receipt and entry application rows exchanged",
                 swapped,
+            ),
+            (
+                "the Image token's saved physical card Llanowar Elves",
+                saved_elves,
+            ),
+            (
+                "the Image token's entry application values with added_artifact",
+                entry_artifact,
             ),
         ],
     );
