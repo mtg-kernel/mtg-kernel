@@ -612,6 +612,83 @@ fn eldrazi_temple_pays_two_for_colorless_eldrazi_spells_only() {
 }
 
 #[test]
+fn ordinary_and_wide_ballista_keep_sol_ring_mana_unrestricted_after_a_temple_tap() {
+    for (green, x) in [(1, 2), (255, 129)] {
+        let mut state = islands();
+        let forest = put(&mut state, P0, "Forest", Zone::Battlefield);
+        let temple = put(&mut state, P0, "Eldrazi Temple", Zone::Battlefield);
+        let ring = put(&mut state, P0, "Sol Ring", Zone::Battlefield);
+        let ballista = put(&mut state, P0, "Walking Ballista", Zone::Hand);
+        // Ballista is not Eldrazi. Forest and Temple pay one each, then
+        // one of Sol Ring's two units pays the last generic.
+        state.players[0].mana_pool[ManaColor::G.pool_index()] = green;
+        cast(&mut state, ballista, &[]);
+        assert!(
+            matches!(next(&mut state), Decision::ChooseEffectOption { option_count, .. } if option_count == x + 1)
+        );
+        act(&mut state, Action::ChooseEffectOption(x));
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(state.stack.last().unwrap().v4.x_value, x);
+        let record = state
+            .eternal_v1
+            .as_ref()
+            .unwrap()
+            .vintage
+            .cast_mana
+            .iter()
+            .find(|record| record.spell.object == ballista)
+            .unwrap();
+        assert_eq!(record.total, 2 * x);
+        for source in [forest, temple, ring] {
+            assert!(state.objects.get(source).tapped);
+        }
+        assert_eq!(state.players[0].mana_pool, [0, 0, 0, 0, 0, 1]);
+        assert!(state.players[0].restricted_mana_pool.0.is_empty());
+        settled(&mut state);
+        assert_eq!(zone(&state, ballista), Zone::Battlefield);
+    }
+}
+
+#[test]
+fn thought_knot_seer_keeps_only_the_last_double_taps_spare_unit() {
+    use mtg_kernel::card_def::ManaSpendRestrictionDef;
+    for temple_first in [false, true] {
+        let mut state = islands();
+        let mut names = ["Sol Ring", "Eldrazi Temple"];
+        if temple_first {
+            names.reverse();
+        }
+        let [first, last] = names.map(|name| put(&mut state, P0, name, Zone::Battlefield));
+        let seer = put(&mut state, P0, "Thought-Knot Seer", Zone::Hand);
+        // The first double pays the colorless pip and one generic. The
+        // green pays another generic. Only the second double leaves mana.
+        pool(&mut state, P0, &[ManaColor::G], 0);
+        cast(&mut state, seer, &[]);
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert!(state.objects.get(first).tapped && state.objects.get(last).tapped);
+        let seat = &state.players[0];
+        assert_eq!(seat.mana_pool, [0, 0, 0, 0, 0, u8::from(temple_first)]);
+        assert_eq!(
+            seat.restricted_mana_pool.0.len(),
+            usize::from(!temple_first)
+        );
+        if !temple_first {
+            let unit = &seat.restricted_mana_pool.0[0];
+            assert_eq!(unit.source.object, last);
+            assert_eq!(
+                unit.source.zone_change_count,
+                state.objects.get(last).zone_change_count
+            );
+            assert_eq!(unit.color, ManaColor::C);
+            assert_eq!(
+                unit.restriction,
+                ManaSpendRestrictionDef::ColorlessEldraziSpellV1
+            );
+        }
+    }
+}
+
+#[test]
 fn eye_of_ugin_discounts_colorless_eldrazi_and_finds_colorless_creatures() {
     let mut state = game(&["Island", "Reality Smasher", "Lightning Bolt"]);
     let smasher = state.players[0].library[1];

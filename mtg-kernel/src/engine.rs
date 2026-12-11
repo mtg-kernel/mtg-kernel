@@ -44550,11 +44550,19 @@ fn pay_spell_plan_wide_v59(
 /// tap, mana, pool spend or life payment follows, nothing is spent, and the
 /// caller stops at the same latch (`step_bound_v1`).
 pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::PaymentPlan) -> u16 {
-    // Effect and activation payments can reach this entry directly. An
-    // extra unit may put the temporary balance over the byte limit.
-    if !plan.extra_spent.is_empty() && spell_mana_needs_wide_commit_v59(state, player, plan) {
-        return u16::try_from(pay_spell_plan_wide_v59(state, player, plan)).unwrap_or(u16::MAX);
+    u16::try_from(commit_mana_plan(state, player, plan)).unwrap_or(u16::MAX)
+}
+
+// Effect, activation and spell payments all need the same headroom check.
+fn commit_mana_plan(state: &mut GameState, player: PlayerId, plan: &mana::PaymentPlan) -> u32 {
+    if spell_mana_needs_wide_commit_v59(state, player, plan) {
+        pay_spell_plan_wide_v59(state, player, plan)
+    } else {
+        u32::from(pay_plan_ordinary(state, player, plan))
     }
+}
+
+fn pay_plan_ordinary(state: &mut GameState, player: PlayerId, plan: &mana::PaymentPlan) -> u16 {
     crate::standard_cards_v1::remember_payment_sources(state, player, plan);
     for &(id, color) in &plan.taps {
         if event::try_propose_and_commit(state, ProposedEvent::tap(id)).is_err()
