@@ -9903,6 +9903,94 @@ fn animate_dead_flicker_waits_for_the_mox_discard_before_choosing_a_host() {
 }
 
 #[test]
+fn confluence_mox_can_discard_an_earlier_target_returned_to_hand() {
+    let (mut state, animate, angler, _) = animate_dead_receipt();
+    let arbor = put(&mut state, P0, "Dryad Arbor", Zone::Battlefield);
+    let mox = put(&mut state, P0, "Mox Diamond", Zone::Battlefield);
+    let spell = put(&mut state, P0, "Eldrazi Confluence", Zone::Hand);
+    let bounce = put(&mut state, P1, "Stern Dismissal", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::C, ManaColor::C], 2);
+    pool(&mut state, P1, &[ManaColor::U], 0);
+    cast_mode(
+        &mut state,
+        spell,
+        3,
+        &[
+            Target::Object(arbor),
+            Target::Object(mox),
+            Target::Object(animate),
+        ],
+    );
+    act(&mut state, Action::Pass);
+    cast(&mut state, bounce, &[Target::Object(arbor)]);
+    assert!(
+        matches!(settle(&mut state), Some(Decision::ChooseEffectOption {
+        player: P0, source, option_count: 2
+    }) if source == mox)
+    );
+    assert_eq!(zone(&state, arbor), Zone::Hand);
+    act(&mut state, Action::ChooseEffectOption(1));
+    let mut restored = roundtrip_snapshot(&state);
+    for game in [&mut state, &mut restored] {
+        expect_aura_choice(game, P0, &[arbor]);
+        act(game, Action::ChooseEffectTarget(Target::Object(arbor)));
+        settled(game);
+        assert_eq!(zone(game, angler), Zone::Graveyard);
+        assert_eq!(zone(game, arbor), Zone::Battlefield);
+        assert_eq!(
+            game.objects.get(animate).v4.attached_to.unwrap().object,
+            arbor
+        );
+    }
+    assert_eq!(state.state_hash(), restored.state_hash());
+}
+
+#[test]
+fn confluence_three_flickers_finish_aura_needle_then_mox_in_order() {
+    let (mut state, animate, angler, _) = animate_dead_receipt();
+    let host = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
+    let needle = put(&mut state, P0, "Pithing Needle", Zone::Battlefield);
+    settle_first(&mut state);
+    let mox = put(&mut state, P0, "Mox Diamond", Zone::Battlefield);
+    let spell = put(&mut state, P0, "Eldrazi Confluence", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::C, ManaColor::C], 2);
+    cast_mode(
+        &mut state,
+        spell,
+        6,
+        &[
+            Target::Object(animate),
+            Target::Object(needle),
+            Target::Object(mox),
+        ],
+    );
+    expect_aura_choice(&mut state, P0, &[host]);
+    act(&mut state, Action::ChooseEffectTarget(Target::Object(host)));
+    assert!(
+        matches!(settle(&mut state), Some(Decision::ChooseEffectOption {
+        player: P0, source, ..
+    }) if source == needle)
+    );
+    assert_eq!(state.objects.get(mox).zone_change_count, 0);
+    let mut restored = roundtrip_snapshot(&state);
+    for game in [&mut state, &mut restored] {
+        act(game, Action::ChooseEffectOption(0));
+        assert!(matches!(settle(game), Some(Decision::ChooseEffectOption {
+            player: P0, source, option_count: 1
+        }) if source == mox));
+        act(game, Action::ChooseEffectOption(0));
+        settled(game);
+        assert_eq!(zone(game, mox), Zone::Graveyard);
+        assert_eq!(zone(game, angler), Zone::Graveyard);
+        assert_eq!(
+            game.objects.get(animate).v4.attached_to.unwrap().object,
+            host
+        );
+    }
+    assert_eq!(state.state_hash(), restored.state_hash());
+}
+
+#[test]
 fn animate_dead_flicker_survives_an_intervening_needle_name() {
     let (mut state, animate, angler, entered) = animate_dead_receipt();
     let host = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);

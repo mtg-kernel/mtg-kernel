@@ -87,14 +87,6 @@ fn hold_triggers(state: &mut GameState, item: &StackItem) -> ChargeV1 {
     Ok(())
 }
 
-fn later_aura(state: &GameState, ctx: &ExecCtx, modes: [u8; 3], slot: usize) -> bool {
-    modes.iter().enumerate().skip(slot + 1).any(|(i, &mode)| {
-        mode == 1
-            && matches!(ctx.targets.get(i), Some(Target::Object(object))
-            if definition_name(state, *object) == Some("Animate Dead"))
-    })
-}
-
 pub(super) fn resolve(
     state: &mut GameState,
     ctx: &ExecCtx,
@@ -147,10 +139,10 @@ pub(super) fn resolve(
             continue;
         }
         return_tapped(state, object)?;
-        // An entry answer can change the graveyards. In particular, Mox
-        // Diamond can discard Dryad Arbor, creating the only legal host.
+        // Finish this entry before the next mode. A later choice must
+        // neither jump ahead of it nor use an outdated graveyard.
         if !stopped(state)
-            && later_aura(state, ctx, modes, slot)
+            && slot + 1 < modes.len()
             && matches!(e3::entry_choice_decision(state),
                 Some(crate::engine::Decision::ChooseEffectOption { source, .. }) if source == object)
         {
@@ -248,7 +240,17 @@ fn entry_slot(state: &GameState, pending: &EffectContinuation) -> Option<usize> 
         {
             if *changed == object {
                 returned = returned.checked_sub(1)?;
-            } else if pending.ctx.targets.contains(&Target::Object(*changed)) {
+            } else if matches!(
+                event,
+                CommittedEvent::ZoneChange {
+                    from: Zone::Battlefield,
+                    to: Zone::Exile,
+                    ..
+                }
+            ) && pending.ctx.targets.contains(&Target::Object(*changed))
+            {
+                // Another flicker has already started. A discard from
+                // hand can instead be a new incarnation of a stale target.
                 return None;
             }
         }
@@ -265,7 +267,7 @@ fn entry_slot(state: &GameState, pending: &EffectContinuation) -> Option<usize> 
                 object: target, zone: Zone::Battlefield, zone_change_count, ..
             } if *target == object && zone_change_count.checked_add(2) == Some(returned))
         })?;
-    later_aura(state, &pending.ctx, modes, slot).then_some(slot)
+    (slot + 1 < modes.len()).then_some(slot)
 }
 
 pub(super) fn after_entry(
