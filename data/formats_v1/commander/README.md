@@ -36,7 +36,9 @@ and hydration verify all normalized hashes before use.
 
 For deck registration, supply an offline JSON array of English Scryfall objects with one
 record per Oracle identity, preferably a small local subset. Use the date of
-that snapshot. The tool preserves the entire matching object, including face
+that snapshot. The registration checker implements the
+[November 6, 2026 rules](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.txt)
+and rejects older snapshots. The tool preserves the entire matching object, including face
 metadata and legalities, keyed by the exact deck name. A double-faced card
 can also match its exact front name. Missing or ambiguous matches fail.
 The output records the input SHA-256. The caller supplies the date and

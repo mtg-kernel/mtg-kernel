@@ -84,6 +84,13 @@ class Registration(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing card facts"):
             validate_deck(deck, facts | {"cards": {}})
 
+    def test_current_vehicle_permission_does_not_apply_to_historical_snapshots(self):
+        deck, facts = registration(card("Ship", "Legendary Artifact \u2014 Vehicle"))
+        self.assertTrue(validate_deck(deck, facts)["legal"])
+        for stamp in ("2024-06-01", "2026-11-05"):
+            with self.subTest(stamp=stamp), self.assertRaisesRegex(ValueError, "2026-11-06"):
+                validate_deck(deck, facts | {"as_of": stamp})
+
     def test_legality_for_both_zones(self):
         for status in ("banned", "not_legal", "restricted", None):
             for name in ("Dragon", "Wastes"):
@@ -206,6 +213,17 @@ class Registration(unittest.TestCase):
                 validate_deck(*registration(a, b))
         with self.assertRaisesRegex(ValueError, "eligibility"):
             validate_deck(*registration(background))
+
+    def test_partner_keywords_do_not_waive_individual_eligibility(self):
+        for a, b in (
+            (card("A", text="Partner"), card("B", "Legendary Land", text="Partner")),
+            (card("A", text="Partner with B"), card("B", "Legendary Artifact", text="Partner with A")),
+            (card("A", "Legendary Land", text="Choose a Background"),
+             card("B", "Legendary Enchantment \u2014 Background")),
+        ):
+            for pair in ((a, b), (b, a)):
+                with self.subTest(pair=pair), self.assertRaisesRegex(ValueError, "pair"):
+                    validate_deck(*registration(*pair))
 
     def test_cli_and_duplicate_json_key(self):
         deck, facts = registration(card("Dragon"))

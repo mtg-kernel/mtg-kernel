@@ -69,6 +69,16 @@ class Variants(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"expected {size} cards"):
                     validate_deck(deck, facts, fmt)
 
+    def test_current_and_retired_rules_have_separate_date_windows(self):
+        deck, facts = registration("brawl", card("Leader"))
+        facts["as_of"] = facts["eligibility"]["as_of"] = "2026-11-05"
+        with self.assertRaisesRegex(ValueError, "2026-11-06"):
+            validate_deck(deck, facts, "brawl")
+        facts["as_of"] = facts["eligibility"]["as_of"] = "2026-11-06"
+        self.assertTrue(validate_deck(deck, facts, "brawl")["legal"])
+        historical = registration("mtgo_commander_1v1", card("Leader"))
+        self.assertTrue(validate_deck(*historical, "mtgo_commander_1v1")["historical"])
+
     def test_independent_product_date_and_ban_evidence(self):
         deck, facts = registration("brawl", card("Leader"))
         for fmt in ("duel_commander", "standard_brawl", "competitive_brawl", "commander"):

@@ -15,6 +15,7 @@ where present. Typed lands need produced_mana. Meld parts need id and all_parts.
 
 The snapshot supplies authoritative whole-card identities, including defining
 abilities, and the ban list as of its date. Only referenced cards are checked.
+Use a snapshot dated 2026-11-06 or later. Earlier rules are not modeled.
 This does not establish catalog coverage, gameplay support or bracket suitability.
 """
 
@@ -30,6 +31,7 @@ import re
 from uuid import UUID
 
 
+RULES_EFFECTIVE = "2026-11-06"
 COLORS = "WUBRG"
 LAND_TYPES = dict(zip(("Plains", "Island", "Swamp", "Mountain", "Forest"), COLORS))
 SINGLE = {"normal", "leveler", "class", "saga", "mutate", "prototype", "case", "meld"}
@@ -194,17 +196,23 @@ def _partners(card: _Card) -> set[str]:
     return groups
 
 
-def _pair(a: _Card, b: _Card) -> bool:
+def _pair(a: _Card, b: _Card, *, oathbreaker: bool = False) -> bool:
     if "Legendary" not in a.types or "Legendary" not in b.types or a.oracle_id == b.oracle_id:
         return False
+    # The Background receives its permission from the other commander.
+    # Oathbreaker has already checked both designated planeswalkers.
+    if not oathbreaker:
+        for leader, background in ((a, b), (b, a)):
+            if (_solo(leader) and "Choose a Background" in leader.rules
+                    and "Enchantment" in background.types and "Background" in background.subtypes):
+                return True
+        if not (_solo(a) and _solo(b)):
+            return False
     if _partners(a) & _partners(b):
         return True
     if f"Partner with {b.name}" in a.rules and f"Partner with {a.name}" in b.rules:
         return True
     for first, second in ((a, b), (b, a)):
-        if ("Choose a Background" in first.rules and "Enchantment" in second.types
-                and "Background" in second.subtypes):
-            return True
         if ({"Doctor's companion", "Doctor\u2019s companion"} & first.rules
                 and "Creature" in first.types & second.types
                 and second.subtypes == {"Time", "Lord", "Doctor"}):
@@ -219,6 +227,8 @@ def validate_deck(deck: dict, facts: dict) -> dict:
     as_of = _string(facts, "as_of")
     if date.fromisoformat(as_of).isoformat() != as_of:
         raise ValueError("expected as_of in YYYY-MM-DD format")
+    if as_of < RULES_EFFECTIVE:
+        raise ValueError(f"card facts predate the supported rules effective {RULES_EFFECTIVE}")
     if (not isinstance(deck, dict) or set(deck) != {"commanders", "main"}
             or not all(isinstance(rows, list) for rows in deck.values())
             or len(deck["commanders"]) not in (1, 2)):

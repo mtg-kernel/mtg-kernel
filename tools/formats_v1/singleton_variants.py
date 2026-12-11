@@ -24,7 +24,7 @@ includes Arena-specific exceptions. Never substitute Standard, Competitive
 Brawl, multiplayer Commander or another organizer's data. Neither stock
 legalities nor one printing's rarity can prove these facts.
 
-Rules reviewed 2026-12-10. These are current rules applied to dated facts,
+Rules reviewed 2026-12-10. Supply facts dated 2026-11-06 or later,
 except for retired MTGO Commander 1v1 (historical input only). This tool
 does not supply the snapshots or certify card coverage, game or model support.
 
@@ -105,6 +105,8 @@ def _snapshot(facts: dict, fmt: str) -> dict:
         raise ValueError("expected YYYY-MM-DD")
     if fmt == MTGO and not "2017-05-10" <= stamp < "2023-07-12":
         raise ValueError("MTGO Commander 1v1 requires a historical snapshot before retirement")
+    if fmt != MTGO and stamp < cr.RULES_EFFECTIVE:
+        raise ValueError(f"card facts predate the supported rules effective {cr.RULES_EFFECTIVE}")
     snapshot = facts.get("eligibility")
     if (not isinstance(snapshot, dict) or snapshot.get("format") != fmt
             or snapshot.get("as_of") != stamp or not isinstance(snapshot.get("cards"), dict)):
@@ -149,7 +151,7 @@ def _leaders(fmt: str, leaders: list[cr._Card], spells: list[cr._Card]) -> None:
             if not spell.types & {"Instant", "Sorcery"} or not spell.identity <= walker.identity:
                 raise ValueError("expected an instant or sorcery within its Oathbreaker's identity")
     if len(leaders) == 2:
-        if not cr._pair(*leaders):
+        if not cr._pair(*leaders, oathbreaker=fmt == OATH):
             raise ValueError("unsupported commander pair")
         return
     card = leaders[0]
