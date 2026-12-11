@@ -2012,6 +2012,18 @@ fn export_versioned(
                                 ),
                             ));
                         }
+                        // In an archived offer, the cast origin and permission
+                        // inherit the source contract's object. For these
+                        // unlinked epochs the walker writes only the zeros and
+                        // ignores the returned id. No handle is needed.
+                        if r.cast_receipt
+                            && matches!(
+                                state.engine.event_history[e],
+                                crate::event::CommittedEvent::SpellResolutionOptionalCostOfferedV1 { .. }
+                            )
+                        {
+                            return Ok(Some((0, vec![0; r.generations.len()])));
+                        }
                     }
                     let named = match r.class {
                         ClassV1::Event(e) => {

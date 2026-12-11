@@ -1467,10 +1467,139 @@ fn resolved_retrace_offer_exports_after_reclamation_shuffles_the_discarded_land(
 }
 
 #[cfg(feature = "standard-magezero-fixtures")]
+fn cast_robbery_to_offer(state: &mut crate::state::GameState, robbery: crate::ids::ObjectId) {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::mana::ManaColor;
+
+    state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+    issue_and_step_for_test(state, Action::CastSpell(robbery)).unwrap();
+    loop {
+        match advance_until_decision(state) {
+            Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
+                issue_and_step_for_test(state, Action::Pass).unwrap();
+            }
+            Decision::ChooseOptionalCost {
+                player: PlayerId::P0,
+                discard_payable: true,
+                ..
+            } => break,
+            other => panic!("expected Highway Robbery's offer, got {other:?}"),
+        }
+    }
+}
+
+/// Decline Highway Robbery, then check the retained offer after the card has
+/// left the stack. Its two source fields each need an anonymous handle. The
+/// cast and permission epochs inherit their object and need no extra handle.
+#[cfg(feature = "standard-magezero-fixtures")]
+fn check_archived_robbery_offer(mut state: crate::state::GameState, lists: &[Vec<u16>; 2]) {
+    use crate::engine::{
+        advance_until_decision, issue_and_step_for_test, Action, Decision, OptionalCostChoice,
+    };
+    use crate::event::CommittedEvent::SpellResolutionOptionalCostOfferedV1;
+    use crate::state::{SpellCastRouteV4, Zone};
+
+    let spell = state.stack.last().unwrap();
+    let source = spell.source;
+    let id = spell.v4.stack_item_id;
+    let mut route = spell
+        .v4
+        .source_contract
+        .unwrap()
+        .spell_cast_origin
+        .unwrap()
+        .route;
+    if let SpellCastRouteV4::ExilePermission {
+        permission_zone_change_count,
+        ..
+    } = &mut route
+    {
+        *permission_zone_change_count = 0;
+    }
+    issue_and_step_for_test(
+        &mut state,
+        Action::ChooseOptionalCost(OptionalCostChoice::Decline),
+    )
+    .unwrap();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    assert!(state.stack.is_empty() && state.engine.pending_optional_cost.is_none());
+    assert_eq!(state.objects.get(source).zone, Zone::Graveyard);
+    let index = state
+        .engine
+        .event_history
+        .iter()
+        .position(|event| {
+            matches!(event, SpellResolutionOptionalCostOfferedV1 { stack_item_id, .. } if *stack_item_id == id)
+        })
+        .unwrap();
+    let template = import_template();
+    for viewer in [PlayerId::P0, PlayerId::P1] {
+        for (mode, export) in EXPORT_MODES {
+            let at = format!("{viewer:?} {mode} {route:?}");
+            let exported = export(&token_input(&state, viewer, lists))
+                .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+            let SpellResolutionOptionalCostOfferedV1 {
+                stack_item_id,
+                item,
+            } = &exported.state.engine.event_history[index]
+            else {
+                panic!("{at}: missing historical offer");
+            };
+            assert_eq!((*stack_item_id, item.v4.stack_item_id), (id, id), "{at}");
+            let contract = item.v4.source_contract.unwrap();
+            let origin = contract.spell_cast_origin.unwrap();
+            assert_eq!(origin.origin_zone_change_count, 0, "{at}");
+            assert_eq!(origin.route, route, "{at}");
+            let handles: Vec<_> = exported
+                .handles
+                .iter()
+                .enumerate()
+                .filter_map(|(i, h)| match h {
+                    HandleV1::H { e, j, named } if *e as usize == index => {
+                        Some((i as u32, *j, *named))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                handles,
+                [(item.source.0, 0, false), (contract.source.0, 1, false)],
+                "{at}"
+            );
+            import_and_resume(&template, &state, &exported, viewer, &at);
+        }
+    }
+}
+
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn resolved_hand_offer_exports_only_referenced_handles() {
+    use crate::card_def::card_id_by_name;
+
+    let p0 = PlayerId::P0;
+    let p1 = PlayerId::P1;
+    let id = |name| card_id_by_name(name).unwrap();
+    let lists = [
+        ["Highway Robbery", "Mountain", "Plains", "Forest"]
+            .map(id)
+            .to_vec(),
+        vec![id("Island"); 4],
+    ];
+    let mut state = copy_game(&lists, &[p0, p1, p0, p1]);
+    let robbery = hand_card(&state, p0, id("Highway Robbery"));
+    cast_robbery_to_offer(&mut state, robbery);
+    check_archived_robbery_offer(state, &lists);
+}
+
+#[cfg(feature = "standard-magezero-fixtures")]
 #[test]
 fn reckless_impulse_optional_cost_offer_exports_and_resumes() {
     use crate::card_def::card_id_by_name;
-    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::engine::{issue_and_step_for_test, Action};
     use crate::event::CommittedEvent;
     use crate::mana::ManaColor;
     use crate::rl::ActionSemanticV1;
@@ -1536,28 +1665,7 @@ fn reckless_impulse_optional_cost_offer_exports_and_resumes() {
     assert_eq!(state.objects.get(robbery).zone, Zone::Exile);
     let permission_zone_change_count = state.objects.get(robbery).zone_change_count;
 
-    state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
-    state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
-    issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
-    let offer = loop {
-        match advance_until_decision(&mut state) {
-            Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
-                issue_and_step_for_test(&mut state, Action::Pass).unwrap();
-            }
-            decision => break decision,
-        }
-    };
-    assert!(
-        matches!(
-            offer,
-            Decision::ChooseOptionalCost {
-                player: PlayerId::P0,
-                discard_payable: true,
-                ..
-            }
-        ),
-        "{offer:?}"
-    );
+    cast_robbery_to_offer(&mut state, robbery);
     assert_eq!(
         state
             .objects
@@ -1641,6 +1749,7 @@ fn reckless_impulse_optional_cost_offer_exports_and_resumes() {
         }
     }
 
+    check_archived_robbery_offer(state.clone(), &lists);
     alter_offer(&mut state);
     assert_export_refused(
         export_v1_default(&token_input(&state, PlayerId::P0, &lists)),
