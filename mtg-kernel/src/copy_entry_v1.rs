@@ -3940,70 +3940,118 @@ enum EntryCopyKindV1 {
 }
 
 /// The definition `host` entered the battlefield as, before any as-enters
-/// copy applied (round 7 of PR #1173, rulings of 22:12Z and 22:21Z). A
-/// token's creation. The physical card saved when the copy applied, while
-/// that incarnation keeps it. Otherwise that incarnation's own cast: the
-/// checked public printing of the publication it resolved from
-/// (`cast_identity_v1::checked_printing`). With no cast (an effect put it
-/// there), the card's own definition as it is now known: the physical card
+/// copy applied (round 7 of PR #1173, rulings of 22:12Z, 22:21Z and 22:28Z),
+/// from the entering card's own evidence: a token's creation, or that
+/// incarnation's own cast, its checked public printing
+/// (`cast_identity_v1::checked_printing`). While that incarnation keeps its
+/// copy, its saved physical card (`permanent_copies`) must be unique and
+/// agree with that evidence, a token's on the face its receipt records
+/// where it has one; after it departs none is required. With no cast (an
+/// effect put it there), the saved physical card of that incarnation, or
+/// once departed the card's own definition as now known: the physical card
 /// saved for its current copy, or its live definition when no copy effect
 /// applies to it. Never a definition a later incarnation borrowed, nor the
 /// definitions it had, which hold both the entering card's and the copied
-/// one's. None when unknown.
+/// one's. None when unknown or contradictory.
 fn entering_definition_v1(state: &GameState, host: ObjectLinkV4) -> Option<u16> {
     let live = state.objects.try_get(host.object)?;
-    if live.v4.is_token {
-        return state
-            .engine
-            .event_history
-            .iter()
-            .find_map(|event| match event {
-                event::CommittedEvent::CreateToken {
-                    object, token_def, ..
-                } if *object == host.object => Some(*token_def),
-                _ => None,
-            });
-    }
+    let still = live.zone == crate::state::Zone::Battlefield
+        && live.zone_change_count == host.zone_change_count;
     let c8b = read_state(state);
-    if let Some(saved) =
-        c8b.and_then(|c8b| c8b.permanent_copies.iter().find(|saved| saved.host == host))
-    {
-        return Some(saved.card_def);
+    let mut saved = c8b
+        .into_iter()
+        .flat_map(|c8b| c8b.permanent_copies.iter())
+        .filter(|saved| saved.host == host);
+    let (saved, another) = (saved.next(), saved.next());
+    if another.is_some() {
+        return None;
     }
     let history = &state.engine.event_history;
-    let cast = history
-        .iter()
-        .enumerate()
-        .find_map(|(at, event)| match event {
-            event::CommittedEvent::PublishedCastIdentityV1 { receipt }
-                if receipt.spell == host.object
-                    && receipt.stack_zone_change_count.checked_add(1)
-                        == Some(host.zone_change_count) =>
-            {
-                Some((at, receipt))
-            }
+    let evidence = if live.v4.is_token {
+        let created = history.iter().find_map(|event| match event {
+            event::CommittedEvent::CreateToken {
+                object, token_def, ..
+            } if *object == host.object => Some(*token_def),
+            _ => None,
+        })?;
+        let receipt_face = history.iter().find_map(|event| match event {
+            event::CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
+                ProvenanceV1::TokenCopyCreated { token, values, .. }
+                    if token.object == host.object =>
+                {
+                    Some(values.face_index)
+                }
+                _ => None,
+            },
             _ => None,
         });
-    if let Some((at, receipt)) = cast {
-        return crate::cast_identity_v1::checked_printing(state, at, receipt, live.owner)
-            .ok()
-            .flatten();
-    }
-    let link = ObjectLinkV4 {
-        object: host.object,
-        zone_change_count: live.zone_change_count,
+        if saved.is_some_and(|saved| {
+            saved.card_def != created || receipt_face.is_some_and(|face| face != saved.face_index)
+        }) {
+            return None;
+        }
+        Some(created)
+    } else {
+        let cast = history
+            .iter()
+            .enumerate()
+            .find_map(|(at, event)| match event {
+                event::CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.spell == host.object
+                        && receipt.stack_zone_change_count.checked_add(1)
+                            == Some(host.zone_change_count) =>
+                {
+                    Some((at, receipt))
+                }
+                _ => None,
+            });
+        match cast {
+            Some((at, receipt)) => {
+                let printed =
+                    crate::cast_identity_v1::checked_printing(state, at, receipt, live.owner)
+                        .ok()
+                        .flatten()?;
+                if saved.is_some_and(|saved| saved.card_def != printed) {
+                    return None;
+                }
+                Some(printed)
+            }
+            None => None,
+        }
     };
-    if let Some(saved) =
-        c8b.and_then(|c8b| c8b.permanent_copies.iter().find(|saved| saved.host == link))
-    {
-        return Some(saved.card_def);
+    match (evidence, saved) {
+        (Some(def), Some(_)) => Some(def),
+        (Some(def), None) => (!still).then_some(def),
+        (None, Some(saved)) => Some(saved.card_def),
+        (None, None) if still => None,
+        (None, None) => {
+            let link = ObjectLinkV4 {
+                object: host.object,
+                zone_change_count: live.zone_change_count,
+            };
+            if let Some(saved) =
+                c8b.and_then(|c8b| c8b.permanent_copies.iter().find(|saved| saved.host == link))
+            {
+                return Some(saved.card_def);
+            }
+            (!copy_layer_over_v1(state, host.object)).then_some(live.card_def)
+        }
     }
-    let copied_now = live.zone == crate::state::Zone::Battlefield
-        && (crate::eternal_cube_c8b_v1::has_saheeli_copy(state, host.object)
-            || crate::standard_cards_v1::active_aegis_copy(state, host.object)
-            || crate::eternal_legacy_e7a_v1::active_copy(state, host.object)
-            || crate::eternal_cube_c8c_v1::active_copy(state, host.object));
-    (!copied_now).then_some(live.card_def)
+}
+
+/// Whether a temporary or other copy effect currently covers the live
+/// permanent `object`'s own or as-enters values: Saheeli, Sublime
+/// Artificer's -2, an Aegis copy, `eternal_legacy_e7a_v1`'s or Absorbing
+/// Man's copy.
+fn copy_layer_over_v1(state: &GameState, object: ObjectId) -> bool {
+    state
+        .objects
+        .try_get(object)
+        .is_some_and(|live| live.zone == crate::state::Zone::Battlefield)
+        && (crate::eternal_cube_c8b_v1::has_saheeli_copy(state, object)
+            || crate::standard_cards_v1::active_aegis_copy(state, object)
+            || crate::eternal_legacy_e7a_v1::active_copy(state, object)
+            || crate::eternal_cube_c8c_v1::active_copy(state, object))
 }
 
 /// The checks of an `EntryCopyApplied` record at `at` that read the record
@@ -4012,7 +4060,9 @@ fn entering_definition_v1(state: &GameState, host: ObjectLinkV4) -> Option<u16> 
 /// host and donor different, the host on the battlefield there and having
 /// had the copied definition, structurally possible values
 /// (`token_copy_values_structurally_valid_v1`), the live saved copy while
-/// that incarnation lasts, and the origin the entering card itself allows
+/// that incarnation lasts and, while no other copy covers it, the installed
+/// definition and modifications the record's, and the origin the entering
+/// card itself allows
 /// (`entering_definition_v1`): Phantasmal Image copies a creature on the
 /// battlefield, possibly of the copied definition, as an Illusion that is
 /// sacrificed when targeted; Superior Spider-Man copies a creature card in a
@@ -4079,6 +4129,19 @@ fn entry_application_direct_v1(
         || (host_still_same
             && !read_state(state)
                 .is_some_and(|c8b| c8b.permanent_copies.iter().any(|saved| saved.host == host)))
+    {
+        return None;
+    }
+    // While the entry copy is the visible layer of that live incarnation (no
+    // temporary or other copy over it), it installed exactly the recorded
+    // definition and modifications (ruling of 22:28Z); a later layer's own
+    // record, its expiry and a departure are left to their own checks.
+    if host_still_same
+        && !copy_layer_over_v1(state, host.object)
+        && state.objects.try_get(host.object).is_some_and(|live| {
+            live.card_def != values.card_def
+                || current_copy_mods(state, host).unwrap_or_default() != values.mods
+        })
     {
         return None;
     }
