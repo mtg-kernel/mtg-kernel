@@ -1140,7 +1140,7 @@ mod tests {
             // identity. Only nested P1 references can stop the permutation.
             let source = put(&mut base, actor, "Lightning Bolt", Zone::Hand);
             for player in [PlayerId::P0, PlayerId::P1] {
-                for name in ["Island", "Forest", "Swamp", "Mountain", "Plains"] {
+                for name in ["Island", "Forest", "Swamp", "Mountain", "Counterspell"] {
                     put(&mut base, player, name, Zone::Library);
                 }
             }
