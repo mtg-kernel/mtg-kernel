@@ -4163,7 +4163,7 @@ fn next_turn_landfall_image_choosing_v1(state: &mut GameState, actor: PlayerId, 
 ///   Saheeli application's recorded face set to 2, its values prototyped,
 ///   its source's zone the hand, or its source's owner the opponent, each
 ///   alone, is refused (a contradictory application buys no credit).
-/// - Item 2 (it runs after item 3's branch): the fallback Insect, Nantuko
+/// - Item 2 (it continues after item 3's branch): the fallback Insect, Nantuko
 ///   bestowed on it and the next
 ///   turn's paid copy of it; Lightning Bolt kills the fallback Insect and
 ///   Aether Spellbomb returns Nantuko; Superior Spider-Man enters as a copy
@@ -4182,16 +4182,20 @@ fn next_turn_landfall_image_choosing_v1(state: &mut GameState, actor: PlayerId, 
 ///   clone, a Metamorph copying the Image token itself holds (its receipt
 ///   describes the creation, its entry application the values in use);
 ///   with that receipt's identity zero it is refused.
-/// - Item 3: on a clone right after Superior Spider-Man copies the
-///   graveyard Image, a reanimated Metamorph copies the 4/4 directly: holds;
-///   with Spider-Man's entry application naming the paid Insect on the
-///   battlefield as its donor (an origin Spider-Man cannot have) it is
-///   refused. Then Aether Spellbomb returns the original Spider-Man and it
-///   is recast as a copy of Llanowar Elves from the graveyard: the
+/// - Item 3 (ruling of 23:18Z; no Metamorph copies the Image face, which
+///   `copy_entry_v1::requirement` does not support): on a clone before the
+///   first Spider-Man cast, Superior Spider-Man enters copying Llanowar
+///   Elves from the graveyard, another Llanowar Elves on the battlefield,
+///   and a reanimated Metamorph copies the 4/4 Elves-faced Spider-Man:
+///   holds; with Spider-Man's entry application naming that battlefield
+///   Elves as its donor (the same definition from an origin Spider-Man
+///   cannot have) it is refused. Then Aether Spellbomb returns the original
+///   Spider-Man and it is recast copying the graveyard Image: the
 ///   Metamorph's copy of its first incarnation still holds.
 ///
 /// Execution order: item 1 (1-5), item 3's branch (6, 7) and its later
-/// incarnation (8), then item 2: the direct copy of the Image token (9, 10)
+/// incarnation (8), all before the main line's Spider-Man cast, then item
+/// 2: the direct copy of the Image token (9, 10)
 /// and Pride (11 to 15).
 ///
 /// Every check runs and prints its verdict (fifteen); the test fails at the
@@ -4279,6 +4283,132 @@ fn flat_v9_springheart_round7_copy_definition_evidence() {
     );
     let image_card = put(&mut state, actor, "Phantasmal Image", Zone::Graveyard);
     let spider = put(&mut state, actor, "Superior Spider-Man", Zone::Hand);
+
+    // Item 3 (the ruling of 23:18Z), on a clone before the first Spider-Man
+    // cast, the graveyard choices reversed so no Metamorph copies the Image
+    // face: Superior Spider-Man enters copying Llanowar Elves from the
+    // graveyard, another Llanowar Elves already on the battlefield, and a
+    // reanimated Metamorph copies that Elves-faced Spider-Man.
+    let elves_def = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
+    let mut elves_branch = state.clone();
+    let elves_card = put(&mut elves_branch, actor, "Llanowar Elves", Zone::Graveyard);
+    let elves_live = put(
+        &mut elves_branch,
+        actor,
+        "Llanowar Elves",
+        Zone::Battlefield,
+    );
+    add_mana_v1(
+        &mut elves_branch,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)],
+    );
+    cast_v1(&mut elves_branch, spider, &[]);
+    let chose_elves = std::cell::Cell::new(false);
+    run_until_v1(
+        &mut elves_branch,
+        idle_v1,
+        |state, decision| match decision {
+            Decision::ChooseEffectOption { source, .. } if *source == spider => {
+                let (_, candidates) = crate::eternal_cube_c8b_v1::entry_copy_choice_v1(state)?;
+                let index = candidates
+                    .iter()
+                    .position(|&candidate| candidate == elves_card)?;
+                chose_elves.set(true);
+                Some(Action::ChooseEffectOption(
+                    u16::try_from(index + 1).unwrap(),
+                ))
+            }
+            _ => None,
+        },
+    );
+    let first_entry = row_where(&elves_branch, &|row| {
+        row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["host"]["object"].as_u64()
+            == Some(u64::from(spider.0))
+    });
+    let entry_record = serde_json::to_value(elves_branch.engine.event_history.get(first_entry))
+        .unwrap()["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]
+        .clone();
+    assert!(
+        chose_elves.get()
+            && entry_record["donor"]["object"].as_u64() == Some(u64::from(elves_card.0))
+            && entry_record["values"]["card_def"].as_u64() == Some(u64::from(elves_def))
+            && elves_branch.objects.get(spider).card_def == elves_def
+            && engine::effective_name(&elves_branch, spider) == "Superior Spider-Man",
+        "Superior Spider-Man entered as a 4/4 copy of the graveyard Llanowar Elves: {entry_record}"
+    );
+    let first_copy = reanimated_v1(&elves_branch, actor, spider);
+    let battlefield_donor: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let donor = live_link_v1(game, elves_live);
+        with_history_row_v1(game, first_entry, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["donor"] =
+                serde_json::to_value(donor).unwrap();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "the Metamorph copied Superior Spider-Man entered as the graveyard Llanowar Elves",
+        &first_copy,
+        &[(
+            "Spider-Man's entry application naming the battlefield Llanowar Elves as its donor",
+            battlefield_donor,
+        )],
+    );
+    // Then, on that genuine branch, Aether Spellbomb returns the original
+    // Spider-Man and it is recast copying the graveyard Image: a later
+    // incarnation with another definition. The Metamorph's copy of the
+    // first incarnation still stands.
+    let recast = match &first_copy {
+        Ok(game) => continued_v1(game, |game| {
+            let first = game.objects.get(spider).zone_change_count;
+            let bomb = put(game, actor, "Aether Spellbomb", Zone::Battlefield);
+            add_mana_v1(game, actor, &[(ManaColor::U, 1)]);
+            activate_v1(game, bomb, 0, &[Target::Object(spider)]);
+            settle_choosing_v1(game, None);
+            assert_eq!(
+                game.objects.get(spider).zone,
+                Zone::Hand,
+                "Spider-Man returned"
+            );
+            add_mana_v1(
+                game,
+                actor,
+                &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)],
+            );
+            cast_v1(game, spider, &[]);
+            let chose_image = std::cell::Cell::new(false);
+            run_until_v1(game, idle_v1, |state, decision| match decision {
+                Decision::ChooseEffectOption { source, .. } if *source == spider => {
+                    let (_, candidates) = crate::eternal_cube_c8b_v1::entry_copy_choice_v1(state)?;
+                    let index = candidates
+                        .iter()
+                        .position(|&candidate| candidate == image_card)?;
+                    chose_image.set(true);
+                    Some(Action::ChooseEffectOption(
+                        u16::try_from(index + 1).unwrap(),
+                    ))
+                }
+                _ => None,
+            });
+            let live = game.objects.get(spider);
+            assert!(
+                chose_image.get()
+                    && live.zone == Zone::Battlefield
+                    && live.zone_change_count > first
+                    && live.card_def == image_def
+                    && engine::effective_name(game, spider) == "Superior Spider-Man",
+                "a later Spider-Man incarnation copying the graveyard Image"
+            );
+        }),
+        Err(reason) => Err(format!("not reached: {reason}")),
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Spider-Man returned and recast as the graveyard Image after the Metamorph copied it",
+        &recast,
+        &[],
+    );
+
     add_mana_v1(
         &mut state,
         actor,
@@ -4304,83 +4434,6 @@ fn flat_v9_springheart_round7_copy_definition_evidence() {
             && state.objects.get(spider).card_def == image_def
             && engine::effective_name(&state, spider) == "Superior Spider-Man",
         "Superior Spider-Man entered as a 4/4 copy of the graveyard Image"
-    );
-
-    // Item 3, on a clone: the Metamorph copies the 4/4 directly.
-    let branch = reanimated_v1(&state, actor, spider);
-    let spider_applied = |game: &GameState| {
-        row_where(game, &|row| {
-            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["host"]["object"].as_u64()
-                == Some(u64::from(spider.0))
-        })
-    };
-    let spider_origin: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
-        with_history_row_v1(game, spider_applied(game), |row| {
-            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["donor"] =
-                serde_json::json!({"object": earlier.0, "zone_change_count": 0});
-        })
-    };
-    finished_verdicts_v1(
-        &mut wrong,
-        "the Metamorph copied Superior Spider-Man entered as the graveyard Image",
-        &branch,
-        &[(
-            "Spider-Man's entry application naming the paid Insect on the battlefield as its donor",
-            spider_origin,
-        )],
-    );
-    // The ruling of 22:21Z, item 3: Aether Spellbomb returns the original
-    // Spider-Man and it is recast as a copy of Llanowar Elves from the
-    // graveyard (a later incarnation borrowing another definition); the
-    // Metamorph's earlier copy of the first incarnation still holds.
-    let elves_def = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
-    let recast = match &branch {
-        Ok(game) => continued_v1(game, |game| {
-            let first = game.objects.get(spider).zone_change_count;
-            let elves = put(game, actor, "Llanowar Elves", Zone::Graveyard);
-            let bomb = put(game, actor, "Aether Spellbomb", Zone::Battlefield);
-            add_mana_v1(game, actor, &[(ManaColor::U, 1)]);
-            activate_v1(game, bomb, 0, &[Target::Object(spider)]);
-            settle_choosing_v1(game, None);
-            assert_eq!(
-                game.objects.get(spider).zone,
-                Zone::Hand,
-                "Spider-Man returned"
-            );
-            add_mana_v1(
-                game,
-                actor,
-                &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)],
-            );
-            cast_v1(game, spider, &[]);
-            run_until_v1(game, idle_v1, |state, decision| match decision {
-                Decision::ChooseEffectOption { source, .. } if *source == spider => {
-                    let (_, candidates) = crate::eternal_cube_c8b_v1::entry_copy_choice_v1(state)?;
-                    let index = candidates
-                        .iter()
-                        .position(|&candidate| candidate == elves)?;
-                    Some(Action::ChooseEffectOption(
-                        u16::try_from(index + 1).unwrap(),
-                    ))
-                }
-                _ => None,
-            });
-            let live = game.objects.get(spider);
-            assert!(
-                live.zone == Zone::Battlefield
-                    && live.zone_change_count > first
-                    && live.card_def == elves_def
-                    && engine::effective_name(game, spider) == "Superior Spider-Man",
-                "a later Spider-Man incarnation copying Llanowar Elves"
-            );
-        }),
-        Err(reason) => Err(format!("not reached: {reason}")),
-    };
-    finished_verdicts_v1(
-        &mut wrong,
-        "Superior Spider-Man returned and recast as Llanowar Elves after the Metamorph copied it",
-        &recast,
-        &[],
     );
 
     // Item 2, continued: bestow, the Image token's entry choice, Pride.
