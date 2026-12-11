@@ -751,6 +751,95 @@ fn adversary_casualty_is_optional_and_uses_last_battlefield_power() {
 }
 
 #[test]
+fn adversary_escape_records_power_when_each_order_pays_casualty() {
+    use mtg_kernel::card_def::{OptionalAdditionalCostDef, Supertype};
+    use mtg_kernel::engine::CostKind;
+    use mtg_kernel::planeswalker_v1::loyalty;
+    use mtg_kernel::state::{CastMethodV4, StackItemKind};
+
+    // Wall's power is fixed. Nethergoyf loses three power if the three
+    // different card types leave the graveyard before the sacrifice.
+    for (name, counters, exile_first, expected) in [
+        ("Wall of Roots", 5, false, 5),
+        ("Wall of Roots", 5, true, 5),
+        ("Nethergoyf", 2, false, 5),
+        ("Nethergoyf", 2, true, 2),
+    ] {
+        let mut s = plains();
+        put(&mut s, P0, "Underworld Breach", Zone::Battlefield);
+        let spell = put(&mut s, P0, ADVERSARY, Zone::Graveyard);
+        let fuel = ["Forest", "Thraben Inspector", "Lightning Bolt"]
+            .map(|card| put(&mut s, P0, card, Zone::Graveyard));
+        let creature = put(&mut s, P0, name, Zone::Battlefield);
+        s.objects.get_mut(creature).counters.plus1_plus1 = counters;
+        pool(&mut s, P0, &[B, R], 1);
+        cast(&mut s, spell, &[]);
+        // Accept casualty, then choose the order of the two cost groups.
+        for option in [1, u16::from(exile_first)] {
+            assert!(matches!(
+                next(&mut s),
+                Decision::ChooseEffectOption { source, option_count: 2, .. } if source == spell
+            ));
+            act(&mut s, Action::ChooseEffectOption(option));
+        }
+        let [a, b, c] = fuel;
+        let picks = if exile_first {
+            [a, b, c, creature]
+        } else {
+            [creature, a, b, c]
+        };
+        for pick in picks {
+            let kind = if pick == creature {
+                CostKind::SacrificePermanents
+            } else {
+                CostKind::ExileFromGraveyard
+            };
+            assert!(matches!(
+                next(&mut s),
+                Decision::ChooseCostTargets { source, cost_kind, candidates, .. }
+                    if source == spell && cost_kind == kind && candidates.contains(&pick)
+            ));
+            act(&mut s, Action::ChooseCostTarget(pick));
+        }
+        cast_finished(&mut s);
+        let original = s
+            .stack
+            .iter()
+            .find(|item| item.kind == StackItemKind::Spell && item.source == spell && !item.is_copy)
+            .unwrap();
+        assert_eq!(original.v4.cast_method, Some(CastMethodV4::Escape));
+        assert_eq!(
+            original.v4.optional_additional_cost_paid,
+            Some(OptionalAdditionalCostDef::Casualty(0))
+        );
+        // The optional receipt follows the three escape receipts in either order.
+        assert_eq!(original.v4.paid_cost_refs.len(), 4);
+        assert_eq!(original.v4.paid_cost_refs[3].object, creature);
+        assert_eq!(zone(&s, creature), Zone::Graveyard);
+        assert!(fuel.iter().all(|&card| zone(&s, card) == Zone::Exile));
+        settled(&mut s);
+        assert_eq!(zone(&s, spell), Zone::Battlefield);
+        assert_eq!(loyalty(&s, spell), Some(3));
+        assert!(engine::effective_supertypes(&s, spell).contains(&Supertype::Legendary));
+        let copies: Vec<_> = s.players[0]
+            .battlefield
+            .iter()
+            .copied()
+            .filter(|&object| {
+                s.objects.get(object).v4.is_token && s.objects.get(object).card_def == id(ADVERSARY)
+            })
+            .collect();
+        assert_eq!(copies.len(), 1, "{name}, exile first = {exile_first}");
+        assert_eq!(
+            loyalty(&s, copies[0]),
+            Some(expected),
+            "{name}, exile first = {exile_first}"
+        );
+        assert!(!engine::effective_supertypes(&s, copies[0]).contains(&Supertype::Legendary));
+    }
+}
+
+#[test]
 fn adversary_plus_opponent_chooses_discard_and_gain_checks_your_devils() {
     for (has_card, discard, devil) in [
         (false, false, false),
