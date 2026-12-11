@@ -3068,32 +3068,70 @@ fn token_copy_window_broken_v1(state: &GameState, create_at: usize, at: usize) -
 }
 
 /// Whether Springheart Nantuko `producer` is shown attached to `donor` for a
-/// copy created at `create_at`: live on the same incarnation, or through a
-/// committed Bestow cast that targeted exactly `donor` before the creation.
-/// False when both are live on the battlefield, the donor is a creature and
-/// the producer is attached elsewhere; None when either object is unknown.
+/// copy created at `create_at`. A live attachment of the same incarnation
+/// shows it. Otherwise the recorded Bestow cast must have targeted exactly
+/// `donor` (`springheart_bestow_target_v1`): when the host has left or
+/// stopped being a creature, that suffices. When both are still the same
+/// live incarnations and the host a creature, only a detached producer is
+/// explained by the record (ruling of 2026-12-11 on PR #1173): a Bestow Aura
+/// whose host gains protection from it, or otherwise stops being a legal
+/// host, detaches without changing either generation and with no history
+/// row (`eternal_cube_c8b_v1::unattach_illegal_bestow`, CR 702.103e). It is
+/// admitted only when both links are cleared, the trigger's recorded host
+/// (`producer.attached_to`) is exactly `donor`, and the Bestow cast's
+/// recorded target is too; a producer attached elsewhere is refused. None
+/// when either object is unknown.
 fn springheart_attached_v1(
     state: &GameState,
     producer: &AbilitySourceContractV4,
     donor: &ObjectLinkV4,
     create_at: usize,
 ) -> Option<bool> {
-    let history = &state.engine.event_history;
     let producer_live = state.objects.try_get(producer.source)?;
     let donor_live = state.objects.try_get(donor.object)?;
     let producer_same = producer_live.zone == crate::state::Zone::Battlefield
         && producer_live.zone_change_count == producer.zone_change_count;
     let donor_same = donor_live.zone == crate::state::Zone::Battlefield
         && donor_live.zone_change_count == donor.zone_change_count;
-    let live_attached = producer_same && producer_live.v4.attached_to == Some(*donor);
+    if producer_same && producer_live.v4.attached_to == Some(*donor) {
+        return Some(true);
+    }
     if producer_same
         && donor_same
         && crate::engine::object_has_type(state, donor.object, crate::card_def::CardType::Creature)
-        && !live_attached
     {
-        return Some(false);
+        let detached = producer_live.v4.attached_to.is_none()
+            && !donor_live.attachments.contains(&producer.source);
+        return Some(
+            detached
+                && producer.attached_to == Some(*donor)
+                && springheart_bestow_target_v1(state, producer, donor, create_at),
+        );
     }
-    let bestow_cast_attached = history[..create_at]
+    Some(springheart_bestow_target_v1(
+        state, producer, donor, create_at,
+    ))
+}
+
+/// Whether the producer's recorded Bestow cast targeted exactly `donor`
+/// before `create_at`: the publication of the stack incarnation the
+/// producer resolved from (`stack_zone_change_count + 1`), and the last
+/// target recorded for that cast's identity while the producer was not yet
+/// on the battlefield as that incarnation. `engine::finalize_cast` logs the
+/// original targets before the publication (`log_final_targeting_events`,
+/// then `cast_identity_v1::publish`, then `SpellCast`), after any earlier
+/// cast's markers; a legal retarget logs the same identity again while the
+/// spell is on the stack (`retarget_spell_targets_v1`). A row logged once
+/// the producer is on the battlefield, or under another identity, never
+/// stands in for it.
+fn springheart_bestow_target_v1(
+    state: &GameState,
+    producer: &AbilitySourceContractV4,
+    donor: &ObjectLinkV4,
+    create_at: usize,
+) -> bool {
+    let history = &state.engine.event_history;
+    history[..create_at]
         .iter()
         .enumerate()
         .any(|(cast_at, ev)| {
@@ -3106,21 +3144,37 @@ fn springheart_attached_v1(
             {
                 return false;
             }
-            history[cast_at + 1..create_at].iter().any(|t_ev| {
-                matches!(
-                    t_ev,
-                    event::CommittedEvent::Targeted {
+            let start = history[..cast_at]
+                .iter()
+                .rposition(|row| {
+                    matches!(
+                        row,
+                        event::CommittedEvent::SpellCast { .. }
+                            | event::CommittedEvent::PublishedCastIdentityV1 { .. }
+                    )
+                })
+                .map_or(0, |at| at + 1);
+            let last_target = (start..create_at)
+                .rev()
+                .find_map(|at| match history.get(at) {
+                    Some(event::CommittedEvent::Targeted {
                         target,
                         target_zone_change_count,
                         targeting_stack_item,
                         ..
-                    } if *targeting_stack_item == receipt.stack_item_id
-                        && *target == donor.object
-                        && *target_zone_change_count == donor.zone_change_count
-                )
-            })
-        });
-    Some(live_attached || bestow_cast_attached)
+                    }) if *targeting_stack_item == receipt.stack_item_id
+                        && zone_and_zcc_at(state, producer.source, at)
+                            != Some((
+                                crate::state::Zone::Battlefield,
+                                producer.zone_change_count,
+                            )) =>
+                    {
+                        Some((*target, *target_zone_change_count))
+                    }
+                    _ => None,
+                });
+            last_target == Some((donor.object, donor.zone_change_count))
+        })
 }
 
 /// Computes the exact authenticated `C8bCopyModsV1` for `link` as of `before`
