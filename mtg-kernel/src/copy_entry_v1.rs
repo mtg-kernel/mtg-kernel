@@ -3069,18 +3069,19 @@ fn token_copy_window_broken_v1(state: &GameState, create_at: usize, at: usize) -
 
 /// Whether Springheart Nantuko `producer` is shown attached to `donor` for a
 /// copy created at `create_at`. A live attachment of the same incarnation
-/// shows it. Otherwise the recorded Bestow cast must have targeted exactly
-/// `donor` (`springheart_bestow_target_v1`): when the host has left or
-/// stopped being a creature, that suffices. When both are still the same
-/// live incarnations and the host a creature, only a detached producer is
-/// explained by the record (ruling of 2026-12-11 on PR #1173): a Bestow Aura
-/// whose host gains protection from it, or otherwise stops being a legal
-/// host, detaches without changing either generation and with no history
-/// row (`eternal_cube_c8b_v1::unattach_illegal_bestow`, CR 702.103e). It is
-/// admitted only when both links are cleared, the trigger's recorded host
-/// (`producer.attached_to`) is exactly `donor`, and the Bestow cast's
-/// recorded target is too; a producer attached elsewhere is refused. None
-/// when either object is unknown.
+/// shows it. Every other case is historical and needs two independent
+/// records to agree with `donor` exactly (object and generation): the
+/// trigger's recorded host (`producer.attached_to`, the trigger's link at
+/// its creation) and the Bestow cast's resolved target
+/// (`springheart_bestow_target_v1`). With the host departed or no longer a
+/// creature, or the producer gone, that suffices. With producer and host
+/// both still the same live incarnations and the host a creature, the
+/// producer must also be detached, both links cleared: a Bestow Aura whose
+/// host gains protection from it, or otherwise stops being a legal host,
+/// detaches with no history row and no change of generation
+/// (`eternal_cube_c8b_v1::unattach_illegal_bestow`, CR 702.103e); a
+/// producer attached elsewhere is refused (rulings of 2026-12-11 on PR
+/// #1173). None when either object is unknown.
 fn springheart_attached_v1(
     state: &GameState,
     producer: &AbilitySourceContractV4,
@@ -3096,34 +3097,36 @@ fn springheart_attached_v1(
     if producer_same && producer_live.v4.attached_to == Some(*donor) {
         return Some(true);
     }
+    if producer.attached_to != Some(*donor) {
+        return Some(false);
+    }
     if producer_same
         && donor_same
         && crate::engine::object_has_type(state, donor.object, crate::card_def::CardType::Creature)
+        && (producer_live.v4.attached_to.is_some()
+            || donor_live.attachments.contains(&producer.source))
     {
-        let detached = producer_live.v4.attached_to.is_none()
-            && !donor_live.attachments.contains(&producer.source);
-        return Some(
-            detached
-                && producer.attached_to == Some(*donor)
-                && springheart_bestow_target_v1(state, producer, donor, create_at),
-        );
+        return Some(false);
     }
     Some(springheart_bestow_target_v1(
         state, producer, donor, create_at,
     ))
 }
 
-/// Whether the producer's recorded Bestow cast targeted exactly `donor`
-/// before `create_at`: the publication of the stack incarnation the
-/// producer resolved from (`stack_zone_change_count + 1`), and the last
-/// target recorded for that cast's identity while the producer was not yet
-/// on the battlefield as that incarnation. `engine::finalize_cast` logs the
-/// original targets before the publication (`log_final_targeting_events`,
-/// then `cast_identity_v1::publish`, then `SpellCast`), after any earlier
-/// cast's markers; a legal retarget logs the same identity again while the
-/// spell is on the stack (`retarget_spell_targets_v1`). A row logged once
-/// the producer is on the battlefield, or under another identity, never
-/// stands in for it.
+/// Whether the producer's recorded Bestow cast resolved targeting exactly
+/// `donor` before `create_at`, read in the order the engine writes it
+/// (lead's ruling on 0d61d37a4, PR #1173). The cast is the publication of
+/// the stack incarnation the producer resolved from
+/// (`stack_zone_change_count + 1`). `engine::finalize_cast` logs its
+/// original targets (`log_final_targeting_events`) before that publication
+/// and after any earlier cast's markers; a legal retarget
+/// (`retarget_spell_targets_v1`) logs the same identity again while the
+/// spell is on the stack. The spell's actual entry is the producer's first
+/// zone change after the publication, which must be from the stack to the
+/// battlefield, before the creation (Bestow's entry is a committed
+/// `ZoneChange`; the cast onto the stack is not). The original target must
+/// exist; the latest target of that identity up to the entry controls. A
+/// row after the entry, or of another identity, never stands in.
 fn springheart_bestow_target_v1(
     state: &GameState,
     producer: &AbilitySourceContractV4,
@@ -3131,6 +3134,15 @@ fn springheart_bestow_target_v1(
     create_at: usize,
 ) -> bool {
     let history = &state.engine.event_history;
+    let target_of = |at: usize, cast: crate::ids::StackItemId| match history.get(at) {
+        Some(event::CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            targeting_stack_item,
+            ..
+        }) if *targeting_stack_item == cast => Some((*target, *target_zone_change_count)),
+        _ => None,
+    };
     history[..create_at]
         .iter()
         .enumerate()
@@ -3144,6 +3156,7 @@ fn springheart_bestow_target_v1(
             {
                 return false;
             }
+            let cast = receipt.stack_item_id;
             let start = history[..cast_at]
                 .iter()
                 .rposition(|row| {
@@ -3154,26 +3167,33 @@ fn springheart_bestow_target_v1(
                     )
                 })
                 .map_or(0, |at| at + 1);
-            let last_target = (start..create_at)
+            let Some(original) = (start..cast_at).rev().find_map(|at| target_of(at, cast)) else {
+                return false;
+            };
+            let Some(entry) = (cast_at + 1..create_at).find(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(event::CommittedEvent::ZoneChange { object, .. })
+                        if *object == producer.source
+                )
+            }) else {
+                return false;
+            };
+            if !matches!(
+                history.get(entry),
+                Some(event::CommittedEvent::ZoneChange {
+                    from: crate::state::Zone::Stack,
+                    to: crate::state::Zone::Battlefield,
+                    ..
+                })
+            ) {
+                return false;
+            }
+            let resolved = (cast_at + 1..entry)
                 .rev()
-                .find_map(|at| match history.get(at) {
-                    Some(event::CommittedEvent::Targeted {
-                        target,
-                        target_zone_change_count,
-                        targeting_stack_item,
-                        ..
-                    }) if *targeting_stack_item == receipt.stack_item_id
-                        && zone_and_zcc_at(state, producer.source, at)
-                            != Some((
-                                crate::state::Zone::Battlefield,
-                                producer.zone_change_count,
-                            )) =>
-                    {
-                        Some((*target, *target_zone_change_count))
-                    }
-                    _ => None,
-                });
-            last_target == Some((donor.object, donor.zone_change_count))
+                .find_map(|at| target_of(at, cast))
+                .unwrap_or(original);
+            resolved == (donor.object, donor.zone_change_count)
         })
 }
 
