@@ -10767,14 +10767,29 @@ fn remove_from_zone(state: &mut GameState, owner: PlayerId, id: ObjectId, zone: 
         Zone::Stack => {
             let before = state.stack.len();
             let live_generation = state.objects.get(id).zone_change_count;
+            #[cfg(feature = "eternal-fixtures")]
+            let mut legacy_cast = None;
             state.stack.retain(|item| {
-                item.kind != StackItemKind::Spell
-                    || item.source != id
-                    || item
+                let departing = item.kind == StackItemKind::Spell
+                    && item.source == id
+                    && item
                         .v4
                         .source_contract
-                        .is_none_or(|contract| contract.zone_change_count != live_generation)
+                        .is_some_and(|contract| contract.zone_change_count == live_generation);
+                #[cfg(feature = "eternal-fixtures")]
+                if departing {
+                    legacy_cast = crate::eternal_cards_v1::e3::observe_storm_original(
+                        &mut state.eternal_v1,
+                        item,
+                        true,
+                    );
+                }
+                !departing
             });
+            #[cfg(feature = "eternal-fixtures")]
+            if let Some(cast) = legacy_cast {
+                crate::engine::retire_unused_storm_cast_v1(state, cast);
+            }
             before != state.stack.len()
         }
     }

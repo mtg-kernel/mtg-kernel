@@ -6239,9 +6239,9 @@ pub(crate) fn has_storm(definition: &card_def::CardDef) -> bool {
             && crate::eternal_cards_v1::e3::has_storm(definition.name))
 }
 
-/// Authenticates Weather the Storm's historical producing cast contract.
-/// The source may still be the unique live spell or may have changed zones
-/// after its independent Storm trigger was put on the stack.
+/// Checks the historical Storm cast contract. The spell may have changed
+/// controller or left the stack. `storm_copy_count_from_binding` authenticates
+/// the live controller separately from the caster.
 fn storm_source_contract_is_structurally_valid(
     state: &GameState,
     contract: StackSourceContractV4,
@@ -6437,7 +6437,7 @@ fn storm_source_contract_is_structurally_valid(
         && source.zone_change_count >= contract.zone_change_count
         && (source.zone_change_count != contract.zone_change_count
             || (source.zone == Zone::Stack
-                && source.controller == contract.controller
+                && source.controller.index() < state.players.len()
                 && source.spell_copy_origin == contract.spell_copy_origin
                 && source.v4.spell_cast_origin == contract.spell_cast_origin))
 }
@@ -6803,8 +6803,8 @@ fn storm_live_copies_v1(
 /// printing, owner and controller from the cast; the row, its source
 /// contract and its object are the cast controller's; its target spec
 /// has its spec's shape (`storm_copy_targets_shaped_v1`); and, still
-/// `waiting` for new targets in a targeted batch, it keeps the targets its
-/// cast recorded (`e3.storm_casts`).
+/// `waiting` for new targets in a targeted batch, it keeps the original
+/// spell's targets at the time the batch was made.
 fn storm_copy_provenance_v1(
     state: &GameState,
     binding: StormCopyBindingV1,
@@ -7789,15 +7789,67 @@ fn unguarded_invalid_storm_cast_receipt_v1(state: &GameState) -> Option<(ObjectI
     None
 }
 
+/// A Storm record supplies targets only until the last trigger for the cast
+/// leaves. A later redirect must not keep a returned target in a hidden hand
+/// reachable through the public copy machinery.
+#[cfg(feature = "eternal-fixtures")]
+fn retire_storm_targets_v1(state: &mut GameState, item: &StackItem) {
+    // Resolution can pop a physical spell before committing its zone change.
+    // A pre-#1172 save may still have this spell's completed trigger record.
+    if item.kind == StackItemKind::Spell
+        && !item.is_copy
+        && !item.targets.is_empty()
+        && !crate::eternal_cards_v1::e3::storm_cast_records_v1(state).is_empty()
+        && item.v4.source_contract.is_some_and(|source| {
+            crate::eternal_cards_v1::e3::targeted_storm_printing(source.card_def)
+        })
+    {
+        retire_unused_storm_cast_v1(state, item.v4.stack_item_id);
+        return;
+    }
+    let Some(EffectOp::CreateStormCopies { binding }) = &item.inline_effect else {
+        return;
+    };
+    if !crate::eternal_cards_v1::e3::targeted_storm(binding) {
+        return;
+    }
+    retire_unused_storm_cast_v1(state, binding.producing_stack_item);
+}
+
+/// Old saves retained cast-time targets even after the last trigger left.
+/// When a redirect or departure upgrades such a row, keep it only if a
+/// trigger still needs it. A retarget prompt keeps its trigger on the stack.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn retire_unused_storm_cast_v1(state: &mut GameState, cast: StackItemId) {
+    let needs_targets = |effect: &EffectOp| {
+        matches!(effect, EffectOp::CreateStormCopies { binding }
+            if binding.producing_stack_item == cast)
+    };
+    if state
+        .stack
+        .iter()
+        .any(|row| row.inline_effect.as_ref().is_some_and(needs_targets))
+        || queued_triggers_v1(state).any(|trigger| needs_targets(&trigger.effect))
+    {
+        return;
+    }
+    if let Some(e3) = state
+        .eternal_v1
+        .as_mut()
+        .and_then(|eternal| eternal.e3.as_deref_mut())
+    {
+        e3.storm_casts.retain(|record| record.item != cast);
+    }
+}
+
 /// The recorded targets of each targeted Storm cast whose trigger still
 /// waits or resolves (rounds 8 and 11, audit finding 7): `e3.storm_casts` names each cast once;
 /// a waiting trigger of a targeted printing has its cast's record; the
 /// record's target spec is the printing's, and the producer's while the
 /// producer is on the stack; it holds as many targets as the spec takes, as
 /// a live producer does (round 9), each with a contract of its target's
-/// shape, players in range. A live producer's
-/// targets are not compared: Misdirection can change them after the cast,
-/// and the copies keep the cast's (#1172).
+/// shape, players in range. A redirect changes what the trigger copies.
+/// Check the original's live row or its last-known contracts at departure.
 fn invalid_storm_cast_targets_v1(state: &GameState) -> Option<(ObjectId, &'static str)> {
     let records = crate::eternal_cards_v1::e3::storm_cast_records_v1(state);
     let mut items = std::collections::BTreeSet::new();
@@ -7838,7 +7890,21 @@ fn invalid_storm_cast_targets_v1(state: &GameState) -> Option<(ObjectId, &'stati
             .iter()
             .find(|record| record.item == binding.producing_stack_item)
             .is_some_and(|record| {
+                use crate::eternal_cards_v1::e3::StormOriginalV1;
+                let original_matches = match (&record.original_v1, producer) {
+                    (Some(StormOriginalV1::Live), Some(row)) => {
+                        record.targets == row.targets && record.contracts == row.v4.target_contracts
+                    }
+                    (Some(StormOriginalV1::Departed { item, contracts }), None) => {
+                        *item == binding.producing_stack_item && contracts == &record.contracts
+                    }
+                    // Old saves recorded the cast-time targets only. A live
+                    // original can still supply its targets at resolution.
+                    (None, _) => true,
+                    _ => false,
+                };
                 record.target_spec == spec
+                    && original_matches
                     && storm_targets_shaped_v1(state, spec, &record.targets, &record.contracts)
                     && producer.is_none_or(|producer| {
                         storm_copy_targets_shaped_v1(state, producer, binding)
@@ -8015,10 +8081,17 @@ fn storm_copy_count_from_binding(
         .iter()
         .filter(|item| item.v4.stack_item_id == binding.producing_stack_item);
     if let Some(producer) = memberships.next() {
+        // Commandeer changes only the live contract's controller. The receipt
+        // above binds the trigger to the caster. The physical spell check
+        // below requires a matching caster record when control changed.
+        let live_contract = StackSourceContractV4 {
+            controller: producer.controller,
+            ..contract
+        };
         if memberships.next().is_some()
             || producer.kind != StackItemKind::Spell
-            || producer.source != binding.source_contract.source
-            || producer.v4.source_contract != Some(binding.source_contract)
+            || producer.source != contract.source
+            || producer.v4.source_contract != Some(live_contract)
         {
             return Err("Storm binding lost its unique producing spell".to_string());
         }
@@ -30726,6 +30799,13 @@ fn counter_stack_item_in_zone(
         state.stack.remove(position);
         #[cfg(feature = "eternal-fixtures")]
         {
+            // Counters remove the row before applying its zone change.
+            let _ = crate::eternal_cards_v1::e3::observe_storm_original(
+                &mut state.eternal_v1,
+                &item,
+                true,
+            );
+            retire_storm_targets_v1(state, &item);
             crate::eternal_legacy_e7a_v1::note_countered_stack_item(state, &item);
             crate::step_bound_v1::crossed_v1(state)?;
         }
@@ -30932,6 +31012,8 @@ fn counter_stack_item_in_zone(
 /// Applies the last part of a completed spell resolution. Physical cards
 /// move normally; virtual spell copies cease without entering a card zone.
 fn finish_resolved_stack_item(state: &mut GameState, item: &StackItem) -> Result<(), String> {
+    #[cfg(feature = "eternal-fixtures")]
+    retire_storm_targets_v1(state, item);
     crate::librarian_activation_v1::finish(state, item);
     crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
     if item.inline_effect.is_some() || item.kind != StackItemKind::Spell {
@@ -32540,6 +32622,8 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             if stop_crossed_resolution_v1(state, &item) {
                 return ResolutionProgress::Suspended;
             }
+            #[cfg(feature = "eternal-fixtures")]
+            retire_storm_targets_v1(state, &item);
             crate::banishing_light_v1::finish(state, &item);
             crate::source_power_activation_v1::finish(state, &item);
             crate::librarian_activation_v1::finish(state, &item);
@@ -39739,6 +39823,12 @@ pub(crate) fn retarget_spell_targets_v1(
         .ok_or("the retargeted spell left the stack")?;
     item.targets = targets.to_vec();
     item.v4.target_contracts = contracts;
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some(cast) =
+        crate::eternal_cards_v1::e3::observe_storm_original(&mut state.eternal_v1, item, false)
+    {
+        retire_unused_storm_cast_v1(state, cast);
+    }
     crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &denial_before)?;
     log_final_targeting_events(state, stack_item)?;
     crate::eternal_cards_v1::owned_draws_v1::portent::record_retarget(
@@ -54110,6 +54200,83 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_live_producer_control_change_keeps_the_trigger_and_copies_with_the_caster() {
+        let mut state = brain_freeze_after_two_petals_v1();
+        let (trigger, binding) = storm_trigger_row_v1(&state, 1);
+        let freeze = binding.source_contract.source;
+        assert_eq!(
+            gain_control_of_spell_v1(&mut state, freeze, PlayerId::P1),
+            Some(binding.producing_stack_item)
+        );
+        assert_eq!(storm_copy_count_from_binding(&state, binding).unwrap(), 2);
+        let mut restored = serde_round_trip(&state);
+        validate_storm_cast_receipts_v1(&restored).unwrap();
+        validate_restored_cast_receipts_v1(&mut restored).unwrap();
+
+        drive_storm_v1(&mut restored, "Commandeer", &|state| {
+            state.engine.pending_effect.is_some()
+        });
+        let [original, first, second, resolving] = restored.stack.as_slice() else {
+            panic!("expected Brain Freeze, two copies and the resolving Storm trigger");
+        };
+        assert_eq!(original.source, freeze);
+        assert_eq!(original.controller, PlayerId::P1);
+        assert_eq!(resolving, &trigger);
+        assert_eq!(resolving.controller, PlayerId::P0);
+        for copy in [first, second] {
+            assert!(copy.is_copy);
+            assert_eq!(copy.controller, PlayerId::P0);
+        }
+        let mut prompt = serde_round_trip(&restored);
+        validate_storm_cast_receipts_v1(&prompt).unwrap();
+        validate_restored_cast_receipts_v1(&mut prompt).unwrap();
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_live_producer_control_change_requires_the_receipted_caster() {
+        let mut state = brain_freeze_after_two_petals_v1();
+        let (_, binding) = storm_trigger_row_v1(&state, 1);
+        let freeze = binding.source_contract.source;
+        assert_eq!(
+            gain_control_of_spell_v1(&mut state, freeze, PlayerId::P1),
+            Some(binding.producing_stack_item)
+        );
+        let mut missing = state.clone();
+        crate::eternal_vintage_e7b_v1::e7b_state(&mut missing)
+            .casters
+            .clear();
+        let mut wrong = missing.clone();
+        crate::eternal_vintage_e7b_v1::note_spell_caster(
+            &mut wrong,
+            binding.producing_stack_item,
+            PlayerId::P1,
+        );
+        // Even a consistent rewrite of the whole trigger to the live
+        // controller disagrees with the original cast.
+        let live = state.stack[0].v4.source_contract.unwrap();
+        let trigger = &mut state.stack[1];
+        trigger.controller = live.controller;
+        trigger.v4.source_contract = Some(live);
+        trigger.inline_effect = Some(EffectOp::CreateStormCopies {
+            binding: StormCopyBindingV1 {
+                source_contract: live,
+                ..binding
+            },
+        });
+        for (case, altered) in [
+            ("missing caster", missing),
+            ("wrong caster", wrong),
+            ("rebound trigger", state),
+        ] {
+            let mut restored = serde_round_trip(&altered);
+            validate_storm_cast_receipts_v1(&restored).expect_err(case);
+            validate_restored_cast_receipts_v1(&mut restored).expect_err(case);
+        }
+    }
+
     /// Review of PR #1165 round 10 (Neon, 91e26f44c), finding 1 (round 11).
     /// A record-less retarget queue is the suffix of its cast's live copies:
     /// the flow takes copies from the front. At Brain Freeze's legacy
@@ -54224,8 +54391,8 @@ mod tests {
     /// per cast, the printing's target spec, the producer's target count,
     /// and a contract of each target's shape with players in range. Brain
     /// Freeze's two waiting triggers restore, and so does the second cast
-    /// retargeted on the stack (as Misdirection does; its copies keep the
-    /// cast's targets, #1172). Refused: either cast's record removed, a
+    /// retargeted on the stack (as Misdirection does; its copies inherit
+    /// the new targets). Refused: either cast's record removed, a
     /// record repeated, a player out of range, the spec changed, the target
     /// dropped, or its contract dropped. A player contract names a seat of
     /// the game.
@@ -54323,6 +54490,96 @@ mod tests {
                     ),
                     seated,
                     "{bounce}: {player:?}"
+                );
+            }
+        }
+    }
+
+    /// A legal player and a matching contract are insufficient if they
+    /// disagree with the original, including after Remand or Reprieve and
+    /// a second cast of the very same card.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_players_match_the_live_or_departed_incarnation() {
+        use crate::eternal_cards_v1::e3::{e3_mut, StormOriginalV1};
+        for fixture in brain_freeze_recasts_v1() {
+            let base = &fixture.three_rows;
+            for (trigger, expected, forged) in [
+                (0, PlayerId::P1, PlayerId::P0),
+                (2, PlayerId::P0, PlayerId::P1),
+            ] {
+                let (_, binding) = storm_trigger_row_v1(base, trigger);
+                let mut altered = base.clone();
+                let record = e3_mut(&mut altered)
+                    .storm_casts
+                    .iter_mut()
+                    .find(|record| record.item == binding.producing_stack_item)
+                    .unwrap();
+                assert_eq!(record.targets, [Target::Player(expected)]);
+                assert!(matches!(
+                    (trigger, &record.original_v1),
+                    (0, Some(StormOriginalV1::Departed { .. })) | (2, Some(StormOriginalV1::Live))
+                ));
+                record.targets[0] = Target::Player(forged);
+                record.contracts[0] = StackTargetContractV4::Player(forged);
+                let refusal = validate_storm_cast_receipts_v1(&serde_round_trip(&altered))
+                    .expect_err("a different seated player");
+                assert!(refusal.contains(STORM_CAST_TARGETS_INVALID), "{refusal}");
+            }
+            let mut wrong_cast = base.clone();
+            let Some(StormOriginalV1::Departed { item, .. }) =
+                &mut e3_mut(&mut wrong_cast).storm_casts[0].original_v1
+            else {
+                panic!("the earlier Brain Freeze has left");
+            };
+            *item = storm_trigger_row_v1(base, 2).1.producing_stack_item;
+            assert!(
+                validate_storm_cast_receipts_v1(&serde_round_trip(&wrong_cast))
+                    .unwrap_err()
+                    .contains(STORM_CAST_TARGETS_INVALID)
+            );
+        }
+    }
+
+    /// An old save knows only the cast-time targets. Before resolution
+    /// the live row is authoritative. An already offered batch keeps its
+    /// own starting targets, even when its original had been redirected.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_legacy_redirect_upgrades_before_creation_and_preserves_existing_offers() {
+        use crate::eternal_cards_v1::e3::e3_mut;
+        for made in [false, true] {
+            let mut state = if made {
+                brain_freeze_legacy_prompt_v1()
+            } else {
+                brain_freeze_after_two_petals_v1()
+            };
+            let record = &mut e3_mut(&mut state).storm_casts[0];
+            record.original_v1 = None;
+            let item = record.item;
+            let producer = state
+                .stack
+                .iter_mut()
+                .find(|row| row.v4.stack_item_id == item)
+                .unwrap();
+            producer.targets[0] = Target::Player(PlayerId::P0);
+            producer.v4.target_contracts[0] = StackTargetContractV4::Player(PlayerId::P0);
+            let mut restored = serde_round_trip(&state);
+            validate_storm_cast_receipts_v1(&restored).unwrap();
+            if !made {
+                drive_storm_v1(&mut restored, "legacy redirect", &|s| {
+                    s.engine.pending_effect.is_some()
+                });
+            }
+            validate_storm_cast_receipts_v1(&serde_round_trip(&restored)).unwrap();
+            let expected = if made { PlayerId::P1 } else { PlayerId::P0 };
+            let copies: Vec<_> = restored.stack.iter().filter(|row| row.is_copy).collect();
+            assert_eq!(copies.len(), 2);
+            for row in copies {
+                assert_eq!(row.targets, [Target::Player(expected)]);
+                assert_eq!(
+                    row.v4.target_contracts,
+                    [StackTargetContractV4::Player(expected)]
                 );
             }
         }

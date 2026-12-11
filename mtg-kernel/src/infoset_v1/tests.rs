@@ -1950,6 +1950,364 @@ fn storm_copy_finalizations_export_and_restore() {
     check(&state, "a finalized, ceased copy after the stack resolved");
 }
 
+/// #1172: Misdirection changes the original while Storm waits. The copy
+/// inherits that change even when Counterspell then removes the original.
+#[cfg(feature = "eternal-fixtures")]
+mod redirected_storm {
+    use super::{copy_game, hand_card, token_input, FastActorSessionV1, PayloadV1, EXPORT_MODES};
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::event::CommittedEvent;
+    use crate::event_history_v1::EventKindV1;
+    use crate::flat_policy_v6::tests::action_coverage::{relabeled_state_v1, renumbering_v1};
+    use crate::ids::{ObjectId, PlayerId, StackItemId};
+    use crate::mana::ManaColor;
+    use crate::state::{GameState, StackItemKind, Target, Zone};
+
+    const P0: PlayerId = PlayerId::P0;
+    const P1: PlayerId = PlayerId::P1;
+
+    fn pass_both(state: &mut GameState) {
+        for _ in 0..2 {
+            issue_and_step_for_test(state, Action::Pass).unwrap();
+        }
+    }
+
+    fn waiting(countered: bool) -> (GameState, [Vec<u16>; 2]) {
+        let id = |name: &str| card_id_by_name(name).unwrap();
+        let mut lists = [
+            vec![id("Lightning Bolt"), id("Brain Freeze"), id("Counterspell")],
+            vec![id("Misdirection")],
+        ];
+        for list in &mut lists {
+            list.extend([id("Island"); 6]);
+        }
+        let mut state = copy_game(&lists, &[P0, P1, P0, P0]);
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::U.pool_index()] = 4;
+        state.players[1].mana_pool[ManaColor::U.pool_index()] = 5;
+        let cast = |state: &mut GameState, player, name, target| {
+            let spell = hand_card(state, player, id(name));
+            issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
+            issue_and_step_for_test(state, Action::ChooseTarget(target)).unwrap();
+            spell
+        };
+        cast(&mut state, P0, "Lightning Bolt", Target::Player(P1));
+        let freeze = cast(&mut state, P0, "Brain Freeze", Target::Player(P1));
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        let [_, original, trigger] = state.stack.as_slice() else {
+            panic!("expected Bolt, Brain Freeze and its Storm trigger");
+        };
+        assert_eq!(original.targets, [Target::Player(P1)]);
+        assert_eq!(
+            (trigger.kind, trigger.source),
+            (StackItemKind::TriggeredAbility, freeze)
+        );
+        let trigger_id = trigger.v4.stack_item_id;
+        cast(&mut state, P1, "Misdirection", Target::Object(freeze));
+        pass_both(&mut state);
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseEffectTargets { player: P1, legal_targets, .. }
+                if legal_targets == [Target::Player(P0)]
+        ));
+        issue_and_step_for_test(&mut state, Action::ChooseEffectTarget(Target::Player(P0)))
+            .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { player: P0, .. }
+        ));
+        assert_eq!(state.stack[1].targets, [Target::Player(P0)]);
+        if countered {
+            cast(&mut state, P0, "Counterspell", Target::Object(freeze));
+            pass_both(&mut state);
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ));
+            assert_eq!(state.objects.get(freeze).zone, Zone::Graveyard);
+            assert_eq!(state.stack.len(), 2);
+        }
+        assert_eq!(state.stack.last().unwrap().v4.stack_item_id, trigger_id);
+        (state, lists)
+    }
+
+    /// A returned original is no longer a public object. In particular a
+    /// zero-copy batch leaves no public copy requiring the physical card.
+    #[test]
+    fn a_returned_original_does_not_pin_the_opponents_hand_after_storm() {
+        let id = |name: &str| card_id_by_name(name).unwrap();
+        let template = super::import_template();
+        for (response, pip) in [("Remand", ManaColor::U), ("Reprieve", ManaColor::W)] {
+            for before_trigger in [true, false] {
+                let lists = [
+                    vec![id("Brain Freeze"), id("Island"), id("Island")],
+                    vec![id(response), id("Island"), id("Island")],
+                ];
+                let mut state = copy_game(&lists, &[P0, P1]);
+                let freeze = hand_card(&state, P0, id("Brain Freeze"));
+                let bounce = hand_card(&state, P1, id(response));
+                state.players[0].mana_pool[ManaColor::U.pool_index()] = 2;
+                state.players[1].mana_pool[pip.pool_index()] = 2;
+                issue_and_step_for_test(&mut state, Action::CastSpell(freeze)).unwrap();
+                issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Player(P1)))
+                    .unwrap();
+                if !before_trigger {
+                    pass_both(&mut state);
+                }
+                issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+                assert_eq!(state.stack.len(), if before_trigger { 2 } else { 1 });
+                issue_and_step_for_test(&mut state, Action::CastSpell(bounce)).unwrap();
+                issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(freeze)))
+                    .unwrap();
+                super::pass_until_stack_empty(&mut state);
+                assert_eq!(state.objects.get(freeze).zone, Zone::Hand);
+                for (mode, export) in EXPORT_MODES {
+                    let at = format!("{response}, before trigger {before_trigger}, {mode}");
+                    let exported = export(&token_input(&state, P1, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    super::import_and_resume(&template, &state, &exported, P1, &at);
+                }
+            }
+        }
+    }
+
+    /// Changing targets after a zero-copy trigger has finished must not
+    /// turn a creature later returned to hand into a live public reference.
+    #[test]
+    fn a_finished_trigger_does_not_retain_a_redirected_target_in_hand() {
+        use crate::eternal_cards_v1::e3::{e3_mut, storm_cast_records_v1};
+        use crate::event::{propose_and_commit, ProposedEvent};
+        let id = |name: &str| card_id_by_name(name).unwrap();
+        let lists = [
+            vec![
+                id("Grapeshot"),
+                id("Llanowar Elves"),
+                id("Snap"),
+                id("Island"),
+            ],
+            vec![id("Misdirection"), id("Island"), id("Island")],
+        ];
+        let mut state = copy_game(&lists, &[P0, P1, P0, P0]);
+        let elves = hand_card(&state, P0, id("Llanowar Elves"));
+        propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(elves, Zone::Battlefield),
+        );
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 2;
+        state.players[0].mana_pool[ManaColor::U.pool_index()] = 3;
+        state.players[1].mana_pool[ManaColor::U.pool_index()] = 5;
+        let cast = |state: &mut GameState, player, name, target| {
+            let spell = hand_card(state, player, id(name));
+            issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
+            issue_and_step_for_test(state, Action::ChooseTarget(target)).unwrap();
+            spell
+        };
+        let shot = cast(&mut state, P0, "Grapeshot", Target::Player(P1));
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { player: P0, .. }
+        ));
+        let mut old_record = storm_cast_records_v1(&state)[0].clone();
+        old_record.original_v1 = None;
+        pass_both(&mut state);
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        assert!(storm_cast_records_v1(&state).is_empty());
+        // Older saves kept the cast-time player target even after Storm
+        // finished and even if the original was later redirected.
+        let reload_legacy = |mut game: GameState| -> GameState {
+            e3_mut(&mut game).storm_casts.push(old_record.clone());
+            let restored = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
+            crate::engine::validate_storm_cast_receipts_v1(&restored).unwrap();
+            restored
+        };
+        let template = super::import_template();
+        for reload in ["current", "before redirect", "after redirect"] {
+            let mut game = state.clone();
+            if reload == "before redirect" {
+                game = reload_legacy(game);
+            }
+            cast(&mut game, P1, "Misdirection", Target::Object(shot));
+            pass_both(&mut game);
+            let aim = Target::Object(elves);
+            issue_and_step_for_test(&mut game, Action::ChooseEffectTarget(aim)).unwrap();
+            assert!(matches!(
+                advance_until_decision(&mut game),
+                Decision::CastSpellOrPass { player: P0, .. }
+            ));
+            assert_eq!(game.stack[0].targets, [aim]);
+            assert!(storm_cast_records_v1(&game).is_empty());
+            if reload == "after redirect" {
+                game = reload_legacy(game);
+            }
+            cast(&mut game, P0, "Snap", aim);
+            super::pass_until_stack_empty(&mut game);
+            assert_eq!(game.objects.get(elves).zone, Zone::Hand);
+            assert_eq!(game.objects.get(shot).zone, Zone::Graveyard);
+            assert!(storm_cast_records_v1(&game).is_empty());
+            for (mode, export) in EXPORT_MODES {
+                let at = format!("{reload}, {mode}");
+                let exported = export(&token_input(&game, P1, &lists))
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                super::import_and_resume(&template, &game, &exported, P1, &at);
+            }
+        }
+    }
+
+    fn resolve_trigger(mut state: GameState) -> GameState {
+        pass_both(&mut state);
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseEffectTargets { player: P0, can_finish: true, legal_targets, .. }
+                if legal_targets.contains(&Target::Player(P1))
+        ));
+        state
+    }
+
+    /// Check the copy before answering, then resolve just that copy on
+    /// each branch so the original cannot account for the cards milled.
+    fn check_choices(
+        prompt: &GameState,
+        freeze: ObjectId,
+        trigger: StackItemId,
+        countered: bool,
+    ) -> StackItemId {
+        let mut copies = prompt.stack.iter().filter(|row| row.is_copy);
+        let copy = copies.next().expect("one spell preceded Brain Freeze");
+        assert!(copies.next().is_none());
+        let origin = prompt.objects.get(copy.source).spell_copy_origin.unwrap();
+        assert_eq!(origin.parent, freeze);
+        assert_eq!(copy.targets, [Target::Player(P0)]);
+        let copy_id = copy.v4.stack_item_id;
+        let mut batches = prompt
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::StormCopiesCreatedV1]);
+        assert!(matches!(
+            batches.next(),
+            Some((_, CommittedEvent::StormCopiesCreatedV1 { trigger: recorded, copies, .. }))
+                if *recorded == trigger && copies.as_slice() == [copy_id]
+        ));
+        assert!(batches.next().is_none());
+
+        for (action, target) in [
+            (Action::FinishEffectSelection, P0),
+            (Action::ChooseEffectTarget(Target::Player(P1)), P1),
+        ] {
+            let mut state = prompt.clone();
+            issue_and_step_for_test(&mut state, action).unwrap();
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ));
+            let top = state.stack.last().unwrap();
+            assert_eq!(top.v4.stack_item_id, copy_id);
+            assert_eq!(top.targets, [Target::Player(target)]);
+            assert!(crate::eternal_cards_v1::e3::storm_cast_records_v1(&state).is_empty());
+            pass_both(&mut state);
+            // The owner may have to order the three cards in the graveyard.
+            for _ in 0..3 {
+                let Decision::ChooseEffectTargets {
+                    player,
+                    legal_targets,
+                    ..
+                } = advance_until_decision(&mut state)
+                else {
+                    break;
+                };
+                assert_eq!(player, target);
+                issue_and_step_for_test(&mut state, Action::ChooseEffectTarget(legal_targets[0]))
+                    .unwrap();
+            }
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ));
+            assert!(!state.stack.iter().any(|row| row.is_copy));
+            if countered {
+                assert_eq!(state.objects.get(freeze).zone, Zone::Graveyard);
+                assert_eq!(state.stack.len(), 1, "only Bolt remains");
+            } else {
+                let original = state.stack.last().unwrap();
+                assert_eq!(original.source, freeze);
+                assert_eq!(original.targets, [Target::Player(P0)]);
+            }
+            for player in [P0, P1] {
+                let seat = player.index();
+                let milled = prompt.players[seat].library.len() - state.players[seat].library.len();
+                assert_eq!(milled, if player == target { 3 } else { 0 });
+            }
+        }
+        copy_id
+    }
+
+    #[test]
+    fn brain_freeze_inherits_misdirection_after_infoset_reload() {
+        for countered in [false, true] {
+            let (state, lists) = waiting(countered);
+            let live = FastActorSessionV1::from_v3_fixture_state(state.clone());
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [P0, P1] {
+                    let at = format!("{mode}, {viewer:?}, countered {countered}");
+                    let exported = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    let payload = PayloadV1::new(&exported, &live, viewer, 0).unwrap();
+                    let imported = PayloadV1::from_bytes(&payload.to_bytes())
+                        .unwrap()
+                        .import()
+                        .unwrap_or_else(|error| panic!("{at}: {error}"));
+                    let restored = imported.game_state();
+                    let trigger = restored.stack.last().unwrap();
+                    check_choices(
+                        &resolve_trigger(restored.clone()),
+                        trigger.source,
+                        trigger.v4.stack_item_id,
+                        countered,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn brain_freeze_inherits_misdirection_after_b21_renumbering() {
+        for countered in [false, true] {
+            let (state, _) = waiting(countered);
+            let trigger = state.stack.last().unwrap();
+            let prompt = resolve_trigger(state.clone());
+            let copy = check_choices(&prompt, trigger.source, trigger.v4.stack_item_id, countered);
+            // Renumber once before creation and separately at the choice,
+            // when the copy itself already has an identity to remap.
+            for (before_creation, world) in [(true, &state), (false, &prompt)] {
+                for (seed, reverse) in [(1, false), (2, false), (3, false), (1, true)] {
+                    let (objects, mut stack) = renumbering_v1(world, seed);
+                    if reverse {
+                        stack = stack
+                            .keys()
+                            .copied()
+                            .zip(stack.keys().rev().copied())
+                            .collect();
+                    }
+                    let map = |id: StackItemId| StackItemId(stack[&id.0]);
+                    let rebuilt = relabeled_state_v1(world, &objects, &stack);
+                    crate::engine::validate_storm_cast_receipts_v1(&rebuilt).unwrap();
+                    let offered = if before_creation {
+                        resolve_trigger(rebuilt)
+                    } else {
+                        rebuilt
+                    };
+                    let freeze = ObjectId(objects[trigger.source.0 as usize]);
+                    assert_eq!(
+                        check_choices(&offered, freeze, map(trigger.v4.stack_item_id), countered),
+                        if before_creation { copy } else { map(copy) },
+                        "seed {seed}, reverse {reverse}, before creation {before_creation}, countered {countered}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// #1065 round 10: P0 casts Lightning Bolt at P1 and copies it twice. V
 /// tracks no copy a producer makes, so while the copies wait the export
 /// refuses for both viewers in every mode (`live_copy_refusal`). After they
