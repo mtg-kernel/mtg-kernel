@@ -2395,8 +2395,11 @@ fn with_receipt_part_field_v1(
 /// bestowed on it and the next turn's paid copy of it; then an attack-ready
 /// Esika's Chariot, crewed by two Green Cat tokens, attacks, and its
 /// trigger copies the fallback Insect: a Green Insect token with no receipt
-/// and no landfall. Returns the game and the paid copy.
-fn springheart_insect_with_chariot_copy_v1(actor: PlayerId) -> (GameState, ObjectId) {
+/// and no landfall. Returns the game, the paid copy, the Chariot, the
+/// fallback Insect and the Cats.
+fn springheart_insect_with_chariot_copy_v1(
+    actor: PlayerId,
+) -> (GameState, ObjectId, ObjectId, ObjectId, [ObjectId; 2]) {
     let (mut state, nantuko, insect, insect_def) = springheart_insect_v1(actor);
     let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
     add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
@@ -2498,7 +2501,7 @@ fn springheart_insect_with_chariot_copy_v1(actor: PlayerId) -> (GameState, Objec
         "no Springheart receipt for it"
     );
     assert_eq!(lands(&state), lands_before, "no further landfall");
-    (state, paid)
+    (state, paid, chariot, insect, cats)
 }
 
 /// Test B's genuine game with Ocelot Pride and nine Sol Rings put onto
@@ -2523,12 +2526,20 @@ fn springheart_insect_with_pride_copy_v1(actor: PlayerId) -> (GameState, ObjectI
         Decision::CastSpellOrPass { .. }
     ));
     act_v1(&mut state, Action::CastSpell(nantuko));
-    let cast = next_v1(&mut state);
+    // Ocelot Pride is a creature, so Bestow has a legal target and the
+    // engine asks for the mode: Nantuko is cast as a creature.
+    let mode = next_v1(&mut state);
     assert!(
-        !matches!(cast, Decision::ChooseSpellMode { .. }),
-        "no Bestow target, no mode choice: {cast:?}"
+        matches!(mode, Decision::ChooseSpellMode { .. }),
+        "a Bestow target, so a mode choice: {mode:?}"
     );
+    act_v1(&mut state, Action::ChooseSpellMode(0));
     settle_choosing_v1(&mut state, None);
+    assert!(
+        state.objects.get(nantuko).zone == Zone::Battlefield
+            && state.objects.get(nantuko).v4.attached_to.is_none(),
+        "Nantuko a creature, attached to nothing"
+    );
     springheart_landfall_v1(&mut state, actor, false);
     let insect_def =
         crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
@@ -2623,26 +2634,188 @@ fn springheart_insect_with_pride_copy_v1(actor: PlayerId) -> (GameState, ObjectI
 /// - Finding 6, the Misdirection game detached by protection: the original
 ///   Bestow target's generation set to 1.
 ///
-/// Every check runs and prints its verdict (thirteen); the test fails at the
-/// end on any wrong one.
+/// The Chariot and Pride games also carry the lead's negative controls for
+/// the receipt-free copy deduction, each refused on the finished game: the
+/// attack row naming another creature, the trigger's target a Cat, the
+/// attack after the copy, the paid receipt's identity 0, a second Insect
+/// creation for one attack, the target at an impossible generation and the
+/// target row under a published spell's identity; and for Pride, no life
+/// gained, no Insect entered that turn, no Cat creation and no city's
+/// blessing. Isolated controls: the first paid receipt's producer owner
+/// the opponent, and the original Bestow target's controller the opponent.
+///
+/// Every check runs and prints its verdict (twenty-six); the test fails at
+/// the end on any wrong one.
 #[test]
 fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
     let actor = PlayerId::P0;
     let mut wrong = Vec::new();
 
-    let (chariot, paid) = springheart_insect_with_chariot_copy_v1(actor);
+    let (chariot_game, paid, chariot, insect, cats) =
+        springheart_insect_with_chariot_copy_v1(actor);
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let row_of = |game: &GameState, from: usize, test: &dyn Fn(&CommittedEvent) -> bool| {
+        (from..game.engine.event_history.len())
+            .find(|&at| game.engine.event_history.get(at).is_some_and(test))
+            .expect("the evidence row")
+    };
+    let attack_of = |game: &GameState| {
+        row_of(
+            game,
+            0,
+            &|event| matches!(event, CommittedEvent::DeclaredAttacker { source, .. } if *source == chariot),
+        )
+    };
+    let marker_of = |game: &GameState| {
+        row_of(
+            game,
+            attack_of(game),
+            &|event| matches!(event, CommittedEvent::Targeted { target, .. } if *target == insect),
+        )
+    };
+    let copy_of = |game: &GameState| {
+        row_of(
+            game,
+            marker_of(game),
+            &|event| matches!(event, CommittedEvent::CreateToken { token_def, .. } if *token_def == insect_def),
+        )
+    };
+    let unrelated_attacker: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, attack_of(game), |row| {
+            row["DeclaredAttacker"]["source"] = cats[0].0.into();
+        })
+    };
+    let cat_target: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, marker_of(game), |row| {
+            row["Targeted"]["target"] = cats[0].0.into();
+        })
+    };
+    let copy_first: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let after = row_of(game, copy_of(game), &|event| {
+            !matches!(event, CommittedEvent::CreateToken { .. })
+        });
+        with_rows_exchanged_v1(game, attack_of(game), after)
+    };
+    let paid_identity_zero: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_token_record_field_v1(game, paid, "stack_item", serde_json::json!(0))
+    };
+    let attack_reused: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let gap = row_of(game, copy_of(game), &|event| {
+            !matches!(event, CommittedEvent::CreateToken { .. })
+        });
+        with_history_row_v1(game, gap + 1, |row| {
+            *row = serde_json::json!({"CreateToken": {
+                "object": paid.0, "token_def": insect_def, "controller": 0
+            }});
+        })
+    };
+    let marker_generation: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, marker_of(game), |row| {
+            row["Targeted"]["target_zone_change_count"] = serde_json::json!(1);
+        })
+    };
+    let spell_marker: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let spell = game
+            .engine
+            .event_history
+            .iter()
+            .find_map(|event| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } => Some(receipt.stack_item_id),
+                _ => None,
+            })
+            .expect("a published cast");
+        with_history_row_v1(game, marker_of(game), |row| {
+            row["Targeted"]["targeting_stack_item"] = spell.0.into();
+        })
+    };
     finished_verdicts_v1(
         &mut wrong,
         "Esika's Chariot copied the fallback Insect",
-        &reanimated_v1(&chariot, actor, paid),
-        &[],
+        &reanimated_v1(&chariot_game, actor, paid),
+        &[
+            (
+                "the Chariot's attack row naming a Cat instead",
+                unrelated_attacker,
+            ),
+            ("the Chariot trigger's target a Green Cat", cat_target),
+            (
+                "the Chariot's attack row moved after its Insect copy",
+                copy_first,
+            ),
+            ("the paid receipt's identity 0", paid_identity_zero),
+            (
+                "a second Insect creation after the copy, for the one attack",
+                attack_reused,
+            ),
+            (
+                "the Chariot trigger's target at generation 1",
+                marker_generation,
+            ),
+            (
+                "the Chariot trigger's target row under a published spell's identity",
+                spell_marker,
+            ),
+        ],
     );
+
     let (pride, paid) = springheart_insect_with_pride_copy_v1(actor);
+    let gain_of = |game: &GameState| {
+        (0..game.engine.event_history.len())
+            .rev()
+            .find(|&at| {
+                matches!(
+                    game.engine.event_history.get(at),
+                    Some(CommittedEvent::LifeGain { amount, .. }) if *amount > 0
+                )
+            })
+            .expect("the life gain")
+    };
+    let no_gain: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, gain_of(game), |row| {
+            row["LifeGain"]["amount"] = serde_json::json!(0);
+        })
+    };
+    let not_this_turn: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let receipt = token_receipts_v1(game)[0].0;
+        assert!(
+            receipt + 1 < gain_of(game),
+            "a row between the paid receipt and the life gain"
+        );
+        with_history_row_v1(game, receipt + 1, |row| {
+            *row = serde_json::json!({"UpkeepBegan": {"player": 0}});
+        })
+    };
+    let no_cat: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let cat = crate::card_def::card_id_by_name("Cat Token").unwrap();
+        let treasure = crate::card_def::card_id_by_name("Treasure Token").unwrap();
+        let at = row_of(
+            game,
+            gain_of(game),
+            &|event| matches!(event, CommittedEvent::CreateToken { token_def, .. } if *token_def == cat),
+        );
+        with_history_row_v1(game, at, |row| {
+            row["CreateToken"]["token_def"] = treasure.into();
+        })
+    };
+    let no_blessing: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let mut altered = game.clone();
+        altered.eternal_v1.as_mut().unwrap().e5b.city_blessing[actor.index()] = false;
+        altered
+    };
     finished_verdicts_v1(
         &mut wrong,
         "Ocelot Pride copied the paid Insect at the end step",
         &reanimated_v1(&pride, actor, paid),
-        &[],
+        &[
+            ("the life gain's amount 0", no_gain),
+            (
+                "an upkeep row after the paid copy, so no Insect entered that turn",
+                not_this_turn,
+            ),
+            ("Ocelot Pride's Cat creation a Treasure instead", no_cat),
+            ("the city's blessing absent", no_blessing),
+        ],
     );
 
     let (mut recast, [host, _], _, nantuko, copy) = springheart_bestowed_with_giver_v1(actor);
@@ -2709,6 +2882,14 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
     let producer_in_hand: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
         with_receipt_part_field_v1(game, first_paid, ("producer", "zone"), "Hand".into())
     };
+    let producer_owner: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_receipt_part_field_v1(
+            game,
+            first_paid,
+            ("producer", "owner"),
+            serde_json::json!(1),
+        )
+    };
     finished_verdicts_v1(
         &mut wrong,
         "three landfalls, the second paid copy copied",
@@ -2721,6 +2902,10 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
             (
                 "the first paid receipt's producer zone the hand",
                 producer_in_hand,
+            ),
+            (
+                "the first paid receipt's producer owner the opponent",
+                producer_owner,
             ),
         ],
     );
@@ -2763,14 +2948,25 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
             row["Targeted"]["target_zone_change_count"] = serde_json::json!(1);
         })
     };
+    let original_controller: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, original, |row| {
+            row["Targeted"]["targeting_controller"] = serde_json::json!(1);
+        })
+    };
     finished_verdicts_v1(
         &mut wrong,
         "Misdirection's retarget, then protection from green",
         &reanimated_v1(&retargeted, actor, copy),
-        &[(
-            "the original Bestow target's generation set to 1",
-            original_generation,
-        )],
+        &[
+            (
+                "the original Bestow target's generation set to 1",
+                original_generation,
+            ),
+            (
+                "the original Bestow target's controller the opponent",
+                original_controller,
+            ),
+        ],
     );
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
