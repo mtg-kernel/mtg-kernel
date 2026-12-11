@@ -29,6 +29,8 @@ pub const LIMITED_PUBLIC_SHROUD_SCHEMA_V1: u32 = 5;
 /// Schema 5 with effect rows in the fast session's canonical form
 /// (`effect_rows: canonical_v1`, `rl::canonical_effect_rows_v1`).
 pub const LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1: u32 = 6;
+/// Schema 6 with the fast session's reset of pregame draws after London.
+pub const LIMITED_LONDON_HANDOFF_SCHEMA_V1: u32 = 7;
 /// A process input bound, not a Magic format rule.
 pub const MAX_CUSTOM_DECK_CARDS_V1: usize = 10_000;
 pub const MAX_LIMITED_LINE_BYTES_V1: usize = 8 * 1024 * 1024;
@@ -307,7 +309,7 @@ pub struct LimitedReplyV1 {
     pub mulligan_rules: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_rules: Option<String>,
-    /// `canonical_v1` in schema 6: a pending effect's rows name the source the
+    /// `canonical_v1` from schema 6: a pending effect's rows name the source the
     /// resolving stack record captured, and library-search rows follow the
     /// positionless visible card order. Absent in every older schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -454,6 +456,7 @@ pub struct LimitedJsonlServerV1 {
     london_mulligans: bool,
     public_shroud: bool,
     canonical_effect_rows: bool,
+    london_handoff: bool,
     active: Option<RlEpisodeSessionV1>,
     /// The immediate exchange only, matching the existing JSONL retry model.
     last_exchange: Option<(LimitedRequestV1, String)>,
@@ -509,7 +512,18 @@ impl LimitedJsonlServerV1 {
         }
     }
 
+    /// Schema 7 keeps canonical effect rows and starts play with a fresh draw count.
+    pub fn new_with_london_handoff_v1() -> Self {
+        Self {
+            london_handoff: true,
+            ..Self::new_with_canonical_effect_rows_v1()
+        }
+    }
+
     fn schema_version(&self) -> u32 {
+        if self.london_handoff {
+            return LIMITED_LONDON_HANDOFF_SCHEMA_V1;
+        }
         if self.canonical_effect_rows {
             return LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1;
         }
@@ -658,7 +672,7 @@ impl LimitedJsonlServerV1 {
                 let deck_ids = [0, 1]
                     .map(|seat| content_identity_with_companion(&ids[seat], companions[seat]));
                 let session = if self.london_mulligans {
-                    RlEpisodeSessionV1::reset_with_custom_decks_companions_london_shroud_stack_cap_and_effect_rows_v1(
+                    RlEpisodeSessionV1::reset_with_limited_rules_v1(
                         *episode_id,
                         *env_seed,
                         *max_physical_decisions,
@@ -674,6 +688,7 @@ impl LimitedJsonlServerV1 {
                         true,
                         self.public_shroud,
                         self.canonical_effect_rows,
+                        self.london_handoff,
                     )
                 } else if companions.iter().any(Option::is_some) {
                     return LimitedReplyV1::error(
@@ -688,7 +703,7 @@ impl LimitedJsonlServerV1 {
                         "cards outside the game need the London mulligan schema",
                     );
                 } else {
-                    RlEpisodeSessionV1::reset_with_custom_decks_companions_london_shroud_and_stack_cap_v1(
+                    RlEpisodeSessionV1::reset_with_custom_decks_companions_london_shroud_stack_cap_and_effect_rows_v1(
                         *episode_id,
                         *env_seed,
                         *max_physical_decisions,
@@ -701,6 +716,7 @@ impl LimitedJsonlServerV1 {
                         None,
                         self.priority_mode,
                         self.foundations_combat,
+                        false,
                         false,
                         false,
                     )
