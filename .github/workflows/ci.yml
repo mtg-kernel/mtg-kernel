@@ -767,6 +767,14 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Check Chain and Lutri copy creation and departure at the step limit
+        if: matrix.group == 'eternal'
+        run: |
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
+            chain_of_smog_copy_carries_its_creation_crossing \
+            a_resumed_chain_copy_departure_crossing_settles_as_the_bound_halt \
+            lutri_copy_carries_its_creation_crossing
+
       # This group builds the Eternal catalog library's test binary (the
       # samples above, the checks and the library filters). The integration
       # suites build the plain library instead, in eternal-integration-build,

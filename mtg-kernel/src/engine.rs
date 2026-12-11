@@ -39855,10 +39855,11 @@ pub(crate) fn legal_spell_targets_for_v1(
     )
 }
 
-/// Chain of Vapor: "they may copy this spell and may choose a new target
-/// for that copy." Puts a copy of the resolving spell `source` on the stack
-/// under `controller` with `target`. Every copy names the physical card at
-/// the root of the chain as its parent.
+/// Chain of Vapor and Chain of Smog put a copy of the resolving spell
+/// `source` on the stack under `controller` with `target`. A plain chain
+/// keeps its physical root. When the resolving spell itself copied a copy,
+/// the next link must name the resolving spell, even if the earlier copy
+/// has already left the stack.
 pub(crate) fn copy_resolving_spell_for_v1(
     state: &mut GameState,
     source: ObjectId,
@@ -39873,11 +39874,8 @@ pub(crate) fn copy_resolving_spell_for_v1(
     let card_def = live.card_def;
     let name = live.name.clone();
     let origin = match live.spell_copy_origin {
-        Some(origin) => SpellCopyOriginV4 {
-            parent_was_copy: false,
-            ..origin
-        },
-        None => {
+        Some(origin) if !origin.parent_was_copy => origin,
+        inherited => {
             if live.zone != Zone::Stack {
                 return Err("the copied spell is no longer on the stack".into());
             }
@@ -39887,22 +39885,27 @@ pub(crate) fn copy_resolving_spell_for_v1(
                 parent_owner: live.owner,
                 parent_controller: live.controller,
                 parent_stack_zone_change_count: live.zone_change_count,
-                parent_was_copy: false,
-                source_types_v1: crate::source_type_hexproof_v1::copy_projection(
-                    card_def,
-                    CastMethodV4::Normal,
+                parent_was_copy: inherited.is_some(),
+                source_types_v1: inherited.map_or_else(
+                    || {
+                        crate::source_type_hexproof_v1::copy_projection(
+                            card_def,
+                            CastMethodV4::Normal,
+                        )
+                    },
+                    |origin| origin.source_types_v1,
                 ),
             }
         }
     };
-    let owner = origin.parent_owner;
     // The copy and its creation record commit together; every exit carries
     // the staged work back (round 21, A1).
     let stack_item_id = crate::step_bound_v1::staged_transaction_v1(state, |staged| {
         let copy_source = staged.objects.push(crate::state::GameObject {
             card_def,
             name,
-            owner,
+            // CR 112.2. The parent keeps its own owner in the origin.
+            owner: controller,
             controller,
             zone: Zone::Stack,
             tapped: false,
