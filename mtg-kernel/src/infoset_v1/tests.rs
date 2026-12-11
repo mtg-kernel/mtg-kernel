@@ -532,10 +532,39 @@ fn copy_game_starting(
 #[test]
 fn cleanup_discard_rebinds_the_exported_hand_for_both_viewers() {
     use crate::card_def::card_id_by_name;
-    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::engine::{
+        advance_until_decision, issue_and_step_for_test, ordinary_cleanup_v1, Action, Decision,
+    };
     use crate::event::{install_color_damage_prevention, propose_and_commit, ProposedEvent};
     use crate::mana::ManaColor;
-    use crate::state::Zone;
+    use crate::state::{GameState, Zone};
+
+    fn play_discard(state: &mut GameState, actor: PlayerId, at: &str) {
+        let decision = advance_until_decision(state);
+        let Decision::Discard {
+            player,
+            count: 1,
+            choices,
+        } = decision
+        else {
+            panic!("{at}: expected cleanup discard, got {decision:?}")
+        };
+        assert_eq!(player, actor, "{at}");
+        assert_eq!(choices, state.players[actor.index()].hand, "{at}");
+        assert_eq!(choices.len(), 8, "{at}");
+        assert_eq!(state.engine.active_replacements.len(), 1, "{at}");
+        issue_and_step_for_test(state, Action::Discard(vec![choices[0]])).unwrap();
+        assert_eq!(state.players[actor.index()].hand.len(), 7, "{at}");
+        assert!(
+            matches!(
+                advance_until_decision(state),
+                Decision::CastSpellOrPass { .. }
+            ),
+            "{at}"
+        );
+        assert!(state.engine.active_replacements.is_empty(), "{at}");
+    }
+
     let island = card_id_by_name("Island").unwrap();
     let snap = card_id_by_name("Snap").unwrap();
     let strands = card_id_by_name("Prismatic Strands").unwrap();
@@ -582,6 +611,11 @@ fn cleanup_discard_rebinds_the_exported_hand_for_both_viewers() {
             }
             assert!(!state.engine.ordinary_cleanup_v1.is_empty());
             assert_eq!(state.engine.active_replacements.len(), 1);
+            // A real cast must resume through the native save in every catalog,
+            // including the FDN stack-departure snapshot.
+            let mut restored =
+                serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            play_discard(&mut restored, actor, "native restore");
             let mut stale = state.clone();
             stale.players[actor.index()].hand.swap(0, 1);
             for (mode, export) in EXPORT_MODES {
@@ -601,33 +635,45 @@ fn cleanup_discard_rebinds_the_exported_hand_for_both_viewers() {
                         );
                         continue;
                     }
-                    let mut projected = export(&token_input(&state, viewer, &lists))
-                        .unwrap_or_else(|error| panic!("{at}: {error:?}"))
-                        .state;
-                    let Decision::Discard {
-                        player,
-                        count: 1,
-                        choices,
-                    } = advance_until_decision(&mut projected)
-                    else {
-                        panic!("{at}: lost cleanup discard")
-                    };
-                    assert_eq!(player, actor, "{at}");
-                    assert_eq!(choices, projected.players[actor.index()].hand, "{at}");
-                    assert_eq!(choices.len(), 8, "{at}");
-                    issue_and_step_for_test(&mut projected, Action::Discard(vec![choices[0]]))
-                        .unwrap();
-                    assert_eq!(projected.players[actor.index()].hand.len(), 7, "{at}");
-                    assert!(
-                        matches!(
-                            export(&token_input(&stale, viewer, &lists)),
-                            Err(ExportErrorV1::Refused {
-                                code: RefusalCodeV1::R2,
-                                ..
-                            })
-                        ),
-                        "{at}: stale native hand was repaired"
+                    assert_export_refused(
+                        export(&token_input(&stale, viewer, &lists)),
+                        RefusalCodeV1::R2,
+                        "ordinary cleanup discard lost its exact current hand obligation",
+                        &at,
                     );
+                    let result = export(&token_input(&state, viewer, &lists));
+                    if cast_from_hand && crate::source_type_hexproof_v1::enabled() {
+                        // #1129. FDN binds a private color snapshot to the
+                        // stack departure. Projecting those separately would
+                        // publish a game that halts on its first advance.
+                        assert_export_refused(
+                            result,
+                            RefusalCodeV1::R2,
+                            super::export::R2_CLEANUP_COLOR_HISTORY_DETAIL_V1,
+                            &at,
+                        );
+                        continue;
+                    }
+                    let exported = result.unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    let mut projected = exported.state;
+                    let hand = &projected.players[actor.index()].hand;
+                    assert_eq!(hand.len(), 8, "{at}");
+                    if viewer != actor {
+                        for id in hand {
+                            assert!(
+                                matches!(
+                                    exported.handles[id.0 as usize],
+                                    HandleV1::U { owner, pinned: false, known_name: false, .. }
+                                        if owner == actor.0
+                                ),
+                                "{at}: disclosed an anonymous hand slot"
+                            );
+                        }
+                    }
+                    let pending = projected.engine.pending_discard.as_ref().unwrap();
+                    assert_eq!((pending.player, pending.count), (actor, 1), "{at}");
+                    ordinary_cleanup_v1::validate_discard(&projected, pending).unwrap();
+                    play_discard(&mut projected, actor, &at);
                 }
             }
         }
