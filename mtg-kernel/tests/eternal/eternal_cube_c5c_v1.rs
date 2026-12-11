@@ -927,6 +927,49 @@ fn necromancy_cast_at_instant_speed_is_sacrificed_at_cleanup_taking_the_creature
 }
 
 #[test]
+fn cleanup_rechecks_hand_after_drawing_in_response_to_necromancy() {
+    let mut state = plains();
+    state.step = Step::End;
+    let angler = put(&mut state, P0, "Gurmag Angler", Zone::Graveyard);
+    let necromancy = put(&mut state, P0, "Necromancy", Zone::Hand);
+    let recall = put(&mut state, P0, "Ancestral Recall", Zone::Hand);
+    put(&mut state, P0, "Island", Zone::Battlefield);
+    for _ in 0..5 {
+        put(&mut state, P0, "Plains", Zone::Hand);
+    }
+    pool(&mut state, P0, &[ManaColor::B], 2);
+    cast(&mut state, necromancy, &[]);
+    settle_choosing(&mut state, angler);
+    assert_eq!(state.players[0].hand.len(), 6);
+    act(&mut state, Action::Pass);
+    act(&mut state, Action::Pass);
+    assert!(matches!(
+        next(&mut state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    assert_eq!(state.step, Step::Cleanup);
+    assert_eq!(state.stack.last().unwrap().source, necromancy);
+    cast(&mut state, recall, &[Target::Player(P0)]);
+    settled(&mut state);
+    assert_eq!(zone(&state, angler), Zone::Graveyard);
+    assert_eq!(state.players[0].hand.len(), 8);
+    act(&mut state, Action::Pass);
+    act(&mut state, Action::Pass);
+    let Decision::Discard {
+        player: P0,
+        count: 1,
+        choices,
+    } = next(&mut state)
+    else {
+        panic!("expected another cleanup step for P0")
+    };
+    assert_eq!(state.step, Step::Cleanup);
+    act(&mut state, Action::Discard(vec![choices[0]]));
+    pass_until(&mut state, |s| s.active_player == P1);
+    assert_eq!(state.players[0].hand.len(), 7);
+}
+
+#[test]
 fn necromancy_leaving_the_battlefield_makes_that_creatures_controller_sacrifice_it() {
     let mut state = plains();
     let angler = put(&mut state, P1, "Gurmag Angler", Zone::Graveyard);
@@ -1669,9 +1712,30 @@ fn shifting_woodland_as_tourach_gets_its_cleanup_discard_counter_after_reverting
     assert_eq!(trigger.source, woodland);
     assert_eq!(trigger.v4.ability_source_contract, Some(tourach));
     assert!(trigger.targets.is_empty());
+    let mut flickered: GameState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
     settled(&mut state);
     assert_eq!(named(&state, P1, "Shifting Woodland"), [woodland]);
     assert_eq!(state.objects.get(woodland).counters.plus1_plus1, 1);
+
+    // The same trigger on a restored stack cannot follow the card through
+    // a new battlefield entry, even when it still has the same object ID.
+    act(&mut flickered, Action::Pass);
+    let flicker = put(&mut flickered, P1, "Ghostly Flicker", Zone::Hand);
+    let forest = named(&flickered, P1, "Forest")[0];
+    pool(&mut flickered, P1, &[ManaColor::U], 2);
+    cast(
+        &mut flickered,
+        flicker,
+        &[Target::Object(woodland), Target::Object(forest)],
+    );
+    settled(&mut flickered);
+    assert_eq!(zone(&flickered, woodland), Zone::Battlefield);
+    assert_eq!(
+        flickered.objects.get(woodland).zone_change_count,
+        tourach.zone_change_count + 2
+    );
+    assert_eq!(flickered.objects.get(woodland).counters.plus1_plus1, 0);
 }
 
 #[test]
