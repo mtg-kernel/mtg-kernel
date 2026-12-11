@@ -9508,6 +9508,103 @@ fn animate_dead_flickered() -> (GameState, ObjectId) {
     (state, animate)
 }
 
+fn cast_confluence_flicker(state: &mut GameState, target: ObjectId) {
+    let confluence = put(state, P0, "Eldrazi Confluence", Zone::Hand);
+    pool(state, P0, &[ManaColor::C, ManaColor::C], 2);
+    cast_mode(state, confluence, 8, &[Target::Object(target)]); // Flicker, Scion, Scion.
+}
+
+/// P1 has taken control of the Aura alone. Its original leave trigger goes
+/// above P0's triggers in APNAP order, even though the Aura returns to P0.
+fn animate_dead_flicker_leave_on_stack() -> (GameState, ObjectId, u32) {
+    use mtg_kernel::state::StackItemKind;
+    use mtg_kernel::trigger::{triggers_for, TriggerCondition};
+
+    let (mut state, animate, angler, entered) = animate_dead_receipt();
+    let generation = state.objects.get(angler).zone_change_count;
+    state.players[0].battlefield.retain(|&id| id != animate);
+    state.players[1].battlefield.push(animate);
+    state.objects.get_mut(animate).controller = P1;
+
+    cast_confluence_flicker(&mut state, animate);
+    act(&mut state, Action::Pass);
+    act(&mut state, Action::Pass);
+    if let Decision::OrderTriggers { pending, .. } = next(&mut state) {
+        act(
+            &mut state,
+            Action::OrderTriggers((0..pending.len()).collect()),
+        );
+    }
+    priority(&mut state);
+    let leave = state
+        .stack
+        .last()
+        .expect("original Animate Dead leave trigger");
+    let printed = triggers_for(id("Animate Dead"))
+        .iter()
+        .find(|def| def.condition == TriggerCondition::LeftBattlefield)
+        .unwrap();
+    assert_eq!(leave.kind, StackItemKind::TriggeredAbility);
+    assert_eq!(leave.inline_effect, Some((printed.effect)()));
+    assert_eq!((leave.source, leave.controller), (animate, P1));
+    let source = leave.v4.ability_source_contract.unwrap();
+    assert_eq!((source.source, source.controller), (animate, P1));
+    assert_eq!(
+        (source.zone, source.zone_change_count),
+        (Zone::Battlefield, entered)
+    );
+    assert_eq!(zone(&state, angler), Zone::Battlefield);
+    assert_eq!(state.objects.get(angler).controller, P0);
+    assert_eq!(state.objects.get(angler).zone_change_count, generation);
+    (state, angler, generation)
+}
+
+#[test]
+fn animate_dead_flicker_sacrifices_the_reanimated_creature_once() {
+    let (mut state, angler, generation) = animate_dead_flicker_leave_on_stack();
+    let mut restored = roundtrip_snapshot(&state);
+    for game in [&mut state, &mut restored] {
+        // Resolve just the original leave trigger before any later incarnation's abilities.
+        act(game, Action::Pass);
+        act(game, Action::Pass);
+        priority(game);
+        assert_eq!(zone(game, angler), Zone::Graveyard);
+        assert!(game.players[1].graveyard.contains(&angler));
+        settled(game);
+        assert_eq!(game.objects.get(angler).zone_change_count, generation + 1);
+        let sacrifices = game
+            .engine
+            .event_history
+            .iter()
+            .filter_map(|event| match event {
+                mtg_kernel::event::CommittedEvent::Sacrificed {
+                    object,
+                    controller_before,
+                    ..
+                } => Some((*object, *controller_before)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sacrifices, [(angler, P0)]);
+    }
+    assert_eq!(restored.state_hash(), state.state_hash());
+}
+
+#[test]
+fn animate_dead_flicker_spares_a_creature_flickered_in_response() {
+    let (mut state, angler, generation) = animate_dead_flicker_leave_on_stack();
+    cast_confluence_flicker(&mut state, angler);
+    settled(&mut state);
+    assert_eq!(zone(&state, angler), Zone::Battlefield);
+    assert_eq!(state.objects.get(angler).zone_change_count, generation + 2);
+    assert_eq!(state.objects.get(angler).controller, P1);
+    assert!(!state
+        .engine
+        .event_history
+        .iter()
+        .any(|event| matches!(event, mtg_kernel::event::CommittedEvent::Sacrificed { .. })));
+}
+
 /// `state` as a snapshot whose first copy-producer receipt claims `by`
 /// generations earlier than its evidenced entry.
 fn earlier_receipt(state: &GameState, by: u64) -> serde_json::Value {
