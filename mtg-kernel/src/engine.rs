@@ -39773,14 +39773,14 @@ pub(crate) fn copy_resolving_spell_for_v1(
             }
         }
     };
-    let owner = origin.parent_owner;
     // The copy and its creation record commit together; every exit carries
     // the staged work back (round 21, A1).
     let stack_item_id = crate::step_bound_v1::staged_transaction_v1(state, |staged| {
         let copy_source = staged.objects.push(crate::state::GameObject {
             card_def,
             name,
-            owner,
+            // CR 112.2. The parent keeps its own owner in the origin.
+            owner: controller,
             controller,
             zone: Zone::Stack,
             tapped: false,

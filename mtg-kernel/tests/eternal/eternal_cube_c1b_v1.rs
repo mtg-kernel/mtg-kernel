@@ -2110,9 +2110,12 @@ fn chain_of_smog_continues_from_lutris_copy_of_a_live_chain_copy() {
     let a = state.stack[0].clone();
     assert!(a.is_copy);
     assert_eq!(a.controller, P1);
+    assert_eq!(state.objects.get(a.source).owner, P1);
+    assert_eq!(a.v4.source_contract.unwrap().owner, P1);
     assert_eq!(a.targets, [Target::Player(P0)]);
     let origin = state.objects.get(a.source).spell_copy_origin.unwrap();
     assert_eq!(origin.parent, smog);
+    assert_eq!(origin.parent_owner, P0);
     assert!(!origin.parent_was_copy);
 
     // P0 passes. P1 flashes in Lutri and keeps A's target for B.
@@ -2137,14 +2140,15 @@ fn chain_of_smog_continues_from_lutris_copy_of_a_live_chain_copy() {
         let copy = &state.stack[1];
         assert!(copy.is_copy);
         assert_eq!(copy.controller, controller);
+        assert_eq!(state.objects.get(copy.source).owner, controller);
         assert_eq!(copy.targets, [Target::Player(target)]);
         let origin = state.objects.get(copy.source).spell_copy_origin.unwrap();
         assert_eq!(origin.parent, parent);
+        assert_eq!(origin.parent_owner, state.objects.get(parent).owner);
         assert!(origin.parent_was_copy);
-        assert_eq!(
-            copy.v4.source_contract.unwrap().spell_copy_origin,
-            Some(origin)
-        );
+        let contract = copy.v4.source_contract.unwrap();
+        assert_eq!(contract.owner, controller);
+        assert_eq!(contract.spell_copy_origin, Some(origin));
         copy.source
     };
     let b = copy_above_a(&state, a.source, P1, P0);

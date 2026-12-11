@@ -1756,6 +1756,8 @@ fn continue_chain_of_vapor(
     assert!(copy.is_copy);
     assert_eq!(name_of(state, copy.source), "Chain of Vapor");
     assert_eq!(copy.controller, player);
+    assert_eq!(state.objects.get(copy.source).owner, player);
+    assert_eq!(copy.v4.source_contract.unwrap().owner, player);
     assert_eq!(copy.targets, [Target::Object(target)]);
     copy.source
 }
@@ -1785,6 +1787,7 @@ fn lutri_chain_of_vapor(counter_a: bool) {
     assert!(hand_contains(&state, P1, strix));
     let origin_a = state.objects.get(a).spell_copy_origin.unwrap();
     assert_eq!(origin_a.parent, chain);
+    assert_eq!(origin_a.parent_owner, P0);
     assert!(!origin_a.parent_was_copy);
     act(&mut state, Action::Pass);
     cast(&mut state, lutri, &[]);
@@ -1810,6 +1813,7 @@ fn lutri_chain_of_vapor(counter_a: bool) {
     let b = upper.source;
     let origin_b = state.objects.get(b).spell_copy_origin.unwrap();
     assert_eq!(origin_b.parent, a);
+    assert_eq!(origin_b.parent_owner, P1);
     assert!(origin_b.parent_was_copy);
 
     if let Some(counter) = counter {
@@ -1830,7 +1834,7 @@ fn lutri_chain_of_vapor(counter_a: bool) {
     assert_eq!(origin_c.parent, b);
     assert!(origin_c.parent_was_copy);
     assert_eq!(origin_c.parent_controller, P1);
-    assert_eq!(origin_c.parent_owner, state.objects.get(b).owner);
+    assert_eq!(origin_c.parent_owner, P1);
     assert!(state.engine.event_history.iter().any(|event| matches!(
         event, CommittedEvent::SpellCopyCreatedV1 { copy, origin, .. }
             if *copy == c && *origin == origin_c
@@ -1848,6 +1852,7 @@ fn lutri_chain_of_vapor(counter_a: bool) {
     priority(&mut done);
     assert!(done.stack.is_empty());
     assert_eq!(done.objects.get(c).spell_copy_origin, Some(origin_c));
+    assert_eq!(done.objects.get(c).owner, P0);
     assert!(ceased(&done, c));
 }
 
