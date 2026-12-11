@@ -217,9 +217,6 @@ pub struct CountersV1 {
     pub charge: i32,
     #[serde(default, skip_serializing_if = "counter_i32_zero")]
     pub net: i32,
-    #[cfg(feature = "popular-202612-fixtures")]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub named: Vec<(crate::popular_counters_v1::CounterV1, i32)>,
 }
 fn counter_i16_zero(value: &i16) -> bool {
     *value == 0
@@ -1101,6 +1098,11 @@ pub struct PublicObservationProjectionV5 {
     #[cfg(feature = "popular-202612-fixtures")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exile_order: Option<crate::event::popular_exile_v1::PublicMenuV1>,
+    /// Public, generation-bound quest and keyword counters. The serialized
+    /// projection feeds the schema 5 hash without changing frozen CountersV1.
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_counters: Vec<crate::popular_counters_v1::PublicCountersV1>,
     /// Live Layer-3 color-word replacements on battlefield permanents and stack
     /// spells under the public shroud contract (Limited schema 5): seat 0's
     /// battlefield then seat 1's in public battlefield order, then the stack
@@ -1215,6 +1217,21 @@ fn public_phased_out_v1(
         });
     }
     Ok(Some(out))
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+fn refuse_unrepresented_named_counters(
+    state: &GameState,
+    text_mode: ObservationTextModeV2,
+) -> Result<()> {
+    if text_mode != ObservationTextModeV2::PublicShroudV5Artifact
+        && !crate::popular_counters_v1::public_counts(state).is_empty()
+    {
+        return Err(RlContractError(
+            "named counters require the December public session".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Every observation but those with the schema 5 public projection
@@ -2594,6 +2611,8 @@ pub fn observe_v1(
     step_index: u64,
 ) -> Result<ObservationV1> {
     refuse_unrepresented_phasing(state, ObservationTextModeV2::FullArtifact)?;
+    #[cfg(feature = "popular-202612-fixtures")]
+    refuse_unrepresented_named_counters(state, ObservationTextModeV2::FullArtifact)?;
     if crate::eternal_opening_v1::requires_successor(state) {
         return Err(RlContractError(
             "Eternal opening actions require their consumer successor".into(),
@@ -2870,6 +2889,8 @@ pub fn observe_premodern_ordered_registered_v1(
             copy_entry: pending_copy_entry_v1(state, viewer),
             #[cfg(feature = "popular-202612-fixtures")]
             exile_order: None,
+            #[cfg(feature = "popular-202612-fixtures")]
+            named_counters: Vec::new(),
             meddling_mage_names: text_mode
                 .accepts_public_shroud()
                 .then(|| public_meddling_mage_names_v1(state))
@@ -3209,6 +3230,8 @@ fn build_observation_common_v2_fishing_v39_conqueror_v49_fake_v50(
         ));
     }
     refuse_unrepresented_phasing(state, text_mode)?;
+    #[cfg(feature = "popular-202612-fixtures")]
+    refuse_unrepresented_named_counters(state, text_mode)?;
     // Only the schema 5 policy observation and the registered Premodern
     // ordered profile represent Meddling Mage's names (`meddling_mage_names`,
     // wave S1k). They never read a pending entry's saved world or answers, and
@@ -3917,6 +3940,8 @@ fn build_policy_observation_v5(request: PolicyObservationBuildV5<'_>) -> Result<
             copy_entry: pending_copy_entry_v1(state, acting_player),
             #[cfg(feature = "popular-202612-fixtures")]
             exile_order: crate::event::popular_exile_v1::public_menu(state, acting_player),
+            #[cfg(feature = "popular-202612-fixtures")]
+            named_counters: crate::popular_counters_v1::public_counts(state),
             meddling_mage_names: text_mode
                 .accepts_public_shroud()
                 .then(|| public_meddling_mage_names_v1(state))
@@ -6796,6 +6821,8 @@ fn build_policy_observation_storage_common_fishing_v39_conqueror_v49_fake_v50(
             copy_entry: None,
             #[cfg(feature = "popular-202612-fixtures")]
             exile_order: None,
+            #[cfg(feature = "popular-202612-fixtures")]
+            named_counters: Vec::new(),
             text_color_changes: None,
             turn_schedule,
             ward_payments: None,
@@ -11984,8 +12011,6 @@ fn public_card(state: &GameState, id: ObjectId) -> Result<CardPublicV1> {
             oil: object.counters.oil,
             charge: object.counters.charge,
             net: object.counters.net,
-            #[cfg(feature = "popular-202612-fixtures")]
-            named: crate::popular_counters_v1::visible_counts(state, id),
         },
         attachments: object.attachments.iter().map(|id| id.0).collect(),
         plotted_turn: object.plotted_turn,
@@ -12447,8 +12472,6 @@ fn public_card_v2_non_soul_fields(
             oil: object.counters.oil,
             charge: object.counters.charge,
             net: object.counters.net,
-            #[cfg(feature = "popular-202612-fixtures")]
-            named: crate::popular_counters_v1::visible_counts(state, id),
         },
         attachments: object.attachments.iter().map(|id| id.0).collect(),
         plotted_turn: object.plotted_turn,

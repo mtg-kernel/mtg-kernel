@@ -378,6 +378,8 @@ fn build(
             copy_entry: None,
             #[cfg(feature = "popular-202612-fixtures")]
             exile_order: None,
+            #[cfg(feature = "popular-202612-fixtures")]
+            named_counters: Vec::new(),
             text_color_changes: None,
             turn_schedule: None,
             ward_payments: None,

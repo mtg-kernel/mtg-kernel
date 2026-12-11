@@ -179,16 +179,40 @@ pub(crate) fn transfer_counters(
     Ok(())
 }
 
-pub(crate) fn visible_counts(state: &GameState, object: ObjectId) -> Vec<(CounterV1, i32)> {
-    if state.objects.get(object).zone != Zone::Battlefield {
+/// One visible permanent in schema 5. The link identifies its public row
+/// without revealing a face-down printing or retaining an old incarnation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicCountersV1 {
+    pub host: ObjectLinkV4,
+    pub counts: Vec<(CounterV1, i32)>,
+}
+
+/// Follow public battlefield order and then the public phasing record.
+/// Never expose the internal row order, timestamps or last known information.
+pub(crate) fn public_counts(state: &GameState) -> Vec<PublicCountersV1> {
+    if state
+        .eternal_v1
+        .as_ref()
+        .is_none_or(|s| s.popular_counters.is_empty())
+    {
         return Vec::new();
     }
-    let mut counts = Vec::new();
-    for kind in CounterV1::ALL {
-        let count = counter_count(state, object, kind);
-        if count > 0 {
-            counts.push((kind, count));
-        }
-    }
-    counts
+    let battlefield =
+        crate::eternal_legacy_e9a_v1::battlefield(state).map(|object| live_link(state, object));
+    let phased = crate::eternal_e5a_v1::phasing::records(state)
+        .into_iter()
+        .map(|record| record.object);
+    battlefield
+        .chain(phased)
+        .filter_map(|host| {
+            let counts: Vec<_> = CounterV1::ALL
+                .into_iter()
+                .filter_map(|kind| {
+                    let n = counter_count_at(state, host, kind);
+                    (n > 0).then_some((kind, n))
+                })
+                .collect();
+            (!counts.is_empty()).then_some(PublicCountersV1 { host, counts })
+        })
+        .collect()
 }

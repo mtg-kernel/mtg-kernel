@@ -21,11 +21,6 @@ impl Hash for CountersV1 {
             "CountersV1/net/v1".hash(state);
             self.net.hash(state);
         }
-        #[cfg(feature = "popular-202612-fixtures")]
-        if !self.named.is_empty() {
-            "CountersV1/named/popular/v1".hash(state);
-            self.named.hash(state);
-        }
     }
 }
 

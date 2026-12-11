@@ -488,6 +488,52 @@ fn anthropological_mission_only_counts_own_noncreatures_and_keeps_the_third_draw
 }
 
 #[test]
+fn anthropological_mission_public_quest_changes_the_hash_and_empty_rows_are_omitted() {
+    use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
+    use mtg_kernel::popular_counters_v1::CounterV1;
+    use mtg_kernel::rl;
+
+    let mut s = plains();
+    let mission = put(&mut s, P0, MISSION, Zone::Battlefield);
+    let bolt = put(&mut s, P0, "Lightning Bolt", Zone::Hand);
+    pool(&mut s, P0, &[ManaColor::R], 0);
+    cast(&mut s, bolt, &[Target::Player(P1)]);
+    settled(&mut s);
+    assert_eq!(quests(&s, mission), 1);
+    let observe = |mut game: GameState| {
+        rl::enable_public_shroud_v1(&mut game);
+        let mut surface = PolicySurfaceV5::new_with_engine_priority_v1();
+        let decision = surface.next_decision(&mut game).unwrap();
+        let actor = decision.actor(&game).unwrap();
+        rl::observe_policy_v5(&game, &surface, actor, 0, 0, 0, 1).unwrap()
+    };
+    let with_quest = observe(s.clone());
+    let counters = &with_quest.projection.named_counters;
+    assert_eq!(counters.len(), 1);
+    assert_eq!(counters[0].host.object, mission);
+    assert_eq!(
+        counters[0].host.zone_change_count,
+        s.objects.get(mission).zone_change_count
+    );
+    assert_eq!(counters[0].counts, [(CounterV1::Quest, 1)]);
+
+    // Keep the decision and all ordinary public facts identical.
+    s.eternal_v1.as_mut().unwrap().popular_counters = Default::default();
+    let empty = observe(s);
+    assert_ne!(
+        with_quest.visible_projection_hash,
+        empty.visible_projection_hash
+    );
+    let mut projection = serde_json::to_value(&with_quest.projection).unwrap();
+    assert!(projection
+        .as_object_mut()
+        .unwrap()
+        .remove("named_counters")
+        .is_some());
+    assert_eq!(projection, serde_json::to_value(&empty.projection).unwrap());
+}
+
+#[test]
 fn anthropological_mission_uses_last_known_quest_count_after_removal() {
     for count in [2, 3] {
         let mut s = plains();
