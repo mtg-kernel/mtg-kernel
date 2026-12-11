@@ -533,17 +533,29 @@ fn copy_game_starting(
 fn cleanup_discard_rebinds_the_exported_hand_for_both_viewers() {
     use crate::card_def::card_id_by_name;
     use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::mana::ManaColor;
     let island = card_id_by_name("Island").unwrap();
     let snap = card_id_by_name("Snap").unwrap();
+    let strands = card_id_by_name("Prismatic Strands").unwrap();
     let lists = [(); 2].map(|()| {
         vec![
-            island, snap, island, snap, island, snap, island, snap, island,
+            strands, island, snap, island, snap, island, snap, island, snap, island,
         ]
     });
     for actor in [PlayerId::P0, PlayerId::P1] {
-        let mut state = copy_game_starting(&lists, &[actor; 8], actor);
+        let mut state = copy_game_starting(&lists, &[actor; 9], actor);
+        // Resolve an actual until-end-of-turn replacement. The eight
+        // remaining cards must be projected before the shield expires.
+        let source = hand_card(&state, actor, strands);
+        state.players[actor.index()].mana_pool[ManaColor::W.pool_index()] = 3;
+        issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         for _ in 0..32 {
             let answer = match advance_until_decision(&mut state) {
+                Decision::ChooseEffectOption {
+                    source: id,
+                    option_count: 5,
+                    ..
+                } if id == source => Action::ChooseEffectOption(3),
                 Decision::Discard {
                     player, count: 1, ..
                 } if player == actor => break,
@@ -555,6 +567,7 @@ fn cleanup_discard_rebinds_the_exported_hand_for_both_viewers() {
             issue_and_step_for_test(&mut state, answer).unwrap();
         }
         assert!(!state.engine.ordinary_cleanup_v1.is_empty());
+        assert_eq!(state.engine.active_replacements.len(), 1);
         let mut stale = state.clone();
         stale.players[actor.index()].hand.swap(0, 1);
         for (mode, export) in EXPORT_MODES {

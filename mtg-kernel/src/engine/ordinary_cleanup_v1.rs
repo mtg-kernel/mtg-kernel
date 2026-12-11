@@ -223,7 +223,37 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
     {
         return true;
     }
-    state.players[state.active_player.index()].hand.len() > 7 || needs_fdn_cleanup(state)
+    if needs_fdn_cleanup(state) {
+        return true;
+    }
+    if state.players[state.active_player.index()].hand.len() <= 7 {
+        return false;
+    }
+    // Standard and its successors also keep temporary effects and
+    // discard observers in catalog-specific records (Crew, Woodland).
+    // In the base catalog, preserve the original pending discard and
+    // history when there is no 514.2 work to defer. Never inspect the
+    // identities of hidden cards to decide whether to stage a discard.
+    cfg!(feature = "standard-magezero-fixtures")
+        || !state.engine.until_end_of_turn.is_empty()
+        || !state.engine.active_replacements.is_empty()
+        || state
+            .engine
+            .exile_play_permissions
+            .iter()
+            .any(|permission| !permission.survives_cleanup(state.active_player))
+        || state
+            .players
+            .iter()
+            .any(|player| player.poison_prevention_v1.0)
+        || state.objects.iter().any(|(_, object)| {
+            object.damage != 0
+                || object.v4.deathtouch_damage
+                || object.v4.temporary_base_pt_v1.is_some()
+                || object.v4.skrelv_grants_v1.is_some()
+                || object.v4.melira_protection_v1.is_some()
+                || object.v4.animation_timestamp.is_some()
+        })
 }
 
 /// At the newly staged hand-size decision the legacy policy surface
@@ -452,6 +482,41 @@ pub(crate) fn begin(state: &mut GameState) -> Result<(), String> {
     {
         return Err("ordinary cleanup lost its actual completed End step".into());
     }
+    if !open_cleanup(state)? {
+        return Ok(());
+    }
+    state.step = Step::Cleanup;
+    empty_mana(state);
+    start_discard(state)
+}
+
+/// A discard with nothing to expire can still produce a Madness offer.
+/// Start tracking 514.3a only once a trigger actually exists. Whether a
+/// hidden card has madness cannot change the preceding public decision.
+pub(super) fn after_unstaged_discard(state: &mut GameState) -> Result<(), String> {
+    if state.step != Step::Cleanup
+        || state.engine.pending_triggers.is_empty()
+        || state.engine.halted.is_some()
+        || crate::step_bound_v1::work_exceeded_v1(state)
+        || !state.engine.time_stop_v1.is_empty()
+    {
+        return Ok(());
+    }
+    if !state.engine.ordinary_cleanup_v1.is_empty() {
+        return Err("ordinary cleanup discard already had an owner".into());
+    }
+    if open_cleanup(state)? {
+        // The short path has already done its (empty) expiration and
+        // collected discard triggers. Do not run either operation twice.
+        set_phase(state, PhaseV1::Expiration)?;
+        if !crate::step_bound_v1::work_exceeded_v1(state) {
+            set_phase(state, PhaseV1::Priority)?;
+        }
+    }
+    Ok(())
+}
+
+fn open_cleanup(state: &mut GameState) -> Result<bool, String> {
     let end_step = match last_end_step(state) {
         Some(index) => index,
         None if !cfg!(any(
@@ -479,7 +544,7 @@ pub(crate) fn begin(state: &mut GameState) -> Result<(), String> {
                 // The stage receipt is the crossing: no cleanup owner, hand
                 // capture or discard follows it; the advance loop's next
                 // pass settles it.
-                return Ok(());
+                return Ok(false);
             }
             index
         }
@@ -493,9 +558,7 @@ pub(crate) fn begin(state: &mut GameState) -> Result<(), String> {
         stage_index: 0,
         hand: Vec::new(),
     }));
-    state.step = Step::Cleanup;
-    empty_mana(state);
-    start_discard(state)
+    Ok(true)
 }
 fn start_discard(state: &mut GameState) -> Result<(), String> {
     // The completed End/cleanup priority window belongs to the previous

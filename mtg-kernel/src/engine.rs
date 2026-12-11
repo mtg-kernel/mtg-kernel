@@ -23537,7 +23537,13 @@ fn apply_validated_discard(
             let _ = resume_owned_pending_effect(state);
         }
         DiscardResume::TimeStopCleanupV1 => unreachable!("owned native end-turn discard"),
-        DiscardResume::None => collect_and_queue_triggers(state),
+        DiscardResume::None => {
+            collect_and_queue_triggers(state);
+            if ordinary_cleanup_v1::after_unstaged_discard(state).is_err() {
+                state.engine.halted =
+                    Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
+            }
+        }
         DiscardResume::FinishResumedSpellDiscard { source } => {
             step_bound_v1::with_processing_object_v1(state, source, collect_and_queue_triggers);
             stop_crossed_at_v1(state, source);
@@ -33481,9 +33487,9 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             collect_and_queue_triggers(state);
         }
         Step::Cleanup => {
-            // Normal hand-size decisions go through ordinary_cleanup_v1.
-            // Direct step-entry callers also determine the limit before
-            // expiration, while temporary sources still have their abilities.
+            // Native decisions with effects to expire go through
+            // ordinary_cleanup_v1. The short path and direct step-entry
+            // callers also check the hand limit before expiration.
             let count = ordinary_cleanup_v1::discard_count(state);
             // A crossing in the expiration ends this step entry: no discard
             // obligation or turn change follows it.

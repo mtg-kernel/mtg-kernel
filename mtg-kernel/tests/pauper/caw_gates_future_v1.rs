@@ -430,6 +430,62 @@ fn basilisk_gate_counts_live_controlled_gates_at_resolution_and_ends_at_cleanup(
 }
 
 #[test]
+#[cfg(not(feature = "limited-fdn-fixtures"))]
+fn ordinary_discard_tracks_priority_only_after_the_actual_madness_discard() {
+    use crate::issue_v1::step;
+    let mut state = ready_main(0x0514);
+    let temper = put_object(&mut state, PlayerId::P0, "Fiery Temper", Zone::Hand);
+    let land = put_object(&mut state, PlayerId::P0, "Mountain", Zone::Hand);
+    for _ in 0..6 {
+        put_object(&mut state, PlayerId::P0, "Mountain", Zone::Hand);
+    }
+    put_object(&mut state, PlayerId::P1, "Mountain", Zone::Library);
+    for _ in 0..32 {
+        let action = match engine::advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+            Decision::Discard { count: 1, .. } => break,
+            other => panic!("unexpected decision before discard: {other:?}"),
+        };
+        step(&mut state, action).unwrap();
+    }
+    assert_eq!(state.step, Step::Cleanup);
+    assert!(state.engine.ordinary_cleanup_v1.is_empty());
+    let mut plain = state.clone();
+    step(&mut plain, Action::Discard(vec![land])).unwrap();
+    assert!(matches!(
+        engine::advance_until_decision(&mut plain),
+        Decision::CastSpellOrPass {
+            player: PlayerId::P1,
+            ..
+        }
+    ));
+    assert!(plain.engine.ordinary_cleanup_v1.is_empty());
+    step(&mut state, Action::Discard(vec![temper])).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.stack[0].kind, StackItemKind::MadnessOffer);
+        step(&mut state, Action::Pass).unwrap();
+    }
+    assert!(matches!(engine::advance_until_decision(&mut state),
+        Decision::ChooseMadnessCast { card, .. } if card == temper));
+    step(&mut state, Action::ChooseMadnessCast(false)).unwrap();
+    assert!(matches!(
+        engine::advance_until_decision(&mut state),
+        Decision::CastSpellOrPass {
+            player: PlayerId::P0,
+            ..
+        }
+    ));
+    assert_eq!(state.step, Step::Cleanup);
+    assert!(state.stack.is_empty());
+    assert!(!state.engine.ordinary_cleanup_v1.is_empty());
+}
+
+#[test]
 fn cleanup_keeps_gate_pump_until_discard_then_rechecks_hand_after_madness_priority() {
     use crate::issue_v1::step;
     const P0: PlayerId = PlayerId::P0;
