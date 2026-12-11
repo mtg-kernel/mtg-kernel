@@ -6214,9 +6214,9 @@ pub(crate) fn has_storm(definition: &card_def::CardDef) -> bool {
             && crate::eternal_cards_v1::e3::has_storm(definition.name))
 }
 
-/// Authenticates Weather the Storm's historical producing cast contract.
-/// The source may still be the unique live spell or may have changed zones
-/// after its independent Storm trigger was put on the stack.
+/// Checks the historical Storm cast contract. The spell may have changed
+/// controller or left the stack. `storm_copy_count_from_binding` authenticates
+/// the live controller separately from the caster.
 fn storm_source_contract_is_structurally_valid(
     state: &GameState,
     contract: StackSourceContractV4,
@@ -6403,7 +6403,7 @@ fn storm_source_contract_is_structurally_valid(
         && source.zone_change_count >= contract.zone_change_count
         && (source.zone_change_count != contract.zone_change_count
             || (source.zone == Zone::Stack
-                && source.controller == contract.controller
+                && source.controller.index() < state.players.len()
                 && source.spell_copy_origin == contract.spell_copy_origin
                 && source.v4.spell_cast_origin == contract.spell_cast_origin))
 }
@@ -7996,10 +7996,17 @@ fn storm_copy_count_from_binding(
         .iter()
         .filter(|item| item.v4.stack_item_id == binding.producing_stack_item);
     if let Some(producer) = memberships.next() {
+        // Commandeer changes only the live contract's controller. The receipt
+        // above binds the trigger to the caster. The physical spell check
+        // below requires a matching caster record when control changed.
+        let live_contract = StackSourceContractV4 {
+            controller: producer.controller,
+            ..contract
+        };
         if memberships.next().is_some()
             || producer.kind != StackItemKind::Spell
-            || producer.source != binding.source_contract.source
-            || producer.v4.source_contract != Some(binding.source_contract)
+            || producer.source != contract.source
+            || producer.v4.source_contract != Some(live_contract)
         {
             return Err("Storm binding lost its unique producing spell".to_string());
         }
@@ -54089,6 +54096,83 @@ mod tests {
                     "{bounce}, {case}: {refusal}"
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_live_producer_control_change_keeps_the_trigger_and_copies_with_the_caster() {
+        let mut state = brain_freeze_after_two_petals_v1();
+        let (trigger, binding) = storm_trigger_row_v1(&state, 1);
+        let freeze = binding.source_contract.source;
+        assert_eq!(
+            gain_control_of_spell_v1(&mut state, freeze, PlayerId::P1),
+            Some(binding.producing_stack_item)
+        );
+        assert_eq!(storm_copy_count_from_binding(&state, binding).unwrap(), 2);
+        let mut restored = serde_round_trip(&state);
+        validate_storm_cast_receipts_v1(&restored).unwrap();
+        validate_restored_cast_receipts_v1(&mut restored).unwrap();
+
+        drive_storm_v1(&mut restored, "Commandeer", &|state| {
+            state.engine.pending_effect.is_some()
+        });
+        let [original, first, second, resolving] = restored.stack.as_slice() else {
+            panic!("expected Brain Freeze, two copies and the resolving Storm trigger");
+        };
+        assert_eq!(original.source, freeze);
+        assert_eq!(original.controller, PlayerId::P1);
+        assert_eq!(resolving, &trigger);
+        assert_eq!(resolving.controller, PlayerId::P0);
+        for copy in [first, second] {
+            assert!(copy.is_copy);
+            assert_eq!(copy.controller, PlayerId::P0);
+        }
+        let mut prompt = serde_round_trip(&restored);
+        validate_storm_cast_receipts_v1(&prompt).unwrap();
+        validate_restored_cast_receipts_v1(&mut prompt).unwrap();
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_live_producer_control_change_requires_the_receipted_caster() {
+        let mut state = brain_freeze_after_two_petals_v1();
+        let (_, binding) = storm_trigger_row_v1(&state, 1);
+        let freeze = binding.source_contract.source;
+        assert_eq!(
+            gain_control_of_spell_v1(&mut state, freeze, PlayerId::P1),
+            Some(binding.producing_stack_item)
+        );
+        let mut missing = state.clone();
+        crate::eternal_vintage_e7b_v1::e7b_state(&mut missing)
+            .casters
+            .clear();
+        let mut wrong = missing.clone();
+        crate::eternal_vintage_e7b_v1::note_spell_caster(
+            &mut wrong,
+            binding.producing_stack_item,
+            PlayerId::P1,
+        );
+        // Even a consistent rewrite of the whole trigger to the live
+        // controller disagrees with the original cast.
+        let live = state.stack[0].v4.source_contract.unwrap();
+        let trigger = &mut state.stack[1];
+        trigger.controller = live.controller;
+        trigger.v4.source_contract = Some(live);
+        trigger.inline_effect = Some(EffectOp::CreateStormCopies {
+            binding: StormCopyBindingV1 {
+                source_contract: live,
+                ..binding
+            },
+        });
+        for (case, altered) in [
+            ("missing caster", missing),
+            ("wrong caster", wrong),
+            ("rebound trigger", state),
+        ] {
+            let mut restored = serde_round_trip(&altered);
+            validate_storm_cast_receipts_v1(&restored).expect_err(case);
+            validate_restored_cast_receipts_v1(&mut restored).expect_err(case);
         }
     }
 
