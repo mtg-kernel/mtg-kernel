@@ -368,8 +368,7 @@ fn chosen_color_gates_stage_before_entry_and_expose_only_fixed_plus_chosen_mana(
     );
 }
 
-#[test]
-fn basilisk_gate_counts_live_controlled_gates_at_resolution_and_ends_at_cleanup() {
+fn resolved_basilisk_gate_pump() -> (GameState, ObjectId) {
     let mut state = ready_main(0x4341_5747_4154_4503);
     let basilisk = put_object(&mut state, PlayerId::P0, "Basilisk Gate", Zone::Battlefield);
     put_object(&mut state, PlayerId::P0, "Citadel Gate", Zone::Battlefield);
@@ -407,7 +406,12 @@ fn basilisk_gate_counts_live_controlled_gates_at_resolution_and_ends_at_cleanup(
     resolve_top_without_choice(&mut state);
     assert_eq!(engine::effective_power(&state, target), 4);
     assert_eq!(engine::effective_toughness(&state, target), 4);
+    (state, target)
+}
 
+#[test]
+fn basilisk_gate_counts_live_controlled_gates_at_resolution_and_ends_at_cleanup() {
+    let (mut state, target) = resolved_basilisk_gate_pump();
     state.step = Step::End;
     state.engine.priority_passes = [false, false];
     assert!(matches!(
@@ -423,6 +427,97 @@ fn basilisk_gate_counts_live_controlled_gates_at_resolution_and_ends_at_cleanup(
     let _ = engine::advance_until_decision(&mut state);
     assert_eq!(engine::effective_power(&state, target), 1);
     assert_eq!(engine::effective_toughness(&state, target), 1);
+}
+
+#[test]
+fn cleanup_keeps_gate_pump_until_discard_then_rechecks_hand_after_madness_priority() {
+    use crate::issue_v1::step;
+    const P0: PlayerId = PlayerId::P0;
+    const P1: PlayerId = PlayerId::P1;
+
+    let (mut state, target) = resolved_basilisk_gate_pump();
+    // The Seer survives because damage and the +3/+3 effect end together.
+    state.objects.get_mut(target).damage = 2;
+    let temper = put_object(&mut state, P0, "Fiery Temper", Zone::Hand);
+    let insight = put_object(&mut state, P0, "Eviscerator's Insight", Zone::Hand);
+    for _ in 0..6 {
+        put_object(&mut state, P0, "Mountain", Zone::Hand);
+    }
+    put_object(&mut state, P0, "Swamp", Zone::Battlefield);
+    let sacrifice = put_object(&mut state, P0, "Voldaren Epicure", Zone::Battlefield);
+    for _ in 0..3 {
+        put_object(&mut state, P0, "Mountain", Zone::Library);
+    }
+    put_object(&mut state, P1, "Mountain", Zone::Library);
+
+    for _ in 0..64 {
+        let action = match engine::advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+            Decision::Discard {
+                player: P0,
+                count: 1,
+                choices,
+            } if choices.contains(&temper) => break,
+            other => panic!("unexpected decision before cleanup discard: {other:?}"),
+        };
+        step(&mut state, action).unwrap();
+    }
+    assert_eq!(state.step, Step::Cleanup);
+    assert_eq!(engine::effective_toughness(&state, target), 4);
+    assert_eq!(state.objects.get(target).damage, 2);
+    step(&mut state, Action::Discard(vec![temper])).unwrap();
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    for current in [&mut state, &mut restored] {
+        for _ in 0..2 {
+            assert!(matches!(
+                engine::advance_until_decision(current),
+                Decision::CastSpellOrPass { .. }
+            ));
+            assert_eq!(current.step, Step::Cleanup);
+            assert_eq!(current.stack.len(), 1);
+            assert_eq!(current.stack[0].kind, StackItemKind::MadnessOffer);
+            assert_eq!(engine::effective_toughness(current, target), 1);
+            assert_eq!(current.objects.get(target).damage, 0);
+            assert_eq!(current.objects.get(target).zone, Zone::Battlefield);
+            step(current, Action::Pass).unwrap();
+        }
+        assert!(matches!(engine::advance_until_decision(current),
+            Decision::ChooseMadnessCast { player: P0, card } if card == temper));
+        step(current, Action::ChooseMadnessCast(false)).unwrap();
+        assert!(matches!(engine::advance_until_decision(current),
+            Decision::CastSpellOrPass { player: P0, castable_spells, .. } if castable_spells.contains(&insight)));
+        step(current, Action::CastSpell(insight)).unwrap();
+        resolve_top_without_choice(current);
+        assert_eq!(current.objects.get(sacrifice).zone, Zone::Graveyard);
+        assert_eq!(current.players[0].hand.len(), 8);
+        for _ in 0..2 {
+            assert!(matches!(
+                engine::advance_until_decision(current),
+                Decision::CastSpellOrPass { .. }
+            ));
+            step(current, Action::Pass).unwrap();
+        }
+        let Decision::Discard {
+            player: P0,
+            count: 1,
+            choices,
+        } = engine::advance_until_decision(current)
+        else {
+            panic!("cleanup must repeat before the next turn")
+        };
+        assert_eq!(current.step, Step::Cleanup);
+        assert_eq!(choices, current.players[0].hand);
+        step(current, Action::Discard(vec![choices[0]])).unwrap();
+        assert!(matches!(
+            engine::advance_until_decision(current),
+            Decision::CastSpellOrPass { player: P1, .. }
+        ));
+        assert_eq!(current.active_player, P1);
+        assert_eq!(current.players[0].hand.len(), 7);
+    }
+    assert_eq!(state, restored);
 }
 
 #[test]
