@@ -21,12 +21,17 @@ class CommanderExport(unittest.TestCase):
         leader = card("Ren\u00e9")
         canonical_id = leader["oracle_id"]
         leader["oracle_id"] = canonical_id.upper()
+        leader["cmc"] = 3.0
         deck, facts = registration(leader)
         facts["as_of"] = "2026-12-10"
         deck_bytes = ('{"commanders":[{"count":1,"name":"Ren\u00e9"}],'
                       '"main":[{"count":99,"name":"Wastes"}]}').encode("utf-8")
         facts_bytes = json.dumps(facts, ensure_ascii=False, sort_keys=True,
                                  separators=(",", ":")).encode("utf-8")
+        self.assertIn(b'"cmc":3.0', facts_bytes)
+        integer_bytes = facts_bytes.replace(b'"cmc":3.0', b'"cmc":3')
+        self.assertNotEqual(export_registration(deck, facts)["facts_sha256"],
+                            sha256(integer_bytes).hexdigest())
         self.assertEqual(export_registration(deck, facts), {
             "schema": "commander-registration/v1",
             "rules_effective": "2026-11-06",

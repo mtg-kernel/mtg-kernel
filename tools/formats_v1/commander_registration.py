@@ -8,9 +8,11 @@ Use --export or export_registration(deck, facts) for commander-registration/v1.
 Each row retains the deck name and the whole English printed_name. Commander
 slots follow deck order, starting at zero, with individual WUBRG identities.
 deck_sha256 and facts_sha256 cover the complete respective input objects,
-including the snapshot date and unused facts. Hash compact strict JSON in
-UTF-8 with sorted object keys, arrays in input order, no ASCII escaping and
-no trailing newline. Consumers must independently pin and authenticate the
+including the snapshot date and unused facts. Hash the UTF-8 bytes of Python's
+json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+allow_nan=False) with no trailing newline. Keys sort by Unicode code point.
+Numbers use Python's JSON spelling, so 3.0 remains 3.0. A successful export
+has the schema key. Consumers must independently pin and authenticate the
 export. Input digests alone cannot authenticate the roster.
 
 Supply {"as_of": "YYYY-MM-DD", "cards": {deck_name: Scryfall_card, ...}}.
