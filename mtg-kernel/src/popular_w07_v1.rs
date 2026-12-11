@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const HEAD: &str = "Head of the Hunt";
 const BEZA: &str = "Beza, the Bounding Spring";
-const TABLET: &str = "Tablet of Discovery";
+pub(crate) const TABLET: &str = "Tablet of Discovery";
 const THOR: &str = "Thor, God of Thunder";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -306,12 +306,7 @@ pub(crate) fn execute(value: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         OpV1::TabletMill => mill_and_grant(state, ctx),
         OpV1::TabletRestrictedRed => {
-            let unit = RestrictedManaUnitV1 {
-                color: ManaColor::R,
-                restriction: crate::card_def::ManaSpendRestrictionDef::InstantOrSorcerySpellV1,
-                source: live_link(state, ctx.source),
-                source_card_def: state.objects.get(ctx.source).card_def,
-            };
+            let unit = tablet_red_unit(state, ctx.source);
             event::propose_and_commit(
                 state,
                 ProposedEvent::RestrictedManaAdd {
@@ -435,25 +430,23 @@ pub(crate) fn tablet_double_mana() -> EffectOp {
     ])
 }
 
-pub(crate) fn restrict_red(state: &mut GameState, player: PlayerId, source: ObjectId, count: u8) {
-    let unit = RestrictedManaUnitV1 {
+fn tablet_red_unit(state: &GameState, source: ObjectId) -> RestrictedManaUnitV1 {
+    RestrictedManaUnitV1 {
         color: ManaColor::R,
         restriction: crate::card_def::ManaSpendRestrictionDef::InstantOrSorcerySpellV1,
         source: live_link(state, source),
         source_card_def: state.objects.get(source).card_def,
-    };
-    let seat = &mut state.players[player.index()];
-    seat.mana_pool[ManaColor::R.pool_index()] -= count;
-    seat.restricted_mana_pool
-        .0
-        .extend(std::iter::repeat_n(unit, usize::from(count)));
+    }
 }
 
 // Bind only surviving units. The planner has already distinguished these
 // from the starting pool and from other sources' red mana.
 pub(crate) fn restrict_tablet_surplus(state: &mut GameState, player: PlayerId, plan: &PaymentPlan) {
     for &source in &plan.tablet_surplus {
-        restrict_red(state, player, source, 1);
+        let unit = tablet_red_unit(state, source);
+        let seat = &mut state.players[player.index()];
+        seat.mana_pool[ManaColor::R.pool_index()] -= 1;
+        seat.restricted_mana_pool.0.push(unit);
     }
 }
 
