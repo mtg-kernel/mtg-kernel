@@ -1,0 +1,23 @@
+{
+ "version": 2,
+ "cards": [
+  {
+   "name": "Okiba-Gang Shinobi",
+   "engine_capability": "full",
+   "mana_cost": "{3}{B}{B}",
+   "mana_value": 5,
+   "colors": ["B"],
+   "types": ["Creature"],
+   "subtypes": ["Rat", "Ninja"],
+   "supertypes": [],
+   "power": 3,
+   "toughness": 2,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": ["popular-g06"],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": ["ninjutsu", "combat_damage_trigger", "discard"]
+  }
+ ]
+}

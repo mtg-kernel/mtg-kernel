@@ -1,0 +1,120 @@
+{
+ "version": 2,
+ "cards": [
+  {
+   "name": "Persist",
+   "engine_capability": "full",
+   "mana_cost": "{1}{B}",
+   "mana_value": 2,
+   "colors": [
+    "B"
+   ],
+   "types": [
+    "Sorcery"
+   ],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g02"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "reanimation",
+    "minus_one_counter"
+   ]
+  },
+  {
+   "name": "Fiery Islet",
+   "engine_capability": "full",
+   "mana_cost": "",
+   "mana_value": 0,
+   "colors": [],
+   "types": [
+    "Land"
+   ],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": true,
+   "produces_mana": [
+    "R",
+    "U"
+   ],
+   "decks": [
+    "popular-g03"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "pay_life_cost",
+    "activated_ability",
+    "sacrifice_cost",
+    "draw_card"
+   ]
+  },
+  {
+   "name": "Violent Urge",
+   "engine_capability": "full",
+   "mana_cost": "{R}",
+   "mana_value": 1,
+   "colors": [
+    "R"
+   ],
+   "types": [
+    "Instant"
+   ],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g03"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "pump",
+    "first_strike",
+    "delirium",
+    "double_strike"
+   ]
+  },
+  {
+   "name": "Pest Control",
+   "engine_capability": "full",
+   "mana_cost": "{W}{B}",
+   "mana_value": 2,
+   "colors": [
+    "B",
+    "W"
+   ],
+   "types": [
+    "Sorcery"
+   ],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": [
+    "popular-g04"
+   ],
+   "sideboard_only": false,
+   "complexity": "moderate",
+   "mechanics": [
+    "destroy_all",
+    "cycling",
+    "draw_card"
+   ]
+  }
+ ]
+}
