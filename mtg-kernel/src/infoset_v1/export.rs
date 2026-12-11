@@ -848,6 +848,55 @@ pub(crate) fn same_name_hand_v1<'a>(
     out
 }
 
+/// A waiting Storm trigger already names both its source and the exact cast
+/// event. Preserve that public link across the observed stack departure, even
+/// though the move starts a new span. A lapse, another move or a finished
+/// trigger gives no such link. The cast's origin stays subject to the usual
+/// projection, including the hidden-hand receipt placeholder.
+fn live_storm_markers_v1(
+    state: &GameState,
+    projection: &ProjectionV1,
+) -> Result<BTreeSet<(usize, ObjectId)>, ExportErrorV1> {
+    let mut markers = BTreeSet::new();
+    for row in &state.stack {
+        let Some(crate::effect::EffectOp::CreateStormCopies { binding }) = &row.inline_effect
+        else {
+            continue;
+        };
+        let contract = binding.source_contract;
+        let spell = contract.source;
+        let at = binding.spell_cast_event_index as usize;
+        let Some(cast) = projection.tracked_at(spell, contract.zone_change_count) else {
+            continue;
+        };
+        let Some(end) = cast.end else {
+            continue;
+        };
+        if end.split
+            && end.from == Zone::Stack
+            && projection
+                .current_span(spell)
+                .is_some_and(|s| s.start_item == end.item)
+            && projection
+                .event_observed
+                .get(at)
+                .is_some_and(|seen| seen.contains(&spell))
+            && state.engine.event_history.get(at)
+                == Some(&crate::event::CommittedEvent::SpellCast {
+                    spell,
+                    controller: contract.controller,
+                })
+        {
+            markers.insert((at, spell));
+        }
+    }
+    if !markers.is_empty() {
+        crate::engine::validate_storm_cast_receipts_v1(state)
+            .map_err(stack_continuation_refusal_v1)?;
+    }
+    Ok(markers)
+}
+
 /// The exported state of one viewer at one decision.
 pub(crate) fn export_v1(
     input: &ExportInputV1<'_>,
@@ -1938,6 +1987,7 @@ fn export_versioned(
             && r.class != ClassV1::Live
             && live_cast_origins.contains(&(r.object, r.generations.clone()))
     };
+    let storm_markers = live_storm_markers_v1(state, &projection)?;
     // Amendment 43.5's tombstones are `H:<e>:<k>`: e numbers past every
     // event and history-like record, k counts them in walk order.
     let paid_e = (state.engine.event_history.len() + record_count_v1(&tagged)) as u32;
@@ -1972,6 +2022,7 @@ fn export_versioned(
                 if r.class == ClassV1::Live
                     || linkable(&r)
                     || live_cast_origin(&r)
+                    || matches!(r.class, ClassV1::Event(e) if storm_markers.contains(&(e, o)))
                     || (raw_history && !pin)
                 {
                     let g = r

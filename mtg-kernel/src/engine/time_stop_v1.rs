@@ -678,6 +678,8 @@ fn dispose_stack(state: &mut GameState, item: &StackItem) -> Result<(), String> 
     }
     state.stack.clear();
     for row in &rows {
+        #[cfg(feature = "eternal-fixtures")]
+        retire_storm_targets_v1(state, row);
         crate::text_color_change_v1::remove_capture(state, row.v4.stack_item_id);
     }
     // A real end-turn resolution replaces any ordinary cleanup priority window.
