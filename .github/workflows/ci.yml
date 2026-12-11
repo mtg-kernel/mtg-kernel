@@ -796,7 +796,8 @@ jobs:
 
       - name: Check frozen FlatV2 replays with the Eternal catalog
         if: matrix.group == 'eternal'
-        run: python python/tools/run_rust_lib_filters.py --features eternal-fixtures native_flat_tensorizer_v2::tests::
+        run: |
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures native_flat_tensorizer_v2::tests::
 
       - name: Check FlatV9 Cube Rust to Python parity
         if: matrix.group == 'eternal' && runner.os == 'Linux'
