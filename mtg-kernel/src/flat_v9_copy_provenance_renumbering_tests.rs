@@ -2537,7 +2537,13 @@ fn springheart_insect_with_chariot_copy_v1(
 /// among them: Green Insect tokens with no receipt and no landfall. With
 /// `cats_before`, the engine's writer creates that many Cat Tokens for
 /// `actor` on the paid copy's turn before its landfall, so they entered that
-/// turn too and each Ocelot Pride copies them. With
+/// turn too and each Ocelot Pride copies them. With `servos` (round 7,
+/// finding 1), Saheeli, Sublime Artificer is then put onto `actor`'s
+/// battlefield with 5 loyalty, two Sol Ring casts make two Servos, and her
+/// -2 makes the first a copy of the fallback Insect (an older model) until
+/// end of turn: a Green Insect token that entered this turn, which the
+/// Prides copy too, the unchanged second Servo between it and the paid
+/// copy. With
 /// `oko`, the opponent's Oko, Thief of Crowns (5 loyalty) and Food token were
 /// put at the start, and on the opponent's next turn Oko's -5 exchanges the
 /// Food for the first Ocelot Pride (a control change with no new
@@ -2549,6 +2555,7 @@ fn springheart_insect_with_pride_copy_v1(
     doubler: bool,
     oko: bool,
     cats_before: usize,
+    servos: bool,
 ) -> (GameState, ObjectId) {
     let mut state = ready_v1(actor);
     let pride_objects: Vec<ObjectId> = (0..prides)
@@ -2643,6 +2650,23 @@ fn springheart_insect_with_pride_copy_v1(
         cats_before,
         "the Cat Tokens entered before the landfall"
     );
+    if servos {
+        let saheeli = put(
+            &mut state,
+            actor,
+            "Saheeli, Sublime Artificer",
+            Zone::Battlefield,
+        );
+        crate::planeswalker_v1::add_loyalty_counters(&mut state, saheeli, 5);
+        let altered = servo_from_cast_v1(&mut state, actor);
+        let unchanged = servo_from_cast_v1(&mut state, actor);
+        saheeli_copy_v1(&mut state, saheeli, altered, insect);
+        assert_eq!(
+            state.objects.get(unchanged).card_def,
+            crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::SERVO_TOKEN).unwrap(),
+            "the second Servo unchanged"
+        );
+    }
     springheart_landfall_v1(&mut state, actor, false);
     let receipts = token_receipts_v1(&state);
     let [(_, paid, _)] = receipts.as_slice() else {
@@ -2949,7 +2973,7 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
         true,
     );
 
-    let (pride, paid) = springheart_insect_with_pride_copy_v1(actor, 1, false, false, 0);
+    let (pride, paid) = springheart_insect_with_pride_copy_v1(actor, 1, false, false, 0, false);
     let gain_of = |game: &GameState| {
         (0..game.engine.event_history.len())
             .rev()
@@ -3032,14 +3056,14 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
         ),
         true,
     );
-    let (two, paid) = springheart_insect_with_pride_copy_v1(actor, 2, true, false, 0);
+    let (two, paid) = springheart_insect_with_pride_copy_v1(actor, 2, true, false, 0, false);
     finished_verdicts_v1(
         &mut wrong,
         "two Ocelot Prides with Elspeth at their end step copied the paid Insect",
         &reanimated_v1(&two, actor, paid),
         &[],
     );
-    let (exchanged, paid) = springheart_insect_with_pride_copy_v1(actor, 1, false, true, 0);
+    let (exchanged, paid) = springheart_insect_with_pride_copy_v1(actor, 1, false, true, 0, false);
     finished_verdicts_v1(
         &mut wrong,
         "Ocelot Pride copied the paid Insect, then Oko exchanged it away",
@@ -3204,7 +3228,7 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
     // copies those 15 Cats before it copies the Insect, so 16 Cat creations,
     // each with one eligible Insect, precede the three separated Insect runs;
     // the second Pride's Cat comes after the first run.
-    let (crowded, paid) = springheart_insect_with_pride_copy_v1(actor, 2, false, false, 15);
+    let (crowded, paid) = springheart_insect_with_pride_copy_v1(actor, 2, false, false, 15, false);
     let cat_def = crate::card_def::card_id_by_name("Cat Token").unwrap();
     let history = &crowded.engine.event_history;
     let receipt_at = token_receipts_v1(&crowded)[0].0;
@@ -3243,6 +3267,651 @@ fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
         "two Ocelot Prides after 15 Cat Tokens that turn copied the paid Insect",
         &reanimated_v1(&crowded, actor, paid),
         &[],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// `actor` casts Sol Ring, a noncreature spell, and Saheeli, Sublime
+/// Artificer's trigger makes a Servo token. Returns the new Servo.
+fn servo_from_cast_v1(state: &mut GameState, actor: PlayerId) -> ObjectId {
+    let servo_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::SERVO_TOKEN).unwrap();
+    let before = token_copies_v1(state, actor, servo_def);
+    let ring = put(state, actor, "Sol Ring", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::C, 1)]);
+    cast_v1(state, ring, &[]);
+    settle_choosing_v1(state, None);
+    let servos: Vec<ObjectId> = token_copies_v1(state, actor, servo_def)
+        .into_iter()
+        .filter(|servo| !before.contains(servo))
+        .collect();
+    let [servo] = servos.as_slice() else {
+        panic!("one new Servo: {servos:?}");
+    };
+    *servo
+}
+
+/// Saheeli, Sublime Artificer's -2: `host` becomes a copy of `model` until
+/// end of turn, checked on the live board.
+fn saheeli_copy_v1(state: &mut GameState, saheeli: ObjectId, host: ObjectId, model: ObjectId) {
+    activate_v1(
+        state,
+        saheeli,
+        0,
+        &[Target::Object(host), Target::Object(model)],
+    );
+    settle_choosing_v1(state, None);
+    assert_eq!(
+        state.objects.get(host).card_def,
+        state.objects.get(model).card_def,
+        "Saheeli made {host:?} a copy of {model:?}"
+    );
+}
+
+/// Esika's Chariot, put onto `actor`'s battlefield beside two Green Cat
+/// tokens that crew it, attacks; its trigger targets and copies `target`,
+/// and the game plays on to the second main phase. Returns the Chariot.
+fn chariot_attack_copying_v1(state: &mut GameState, actor: PlayerId, target: ObjectId) -> ObjectId {
+    let chariot = put(state, actor, "Esika's Chariot", Zone::Battlefield);
+    let cats = [
+        put(state, actor, "Green Cat Token", Zone::Battlefield),
+        put(state, actor, "Green Cat Token", Zone::Battlefield),
+    ];
+    for cat in cats {
+        state.objects.get_mut(cat).v4.is_token = true;
+    }
+    assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+    act_v1(state, Action::ActivateAbility(chariot, 0));
+    for cat in cats {
+        match next_v1(state) {
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(cat)) =>
+            {
+                act_v1(state, Action::ChooseEffectTarget(Target::Object(cat)));
+            }
+            other => panic!("expected the crew choice of {cat:?}, got {other:?}"),
+        }
+    }
+    match next_v1(state) {
+        Decision::ChooseEffectTargets {
+            can_finish: true, ..
+        } => act_v1(state, Action::FinishEffectSelection),
+        other => panic!("expected the crew to be complete, got {other:?}"),
+    }
+    settle_choosing_v1(state, None);
+    run_until_v1(
+        state,
+        |_, decision| matches!(decision, Decision::DeclareAttackers { .. }),
+        |_, _| None,
+    );
+    act_v1(state, Action::DeclareAttackers(vec![chariot]));
+    let targeted = std::cell::Cell::new(false);
+    run_until_v1(
+        state,
+        |state, decision| state.step == Step::Main2 && idle_v1(state, decision),
+        |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(target)) =>
+            {
+                targeted.set(true);
+                Some(Action::ChooseTarget(Target::Object(target)))
+            }
+            _ => None,
+        },
+    );
+    assert!(targeted.get(), "the Chariot's trigger targeted {target:?}");
+    chariot
+}
+
+/// Test B's genuine game (the fallback Green Insect, Nantuko bestowed on it
+/// and the next turn's paid copy of it), then Saheeli, Sublime Artificer,
+/// put onto `actor`'s battlefield with 5 loyalty: a Sol Ring cast makes a
+/// Servo, and her -2 makes it a copy of the fallback Insect until end of
+/// turn. With `expired`, the game plays on to `actor`'s next main phase,
+/// so the copy ended at cleanup and the Servo is a Servo again. Esika's
+/// Chariot then attacks and its trigger copies the Servo: a Green Insect
+/// token on the paid copy's turn, a Servo token after the expiry, with no
+/// receipt and no landfall. Returns the game, the paid copy, the Servo and
+/// the Chariot's copy.
+fn springheart_servo_chariot_v1(
+    actor: PlayerId,
+    expired: bool,
+) -> (GameState, ObjectId, ObjectId, ObjectId) {
+    let (mut state, nantuko, insect, insect_def) = springheart_insect_v1(actor);
+    let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+    activate_v1(&mut state, bomb, 0, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(insect));
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let paid = *paid;
+    let saheeli = put(
+        &mut state,
+        actor,
+        "Saheeli, Sublime Artificer",
+        Zone::Battlefield,
+    );
+    crate::planeswalker_v1::add_loyalty_counters(&mut state, saheeli, 5);
+    let servo = servo_from_cast_v1(&mut state, actor);
+    saheeli_copy_v1(&mut state, saheeli, servo, insect);
+    assert_eq!(
+        state.objects.get(servo).card_def,
+        insect_def,
+        "the Servo is a Green Insect"
+    );
+    let servo_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::SERVO_TOKEN).unwrap();
+    if expired {
+        let turn = state.turn;
+        run_until_v1(
+            &mut state,
+            |state, decision| {
+                state.active_player == actor
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        assert_eq!(
+            state.objects.get(servo).card_def,
+            servo_def,
+            "Saheeli's copy ended at cleanup"
+        );
+    }
+    let written = state.engine.event_history.len();
+    chariot_attack_copying_v1(&mut state, actor, servo);
+    let made = if expired { servo_def } else { insect_def };
+    let copies: Vec<ObjectId> = (written..state.engine.event_history.len())
+        .filter_map(|at| match state.engine.event_history.get(at) {
+            Some(CommittedEvent::CreateToken {
+                object,
+                token_def,
+                controller,
+                ..
+            }) if *token_def == made && *controller == actor => Some(*object),
+            _ => None,
+        })
+        .collect();
+    let [copy] = copies.as_slice() else {
+        panic!("one Chariot copy of the Servo: {copies:?}");
+    };
+    assert_eq!(
+        token_receipts_v1(&state).len(),
+        1,
+        "no Springheart receipt for it"
+    );
+    (state, paid, servo, *copy)
+}
+
+/// `actor` controls Ragavan, Nimble Pilferer, Llanowar Elves and Giver of
+/// Runes, and Springheart Nantuko is on top of the opponent's library.
+/// Ragavan attacks and deals combat damage: its trigger makes a Treasure
+/// and exiles Nantuko, which `actor` may cast this turn. In the second main
+/// phase `actor` casts it from exile, bestowed on the Elves (Ragavan's
+/// permission; the opponent still owns it), plays a Forest and pays for the
+/// landfall copy of the Elves. Returns the game, the Elves, Giver of Runes,
+/// Nantuko and the paid copy.
+fn springheart_ragavan_bestow_v1(
+    actor: PlayerId,
+) -> (GameState, ObjectId, ObjectId, ObjectId, ObjectId) {
+    let mut state = ready_v1(actor);
+    let owner = actor.opponent();
+    let ragavan = put(
+        &mut state,
+        actor,
+        "Ragavan, Nimble Pilferer",
+        Zone::Battlefield,
+    );
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let giver = put(&mut state, actor, "Giver of Runes", Zone::Battlefield);
+    let nantuko = put(&mut state, owner, "Springheart Nantuko", Zone::Library);
+    let library = &mut state.players[owner.index()].library;
+    library.retain(|&card| card != nantuko);
+    library.insert(0, nantuko);
+    run_until_v1(
+        &mut state,
+        |_, decision| matches!(decision, Decision::DeclareAttackers { .. }),
+        |_, _| None,
+    );
+    act_v1(&mut state, Action::DeclareAttackers(vec![ragavan]));
+    run_until_v1(
+        &mut state,
+        |state, decision| state.step == Step::Main2 && idle_v1(state, decision),
+        |_, _| None,
+    );
+    assert_eq!(
+        state.objects.get(nantuko).zone,
+        Zone::Exile,
+        "Ragavan exiled Nantuko"
+    );
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(
+        matches!(next_v1(&mut state), Decision::CastSpellOrPass { castable_spells, .. }
+            if castable_spells.contains(&nantuko)),
+        "Nantuko castable from exile under Ragavan's permission"
+    );
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    let mode = next_v1(&mut state);
+    assert!(
+        matches!(mode, Decision::ChooseSpellMode { .. }),
+        "a Bestow mode choice from exile: {mode:?}"
+    );
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(elves));
+    let live = state.objects.get(nantuko);
+    assert_eq!(
+        (
+            live.zone,
+            live.v4.attached_to.map(|link| link.object),
+            live.owner,
+            live.controller
+        ),
+        (Zone::Battlefield, Some(elves), owner, actor),
+        "the opponent's Nantuko bestowed on the actor's Elves"
+    );
+    springheart_landfall_v1(&mut state, actor, false);
+    let receipts = token_receipts_v1(&state);
+    let [(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    (state, elves, giver, nantuko, *paid)
+}
+
+/// Plays on to `actor`'s next main phase, where `actor` plays a Forest
+/// with {1}{G} in pool; the game stops at the first priority decision with
+/// Springheart Nantuko's landfall trigger on the stack, unresolved.
+fn next_turn_landfall_pending_v1(state: &mut GameState, actor: PlayerId) {
+    let turn = state.turn;
+    run_until_v1(
+        state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    let forest = put(state, actor, "Forest", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+    act_v1(state, Action::PlayLand(forest));
+    run_until_v1(
+        state,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. }) && !state.stack.is_empty()
+        },
+        |_, _| None,
+    );
+    assert!(
+        state
+            .stack
+            .iter()
+            .any(|row| state.objects.get(row.source).name == "Springheart Nantuko"),
+        "the fourth landfall trigger waits on the stack"
+    );
+}
+
+/// The B21 rebuild verdict (`assert_renumbered_copy_entries_hold_v1`, its
+/// edits of the paid receipt's identity included) on a finished game, or a
+/// wrong "not reached" naming why there is none.
+fn finished_b21_verdict_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    actor: PlayerId,
+    finished: &Result<GameState, String>,
+) {
+    match finished {
+        Ok(game) => {
+            let trigger = provenance_identities_v1(game, "TokenCopyCreated")[0];
+            b21_verdict_v1(wrong, label, || {
+                assert_renumbered_copy_entries_hold_v1(
+                    label,
+                    actor,
+                    game,
+                    (trigger, last_cast_identity_v1(game)),
+                    "TokenCopyCreated",
+                    false,
+                    &[],
+                );
+            });
+        }
+        Err(reason) => {
+            let line = format!("WRONG {label}: B21 not reached: {reason}");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
+}
+
+/// The position of the `Targeted` row naming `target` after `from`.
+fn targeted_after_v1(state: &GameState, from: usize, target: ObjectId) -> usize {
+    (from..state.engine.event_history.len())
+        .find(|&at| {
+            matches!(
+                state.engine.event_history.get(at),
+                Some(CommittedEvent::Targeted { target: named, .. }) if *named == target
+            )
+        })
+        .expect("the target row")
+}
+
+/// Round 7 of PR #1173 (independent review of d0c2221e7, the lead's rulings
+/// of 20:35Z). Genuine writer controls and directly checkable receipt
+/// structure, in six groups:
+/// - Finding 1 (class (a)): Saheeli, Sublime Artificer's -2 makes a Servo,
+///   from a Sol Ring cast, a copy of the fallback Green Insect. Esika's
+///   Chariot copies that Servo the same turn: a Green Insect token, and the
+///   Metamorph copying the paid copy holds, also under B21; with the
+///   Saheeli application's record replaced by an unrelated row it is
+///   refused (the live definition alone proves nothing). After the copy
+///   ends at cleanup, the Chariot copies a Servo (holds); with that
+///   creation recorded as a Green Insect it is refused. Ocelot Pride copies
+///   such a Servo, entered that turn from an older model, then an unchanged
+///   Servo, then the paid Insect: two separated Insect runs, which hold.
+/// - Finding 2 (class (a)): Ragavan, Nimble Pilferer exiles the opponent's
+///   Springheart Nantuko, which `actor` casts bestowed on Llanowar Elves and
+///   pays for. Holds while attached; holds after Giver of Runes detaches it
+///   and Lightning Bolt kills it, back in its owner's graveyard, also under
+///   B21; the paid receipt's producer owner set to `actor` is refused.
+/// - Finding 3 (class (b)): three landfalls, the Metamorph copying the first
+///   paid copy, then a fourth landfall with its trigger pending (spare
+///   capacity): holds; the second paid receipt's identity set to zero or to
+///   a published cast's identity is refused.
+/// - Finding 4 (class (b)): Esika's Chariot copying the fallback Insect
+///   holds, also under B21; its trigger's target row moved onto Aether
+///   Spellbomb's earlier activation identity is refused.
+/// - Finding 5 (class (b)): in the doubled Elves game, with either sibling
+///   copied, the other sibling's recorded `prototyped`, or its
+///   `added_artifact` modification, set alone is refused.
+/// - Finding 6 (class (b)): in the Misdirection game detached by
+///   protection, the original Bestow target moved to the second Elves (so
+///   the retarget changed nothing) is refused.
+///
+/// Every check runs and prints its verdict (twenty-four); the test fails
+/// at the end on any wrong one.
+#[test]
+fn flat_v9_springheart_round7_writer_controls_and_receipt_structure() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let servo_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::SERVO_TOKEN).unwrap();
+    let row_where = |game: &GameState, test: &dyn Fn(&serde_json::Value) -> bool| {
+        (0..game.engine.event_history.len())
+            .find(|&at| {
+                test(&serde_json::to_value(game.engine.event_history.get(at).unwrap()).unwrap())
+            })
+            .expect("the evidence row")
+    };
+
+    // Finding 1, Esika's Chariot, the same turn.
+    let (servo_game, paid, _, _) = springheart_servo_chariot_v1(actor, false);
+    let applied = row_where(&servo_game, &|row| {
+        row["CopyEntryProvenanceV1"]["journal"]["SaheeliApplied"].is_object()
+    });
+    let no_application: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, applied, |row| {
+            *row = serde_json::json!({"LifeGain": {"player": 1, "amount": 0}});
+        })
+    };
+    let finished = reanimated_v1(&servo_game, actor, paid);
+    let label = "Esika's Chariot copied a Servo that Saheeli made a Green Insect";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[(
+            "the Saheeli application's record replaced by an unrelated row",
+            no_application,
+        )],
+    );
+    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+
+    // Finding 1, Esika's Chariot after the copy ended.
+    let (expired_game, paid, _, copy) = springheart_servo_chariot_v1(actor, true);
+    let created = row_where(&expired_game, &|row| {
+        row["CreateToken"]["object"].as_u64() == Some(u64::from(copy.0))
+    });
+    let as_insect: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, created, |row| {
+            row["CreateToken"]["token_def"] = insect_def.into();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Esika's Chariot copied a Servo after Saheeli's copy ended",
+        &reanimated_v1(&expired_game, actor, paid),
+        &[("the Chariot's copy recorded as a Green Insect", as_insect)],
+    );
+
+    // Finding 1, Ocelot Pride: a Servo made a Green Insect from the older
+    // fallback Insect, an unchanged Servo, then the paid Insect, all entered
+    // that turn, so the Pride's copies form two separated Insect runs.
+    let (servo_pride, paid) =
+        springheart_insect_with_pride_copy_v1(actor, 1, false, false, 0, true);
+    let history = &servo_pride.engine.event_history;
+    let receipt_at = token_receipts_v1(&servo_pride)[0].0;
+    let end_step = (receipt_at..history.len())
+        .find(|&at| {
+            matches!(history.get(at), Some(CommittedEvent::BeginningEndStep { active_player, .. })
+                if *active_player == actor)
+        })
+        .expect("the paid copy's end step");
+    let next_turn = (end_step..history.len())
+        .find(|&at| matches!(history.get(at), Some(CommittedEvent::UpkeepBegan { .. })))
+        .expect("the next turn");
+    let made: Vec<u16> = (end_step + 1..next_turn)
+        .filter_map(|at| match history.get(at) {
+            Some(CommittedEvent::CreateToken {
+                token_def,
+                controller,
+                ..
+            }) if *controller == actor => Some(*token_def),
+            _ => None,
+        })
+        .collect();
+    let first = made.iter().position(|&def| def == insect_def);
+    let last = made.iter().rposition(|&def| def == insect_def);
+    assert!(
+        first.is_some_and(|first| {
+            last.is_some_and(|last| {
+                first < last
+                    && made[first + 1..last].contains(&servo_def)
+                    && made.iter().filter(|&&def| def == insect_def).count() == 2
+            })
+        }),
+        "the Pride's copies: a Green Insect, the unchanged Servo, the paid Insect's copy: {made:?}"
+    );
+    finished_verdicts_v1(
+        &mut wrong,
+        "Ocelot Pride copied a Servo that Saheeli made a Green Insect, an unchanged Servo and the paid Insect",
+        &reanimated_v1(&servo_pride, actor, paid),
+        &[],
+    );
+
+    // Finding 2, Ragavan, Nimble Pilferer.
+    let (attached, elves, giver, nantuko, paid) = springheart_ragavan_bestow_v1(actor);
+    finished_verdicts_v1(
+        &mut wrong,
+        "Ragavan's exile cast of the opponent's Nantuko, still attached",
+        &reanimated_v1(&attached, actor, paid),
+        &[],
+    );
+    let mut departed = attached.clone();
+    giver_protection_v1(&mut departed, giver, elves, GIVER_GREEN_V1);
+    assert!(
+        departed.objects.get(nantuko).v4.attached_to.is_none(),
+        "protection from green detached Nantuko"
+    );
+    let bolt = put(&mut departed, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut departed, actor, &[(ManaColor::R, 1)]);
+    cast_v1(&mut departed, bolt, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut departed, None);
+    let live = departed.objects.get(nantuko);
+    assert_eq!(
+        (live.zone, live.owner, live.controller),
+        (Zone::Graveyard, actor.opponent(), actor.opponent()),
+        "Nantuko died, back with its owner"
+    );
+    let owner_actor: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_receipt_part_field_v1(game, paid, ("producer", "owner"), serde_json::json!(0))
+    };
+    let finished = reanimated_v1(&departed, actor, paid);
+    let label = "Ragavan's exile cast, then Nantuko died in its owner's graveyard";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[("the paid receipt's producer owner the actor", owner_actor)],
+    );
+    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+
+    // Finding 3, a pending fourth landfall gives spare trigger capacity.
+    let (mut pending, _, _) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut pending, actor);
+    next_turn_landfall_v1(&mut pending, actor);
+    let receipts = token_receipts_v1(&pending);
+    assert_eq!(receipts.len(), 2, "two paid copies: {receipts:?}");
+    reanimate_metamorph_copying_v1(&mut pending, actor, receipts[0].1);
+    next_turn_landfall_pending_v1(&mut pending, actor);
+    let label =
+        "four landfalls, the Metamorph copying the first paid copy, the fourth trigger pending";
+    verdict_v1(&mut wrong, &format!("{label}: genuine"), &pending, false);
+    let cast = pending
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => Some(receipt.stack_item_id.0),
+            _ => None,
+        })
+        .expect("a published cast");
+    for (what, identity) in [("zero", 0), ("a published cast's identity", cast)] {
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the second paid receipt's identity set to {what}"),
+            &with_token_record_field_v1(&pending, receipts[1].1, "stack_item", identity.into()),
+            true,
+        );
+    }
+
+    // Finding 4, Esika's Chariot and Aether Spellbomb's earlier identity.
+    let (chariot_game, paid, chariot, insect, _) = springheart_insect_with_chariot_copy_v1(actor);
+    let bomb = chariot_game
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::Targeted {
+                target,
+                targeting_stack_item,
+                ..
+            } if chariot_game.objects.get(*target).name == "Springheart Nantuko" => {
+                Some(*targeting_stack_item)
+            }
+            _ => None,
+        })
+        .expect("Aether Spellbomb's activation targeting Nantuko");
+    assert!(
+        !chariot_game.engine.event_history.iter().any(|event| {
+            matches!(event, CommittedEvent::PublishedCastIdentityV1 { receipt }
+                if receipt.stack_item_id == bomb)
+        }),
+        "an ability's identity, no cast's"
+    );
+    let attack = row_where(&chariot_game, &|row| {
+        row["DeclaredAttacker"]["source"].as_u64() == Some(u64::from(chariot.0))
+    });
+    let marker = targeted_after_v1(&chariot_game, attack, insect);
+    let bomb_marker: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, marker, |row| {
+            row["Targeted"]["targeting_stack_item"] = bomb.0.into();
+        })
+    };
+    let finished = reanimated_v1(&chariot_game, actor, paid);
+    let label = "Esika's Chariot copied the fallback Insect";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[(
+            "the Chariot trigger's target row under Aether Spellbomb's earlier identity",
+            bomb_marker,
+        )],
+    );
+    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+
+    // Finding 5, each sibling value field alone, either sibling copied.
+    for copied in [0, 1] {
+        let (doubled, receipts, _) = springheart_batch_v1(actor, copied, false);
+        let (_, other, _) = receipts[1 - copied];
+        let label = format!("doubled Elves, token {copied} copied");
+        verdict_v1(&mut wrong, &format!("{label}: genuine"), &doubled, false);
+        let mut values = token_receipt_json_v1(&doubled, other)["values"].clone();
+        values["prototyped"] = true.into();
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the uncopied sibling's values prototyped"),
+            &with_token_record_field_v1(&doubled, other, "values", values),
+            true,
+        );
+        let mut values = token_receipt_json_v1(&doubled, other)["values"].clone();
+        values["mods"]["added_artifact"] = true.into();
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the uncopied sibling's values with added_artifact"),
+            &with_token_record_field_v1(&doubled, other, "values", values),
+            true,
+        );
+    }
+
+    // Finding 6, a retarget that changed nothing.
+    let (mut retargeted, [first, second], giver, nantuko, copy) =
+        springheart_retargeted_bestow_v1(actor);
+    giver_protection_v1(&mut retargeted, giver, second, GIVER_GREEN_V1);
+    let cast = retargeted
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == nantuko => {
+                Some(receipt.stack_item_id)
+            }
+            _ => None,
+        })
+        .expect("Nantuko's Bestow cast");
+    let original = targeted_row_v1(&retargeted, first, cast);
+    let unchanged: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, original, |row| {
+            row["Targeted"]["target"] = second.0.into();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Misdirection's retarget, then protection from green",
+        &reanimated_v1(&retargeted, actor, copy),
+        &[(
+            "the original Bestow target the second Elves, so the retarget changed nothing",
+            unchanged,
+        )],
     );
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
