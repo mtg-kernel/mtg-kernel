@@ -1907,7 +1907,7 @@ mod tests {
     #[test]
     fn popular_exile_order_public_session_bolt_answers_and_snapshot_replay() {
         use crate::event::popular_exile_v1::PublicOutcomeV1;
-        use crate::ids::PlayerId::{P0, P1};
+        use crate::ids::PlayerId;
         use crate::mana::ManaColor;
         use crate::policy_observation_v6::tests::{put, ready_state_for};
         use crate::rl::{ActionSemanticV1, PlayerSeatV1, TargetRefV1};
@@ -1961,11 +1961,21 @@ mod tests {
         let reply: LimitedReplyV1 =
             serde_json::from_str(&server.handle_line(&reset.to_string())).unwrap();
         assert!(matches!(reply.body, LimitedReplyBodyV1::Decision { .. }));
-        let mut state = ready_state_for(P1);
+        let mut state = ready_state_for(PlayerId::P1);
         crate::rl::enable_public_shroud_v1(&mut state);
-        put(&mut state, P0, "Sanctifier en-Vec", Zone::Battlefield);
-        put(&mut state, P0, "Dauthi Voidwalker", Zone::Battlefield);
-        let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
+        put(
+            &mut state,
+            PlayerId::P0,
+            "Sanctifier en-Vec",
+            Zone::Battlefield,
+        );
+        put(
+            &mut state,
+            PlayerId::P0,
+            "Dauthi Voidwalker",
+            Zone::Battlefield,
+        );
+        let bolt = put(&mut state, PlayerId::P1, "Lightning Bolt", Zone::Hand);
         state.players[1].mana_pool[ManaColor::R.pool_index()] = 1;
         server
             .active
@@ -1994,7 +2004,7 @@ mod tests {
         let at_menu = submit(&mut server, |a| matches!(a, ActionSemanticV1::Pass { .. }));
         assert_eq!(at_menu.acting_player, PlayerSeatV1::P1);
         let menu = at_menu.observation.projection.exile_order.as_ref().unwrap();
-        assert_eq!((menu.player, menu.source), (P1, bolt));
+        assert_eq!((menu.player, menu.source), (PlayerId::P1, bolt));
         assert_eq!(
             menu.outcomes,
             [
