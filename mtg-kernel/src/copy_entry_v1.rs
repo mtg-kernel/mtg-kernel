@@ -2886,6 +2886,177 @@ fn token_copy_overlaps_v1(
     )
 }
 
+/// The creation positions of `controller`'s Springheart Nantuko paid copies
+/// that are themselves Green Insect tokens, authenticated by receipts before
+/// `end` (`springheart_paid_insect_claim_v1`): the creations Springheart's
+/// trigger conservation must not also count as declined payments, siblings
+/// of a doubled batch included (review of PR #1173 at 12afcb5ff). One scan
+/// of the bound finds the candidates; only receipts of the Green Insect
+/// token's definition are then checked, so ordinary copies and fallback
+/// Insects add no further pass.
+fn springheart_paid_insects_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+) -> std::collections::BTreeSet<usize> {
+    let (Some(springheart), Some(insect)) = (
+        card_id_by_name(crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO),
+        card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN),
+    ) else {
+        return std::collections::BTreeSet::new();
+    };
+    state.engine.event_history[..end]
+        .iter()
+        .enumerate()
+        .filter_map(|(at, ev)| match ev {
+            event::CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
+                ProvenanceV1::TokenCopyCreated {
+                    producer, values, ..
+                } if producer.card_def == springheart
+                    && producer.controller == controller
+                    && values.card_def == insect =>
+                {
+                    springheart_paid_insect_claim_v1(state, at)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The creation that the Springheart Nantuko receipt at `at` authenticates
+/// as its trigger's paid outcome, if it does; never a creation the receipt
+/// merely names. The same recorded evidence that authenticates a Springheart
+/// copy, without recursion: the receipt binds its own creation
+/// (`token_copy_receipt_owns_its_creation_v1`: object, generation,
+/// definition, controller, uniqueness, chronology); no cast, upkeep or end
+/// step lies between the creation and the receipt; the producer, a
+/// different object from the donor, was a Springheart Nantuko on the
+/// battlefield at the creation, with the donor on the battlefield and the
+/// producer shown attached to it (`springheart_attached_v1`); and the
+/// receipt belongs to a well-formed batch (`token_copy_batch_v1`) with no
+/// receipt of its identity outside it.
+fn springheart_paid_insect_claim_v1(state: &GameState, at: usize) -> Option<usize> {
+    let history = &state.engine.event_history;
+    let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) = history.get(at) else {
+        return None;
+    };
+    let ProvenanceV1::TokenCopyCreated {
+        token,
+        create_at,
+        producer,
+        donor,
+        values,
+        stack_item,
+    } = journal.as_ref()
+    else {
+        return None;
+    };
+    let batch = token_copy_batch_v1(state, at)?;
+    let authenticated =
+        token_copy_receipt_owns_its_creation_v1(state, at, *token, *create_at, values, producer)
+            && !token_copy_window_broken_v1(state, *create_at, at)
+            && producer.source != donor.object
+            && zone_and_zcc_at(state, producer.source, *create_at)
+                == Some((crate::state::Zone::Battlefield, producer.zone_change_count))
+            && object_was_named_on_battlefield_at(
+                state,
+                producer.source,
+                crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO,
+                *create_at,
+            )
+            && zone_and_zcc_at(state, donor.object, *create_at)
+                == Some((crate::state::Zone::Battlefield, donor.zone_change_count))
+            && springheart_attached_v1(state, producer, donor, *create_at) == Some(true)
+            && !history.iter().enumerate().any(|(i, other)| {
+                !batch.contains(&i)
+                    && matches!(
+                        other,
+                        event::CommittedEvent::CopyEntryProvenanceV1 { journal }
+                            if matches!(
+                                journal.as_ref(),
+                                ProvenanceV1::TokenCopyCreated { stack_item: s, .. }
+                                    if s == stack_item
+                            )
+                    )
+            });
+    authenticated.then_some(*create_at)
+}
+
+/// Whether a cast, an upkeep or an end step lies between a token's creation
+/// at `create_at` and its receipt at `at` (`create_at < at`), which no
+/// single resolution allows.
+fn token_copy_window_broken_v1(state: &GameState, create_at: usize, at: usize) -> bool {
+    (create_at + 1..at).any(|idx| {
+        matches!(
+            state.engine.event_history.get(idx),
+            Some(
+                event::CommittedEvent::PublishedCastIdentityV1 { .. }
+                    | event::CommittedEvent::SpellCast { .. }
+                    | event::CommittedEvent::UpkeepBegan { .. }
+                    | event::CommittedEvent::BeginningEndStep { .. }
+            )
+        )
+    })
+}
+
+/// Whether Springheart Nantuko `producer` is shown attached to `donor` for a
+/// copy created at `create_at`: live on the same incarnation, or through a
+/// committed Bestow cast that targeted exactly `donor` before the creation.
+/// False when both are live on the battlefield, the donor is a creature and
+/// the producer is attached elsewhere; None when either object is unknown.
+fn springheart_attached_v1(
+    state: &GameState,
+    producer: &AbilitySourceContractV4,
+    donor: &ObjectLinkV4,
+    create_at: usize,
+) -> Option<bool> {
+    let history = &state.engine.event_history;
+    let producer_live = state.objects.try_get(producer.source)?;
+    let donor_live = state.objects.try_get(donor.object)?;
+    let producer_same = producer_live.zone == crate::state::Zone::Battlefield
+        && producer_live.zone_change_count == producer.zone_change_count;
+    let donor_same = donor_live.zone == crate::state::Zone::Battlefield
+        && donor_live.zone_change_count == donor.zone_change_count;
+    let live_attached = producer_same && producer_live.v4.attached_to == Some(*donor);
+    if producer_same
+        && donor_same
+        && crate::engine::object_has_type(state, donor.object, crate::card_def::CardType::Creature)
+        && !live_attached
+    {
+        return Some(false);
+    }
+    let bestow_cast_attached = history[..create_at]
+        .iter()
+        .enumerate()
+        .any(|(cast_at, ev)| {
+            let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = ev else {
+                return false;
+            };
+            if receipt.spell != producer.source
+                || receipt.stack_zone_change_count.checked_add(1)
+                    != Some(producer.zone_change_count)
+            {
+                return false;
+            }
+            history[cast_at + 1..create_at].iter().any(|t_ev| {
+                matches!(
+                    t_ev,
+                    event::CommittedEvent::Targeted {
+                        target,
+                        target_zone_change_count,
+                        targeting_stack_item,
+                        ..
+                    } if *targeting_stack_item == receipt.stack_item_id
+                        && *target == donor.object
+                        && *target_zone_change_count == donor.zone_change_count
+                )
+            })
+        });
+    Some(live_attached || bestow_cast_attached)
+}
+
 /// Computes the exact authenticated `C8bCopyModsV1` for `link` as of `before`
 /// strictly from committed copy/token receipts and donor lineage, never from
 /// global battlefield presence of unrelated cards.
@@ -3105,17 +3276,7 @@ fn authenticated_mods_for_link(
             if *create_at >= at {
                 return None;
             }
-            let broken_create_window = (*create_at + 1..at).any(|idx| {
-                matches!(
-                    history.get(idx),
-                    Some(
-                        event::CommittedEvent::PublishedCastIdentityV1 { .. }
-                            | event::CommittedEvent::SpellCast { .. }
-                            | event::CommittedEvent::UpkeepBegan { .. }
-                            | event::CommittedEvent::BeginningEndStep { .. }
-                    )
-                )
-            });
+            let broken_create_window = token_copy_window_broken_v1(state, *create_at, at);
             let copied_def = crate::card_def::CARD_DEFS.get(usize::from(values.card_def))?;
             if !token_copy_receipt_owns_its_creation_v1(
                 state, at, *token, *create_at, values, producer,
@@ -3273,6 +3434,14 @@ fn authenticated_mods_for_link(
                     }
                     (producer_saw_landfall, triggers)
                 };
+                // A paid copy whose copiable values are the Green Insect
+                // token's is created as a Green Insect token too. Its trigger's
+                // outcome is already counted once, through the receipt's
+                // identity, so that creation is not also a declined payment:
+                // exempt it from the fallback count, with its siblings, when a
+                // receipt counted in the same bound authenticates it
+                // (`springheart_paid_insects_v1`; review of PR #1173 at
+                // 12afcb5ff). Fallback Insects, single or doubled, stay counted.
                 let count_springheart_outcomes =
                     |copy_end: usize, insect_end: usize, countered_end: usize| -> usize {
                         let mut copy_items = std::collections::BTreeSet::new();
@@ -3292,6 +3461,8 @@ fn authenticated_mods_for_link(
                                 }
                             }
                         }
+                        let paid_insects =
+                            springheart_paid_insects_v1(state, copy_end, producer.controller);
                         let mut countered_items = std::collections::BTreeSet::new();
                         for ev in &state.engine.event_history[..countered_end] {
                             if let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev {
@@ -3311,7 +3482,10 @@ fn authenticated_mods_for_link(
                         }
                         let mut insect_triggers: usize = 0;
                         let mut prev_was_insect = false;
-                        for ev in &state.engine.event_history[..insect_end] {
+                        for (i, ev) in state.engine.event_history[..insect_end].iter().enumerate() {
+                            if paid_insects.contains(&i) {
+                                continue;
+                            }
                             let is_insect = matches!(
                                 ev,
                                 event::CommittedEvent::CreateToken {
@@ -3346,54 +3520,7 @@ fn authenticated_mods_for_link(
                 // Require Springheart Nantuko to be attached to `donor` (either live
                 // on the same incarnation, or via a committed Bestow cast targeting
                 // exact `donor` before `*create_at`).
-                let producer_live = state.objects.try_get(producer.source)?;
-                let donor_live = state.objects.try_get(donor.object)?;
-                let producer_same = producer_live.zone == crate::state::Zone::Battlefield
-                    && producer_live.zone_change_count == producer.zone_change_count;
-                let donor_same = donor_live.zone == crate::state::Zone::Battlefield
-                    && donor_live.zone_change_count == donor.zone_change_count;
-                let live_attached = producer_same && producer_live.v4.attached_to == Some(*donor);
-                if producer_same
-                    && donor_same
-                    && crate::engine::object_has_type(
-                        state,
-                        donor.object,
-                        crate::card_def::CardType::Creature,
-                    )
-                    && !live_attached
-                {
-                    return None;
-                }
-                let bestow_cast_attached =
-                    history[..*create_at]
-                        .iter()
-                        .enumerate()
-                        .any(|(cast_at, ev)| {
-                            let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = ev
-                            else {
-                                return false;
-                            };
-                            if receipt.spell != producer.source
-                                || receipt.stack_zone_change_count.checked_add(1)
-                                    != Some(producer.zone_change_count)
-                            {
-                                return false;
-                            }
-                            history[cast_at + 1..*create_at].iter().any(|t_ev| {
-                                matches!(
-                                    t_ev,
-                                    event::CommittedEvent::Targeted {
-                                        target,
-                                        target_zone_change_count,
-                                        targeting_stack_item,
-                                        ..
-                                    } if *targeting_stack_item == receipt.stack_item_id
-                                        && *target == donor.object
-                                        && *target_zone_change_count == donor.zone_change_count
-                                )
-                            })
-                        });
-                if !live_attached && !bestow_cast_attached {
+                if !springheart_attached_v1(state, producer, donor, *create_at)? {
                     return None;
                 }
                 let expected = authenticated_mods_for_link(state, *donor, *create_at, depth + 1)?;
