@@ -1601,6 +1601,14 @@ fn reanimated_verdict_v1(
 ///   counted, so the Metamorph copying the second paid copy is refused
 ///   (four outcomes for three landfalls). Exempting by the claimed position
 ///   alone would hold it.
+/// - The finished genuine game, the Metamorph copying the second paid copy,
+///   holds; on a clone, the first paid receipt alone altered is refused
+///   each time, since a receipt lowering the fallback count faces the
+///   identity and chronology checks of its own copy: its identity set to
+///   zero, or to a published cast's identity; or the receipt moved onto the
+///   second resolution's identity and made the sibling just before the
+///   second receipt, a batch whose creations span an upkeep and a landfall
+///   (separate resolutions). Fail-before pin for these three: a6ca359e3.
 /// - Doubled under Elspeth, Storm Slayer: two fallback Insects from one
 ///   creation (one declined outcome), then a doubled paid copy of one (one
 ///   identity, two creations). The Metamorph copying either sibling holds:
@@ -1645,6 +1653,65 @@ fn flat_v9_springheart_paid_insect_copies_are_not_declined_outcomes() {
             actor,
             receipts[1].1,
         ),
+        true,
+    );
+
+    let mut copied_second = state.clone();
+    reanimate_metamorph_copying_v1(&mut copied_second, actor, receipts[1].1);
+    let label = "three landfalls, the Metamorph copying the second paid copy";
+    verdict_v1(
+        &mut wrong,
+        &format!("{label}: genuine"),
+        &copied_second,
+        false,
+    );
+    let cast = copied_second
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => Some(receipt.stack_item_id.0),
+            _ => None,
+        })
+        .expect("a published cast");
+    for (what, identity) in [("zero", 0), ("a published cast's identity", cast)] {
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the first paid receipt's identity set to {what}"),
+            &with_token_record_field_v1(
+                &copied_second,
+                receipts[0].1,
+                "stack_item",
+                identity.into(),
+            ),
+            true,
+        );
+    }
+    let second = provenance_identities_v1(&copied_second, "TokenCopyCreated")[1];
+    let (first_at, second_at) = (receipts[0].0, receipts[1].0);
+    let row = serde_json::to_value(
+        copied_second
+            .engine
+            .event_history
+            .get(second_at + 1)
+            .unwrap(),
+    )
+    .unwrap();
+    let kind = row
+        .as_object()
+        .and_then(|object| object.keys().next().cloned())
+        .or_else(|| row.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let merged =
+        with_token_record_field_v1(&copied_second, receipts[0].1, "stack_item", second.into());
+    let merged = with_rows_exchanged_v1(&merged, first_at, second_at + 1);
+    let merged = with_rows_exchanged_v1(&merged, second_at, second_at + 1);
+    verdict_v1(
+        &mut wrong,
+        &format!(
+            "{label}: the first paid receipt moved onto the second resolution's identity as the sibling just before the second receipt (the {kind} row after it moved to its place)"
+        ),
+        &merged,
         true,
     );
 
