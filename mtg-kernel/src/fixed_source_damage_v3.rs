@@ -261,7 +261,7 @@ pub(crate) fn acquire_payment(state: &GameState) -> Result<Option<PaymentOwnerV3
         fanatic_recipe && eligible_card && !crate::eternal_vintage_v1::active_copy(state, p.source);
     let bombardment_self = bombardment_recipe && eligible_card;
     let metamorph_physical_def = if bombardment_self {
-        capture_metamorph_definition(state, source)?
+        capture_bombardment_origin(state, source)?
     } else {
         None
     };
@@ -319,7 +319,64 @@ fn recorded_metamorph_definition(
     })
 }
 
-fn capture_metamorph_definition(
+// The first archived definition is the physical printing. Metamorph can
+// have an intermediate Absorbing Man form on the same incarnation.
+fn recorded_absorbing_definition(
+    state: &GameState,
+    source: AbilitySourceContractV4,
+    before: usize,
+) -> Result<Option<u16>, String> {
+    let host = crate::state::ObjectLinkV4 {
+        object: source.source,
+        zone_change_count: source.zone_change_count,
+    };
+    let physical = crate::standard_cards_v1::find_had_card_def(
+        state,
+        host.object,
+        host.zone_change_count,
+        Some,
+    );
+    let Some(physical) = physical.filter(|&def| {
+        CARD_DEFS
+            .get(usize::from(def))
+            .is_some_and(|card| card.name == crate::eternal_cube_c8c_v1::ABSORBING_MAN)
+    }) else {
+        return Ok(None);
+    };
+    let applied = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1])
+        .take_while(|(at, _)| *at < before)
+        .filter_map(|(_, event)| {
+            let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+                return None;
+            };
+            match journal.as_ref() {
+                crate::copy_entry_v1::ProvenanceV1::AbsorbingCopyApplied {
+                    host: copied,
+                    card_def,
+                    face_index,
+                    ..
+                } if *copied == host => Some((*card_def, *face_index)),
+                _ => None,
+            }
+        })
+        .last();
+    if applied != Some((source.card_def, 0))
+        || !crate::standard_cards_v1::had_card_def(
+            state,
+            host.object,
+            host.zone_change_count,
+            source.card_def,
+        )
+    {
+        return Err("Bombardment lost its original Absorbing Man copy application".into());
+    }
+    Ok(Some(physical))
+}
+
+fn capture_bombardment_origin(
     state: &GameState,
     source: AbilitySourceContractV4,
 ) -> Result<Option<u16>, String> {
@@ -332,6 +389,21 @@ fn capture_metamorph_definition(
     let active = copies.next().map(|copy| copy.card_def);
     if copies.next().is_some() || active != recorded_metamorph_definition(state, source) {
         return Err("Bombardment has no unique original Metamorph copy form".into());
+    }
+    if let Some(physical) =
+        recorded_absorbing_definition(state, source, state.engine.event_history.len())?
+    {
+        let host = crate::state::ObjectLinkV4 {
+            object: source.source,
+            zone_change_count: source.zone_change_count,
+        };
+        if active.is_some()
+            || !crate::eternal_cube_c8c_v1::is_absorbing_copy(state, source.source)
+            || crate::standard_cards_v1::archived_copy_printing(state, host, source.card_def)
+                != Some(physical)
+        {
+            return Err("Bombardment has no unique live Absorbing Man copy form".into());
+        }
     }
     Ok(active)
 }
@@ -457,7 +529,7 @@ fn payment(state: &GameState, id: StackItemId) -> Result<&PaidV3, String> {
     if departure.metamorph_physical_def != metamorph_physical_def {
         return Err("Bombardment has no retained original Metamorph copy form".into());
     }
-    let paid_definition = metamorph_physical_def.unwrap_or(s.card_def);
+    let mut paid_definition = metamorph_physical_def.unwrap_or(s.card_def);
     let mut normalized = departure.facts.source;
     normalized.attached_to = None;
     if departure.history_index != p.departure
@@ -530,19 +602,46 @@ fn payment(state: &GameState, id: StackItemId) -> Result<&PaidV3, String> {
         }
     }
     if paid_bombardment_self(&p.item) {
-        let first_source_move = between.iter().enumerate().find(|(_, event)| {
-            matches!(event, CommittedEvent::ZoneChange { object, .. } if *object == s.source)
-        });
+        let (move_at, first_source_move) = between
+            .iter()
+            .enumerate()
+            .find(|(_, event)| {
+                matches!(event, CommittedEvent::ZoneChange { object, .. } if *object == s.source)
+            })
+            .ok_or("Bombardment lost its source move")?;
         if sacrifice != 0
+            || move_at <= sacrifice
             || !matches!(first_source_move,
-            Some((at, CommittedEvent::ZoneChange { from: Zone::Battlefield, to, controller_before, .. }))
-                if at > sacrifice && *to != Zone::Battlefield && *to == destination && *controller_before == s.controller)
+            CommittedEvent::ZoneChange { from: Zone::Battlefield, to, controller_before, .. }
+                if *to != Zone::Battlefield && *to == destination && *controller_before == s.controller)
             || p.item.v4.paid_cost_refs.len() != 1
             || p.item.v4.target_contracts.len() != 1
             || !p.item.v4.bombardment_lki_v1.is_empty()
             || p.item.is_copy
         {
             return Err("Bombardment self-sacrifice lost its exact native payment".into());
+        }
+        if let Some(physical) = recorded_absorbing_definition(state, s, p.departure as usize)? {
+            let mut forms = between
+                .iter()
+                .take(move_at)
+                .filter_map(|event| match event {
+                    CommittedEvent::LeftBattlefieldCopyV1 { source, face_index }
+                        if source.source == s.source =>
+                    {
+                        Some((*source, *face_index))
+                    }
+                    _ => None,
+                });
+            if metamorph_physical_def.is_some()
+                || snapshot.name != crate::eternal_cube_c8c_v1::ABSORBING_MAN
+                || snapshot.v4.face_index != 0
+                || forms.next() != Some((departure.facts.source, 0))
+                || forms.next().is_some()
+            {
+                return Err("Bombardment lost its exact Absorbing Man departure".into());
+            }
+            paid_definition = physical;
         }
     }
     if native_ordinary_damage(&p.item)
