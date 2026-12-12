@@ -552,8 +552,7 @@ pub(crate) fn prepare_owned(
                 snapshot,
             }),
         })
-        .defer_crossing_v1();
-    Ok(())
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)
 }
 fn prepared(state: &GameState, id: StackItemId) -> Result<&PreparationV4, String> {
     let p = publication(state, id)?;
@@ -727,6 +726,9 @@ fn close(
             }),
         })
         .defer_crossing_v1();
+    if outcome == OutcomeV4::Resolved {
+        crate::step_bound_v1::crossed_native_v1(state)?;
+    }
     validate_state(state)
 }
 pub(crate) fn validate_state(state: &GameState) -> Result<(), String> {

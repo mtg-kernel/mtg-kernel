@@ -84,7 +84,7 @@ fn driver_context(state: &GameState) -> ExecCtx {
 }
 
 #[cfg(feature = "limited-fdn-fixtures")]
-fn at_live_receipt(
+pub(crate) fn at_live_receipt(
     origin: &GameState,
     source: ObjectId,
     run: impl Fn(&mut GameState),
@@ -1511,4 +1511,120 @@ fn progenitus_input_crossing_stops_before_moving_the_discard() {
     assert_eq!(crossed.engine.event_log, state.engine.event_log);
     assert_ne!(fit.legacy_rng(), state.legacy_rng());
     assert_eq!(crossed.legacy_rng(), state.legacy_rng());
+}
+
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+#[test]
+fn bolt_replacement_order_stops_at_each_input_shield_and_completion() {
+    use crate::effect::crystal_prevention_v1::PreventionV1;
+    use crate::effect::{EffectOptionChoicePurpose, PendingEffectChoice};
+    use crate::event::{ActiveReplacement, ReplacementEffectKind};
+    for (card, controller, shield) in [("Crystal Barricade", P1, 2), ("Twinflame Tyrant", P0, 3)] {
+        let mut origin = world();
+        put(&mut origin, controller, card, Zone::Battlefield);
+        let target = put(&mut origin, P1, "Shivan Dragon", Zone::Battlefield);
+        origin.engine.next_replacement_id = 78;
+        origin.engine.active_replacements.push(ActiveReplacement {
+            id: 77,
+            source: target,
+            kind: ReplacementEffectKind::PreventNextDamage {
+                target: Target::Object(target),
+                remaining: shield,
+            },
+        });
+        let bolt = put(&mut origin, P0, "Lightning Bolt", Zone::Hand);
+        origin.players[P0.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+        for shield_first in [true, false] {
+            let mut pilot = origin.clone();
+            let mut script = vec![
+                Action::CastSpell(bolt),
+                Action::ChooseTarget(Target::Object(target)),
+            ];
+            for action in &script {
+                act(&mut pilot, action.clone());
+            }
+            let mut answers = 0usize;
+            for _ in 0..8 {
+                let decision = advance_until_decision(&mut pilot);
+                let action = match decision {
+                    Decision::CastSpellOrPass { .. } if !pilot.stack.is_empty() && answers == 0 => {
+                        Action::Pass
+                    }
+                    Decision::CastSpellOrPass { .. } if pilot.stack.is_empty() => break,
+                    Decision::ChooseEffectOption { player: P1, .. } => {
+                        let Some(PendingEffectChoice::ChooseOption {
+                            purpose: EffectOptionChoicePurpose::CrystalPreventionV1 { choice },
+                            ..
+                        }) = pilot
+                            .engine
+                            .pending_effect
+                            .as_ref()
+                            .unwrap()
+                            .choice
+                            .as_ref()
+                        else {
+                            panic!("expected the affected player's replacement order")
+                        };
+                        assert_eq!(choice.options.len(), 2 - answers);
+                        let want_shield = if answers == 0 {
+                            shield_first
+                        } else {
+                            !shield_first
+                        };
+                        let index = choice
+                            .options
+                            .iter()
+                            .position(|opt| {
+                                matches!(opt, PreventionV1::Replacement(_)) == want_shield
+                            })
+                            .unwrap();
+                        answers += 1;
+                        Action::ChooseEffectOption(index as u16)
+                    }
+                    other => panic!("{card} {shield_first} {other:?}"),
+                };
+                step(&mut pilot, action.clone()).unwrap();
+                script.push(action);
+            }
+            let doubled_first = controller == P0 && !shield_first;
+            let used_shield = shield_first || doubled_first;
+            let remaining_order = doubled_first || (controller == P1 && shield_first);
+            assert_eq!(answers, if remaining_order { 2 } else { 1 });
+            assert_eq!(
+                pilot.objects.get(target).damage,
+                if doubled_first { 3 } else { 0 }
+            );
+            assert_eq!(pilot.objects.get(bolt).zone, Zone::Graveyard);
+            let log = &pilot.engine.event_history;
+            assert!(log
+                .iter()
+                .any(|e| matches!(e, CommittedEvent::CrystalExecutionV1 { .. })));
+            assert_eq!(
+                log.iter()
+                    .any(|e| matches!(e, CommittedEvent::CrystalShieldOperationV1 { .. })),
+                used_shield
+            );
+            assert_eq!(
+                log.iter()
+                    .any(|e| matches!(e, CommittedEvent::TwinflameReplacementInputV38 { .. })),
+                controller == P0
+            );
+            assert_eq!(
+                log.iter()
+                    .any(|e| matches!(e, CommittedEvent::TwinflameReplacementOperationV38 { .. })),
+                controller == P0
+            );
+            let (_, late, crossings) = crate::step_bound_v1::sweep_v1::sweep_scripted_crossings(
+                origin.clone(),
+                &script,
+                script.len(),
+                0,
+            );
+            assert!(crossings.iter().any(|c| c.interval == script.len() - 1));
+            assert!(late.is_empty(), "{card} {shield_first} {late:?}");
+        }
+    }
 }

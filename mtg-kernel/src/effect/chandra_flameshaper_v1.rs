@@ -431,7 +431,7 @@ pub(super) fn finish_crystal(
         return Err("Chandra Crystal completion lost actual complete execution".into());
     }
     append(state, JournalV74::Completed { publication });
-    Ok(())
+    crate::step_bound_v1::crossed_native_v1(state)
 }
 pub(crate) fn selected(state: &GameState, item: &StackItem) -> bool {
     item.inline_effect.as_ref().is_some_and(recipe) || rows(state).any(|(_,j)|matches!(j,JournalV74::Published{item:old,..}if old.v4.stack_item_id==item.v4.stack_item_id))

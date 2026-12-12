@@ -66508,7 +66508,7 @@ mod t17_r15_c1_tests;
     any(feature = "eternal-fixtures", feature = "limited-fdn-fixtures")
 ))]
 #[path = "engine/t17_r15_b_tests.rs"]
-mod t17_r15_b_tests;
+pub(crate) mod t17_r15_b_tests;
 
 #[cfg(all(
     test,

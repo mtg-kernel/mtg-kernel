@@ -4,8 +4,6 @@ use super::*;
 use crate::event::{ActiveReplacement, CommittedEvent, DamageProposed, ReplacementEffectKind};
 use crate::event_history_v1::EventKindV1;
 use crate::state::CrystalPreventionStartedV1;
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PreventionV1 {
@@ -1561,7 +1559,7 @@ fn record(state: &mut GameState, owner: &OwnerV1, answer: Option<AnswerV1>) -> R
         .push(CommittedEvent::CrystalPreventionBoundaryV1 {
             boundary: Box::new(boundary),
         })
-        .defer_crossing_v1();
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     Ok(())
 }
 const CRYSTAL_HISTORY_KINDS: [EventKindV1; 15] = [
@@ -2542,7 +2540,7 @@ fn drive_owned(state: &mut GameState, owner: &OwnerV1) -> Result<ResumableProgre
         .push(CommittedEvent::CrystalExecutionV1 {
             execution: Box::new(execution),
         })
-        .defer_crossing_v1();
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     record(state, owner, None)?;
     #[cfg(test)]
     if owner.root == super::chandra_flameshaper_v1::minus_four() {
@@ -3633,7 +3631,7 @@ pub(crate) fn answer_discard(state: &mut GameState, target: Option<Target>) -> R
         .push(CommittedEvent::CrystalExecutionV1 {
             execution: Box::new(execution),
         })
-        .defer_crossing_v1();
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     record(state, &owner, None)?;
     Ok(())
 }
@@ -5690,6 +5688,7 @@ pub(crate) fn answer(state: &mut GameState, index: u16) -> Result<(), String> {
                 crate::event::ProposedEvent::Damage(damage),
                 state,
             );
+            crate::step_bound_v1::crossed_native_v1(state)?;
             choice.touched.push(replacement.id);
             choice.remaining_amount = match after {
                 Some(crate::event::ProposedEvent::Damage(d)) => d.amount,
@@ -5758,7 +5757,7 @@ pub(crate) fn answer(state: &mut GameState, index: u16) -> Result<(), String> {
                 .push(CommittedEvent::CrystalExecutionV1 {
                     execution: Box::new(execution),
                 })
-                .defer_crossing_v1();
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
         }
         next_choice.map(menu)
     } else {
@@ -5789,7 +5788,7 @@ pub(crate) fn answer(state: &mut GameState, index: u16) -> Result<(), String> {
             .push(CommittedEvent::TwinflameReplacementOperationV38 {
                 operation: Box::new(operation),
             })
-            .defer_crossing_v1();
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     }
     record(state, &owner, Some(answer))?;
     Ok(())
@@ -5905,7 +5904,7 @@ pub(crate) fn answer_program_choice(state: &mut GameState, option: u16) -> Resul
                 option,
             }),
         })
-        .defer_crossing_v1();
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     let execution = ExecutionV1 {
         history_index: u32::try_from(state.engine.event_history.len())
             .map_err(|_| "Crystal execution exceeds u32")?,
@@ -5924,7 +5923,7 @@ pub(crate) fn answer_program_choice(state: &mut GameState, option: u16) -> Resul
         .push(CommittedEvent::CrystalExecutionV1 {
             execution: Box::new(execution),
         })
-        .defer_crossing_v1();
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     state.engine.pending_effect = Some(after);
     record(state, &owner, None)?;
     Ok(())
@@ -6033,3 +6032,44 @@ fn validate_program_commit(
 #[cfg(test)]
 #[path = "crystal_prevention_v1_tests.rs"]
 mod tests;
+
+// Resolve inside the real owner's callback. The outer driver also checks the
+// meter, so inspecting only its halt would miss a false completion here.
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+pub(crate) fn assert_owner_receipt_stops(
+    origin: &GameState,
+    receipt: impl Fn(&CommittedEvent) -> bool,
+) {
+    let item = origin.stack.last().unwrap();
+    let owner = acquire_owner(origin, item, true).unwrap().unwrap();
+    let niv = crate::event::niv_damage_origin_for_resolving_item_v1(origin, item);
+    let ctx = crate::engine::resolution_exec_ctx_v1(
+        origin,
+        item,
+        niv,
+        owner.copy_legal_targets_v1.clone(),
+    );
+    crate::engine::t17_r15_b_tests::at_live_receipt(
+        origin,
+        item.source,
+        |state| {
+            assert_eq!(state.stack.pop().as_ref(), Some(item));
+            let result = crate::step_bound_v1::with_resolving_source_v1(state, item.source, |s| {
+                begin_owned(s, &owner.root, &ctx, &owner)
+            });
+            if !crate::step_bound_v1::work_exceeded_v1(state) {
+                assert!(matches!(result.unwrap(), ResumableProgress::Complete(_)));
+            } else if state.engine.event_history.last().is_some_and(&receipt) {
+                assert_eq!(
+                    result.err().as_deref(),
+                    Some(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1)
+                );
+            }
+        },
+        &receipt,
+    );
+}
