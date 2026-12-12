@@ -6074,16 +6074,21 @@ fn prepare_copy_cast_v1(
 ///   (`return_interval_crossed_v1`) is a Spellstutter Sprite's entry from
 ///   the stack, the printing of its published cast, after `after` and at
 ///   the stack generation it entered from, by the target row's controller.
-///   The Sprite stays on the battlefield at that generation until `at`,
-///   with no step boundary from its entry.
+///   The Sprite is still on the battlefield at that generation at the
+///   target row, with no step boundary from its entry to `at`.
 /// - Responses to the trigger complete first (round 13e, rulings
 ///   1610-1619): every spell cast after the target row leaves the stack
 ///   before `at`, by a move at its own cast generation or a cessation naming
 ///   its identity, and nothing else leaves the stack there. A response's
-///   own target row names something else. Nothing leaves the battlefield
-///   there and no target row names the Sprite: either could lower the
-///   Faerie count, which the rows do not record, and the trigger might then
-///   have done nothing.
+///   own target row names something else.
+/// - A later departure shows nothing by itself (round 13g, rulings
+///   1620-1629). The trigger stays on the stack and can still counter after
+///   a permanent leaves, the Sprite included: on resolution the engine
+///   counts its controller's Faeries on the battlefield, and another one can
+///   keep its target legal. The rows record neither that count nor the
+///   continuous effects on it, so it is not reconstructed. A target row
+///   there naming the Sprite must name the incarnation it then had (its
+///   generation at that row); any other contradicts the history.
 ///
 /// Anything else, a spell from below that resolved, a departure with no
 /// such target row, or another ability or card, shows nothing.
@@ -6159,7 +6164,8 @@ fn countered_below_evidence_v1(
     let (Zone::Battlefield, generation) = zone_and_zcc_at(state, *sprite, entered)? else {
         return None;
     };
-    if zone_and_zcc_before(state, *sprite, at) != Some((Zone::Battlefield, generation))
+    // Bound at its trigger's targeting; it may leave after that.
+    if zone_and_zcc_before(state, *sprite, targeted) != Some((Zone::Battlefield, generation))
         || history[entered..at].iter().any(is_step_boundary)
     {
         return None;
@@ -6207,14 +6213,21 @@ fn countered_below_evidence_v1(
                 })?;
                 responses.remove(index);
             }
-            // A permanent leaving the battlefield, or a response aimed at the
-            // Sprite, could lower the Faerie count the rows do not record,
-            // and the trigger might then have done nothing.
-            CommittedEvent::ZoneChange {
-                from: Zone::Battlefield,
+            // A permanent leaving the battlefield, the Sprite included, shows
+            // nothing by itself: the count on resolution is of Faeries the
+            // rows do not record. A target row naming the Sprite names the
+            // incarnation it then had.
+            CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
                 ..
-            } => return None,
-            CommittedEvent::Targeted { target, .. } if target == sprite => return None,
+            } if target == sprite => {
+                if zone_and_zcc_before(state, *sprite, i)
+                    .is_none_or(|(_, generation)| generation != *target_zone_change_count)
+                {
+                    return None;
+                }
+            }
             _ => {}
         }
     }
