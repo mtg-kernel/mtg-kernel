@@ -30953,7 +30953,9 @@ fn counter_stack_item_in_zone(
         &item,
     )?;
 
-    crate::fiendish_panda_v1::custody::counter_removed(state, panda_counter_owner.as_ref(), &item)?;
+    crate::fiendish_panda_v1::custody::counter_removed(state, panda_counter_owner.as_ref(), &item)
+        .map_err(|error| step_bound_v1::classify_refusal_v1(state, error))?;
+    step_bound_v1::crossed_v1(state)?;
     crate::bloodthirsty_conqueror_v49::custody::counter_removed(
         state,
         conqueror_counter_owner.as_ref(),
@@ -31484,6 +31486,26 @@ fn keep_spell_on_stack_until_resolved(state: &mut GameState, item: StackItem) {
     // without one it could never be removed, so leave such an item off.
     if item.v4.source_contract.is_some() {
         state.stack.push(item);
+    }
+}
+
+// An atomic ability has already left the stack. A step overrun ends its
+// execution at the charged event. Only a genuine refusal invalidates it.
+fn finish_atomic_resolution_v1(
+    state: &mut GameState,
+    source: ObjectId,
+    result: Result<(), StopV1>,
+) -> ResolutionProgress {
+    match result {
+        Ok(()) => ResolutionProgress::Complete,
+        Err(StopV1::Crossed(crossed)) => {
+            crossed.settle_at(state, source);
+            ResolutionProgress::Complete
+        }
+        Err(StopV1::Refused(_)) => {
+            state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
+            ResolutionProgress::Suspended
+        }
     }
 }
 
@@ -32186,28 +32208,14 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         return ResolutionProgress::Complete;
     }
     if let Some(owner) = ravenous_owner {
-        match crate::ravenous_amulet_v1::resolve(state, owner, &ctx) {
-            Ok(()) => {}
-            Err(StopV1::Crossed(crossed)) => {
-                crossed.settle_at(state, item.source);
-            }
-            Err(StopV1::Refused(_)) => {
-                state.engine.halted =
-                    Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-                return ResolutionProgress::Suspended;
-            }
-        }
-        return ResolutionProgress::Complete;
+        let result = crate::ravenous_amulet_v1::resolve(state, owner, &ctx);
+        return finish_atomic_resolution_v1(state, item.source, result);
     }
     if let Some(owner) = fake_death_owner {
-        if crate::fake_your_own_death_v50::death_custody::resolve_owned(state, owner, &item, &ctx)
-            .is_err()
-        {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return ResolutionProgress::Suspended;
-        }
-        return ResolutionProgress::Complete;
+        let result =
+            crate::fake_your_own_death_v50::death_custody::resolve_owned(state, owner, &item, &ctx)
+                .map_err(|error| step_bound_v1::classify_refusal_v1(state, error));
+        return finish_atomic_resolution_v1(state, item.source, result);
     }
     if let Some(owner) = conqueror_owner.as_ref() {
         if crate::bloodthirsty_conqueror_v49::custody::resolve_owned(
@@ -32242,20 +32250,15 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         return ResolutionProgress::Complete;
     }
     if let Some(owner) = panda_owner.as_ref() {
-        if crate::fiendish_panda_v1::custody::resolve_owned(
+        let result = crate::fiendish_panda_v1::custody::resolve_owned(
             state,
             owner,
             &item,
             &ctx,
             targets_legal,
         )
-        .is_err()
-        {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return ResolutionProgress::Suspended;
-        }
-        return ResolutionProgress::Complete;
+        .map_err(|error| step_bound_v1::classify_refusal_v1(state, error));
+        return finish_atomic_resolution_v1(state, item.source, result);
     }
     if let Some(owner) = faebloom_owner {
         if crate::faebloom_trick_v43::resolve(

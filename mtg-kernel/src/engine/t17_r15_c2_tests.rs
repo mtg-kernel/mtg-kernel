@@ -560,6 +560,164 @@ mod limited {
         assert_eq!(treasures(&treasure_crossed), 0);
     }
 
+    fn owned_trigger_at_bound(
+        state: &GameState,
+        source: ObjectId,
+        receipt: impl Fn(&CommittedEvent) -> bool,
+    ) -> (GameState, GameState) {
+        use crate::step_bound_v1::{late_charges_v1, late_reads_v1};
+        // The resolution scope restores a bound halt even after a spurious
+        // InvalidEffectContinuation. Check its progress before the next advance.
+        let run = |branch: &mut GameState| {
+            late_charges_v1::take_crossings();
+            late_reads_v1::take();
+            let progress = resolve_top_of_stack(branch);
+            (
+                progress,
+                late_charges_v1::take_crossings(),
+                late_reads_v1::take(),
+            )
+        };
+        let ((fit, completed), (crossed, stopped)) = at_bound(state, source, run, receipt);
+        assert_eq!(completed, (ResolutionProgress::Complete, 0, vec![]));
+        assert_eq!(stopped, (ResolutionProgress::Complete, 1, vec![]));
+        assert_eq!(
+            crossed.engine.halted,
+            Some((UnsupportedMechanic::StepBoundExceeded, source))
+        );
+        assert_eq!(
+            crossed.engine.event_history.step_budget_v1().halt_source,
+            Some(source)
+        );
+        (fit, crossed)
+    }
+
+    #[test]
+    fn fake_death_return_and_treasure_crossings_preserve_the_resolving_source() {
+        let (mut state, elves) = fake_death_ready();
+        let source = next_trigger_after_pass(&mut state);
+        assert!(elves.contains(&source));
+        before_resolution(&mut state, source, StackItemKind::TriggeredAbility, &[]);
+        let (fit, returned) = owned_trigger_at_bound(
+            &state,
+            source,
+            zone_receipt(source, Zone::Graveyard, Zone::Battlefield),
+        );
+        let (_, created) = owned_trigger_at_bound(&state, source, |event| {
+            matches!(event, CommittedEvent::CreateToken { controller: P0, .. })
+        });
+        assert_eq!(returned.objects.get(source).zone, Zone::Battlefield);
+        assert_eq!(returned.players[P0.index()].battlefield, vec![source]);
+        assert_eq!(
+            created.players[P0.index()].battlefield,
+            fit.players[P0.index()].battlefield
+        );
+        assert_eq!(fit.players[P0.index()].battlefield.len(), 2);
+        assert_ne!(returned.stack.last().unwrap().source, source);
+    }
+
+    #[test]
+    fn fake_death_aura_completion_stops_before_the_replacement_scan() {
+        use crate::step_bound_v1::{late_charges_v1, late_reads_v1};
+
+        let mut state = world();
+        let host = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+        let aura = put(&mut state, P0, "Witness Protection", Zone::Battlefield);
+        state
+            .attach_object_exact(
+                aura,
+                state.objects.get(aura).zone_change_count,
+                host,
+                state.objects.get(host).zone_change_count,
+            )
+            .unwrap();
+        // Use the existing animated Aura fixture, then actually pay for Fake.
+        let timestamp = next_timestamp(&mut state);
+        state.objects.get_mut(aura).v4.creature_upgrade =
+            Some(crate::standard_creatures_v1::CreatureUpgradeV1 {
+                temporary_creature: Some((4, 4, timestamp)),
+                ..Default::default()
+            });
+        let fake = put(&mut state, P0, "Fake Your Own Death", Zone::Hand);
+        state.players[P0.index()].mana_pool[ManaColor::B.pool_index()] = 2;
+        cast(&mut state, fake);
+        before_resolution(
+            &mut state,
+            fake,
+            StackItemKind::Spell,
+            &[Target::Object(aura)],
+        );
+        assert!(matches!(
+            answer_and_advance(&mut state, Action::Pass),
+            Decision::CastSpellOrPass { .. }
+        ));
+        crate::event::propose_and_commit(
+            &mut state,
+            crate::event::ProposedEvent::zone_change(aura, Zone::Graveyard),
+        );
+        before_resolution(&mut state, aura, StackItemKind::TriggeredAbility, &[]);
+
+        // Let the real driver own the linked Aura operation and select the only host.
+        let run = |branch: &mut GameState| {
+            late_reads_v1::take();
+            late_charges_v1::take_crossings();
+            let decision = answer_and_advance(branch, Action::Pass);
+            (
+                decision,
+                late_charges_v1::take_crossings(),
+                late_reads_v1::take(),
+            )
+        };
+        let ((fit, _), (crossed, stopped)) = at_bound(&state, aura, run, |event| {
+            matches!(event, CommittedEvent::FakeJournalV50 { journal }
+                if matches!(journal.as_ref(), JournalV50::AuraReturnCompleted { selected: Some(_), .. }))
+        });
+        assert_eq!(stopped, (bound_halt(aura), 1, vec![]));
+        assert_eq!(crossed.objects.get(aura).zone, Zone::Battlefield);
+        assert!(crossed.objects.get(aura).tapped);
+        assert_eq!(crossed.players[P0.index()].battlefield.len(), 2);
+        assert_eq!(fit.players[P0.index()].battlefield.len(), 3);
+    }
+
+    #[test]
+    fn paid_panda_crossings_stop_before_the_next_clone_or_journal_row() {
+        use crate::fiendish_panda_v1::custody::JournalV1;
+
+        let mut state = world();
+        let panda = put(&mut state, P0, "Fiendish Panda", Zone::Hand);
+        for (color, amount) in [(ManaColor::W, 1), (ManaColor::B, 1), (ManaColor::C, 2)] {
+            state.players[P0.index()].mana_pool[color.pool_index()] = amount;
+        }
+        cast(&mut state, panda);
+        before_resolution(&mut state, panda, StackItemKind::Spell, &[]);
+        step(&mut state, Action::Pass).unwrap();
+        healer_at_priority(&mut state);
+        assert_eq!(next_trigger_after_pass(&mut state), panda);
+        before_resolution(&mut state, panda, StackItemKind::TriggeredAbility, &[]);
+        for checkpoint in 0..6 {
+            let (fit, crossed) = owned_trigger_at_bound(&state, panda, |event| match event {
+                CommittedEvent::FiendishPandaJournalV1 { journal } => matches!(
+                    (checkpoint, journal.as_ref()),
+                    (0, JournalV1::RemovalInput { .. })
+                        | (1, JournalV1::Removed { .. })
+                        | (2, JournalV1::OperationInput { .. })
+                        | (4, JournalV1::Operation { .. })
+                        | (5, JournalV1::Closed { .. })
+                ),
+                CommittedEvent::PlusOneCountersAdded { object, .. } => {
+                    checkpoint == 3 && *object == panda
+                }
+                _ => false,
+            });
+            assert_eq!(fit.objects.get(panda).counters.plus1_plus1, 1);
+            assert_eq!(
+                crossed.objects.get(panda).counters.plus1_plus1,
+                if checkpoint < 3 { 0 } else { 1 }
+            );
+            assert!(crossed.stack.is_empty());
+        }
+    }
+
     #[test]
     fn soul_shackled_zombie_stops_between_exiles_and_between_life_events() {
         let mut state = world();
