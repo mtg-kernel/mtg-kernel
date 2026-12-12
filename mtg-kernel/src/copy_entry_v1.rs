@@ -6219,9 +6219,8 @@ fn countered_below_evidence_v1(
     let (Zone::Battlefield, _) = zone_and_zcc_at(state, *sprite, entered)? else {
         return None;
     };
-    // Bound at its entry, the trigger may target after the Sprite left
-    // (round 14a); its target row's identity can be the trigger's.
-    if !sprite_trigger_identity_v1(state, ability, entered)
+    // The Sprite may have left before its trigger chose a target.
+    if !sprite_trigger_identity_v1(state, ability, targeted, targeting_controller, at)
         || history[entered..at].iter().any(is_step_boundary)
     {
         return None;
@@ -6408,25 +6407,41 @@ fn sprite_entry_row_v1(
     .then_some(first)
 }
 
-/// Whether `ability`, the identity of the target row of the Spellstutter
-/// Sprite trigger whose Sprite entered at the row `entered`, can be that
-/// trigger's (round 14a of PR #1173, review of e4f95849c, finding 7): an
-/// identity the allocator issued, positive and at most its last
-/// (`engine.rs` `next_stack_item_id`), that no record owns
-/// (`event_uses_stack_item`; target and crime rows only name it), and that
-/// no target or crime row names before the entry, when the trigger did not
-/// yet exist. Not by its order among other identities, which renumbering
-/// changes, and with no source read from the target row, which records
-/// none.
-fn sprite_trigger_identity_v1(state: &GameState, ability: StackItemId, entered: usize) -> bool {
-    ability.0 > 0
-        && ability.0 <= state.engine.next_stack_item_id
-        && state
-            .engine
-            .event_history
-            .iter()
-            .enumerate()
-            .all(|(i, event)| !event_uses_stack_item(event, ability, i >= entered))
+/// A resolved Sprite trigger owns its one target marker and may also
+/// commit a crime when aimed at the opponent's spell. The crime is
+/// logged after targeting and before the counter, under the same player.
+/// No other use can share this identity, including a later activation
+/// whose only trace is its own target marker. B21 preserves row order.
+fn sprite_trigger_identity_v1(
+    state: &GameState,
+    ability: StackItemId,
+    targeted: usize,
+    controller: PlayerId,
+    countered: usize,
+) -> bool {
+    if !stack_item_in_bounds(state, ability, None) {
+        return false;
+    }
+    let mut crime = false;
+    for (i, event) in state.engine.event_history.iter().enumerate() {
+        if i == targeted {
+            continue;
+        }
+        match event {
+            CommittedEvent::CrimeCommitted {
+                player,
+                targeting_stack_item,
+            } if *targeting_stack_item == ability => {
+                if crime || *player != controller || i <= targeted || i >= countered {
+                    return false;
+                }
+                crime = true;
+            }
+            _ if event_uses_stack_item(event, ability, false) => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// The player that a return from a graveyard put the Spellstutter Sprite
