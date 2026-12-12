@@ -789,13 +789,6 @@ jobs:
           if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             export CARGO_BUILD_JOBS=2
           fi
-          # One whole-crate check at a time. --all-targets checks the library
-          # and its test build side by side; the test build holds about 11 GB
-          # before code generation and the library nearly as much, on a 16 GB
-          # runner. Checking the library first leaves the second command only
-          # the test build and the small targets.
-          cargo clippy --release --locked -p mtg-kernel --lib --features eternal-fixtures -- -D warnings
-          cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures,m5-driver-fixtures -- -D warnings
           # Check that countering, retargeting, accepting a draw count or
           # revealing a card cannot continue past the step bound.
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
@@ -846,6 +839,13 @@ jobs:
             engine::t17_event_adapter_tests::resolution::room_entry_stops_ \
             engine::t17_r15_c1_tests::token_standstill_crossings_ \
             engine::t17_event_adapter_tests::selections::beseech_stops_
+          # One whole-crate check at a time. --all-targets checks the library
+          # and its test build side by side; the test build holds about 11 GB
+          # before code generation and the library nearly as much, on a 16 GB
+          # runner. Checking the library first leaves the second command only
+          # the test build and the small targets.
+          cargo clippy --release --locked -p mtg-kernel --lib --features eternal-fixtures -- -D warnings
+          cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures,m5-driver-fixtures -- -D warnings
           # Reuse the Eternal library binary for Storm restore, replay,
           # controller changes, infoset export and identity renumbering.
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures engine::tests::storm_ a_flusterstorm_copy_aimed_at_its_own_spell_restores_and_plays_on redirected_storm:: storm_copy_finalizations_export_and_restore
