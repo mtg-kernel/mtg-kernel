@@ -437,3 +437,116 @@ fn minsc_sacrifice_and_reflexive_damage_stop_before_their_journals() {
         CommittedEvent::EternalOwnedDrawV1 { journal } if matches!(**journal,
             crate::eternal_cards_v1::owned_draws_v1::JournalV1::MinscDamageCompleted { .. }))));
 }
+
+/// Keep the held continuation observable. E3 settles the halt even if a leaf
+/// has already staged a choice after the crossing.
+fn vapor_at_receipt(
+    origin: &GameState,
+    held: &EffectContinuation,
+    run: impl Fn(&mut GameState, &mut EffectContinuation) -> Result<bool, String>,
+    receipt: impl Fn(&CommittedEvent) -> bool,
+) -> ((GameState, EffectContinuation), GameState) {
+    use crate::step_bound_v1::{late_reads_v1, work_exceeded_v1, RECONSTRUCTION_CROSSED_V1};
+
+    let (fit, (crossed, _)) = around_receipt(
+        origin,
+        |s| {
+            let mut pending = held.clone();
+            late_charges_v1::take();
+            late_charges_v1::take_crossings();
+            late_reads_v1::take();
+            late_writes_v1::take();
+            let result = run(s, &mut pending);
+            let charges = late_charges_v1::take();
+            let reads = late_reads_v1::take();
+            let writes = late_writes_v1::take();
+            assert!(charges.is_empty(), "{charges:?}");
+            assert!(reads.is_empty(), "{reads:?}");
+            assert!(writes.is_empty(), "{writes:?}");
+            let crossed = work_exceeded_v1(s);
+            assert_eq!(late_charges_v1::take_crossings(), u64::from(crossed));
+            if crossed {
+                assert_eq!(steps_since_decision_v1(s), STEP_BOUND_V1 + 1);
+                assert_eq!(result.unwrap_err(), RECONSTRUCTION_CROSSED_V1);
+                assert_eq!(
+                    s.engine.halted,
+                    Some((UnsupportedMechanic::StepBoundExceeded, held.ctx.source))
+                );
+                assert!(pending.choice.is_none());
+            } else {
+                assert_eq!(s.engine.halted, None);
+                assert!(result.unwrap());
+                assert!(pending.choice.is_some());
+            }
+            pending
+        },
+        receipt,
+    );
+    (fit, crossed)
+}
+
+#[test]
+fn chain_of_vapor_stops_at_return_sacrifice_marker_and_land_move() {
+    use crate::eternal_vintage_e7b_v1::E7bChoiceV1;
+
+    let mut state = world();
+    let source = put(&mut state, P0, "Chain of Vapor", Zone::Hand);
+    let target = put(&mut state, P1, "Wild Mongrel", Zone::Battlefield);
+    let land = put(&mut state, P1, "Island", Zone::Battlefield);
+    let other = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    add_mana(&mut state, &[(ManaColor::U, 1)]);
+    begin_cast(&mut state, P0, source);
+    apply_choose_target(&mut state, Target::Object(target)).unwrap();
+    finalize_cast(&mut state, Vec::new()).unwrap();
+    let item = resolving(&mut state, source, StackItemKind::Spell);
+    let pending = held(&state, item);
+    let op = EternalOpV1::E7bV1(E7bOpV1::ChainOfVaporV1);
+
+    let ((returned, mut pending), stopped) = vapor_at_receipt(
+        &state,
+        &pending,
+        |s, p| e3::drive(s, p, &op, vec![]),
+        moved(target, Zone::Battlefield, Zone::Hand),
+    );
+    assert_eq!(stopped.objects.get(target).zone, Zone::Hand);
+    assert_eq!(stopped.objects.get(land).zone, Zone::Battlefield);
+    assert_eq!(steps_since_decision_v1(&returned), STEP_BOUND_V1);
+    let choice = take_choice(&mut pending);
+    assert_eq!(
+        choice.kind,
+        e3::E3ChoiceKindV1::E7bV1(E7bChoiceV1::ChainSacrificeV1)
+    );
+    assert_eq!(choice.player, P1);
+    assert_eq!(choice.candidates, [Target::Object(land)]);
+
+    let sacrifice = |s: &mut GameState, p: &mut EffectContinuation| {
+        e3::finish_selection(s, p, &choice, &[Target::Object(land)])
+    };
+    let ((marker_fit, _), marker_crossed) = vapor_at_receipt(
+        &returned,
+        &pending,
+        sacrifice,
+        |e| matches!(e, CommittedEvent::Sacrificed { object, controller_before: P1, .. } if *object == land),
+    );
+    assert_eq!(marker_crossed.objects.get(land).zone, Zone::Battlefield);
+
+    let ((paid, mut next), move_crossed) = vapor_at_receipt(
+        &returned,
+        &pending,
+        sacrifice,
+        moved(land, Zone::Battlefield, Zone::Graveyard),
+    );
+    // With the marker at 65,536 the move itself is the crossing record.
+    assert_eq!(steps_since_decision_v1(&marker_fit), STEP_BOUND_V1 + 1);
+    assert_eq!(marker_fit, move_crossed);
+    assert_eq!(move_crossed.objects.get(land).zone, Zone::Graveyard);
+    assert_eq!(steps_since_decision_v1(&paid), STEP_BOUND_V1);
+    assert_eq!(paid.objects.get(land).zone, Zone::Graveyard);
+    let copy = take_choice(&mut next);
+    assert_eq!(
+        copy.kind,
+        e3::E3ChoiceKindV1::E7bV1(E7bChoiceV1::ChainCopyTargetV1)
+    );
+    assert_eq!(copy.player, P1);
+    assert_eq!(copy.candidates, [Target::Object(other)]);
+}

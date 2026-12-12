@@ -154,6 +154,72 @@ fn tamiyo_stops_in_exile_before_returning_transformed() {
 }
 
 #[test]
+fn tamiyo_ultimate_stops_on_the_last_draw_before_lifting_the_hand_limit() {
+    let mut state = world();
+    let source = put(
+        &mut state,
+        P0,
+        "Tamiyo, Inquisitive Student",
+        Zone::Battlefield,
+    );
+    for _ in 0..6 {
+        put(&mut state, P0, "Island", Zone::Library);
+    }
+    for _ in 0..3 {
+        event::propose_and_commit(&mut state, event::ProposedEvent::draw(P0));
+    }
+    drive_to_item(
+        &mut state,
+        source,
+        StackItemKind::TriggeredAbility,
+        None,
+        &[],
+    );
+    assert_eq!(
+        resolve_top_of_stack(&mut state),
+        ResolutionProgress::Complete
+    );
+    assert_eq!(state.objects.get(source).v4.face_index, 1);
+    crate::planeswalker_v1::change_loyalty(&mut state, source, 5);
+    assert_eq!(crate::planeswalker_v1::loyalty(&state, source), Some(7));
+    issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 2)).unwrap();
+    drive_to_item(
+        &mut state,
+        source,
+        StackItemKind::ActivatedAbility,
+        None,
+        &[],
+    );
+    assert_eq!(state.objects.get(source).zone, Zone::Graveyard);
+
+    // No replacement choice. The second draw of the three-card library
+    // commits even when its receipt crosses, but the hand-size change waits.
+    let library = &state.players[0].library;
+    assert_eq!(library.len(), 3);
+    let unlimited = |s: &GameState| {
+        s.eternal_v1
+            .as_ref()
+            .is_some_and(|eternal| eternal.no_maximum_hand_size[0])
+    };
+    assert!(!unlimited(&state));
+    let (fits, crossed) = boundary(
+        &state,
+        source,
+        resolve_top_of_stack,
+        |e| matches!(e, CommittedEvent::Draw { player: P0, object: Some(card) } if *card == library[1]),
+    );
+    for branch in [&fits, &crossed] {
+        assert!(branch.stack.is_empty());
+        assert!(branch.engine.pending_effect.is_none());
+        assert_eq!(branch.players[0].library, library[2..]);
+        assert!(branch.players[0].hand.ends_with(&library[..2]));
+        assert_eq!(branch.players[0].draws_this_turn, 5);
+    }
+    assert!(unlimited(&fits));
+    assert!(!unlimited(&crossed));
+}
+
+#[test]
 fn emrakul_graveyard_batch_stops_before_the_second_move_and_shuffle() {
     let mut state = world();
     // Two library cards, so a shuffle consumes randomness.

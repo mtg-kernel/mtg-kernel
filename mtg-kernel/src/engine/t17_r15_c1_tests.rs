@@ -362,6 +362,51 @@ fn dungeon_room(state: &mut GameState, dungeon: u16, previous: u16, next: Option
 }
 
 #[test]
+fn disruptor_flute_entry_crossing_stops_before_recording_the_name() {
+    let mut state = world();
+    let flute = put(&mut state, P0, "Disruptor Flute", Zone::Hand);
+    state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+    issue_and_step_for_test(&mut state, Action::CastSpell(flute)).unwrap();
+
+    let named = card_def::card_id_by_name("Strip Mine").unwrap();
+    let groups = crate::eternal_vintage_v1::nameable_definitions();
+    let group = groups.iter().position(|ids| ids.contains(&named)).unwrap();
+    let index = groups[group].iter().position(|&id| id == named).unwrap();
+    let expect_choice = |state: &mut GameState, count: usize| {
+        let prompt = pass_until(state, |_, decision| {
+            matches!(decision, Decision::ChooseEffectOption { .. })
+        });
+        assert!(matches!(prompt,
+            Decision::ChooseEffectOption { player: P0, source, option_count }
+            if source == flute && usize::from(option_count) == count));
+    };
+    expect_choice(&mut state, groups.len());
+    step(&mut state, Action::ChooseEffectOption(group as u16)).unwrap();
+    expect_choice(&mut state, groups[group].len());
+    let ((fit, _), (crossed, stopped)) = at_bound(
+        &state,
+        flute,
+        |state| answer_and_advance(state, Action::ChooseEffectOption(index as u16)),
+        |event| move_receipt(event, flute, Zone::Stack, Zone::Battlefield),
+    );
+    assert_eq!(stopped, bound_halt(flute));
+    let live = fit.objects.get(flute);
+    let link = crate::state::ObjectLinkV4 {
+        object: flute,
+        zone_change_count: live.zone_change_count,
+    };
+    assert_eq!(live.zone, Zone::Battlefield);
+    assert_eq!(
+        fit.eternal_v1.as_ref().unwrap().s1a.flute_names,
+        [(link, named)]
+    );
+    assert!(crossed
+        .eternal_v1
+        .as_ref()
+        .is_none_or(|e| e.s1a.flute_names.is_empty()));
+}
+
+#[test]
 fn dungeon_entry_receipt_crossing_keeps_the_prior_room_marker() {
     let mut state = world();
     let acererak = cast_acererak(&mut state);
