@@ -5312,9 +5312,19 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// the entry and that move, nothing else enters the battlefield, leaves the
 /// stack, is cast or is published (`return_interval_crossed_v1`), and there
 /// is exactly one life loss of the caster, of the card's printed mana value
-/// (Reanimate's own, `ReanimateV1`), which is positive. A spell merely
-/// waiting on the stack (another resolution first), a fizzle (no loss) or an
-/// unrelated loss shows nothing, and the entry row's own controller stands.
+/// (Reanimate's own, `ReanimateV1`), when that value is positive. A spell
+/// merely waiting on the stack (another resolution first), a fizzle (no
+/// loss) or an unrelated loss shows nothing, and the entry row's own
+/// controller stands.
+///
+/// `ReanimateV1` loses life only for a positive value (rulings 1426-1436),
+/// so a card of mana value zero leaves no loss to show the resolution. Its
+/// return counts only when its printing is a creature card (Reanimate's
+/// legal target), the caster loses no life between the entry and that move,
+/// and from the cast to the entry nothing but the spell's own cast rows
+/// could stand for another return, cast or resolution: the spell's whole
+/// stay on the stack then shows this return alone, never a fizzle after a
+/// different return while it waited.
 fn spell_resolved_return_v1(
     state: &GameState,
     cast_at: usize,
@@ -5335,12 +5345,12 @@ fn spell_resolved_return_v1(
     }) else {
         return false;
     };
-    let Some(value) = physical_printing_v1(state, card.0)
+    let Some(definition) = physical_printing_v1(state, card.0)
         .and_then(|printing| CARD_DEFS.get(usize::from(printing)))
-        .map(|definition| i32::from(definition.mana_value))
     else {
         return false;
     };
+    let value = i32::from(definition.mana_value);
     let losses: Vec<i32> = (entry + 1..resolved)
         .filter_map(|i| match history.get(i) {
             Some(CommittedEvent::LifeLoss { player, amount }) if *player == receipt.controller => {
@@ -5349,9 +5359,17 @@ fn spell_resolved_return_v1(
             _ => None,
         })
         .collect();
-    value > 0
-        && losses == [value]
-        && !(entry + 1..resolved).any(|i| return_interval_crossed_v1(history.get(i)))
+    let paid = if value > 0 {
+        losses == [value]
+    } else {
+        losses.is_empty()
+            && definition.has_type(crate::card_def::CardType::Creature)
+            && (cast_at + 1..entry).all(|i| match history.get(i) {
+                Some(CommittedEvent::SpellCast { spell, .. }) => *spell == receipt.spell,
+                event => !return_interval_crossed_v1(event),
+            })
+    };
+    paid && !(entry + 1..resolved).any(|i| return_interval_crossed_v1(history.get(i)))
         && matches!(
             history.get(resolved),
             Some(CommittedEvent::ZoneChange {
@@ -5982,7 +6000,13 @@ fn departed_with_entry_return_v1(
 ///   unless `bound`: the engine's record pairing this Necromancy
 ///   incarnation with `object`'s entering incarnation shows that a
 ///   different card's return did not spend the trigger (rulings 1416-1425).
-///   One that left it for another zone is a possible lost target.
+///   One that left it for another zone is a possible lost target. A
+///   different card's return that a graveyard-return publication in between
+///   accounts for, its return slot naming that graveyard incarnation
+///   (`graveyard_target_slot_v1`, as `completed_responses_v1` reads it, each
+///   slot used once), need not have spent the trigger either (rulings
+///   1426-1436); the card could still have been its unrecorded target, so it
+///   too is a possible lost target.
 /// - A spell countering a target triggered ability (`ability_counter_v1`)
 ///   cast after the entry completes when it leaves the stack with no spell
 ///   cast after it still there, its departure and not its printing alone
@@ -6008,6 +6032,9 @@ fn unspent_entry_trigger_v1(
     // Whether a possible target left its graveyard for another zone, or a
     // completed ability counter possibly countered the trigger.
     let mut possibly_spent = false;
+    // Return-slot targets of graveyard-return publications in between, at
+    // their graveyard generation then; each accounts for one return.
+    let mut targeted: Vec<(ObjectId, u32)> = Vec::new();
     for i in entered + 1..entry {
         let event = history.get(i)?;
         match event {
@@ -6050,28 +6077,50 @@ fn unspent_entry_trigger_v1(
                 to,
                 ..
             } => {
+                let before = zone_and_zcc_before(state, *moved, i);
                 if creature_card_v1(state, *moved)
-                    && zone_and_zcc_before(state, *moved, i).is_some_and(|before| {
+                    && before.is_some_and(|before| {
                         zone_and_zcc_at(state, *moved, entered) == Some(before)
                     })
                 {
+                    let slot = targeted.iter().position(|&(card, generation)| {
+                        card == *moved && before == Some((Zone::Graveyard, generation))
+                    });
                     if *to != Zone::Battlefield {
                         possibly_spent = true;
-                    } else if !bound || *moved == object {
+                    } else if *moved == object {
+                        return None;
+                    } else if let Some(at) = slot {
+                        targeted.remove(at);
+                        possibly_spent = true;
+                    } else if !bound {
                         return None;
                     }
                 }
             }
             CommittedEvent::CopyProducerAbilityPublishedV1 { publication } => {
-                if matches!(
-                    registered_route(publication.source.card_def),
-                    Some(Route::ResolvingAbility {
-                        from: Zone::Graveyard,
-                        ..
-                    })
-                ) && publication.targets.contains(&Target::Object(object))
+                if let Some(Route::ResolvingAbility {
+                    from: Zone::Graveyard,
+                    targeted: by_target,
+                    ..
+                }) = registered_route(publication.source.card_def)
                 {
-                    return None;
+                    if publication.targets.contains(&Target::Object(object)) {
+                        return None;
+                    }
+                    let slot = if by_target {
+                        graveyard_target_slot_v1(publication.source.card_def)
+                            .and_then(|slot| publication.targets.get(slot))
+                    } else {
+                        None
+                    };
+                    if let Some(Target::Object(returned)) = slot {
+                        if let Some((Zone::Graveyard, generation)) =
+                            zone_and_zcc_at(state, *returned, i)
+                        {
+                            targeted.push((*returned, generation));
+                        }
+                    }
                 }
             }
             _ => {}
