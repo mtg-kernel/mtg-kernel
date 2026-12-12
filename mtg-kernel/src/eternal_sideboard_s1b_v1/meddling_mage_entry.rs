@@ -602,13 +602,12 @@ impl MetamorphCopyV1 {
             .unwrap_or(entry + 1);
         crate::copy_entry_v1::zone_and_zcc_from(state, self.copied.source, scan_from)
             == Some((Zone::Battlefield, self.copied.zone_change_count))
-            && (live.card_def == self.copied.card_def
-                || crate::standard_cards_v1::had_card_def(
-                    state,
-                    self.copied.source,
-                    self.copied.zone_change_count,
-                    self.copied.card_def,
-                ))
+            && crate::copy_entry_v1::incarnation_had_card_def_v1(
+                state,
+                self.copied.source,
+                self.copied.zone_change_count,
+                self.copied.card_def,
+            )
     }
 
     fn is_discard_companion_event(ev: &CommittedEvent, discard_at: usize) -> bool {

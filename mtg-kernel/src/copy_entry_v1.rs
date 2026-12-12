@@ -1069,9 +1069,8 @@ fn any_object_named_on_battlefield_prior_to(state: &GameState, name: &str, at: u
     let Some(target_id) = card_id_by_name(name) else {
         return false;
     };
-    let matches_def = |id: ObjectId, live: &crate::state::GameObject, zcc: u32| -> bool {
-        live.card_def == target_id
-            || crate::standard_cards_v1::had_card_def(state, id, zcc, target_id)
+    let matches_def = |id: ObjectId, _live: &crate::state::GameObject, zcc: u32| -> bool {
+        incarnation_had_card_def_v1(state, id, zcc, target_id)
     };
     if state.objects.iter().any(|(id, live)| {
         matches!(
@@ -1128,13 +1127,12 @@ pub(crate) fn validate_ability_countered_receipt(
                 && state.objects.try_get(producer.source).is_some_and(|live| {
                     live.owner == producer.owner
                         && live.zone_change_count >= producer.zone_change_count
-                        && (live.card_def == producer.card_def
-                            || crate::standard_cards_v1::had_card_def(
-                                state,
-                                producer.source,
-                                producer.zone_change_count,
-                                producer.card_def,
-                            ))
+                        && incarnation_had_card_def_v1(
+                            state,
+                            producer.source,
+                            producer.zone_change_count,
+                            producer.card_def,
+                        )
                 })
                 && object_was_link_on_battlefield_prior_to(state, link, at)
         }
@@ -1222,19 +1220,10 @@ pub(crate) fn validate_ability_countered_receipt(
                 else {
                     return false;
                 };
-                let Some(live) = state.objects.try_get(*object) else {
-                    return false;
-                };
                 matches!(
                     zone_and_zcc_before(state, *object, i),
                     Some((crate::state::Zone::Battlefield, zcc))
-                        if live.card_def == vaultborn_id
-                            || crate::standard_cards_v1::had_card_def(
-                                state,
-                                *object,
-                                zcc,
-                                vaultborn_id,
-                            )
+                        if incarnation_had_card_def_v1(state, *object, zcc, vaultborn_id)
                 )
             })
         }
@@ -1700,7 +1689,11 @@ pub(crate) fn cannot_transform_in_place(state: &GameState, object: ObjectId) -> 
 /// Reconstruct the zone and generation before history index `start`.
 /// Draws, zone changes and validated casts each move the object once.
 /// A pending cast has moved to the stack. Either rollback record covers
-/// both moves of an aborted cast. Phasing preserves the incarnation.
+/// both moves of an aborted cast, from the zone it announced from to the
+/// zone it restored: Harvester's from its checked announcement, the other
+/// from the object's nearest earlier movement (`abort_origin_v1`; rulings
+/// 1017-1028 on PR #1173), since a failed Madness cast restores to the
+/// graveyard what its discard exiled. Phasing preserves the incarnation.
 pub(crate) fn zone_and_zcc_from(
     state: &GameState,
     object: ObjectId,
@@ -1755,24 +1748,47 @@ pub(crate) fn zone_and_zcc_from(
                     return None;
                 }
                 // The matching Harvester announcement has no separate move.
-                // Madness can restore to a different zone from the origin.
-                let origin =
-                    if let CommittedEvent::HarvesterCastReversedV1 { announcement, .. } = event {
-                        let at = usize::try_from(*announcement).ok()?;
-                        let CommittedEvent::HarvesterCastAnnouncedV1 { cast } = history.get(at)?
-                        else {
-                            return None;
-                        };
-                        if at >= start.checked_add(offset)?
-                            || cast.source != object
-                            || cast.stack_generation.checked_add(1) != Some(generation)
-                        {
-                            return None;
-                        }
-                        cast.origin.origin_zone
-                    } else {
-                        zone
+                // The restored zone, validated above, may differ from the
+                // origin: a failed Madness cast restores to the graveyard.
+                let origin = if let CommittedEvent::HarvesterCastReversedV1 {
+                    announcement, ..
+                } = event
+                {
+                    let at = usize::try_from(*announcement).ok()?;
+                    let CommittedEvent::HarvesterCastAnnouncedV1 { cast } = history.get(at)? else {
+                        return None;
                     };
+                    if at >= start.checked_add(offset)?
+                        || cast.source != object
+                        || cast.stack_generation.checked_add(1) != Some(generation)
+                    {
+                        return None;
+                    }
+                    cast.origin.origin_zone
+                } else {
+                    let origin = abort_origin_v1(state, object, start.checked_add(offset)?, zone)?;
+                    // `engine::abort_cast` restores a cast to its origin,
+                    // or a failed Madness cast from exile to the graveyard
+                    // (the prestate of a Madness cast requires a madness
+                    // cost); any other pair contradicts the nearest
+                    // evidence (rulings 1039-1048 on PR #1173).
+                    // The card in exile is its physical printing, whatever a
+                    // later incarnation's copy layer shows today (rulings
+                    // 1053-1062).
+                    let madness = origin == Zone::Exile
+                        && zone == Zone::Graveyard
+                        && (if live.v4.is_token {
+                            Some(live.card_def)
+                        } else {
+                            physical_printing_v1(state, object)
+                        })
+                        .and_then(|printing| crate::card_def::CARD_DEFS.get(usize::from(printing)))
+                        .is_some_and(|def| def.madness_cost.is_some());
+                    if origin != zone && !madness {
+                        return None;
+                    }
+                    origin
+                };
                 (origin, 2)
             }
             _ => continue,
@@ -1781,6 +1797,77 @@ pub(crate) fn zone_and_zcc_from(
         zone = from;
     }
     Some((zone, generation))
+}
+
+/// The zone an aborted cast of `object` announced from, for the rollback
+/// row at `at` that restored it to `restored` (rulings 1017-1028 on PR
+/// #1173): the destination of the object's nearest earlier movement (a zone
+/// change's destination, a draw's hand, or an earlier rollback's restored
+/// zone), read backwards from the row and stopping there, so a newer
+/// movement is never skipped for older evidence. A cast or a creation there
+/// is no origin (None). With no earlier movement in the history the cast
+/// left the zone it returned to. A failed Madness cast so reads the exile
+/// its discard made, and an ordinary graveyard cast its graveyard; the
+/// read is bounded by the distance back to that movement. The caller then
+/// requires a pair the engine restores: the origin itself, or exile to the
+/// graveyard for a card with a madness cost.
+fn abort_origin_v1(
+    state: &GameState,
+    object: ObjectId,
+    at: usize,
+    restored: crate::state::Zone,
+) -> Option<crate::state::Zone> {
+    for event in state.engine.event_history[..at].iter().rev() {
+        match event {
+            CommittedEvent::ZoneChange {
+                object: moved, to, ..
+            } if *moved == object => return Some(*to),
+            CommittedEvent::Draw {
+                object: Some(drawn),
+                ..
+            } if *drawn == object => return Some(Zone::Hand),
+            CommittedEvent::PaidCostCardCastAbortedV1 { restored: earlier }
+            | CommittedEvent::HarvesterCastReversedV1 {
+                restored: earlier, ..
+            } if earlier.object == object => return Some(earlier.expected_zone),
+            CommittedEvent::SpellCast { spell, .. } if *spell == object => return None,
+            CommittedEvent::CreateToken {
+                object: created, ..
+            } if *created == object => return None,
+            _ => {}
+        }
+    }
+    Some(restored)
+}
+
+/// Whether retained copy evidence that rewinds `object`'s movement history
+/// names it (rulings 1017-1028 on PR #1173): a Phyrexian Metamorph copy's
+/// copied source (every producer), an entry, Absorbing Man or token copy's
+/// donor, or a Saheeli application's model. Indexed reads; a copy of
+/// something else, a card name or a Madness ability is no reference.
+pub(crate) fn names_retained_copy_donor_v1(state: &GameState, object: ObjectId) -> bool {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[
+            EventKindV1::CopyEntryProvenanceV1,
+            EventKindV1::MeddlingMageEntryV1,
+        ])
+        .any(|(_, event)| match event {
+            CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
+                ProvenanceV1::EntryCopyApplied { donor, .. }
+                | ProvenanceV1::AbsorbingCopyApplied { donor, .. }
+                | ProvenanceV1::TokenCopyCreated { donor, .. } => donor.object == object,
+                ProvenanceV1::SaheeliApplied { model, .. } => model.object == object,
+                _ => false,
+            },
+            CommittedEvent::MeddlingMageEntryV1 { journal } => matches!(
+                journal.as_ref(),
+                JournalV1::MetamorphCopied { copy, .. } if copy.copied.source == object
+            ),
+            _ => false,
+        })
 }
 
 fn zone_and_zcc_at(
@@ -1811,11 +1898,7 @@ fn object_was_named_on_battlefield_at(
     let Some((crate::state::Zone::Battlefield, zcc_at)) = zone_and_zcc_at(state, object, at) else {
         return false;
     };
-    let Some(live) = state.objects.try_get(object) else {
-        return false;
-    };
-    live.card_def == target_id
-        || crate::standard_cards_v1::had_card_def(state, object, zcc_at, target_id)
+    incarnation_had_card_def_v1(state, object, zcc_at, target_id)
 }
 
 fn any_permanent_named_on_battlefield_at(
@@ -1827,15 +1910,14 @@ fn any_permanent_named_on_battlefield_at(
     let Some(target_id) = card_id_by_name(name) else {
         return false;
     };
-    state.objects.iter().any(|(id, live)| {
+    state.objects.iter().any(|(id, _)| {
         if Some(id) == exclude {
             return false;
         }
         let Some((crate::state::Zone::Battlefield, zcc_at)) = zone_and_zcc_at(state, id, at) else {
             return false;
         };
-        live.card_def == target_id
-            || crate::standard_cards_v1::had_card_def(state, id, zcc_at, target_id)
+        incarnation_had_card_def_v1(state, id, zcc_at, target_id)
     })
 }
 
@@ -2131,16 +2213,33 @@ fn turn_window_containing(state: &GameState, at: usize) -> (usize, usize) {
     (start, end)
 }
 
-fn link_could_have_card_def(state: &GameState, link: ObjectLinkV4, card_def: u16) -> bool {
-    state.objects.try_get(link.object).is_some_and(|live| {
+/// Whether the incarnation `generation` of `object` possibly had
+/// `card_def` (rulings 1053-1062 on PR #1173): while that incarnation is the
+/// live one, its live definition; after a generation change, for a nontoken
+/// card, its physical printing (`physical_printing_v1`, which no copy layer
+/// of the later incarnation changes) and never today's definition, which a
+/// later incarnation's copy layer can borrow; and for any incarnation a
+/// definition a copy effect recorded for it
+/// (`standard_cards_v1::had_card_def`).
+pub(crate) fn incarnation_had_card_def_v1(
+    state: &GameState,
+    object: ObjectId,
+    generation: u32,
+    card_def: u16,
+) -> bool {
+    let Some(live) = state.objects.try_get(object) else {
+        return false;
+    };
+    let own = if live.zone_change_count == generation || live.v4.is_token {
         live.card_def == card_def
-            || crate::standard_cards_v1::had_card_def(
-                state,
-                link.object,
-                link.zone_change_count,
-                card_def,
-            )
-    })
+    } else {
+        physical_printing_v1(state, object) == Some(card_def)
+    };
+    own || crate::standard_cards_v1::had_card_def(state, object, generation, card_def)
+}
+
+fn link_could_have_card_def(state: &GameState, link: ObjectLinkV4, card_def: u16) -> bool {
+    incarnation_had_card_def_v1(state, link.object, link.zone_change_count, card_def)
 }
 
 /// The checks of an Absorbing Man copy record at `at` that read the record
@@ -6992,15 +7091,12 @@ fn donor_land_animated_at_entry(
             }
             zone_and_zcc_at(state, host.object, at)
                 == Some((crate::state::Zone::Battlefield, host.zone_change_count))
-                && state.objects.try_get(host.object).is_some_and(|live| {
-                    live.card_def == *card_def
-                        || crate::standard_cards_v1::had_card_def(
-                            state,
-                            host.object,
-                            host.zone_change_count,
-                            *card_def,
-                        )
-                })
+                && incarnation_had_card_def_v1(
+                    state,
+                    host.object,
+                    host.zone_change_count,
+                    *card_def,
+                )
         })
 }
 
@@ -7044,8 +7140,7 @@ fn donor_type_granted_at_entry(
                     else {
                         return false;
                     };
-                    let is_aura = live.card_def == aura_id
-                        || crate::standard_cards_v1::had_card_def(state, id, zcc_at, aura_id);
+                    let is_aura = incarnation_had_card_def_v1(state, id, zcc_at, aura_id);
                     is_aura
                         && (!donor_same_incarnation
                             || live.zone != crate::state::Zone::Battlefield

@@ -43390,9 +43390,16 @@ fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMeth
 
 /// Issue #1030 (CR 400.7): an aborted cast moves its card to the stack and
 /// back, two zone changes that commit no `ZoneChange` or `SpellCast` event.
-/// Record the restored incarnation when a stack payment or a retained
-/// copy-producer publication (#1107) needs to reconstruct these moves.
-/// Harvester's reversal since `rollback_from` already covers both moves.
+/// Record the restored incarnation when a stack payment, a retained
+/// copy-producer publication (#1107) or retained copy evidence that rewinds
+/// the card's movements (a Metamorph's copied source, an entry, Absorbing
+/// Man or token copy's donor, Saheeli's model:
+/// `copy_entry_v1::names_retained_copy_donor_v1`, rulings 1017-1028 on PR
+/// #1173) needs to reconstruct these moves. The card is restored to its
+/// origin, or to the graveyard for a failed Madness cast from exile; the
+/// rewind reads the origin from the card's nearest earlier movement.
+/// Harvester's reversal since `rollback_from` already covers both moves,
+/// and takes precedence; any overlap of the other reasons writes one row.
 fn record_paid_cost_card_cast_abort_v1(
     state: &mut GameState,
     spell: ObjectId,
@@ -43425,6 +43432,7 @@ fn record_paid_cost_card_cast_abort_v1(
                 matches!(event, CommittedEvent::CopyProducerAbilityPublishedV1 { publication }
             if publication.source.source == spell)
             })
+        && !crate::copy_entry_v1::names_retained_copy_donor_v1(state, spell)
     {
         return;
     }
