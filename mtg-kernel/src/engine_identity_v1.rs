@@ -18,8 +18,9 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 9 resumes spell copies after discard and preserves the departing form
-/// and controller for copied damage sources and Parallax Wave (#945).
+/// 9 resumes spell copies after discard, preserves the departing form and
+/// controller for copied damage sources and Parallax Wave, and checks
+/// granted waterbend payments against available mana sources (#945).
 ///
 /// 8 places the reflexive Guide of Souls trigger before priority after
 /// the energy payment, even when that payment emits no event (#1131).
