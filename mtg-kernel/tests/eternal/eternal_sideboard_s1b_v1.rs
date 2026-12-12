@@ -2856,10 +2856,9 @@ fn meddling_mage_name_precedes_paid_metamorph_copy_entry_both_seats() {
     use mtg_kernel::card_def::CardType;
     use mtg_kernel::event::CommittedEvent;
 
-    for actor in [P0, P1] {
-        let mut state = paid_meddling_against(actor, "Lava Dart", &["Island"; 20]);
-        let donor = state.players[actor.opponent().index()].battlefield[0];
-        let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+    // Keep the Dress Down branch and the two snapshot decodes in separate
+    // frames. Their GameState temporaries overflow a debug test thread together.
+    fn check_suppressed(state: &GameState, actor: PlayerId, metamorph: ObjectId) {
         let mut suppressed = state.clone();
         let dress = put(&mut suppressed, actor, "Dress Down", Zone::Hand);
         pool(&mut suppressed, actor, &[ManaColor::U, ManaColor::U], 4);
@@ -2884,6 +2883,13 @@ fn meddling_mage_name_precedes_paid_metamorph_copy_entry_both_seats() {
             suppressed.eternal_v1.as_ref().unwrap().s1b.mage_names.len(),
             1
         );
+    }
+
+    for actor in [P0, P1] {
+        let mut state = paid_meddling_against(actor, "Lava Dart", &["Island"; 20]);
+        let donor = state.players[actor.opponent().index()].battlefield[0];
+        let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+        check_suppressed(&state, actor, metamorph);
 
         pool(&mut state, actor, &[ManaColor::U], 3);
         cast(&mut state, metamorph, &[]);
@@ -2909,8 +2915,7 @@ fn meddling_mage_name_precedes_paid_metamorph_copy_entry_both_seats() {
         assert!(!state.engine.event_history.iter().any(|event| matches!(event,
             CommittedEvent::ZoneChange { object, to: Zone::Battlefield, .. } if *object == metamorph)));
 
-        let snapshot = serde_json::to_vec(&state).unwrap();
-        state = serde_json::from_slice(&snapshot).unwrap();
+        state = roundtrip_snapshot(&state);
         choose_mage_name(&mut state, actor, "Lightning Bolt");
         settled(&mut state);
         assert_eq!(zone(&state, metamorph), Zone::Battlefield);
@@ -2955,8 +2960,7 @@ fn meddling_mage_name_precedes_paid_metamorph_copy_entry_both_seats() {
             }
         }
         assert_eq!(edits, 2);
-        let mut forged: GameState = serde_json::from_value(forged).unwrap();
-        assert!(engine::step(&mut forged, Action::Pass).is_err());
+        assert_copy_restore_refused(forged, Action::Pass);
 
         let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
         let disenchant = put(&mut state, actor, "Disenchant", Zone::Hand);
