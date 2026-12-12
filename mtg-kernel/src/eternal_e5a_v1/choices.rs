@@ -290,6 +290,19 @@ pub(crate) fn drive(
             })?;
             Ok(false)
         }
+        E5aOpV1::FlashPayV1 { .. } | E5aOpV1::FlashSacrificeV1 { .. } => {
+            // The creature's entry triggered as it entered (CR 603.2), and
+            // Flash's sacrifice must not lose those abilities before the
+            // resolution's checkpoint puts them on the stack. A paid
+            // creature stays, so the ordinary checkpoint still sees it.
+            if super::execute::flash_sacrifices(op, &continuation.ctx, state)
+                && !capture_before_exile(state, continuation)
+            {
+                return Ok(false);
+            }
+            execute(op, &continuation.ctx, state);
+            Ok(false)
+        }
         other => {
             execute(other, &continuation.ctx, state);
             Ok(false)
@@ -360,10 +373,12 @@ fn kozilek(
     }
 }
 
-/// Match the draw's triggers while the legal exile targets are in their
-/// original zones (CR 603.2). Hold them until the resolution's checkpoint
-/// so they are ordered under APNAP with the exile's triggers (CR 603.3b).
-/// Returns whether the exile can proceed.
+/// Match the triggers of the resolution's events so far (Kozilek's
+/// Command's draw, the entry of Flash's creature) while the objects the next
+/// departure moves are in their original zones (CR 603.2). Hold them until
+/// the resolution's checkpoint so they are ordered under APNAP with the
+/// departure's triggers (CR 603.3b). Returns whether the departure can
+/// proceed.
 fn capture_before_exile(state: &mut GameState, continuation: &EffectContinuation) -> bool {
     if !state.engine.event_log.is_empty() {
         let captures = crate::trigger::capture_triggers_without_sba_owning(

@@ -81,6 +81,37 @@ pub(super) fn sacrifice(state: &mut GameState, object: ObjectId, player: PlayerI
     state.objects.get(object).zone != Zone::Battlefield
 }
 
+/// Flash's payment: "its mana cost reduced by {2}". The reduction applies
+/// to the generic part (601.2f).
+fn flash_cost(state: &GameState, creature: ObjectId) -> Option<crate::mana::Cost> {
+    let def = definition(state, creature)?;
+    Some(crate::mana::Cost {
+        pips: def.cost.pips,
+        generic: def.cost.generic.saturating_sub(2),
+        x_count: 0,
+    })
+}
+
+/// Whether Flash's payment or sacrifice leaf, run now, sacrifices the
+/// creature it put onto the battlefield: the same incarnation is still on
+/// the battlefield under Flash's controller, and either the sacrifice was
+/// chosen or the reduced cost can't be paid. Mirrors `execute`.
+pub(super) fn flash_sacrifices(op: &E5aOpV1, ctx: &ExecCtx, state: &GameState) -> bool {
+    let (creature, pays) = match op {
+        E5aOpV1::FlashPayV1 { creature } => (creature, true),
+        E5aOpV1::FlashSacrificeV1 { creature } => (creature, false),
+        _ => return false,
+    };
+    if !binding_live(state, *creature)
+        || state.objects.get(creature.object).controller != ctx.controller
+    {
+        return false;
+    }
+    !pays
+        || flash_cost(state, creature.object)
+            .is_some_and(|cost| crate::mana::can_pay(&cost, 0, ctx.controller, state).is_none())
+}
+
 fn draw(ctx: &ExecCtx, state: &mut GameState, player: PlayerRef, count: u32) {
     crate::effect::execute(&EffectOp::DrawCards { player, count }, ctx, state);
 }
@@ -286,15 +317,8 @@ pub(crate) fn execute(op: &E5aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if !binding_live(state, *creature) {
                 return;
             }
-            let Some(def) = definition(state, creature.object) else {
+            let Some(cost) = flash_cost(state, creature.object) else {
                 return;
-            };
-            // "its mana cost reduced by {2}": the reduction applies to the
-            // generic part (601.2f).
-            let cost = crate::mana::Cost {
-                pips: def.cost.pips,
-                generic: def.cost.generic.saturating_sub(2),
-                x_count: 0,
             };
             match crate::mana::can_pay(&cost, 0, ctx.controller, state) {
                 Some(plan) => {
