@@ -21255,3 +21255,99 @@ fn flat_v9_round12i_eternal_paid_token_identity() {
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
+
+/// Vision Charm hides the token through the opponent's untap. The copy and
+/// its original prototype status must still agree at the next visible turn.
+#[test]
+fn flat_v9_round12j_eternal_prototype_through_vision_charm() {
+    use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let (copy, _, first, second) = r12a_golem_copies_v1(actor, prototype);
+        let game = copy.expect("Metamorph copied the first paid Golem");
+        for (token, overlay) in [(first, false), (second, true)] {
+            let label = format!("Golem prototype={prototype}, Saheeli={overlay}");
+            let original = live_link_v1(&game, token);
+            let original_def = game.objects.get(token).card_def;
+            let after = continued_v1(&game, |state| {
+                assert_eq!(is_prototyped_permanent(state, token), prototype);
+                if overlay {
+                    let saheeli = put(state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+                    let model = put(state, actor, "Mind Stone", Zone::Battlefield);
+                    add_mana_v1(
+                        state,
+                        actor,
+                        &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
+                    );
+                    cast_v1(state, saheeli, &[]);
+                    settle_choosing_v1(state, None);
+                    saheeli_copy_v1(state, saheeli, token, model);
+                    assert!(!is_prototyped_permanent(state, token));
+                }
+                let charm = put(state, actor, "Vision Charm", Zone::Hand);
+                add_mana_v1(state, actor, &[(ManaColor::U, 1)]);
+                cast_v1(state, charm, &[]);
+                run_until_v1(state, idle_v1, |_, decision| match decision {
+                    Decision::ChooseSpellMode { .. } => Some(Action::ChooseSpellMode(2)),
+                    Decision::ChooseTargets { .. } => {
+                        Some(Action::ChooseTarget(Target::Object(token)))
+                    }
+                    _ => None,
+                });
+                assert!(crate::state::object_is_phased_out(state, token));
+                for player in [actor.opponent(), actor] {
+                    let turn = state.turn;
+                    run_until_v1(
+                        state,
+                        |game, d| {
+                            game.active_player == player
+                                && game.turn > turn
+                                && game.step == Step::Main1
+                                && idle_v1(game, d)
+                        },
+                        |_, _| None,
+                    );
+                    assert_eq!(live_link_v1(state, token), original);
+                    assert_eq!(state.objects.get(token).card_def, original_def);
+                    assert_eq!(
+                        crate::state::object_is_phased_out(state, token),
+                        player != actor
+                    );
+                    if player != actor {
+                        assert!(!is_prototyped_permanent(state, token));
+                    }
+                }
+                assert_eq!(state.objects.get(token).zone, Zone::Battlefield);
+                if is_prototyped_permanent(state, token) != prototype {
+                    return Err("the token changed prototype status when it phased in".into());
+                }
+                Ok(())
+            });
+            finished_verdicts_v1(
+                &mut wrong,
+                &label,
+                &after,
+                &[("unselected receipt reversed after the turn", &|game| {
+                    r12a_prototyped_v1(game, second, !prototype)
+                })],
+            );
+            if let Ok(returned) = after {
+                let saved = r12a_round_trip_v1(&returned);
+                verdict_v1(&mut wrong, &format!("{label} after reload"), &saved, false);
+                let departed = r12a_cast_down_v1(&saved, actor, token)
+                    .expect("Cast Down destroys the phased-in token");
+                assert!(!crate::state::battlefield_incarnation_holds(
+                    &departed, original
+                ));
+                verdict_v1(
+                    &mut wrong,
+                    &format!("{label} after departure"),
+                    &departed,
+                    false,
+                );
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
