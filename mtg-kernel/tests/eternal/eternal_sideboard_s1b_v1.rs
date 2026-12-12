@@ -3871,9 +3871,8 @@ mod anonymous_metamorph {
         }
     }
 
-    #[test]
     #[cfg(feature = "eternal-anonymous-copy-fixtures")]
-    fn image_keeps_the_anonymous_artifact_after_metamorph_leaves() {
+    fn physical_anonymous_copies() -> (GameState, ObjectId, ObjectId) {
         let (mut state, copy, donor) = paid_choice(P0, "Suplex");
         act(
             &mut state,
@@ -3885,9 +3884,66 @@ mod anonymous_metamorph {
         cast(&mut state, image, &[]);
         // The Metamorph is P0's first creature. Option zero declines.
         settle_option(&mut state, 1);
-        let mut state = roundtrip_snapshot(&state);
+        let state = roundtrip_snapshot(&state);
         assert_anonymous(&state, copy);
         assert_anonymous(&state, image);
+        (state, copy, image)
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn chariot_can_copy_its_cats_but_neither_physical_anonymous_copy() {
+        let (mut state, metamorph, image) = physical_anonymous_copies();
+        let chariot = put(&mut state, P0, "Esika's Chariot", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::G], 3);
+        cast(&mut state, chariot, &[]);
+        settled(&mut state);
+        let cats = named(&state, P0, "Green Cat Token");
+        assert_eq!(cats.len(), 2);
+        assert!(cats.iter().all(|&cat| state.objects.get(cat).v4.is_token));
+
+        // Let the Vehicle start a turn under its controller, then crew it.
+        pass_until(&mut state, |s| s.active_player == P1);
+        pass_until(&mut state, |s| {
+            s.active_player == P0 && s.step == Step::Main1
+        });
+        activate(&mut state, chariot, 0, &[]);
+        for &cat in &cats {
+            act(&mut state, Action::ChooseEffectTarget(Target::Object(cat)));
+        }
+        act(&mut state, Action::FinishEffectSelection);
+        settled(&mut state);
+        let mut offered = false;
+        attack_with(&mut state, vec![chariot], |s, decision| match decision {
+            Decision::ChooseTargets {
+                player: P0,
+                legal_targets,
+                ..
+            } => {
+                assert!(!offered);
+                offered = true;
+                for card in [metamorph, image] {
+                    assert_eq!(zone(s, card), Zone::Battlefield);
+                    assert!(!legal_targets.contains(&Target::Object(card)));
+                }
+                assert_eq!(legal_targets.len(), 2);
+                assert!(cats
+                    .iter()
+                    .all(|&cat| legal_targets.contains(&Target::Object(cat))));
+                Some(Action::ChooseTarget(Target::Object(cats[0])))
+            }
+            _ => None,
+        });
+        assert!(offered);
+        assert_eq!(named(&state, P0, "Green Cat Token").len(), 3);
+        assert_anonymous(&state, metamorph);
+        assert_anonymous(&state, image);
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn image_keeps_the_anonymous_artifact_after_metamorph_leaves() {
+        let (mut state, copy, image) = physical_anonymous_copies();
         assert!(!engine::objects_share_name(&state, copy, image));
         assert!(engine::has_effective_subtype(
             &state,
