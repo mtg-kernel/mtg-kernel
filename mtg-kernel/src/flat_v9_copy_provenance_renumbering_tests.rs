@@ -11435,3 +11435,860 @@ fn flat_v9_round9f_eternal_animate_dead_response() {
     );
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
+
+/// Rulings 1255-1268: the object named `name` owned by `owner` in `game`.
+fn r9g_named_v1(game: &GameState, name: &str, owner: PlayerId) -> Option<ObjectId> {
+    let definition = crate::card_def::card_id_by_name(name)?;
+    game.objects
+        .iter()
+        .find(|(_, live)| live.card_def == definition && live.owner == owner)
+        .map(|(id, _)| id)
+}
+
+/// Rulings 1255-1268: the Animate Dead game of `r9b_animated_image_v1`,
+/// played the same way to Animate Dead's cast, with `actor`'s Goblin Welder
+/// and the opponent's Mind Stone on the battlefield and its Sol Ring in its
+/// graveyard from the start, and a completed ability response: at the first
+/// priority after the Aura's entry, its trigger waiting on the stack and the
+/// opponent's Image still in its graveyard, `actor` activates the Welder
+/// targeting Mind Stone and Sol Ring and the players pass, so the exchange
+/// resolves first. The trigger then returns the Image as a copy of Creeping
+/// Tar Pit, Animate Dead's leave trigger sacrifices it and `actor` pays for
+/// the copy of the Elves, as before, and play settles. Returns that game, or
+/// why there is none (a setup panic or a halt in play), and the Image.
+fn r9g_welder_response_v1(actor: PlayerId) -> (Result<GameState, String>, ObjectId) {
+    let opponent = actor.opponent();
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let tar_pit = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
+    let image = put(&mut state, opponent, "Phantasmal Image", Zone::Graveyard);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    let welder = put(&mut state, actor, "Goblin Welder", Zone::Battlefield);
+    let stone = put(&mut state, opponent, "Mind Stone", Zone::Battlefield);
+    let ring = put(&mut state, opponent, "Sol Ring", Zone::Graveyard);
+    let settled = continued_v1(&state, |state| {
+        add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+        act_v1(state, Action::CastSpell(nantuko));
+        assert!(matches!(next_v1(state), Decision::ChooseSpellMode { .. }));
+        act_v1(state, Action::ChooseSpellMode(1));
+        settle_choosing_v1(state, Some(elves));
+        add_mana_v1(
+            state,
+            actor,
+            &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 1)],
+        );
+        activate_v1(state, tar_pit, 0, &[]);
+        settle_choosing_v1(state, None);
+        let animate = put(state, actor, "Animate Dead", Zone::Hand);
+        add_mana_v1(state, actor, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+        cast_v1(state, animate, &[Target::Object(image)]);
+        add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        run_until_v1(
+            state,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { .. })
+                    && state.stack.iter().any(|item| {
+                        item.source == animate
+                            && item.kind == crate::state::StackItemKind::TriggeredAbility
+                    })
+                    && state.objects.get(image).zone == Zone::Graveyard
+            },
+            |_, _| None,
+        );
+        activate_v1(
+            state,
+            welder,
+            0,
+            &[Target::Object(stone), Target::Object(ring)],
+        );
+        entry_choosing_v1(state, image, tar_pit, |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && state.stack.iter().any(|item| item.source == nantuko)
+        });
+        settle_choosing_v1(state, None);
+        Ok(())
+    });
+    (settled, image)
+}
+
+/// Rulings 1255-1268: the facts of the Goblin Welder response game
+/// (`r9g_welder_response_v1`, played on as for animate dead 2), read from
+/// the actual history: the positions of the trigger's publication and of
+/// the Welder's, and a summary, or the first fact that differs.
+/// - The Image's one entry, from the opponent's graveyard with its
+///   `controller_before` the opponent, and no move of the Image from
+///   Animate Dead's cast to it.
+/// - Animate Dead's one cast by `actor`; the Aura's first move after it,
+///   from the stack to the battlefield, before the entry and its next one
+///   after it (one Aura incarnation throughout); the trigger's one
+///   publication between, with that entry as evidence and `actor` as
+///   controller.
+/// - After that publication and before the entry: the Welder's tap and its
+///   one publication by `actor` naming Mind Stone and Sol Ring, the
+///   opponent's sacrifice of Mind Stone and its move to the graveyard, and
+///   Sol Ring's return from the opponent's graveyard; no cast, no other
+///   publication, no other return and no step boundary.
+/// - The Image's sacrifice by `actor` and its one move after the entry,
+///   from the battlefield to the graveyard under `actor`; one paid copy of
+///   the Elves created after the entry; today the Image is in the
+///   graveyard, its owner's, under its owner.
+fn r9g_welder_facts_v1(
+    game: &GameState,
+    actor: PlayerId,
+    image: ObjectId,
+) -> Result<(usize, usize, String), String> {
+    let opponent = actor.opponent();
+    let history = &game.engine.event_history;
+    let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
+    let (Some(welder), Some(stone), Some(ring)) = (
+        r9g_named_v1(game, "Goblin Welder", actor),
+        r9g_named_v1(game, "Mind Stone", opponent),
+        r9g_named_v1(game, "Sol Ring", opponent),
+    ) else {
+        return Err("the Welder, Mind Stone or Sol Ring is missing".into());
+    };
+    let entries = battlefield_entries_v1(game, image);
+    let &[entry] = entries.as_slice() else {
+        return Err(format!("the Image's battlefield entries {entries:?}"));
+    };
+    if !matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange { from: Zone::Graveyard, controller_before, .. })
+            if *controller_before == opponent
+    ) {
+        return Err(format!(
+            "the Image's entry at {entry}: {:?}",
+            history.get(entry)
+        ));
+    }
+    let animate_casts: Vec<(usize, crate::cast_identity_v1::ReceiptV1)> = (0..entry)
+        .filter_map(|at| match history.get(at) {
+            Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                if game.objects.get(receipt.spell).card_def == card("Animate Dead") =>
+            {
+                Some((at, *receipt))
+            }
+            _ => None,
+        })
+        .collect();
+    let &[(animate_at, animate)] = animate_casts.as_slice() else {
+        return Err(format!("Animate Dead's published casts {animate_casts:?}"));
+    };
+    if animate.controller != actor || !r9e_moves_v1(game, image, animate_at..entry).is_empty() {
+        return Err(format!(
+            "Animate Dead cast at {animate_at} by {:?}, the Image's moves before its entry at \
+             {entry}",
+            animate.controller
+        ));
+    }
+    let aura_moves = r9e_moves_v1(game, animate.spell, animate_at..history.len());
+    let (Some(&aura_entry), Some(&aura_left)) = (aura_moves.first(), aura_moves.get(1)) else {
+        return Err(format!("the Aura's moves {aura_moves:?}"));
+    };
+    if aura_entry >= entry
+        || aura_left <= entry
+        || !matches!(
+            history.get(aura_entry),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                to: Zone::Battlefield,
+                ..
+            })
+        )
+    {
+        return Err(format!(
+            "the Aura's moves {aura_moves:?} around the Image's entry at {entry}"
+        ));
+    }
+    let publications_of = |source: ObjectId, from: usize| -> Vec<usize> {
+        (from..entry)
+            .filter(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::CopyProducerAbilityPublishedV1 { publication })
+                        if publication.source.source == source
+                            && publication.source.controller == actor
+                )
+            })
+            .collect()
+    };
+    let published_list = publications_of(animate.spell, aura_entry + 1);
+    let &[published] = published_list.as_slice() else {
+        return Err(format!(
+            "the Aura's trigger publications {published_list:?}"
+        ));
+    };
+    let welded_list = publications_of(welder, published + 1);
+    let &[welded] = welded_list.as_slice() else {
+        return Err(format!("the Welder's publications {welded_list:?}"));
+    };
+    let find = |from: usize, test: &dyn Fn(&CommittedEvent) -> bool| -> Vec<usize> {
+        (from..entry)
+            .filter(|&at| history.get(at).is_some_and(test))
+            .collect()
+    };
+    let aura_evidence = matches!(
+        history.get(published),
+        Some(CommittedEvent::CopyProducerAbilityPublishedV1 { publication })
+            if publication.evidence_at == aura_entry
+    );
+    let welder_targets = matches!(
+        history.get(welded),
+        Some(CommittedEvent::CopyProducerAbilityPublishedV1 { publication })
+            if publication.targets == [Target::Object(stone), Target::Object(ring)]
+    );
+    let tapped = find(
+        published + 1,
+        &|event| matches!(event, CommittedEvent::Tap { object } if *object == welder),
+    );
+    let sacrificed_stone = find(welded + 1, &|event| {
+        matches!(event, CommittedEvent::Sacrificed { object, controller_before, .. }
+            if *object == stone && *controller_before == opponent)
+    });
+    let stone_moves = r9e_moves_v1(game, stone, published + 1..entry);
+    let ring_moves = r9e_moves_v1(game, ring, published + 1..entry);
+    let casts = find(published + 1, &|event| {
+        matches!(
+            event,
+            CommittedEvent::PublishedCastIdentityV1 { .. } | CommittedEvent::SpellCast { .. }
+        )
+    });
+    let publications = find(published + 1, &|event| {
+        matches!(event, CommittedEvent::CopyProducerAbilityPublishedV1 { .. })
+    });
+    let returns = find(published + 1, &|event| {
+        matches!(
+            event,
+            CommittedEvent::ZoneChange {
+                from: Zone::Graveyard,
+                to: Zone::Battlefield,
+                ..
+            }
+        )
+    });
+    let boundaries = find(published + 1, &crate::copy_entry_v1::is_step_boundary);
+    let exchanged = matches!(stone_moves.as_slice(), &[at] if at > welded && matches!(
+        history.get(at),
+        Some(CommittedEvent::ZoneChange { from: Zone::Battlefield, to: Zone::Graveyard, .. })
+    )) && matches!(ring_moves.as_slice(), &[at] if at > welded && matches!(
+        history.get(at),
+        Some(CommittedEvent::ZoneChange { from: Zone::Graveyard, to: Zone::Battlefield, controller_before, .. })
+            if *controller_before == opponent
+    ));
+    if !aura_evidence
+        || !welder_targets
+        || tapped.len() != 1
+        || tapped[0] > welded
+        || sacrificed_stone.len() != 1
+        || !exchanged
+        || !casts.is_empty()
+        || publications != [welded]
+        || returns != ring_moves
+        || !boundaries.is_empty()
+    {
+        return Err(format!(
+            "the trigger published at {published} (bound to the Aura's entry {aura_evidence}), \
+             the Welder's publication at {welded} (naming Mind Stone and Sol Ring \
+             {welder_targets}), its taps {tapped:?}, Mind Stone sacrificed {sacrificed_stone:?} \
+             and moved {stone_moves:?}, Sol Ring moved {ring_moves:?}, casts {casts:?}, \
+             publications {publications:?}, returns {returns:?}, step boundaries {boundaries:?}"
+        ));
+    }
+    let after = r9e_moves_v1(game, image, entry + 1..history.len());
+    let &[left] = after.as_slice() else {
+        return Err(format!("the Image's moves after its entry {after:?}"));
+    };
+    let sacrificed: Vec<usize> = (entry + 1..left)
+        .filter(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::Sacrificed { object, controller_before, .. })
+                    if *object == image && *controller_before == actor
+            )
+        })
+        .collect();
+    let receipts = token_receipts_v1(game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        return Err(format!("the paid copies {receipts:?}"));
+    };
+    let live = game.objects.get(image);
+    if sacrificed.len() != 1
+        || !matches!(
+            history.get(left),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Battlefield,
+                to: Zone::Graveyard,
+                controller_before,
+                ..
+            }) if *controller_before == actor
+        )
+        || created <= entry
+        || game.objects.get(paid).card_def != card("Llanowar Elves")
+        || live.zone != Zone::Graveyard
+        || live.controller != opponent
+        || live.owner != opponent
+    {
+        return Err(format!(
+            "the Image's sacrifices {sacrificed:?} and departure at {left}: {:?}; the paid copy \
+             {paid:?} created at {created}; today {:?} under {:?}, owner {:?}",
+            history.get(left),
+            live.zone,
+            live.controller,
+            live.owner
+        ));
+    }
+    let names: Vec<String> = (published + 1..entry)
+        .map(|at| r9e_row_name_v1(game, at))
+        .collect();
+    Ok((
+        published,
+        welded,
+        format!(
+            "Animate Dead cast at {animate_at}, the Aura's entry at {aura_entry}, its trigger \
+             published at {published}; the Welder tapped at {} and published at {welded} naming \
+             Mind Stone and Sol Ring; Mind Stone sacrificed at {} and moved at {}, Sol Ring \
+             returned at {}; rows from the trigger's publication to the Image's entry at \
+             {entry} {names:?}; the Aura's next move at {aura_left}; the Image sacrificed at \
+             {sacrificed:?} and to the graveyard at {left} under the actor; the paid Elves copy \
+             {paid:?} created at {created}; today the Image in the graveyard at generation {} \
+             under {:?}, owner {:?}",
+            tapped[0],
+            sacrificed_stone[0],
+            stone_moves[0],
+            ring_moves[0],
+            live.zone_change_count,
+            live.controller,
+            live.owner
+        ),
+    ))
+}
+
+/// Rulings 1255-1268: Animate Dead's trigger with a completed ability
+/// response (`r9g_welder_response_v1`: the actor's Goblin Welder exchanges
+/// the opponent's Mind Stone for its Sol Ring while the trigger waits),
+/// played on as for animate dead 2 (`r9e_animated_next_turn_v1`).
+/// - Animate dead welder facts: the actual history's order, generations,
+///   response, exchange, sacrifice and paid outcome (`r9g_welder_facts_v1`),
+///   one diagnostic verdict that never stops the test.
+/// - Animate dead welder 1: the Metamorph copying the paid copy holds: the
+///   completed exchange leaves the Aura, its bound trigger and the Image's
+///   graveyard incarnation intact, and the trigger's resolution put the
+///   Image onto the battlefield under the actor's control.
+/// - Animate dead welder 2 and 3 (refused): the trigger's publication
+///   naming the row before the Aura's entry as its evidence (stale), or
+///   under the opponent's control (contradicting).
+/// - Animate dead welder 4 (refused): the Welder's publication naming the
+///   Image as its graveyard target: that response could have returned it.
+/// - Animate dead welder 5 (refused): the Welder's publication naming Mind
+///   Stone twice: Sol Ring's return is then explained by no response, so
+///   it could be the trigger's.
+/// - Animate dead welder 6 (refused): an unexplained Green Insect token for
+///   the actor.
+/// - Animate dead welder 7 (held): the trigger's publication rewritten
+///   unchanged.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9g_eternal_animate_dead_welder_response() {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut wrong = Vec::new();
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let (settled, image) = r9g_welder_response_v1(actor);
+    let next_turn = settled.and_then(|game| r9e_animated_next_turn_v1(&game, actor));
+    let (evidence, line) = match &next_turn {
+        Ok(game) => match r9g_welder_facts_v1(game, actor, image) {
+            Ok((published, welded, summary)) => (
+                Some((published, welded)),
+                format!("ok animate dead welder facts: {summary}"),
+            ),
+            Err(differs) => (
+                None,
+                format!("WRONG animate dead welder facts: facts differ: {differs}"),
+            ),
+        },
+        Err(reason) => (
+            None,
+            format!("WRONG animate dead welder facts: not reached: {reason}"),
+        ),
+    };
+    println!("{line}");
+    if line.starts_with("WRONG") {
+        wrong.push(line);
+    }
+    let finished = next_turn.and_then(|game| {
+        let receipts = token_receipts_v1(&game);
+        let &[(_, paid, _)] = receipts.as_slice() else {
+            return Err(format!("setup: one paid copy: {receipts:?}"));
+        };
+        reanimated_v1(&game, actor, paid)
+    });
+    finished_verdicts_v1(
+        &mut wrong,
+        "animate dead welder 1: the Welder's exchange resolved while the trigger waited, the \
+         Image sacrificed naturally and the opponent played a Forest, the Metamorph copying the \
+         paid copy on the actor's next turn",
+        &finished,
+        &[],
+    );
+    let stale: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, at: usize| {
+        with_history_row_v1(game, at, |row| {
+            let evidence = &mut row["CopyProducerAbilityPublishedV1"]["publication"]["evidence_at"];
+            let aura_entry = evidence.as_u64().unwrap();
+            *evidence = (aura_entry - 1).into();
+        })
+    };
+    let opposing: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, at: usize| {
+        with_history_row_v1(game, at, |row| {
+            row["CopyProducerAbilityPublishedV1"]["publication"]["source"]["controller"] =
+                serde_json::to_value(opponent).unwrap();
+        })
+    };
+    let names_image: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, at: usize| {
+        with_history_row_v1(game, at, |row| {
+            row["CopyProducerAbilityPublishedV1"]["publication"]["targets"][1] =
+                serde_json::to_value(Target::Object(image)).unwrap();
+        })
+    };
+    let stone_twice: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, at: usize| {
+        with_history_row_v1(game, at, |row| {
+            let targets = &mut row["CopyProducerAbilityPublishedV1"]["publication"]["targets"];
+            targets[1] = targets[0].clone();
+        })
+    };
+    let unexplained: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, _: usize| {
+        let mut altered = game.clone();
+        crate::event::propose_and_commit(
+            &mut altered,
+            crate::event::ProposedEvent::create_token(insect_def, actor),
+        );
+        altered
+    };
+    let unchanged: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| with_history_row_v1(game, at, |_| {});
+    let published = evidence.map(|(published, _)| published);
+    let welded = evidence.map(|(_, welded)| welded);
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        published,
+        &[
+            (
+                "animate dead welder 2: the trigger's publication naming the row before the \
+                 Aura's entry as its evidence",
+                stale,
+                true,
+            ),
+            (
+                "animate dead welder 3: the trigger's publication under the opponent's control",
+                opposing,
+                true,
+            ),
+        ],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        welded,
+        &[
+            (
+                "animate dead welder 4: the Welder's publication naming the Image as its \
+                 graveyard target",
+                names_image,
+                true,
+            ),
+            (
+                "animate dead welder 5: the Welder's publication naming Mind Stone twice, Sol \
+                 Ring's return explained by no response",
+                stone_twice,
+                true,
+            ),
+        ],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        published,
+        &[
+            (
+                "animate dead welder 6: an unexplained Green Insect token for the actor",
+                unexplained,
+                true,
+            ),
+            (
+                "animate dead welder 7: the trigger's publication rewritten unchanged",
+                unchanged,
+                false,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Rulings 1255-1268, the later-incarnation witness. `actor` bestows
+/// Springheart Nantuko on Llanowar Elves and plays a Forest, paying for the
+/// landfall copy of the Elves (one genuine paid copy). On the opponent's
+/// turn it casts its Phantasmal Image; `actor` animates Creeping Tar Pit in
+/// response and the Image enters as a copy of Tar Pit: a land of the
+/// opponent's, entering from the stack under the opponent. On `actor`'s next
+/// turn its Wasteland targets the Image, which goes to the opponent's
+/// graveyard. Returns that game (the Image departed), or why there is none,
+/// and that game after `actor` reanimates the Image as a copy of the Elves
+/// (a later, nonland incarnation under `actor`, the actor's Reanimate paying
+/// its life), or why there is none, and the Image.
+fn r9g_opposing_image_v1(
+    actor: PlayerId,
+) -> (
+    Result<GameState, String>,
+    Result<GameState, String>,
+    ObjectId,
+) {
+    let opponent = actor.opponent();
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let tar_pit = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
+    let wasteland = put(&mut state, actor, "Wasteland", Zone::Battlefield);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    let image = put(&mut state, opponent, "Phantasmal Image", Zone::Hand);
+    let tar_pit_def = state.objects.get(tar_pit).card_def;
+    let elves_def = state.objects.get(elves).card_def;
+    let departed = continued_v1(&state, |state| {
+        add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+        act_v1(state, Action::CastSpell(nantuko));
+        assert!(matches!(next_v1(state), Decision::ChooseSpellMode { .. }));
+        act_v1(state, Action::ChooseSpellMode(1));
+        settle_choosing_v1(state, Some(elves));
+        springheart_landfall_v1(state, actor, false);
+        let turn = state.turn;
+        run_until_v1(
+            state,
+            |state, decision| {
+                state.active_player == opponent
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        add_mana_v1(state, opponent, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        cast_v1(state, image, &[]);
+        run_until_v1(
+            state,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                    && state.stack.iter().any(|item| item.source == image)
+            },
+            |_, _| None,
+        );
+        add_mana_v1(
+            state,
+            actor,
+            &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 1)],
+        );
+        activate_v1(state, tar_pit, 0, &[]);
+        entry_choosing_v1(state, image, tar_pit, idle_v1);
+        let live = state.objects.get(image);
+        if (live.zone, live.controller, live.card_def) != (Zone::Battlefield, opponent, tar_pit_def)
+        {
+            return Err(format!(
+                "setup: the opponent's Image is not its Tar Pit: {:?}, {:?}",
+                live.zone, live.controller
+            ));
+        }
+        let turn = state.turn;
+        run_until_v1(
+            state,
+            |state, decision| {
+                state.active_player == actor
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        activate_v1(state, wasteland, 0, &[Target::Object(image)]);
+        settle_choosing_v1(state, None);
+        let live = state.objects.get(image);
+        if (live.zone, live.controller) != (Zone::Graveyard, opponent) {
+            return Err(format!(
+                "setup: the Image did not leave to its owner: {:?}, {:?}",
+                live.zone, live.controller
+            ));
+        }
+        Ok(())
+    });
+    let reanimated = departed.clone().and_then(|game| {
+        continued_v1(&game, |state| {
+            let reanimate = put(state, actor, "Reanimate", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
+            cast_v1(state, reanimate, &[Target::Object(image)]);
+            entry_choosing_v1(state, image, elves, idle_v1);
+            let live = state.objects.get(image);
+            if (live.zone, live.controller, live.card_def) != (Zone::Battlefield, actor, elves_def)
+            {
+                return Err(format!(
+                    "setup: the Image is not the actor's Elves: {:?}, {:?}",
+                    live.zone, live.controller
+                ));
+            }
+            Ok(())
+        })
+    });
+    (departed, reanimated, image)
+}
+
+/// Rulings 1255-1268: the facts of the later-incarnation witness after the
+/// reanimation (`r9g_opposing_image_v1`), read from the actual history: the
+/// position of the Image's first entry and a summary, or the first fact that
+/// differs.
+/// - Every move onto the battlefield, in order: Springheart Nantuko from the
+///   stack (its bestow), `actor`'s Forest from its hand, the opponent's
+///   Image from the stack under the opponent, and the Image from the
+///   opponent's graveyard (its `controller_before` the opponent). The
+///   Forest is the only land entry of `actor`'s, so no other landfall of
+///   the actor's explains anything.
+/// - The one paid copy of the Elves, created after the Forest's entry and
+///   before the Image's.
+/// - The Image's first entry application names Creeping Tar Pit (a land)
+///   and its second Llanowar Elves (no land); its departure between, from
+///   the battlefield to the graveyard under the opponent.
+/// - `actor`'s Reanimate, cast after the departure, with `actor`'s one life
+///   loss of the Image's mana value before its move off the stack.
+/// - Today the Image is on the battlefield under `actor`, the opponent's,
+///   two generations after the one it first entered.
+fn r9g_later_facts_v1(
+    game: &GameState,
+    actor: PlayerId,
+    image: ObjectId,
+) -> Result<(usize, String), String> {
+    let opponent = actor.opponent();
+    let history = &game.engine.event_history;
+    let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
+    let forest = game
+        .objects
+        .iter()
+        .find(|(_, live)| {
+            live.card_def == card("Forest") && live.owner == actor && live.zone == Zone::Battlefield
+        })
+        .map(|(id, _)| id);
+    let (Some(nantuko), Some(forest), Some(reanimate)) = (
+        r9g_named_v1(game, "Springheart Nantuko", actor),
+        forest,
+        r9g_named_v1(game, "Reanimate", actor),
+    ) else {
+        return Err("the Nantuko, the actor's Forest or Reanimate is missing".into());
+    };
+    let entries: Vec<(usize, ObjectId, Zone, PlayerId)> = (0..history.len())
+        .filter_map(|at| match history.get(at) {
+            Some(CommittedEvent::ZoneChange {
+                object,
+                from,
+                to: Zone::Battlefield,
+                controller_before,
+            }) => Some((at, *object, *from, *controller_before)),
+            _ => None,
+        })
+        .collect();
+    let shape: Vec<(ObjectId, Zone, PlayerId)> = entries
+        .iter()
+        .map(|&(_, object, from, before)| (object, from, before))
+        .collect();
+    if shape
+        != [
+            (nantuko, Zone::Stack, actor),
+            (forest, Zone::Hand, actor),
+            (image, Zone::Stack, opponent),
+            (image, Zone::Graveyard, opponent),
+        ]
+    {
+        return Err(format!("the battlefield entries {entries:?}"));
+    }
+    let (forest_entry, first, second) = (entries[1].0, entries[2].0, entries[3].0);
+    let receipts = token_receipts_v1(game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        return Err(format!("the paid copies {receipts:?}"));
+    };
+    let application = |generation: u32| -> Option<u64> {
+        (0..history.len()).find_map(|at| {
+            let row = serde_json::to_value(history.get(at)?).ok()?;
+            let applied = &row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"];
+            if applied["host"]["object"].as_u64() == Some(u64::from(image.0))
+                && applied["host"]["zone_change_count"].as_u64() == Some(u64::from(generation))
+            {
+                applied["values"]["card_def"].as_u64()
+            } else {
+                None
+            }
+        })
+    };
+    let live = game.objects.get(image);
+    let later = live.zone_change_count;
+    let Some(earlier) = later.checked_sub(2) else {
+        return Err(format!("the Image's generation {later}"));
+    };
+    let moves = r9e_moves_v1(game, image, 0..history.len());
+    let departure_ok = matches!(
+        moves.as_slice(),
+        &[a, d, b] if a == first && b == second && matches!(
+            history.get(d),
+            Some(CommittedEvent::ZoneChange { from: Zone::Battlefield, to: Zone::Graveyard, controller_before, .. })
+                if *controller_before == opponent
+        )
+    );
+    let reanimate_moves = r9e_moves_v1(game, reanimate, second + 1..history.len());
+    let losses: Vec<usize> = match reanimate_moves.first() {
+        Some(&resolved) => (second + 1..resolved)
+            .filter(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::LifeLoss { player, amount })
+                        if *player == actor && *amount == 2
+                )
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    if created <= forest_entry
+        || created >= first
+        || game.objects.get(paid).card_def != card("Llanowar Elves")
+        || application(earlier) != Some(u64::from(card("Creeping Tar Pit")))
+        || application(later) != Some(u64::from(card("Llanowar Elves")))
+        || !departure_ok
+        || losses.len() != 1
+        || (live.zone, live.controller, live.owner) != (Zone::Battlefield, actor, opponent)
+    {
+        return Err(format!(
+            "the paid copy {paid:?} created at {created} (the Forest at {forest_entry}, the \
+             Image at {first}); the Image's applications {:?} at {earlier} and {:?} at \
+             {later}; its moves {moves:?}; Reanimate's moves {reanimate_moves:?} and the \
+             actor's losses {losses:?}; today {:?} under {:?}, owner {:?}",
+            application(earlier),
+            application(later),
+            live.zone,
+            live.controller,
+            live.owner
+        ));
+    }
+    Ok((
+        first,
+        format!(
+            "Nantuko at {}, the actor's Forest at {forest_entry}, the paid Elves copy {paid:?} \
+             created at {created}; the opponent's Image entered from the stack at {first} as \
+             Creeping Tar Pit (generation {earlier}), left at {} under the opponent, and \
+             returned from its graveyard at {second} as Llanowar Elves (generation {later}) by \
+             the actor's Reanimate (life loss at {:?}); today on the battlefield under {:?}, \
+             owner {:?}; no other move onto the battlefield",
+            entries[0].0, moves[1], losses, live.controller, live.owner
+        ),
+    ))
+}
+
+/// Rulings 1255-1268, the later-incarnation witness
+/// (`r9g_opposing_image_v1`): one genuine paid copy of `actor`'s, then the
+/// opponent's Image entered from the stack as a copy of Creeping Tar Pit
+/// (the opponent's land entry), left, and later returned under `actor` as a
+/// copy of the Elves.
+/// - Later incarnation facts: the entries, generations, applications,
+///   departure, Reanimate and controller change (`r9g_later_facts_v1`), one
+///   diagnostic verdict that never stops the test.
+/// - Later incarnation 1 and 2: before the reanimation (the Image in the
+///   opponent's graveyard), the Metamorph copying the paid copy holds, and
+///   an unexplained Green Insect token for the actor is refused: the
+///   opponent's land entry funds nothing.
+/// - Later incarnation 3 and 4: after the reanimation, the same: holds, and
+///   the same unexplained Insect is refused. The Image's present controller
+///   belongs to its later incarnation, never to the land entry of the
+///   opponent's.
+/// - Later incarnation 5 (held): the Image's first entry row rewritten
+///   unchanged, after the reanimation.
+/// - Later incarnation 6: the game after the reanimation under B21 holds.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9g_eternal_later_incarnation_controller() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let (departed, reanimated, image) = r9g_opposing_image_v1(actor);
+    let (first, line) = match &reanimated {
+        Ok(game) => match r9g_later_facts_v1(game, actor, image) {
+            Ok((first, summary)) => (
+                Some(first),
+                format!("ok later incarnation facts: {summary}"),
+            ),
+            Err(differs) => (
+                None,
+                format!("WRONG later incarnation facts: facts differ: {differs}"),
+            ),
+        },
+        Err(reason) => (
+            None,
+            format!("WRONG later incarnation facts: not reached: {reason}"),
+        ),
+    };
+    println!("{line}");
+    if line.starts_with("WRONG") {
+        wrong.push(line);
+    }
+    let paid_copy = |game: GameState| -> Result<GameState, String> {
+        let receipts = token_receipts_v1(&game);
+        let &[(_, paid, _)] = receipts.as_slice() else {
+            return Err(format!("setup: one paid copy: {receipts:?}"));
+        };
+        reanimated_v1(&game, actor, paid)
+    };
+    let before = departed.and_then(paid_copy);
+    let after = reanimated.and_then(paid_copy);
+    let unexplained: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let mut altered = game.clone();
+        crate::event::propose_and_commit(
+            &mut altered,
+            crate::event::ProposedEvent::create_token(insect_def, actor),
+        );
+        altered
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "later incarnation 1: the opponent's Image departed, the Metamorph copying the paid copy",
+        &before,
+        &[(
+            "later incarnation 2: an unexplained Green Insect token for the actor",
+            unexplained,
+        )],
+    );
+    finished_verdicts_v1(
+        &mut wrong,
+        "later incarnation 3: the actor reanimated the opponent's Image as Llanowar Elves, the \
+         Metamorph copying the paid copy",
+        &after,
+        &[(
+            "later incarnation 4: the same unexplained Green Insect token for the actor",
+            unexplained,
+        )],
+    );
+    let unchanged: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| with_history_row_v1(game, at, |_| {});
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &after,
+        first,
+        &[(
+            "later incarnation 5: the opponent's Image's first entry row rewritten unchanged",
+            unchanged,
+            false,
+        )],
+    );
+    finished_b21_verdict_v1(
+        &mut wrong,
+        "later incarnation 6: after the reanimation, under B21",
+        actor,
+        &after,
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
