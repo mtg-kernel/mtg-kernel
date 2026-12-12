@@ -15233,6 +15233,8 @@ enum R9lRouteV1 {
     /// Flash puts in Karmic Guide, whose trigger returns the caster's
     /// own Angler while Necromancy waits for the opponent's Image.
     Guided,
+    /// An instant returns the caster's own top creature while the trigger waits.
+    SpellReturn(&'static str),
 }
 
 /// Rulings 1369-1381: an R9L game played by actual actions in `actor`'s
@@ -15271,6 +15273,7 @@ fn r9l_game_v1(
             | R9lRouteV1::CryptStifled
             | R9lRouteV1::Welded
             | R9lRouteV1::Guided
+            | R9lRouteV1::SpellReturn(_)
     );
     let actor_turn = returning == direct;
     let mut state = ready_v1(actor);
@@ -15284,7 +15287,7 @@ fn r9l_game_v1(
         put(&mut state, caster, "Gurmag Angler", Zone::Graveyard);
         put(&mut state, caster, "Tormod's Crypt", Zone::Battlefield)
     });
-    let guided = (route == R9lRouteV1::Guided)
+    let angler = matches!(route, R9lRouteV1::Guided | R9lRouteV1::SpellReturn(_))
         .then(|| put(&mut state, actor, "Gurmag Angler", Zone::Graveyard));
     let welder = (route == R9lRouteV1::Welded).then(|| {
         let welder = put(&mut state, actor, "Goblin Welder", Zone::Battlefield);
@@ -15408,6 +15411,8 @@ fn r9l_game_v1(
         if let Some(crypt) = crypt {
             activate_v1(state, crypt, 0, &[Target::Player(caster)]);
             if route == R9lRouteV1::CryptStifled {
+                // The target choice is pending until Advance publishes the ability.
+                assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
                 let ability = state
                     .stack
                     .iter()
@@ -15449,8 +15454,12 @@ fn r9l_game_v1(
                 }
             }
         }
-        if let Some(angler) = guided {
-            r11_flash_above_necromancy_v1(state, actor, necromancy, angler);
+        if let Some(angler) = angler {
+            if let R9lRouteV1::SpellReturn(name) = route {
+                return_angler_above_necromancy_v1(state, actor, necromancy, angler, name);
+            } else {
+                r11_flash_above_necromancy_v1(state, actor, necromancy, angler);
+            }
         }
         if let Some([welder, stone, hollow]) = welder {
             run_until_v1(
@@ -15574,6 +15583,7 @@ fn r9l_facts_v1(
             | R9lRouteV1::CryptStifled
             | R9lRouteV1::Welded
             | R9lRouteV1::Guided
+            | R9lRouteV1::SpellReturn(_)
     );
     let history = &game.engine.event_history;
     let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
@@ -17356,7 +17366,26 @@ fn flat_v9_round11_eternal_departed_animated_arbor() {
     );
 }
 
+#[test]
+fn flat_v9_round12_eternal_countered_landfall_after_guide_return() {
+    competing_arbor_return_with_counter_v1(
+        "Flash",
+        &[("Guide returned Arbor, landfall countered", true, false)],
+        true,
+        true,
+    );
+}
+
 fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt: bool) {
+    competing_arbor_return_with_counter_v1(response, cases, bolt, false);
+}
+
+fn competing_arbor_return_with_counter_v1(
+    response: &str,
+    cases: &[(&str, bool, bool)],
+    bolt: bool,
+    counter_landfall: bool,
+) {
     let actor = PlayerId::P0;
     let caster = actor.opponent();
     let main = |game: &GameState, decision: &Decision, player: PlayerId| {
@@ -17374,7 +17403,7 @@ fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt:
         act_v1(&mut game, Action::CastSpell(nantuko));
         act_v1(&mut game, Action::ChooseSpellMode(1));
         settle_choosing_v1(&mut game, Some(elves));
-        if stifled {
+        if stifled || counter_landfall {
             springheart_landfall_v1(&mut game, actor, false);
         }
         run_until_v1(&mut game, |g, d| main(g, d, caster), |_, _| None);
@@ -17436,8 +17465,24 @@ fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt:
             );
         }
         assert_eq!(game.objects.get(arbor).zone, Zone::Graveyard);
+        if counter_landfall {
+            assert!(aura && !stifled && guide.is_some());
+            run_until_v1(
+                &mut game,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == caster)
+                        && state.objects.get(arbor).zone == Zone::Battlefield
+                        && state.stack.last().is_some_and(|item| {
+                            item.source == nantuko
+                                && item.controller == actor
+                                && item.kind == crate::state::StackItemKind::TriggeredAbility
+                        })
+                },
+                |_, _| None,
+            );
+        }
         let trigger = game.stack.last().unwrap().v4.stack_item_id;
-        let counter = if stifled {
+        let counter = if stifled || counter_landfall {
             let stifle = put(&mut game, caster, "Stifle", Zone::Hand);
             add_mana_v1(&mut game, caster, &[(ManaColor::U, 1)]);
             run_until_v1(
@@ -17469,8 +17514,29 @@ fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt:
         let moves = |id| r9e_moves_v1(&game, id, 0..game.engine.event_history.len());
         let entry = moves(arbor)[0];
         if let Some(stifle) = counter {
-            assert_eq!(game.objects.get(target).zone, Zone::Graveyard);
-            assert!(moves(answer)[0] < moves(stifle)[0] && moves(stifle)[0] < entry);
+            if counter_landfall {
+                use crate::copy_entry_v1::{CounteredAbilityKindV1, ProvenanceV1};
+                assert!(entry < moves(stifle)[0]);
+                assert!(
+                    game.engine.event_history[entry + 1..game.engine.event_history.len()]
+                        .iter()
+                        .any(|row| match row {
+                            CommittedEvent::CopyEntryProvenanceV1 { journal } => matches!(
+                                journal.as_ref(),
+                                ProvenanceV1::AbilityCountered {
+                                    stack_item,
+                                    kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+                                } if *stack_item == trigger
+                                    && producer.source == nantuko
+                                    && producer.controller == actor
+                            ),
+                            _ => false,
+                        })
+                );
+            } else {
+                assert_eq!(game.objects.get(target).zone, Zone::Graveyard);
+                assert!(moves(answer)[0] < moves(stifle)[0] && moves(stifle)[0] < entry);
+            }
         }
         if aura {
             let link = |object| crate::state::ObjectLinkV4 {
@@ -17510,7 +17576,7 @@ fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt:
         let &[(_, paid, created)] = receipts.as_slice() else {
             panic!("one paid copy: {receipts:?}");
         };
-        assert_eq!(created < entry, stifled);
+        assert_eq!(created < entry, stifled || counter_landfall);
         run_until_v1(&mut game, |g, d| main(g, d, actor), |_, _| None);
         if guide.is_none() {
             assert_eq!(game.objects.get(answer).zone, Zone::Graveyard);
@@ -17561,7 +17627,7 @@ fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt:
                     matches!(row, CommittedEvent::CreateToken { controller, .. } if *controller == actor)
                 })
                 .count();
-            assert_eq!(step_tokens, usize::from(!stifled));
+            assert_eq!(step_tokens, usize::from(!stifled && !counter_landfall));
         }
         finished_verdicts_v1(
             &mut wrong,
@@ -17570,6 +17636,82 @@ fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt:
             &[("unexplained Insect", &extra)],
         );
     }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Animate Dead spent its only return on the Angler. The opponent
+/// returned their own Arbor above it. Neither supplied our second landfall.
+#[test]
+fn flat_v9_round12_eternal_animate_dead_bound_elsewhere() {
+    let actor = PlayerId::P0;
+    let other = actor.opponent();
+    let mut game = ready_v1(actor);
+    let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+    let nantuko = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    act_v1(&mut game, Action::CastSpell(nantuko));
+    act_v1(&mut game, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut game, Some(elves));
+    springheart_landfall_v1(&mut game, actor, false);
+
+    let angler = put(&mut game, actor, "Gurmag Angler", Zone::Graveyard);
+    let arbor = put(&mut game, other, "Dryad Arbor", Zone::Graveyard);
+    let aura = put(&mut game, actor, "Animate Dead", Zone::Hand);
+    let flash = put(&mut game, other, "Flash", Zone::Hand);
+    let guide = put(&mut game, other, "Karmic Guide", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut game, aura, &[Target::Object(angler)]);
+    run_until_v1(
+        &mut game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == other)
+                && state.stack.last().is_some_and(|item| {
+                    item.source == aura
+                        && item.kind == crate::state::StackItemKind::TriggeredAbility
+                })
+        },
+        |_, _| None,
+    );
+    add_mana_v1(&mut game, other, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    r10_flash_guide_v1(&mut game, other, aura, flash, guide, arbor);
+    settle_choosing_v1(&mut game, None);
+
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let moved = |id| r9e_moves_v1(&game, id, 0..game.engine.event_history.len())[0];
+    assert!(created < moved(aura) && moved(aura) < moved(arbor) && moved(arbor) < moved(angler));
+    assert_eq!(game.objects.get(arbor).controller, other);
+    assert_eq!(game.objects.get(angler).controller, actor);
+    let link = |object| crate::state::ObjectLinkV4 {
+        object,
+        zone_change_count: game.objects.get(object).zone_change_count,
+    };
+    assert_eq!(game.objects.get(aura).v4.attached_to, Some(link(angler)));
+    assert_eq!(
+        game.eternal_v1.as_ref().unwrap().e7a.animated,
+        vec![(link(aura), link(angler))]
+    );
+
+    let mut wrong = Vec::new();
+    let finished = reanimated_v1(&game, actor, paid);
+    finished_verdicts_v1(
+        &mut wrong,
+        "opposing Guide above Animate Dead bound elsewhere",
+        &finished,
+        &[("unexplained Insect", &|state| {
+            let mut altered = state.clone();
+            let insect =
+                crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN)
+                    .unwrap();
+            crate::event::propose_and_commit(
+                &mut altered,
+                crate::event::ProposedEvent::create_token(insect, actor),
+            );
+            altered
+        })],
+    );
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
@@ -17809,13 +17951,80 @@ fn r11_flash_above_necromancy_v1(
     assert!(moves(flash)[0] < moves(angler)[0]);
 }
 
+fn return_angler_above_necromancy_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    necro: ObjectId,
+    angler: ObjectId,
+    name: &str,
+) {
+    let priority = |state: &GameState, decision: &Decision| {
+        matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+            && state.stack.last().is_some_and(|item| {
+                item.source == necro && item.kind == crate::state::StackItemKind::TriggeredAbility
+            })
+    };
+    run_until_v1(game, priority, |_, _| None);
+    assert_eq!(game.objects.get(angler).zone, Zone::Graveyard);
+    let spell = put(game, actor, name, Zone::Hand);
+    let generic = if name == "Shallow Grave" { 1 } else { 2 };
+    add_mana_v1(game, actor, &[(ManaColor::B, 1), (ManaColor::C, generic)]);
+    cast_v1(game, spell, &[]);
+    run_until_v1(game, priority, |_, _| None);
+    assert_eq!(game.objects.get(spell).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(angler).zone, Zone::Battlefield);
+    assert_eq!(game.objects.get(angler).controller, actor);
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(game, id, 0..history.len());
+    let cast = (0..history.len())
+        .find(|&i| {
+            matches!(history.get(i), Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+            if receipt.spell == spell && receipt.controller == actor)
+        })
+        .unwrap();
+    assert!(
+        moves(necro)[0] < cast && cast < moves(angler)[0] && moves(angler)[0] < moves(spell)[0]
+    );
+    let creature = crate::state::ObjectLinkV4 {
+        object: angler,
+        zone_change_count: game.objects.get(angler).zone_change_count,
+    };
+    let eternal = game.eternal_v1.as_ref().unwrap();
+    if name == "Shallow Grave" {
+        assert!(eternal.e7a.shallow_graves.iter().any(|record| {
+            record.source.source == spell
+                && record.controller == actor
+                && record.creature == creature
+        }));
+    } else {
+        assert!(eternal.c5c.dance_exiles.contains(&(creature, actor)));
+    }
+}
+
+#[test]
+fn flat_v9_round12_eternal_shallow_grave_before_departed_necromancy() {
+    departed_necromancy_after_return_v1(R9lRouteV1::SpellReturn("Shallow Grave"), "Shallow Grave");
+}
+
+#[test]
+fn flat_v9_round12_eternal_corpse_dance_before_departed_necromancy() {
+    departed_necromancy_after_return_v1(R9lRouteV1::SpellReturn("Corpse Dance"), "Corpse Dance");
+}
+
 /// Once both the Aura and the Image have left, the earlier Guide
 /// accounts for the other return, even without a target publication.
 #[test]
 fn flat_v9_round11_eternal_guide_before_departed_necromancy() {
+    departed_necromancy_after_return_v1(
+        R9lRouteV1::Guided,
+        "independent Guide before the departed pair",
+    );
+}
+
+fn departed_necromancy_after_return_v1(route: R9lRouteV1, label: &str) {
     let actor = PlayerId::P0;
-    let (settled, [image, necro]) = r9l_game_v1(actor, true, R9lRouteV1::Guided);
-    let game = settled.expect("the Guide returned the Angler and Necromancy returned the Image");
+    let (settled, [image, necro]) = r9l_game_v1(actor, true, route);
+    let game = settled.expect("the response returned the Angler and Necromancy returned the Image");
     let history = &game.engine.event_history;
     let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
     let [entry, left] = moves(image)[..] else {
@@ -17853,12 +18062,46 @@ fn flat_v9_round11_eternal_guide_before_departed_necromancy() {
     let mut wrong = Vec::new();
     finished_verdicts_v1(
         &mut wrong,
-        "independent Guide before the departed pair",
+        label,
         &reanimated_v1(&game, actor, paid),
         &[("missing Necromancy cast", &|state| {
             r9_unrelated_row_v1(state, cast)
         })],
     );
+    if let R9lRouteV1::SpellReturn(spell) = route {
+        let response = (entered + 1..entry)
+            .find(|&at| {
+                matches!(history.get(at), Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                if game.objects.get(receipt.spell).name == spell)
+            })
+            .unwrap();
+        let turn = game.turn;
+        let mut later = game.clone();
+        run_until_v1(
+            &mut later,
+            |state, decision| {
+                state.active_player == actor
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        let eternal = later.eternal_v1.as_ref().unwrap();
+        assert!(eternal.e7a.shallow_graves.is_empty() && eternal.c5c.dance_exiles.is_empty());
+        assert!(later
+            .exile
+            .iter()
+            .any(|id| later.objects.get(*id).name == "Gurmag Angler"));
+        finished_verdicts_v1(
+            &mut wrong,
+            &format!("{label} after the delayed exile"),
+            &reanimated_v1(&later, actor, paid),
+            &[("missing response publication", &|state| {
+                r9_unrelated_row_v1(state, response)
+            })],
+        );
+    }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
@@ -19810,11 +20053,76 @@ fn flat_v9_round11e_eternal_delta_insect_after_departed_arbor() {
     );
 }
 
+#[test]
+fn flat_v9_round12_eternal_reanimated_angler_after_animated_arbor() {
+    delta_arbor_return_v1(
+        "Flash",
+        &[("Guide stifled, later Reanimate and Delta", true, false)],
+        DeltaSpellV1::ReanimateAngler,
+    );
+}
+
+#[test]
+fn flat_v9_round12_eternal_reanimated_angler_after_stifled_necromancy() {
+    delta_arbor_return_v1(
+        "Necromancy",
+        &[("Necromancy stifled, later Reanimate and Delta", true, false)],
+        DeltaSpellV1::ReanimateAngler,
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeltaSpellV1 {
+    None,
+    ReanimateAngler,
+    ReanimateArbor,
+    Exhume,
+    Ritual,
+}
+
+#[test]
+fn flat_v9_round12_eternal_zero_value_return_after_animated_arbor() {
+    delta_arbor_return_v1(
+        "Flash",
+        &[(
+            "Guide stifled, later zero-value Reanimate and Delta",
+            true,
+            false,
+        )],
+        DeltaSpellV1::ReanimateArbor,
+    );
+}
+
+#[test]
+fn flat_v9_round12_eternal_exhume_after_animated_arbor() {
+    delta_arbor_return_v1(
+        "Flash",
+        &[("Guide stifled, later Exhume and Delta", true, false)],
+        DeltaSpellV1::Exhume,
+    );
+}
+
+#[test]
+fn flat_v9_round12_eternal_ritual_before_animated_angler() {
+    delta_arbor_return_v1(
+        "Flash",
+        &[(
+            "Guide returned Arbor, Ritual before Animate Dead returned Angler",
+            false,
+            true,
+        )],
+        DeltaSpellV1::Ritual,
+    );
+}
 /// The R11 departed-Arbor game for each case (its label, whether Stifle
 /// counters the response's trigger, and whether Animate Dead enchants the
 /// Angler rather than the Arbor), with the actor's Polluted Delta cracked
 /// for an Insect in the caster's main phase after the Arbor's return.
 fn r11e_delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)]) {
+    delta_arbor_return_v1(response, cases, DeltaSpellV1::None);
+}
+
+fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: DeltaSpellV1) {
     let actor = PlayerId::P0;
     let caster = actor.opponent();
     let main = |game: &GameState, decision: &Decision, player: PlayerId| {
@@ -19848,8 +20156,10 @@ fn r11e_delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)]) {
         let delta = put(&mut game, actor, "Polluted Delta", Zone::Battlefield);
         let island = put(&mut game, actor, "Island", Zone::Library);
         let arbor = put(&mut game, actor, "Dryad Arbor", Zone::Graveyard);
-        // The only other creature card in a graveyard: the stifled
-        // response's target, or the card Animate Dead enchants.
+        // Keep the Guide target in the actor's graveyard even when the
+        // later spell returns the caster's own zero-value creature.
+        let second_arbor = (later == DeltaSpellV1::ReanimateArbor)
+            .then(|| put(&mut game, caster, "Dryad Arbor", Zone::Graveyard));
         let angler =
             (stifled || elsewhere).then(|| put(&mut game, actor, "Gurmag Angler", Zone::Graveyard));
         let target = if stifled { angler.unwrap() } else { arbor };
@@ -19926,6 +20236,24 @@ fn r11e_delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)]) {
             add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
             None
         };
+        // A response that has already finished leaves the Aura free to
+        // return the Angler, even though the spell was cast after entry.
+        let ritual = (later == DeltaSpellV1::Ritual).then(|| {
+            assert!(elsewhere);
+            run_until_v1(
+                &mut game,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == caster)
+                        && state.objects.get(arbor).zone == Zone::Battlefield
+                        && state.stack.last().is_some_and(|item| item.source == waiting)
+                },
+                |_, _| None,
+            );
+            let spell = put(&mut game, caster, "Dark Ritual", Zone::Hand);
+            add_mana_v1(&mut game, caster, &[(ManaColor::B, 1)]);
+            cast_v1(&mut game, spell, &[]);
+            spell
+        });
         settle_choosing_v1(&mut game, None);
         // The actual controllers and order of the returns.
         let live = game.objects.get(arbor);
@@ -19958,6 +20286,10 @@ fn r11e_delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)]) {
             let returned = moves(&game, angler);
             if elsewhere {
                 assert!(entry < returned[0]);
+                if let Some(ritual) = ritual {
+                    let end = moves(&game, ritual)[0];
+                    assert!(entry < end && end < returned[0]);
+                }
             } else {
                 assert!(returned.is_empty());
             }
@@ -19971,6 +20303,55 @@ fn r11e_delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)]) {
             // The Guide's return lost the Aura at once, before the copy.
             let left = moves(&game, waiting)[1];
             assert!(entry < left && left < created);
+        }
+        let returns_angler = matches!(later, DeltaSpellV1::ReanimateAngler | DeltaSpellV1::Exhume);
+        if returns_angler || second_arbor.is_some() {
+            assert!(stifled && !elsewhere);
+            let other = second_arbor.unwrap_or_else(|| angler.unwrap());
+            run_until_v1(&mut game, |g, d| main(g, d, caster), |_, _| None);
+            let exhume = later == DeltaSpellV1::Exhume;
+            let card = if exhume { "Exhume" } else { "Reanimate" };
+            let spell = put(&mut game, caster, card, Zone::Hand);
+            add_mana_v1(
+                &mut game,
+                caster,
+                &[(ManaColor::B, if exhume { 2 } else { 1 })],
+            );
+            let before = game.engine.event_history.len();
+            if exhume {
+                cast_v1(&mut game, spell, &[]);
+                settle_choosing_v1(&mut game, Some(other));
+            } else {
+                cast_v1(&mut game, spell, &[Target::Object(other)]);
+                settle_choosing_v1(&mut game, None);
+            }
+            let returned = moves(&game, other)[0];
+            let resolved = moves(&game, spell)[0];
+            assert!(entry < before && before < returned && returned < resolved);
+            let history = &game.engine.event_history;
+            assert!(history[before..returned].iter().any(|row| {
+                matches!(row, CommittedEvent::SpellCast { spell: id, .. } if *id == spell)
+            }));
+            let losses: Vec<_> = history[returned + 1..resolved]
+                .iter()
+                .filter_map(|row| match row {
+                    CommittedEvent::LifeLoss { player, amount } => Some((*player, *amount)),
+                    _ => None,
+                })
+                .collect();
+            if later == DeltaSpellV1::ReanimateAngler {
+                assert_eq!(losses, vec![(caster, 7)]);
+            } else {
+                assert!(losses.is_empty());
+            }
+            assert_eq!(
+                game.objects.get(other).controller,
+                if exhume { actor } else { caster }
+            );
+            assert_eq!(
+                game.objects.get(waiting).v4.attached_to,
+                Some(link(&game, arbor))
+            );
         }
         // Later in that main phase the actor cracks Polluted Delta, and
         // the Island's landfall makes a Green Insect.
@@ -20083,7 +20464,12 @@ fn r11e_delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)]) {
                 assert_eq!(game.objects.get(waiting).zone, Zone::Graveyard);
                 assert!(game.eternal_v1.as_ref().unwrap().e7a.animated.is_empty());
                 assert!(killed < fell[0]);
-                assert_eq!(game.objects.get(angler.unwrap()).zone, Zone::Graveyard);
+                let zone = if returns_angler {
+                    Zone::Battlefield
+                } else {
+                    Zone::Graveyard
+                };
+                assert_eq!(game.objects.get(angler.unwrap()).zone, zone);
             }
             (None, _) => assert!(fell[0] < created),
         }

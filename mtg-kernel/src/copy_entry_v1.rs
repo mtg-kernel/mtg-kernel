@@ -5485,7 +5485,19 @@ fn resolving_return_controllers_v1(
     let (Zone::Graveyard, generation) = zone_and_zcc_before(state, object, entry)? else {
         return None;
     };
-    let reanimated = state
+    let card = (object, generation);
+    reanimate_controller_v1(state, card, entry, copies)
+        .map(|controller| vec![controller])
+        .or_else(|| animate_dead_return_controller_v1(state, card, entry, copies))
+}
+
+fn reanimate_controller_v1(
+    state: &GameState,
+    card: (ObjectId, u32),
+    entry: usize,
+    copies: &EntryCopiesV1,
+) -> Option<PlayerId> {
+    state
         .engine
         .event_history
         .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
@@ -5508,14 +5520,9 @@ fn resolving_return_controllers_v1(
             if !returns {
                 return None;
             }
-            // The resolution check excludes a token made above the
-            // waiting spell. A surviving Necromancy pair was already
-            // checked before considering the spell.
-            spell_resolved_return_v1(state, at, receipt, (object, generation), entry, copies)?;
-            Some(vec![receipt.controller])
-        });
-    reanimated
-        .or_else(|| animate_dead_return_controller_v1(state, (object, generation), entry, copies))
+            spell_resolved_return_v1(state, at, receipt, card, entry, copies)?;
+            Some(receipt.controller)
+        })
 }
 
 /// Whether a row between a return's evidence and the entry it explains
@@ -5559,9 +5566,8 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// so a card of mana value zero leaves no loss to show the resolution. Its
 /// return counts only when its printing is a creature card (Reanimate's
 /// legal target), the caster loses no life between the entry and that move,
-/// and the responses above it have finished by the entry. Return the
-/// other controllers those responses leave possible for the same entry.
-/// A positive-value return has its own identifying loss and no rivals.
+/// and the responses above it have finished by the entry. A positive
+/// mana value requires the identifying loss in that resolution.
 /// A landfall that already made a token while Reanimate waited is a
 /// separate resolution. Reanimate itself never creates tokens, and its
 /// own landfall can resolve only after the spell leaves the stack.
@@ -5627,6 +5633,25 @@ fn spell_resolved_return_v1(
         copies,
     )
     .map(|_| ())
+}
+
+/// Countered landfalls spend a trigger too. Use the same evidence when
+/// finding an entry's controller and counting that controller's outcomes.
+fn countered_landfall_v1(row: &CommittedEvent, controller: PlayerId) -> Option<StackItemId> {
+    let CommittedEvent::CopyEntryProvenanceV1 { journal } = row else {
+        return None;
+    };
+    let ProvenanceV1::AbilityCountered {
+        stack_item,
+        kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+    } = journal.as_ref()
+    else {
+        return None;
+    };
+    (producer.controller == controller
+        && Some(producer.card_def)
+            == card_id_by_name(crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO))
+    .then_some(*stack_item)
 }
 
 /// Animate Dead's return of `card` (its graveyard incarnation) at the entry
@@ -5730,12 +5755,15 @@ fn animate_dead_return_controller_v1(
                     object: card.0,
                     zone_change_count: generation,
                 };
-                if state
-                    .eternal_v1
-                    .as_ref()
-                    .is_some_and(|eternal| eternal.e7a.animated.contains(&(aura, entrant)))
-                {
-                    return Some(possible);
+                let returned = state.eternal_v1.as_ref().and_then(|eternal| {
+                    eternal.e7a.animated.iter().find_map(|(source, host)| {
+                        (*source == aura).then_some(*host)
+                    })
+                });
+                if let Some(host) = returned {
+                    // The single return is spent on that exact incarnation.
+                    // A different entry must stand on its own evidence.
+                    return (host == entrant).then_some(possible);
                 }
                 // Pruning cannot erase the pair while these two
                 // incarnations are still attached. The attachment alone
@@ -5743,34 +5771,27 @@ fn animate_dead_return_controller_v1(
                 if crate::state::battlefield_incarnation_holds(state, aura)
                     && crate::state::battlefield_incarnation_holds(state, entrant)
                     && state.objects.try_get(aura.object)?.v4.attached_to == Some(entrant)
-                    && state.eternal_v1.as_ref().is_some_and(|eternal| {
-                        !eternal
-                            .e7a
-                            .animated
-                            .iter()
-                            .any(|(source, _)| *source == aura)
-                    })
+                    && state.eternal_v1.is_some()
                 {
                     return Some(Vec::new());
                 }
             }
-            // If a response made this return, a landfall paying for
-            // a token has to resolve in the same step. The waiting Aura
-            // can fall off before the trigger resolves, so its departure
-            // alone is not the end of this window. The Aura's own later
-            // moves must still allow a response's return (round 11e).
+            // A response can spend a landfall by making a token or by
+            // having the trigger countered in the same step. The Aura
+            // can fall off before either outcome.
             let mut unattached = None;
             for rival in responses.necromancies.into_iter().chain(responses.guide) {
-                if !possible.contains(&rival) && history[entry + 1..history.len()].iter()
-                    .take_while(|row| !is_step_boundary(row))
-                    .any(|row| {
-                        matches!(
-                            row,
-                            CommittedEvent::CreateToken { controller, .. } if *controller == rival
-                        )
-                    })
+                if !possible.contains(&rival)
+                    && history[entry + 1..history.len()].iter()
+                        .take_while(|row| !is_step_boundary(row))
+                        .any(|row| {
+                            matches!(
+                                row,
+                                CommittedEvent::CreateToken { controller, .. } if *controller == rival
+                            ) || countered_landfall_v1(row, rival).is_some()
+                        })
                     && *unattached.get_or_insert_with(|| {
-                        response_return_left_aura_v1(state, at, receipt.spell, card.0, entry)
+                        response_return_left_aura_v1(state, at, receipt.spell, card.0, entry, copies)
                     })
                 {
                     possible.push(rival);
@@ -5792,6 +5813,8 @@ fn animate_dead_return_controller_v1(
 ///   from the cast to the entry. The Aura's trigger cannot wait across a
 ///   step boundary, so the Aura stays past the next one only on such a
 ///   card that left that graveyard incarnation for the battlefield first.
+///   A spell cast above the waiting trigger must leave the stack
+///   before that trigger can return the other card.
 ///
 /// An Aura still on the battlefield at the next step boundary with no
 /// such return was attached by its own trigger's return of `card`.
@@ -5801,6 +5824,7 @@ fn response_return_left_aura_v1(
     aura: ObjectId,
     card: ObjectId,
     entry: usize,
+    copies: &EntryCopiesV1,
 ) -> bool {
     let history = &state.engine.event_history;
     let after = entry + 1..history.len();
@@ -5824,21 +5848,56 @@ fn response_return_left_aura_v1(
             )
             && zone_and_zcc_before(state, object, at) == zone_and_zcc_at(state, object, cast_at)
     };
+    // The return can also be attributed directly, for instance when a
+    // Necromancy pair survives or Reanimate recorded its life loss.
+    let independent = |object: ObjectId, at: usize| {
+        if matches!(
+            entry_trigger_return_controllers_v1(state, object, at, copies),
+            Some((_, true))
+        ) {
+            return true;
+        }
+        let Some((Zone::Graveyard, generation)) = zone_and_zcc_before(state, object, at) else {
+            return false;
+        };
+        physical_printing_v1(state, object)
+            .and_then(|id| CARD_DEFS.get(usize::from(id)))
+            .is_some_and(|def| def.mana_value > 0)
+            && reanimate_controller_v1(state, (object, generation), at, copies).is_some()
+    };
     let boundary = after
         .clone()
         .find(|&i| history.get(i).is_some_and(is_step_boundary));
     match boundary {
         Some(boundary) if left.is_none_or(|left| boundary < left) => {
+            // Track only casts since the first return. A spell below the
+            // original trigger need not have finished. A later spell must
+            // finish first even if it costs no life or has no target.
+            let mut open = std::collections::BTreeSet::new();
             (entry + 1..boundary).any(|i| {
-                matches!(
-                    history.get(i),
+                match history.get(i) {
+                    Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => {
+                        open.insert(receipt.spell);
+                    }
+                    Some(CommittedEvent::SpellCast { spell, .. }) => {
+                        open.insert(*spell);
+                    }
+                    Some(CommittedEvent::ZoneChange {
+                        object,
+                        from: Zone::Stack,
+                        ..
+                    }) => {
+                        open.remove(object);
+                    }
                     Some(CommittedEvent::ZoneChange {
                         object,
                         from: Zone::Graveyard,
                         to: Zone::Battlefield,
                         ..
-                    }) if held(*object, i)
-                )
+                    }) => return open.is_empty() && held(*object, i) && !independent(*object, i),
+                    _ => {}
+                }
+                false
             })
         }
         _ => state.objects.iter().any(|(object, _)| held(object, entry)),
@@ -6451,6 +6510,57 @@ fn departed_with_entry_return_v1(
     false
 }
 
+/// A response cast above the waiting trigger can itself put the top
+/// creature of its caster's graveyard onto the battlefield (Shallow Grave
+/// or Corpse Dance). Require the checked spell on the stack at the return
+/// and its own departure before another return, spell or step. This gives
+/// it at most one return even after the delayed exile record is consumed.
+fn graveyard_spell_response_v1(
+    state: &GameState,
+    cast_at: usize,
+    object: ObjectId,
+    entry: usize,
+) -> bool {
+    let history = &state.engine.event_history;
+    let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(cast_at) else {
+        return false;
+    };
+    let Some(caster_card) = state.objects.try_get(receipt.spell) else {
+        return false;
+    };
+    let Ok(Some(printing)) =
+        crate::cast_identity_v1::checked_printing(state, cast_at, receipt, caster_card.owner)
+    else {
+        return false;
+    };
+    if !matches!(
+        registered_route(printing),
+        Some(Route::ResolvingSpell {
+            from: Zone::Graveyard,
+            targeted: false,
+            under_owner: false,
+        })
+    ) || !state
+        .objects
+        .try_get(object)
+        .is_some_and(|card| card.owner == receipt.controller && !card.v4.is_token)
+        || !creature_card_v1(state, object)
+        || zone_and_zcc_before(state, receipt.spell, entry)
+            != Some((Zone::Stack, receipt.stack_zone_change_count))
+    {
+        return false;
+    }
+    let next = history[entry + 1..history.len()]
+        .iter()
+        .find(|row| is_step_boundary(row) || return_interval_crossed_v1(Some(row)));
+    matches!(next, Some(CommittedEvent::ZoneChange {
+        object: spell,
+        from: Zone::Stack,
+        to: Zone::Graveyard | Zone::Hand,
+        ..
+    }) if *spell == receipt.spell)
+}
+
 /// Whether the entry trigger of a Necromancy that entered at the row
 /// `entered` still waited to resolve at `object`'s entry row `entry`
 /// (rulings 1369-1381, the rows between read as `completed_responses_v1`
@@ -6473,6 +6583,8 @@ fn departed_with_entry_return_v1(
 ///   1426-1436); the card could still have been its unrecorded target, so it
 ///   too is a possible lost target. An intervening Guide can likewise
 ///   explain one creature return from its controller's graveyard.
+///   So can a resolving Shallow Grave or Corpse Dance. In either case
+///   the trigger still needs the independent departure evidence.
 /// - A spell countering a target triggered ability (`ability_counter_v1`)
 ///   cast after the entry completes when it leaves the stack with no spell
 ///   cast after it still there, its departure and not its printing alone
@@ -6556,6 +6668,9 @@ fn unspent_entry_trigger_v1(
                         true
                     } else {
                         take_guide_return_v1(state, &mut guides, card)
+                            || open.last().is_some_and(|&(_, cast_at, _)| {
+                                graveyard_spell_response_v1(state, cast_at, *moved, i)
+                            })
                     };
                     if creature_card_v1(state, *moved)
                         && zone_and_zcc_at(state, *moved, entered)
@@ -7879,8 +7994,6 @@ fn authenticated_mods_for_link(
                 // `*create_at`, and that total Springheart landfall triggers
                 // for `producer.controller` are >= token copies + declined
                 // Green Insect tokens (both prefix up to `at` and globally).
-                let springheart_id =
-                    card_id_by_name(crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO);
                 // An entry is a landfall when that incarnation entered as a
                 // land, by its own records (`EntryCopiesV1::entered_as`, read
                 // once): a land copied on entry stays a landfall after the
@@ -8077,23 +8190,11 @@ fn authenticated_mods_for_link(
                         }
                         let paid_insects =
                             springheart_paid_insects_v1(state, copy_end, producer.controller);
-                        let mut countered_items = std::collections::BTreeSet::new();
-                        for ev in &state.engine.event_history[..countered_end] {
-                            if let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev {
-                                if let ProvenanceV1::AbilityCountered {
-                                    stack_item: item,
-                                    kind:
-                                        CounteredAbilityKindV1::SpringheartLandfall { producer: p },
-                                } = journal.as_ref()
-                                {
-                                    if Some(p.card_def) == springheart_id
-                                        && p.controller == producer.controller
-                                    {
-                                        countered_items.insert(*item);
-                                    }
-                                }
-                            }
-                        }
+                        let countered_items: std::collections::BTreeSet<_> =
+                            state.engine.event_history[..countered_end]
+                                .iter()
+                                .filter_map(|ev| countered_landfall_v1(ev, producer.controller))
+                                .collect();
                         let insect_triggers = springheart_fallback_runs_v1(
                             state,
                             insect_end,
