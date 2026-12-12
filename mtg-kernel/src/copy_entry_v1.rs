@@ -5321,10 +5321,9 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// so a card of mana value zero leaves no loss to show the resolution. Its
 /// return counts only when its printing is a creature card (Reanimate's
 /// legal target), the caster loses no life between the entry and that move,
-/// and from the cast to the entry nothing but the spell's own cast rows
-/// could stand for another return, cast or resolution: the spell's whole
-/// stay on the stack then shows this return alone, never a fizzle after a
-/// different return while it waited.
+/// and the responses above it have finished by the entry without leaving
+/// another controller for that return. A spell still waiting above it or
+/// an independent return of the same card could instead mean a fizzle.
 fn spell_resolved_return_v1(
     state: &GameState,
     cast_at: usize,
@@ -5364,10 +5363,10 @@ fn spell_resolved_return_v1(
     } else {
         losses.is_empty()
             && definition.has_type(crate::card_def::CardType::Creature)
-            && (cast_at + 1..entry).all(|i| match history.get(i) {
-                Some(CommittedEvent::SpellCast { spell, .. }) => *spell == receipt.spell,
-                event => !return_interval_crossed_v1(event),
-            })
+            // checked_printing already bound the next row to this cast.
+            && cast_at + 1 < entry
+            && completed_responses_v1(state, cast_at + 1, card.0, receipt.controller, entry)
+                .is_some_and(|others| others.is_empty())
     };
     paid && !(entry + 1..resolved).any(|i| return_interval_crossed_v1(history.get(i)))
         && matches!(
@@ -5473,12 +5472,11 @@ fn animate_dead_return_controller_v1(
         })
 }
 
-/// Whether the rows after a waiting Animate Dead trigger's publication at
-/// `published` and before the entry row `entry` of `card` are consistent with
-/// that trigger still waiting there and then resolving at the entry, every
-/// response above it completed first (rulings 1242-1254 and 1255-1268): the
-/// other controllers the entry is then still possible under (rulings
-/// 1353-1367), or None when it is not consistent.
+/// Check the responses between a waiting return and the entry of `card`.
+/// `published` is the Animate Dead trigger's publication or Reanimate's
+/// finalized cast. All responses above it must finish before the entry
+/// (rulings 1242-1254 and 1255-1268). Return the other controllers still
+/// possible at the entry (rulings 1353-1367), or None on a contradiction.
 /// - No step boundary (`is_step_boundary`): a trigger cannot wait across
 ///   one, as the live check of `validate_retained_abilities` requires.
 /// - Each spell cast after the publication (its published identity or its
