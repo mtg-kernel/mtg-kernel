@@ -9001,6 +9001,101 @@ fn flat_v9_round10_eternal_vaultborn_before_aegis() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Round 15e of PR #1173. The copied Vaultborn token itself wears
+/// Assimilation Aegis. Metamorph takes the Elves definition while the
+/// token's creation still records the Tyrant.
+#[test]
+fn flat_v9_round15e_eternal_vaultborn_token_wearing_aegis() {
+    let actor = PlayerId::P0;
+    let (mut game, token) = vaultborn_token_v1(actor, actor);
+    let link = live_link_v1(&game, token);
+    let original = game.objects.get(token).card_def;
+    r10_aegis_after_action_v1(&mut game, actor, token);
+    let model = game.objects.get(token).card_def;
+    let aegis = game.players[actor.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&object| game.objects.get(object).name == "Assimilation Aegis")
+        .expect("equipped Aegis");
+    assert_eq!(game.objects.get(aegis).v4.attached_to, Some(link));
+    assert!(crate::standard_cards_v1::active_aegis_copy(&game, token));
+    assert_eq!(
+        token_receipt_json_v1(&game, token)["values"]["card_def"].as_u64(),
+        Some(u64::from(original))
+    );
+    let exile = game
+        .engine
+        .event_history
+        .iter()
+        .position(|row| {
+            matches!(row,
+        CommittedEvent::ZoneChange {object, from: Zone::Battlefield, to: Zone::Exile, ..}
+        if game.objects.get(*object).card_def == model)
+        })
+        .expect("the exiled Elves");
+    let finished = reanimated_v1(&game, actor, token);
+    let removed = finished.as_ref().map_err(Clone::clone).and_then(|state| {
+        continued_v1(state, |state| {
+            let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+            cast_v1(state, disenchant, &[Target::Object(aegis)]);
+            settle_choosing_v1(state, None);
+            assert_eq!(state.objects.get(aegis).zone, Zone::Graveyard);
+            assert_eq!(live_link_v1(state, token), link);
+            assert_eq!(state.objects.get(token).card_def, original);
+            assert!(!crate::standard_cards_v1::active_aegis_copy(state, token));
+            Ok(())
+        })
+    });
+    let departed = finished
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|state| r12a_cast_down_v1(state, actor, token));
+    let mut wrong = Vec::new();
+    for (label, result) in [
+        ("R15e active Aegis", &finished),
+        ("R15e after Disenchant", &removed),
+        ("R15e token died equipped", &departed),
+    ] {
+        if let Ok(state) = result {
+            assert!(state.objects.get(token).v4.is_token);
+            assert!(crate::standard_cards_v1::had_card_def(
+                state,
+                token,
+                link.zone_change_count,
+                model
+            ));
+        }
+        finished_verdicts_v1(
+            &mut wrong,
+            label,
+            result,
+            &[
+                ("no exile of that model", &|s| r9_unrelated_row_v1(s, exile)),
+                ("creation claims the overlay", &|s| {
+                    with_receipt_part_field_v1(s, token, ("values", "card_def"), model.into())
+                }),
+                ("producer in hand", &|s| {
+                    with_receipt_part_field_v1(
+                        s,
+                        token,
+                        ("producer", "zone"),
+                        serde_json::json!("Hand"),
+                    )
+                }),
+                ("token flag lost", &|s| {
+                    let mut changed = s.clone();
+                    changed.objects.get_mut(token).v4.is_token = false;
+                    changed
+                }),
+            ],
+        );
+        finished_b21_verdict_v1(&mut wrong, label, actor, result);
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 #[test]
 fn flat_v9_round10_eternal_unselected_paid_abilities() {
     let actor = PlayerId::P0;
