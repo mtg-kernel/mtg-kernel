@@ -5962,10 +5962,25 @@ fn unfunded_madness_outcome_v1(
     entry: Option<usize>,
     what: &str,
 ) -> String {
+    unfunded_madness_attempt_v1(state, actor, imp, entry, what).0
+}
+
+/// `unfunded_madness_outcome_v1`'s outcome, and, once the engine's own
+/// abort was confirmed, the game as the driver's next decision left it,
+/// with the history length at the offer and the exiled generation (rulings
+/// 1017-1028).
+fn unfunded_madness_attempt_v1(
+    state: &GameState,
+    actor: PlayerId,
+    imp: ObjectId,
+    entry: Option<usize>,
+    what: &str,
+) -> (String, Option<(GameState, usize, u32)>) {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
 
     let mut game = state.clone();
     let stage = std::cell::Cell::new("the setup to the offer");
+    let reached = std::cell::Cell::new(None::<(usize, u32)>);
     let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         || -> Result<String, String> {
             let (exiled, offer_at) = kitchen_imp_madness_offer_v1(&mut game, actor, imp, false);
@@ -6037,6 +6052,7 @@ fn unfunded_madness_outcome_v1(
                     decision_text_v1(&first)
                 ));
             }
+            reached.set(Some((offer_at, exiled)));
             let retained = madness_reading_v1(
                 &game,
                 imp,
@@ -6068,7 +6084,7 @@ fn unfunded_madness_outcome_v1(
             })
         },
     ));
-    match played {
+    let outcome = match played {
         Ok(Ok(outcome)) | Ok(Err(outcome)) => outcome,
         Err(payload) => {
             let text = panic_text_v1(payload.as_ref());
@@ -6078,7 +6094,11 @@ fn unfunded_madness_outcome_v1(
                 Ok(()) => format!("setup failure during {}: {first}", stage.get()),
             }
         }
-    }
+    };
+    let aborted = reached
+        .get()
+        .map(|(offer_at, exiled)| (game, offer_at, exiled));
+    (outcome, aborted)
 }
 
 /// Records `outcome` against the expectation that the game holds,
@@ -6325,6 +6345,333 @@ fn flat_v9_round8_madness_retained_copy() {
         &mut wrong,
         "madness 7: the actor accepted with no black mana and the engine aborted the cast",
         &outcome,
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// The `PaidCostCardCastAbortedV1` rows naming `imp` (position, restored
+/// zone and generation) and the number of `HarvesterCastReversedV1` rows
+/// naming it.
+fn madness_rollbacks_v1(game: &GameState, imp: ObjectId) -> (Vec<(usize, Zone, u32)>, usize) {
+    let mut paid = Vec::new();
+    let mut harvester = 0;
+    for (at, event) in game.engine.event_history.iter().enumerate() {
+        match event {
+            CommittedEvent::PaidCostCardCastAbortedV1 { restored } if restored.object == imp => {
+                paid.push((
+                    at,
+                    restored.expected_zone,
+                    restored.expected_zone_change_count,
+                ));
+            }
+            CommittedEvent::HarvesterCastReversedV1 { restored, .. } if restored.object == imp => {
+                harvester += 1;
+            }
+            _ => {}
+        }
+    }
+    (paid, harvester)
+}
+
+/// The rewinds of `imp` (`copy_entry_v1::zone_and_zcc_from`) from each
+/// start position, against the expected incarnation; Err names the first
+/// wrong reading.
+fn madness_rewinds_v1(
+    game: &GameState,
+    imp: ObjectId,
+    readings: &[(&str, usize, (Zone, u32))],
+) -> Result<(), String> {
+    for &(what, start, expected) in readings {
+        let read = crate::copy_entry_v1::zone_and_zcc_from(game, imp, start);
+        if read != Some(expected) {
+            return Err(format!(
+                "wrong reading {what}: rewound to {read:?}, expected {expected:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Records a reading (`Ok` describes it, `Err` names what is wrong) against
+/// `expectation`, printing it.
+fn madness_reading_verdict_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    expectation: &str,
+    reading: Result<String, String>,
+) {
+    let line = match reading {
+        Ok(read) => format!("ok {label}: expected {expectation}, {read}"),
+        Err(read) => format!("WRONG {label}: expected {expectation}, {read}"),
+    };
+    println!("{line}");
+    if line.starts_with("WRONG") {
+        wrong.push(line);
+    }
+}
+
+/// `game` with every rollback row naming `imp` removed and exactly one
+/// `PaidCostCardCastAbortedV1` restoring it to `zone` at `generation`
+/// appended.
+fn with_one_rollback_v1(game: &GameState, imp: ObjectId, zone: Zone, generation: u32) -> GameState {
+    let mut altered = game.clone();
+    let (paid, _) = madness_rollbacks_v1(game, imp);
+    for &(at, _, _) in paid.iter().rev() {
+        altered.engine.event_history.remove(at);
+    }
+    let end = altered.engine.event_history.len();
+    altered
+        .engine
+        .event_history
+        .insert(
+            end,
+            CommittedEvent::PaidCostCardCastAbortedV1 {
+                restored: crate::effect::EffectObjectBinding {
+                    object: imp,
+                    expected_zone: zone,
+                    expected_zone_change_count: generation,
+                },
+            },
+        )
+        .unwrap();
+    altered
+}
+
+/// Rulings 1017-1028 (the retained-donor rollback after round 9), on the
+/// game of `flat_v9_round8_madness_retained_copy`: the Metamorph copied the
+/// actor's Kitchen Imp at generation g; Aether Spellbomb, Faithless Looting
+/// and Madness exile it at g+2 and the engine issues the real offer. In
+/// execution order:
+/// - Rollback 1 (the headline): with no mana and no land, `actor` accepts
+///   and the engine itself aborts the cast; the retained copy holds at the
+///   first return after the abort (refused there on `ce28b344f`'s code, as
+///   predicted; earlier refusals, driver halts and setup failures are named
+///   apart).
+/// - Rollback 2 (the repaired evidence, read after the headline): exactly
+///   one `PaidCostCardCastAbortedV1` restoring the Imp to the graveyard at
+///   g+4 and no Harvester reversal; rewound from the offer and from that
+///   row, the Imp was in exile at g+2, and from the copy's entry on the
+///   battlefield at g.
+/// - Rollback 3: the post-abort game under B21 holds.
+/// - Rollback 4 to 7: with that row removed, duplicated, restoring to exile,
+///   or restoring at g+3, each alone, the retained copy is refused.
+/// - Rollback 8 (the origin alone): the post-abort game with exactly one
+///   such row appended by hand (any genuine one removed) rewinds to exile at
+///   g+2 from the offer and to the battlefield at g from the copy: the
+///   origin is the nearest earlier movement (the discard into exile), not
+///   the restored graveyard.
+/// - Rollback 9: the unfunded attempt on an Imp no Metamorph copied holds and
+///   writes no rollback row.
+/// - Rollback 10 (an ordinary graveyard control, tightly isolated): after a
+///   declined offer the Imp went from exile to the graveyard at g+3; with
+///   its generation raised by two and one row restoring it to the
+///   graveyard at g+5 appended, as a graveyard cast's abort leaves it, the
+///   rewind through that row gives the graveyard at g+3, and from the copy
+///   the battlefield at g.
+///
+/// Every check runs and prints its verdict; the test fails at the end on any
+/// wrong one.
+#[test]
+fn flat_v9_round9_madness_rollback_evidence() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let mut base = ready_v1(actor);
+    let imp = put(&mut base, actor, "Kitchen Imp", Zone::Battlefield);
+    let g = base.objects.get(imp).zone_change_count;
+    let copied = reanimated_v1(&base, actor, imp);
+    let entry = copied
+        .as_ref()
+        .ok()
+        .and_then(|game| madness_copy_record_v1(game, imp))
+        .map(|(_, entry, _, _)| entry);
+
+    // Rollback 1 and 2.
+    let (outcome, aborted) = match &copied {
+        Ok(game) => unfunded_madness_attempt_v1(game, actor, imp, entry, "rollback 1"),
+        Err(reason) => (format!("not reached: {reason}"), None),
+    };
+    madness_verdict_v1(
+        &mut wrong,
+        "rollback 1: the actor accepted with no black mana and the engine aborted the cast",
+        &outcome,
+    );
+    let evidence = match (&aborted, entry) {
+        (Some((game, offer_at, exiled)), Some(entry)) => {
+            let (paid, harvester) = madness_rollbacks_v1(game, imp);
+            match paid.as_slice() {
+                [(at, Zone::Graveyard, restored)] if *restored == exiled + 2 && harvester == 0 => {
+                    madness_rewinds_v1(
+                        game,
+                        imp,
+                        &[
+                            ("from the offer", *offer_at, (Zone::Exile, *exiled)),
+                            ("from the rollback row", *at, (Zone::Exile, *exiled)),
+                            ("from the copy", entry + 1, (Zone::Battlefield, g)),
+                        ],
+                    )
+                    .map(|()| {
+                        format!(
+                            "one rollback row at {at}, exile at g+2 from the offer and the row, \
+                             the battlefield at g from the copy"
+                        )
+                    })
+                }
+                _ => Err(format!(
+                    "wrong reading: rollback rows {paid:?}, Harvester reversals {harvester}"
+                )),
+            }
+        }
+        _ => Err(format!("not reached: {outcome}")),
+    };
+    madness_reading_verdict_v1(
+        &mut wrong,
+        "rollback 2: the abort's evidence",
+        "one restoration to the graveyard at g+4, exile at g+2 from the offer",
+        evidence,
+    );
+
+    // Rollback 3 to 7.
+    let post_abort: Result<GameState, String> = match &aborted {
+        Some((game, _, _)) => Ok(game.clone()),
+        None => Err(format!("no confirmed abort: {outcome}")),
+    };
+    madness_b21_verdict_v1(
+        &mut wrong,
+        "rollback 3: the post-abort game under B21",
+        actor,
+        &post_abort,
+    );
+    let exiled = aborted.as_ref().map_or(g + 2, |&(_, _, exiled)| exiled);
+    type RowEditV1 = (&'static str, fn(&GameState, usize, u32) -> GameState);
+    let edits: [RowEditV1; 4] = [
+        ("rollback 4: the rollback row removed", |game, at, _| {
+            let mut altered = game.clone();
+            altered.engine.event_history.remove(at);
+            altered
+        }),
+        ("rollback 5: the rollback row duplicated", |game, at, _| {
+            let row = serde_json::to_value(game.engine.event_history.get(at).unwrap()).unwrap();
+            with_history_row_inserted_v1(game, at + 1, row)
+        }),
+        (
+            "rollback 6: the rollback row restoring to exile",
+            |game, at, _| {
+                with_history_row_v1(game, at, |row| {
+                    row["PaidCostCardCastAbortedV1"]["restored"]["expected_zone"] =
+                        serde_json::json!("Exile");
+                })
+            },
+        ),
+        (
+            "rollback 7: the rollback row restoring at g+3",
+            |game, at, exiled| {
+                with_history_row_v1(game, at, |row| {
+                    row["PaidCostCardCastAbortedV1"]["restored"]["expected_zone_change_count"] =
+                        (exiled + 1).into();
+                })
+            },
+        ),
+    ];
+    for (label, edit) in edits {
+        let row = post_abort
+            .as_ref()
+            .ok()
+            .and_then(|game| madness_rollbacks_v1(game, imp).0.first().map(|row| row.0));
+        match (&post_abort, row) {
+            (Ok(game), Some(at)) => verdict_v1(&mut wrong, label, &edit(game, at, exiled), true),
+            _ => {
+                let line = format!("WRONG {label}: not reached: no rollback row ({outcome})");
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
+    }
+
+    // Rollback 8: the origin alone.
+    let isolated = match (&aborted, entry) {
+        (Some((game, offer_at, exiled)), Some(entry)) => {
+            let altered = with_one_rollback_v1(game, imp, Zone::Graveyard, exiled + 2);
+            madness_rewinds_v1(
+                &altered,
+                imp,
+                &[
+                    ("from the offer", *offer_at, (Zone::Exile, *exiled)),
+                    ("from the copy", entry + 1, (Zone::Battlefield, g)),
+                ],
+            )
+            .map(|()| "exile at g+2 from the offer, the battlefield at g from the copy".into())
+        }
+        _ => Err(format!("not reached: {outcome}")),
+    };
+    madness_reading_verdict_v1(
+        &mut wrong,
+        "rollback 8: one restoration to the graveyard appended by hand",
+        "the origin from the nearest earlier movement, exile",
+        isolated,
+    );
+
+    // Rollback 9: no retained reference.
+    let mut plain = ready_v1(actor);
+    let plain_imp = put(&mut plain, actor, "Kitchen Imp", Zone::Battlefield);
+    let (plain_outcome, plain_aborted) =
+        unfunded_madness_attempt_v1(&plain, actor, plain_imp, None, "rollback 9");
+    let plain_reading = match &plain_aborted {
+        Some((game, _, _)) if plain_outcome == "held" => {
+            match madness_rollbacks_v1(game, plain_imp) {
+                (paid, 0) if paid.is_empty() => Ok("held, no rollback row".to_string()),
+                (paid, harvester) => Err(format!(
+                    "wrong reading: rollback rows {paid:?}, Harvester reversals {harvester}"
+                )),
+            }
+        }
+        _ => Err(format!("not held or not reached: {plain_outcome}")),
+    };
+    madness_reading_verdict_v1(
+        &mut wrong,
+        "rollback 9: the unfunded attempt on an Imp no Metamorph copied",
+        "held, with no rollback row",
+        plain_reading,
+    );
+
+    // Rollback 10: an ordinary graveyard restoration, tightly isolated.
+    let declined = match &copied {
+        Ok(game) => madness_continued_v1(game, |game| {
+            let (exiled, _) = kitchen_imp_madness_offer_v1(game, actor, imp, false);
+            act_v1(game, Action::ChooseMadnessCast(false));
+            settle_choosing_v1(game, None);
+            let live = game.objects.get(imp);
+            if (live.zone, live.zone_change_count) != (Zone::Graveyard, exiled + 1) {
+                return Err("setup: the decline did not put the Imp into the graveyard".into());
+            }
+            Ok(())
+        }),
+        Err(reason) => Err(format!("the earlier game was not reached: {reason}")),
+    };
+    let ordinary = match (&declined, entry) {
+        (Ok(game), Some(entry)) => {
+            let in_graveyard = game.objects.get(imp).zone_change_count;
+            let mut altered = game.clone();
+            altered.objects.get_mut(imp).zone_change_count = in_graveyard + 2;
+            let altered = with_one_rollback_v1(&altered, imp, Zone::Graveyard, in_graveyard + 2);
+            let row = altered.engine.event_history.len() - 1;
+            madness_rewinds_v1(
+                &altered,
+                imp,
+                &[
+                    ("through the row", row, (Zone::Graveyard, in_graveyard)),
+                    ("from the copy", entry + 1, (Zone::Battlefield, g)),
+                ],
+            )
+            .map(|()| "the graveyard origin kept, the battlefield at g from the copy".into())
+        }
+        (Err(reason), _) => Err(format!("not reached: {reason}")),
+        (Ok(_), None) => Err("not reached: no copy entry".into()),
+    };
+    madness_reading_verdict_v1(
+        &mut wrong,
+        "rollback 10: an ordinary graveyard restoration after the declined offer",
+        "the graveyard at the generation it was cast from",
+        ordinary,
     );
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
