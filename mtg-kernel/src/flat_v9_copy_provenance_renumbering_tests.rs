@@ -6018,9 +6018,10 @@ fn mockingbird_elves_v1(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
 
 /// `actor` casts Fractured Identity at `first`; with `retarget`, `actor`'s
 /// Misdirection then changes its target to `retarget` (recorded under
-/// Fractured Identity's identity). It resolves, exiling its final target.
-/// Asserts the exile and that no receipt names the token; returns the one
-/// new Elves token `actor` created.
+/// Fractured Identity's identity; its normal cost {3}{U}{U} is supplied).
+/// It resolves, exiling its final target. Asserts the exile and that no
+/// receipt names the token; returns the one new token `actor` created, of
+/// the final target's definition.
 #[cfg(feature = "popular-202612-fixtures")]
 fn fractured_identity_token_v1(
     state: &mut GameState,
@@ -6029,8 +6030,8 @@ fn fractured_identity_token_v1(
     first: ObjectId,
     retarget: Option<ObjectId>,
 ) -> ObjectId {
-    let elves_def = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
-    let before = token_copies_v1(state, actor, elves_def);
+    let definition = state.objects.get(retarget.unwrap_or(first)).card_def;
+    let before = token_copies_v1(state, actor, definition);
     add_mana_v1(
         state,
         actor,
@@ -6040,15 +6041,20 @@ fn fractured_identity_token_v1(
     match retarget {
         Some(retarget) => {
             let misdirection = put(state, actor, "Misdirection", Zone::Hand);
-            add_mana_v1(state, actor, &[(ManaColor::U, 1), (ManaColor::C, 3)]);
+            add_mana_v1(state, actor, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
+            // Payment arranged: `actor` acts with Fractured Identity on top
+            // of the stack and Misdirection castable.
             let offered = next_v1(state);
             assert!(
                 matches!(
                     &offered,
-                    Decision::CastSpellOrPass { castable_spells, .. }
-                        if castable_spells.contains(&misdirection)
-                ),
-                "Misdirection is castable over Fractured Identity: {offered:?}"
+                    Decision::CastSpellOrPass { player, castable_spells, .. }
+                        if *player == actor && castable_spells.contains(&misdirection)
+                ) && state
+                    .stack
+                    .last()
+                    .is_some_and(|item| item.source == fractured),
+                "Misdirection is castable by the actor over Fractured Identity: {offered:?}"
             );
             act_v1(state, Action::CastSpell(misdirection));
             let spell_targeted = std::cell::Cell::new(false);
@@ -6078,12 +6084,12 @@ fn fractured_identity_token_v1(
         }
         None => settle_choosing_v1(state, None),
     }
-    let made: Vec<ObjectId> = token_copies_v1(state, actor, elves_def)
+    let made: Vec<ObjectId> = token_copies_v1(state, actor, definition)
         .into_iter()
         .filter(|token| !before.contains(token))
         .collect();
     let [token] = made.as_slice() else {
-        panic!("one Elves token for the actor: {made:?}");
+        panic!("one token copy for the actor: {made:?}");
     };
     let exiled = retarget.unwrap_or(first);
     assert!(
@@ -6196,9 +6202,25 @@ fn pride_copying_v1(state: &mut GameState, actor: PlayerId, token: ObjectId) -> 
 ///   is refused.
 /// - 15: Fractured Identity exiles the plain Elves and Esika's Chariot
 ///   copies that plain token: the Metamorph copying the plain copy holds.
+/// - 16 to 21 (rulings 918-933, item 2): two Fractured Identity casts the
+///   same turn make a plain Elves token and a granted one; Ocelot Pride
+///   copies both at the end step: two distinct new Elves tokens, one a Bird
+///   with flying, one not. The Metamorph taking the granted copy holds; with
+///   that copy's live installed grant cleared (its same-generation install
+///   contradicting the retained copy), or with the Mockingbird's entry
+///   application (the only grant origin) replaced, it is refused; after the
+///   granted copy dies, the retained copy still holds. The Metamorph taking
+///   the plain copy holds, also after that copy dies.
+/// - 22, 23 (item 3): the opponent's Esika's Chariot makes two Green Cat
+///   tokens and its Mockingbird enters as a copy of one (a Green Cat, a Bird
+///   with flying). Fractured Identity exiles that Mockingbird and Esika's
+///   Chariot copies the granted Green Cat token: the Metamorph taking that
+///   distinct copy holds. Fractured Identity on the other, ordinary Green
+///   Cat and the Chariot's copy of that plain token: the Metamorph copy
+///   holds.
 ///
-/// Every check runs and prints its verdict (fifteen); the test fails at the
-/// end on any wrong one.
+/// Every check runs and prints its verdict (twenty-three); the test fails
+/// at the end on any wrong one.
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
 fn flat_v9_round8_popular_inherited_grant() {
@@ -6463,5 +6485,295 @@ fn flat_v9_round8_popular_inherited_grant() {
         &reanimated_v1(&plain, actor, *plain_copy),
         &[],
     );
+
+    // 16 to 21: Ocelot Pride copies a plain and a granted Elves token.
+    let killed = |game: &GameState, victim: ObjectId| {
+        continued_v1(game, |game| {
+            let bolt = put(game, actor, "Lightning Bolt", Zone::Hand);
+            add_mana_v1(game, actor, &[(ManaColor::R, 1)]);
+            cast_v1(game, bolt, &[Target::Object(victim)]);
+            settle_choosing_v1(game, None);
+            if game.objects.get(victim).zone == Zone::Battlefield {
+                return Err("setup: the copy survived Lightning Bolt".into());
+            }
+            Ok(())
+        })
+    };
+    let mut mixed = board.clone();
+    let second = put(&mut mixed, actor, "Fractured Identity", Zone::Hand);
+    let plain_input = fractured_identity_token_v1(&mut mixed, actor, fractured, elves, None);
+    let granted_input = fractured_identity_token_v1(&mut mixed, actor, second, bird, None);
+    let copies = pride_copies_v1(&mut mixed, actor, &[plain_input, granted_input]);
+    let (granted_copies, plain_copies): (Vec<ObjectId>, Vec<ObjectId>) = copies
+        .iter()
+        .copied()
+        .partition(|&copy| bird_granted_v1(&mixed, copy));
+    let ([granted_copy], [plain_copy]) = (granted_copies.as_slice(), plain_copies.as_slice())
+    else {
+        panic!("one granted and one plain Pride copy: {copies:?}");
+    };
+    let (granted_copy, plain_copy) = (*granted_copy, *plain_copy);
+    assert!(
+        bird_granted_v1(&mixed, granted_input)
+            && !bird_granted_v1(&mixed, plain_input)
+            && ![plain_input, granted_input].contains(&granted_copy)
+            && ![plain_input, granted_input].contains(&plain_copy)
+            && token_receipts_v1(&mixed).is_empty(),
+        "two distinct new Elves tokens from the Pride, one a Bird with flying, one not, no receipt"
+    );
+    let cleared: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let mut altered = game.clone();
+        altered
+            .eternal_v1
+            .as_mut()
+            .and_then(|eternal| {
+                eternal
+                    .c8b
+                    .copy_mods
+                    .iter_mut()
+                    .find(|(link, _)| link.object == granted_copy)
+            })
+            .expect("the granted copy's installed modifications")
+            .1
+            .creature_grant_v1 = Default::default();
+        altered
+    };
+    let finished = reanimated_v1(&mixed, actor, granted_copy);
+    let label =
+        "Ocelot Pride copied a plain and a granted Elves token; the Metamorph took the granted copy";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            ("the granted copy's live installed grant cleared", cleared),
+            (
+                "the Mockingbird's entry application replaced by an unrelated row",
+                missing,
+            ),
+        ],
+    );
+    let departed = match &finished {
+        Ok(game) => killed(game, granted_copy),
+        Err(reason) => Err(format!("not reached: {reason}")),
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        &format!("{label}, which then died"),
+        &departed,
+        &[],
+    );
+    let finished = reanimated_v1(&mixed, actor, plain_copy);
+    let label =
+        "Ocelot Pride copied a plain and a granted Elves token; the Metamorph took the plain copy";
+    finished_verdicts_v1(&mut wrong, label, &finished, &[]);
+    let departed = match &finished {
+        Ok(game) => killed(game, plain_copy),
+        Err(reason) => Err(format!("not reached: {reason}")),
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        &format!("{label}, which then died"),
+        &departed,
+        &[],
+    );
+
+    // 22, 23: a granted Green Cat token, then an ordinary one.
+    let cat_def = card("Green Cat Token");
+    let (cat_board, [ordinary, cat_bird, cat_fractured]) = mockingbird_cat_v1(actor);
+    let chariot_cat_copy = |game: &mut GameState, token: ObjectId| {
+        chariot_attack_copying_v1(game, actor, token);
+        let history = &game.engine.event_history;
+        let copy = (0..history.len())
+            .rev()
+            .find_map(|at| match history.get(at) {
+                Some(CommittedEvent::CreateToken {
+                    object,
+                    token_def,
+                    controller,
+                    ..
+                }) if *token_def == cat_def && *controller == actor => Some(*object),
+                _ => None,
+            })
+            .expect("the Chariot's copy");
+        assert!(
+            copy != token && token_receipts_v1(game).is_empty(),
+            "a distinct Chariot copy of the Green Cat token, with no receipt"
+        );
+        copy
+    };
+    let mut cat_granted = cat_board.clone();
+    let cat_token =
+        fractured_identity_token_v1(&mut cat_granted, actor, cat_fractured, cat_bird, None);
+    let cat_copy = chariot_cat_copy(&mut cat_granted, cat_token);
+    assert!(
+        cat_granted.objects.get(cat_token).card_def == cat_def
+            && bird_granted_v1(&cat_granted, cat_token)
+            && bird_granted_v1(&cat_granted, cat_copy),
+        "a granted Green Cat token and its Chariot copy, both Birds with flying"
+    );
+    finished_verdicts_v1(
+        &mut wrong,
+        "Esika's Chariot copied the Fractured Identity Green Cat token of the opponent's \
+         Mockingbird",
+        &reanimated_v1(&cat_granted, actor, cat_copy),
+        &[],
+    );
+    let mut cat_plain = cat_board.clone();
+    let ordinary_token =
+        fractured_identity_token_v1(&mut cat_plain, actor, cat_fractured, ordinary, None);
+    let ordinary_copy = chariot_cat_copy(&mut cat_plain, ordinary_token);
+    assert!(
+        !bird_granted_v1(&cat_plain, ordinary_token) && !bird_granted_v1(&cat_plain, ordinary_copy),
+        "the ordinary Green Cat token and its Chariot copy have no grant"
+    );
+    finished_verdicts_v1(
+        &mut wrong,
+        "Esika's Chariot copied the Fractured Identity token of the opponent's ordinary Green Cat",
+        &reanimated_v1(&cat_plain, actor, ordinary_copy),
+        &[],
+    );
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// As `pride_copying_v1`, for `inputs`, tokens of one definition that
+/// entered the same turn: asserts each was created after that turn's
+/// upkeep, then the end step, the Pride's Cat, and each new copy after it;
+/// returns the new tokens of that definition, one per input.
+#[cfg(feature = "popular-202612-fixtures")]
+fn pride_copies_v1(state: &mut GameState, actor: PlayerId, inputs: &[ObjectId]) -> Vec<ObjectId> {
+    let definition = state.objects.get(inputs[0]).card_def;
+    let cat_def = crate::card_def::card_id_by_name("Cat Token").unwrap();
+    let before = token_copies_v1(state, actor, definition);
+    put(state, actor, "Ocelot Pride", Zone::Battlefield);
+    for _ in 0..9 {
+        put(state, actor, "Sol Ring", Zone::Battlefield);
+    }
+    crate::event::propose_and_commit(state, crate::event::ProposedEvent::life_gain(actor, 1));
+    let turn = state.turn;
+    run_until_v1(
+        state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    let copies: Vec<ObjectId> = token_copies_v1(state, actor, definition)
+        .into_iter()
+        .filter(|copy| !before.contains(copy))
+        .collect();
+    let history = &state.engine.event_history;
+    let created = |object: ObjectId| {
+        (0..history.len())
+            .find(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::CreateToken { object: made, .. }) if *made == object
+                )
+            })
+            .expect("the creation")
+    };
+    let made: Vec<usize> = inputs.iter().map(|&input| created(input)).collect();
+    let (first, last) = (made.iter().min().copied(), made.iter().max().copied());
+    let (Some(first), Some(last)) = (first, last) else {
+        panic!("no inputs");
+    };
+    let upkeep = (0..first)
+        .rev()
+        .find(|&at| matches!(history.get(at), Some(CommittedEvent::UpkeepBegan { .. })))
+        .expect("the turn's upkeep");
+    let end_step = (last..history.len())
+        .find(|&at| {
+            matches!(history.get(at), Some(CommittedEvent::BeginningEndStep { active_player, .. })
+                if *active_player == actor)
+        })
+        .expect("the actor's end step");
+    let cat = (end_step..history.len())
+        .find(|&at| {
+            matches!(history.get(at), Some(CommittedEvent::CreateToken { token_def, controller, .. })
+                if *token_def == cat_def && *controller == actor)
+        })
+        .expect("the Pride's Cat");
+    assert!(
+        copies.len() == inputs.len()
+            && upkeep < first
+            && !(first..end_step)
+                .any(|at| matches!(history.get(at), Some(CommittedEvent::UpkeepBegan { .. })))
+            && end_step < cat
+            && copies.iter().all(|&copy| created(copy) > cat),
+        "inputs created at {made:?} after the upkeep {upkeep}, the end step {end_step}, the \
+         Pride's Cat {cat}, then the copies {copies:?}"
+    );
+    copies
+}
+
+/// Rulings 918-933, item 3: the opponent casts Esika's Chariot, whose entry
+/// trigger makes two Green Cat tokens, then Mockingbird, which enters as a
+/// copy of the first (a Green Cat, a Bird with flying); the game plays on to
+/// `actor`'s next main phase, Fractured Identity in hand. Returns the game,
+/// the other (ordinary) Green Cat token, the Mockingbird and Fractured
+/// Identity.
+#[cfg(feature = "popular-202612-fixtures")]
+fn mockingbird_cat_v1(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
+    let opponent = actor.opponent();
+    let cat_def = crate::card_def::card_id_by_name("Green Cat Token").unwrap();
+    let mut state = ready_v1(actor);
+    let chariot = put(&mut state, opponent, "Esika's Chariot", Zone::Hand);
+    let bird = put(&mut state, opponent, "Mockingbird", Zone::Hand);
+    let fractured = put(&mut state, actor, "Fractured Identity", Zone::Hand);
+    let turn = state.turn;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == opponent && state.step == Step::Main1 && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    add_mana_v1(
+        &mut state,
+        opponent,
+        &[(ManaColor::G, 1), (ManaColor::C, 3)],
+    );
+    cast_v1(&mut state, chariot, &[]);
+    settle_choosing_v1(&mut state, None);
+    let cats = token_copies_v1(&state, opponent, cat_def);
+    let [model, ordinary] = cats.as_slice() else {
+        panic!("the Chariot's two Green Cat tokens: {cats:?}");
+    };
+    let (model, ordinary) = (*model, *ordinary);
+    add_mana_v1(&mut state, opponent, &[(ManaColor::U, 1)]);
+    cast_v1(&mut state, bird, &[]);
+    let chose = std::cell::Cell::new(false);
+    run_until_v1(&mut state, idle_v1, |state, decision| match decision {
+        Decision::ChooseEffectOption { source, .. } if *source == bird => {
+            let candidates =
+                crate::copy_entry_v1::creature_candidates(state, live_link_v1(state, bird))?;
+            let index = candidates
+                .iter()
+                .position(|&candidate| candidate == model)?;
+            chose.set(true);
+            Some(Action::ChooseEffectOption(
+                u16::try_from(index + 1).unwrap(),
+            ))
+        }
+        _ => None,
+    });
+    assert!(
+        chose.get() && state.objects.get(bird).card_def == cat_def && bird_granted_v1(&state, bird),
+        "the opponent's Mockingbird entered as its Green Cat token, a Bird with flying"
+    );
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    (state, [ordinary, bird, fractured])
 }
