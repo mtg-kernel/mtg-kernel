@@ -15235,6 +15235,11 @@ enum R9lRouteV1 {
     Guided,
     /// An instant returns the caster's own top creature while the trigger waits.
     SpellReturn(&'static str, Zone),
+    /// Round 13b of PR #1173 (rulings 1539-1546): as `Direct`, with Emeritus
+    /// of Ideation entering prepared for Necromancy's caster before its cast,
+    /// and that caster answering the trigger aimed at the Image with the
+    /// prepared Ancestral Recall, cast from exile.
+    Prepared,
 }
 
 /// Rulings 1369-1381: an R9L game played by actual actions in `actor`'s
@@ -15245,8 +15250,8 @@ enum R9lRouteV1 {
 /// its only landfall) and the opponent otherwise (after `actor`'s one
 /// Forest landfall paid copy). The Image lies in the other player's
 /// graveyard, its owner's, and in `route`'s Animate Dead games the owner
-/// casts Animate Dead on it; `DirectLost`, `CryptStifled` and `Welded` play
-/// as `Direct`.
+/// casts Animate Dead on it; `DirectLost`, `CryptStifled`, `Welded` and
+/// `Prepared` play as `Direct`.
 /// - On the actor's turn: the opposing Animate Dead games (the actor
 ///   animates Tar Pit and casts Animate Dead, and the opponent casts
 ///   Necromancy with the trigger waiting) and the returning direct game
@@ -15274,6 +15279,7 @@ fn r9l_game_v1(
             | R9lRouteV1::Welded
             | R9lRouteV1::Guided
             | R9lRouteV1::SpellReturn(..)
+            | R9lRouteV1::Prepared
     );
     let actor_turn = returning == direct;
     let mut state = ready_v1(actor);
@@ -15295,6 +15301,8 @@ fn r9l_game_v1(
         let hollow = put(&mut state, owner, "Hollow One", Zone::Graveyard);
         [welder, stone, hollow]
     });
+    let emeritus = (route == R9lRouteV1::Prepared)
+        .then(|| put(&mut state, caster, "Emeritus of Ideation", Zone::Hand));
     let settled = continued_v1(&state, |state| {
         let waiting = |state: &GameState, source: ObjectId| {
             state.stack.iter().any(|item| {
@@ -15367,6 +15375,28 @@ fn r9l_game_v1(
                 |_, _| None,
             );
         }
+        // Emeritus of Ideation enters prepared for Necromancy's caster, its
+        // Ancestral Recall copy waiting in exile.
+        let prepared = match emeritus {
+            Some(emeritus) => {
+                add_mana_v1(state, caster, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
+                cast_v1(state, emeritus, &[]);
+                settle_choosing_v1(state, None);
+                let copy = state
+                    .exile
+                    .iter()
+                    .copied()
+                    .find(|&id| state.objects.get(id).name == "Ancestral Recall");
+                let zone = state.objects.get(emeritus).zone;
+                if zone != Zone::Battlefield || copy.is_none() {
+                    return Err(format!(
+                        "setup: Emeritus of Ideation {zone:?}, its prepared copy {copy:?}"
+                    ));
+                }
+                copy
+            }
+            None => None,
+        };
         add_mana_v1(state, caster, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
         cast_v1(state, necromancy, &[]);
         if direct && !returning {
@@ -15476,6 +15506,9 @@ fn r9l_game_v1(
                 0,
                 &[Target::Object(stone), Target::Object(hollow)],
             );
+        }
+        if let Some(copy) = prepared {
+            prepared_recall_above_necromancy_v1(state, caster, necromancy, image, copy);
         }
         if route == R9lRouteV1::Countered {
             let Some(trigger) = state
@@ -18282,6 +18315,195 @@ fn departed_necromancy_after_return_v1(route: R9lRouteV1, label: &str) {
             })],
         );
     }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 13b of PR #1173 (rulings 1539-1546): at `caster`'s priority with
+/// Necromancy's trigger waiting on top, `caster` casts the prepared
+/// Ancestral Recall `copy` from exile at itself; it resolves first, while
+/// the Image still lies in its graveyard.
+fn prepared_recall_above_necromancy_v1(
+    game: &mut GameState,
+    caster: PlayerId,
+    necro: ObjectId,
+    image: ObjectId,
+    copy: ObjectId,
+) {
+    let priority = |state: &GameState, decision: &Decision| {
+        matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == caster)
+            && state.stack.last().is_some_and(|item| {
+                item.source == necro && item.kind == crate::state::StackItemKind::TriggeredAbility
+            })
+    };
+    run_until_v1(game, priority, |_, _| None);
+    assert_eq!(game.objects.get(image).zone, Zone::Graveyard);
+    add_mana_v1(game, caster, &[(ManaColor::U, 1)]);
+    cast_v1(game, copy, &[Target::Player(caster)]);
+    run_until_v1(game, priority, |_, _| None);
+    assert_eq!(game.objects.get(image).zone, Zone::Graveyard);
+    assert!(!game.stack.iter().any(|item| item.source == copy));
+}
+
+/// Round 13b of PR #1173 (rulings 1539-1546): the direct returning R9L game
+/// with Necromancy's trigger, aimed at the opponent's Image, answered by the
+/// actor's prepared Ancestral Recall (Emeritus of Ideation's copy, cast
+/// from exile). The copy resolves and leaves the stack by its own cast
+/// identity (`PrepareCopyCeasedV1`), with no move of its card. Necromancy
+/// then returns the Image as the actor's land, its only landfall, which
+/// pays for the copy of the Elves; Necromancy and the Image both depart, so
+/// no record binds the return.
+///
+/// - Facts: the actual order of the casts (Emeritus, Necromancy, the copy),
+///   the copy's cessation, the return and both departures under the actor,
+///   in one step.
+/// - Held: the genuine game, the Metamorph copying the paid copy, live and
+///   under B21.
+/// - Refused: the copy's cessation replaced by an unrelated row, naming
+///   Emeritus of Ideation's cast instead, or recorded only after the
+///   Metamorph's copy entry (each leaves the copy waiting above the trigger
+///   at the return), and Necromancy's published cast replaced by an
+///   unrelated row.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round13b_eternal_prepared_recall_before_departed_necromancy() {
+    let actor = PlayerId::P0;
+    let label = "R13b prepared Recall before the departed pair";
+    let (settled, [image, necro]) = r9l_game_v1(actor, true, R9lRouteV1::Prepared);
+    let game = settled.expect("the prepared Recall resolved and Necromancy returned the Image");
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [entry, left] = moves(image)[..] else {
+        panic!("the Image entered and left")
+    };
+    let [entered, departed] = moves(necro)[..] else {
+        panic!("Necromancy entered and left")
+    };
+    assert!(entered < entry && entry < departed && departed < left);
+    assert!(game
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .c5c
+        .necromancies
+        .is_empty());
+    assert!(matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Graveyard,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == actor.opponent()
+    ));
+    for at in [departed, left] {
+        assert!(matches!(history.get(at), Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield, controller_before, ..
+        }) if *controller_before == actor));
+    }
+    // The actor's published casts, found by name: the row, the spell and its
+    // cast identity.
+    let cast = |name: &str| {
+        (0..history.len())
+            .find_map(|at| match history.get(at) {
+                Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                    if receipt.controller == actor
+                        && game.objects.get(receipt.spell).name == name =>
+                {
+                    Some((at, receipt.spell, receipt.stack_item_id))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}'s published cast"))
+    };
+    let (emeritus_cast, emeritus, emeritus_identity) = cast("Emeritus of Ideation");
+    let (necro_cast, necro_spell, _) = cast("Necromancy");
+    let (copy_cast, copy, copy_identity) = cast("Ancestral Recall");
+    assert_eq!(necro_spell, necro);
+    assert_eq!(game.objects.get(emeritus).zone, Zone::Battlefield);
+    assert!(history
+        .iter()
+        .any(|row| matches!(row, CommittedEvent::SpellCast { spell, .. } if *spell == copy)));
+    // The copy left the stack by its own cast identity, with no move of its
+    // card off the stack.
+    assert!(!history.iter().any(|row| matches!(
+        row,
+        CommittedEvent::ZoneChange { object, from: Zone::Stack, .. } if *object == copy
+    )));
+    let ceased = (0..history.len())
+        .find(|&at| {
+            matches!(history.get(at),
+                Some(CommittedEvent::PrepareCopyCeasedV1 { stack_item_id })
+                    if *stack_item_id == copy_identity)
+        })
+        .expect("the copy ceased by its cast identity");
+    assert!(
+        emeritus_cast < necro_cast
+            && necro_cast < entered
+            && entered < copy_cast
+            && copy_cast < ceased
+            && ceased < entry
+    );
+    assert!(!history[necro_cast..=left]
+        .iter()
+        .any(crate::copy_entry_v1::is_step_boundary));
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    assert!(entry < created);
+    let renamed = |state: &GameState| {
+        let mut altered = state.clone();
+        let rows = &mut altered.engine.event_history;
+        rows.remove(ceased);
+        rows.insert(
+            ceased,
+            CommittedEvent::PrepareCopyCeasedV1 {
+                stack_item_id: emeritus_identity,
+            },
+        )
+        .unwrap();
+        altered
+    };
+    // Every other row keeps its position.
+    let late = |state: &GameState| {
+        let mut altered = r9_unrelated_row_v1(state, ceased);
+        altered
+            .engine
+            .event_history
+            .push(CommittedEvent::PrepareCopyCeasedV1 {
+                stack_item_id: copy_identity,
+            })
+            .unwrap();
+        altered
+    };
+    let finished = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            (
+                "the copy's cessation replaced by an unrelated row",
+                &|state| r9_unrelated_row_v1(state, ceased),
+            ),
+            (
+                "the copy's cessation naming Emeritus of Ideation's cast",
+                &renamed,
+            ),
+            (
+                "the copy's cessation recorded only after the Metamorph's copy entry",
+                &late,
+            ),
+            (
+                "Necromancy's published cast replaced by an unrelated row",
+                &|state| r9_unrelated_row_v1(state, necro_cast),
+            ),
+        ],
+    );
+    finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
