@@ -1718,6 +1718,38 @@ fn zirda_activated_ability_prevents_blocking_this_turn_only() {
 fn absorbing_man_copied_bombardment_self_sacrifice_retains_the_paid_form() {
     use mtg_kernel::event::CommittedEvent;
 
+    fn assert_stale_donor_refused(state: &GameState, model: ObjectId, actor: PlayerId) {
+        // The round advances on P0's turn. P1 has already copied Bombardment
+        // once and let that copy expire before reaching the tested main phase.
+        let item = &state.stack[0];
+        let paid = item.v4.fixed_damage_paid_v3.0.unwrap() as usize;
+        let source = item.v4.ability_source_contract.unwrap();
+        let host = serde_json::json!(ObjectLinkV4 {
+            object: source.source,
+            zone_change_count: source.zone_change_count,
+        });
+        let mut changed = serde_json::to_value(state).unwrap();
+        let mut copies = changed["engine"]["event_history"].as_array_mut().unwrap()[..paid]
+            .iter_mut()
+            .filter_map(|event| {
+                event.pointer_mut("/CopyEntryProvenanceV1/journal/AbsorbingCopyApplied")
+            })
+            .filter(|copy| copy["host"] == host);
+        let active = copies.next_back().expect("copy active at payment");
+        assert_eq!(copies.count(), usize::from(actor == P1));
+        let mut donor = ObjectLinkV4 {
+            object: model,
+            zone_change_count: state.objects.get(model).zone_change_count,
+        };
+        assert_eq!(active["donor"], serde_json::json!(donor));
+        donor.zone_change_count += 1;
+        active["donor"] = serde_json::json!(donor);
+        let mut stale_donor: GameState = serde_json::from_value(changed).unwrap();
+        let before = stale_donor.state_hash();
+        assert!(engine::step(&mut stale_donor, Action::Pass).is_err());
+        assert_eq!(stale_donor.state_hash(), before);
+    }
+
     for actor in [P0, P1] {
         let mut start = plains();
         let source = put(&mut start, actor, "Absorbing Man", Zone::Battlefield);
@@ -1759,20 +1791,7 @@ fn absorbing_man_copied_bombardment_self_sacrifice_retains_the_paid_form() {
             assert_eq!(cost.zone_change_count, generation + 1);
             let paid = item.v4.fixed_damage_paid_v3.0.unwrap() as usize;
             let saved = serde_json::to_vec(&state).unwrap();
-            let mut changed = serde_json::to_value(&state).unwrap();
-            let donor = changed["engine"]["event_history"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find_map(|event| {
-                    event.pointer_mut("/CopyEntryProvenanceV1/journal/AbsorbingCopyApplied/donor/zone_change_count")
-                })
-                .expect("the original copy records its donor");
-            *donor = serde_json::json!(donor.as_u64().unwrap() + 1);
-            let mut stale_donor: GameState = serde_json::from_value(changed).unwrap();
-            let before = stale_donor.state_hash();
-            assert!(engine::step(&mut stale_donor, Action::Pass).is_err());
-            assert_eq!(stale_donor.state_hash(), before);
+            assert_stale_donor_refused(&state, model, actor);
             for stale in [false, true] {
                 let mut forged: GameState = serde_json::from_slice(&saved).unwrap();
                 if stale {
@@ -1800,6 +1819,8 @@ fn absorbing_man_copied_bombardment_self_sacrifice_retains_the_paid_form() {
                 assert_eq!(forged.state_hash(), before);
             }
             state = serde_json::from_slice(&saved).unwrap();
+            engine::step(&mut state, Action::Pass)
+                .expect("the unaltered payment still admits Pass");
             settled(&mut state);
             assert_eq!(life(&state, actor.opponent()), expected_life);
         }
