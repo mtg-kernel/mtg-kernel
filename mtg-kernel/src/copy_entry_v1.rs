@@ -5361,12 +5361,16 @@ fn animate_dead_return_controller_v1(
 ///   unaccounted for (rulings 1281-1293; `necromancy_resolve_enters` does
 ///   nothing when its source has left or its target is no longer legal).
 ///   Its incarnation gone from the battlefield before the entry cannot make
-///   this return. Otherwise a creature card in a graveyard at the same
-///   generation since its entry that left that graveyard, not for the
-///   battlefield, before the entry, is its lost target (each such card
-///   accounts for one). Otherwise its unrecorded target could be `card`:
-///   that contradicts nothing when it is `controller`'s, the trigger's own
-///   controller, and refuses for anyone else.
+///   this return, and one of `controller`'s, the trigger's own controller,
+///   contradicts nothing even if its unrecorded target was `card`.
+///   Otherwise it needs its own explanation, each used once: a creature
+///   card in a graveyard at the same generation since its entry that left
+///   that graveyard, not for the battlefield, before the entry (its lost
+///   target), or a spell countering a target triggered ability
+///   (`ability_counter_v1`: Stifle, Consign to Memory) cast after its entry
+///   and gone from the stack before the entry (its trigger possibly
+///   countered; rulings 1340-1351). Otherwise its unrecorded target could
+///   be `card`, under another controller, which refuses.
 ///
 /// A move onto the battlefield from another zone is no Animate Dead return
 /// and needs no explanation. Abilities write no resolution rows, so an
@@ -5379,10 +5383,12 @@ fn completed_responses_v1(
     entry: usize,
 ) -> bool {
     let history = &state.engine.event_history;
-    // Spells cast after the publication still on the stack, each with
-    // whether its printing returns a graveyard card from its own entry and
-    // its caster.
-    let mut open: Vec<(ObjectId, bool, PlayerId)> = Vec::new();
+    // Spells cast after the publication still on the stack, each with its
+    // cast, whether its printing returns a graveyard card from its own
+    // entry, whether it counters a target triggered ability, and its caster.
+    let mut open: Vec<(ObjectId, usize, bool, bool, PlayerId)> = Vec::new();
+    // Ability-countering spells gone from the stack: their casts.
+    let mut countered: Vec<usize> = Vec::new();
     // Such spells that entered from the stack: the permanent, its
     // battlefield generation, its entry and its controller; each explains
     // one return.
@@ -5402,22 +5408,27 @@ fn completed_responses_v1(
         }
         match event {
             CommittedEvent::PublishedCastIdentityV1 { receipt } => {
-                if !open.iter().any(|&(spell, _, _)| spell == receipt.spell) {
-                    let returns = state.objects.try_get(receipt.spell).is_some_and(|live| {
+                if !open.iter().any(|&(spell, ..)| spell == receipt.spell) {
+                    let printing = state.objects.try_get(receipt.spell).and_then(|live| {
                         crate::cast_identity_v1::checked_printing(state, i, receipt, live.owner)
                             .ok()
                             .flatten()
-                            .is_some_and(unpublished_entry_return_v1)
                     });
-                    open.push((receipt.spell, returns, receipt.controller));
+                    open.push((
+                        receipt.spell,
+                        i,
+                        printing.is_some_and(unpublished_entry_return_v1),
+                        printing.is_some_and(ability_counter_v1),
+                        receipt.controller,
+                    ));
                 }
             }
             CommittedEvent::SpellCast {
                 spell,
                 controller: caster,
             } => {
-                if !open.iter().any(|(open_spell, _, _)| open_spell == spell) {
-                    open.push((*spell, false, *caster));
+                if !open.iter().any(|(open_spell, ..)| open_spell == spell) {
+                    open.push((*spell, i, false, false, *caster));
                 }
             }
             CommittedEvent::ZoneChange {
@@ -5426,8 +5437,11 @@ fn completed_responses_v1(
                 to,
                 ..
             } => {
-                if let Some(at) = open.iter().position(|(spell, _, _)| spell == object) {
-                    let (_, returns, caster) = open.remove(at);
+                if let Some(at) = open.iter().position(|(spell, ..)| spell == object) {
+                    let (_, cast_at, returns, counters, caster) = open.remove(at);
+                    if counters {
+                        countered.push(cast_at);
+                    }
                     if returns && *to == Zone::Battlefield {
                         let Some((Zone::Battlefield, generation)) =
                             zone_and_zcc_at(state, *object, i)
@@ -5515,29 +5529,52 @@ fn completed_responses_v1(
             _ => {}
         }
     }
-    open.is_empty()
-        && entered
-            .into_iter()
-            .all(|(permanent, since, entered_at, returner)| {
-                // A source gone before the entry cannot make this return.
-                if zone_and_zcc_before(state, permanent, entry) != Some((Zone::Battlefield, since))
-                {
-                    return true;
-                }
-                // Its target lost: a compatible graveyard incarnation that
-                // left after this permanent entered.
-                if let Some(at) = lost.iter().position(|&(object, generation, left_at)| {
-                    left_at > entered_at
-                        && zone_and_zcc_at(state, object, entered_at)
-                            == Some((Zone::Graveyard, generation))
-                }) {
-                    lost.remove(at);
-                    return true;
-                }
-                // Its unrecorded target could be `card`: under the
-                // trigger's own controller that contradicts nothing.
-                returner == controller
-            })
+    if !open.is_empty() {
+        return false;
+    }
+    // A source gone before the entry cannot make this return, and one of
+    // the trigger's own controller contradicts nothing; the rest each need
+    // an explanation of their own.
+    let unexplained: Vec<usize> = entered
+        .into_iter()
+        .filter(|&(permanent, since, _, returner)| {
+            zone_and_zcc_before(state, permanent, entry) == Some((Zone::Battlefield, since))
+                && returner != controller
+        })
+        .map(|(_, _, entered_at, _)| entered_at)
+        .collect();
+    unexplained.into_iter().all(|entered_at| {
+        // Its target lost: a compatible graveyard incarnation that left
+        // after this permanent entered.
+        if let Some(at) = lost.iter().position(|&(object, generation, left_at)| {
+            left_at > entered_at
+                && zone_and_zcc_at(state, object, entered_at) == Some((Zone::Graveyard, generation))
+        }) {
+            lost.remove(at);
+            return true;
+        }
+        // Its trigger possibly countered: an ability-countering spell cast
+        // after it entered and gone from the stack before the entry.
+        if let Some(at) = countered.iter().position(|&cast_at| cast_at > entered_at) {
+            countered.remove(at);
+            return true;
+        }
+        false
+    })
+}
+
+/// Whether `printing` is a spell that counters a target triggered ability
+/// (rulings 1340-1351): Stifle and Consign to Memory
+/// (`eternal_legacy_e5b_v1` `counter_target_ability`,
+/// `counter_triggered_ability_or_colorless_spell`). Its target, a stack
+/// item, writes no row and a countered ability writes none either, so a
+/// cast of one shows only that some waiting trigger may have been
+/// countered, never which.
+fn ability_counter_v1(printing: u16) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && CARD_DEFS
+            .get(usize::from(printing))
+            .is_some_and(|definition| matches!(definition.name, "Stifle" | "Consign to Memory"))
 }
 
 /// Whether `object`'s physical printing is a creature card (rulings
