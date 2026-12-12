@@ -13888,6 +13888,8 @@ fn flat_v9_round9i_eternal_necromancy_lost_source() {
 enum R9jAnswerV1 {
     /// Stifle counters Necromancy's trigger, targeted by its stack identity.
     Stifle,
+    /// Round 13f. The creature's entry trigger counters Necromancy's.
+    Tidebinder,
     /// Tormod's Crypt exiles the actor's graveyard, the Angler with it.
     Crypt,
     /// Disenchant destroys Necromancy.
@@ -14001,6 +14003,60 @@ fn r9j_opposing_necromancy_v1(
                 }) {
                     return Err("setup: Stifle does not target Necromancy's trigger".into());
                 }
+            }
+            R9jAnswerV1::Tidebinder => {
+                let trigger = state
+                    .stack
+                    .iter()
+                    .find(|item| {
+                        item.source == necromancy
+                            && item.kind == crate::state::StackItemKind::TriggeredAbility
+                    })
+                    .expect("the opposing Necromancy trigger")
+                    .v4
+                    .stack_item_id;
+                let target = Target::StackItem(trigger);
+                let tidebinder = put(state, actor, "Tishana's Tidebinder", Zone::Hand);
+                add_mana_v1(state, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+                cast_v1(state, tidebinder, &[]);
+                run_until_v1(
+                    state,
+                    |state, decision| {
+                        matches!(decision, Decision::CastSpellOrPass { .. })
+                            && waiting(state, tidebinder)
+                    },
+                    |_, decision| match decision {
+                        Decision::ChooseTargets {
+                            spell,
+                            legal_targets,
+                            ..
+                        } if *spell == tidebinder && legal_targets.contains(&target) => {
+                            Some(Action::ChooseTarget(target))
+                        }
+                        Decision::ChooseTargets {
+                            spell,
+                            can_finish: true,
+                            ..
+                        } if *spell == tidebinder => Some(Action::FinishEffectSelection),
+                        _ => None,
+                    },
+                );
+                assert!(waiting(state, animate) && waiting(state, necromancy));
+                assert!(state
+                    .stack
+                    .last()
+                    .is_some_and(|item| { item.source == tidebinder && item.targets == [target] }));
+                run_until_v1(
+                    state,
+                    |state, decision| {
+                        matches!(decision, Decision::CastSpellOrPass { .. })
+                            && !waiting(state, tidebinder)
+                    },
+                    |_, _| None,
+                );
+                assert!(waiting(state, animate) && !waiting(state, necromancy));
+                assert_eq!(state.objects.get(angler).zone, Zone::Graveyard);
+                assert_eq!(state.objects.get(necromancy).zone, Zone::Battlefield);
             }
             R9jAnswerV1::Crypt => activate_v1(state, crypt, 0, &[Target::Player(actor)]),
             R9jAnswerV1::Disenchant => {
@@ -14166,6 +14222,34 @@ fn r9j_opposing_facts_v1(
                      Necromancy still on the battlefield, its next move at {necromancy_left}; \
                      the Angler unmoved"
                 ),
+            )
+        }
+        R9jAnswerV1::Tidebinder => {
+            let casts = casts_of(card("Tishana's Tidebinder"));
+            let &[(cast_at, tidebinder)] = casts.as_slice() else {
+                return Err(format!("Tidebinder casts {casts:?}"));
+            };
+            let moves = r9e_moves_v1(game, tidebinder.spell, cast_at..history.len());
+            let Some(&entered) = moves.first() else {
+                return Err("Tidebinder never left the stack".into());
+            };
+            if tidebinder.controller != actor
+                || cast_at <= necromancy_entry
+                || entered >= entry
+                || !moved(tidebinder.spell, entered, Zone::Stack, Zone::Battlefield)
+                || necromancy_left <= entry
+                || !angler_moves.is_empty()
+            {
+                return Err(format!(
+                    "Tidebinder cast at {cast_at}, moves {moves:?}, Necromancy \
+                    moves {necromancy_moves:?}, Angler moves {angler_moves:?}"
+                ));
+            }
+            casts_expected.extend([cast_at, cast_at + 1]);
+            (
+                cast_at,
+                entered,
+                format!("Tidebinder cast at {cast_at}, entered at {entered}"),
             )
         }
         R9jAnswerV1::Crypt => {
@@ -14605,6 +14689,68 @@ fn flat_v9_round9j_eternal_opposing_necromancy_lost_source() {
         "the actor's Disenchant destroyed the opponent's Necromancy before its trigger resolved",
         "Necromancy's destruction",
     );
+}
+
+/// A flashed Tidebinder can counter the competing Necromancy. Its ability
+/// targets a stack item, so only the entry survives as evidence of that
+/// opportunity. The live game checks the exact target and its removal.
+#[test]
+fn flat_v9_round13f_eternal_tidebinder_counters_opposing_necromancy() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let label = "Tidebinder above Animate Dead";
+    let (positions, finished) =
+        r9j_opposing_play_v1(&mut wrong, actor, R9jAnswerV1::Tidebinder, label);
+    finished_verdicts_v1(&mut wrong, label, &finished, &[]);
+    let entered = positions.map(|p| p[3]);
+    let insect =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        entered,
+        &[
+            (
+                "Tidebinder did not enter",
+                &|game, at| {
+                    with_history_row_v1(game, at, |row| {
+                        row["ZoneChange"]["to"] = serde_json::json!("Graveyard");
+                    })
+                },
+                true,
+            ),
+            ("Tidebinder entry absent", &r9_unrelated_row_v1, true),
+            (
+                "Tidebinder with an extra Insect",
+                &|game, _| {
+                    let mut altered = game.clone();
+                    crate::event::propose_and_commit(
+                        &mut altered,
+                        crate::event::ProposedEvent::create_token(insect, actor),
+                    );
+                    altered
+                },
+                true,
+            ),
+            (
+                "Tidebinder entry restored",
+                &|game, at| with_history_row_v1(game, at, |_| {}),
+                false,
+            ),
+        ],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        positions.map(|p| p[1]),
+        &[(
+            "Tidebinder entered before Necromancy",
+            &|game, at| with_history_row_moved_v1(game, at, entered.unwrap()),
+            true,
+        )],
+    );
+    finished_b21_verdict_v1(&mut wrong, "Tidebinder after renumbering", actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
 /// Rulings 1353-1367: the three R9K games. In each, an Animate Dead trigger

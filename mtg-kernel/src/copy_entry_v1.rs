@@ -6255,18 +6255,22 @@ struct ResponseReturnsV1 {
     necromancies: Vec<PlayerId>,
 }
 
-/// Karmic Guide can enter during a response, including from hand via
-/// Flash. Its trigger returns a card from its controller's own graveyard
-/// even if Flash sacrificed the Guide. Use the definition it entered as.
-/// Its trigger target goes unrecorded. For a card entering from the
-/// graveyard the caller substitutes the returning Aura's controller
-/// where that response accounts for the Guide itself.
-fn guide_entry_v1(
+enum ResponseEntryV1 {
+    Guide(PlayerId),
+    Tidebinder,
+}
+
+/// Use the definition at entry, even for a copy or a creature sacrificed
+/// to Flash. Neither of these triggers publishes its target. A Guide
+/// can return a card from its controller's graveyard. The caller accounts
+/// for a Guide returned by another player's Aura. A Tidebinder can
+/// counter one ability already on the stack when it enters.
+fn response_entry_v1(
     state: &GameState,
     copies: &EntryCopiesV1,
     event: &CommittedEvent,
     at: usize,
-) -> Option<PlayerId> {
+) -> Option<ResponseEntryV1> {
     let (object, created, controller) = match event {
         CommittedEvent::ZoneChange {
             object,
@@ -6283,8 +6287,11 @@ fn guide_entry_v1(
         _ => return None,
     };
     let (definition, _) = copies.entered_as(state, object, at, created)?;
-    (CARD_DEFS.get(usize::from(definition))?.name == crate::eternal_premodern_p2c_v1::KARMIC_GUIDE)
-        .then_some(controller)
+    match CARD_DEFS.get(usize::from(definition))?.name {
+        crate::eternal_premodern_p2c_v1::KARMIC_GUIDE => Some(ResponseEntryV1::Guide(controller)),
+        "Tishana's Tidebinder" => Some(ResponseEntryV1::Tidebinder),
+        _ => None,
+    }
 }
 
 /// One Guide can return one creature card from its controller's
@@ -6355,10 +6362,10 @@ fn take_guide_return_v1(
 ///   Otherwise it needs its own explanation, each used once: a creature
 ///   card in a graveyard at the same generation since its entry that left
 ///   that graveyard, not for the battlefield, before the entry (its lost
-///   target), or a spell countering a target triggered ability
-///   (`ability_counter_v1`: Stifle, Consign to Memory) cast after its entry
-///   that resolved before the entry (its trigger possibly countered;
-///   rulings 1340-1351). A spell resolves only from the top of the stack, so
+///   target), or an opportunity to counter its trigger. Either Tidebinder
+///   entered after it or a counter spell (Stifle or Consign to Memory)
+///   was cast after it and resolved before the return (rulings 1340-1351).
+///   A spell resolves only from the top of the stack, so
 ///   one that left while a spell cast after it was still there was removed
 ///   (countered), not resolved, and counters nothing (rulings 1353-1367).
 ///   Otherwise its unrecorded target could be `card`, under another
@@ -6385,7 +6392,7 @@ fn completed_responses_v1(
     // cast, whether its printing returns a graveyard card from its own
     // entry, whether it counters a target triggered ability, and its caster.
     let mut open: Vec<(ObjectId, usize, bool, bool, PlayerId)> = Vec::new();
-    // Ability-countering spells gone from the stack: their casts.
+    // One possible counter per completed counter spell or Tidebinder entry.
     let mut countered: Vec<usize> = Vec::new();
     // Such spells that entered from the stack: the permanent, its
     // battlefield generation, its entry and its controller; each explains
@@ -6549,8 +6556,12 @@ fn completed_responses_v1(
             }
             _ => {}
         }
-        if let Some(player) = guide_entry_v1(state, copies, event, i) {
-            guides.push((returned_under.unwrap_or(player), i));
+        match response_entry_v1(state, copies, event, i) {
+            Some(ResponseEntryV1::Guide(player)) => {
+                guides.push((returned_under.unwrap_or(player), i))
+            }
+            Some(ResponseEntryV1::Tidebinder) => countered.push(i),
+            None => {}
         }
     }
     if !open.is_empty() {
@@ -6566,16 +6577,17 @@ fn completed_responses_v1(
         {
             continue;
         }
-        // Its target lost: a compatible graveyard incarnation that left
-        // after this permanent entered. Or its trigger possibly countered:
-        // an ability-countering spell cast after it entered that resolved
-        // before the entry.
+        // A possible lost target must have left its graveyard after this
+        // permanent entered. A possible counter also has to come later.
         if let Some(at) = lost.iter().position(|&(object, generation, left_at)| {
             left_at > entered_at
                 && zone_and_zcc_at(state, object, entered_at) == Some((Zone::Graveyard, generation))
         }) {
             lost.remove(at);
-        } else if let Some(at) = countered.iter().position(|&cast_at| cast_at > entered_at) {
+        } else if let Some(at) = countered
+            .iter()
+            .position(|&opportunity| opportunity > entered_at)
+        {
             countered.remove(at);
         } else {
             return None;
@@ -7104,7 +7116,8 @@ fn unspent_entry_trigger_v1(
             }
             _ => {}
         }
-        if let Some(controller) = guide_entry_v1(state, copies, event, i) {
+        if let Some(ResponseEntryV1::Guide(controller)) = response_entry_v1(state, copies, event, i)
+        {
             guides.push((controller, i));
         }
     }
