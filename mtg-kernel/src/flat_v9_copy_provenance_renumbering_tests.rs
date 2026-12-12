@@ -15473,7 +15473,9 @@ enum R9lRouteV1 {
     SpriteAnswered(R13eAnswerV1),
     /// Round 14a of PR #1173 (rulings 1630-1639): as `SpriteBelow(false)`,
     /// with the earlier spell named by `r14a_below_name_v1` and the owner's
-    /// Sprite delivered by `R14aSpriteV1` (`sprite_delivered_v1`).
+    /// Sprite delivered by `R14aSpriteV1` (`sprite_delivered_v1`). Round
+    /// 14j (rulings 1659-1668): or the caster's Sprite, returned under the
+    /// owner by the owner's Necromancy.
     SpriteDelivered(R14aSpriteV1),
 }
 
@@ -15550,11 +15552,25 @@ enum R14aSpriteV1 {
     /// targets. No Faerie remains, so the earlier spell is Mox Diamond, of
     /// mana value zero.
     Plague,
+    /// Round 14j of PR #1173 (rulings 1659-1668): the other player's Sprite,
+    /// in that player's graveyard from setup, returned uncast under the
+    /// deliverer's control by the deliverer's own Necromancy, cast as though
+    /// it had flash, its pair then retained. `true`: the finished game then
+    /// played on through the next cleanup, which sacrifices the Aura, and its
+    /// leave trigger the Sprite (`r14j_cleaned_up_v1`).
+    Necromancy(bool),
+    /// Round 14j: as `Necromancy(false)`, the Sprite returned by the
+    /// deliverer's Reanimate, cast as though it had flash under its own
+    /// Teferi, Time Raveler's +1, at a loss of 2 life. Only in the Reanimate
+    /// game (`reanimate_above_sprite_v1`), where the deliverer controls that
+    /// Teferi.
+    Reanimate,
 }
 
 /// Round 14a: the setup for `delivery`: `sprite_controller`'s Aether Vial
 /// with two charge counters, its second Sprite, or `opponent`'s Engineered
-/// Plague with Faerie chosen (`statics::answer_entry_choice`).
+/// Plague with Faerie chosen (`statics::answer_entry_choice`). Round 14j:
+/// `opponent`'s Spellstutter Sprite in its graveyard.
 fn r14a_setup_v1(
     state: &mut GameState,
     (sprite_controller, opponent): (PlayerId, PlayerId),
@@ -15586,6 +15602,9 @@ fn r14a_setup_v1(
                 Ok(true),
                 "the Plague chose Faerie"
             );
+        }
+        R14aSpriteV1::Necromancy(_) | R14aSpriteV1::Reanimate => {
+            put(state, opponent, "Spellstutter Sprite", Zone::Graveyard);
         }
     }
 }
@@ -19344,8 +19363,11 @@ fn sprite_answered_v1(
 /// `sprite_counters_spell_v1`, with `player`'s Sprite delivered by
 /// `delivery` (`R14aSpriteV1`): cast, put from its hand by its Aether Vial
 /// or by Flash (which sacrifices it), or cast and killed by Engineered
-/// Plague. Plays on to a priority with `waiting` holding again and neither
-/// `spell`, the Sprite, nor what delivered it on the stack, wherever the
+/// Plague. Round 14j (rulings 1659-1668): or the other player's Sprite,
+/// from that player's graveyard, returned by `player`'s Necromancy (its
+/// trigger aimed at the Sprite) or Reanimate. Plays on to a priority with
+/// `waiting` holding again and neither `spell`, the Sprite, nor what
+/// delivered it (Necromancy's trigger included) on the stack, wherever the
 /// Sprite then is. Returns the Sprite and the legal targets its trigger
 /// offered (none if no choice was asked).
 fn sprite_delivered_v1(
@@ -19366,7 +19388,16 @@ fn sprite_delivered_v1(
         },
         |_, _| None,
     );
-    let sprite = put(game, player, "Spellstutter Sprite", Zone::Hand);
+    let sprite = match delivery {
+        R14aSpriteV1::Necromancy(_) | R14aSpriteV1::Reanimate => game.players
+            [player.opponent().index()]
+        .graveyard
+        .iter()
+        .copied()
+        .find(|&object| game.objects.get(object).name == "Spellstutter Sprite")
+        .expect("the other player's Sprite in its graveyard"),
+        _ => put(game, player, "Spellstutter Sprite", Zone::Hand),
+    };
     let deliverer = match delivery {
         R14aSpriteV1::Cast | R14aSpriteV1::Plague => {
             add_mana_v1(game, player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
@@ -19388,6 +19419,18 @@ fn sprite_delivered_v1(
             add_mana_v1(game, player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
             cast_v1(game, flash, &[]);
             Some(flash)
+        }
+        R14aSpriteV1::Necromancy(_) => {
+            let necromancy = put(game, player, "Necromancy", Zone::Hand);
+            add_mana_v1(game, player, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
+            cast_v1(game, necromancy, &[]);
+            Some(necromancy)
+        }
+        R14aSpriteV1::Reanimate => {
+            let reanimate = put(game, player, "Reanimate", Zone::Hand);
+            add_mana_v1(game, player, &[(ManaColor::B, 1)]);
+            cast_v1(game, reanimate, &[Target::Object(sprite)]);
+            Some(reanimate)
         }
     };
     let offered = std::cell::RefCell::new(Vec::new());
@@ -19411,6 +19454,14 @@ fn sprite_delivered_v1(
                 if delivery == R14aSpriteV1::Flash && deliverer == Some(*source) =>
             {
                 Some(Action::ChooseEffectOption(1))
+            }
+            // Necromancy's trigger: the Sprite, not another creature card.
+            Decision::ChooseTargets {
+                spell: source,
+                legal_targets,
+                ..
+            } if deliverer == Some(*source) && legal_targets.contains(&Target::Object(sprite)) => {
+                Some(Action::ChooseTarget(Target::Object(sprite)))
             }
             Decision::ChooseTargets {
                 spell: source,
@@ -19677,7 +19728,7 @@ fn sprite_counter_rows_v1(
     let (targeted, countered) = sprite_entry_counter_rows_v1(
         game,
         controller,
-        (sprite_entry, Zone::Stack),
+        (sprite_entry, Zone::Stack, controller),
         spell,
         prepared,
     );
@@ -19687,12 +19738,14 @@ fn sprite_counter_rows_v1(
 /// Rounds 13d to 13g: as `sprite_counter_rows_v1` from the Sprite's entry
 /// at `sprite_entry`, whatever its later moves (round 13g: the answer may
 /// kill it). Round 14a (rulings 1630-1639): that entry is from `from`, the
-/// hand for a Sprite no cast put there. Returns the trigger's target row
-/// and the counter.
+/// hand for a Sprite no cast put there. Round 14j (rulings 1659-1668): its
+/// controller before the move is `before`, the graveyard's controller for a
+/// Sprite another player's spell returned under `controller`. Returns the
+/// trigger's target row and the counter.
 fn sprite_entry_counter_rows_v1(
     game: &GameState,
     controller: PlayerId,
-    (sprite_entry, from): (usize, Zone),
+    (sprite_entry, from, before): (usize, Zone, PlayerId),
     (spell, identity, generation): (ObjectId, crate::ids::StackItemId, u32),
     prepared: bool,
 ) -> (usize, usize) {
@@ -19704,7 +19757,7 @@ fn sprite_entry_counter_rows_v1(
             to: Zone::Battlefield,
             controller_before,
             ..
-        }) if *entered_from == from && *controller_before == controller
+        }) if *entered_from == from && *controller_before == before
     ));
     let targeted = (sprite_entry + 1..history.len())
         .find(|&at| matches!(history.get(at), Some(CommittedEvent::Targeted { .. })))
@@ -20987,6 +21040,10 @@ fn flat_v9_round13g_eternal_bolt_kills_sprite_second_faerie_below_reanimate() {
 /// - Engineered Plague: its one published cast, by `controller`, then its
 ///   entry from the stack and its death, to the graveyard under
 ///   `controller`, before the trigger's target row.
+/// - Round 14j (rulings 1659-1668), Necromancy or Reanimate: its one move,
+///   from the other player's graveyard onto the battlefield, that player
+///   its controller before the move; no cast of it; still there. The
+///   returning spell's rows by `r14j_returner_rows_v1`.
 ///
 /// The target row and the counter as in `sprite_entry_counter_rows_v1`.
 /// The target row's identity is one the allocator issued (positive, at
@@ -21016,12 +21073,15 @@ fn r14a_rows_v1(
         &[entry, died] => (entry, Some(died)),
         other => panic!("the Sprite's moves: {other:?}"),
     };
-    let from = match delivery {
-        R14aSpriteV1::Cast | R14aSpriteV1::Plague => Zone::Stack,
-        R14aSpriteV1::Vial | R14aSpriteV1::Flash => Zone::Hand,
+    let (from, before) = match delivery {
+        R14aSpriteV1::Cast | R14aSpriteV1::Plague => (Zone::Stack, controller),
+        R14aSpriteV1::Vial | R14aSpriteV1::Flash => (Zone::Hand, controller),
+        R14aSpriteV1::Necromancy(_) | R14aSpriteV1::Reanimate => {
+            (Zone::Graveyard, controller.opponent())
+        }
     };
     let (targeted, countered) =
-        sprite_entry_counter_rows_v1(game, controller, (sprite_entry, from), spell, false);
+        sprite_entry_counter_rows_v1(game, controller, (sprite_entry, from, before), spell, false);
     let uncast = !history.iter().any(|row| match row {
         CommittedEvent::PublishedCastIdentityV1 { receipt } => receipt.spell == sprite,
         CommittedEvent::SpellCast { spell: cast, .. } => *cast == sprite,
@@ -21034,9 +21094,16 @@ fn r14a_rows_v1(
             assert!(cast < sprite_entry);
         }
         R14aSpriteV1::Vial | R14aSpriteV1::Flash => assert!(uncast, "no cast of the Sprite"),
+        R14aSpriteV1::Necromancy(_) | R14aSpriteV1::Reanimate => {
+            assert!(uncast, "no cast of the Sprite");
+            r14j_returner_rows_v1(game, controller, delivery, sprite_entry);
+        }
     }
     match delivery {
-        R14aSpriteV1::Cast | R14aSpriteV1::Vial => assert_eq!(died, None, "the Sprite stayed"),
+        R14aSpriteV1::Cast
+        | R14aSpriteV1::Vial
+        | R14aSpriteV1::Necromancy(_)
+        | R14aSpriteV1::Reanimate => assert_eq!(died, None, "the Sprite stayed"),
         R14aSpriteV1::Flash | R14aSpriteV1::Plague => {
             let died = died.expect("the Sprite left before its trigger targeted");
             assert!(matches!(
@@ -21090,6 +21157,115 @@ fn r14a_rows_v1(
     [sprite_entry, targeted, countered]
 }
 
+/// Round 14j of PR #1173 (rulings 1659-1668): the rows of the spell by
+/// `delivery` that returned the Sprite entering at `sprite_entry` from the
+/// other player's graveyard under `controller`, by position.
+/// - Necromancy: its latest published cast by `controller` before the
+///   Sprite's entry, then its one move, from the stack onto the battlefield
+///   under `controller`, with no zone change, cast, publication or step
+///   boundary from there to the Sprite's entry (its trigger's return); the
+///   engine's pair naming that Aura incarnation and the Sprite's entering
+///   one (`eternal_cube_c5c_v1`, `necromancies`).
+/// - Reanimate: its latest published cast by `controller` before the
+///   Sprite's entry, then, after the entry, the one life loss in the game,
+///   of 2 (the Sprite's mana value) by `controller`, and Reanimate's one
+///   move, from the stack to the graveyard, with no zone change, cast,
+///   publication or step boundary from the entry to that move.
+///
+/// Returns the returning spell, its cast and its entry or that life loss.
+fn r14j_returner_rows_v1(
+    game: &GameState,
+    controller: PlayerId,
+    delivery: R14aSpriteV1,
+    sprite_entry: usize,
+) -> (ObjectId, [usize; 2]) {
+    let history = &game.engine.event_history;
+    let necromancy = match delivery {
+        R14aSpriteV1::Necromancy(_) => true,
+        R14aSpriteV1::Reanimate => false,
+        other => panic!("{other:?} returns no Sprite"),
+    };
+    let name = if necromancy {
+        "Necromancy"
+    } else {
+        "Reanimate"
+    };
+    let (cast, spell) = (0..sprite_entry)
+        .rev()
+        .find_map(|at| match history.get(at) {
+            Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                if receipt.controller == controller
+                    && game.objects.get(receipt.spell).name == name =>
+            {
+                Some((at, receipt.spell))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the returning {name}'s published cast"));
+    let crossed = |range: std::ops::Range<usize>| {
+        history[range].iter().any(|row| {
+            matches!(
+                row,
+                CommittedEvent::ZoneChange { .. }
+                    | CommittedEvent::PublishedCastIdentityV1 { .. }
+                    | CommittedEvent::SpellCast { .. }
+                    | CommittedEvent::CopyProducerAbilityPublishedV1 { .. }
+            ) || crate::copy_entry_v1::is_step_boundary(row)
+        })
+    };
+    let moves = r9e_moves_v1(game, spell, 0..history.len());
+    if necromancy {
+        let &[entered] = moves.as_slice() else {
+            panic!("the returning Necromancy entered and stayed: {moves:?}")
+        };
+        assert!(matches!(
+            history.get(entered),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                to: Zone::Battlefield,
+                controller_before,
+                ..
+            }) if *controller_before == controller
+        ));
+        assert!(cast < entered && entered < sprite_entry && !crossed(entered + 1..sprite_entry));
+        let Some(CommittedEvent::ZoneChange { object: sprite, .. }) = history.get(sprite_entry)
+        else {
+            unreachable!()
+        };
+        let pair = (live_link_v1(game, spell), Some(live_link_v1(game, *sprite)));
+        let records = &game.eternal_v1.as_ref().unwrap().c5c.necromancies;
+        assert!(
+            records.contains(&pair),
+            "the pair {pair:?} among {records:?}"
+        );
+        return (spell, [cast, entered]);
+    }
+    let &[resolved] = moves.as_slice() else {
+        panic!("the returning Reanimate left the stack once: {moves:?}")
+    };
+    assert!(matches!(
+        history.get(resolved),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Graveyard,
+            ..
+        })
+    ));
+    let losses: Vec<usize> = (0..history.len())
+        .filter(|&at| matches!(history.get(at), Some(CommittedEvent::LifeLoss { .. })))
+        .collect();
+    let &[loss] = losses.as_slice() else {
+        panic!("one life loss: {losses:?}")
+    };
+    assert!(matches!(
+        history.get(loss),
+        Some(CommittedEvent::LifeLoss { player, amount: 2 }) if *player == controller
+    ));
+    assert!(cast < sprite_entry && sprite_entry < loss && loss < resolved);
+    assert!(!crossed(sprite_entry + 1..resolved));
+    (spell, [cast, loss])
+}
+
 /// Round 14a: the verdicts on `game`'s Metamorph copying the paid copy
 /// `paid`, labelled `label`, with the Sprite's entry at `sprite_entry` and
 /// its trigger's target row at `targeted`.
@@ -21100,13 +21276,17 @@ fn r14a_rows_v1(
 ///   incarnation. The Sprite's entry moved after the target row (the
 ///   trigger then aimed before its Sprite entered). The published cast at
 ///   `cast` replaced by an unrelated row (`what`).
+/// - Round 14j (rulings 1659-1668): for a Sprite `delivery` returned from
+///   the other player's graveyard, the finished game played on as
+///   `r14j_cleaned_up_v1` plays it, and refused too the edits of
+///   `r14j_edits_v1`.
 ///
 /// Then the B21 rebuild.
 fn r14a_verdicts_v1(
     wrong: &mut Vec<String>,
     label: &str,
     (game, actor, paid): (&GameState, PlayerId, ObjectId),
-    [sprite_entry, targeted]: [usize; 2],
+    (delivery, [sprite_entry, targeted]): (R14aSpriteV1, [usize; 2]),
     (what, cast): (&str, usize),
 ) {
     let original = serde_json::to_value(game.engine.event_history.get(targeted).unwrap()).unwrap();
@@ -21127,7 +21307,9 @@ fn r14a_verdicts_v1(
     };
     let late_entry = |state: &GameState| with_history_row_moved_v1(state, sprite_entry, targeted);
     let uncast = |state: &GameState| r9_unrelated_row_v1(state, cast);
-    let finished = reanimated_v1(game, actor, paid);
+    let finished =
+        reanimated_v1(game, actor, paid).map(|state| r14j_cleaned_up_v1(state, delivery));
+    let returned = r14j_edits_v1(game, delivery, [sprite_entry, targeted]);
     let edits: [GameEditV1<'_>; 5] = [
         (
             "the Sprite trigger's target row with the identity zero",
@@ -21147,6 +21329,10 @@ fn r14a_verdicts_v1(
         ),
         (what, &uncast),
     ];
+    let mut edits = edits.to_vec();
+    for (edit, apply) in &returned {
+        edits.push((*edit, apply.as_ref()));
+    }
     finished_verdicts_v1(wrong, label, &finished, &edits);
     let restored_label = format!("{label}: the Sprite trigger's target row removed and restored");
     match &finished {
@@ -21166,12 +21352,181 @@ fn r14a_verdicts_v1(
     finished_b21_verdict_v1(wrong, &format!("{label}: under B21"), actor, &finished);
 }
 
+/// Round 14j of PR #1173 (rulings 1659-1668): `state` unchanged, or, for a
+/// responding Necromancy played through its cleanup
+/// (`R14aSpriteV1::Necromancy(true)`), played on to idle in the next turn's
+/// first main phase. Necromancy cast as though it had flash is sacrificed
+/// at the next cleanup, and its leave trigger has the returned Sprite's
+/// controller sacrifice it: the Aura's one move there, then the Sprite's,
+/// both to their graveyards, and no Necromancy pair left.
+fn r14j_cleaned_up_v1(mut state: GameState, delivery: R14aSpriteV1) -> GameState {
+    if delivery != R14aSpriteV1::Necromancy(true) {
+        return state;
+    }
+    let pairs = state.eternal_v1.as_ref().unwrap().c5c.necromancies.clone();
+    let &[(aura, Some(sprite))] = pairs.as_slice() else {
+        panic!("only the responding Necromancy's pair: {pairs:?}")
+    };
+    let active = state.active_player;
+    let before = state.engine.event_history.len();
+    run_until_v1(
+        &mut state,
+        |game, decision| {
+            game.active_player != active && game.step == Step::Main1 && idle_v1(game, decision)
+        },
+        |_, _| None,
+    );
+    let after = state.engine.event_history.len();
+    let [sacrificed] = r9e_moves_v1(&state, aura.object, before..after)[..] else {
+        panic!("the cleanup should sacrifice the responding Aura")
+    };
+    let [left] = r9e_moves_v1(&state, sprite.object, before..after)[..] else {
+        panic!("the Aura's leave trigger should sacrifice the Sprite")
+    };
+    assert!(sacrificed < left);
+    assert_eq!(state.objects.get(aura.object).zone, Zone::Graveyard);
+    assert_eq!(state.objects.get(sprite.object).zone, Zone::Graveyard);
+    assert!(state
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .c5c
+        .necromancies
+        .is_empty());
+    state
+}
+
+/// Round 14j: one owned edit of a finished game, its label and the edit.
+type R14jEditV1 = (&'static str, Box<dyn Fn(&GameState) -> GameState>);
+
+/// Round 14j: `edit`, labelled `label`, owned.
+fn r14j_edit_v1(
+    label: &'static str,
+    edit: impl Fn(&GameState) -> GameState + 'static,
+) -> R14jEditV1 {
+    (label, Box::new(edit))
+}
+
+/// Round 14j of PR #1173 (rulings 1659-1668): the further edits, each
+/// refused, of a game whose Sprite `delivery` returned from the other
+/// player's graveyard, entering at `sprite_entry`, its trigger's target row
+/// at `targeted` (none for another delivery), with the returning spell's
+/// rows by `r14j_returner_rows_v1`:
+/// - That spell's published cast replaced by an unrelated row: no checked
+///   cast.
+/// - The target row under the Sprite's controller before its return, the
+///   graveyard's: the return put the Sprite under that spell's caster, so
+///   the trigger is the caster's, and this contradicts that evidence.
+/// - Necromancy: the Aura's entry moved after the Sprite's return, no Aura
+///   there to return it. With its pair retained, that pair removed while
+///   the Aura is on the battlefield, or naming the Sprite's next
+///   incarnation. After its cleanup, the Aura's departure moved to just
+///   after its entry, before the Sprite's return: no live source.
+/// - Reanimate: its life loss replaced by an unrelated row, so nothing shows
+///   that it resolved this return.
+fn r14j_edits_v1(
+    game: &GameState,
+    delivery: R14aSpriteV1,
+    [sprite_entry, targeted]: [usize; 2],
+) -> Vec<R14jEditV1> {
+    if !matches!(
+        delivery,
+        R14aSpriteV1::Necromancy(_) | R14aSpriteV1::Reanimate
+    ) {
+        return Vec::new();
+    }
+    let history = &game.engine.event_history;
+    let Some(CommittedEvent::ZoneChange {
+        controller_before: before,
+        ..
+    }) = history.get(sprite_entry)
+    else {
+        unreachable!()
+    };
+    let Some(CommittedEvent::Targeted {
+        targeting_controller: controller,
+        ..
+    }) = history.get(targeted)
+    else {
+        unreachable!()
+    };
+    let before = *before;
+    let (spell, [cast, at]) = r14j_returner_rows_v1(game, *controller, delivery, sprite_entry);
+    let mut edits = vec![
+        r14j_edit_v1(
+            "the returning spell's published cast replaced by an unrelated row",
+            move |state| r9_unrelated_row_v1(state, cast),
+        ),
+        r14j_edit_v1(
+            "the Sprite trigger's target row under the Sprite's controller before its return",
+            move |state| {
+                with_history_row_v1(state, targeted, |row| {
+                    row["Targeted"]["targeting_controller"] = serde_json::to_value(before).unwrap();
+                })
+            },
+        ),
+    ];
+    match delivery {
+        R14aSpriteV1::Necromancy(after_cleanup) => {
+            edits.push(r14j_edit_v1(
+                "the responding Aura's entry moved after the Sprite's return",
+                move |state| with_history_row_moved_v1(state, at, sprite_entry),
+            ));
+            if after_cleanup {
+                edits.push(r14j_edit_v1(
+                    "the responding Aura gone before the Sprite's return",
+                    move |state| {
+                        let len = state.engine.event_history.len();
+                        let left = r9e_moves_v1(state, spell, sprite_entry..len)[0];
+                        with_history_row_moved_v1(state, left, at + 1)
+                    },
+                ));
+            } else {
+                edits.extend([
+                    r14j_edit_v1(
+                        "the responding Aura's pair missing while it is on the battlefield",
+                        move |state| {
+                            let mut changed = state.clone();
+                            let pairs = &mut changed.eternal_v1.as_mut().unwrap().c5c.necromancies;
+                            pairs.retain(|(aura, _)| aura.object != spell);
+                            changed
+                        },
+                    ),
+                    r14j_edit_v1(
+                        "the responding Aura's pair naming the Sprite's next incarnation",
+                        move |state| {
+                            let mut changed = state.clone();
+                            let pairs = &mut changed.eternal_v1.as_mut().unwrap().c5c.necromancies;
+                            for host in pairs
+                                .iter_mut()
+                                .filter(|(aura, _)| aura.object == spell)
+                                .filter_map(|(_, host)| host.as_mut())
+                            {
+                                host.zone_change_count += 1;
+                            }
+                            changed
+                        },
+                    ),
+                ]);
+            }
+        }
+        _ => edits.push(r14j_edit_v1(
+            "the returning Reanimate's life loss replaced by an unrelated row",
+            move |state| r9_unrelated_row_v1(state, at),
+        )),
+    }
+    edits
+}
+
 /// Round 14a of PR #1173 (rulings 1630-1639): the direct returning R9L game
 /// with `r14a_below_name_v1(delivery)` below Necromancy
 /// (`R9lRouteV1::SpriteDelivered`). The opponent's Sprite comes in by
 /// `delivery` above the waiting trigger, and its trigger counters the
 /// earlier spell, its only legal target. Necromancy then returns the Image
-/// as in R13d.
+/// as in R13d. Round 14j (rulings 1659-1668): or the opponent's own
+/// Necromancy, cast in answer to the waiting trigger, returns the actor's
+/// Sprite from the actor's graveyard under the opponent, its pair the one
+/// left.
 ///
 /// - Facts, by history position only: the R13d facts, with the Sprite's
 ///   rows by `r14a_rows_v1`.
@@ -21190,13 +21545,10 @@ fn r14a_departed_necromancy_v1(delivery: R14aSpriteV1, label: &str) {
         panic!("Necromancy entered and left")
     };
     assert!(entered < entry && entry < departed && departed < left);
-    assert!(game
-        .eternal_v1
-        .as_ref()
-        .unwrap()
-        .c5c
-        .necromancies
-        .is_empty());
+    // Round 14j: only the responding Necromancy's pair (`r14j_returner_rows_v1`).
+    let pairs = &game.eternal_v1.as_ref().unwrap().c5c.necromancies;
+    let responding = usize::from(matches!(delivery, R14aSpriteV1::Necromancy(_)));
+    assert_eq!(pairs.len(), responding, "the Necromancy pairs: {pairs:?}");
     assert!(matches!(
         history.get(entry),
         Some(CommittedEvent::ZoneChange {
@@ -21240,7 +21592,7 @@ fn r14a_departed_necromancy_v1(delivery: R14aSpriteV1, label: &str) {
         &mut wrong,
         label,
         (&game, actor, paid),
-        [sprite_entry, targeted],
+        (delivery, [sprite_entry, targeted]),
         (
             "Necromancy's published cast replaced by an unrelated row",
             necro_cast,
@@ -21253,7 +21605,10 @@ fn r14a_departed_necromancy_v1(delivery: R14aSpriteV1, label: &str) {
 /// game with `r14a_below_name_v1(delivery)` below Reanimate
 /// (`reanimate_above_sprite_v1`). The actor's Sprite comes in by `delivery`
 /// above Reanimate, and its trigger counters the earlier spell. Reanimate
-/// then returns the Arbor as in R13d.
+/// then returns the Arbor as in R13d. Round 14j (rulings 1659-1668): or the
+/// actor's Necromancy, or its second Reanimate under Teferi's +1, returns
+/// the opponent's Sprite from the opponent's graveyard under the actor; the
+/// one life loss is then that Reanimate's.
 ///
 /// - Facts, by history position only: the R13d facts, with the Sprite's
 ///   rows by `r14a_rows_v1`.
@@ -21316,9 +21671,12 @@ fn r14a_reanimate_v1(delivery: R14aSpriteV1, label: &str) {
             && countered < entry
             && entry < resolved
     );
-    assert!(!history
+    // Round 14j: the returning Reanimate's own loss (`r14j_returner_rows_v1`).
+    let losses = history
         .iter()
-        .any(|row| matches!(row, CommittedEvent::LifeLoss { .. })));
+        .filter(|row| matches!(row, CommittedEvent::LifeLoss { .. }))
+        .count();
+    assert_eq!(losses, usize::from(delivery == R14aSpriteV1::Reanimate));
     let receipts = token_receipts_v1(&game);
     let &[(_, paid, created)] = receipts.as_slice() else {
         panic!("one paid Elves copy: {receipts:?}")
@@ -21329,7 +21687,7 @@ fn r14a_reanimate_v1(delivery: R14aSpriteV1, label: &str) {
         &mut wrong,
         label,
         (&game, actor, paid),
-        [sprite_entry, targeted],
+        (delivery, [sprite_entry, targeted]),
         (
             "Reanimate's published cast replaced by an unrelated row",
             reanimate_cast,
@@ -21414,6 +21772,82 @@ fn flat_v9_round14a_eternal_flash_sacrifices_sprite_before_targeting_below_reani
     r14a_reanimate_v1(
         R14aSpriteV1::Flash,
         "R14a Sprite sacrificed to Flash countered Dark Ritual below Reanimate",
+    );
+}
+
+/// Round 14j of PR #1173 (rulings 1659-1668): the opponent answers the
+/// waiting return with its own Necromancy, returning the actor's Sprite
+/// from the actor's graveyard under the opponent, whose trigger counters
+/// Dark Ritual below Necromancy; the responding Aura's pair retained.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round14j_eternal_opposing_necromancy_returns_sprite_below_necromancy() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::Necromancy(false),
+        "R14j the opponent's Necromancy returned the actor's Sprite, countering Dark Ritual \
+         below Necromancy",
+    );
+}
+
+/// Round 14j: as above, played on through the responding Aura's cleanup
+/// sacrifice and its leave trigger's sacrifice of the Sprite.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round14j_eternal_opposing_necromancy_returns_sprite_below_necromancy_after_cleanup() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::Necromancy(true),
+        "R14j the opponent's Necromancy returned the actor's Sprite, countering Dark Ritual \
+         below Necromancy, after the responding Aura's cleanup",
+    );
+}
+
+/// Round 14j: the actor answers its waiting Reanimate with its own
+/// Necromancy, returning the opponent's Sprite from the opponent's
+/// graveyard under the actor, whose trigger counters Dark Ritual below
+/// Reanimate; the responding Aura's pair retained.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round14j_eternal_necromancy_returns_opposing_sprite_below_reanimate() {
+    r14a_reanimate_v1(
+        R14aSpriteV1::Necromancy(false),
+        "R14j the actor's Necromancy returned the opponent's Sprite, countering Dark Ritual \
+         below Reanimate",
+    );
+}
+
+/// Round 14j: as above, played on through the responding Aura's cleanup
+/// sacrifice and its leave trigger's sacrifice of the Sprite.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round14j_eternal_necromancy_returns_opposing_sprite_below_reanimate_after_cleanup() {
+    r14a_reanimate_v1(
+        R14aSpriteV1::Necromancy(true),
+        "R14j the actor's Necromancy returned the opponent's Sprite, countering Dark Ritual \
+         below Reanimate, after the responding Aura's cleanup",
+    );
+}
+
+/// Round 14j: the actor answers its waiting Reanimate with a second
+/// Reanimate, cast as though it had flash under its Teferi's +1, returning
+/// the opponent's Sprite under the actor at a loss of 2 life; its trigger
+/// counters Dark Ritual below the first Reanimate.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round14j_eternal_teferi_reanimate_returns_opposing_sprite_below_reanimate() {
+    r14a_reanimate_v1(
+        R14aSpriteV1::Reanimate,
+        "R14j the actor's second Reanimate returned the opponent's Sprite, countering Dark \
+         Ritual below Reanimate",
     );
 }
 
