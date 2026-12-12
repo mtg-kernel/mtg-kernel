@@ -15234,7 +15234,7 @@ enum R9lRouteV1 {
     /// own Angler while Necromancy waits for the opponent's Image.
     Guided,
     /// An instant returns the caster's own top creature while the trigger waits.
-    SpellReturn(&'static str),
+    SpellReturn(&'static str, Zone),
 }
 
 /// Rulings 1369-1381: an R9L game played by actual actions in `actor`'s
@@ -15273,7 +15273,7 @@ fn r9l_game_v1(
             | R9lRouteV1::CryptStifled
             | R9lRouteV1::Welded
             | R9lRouteV1::Guided
-            | R9lRouteV1::SpellReturn(_)
+            | R9lRouteV1::SpellReturn(..)
     );
     let actor_turn = returning == direct;
     let mut state = ready_v1(actor);
@@ -15287,7 +15287,7 @@ fn r9l_game_v1(
         put(&mut state, caster, "Gurmag Angler", Zone::Graveyard);
         put(&mut state, caster, "Tormod's Crypt", Zone::Battlefield)
     });
-    let angler = matches!(route, R9lRouteV1::Guided | R9lRouteV1::SpellReturn(_))
+    let angler = matches!(route, R9lRouteV1::Guided | R9lRouteV1::SpellReturn(..))
         .then(|| put(&mut state, actor, "Gurmag Angler", Zone::Graveyard));
     let welder = (route == R9lRouteV1::Welded).then(|| {
         let welder = put(&mut state, actor, "Goblin Welder", Zone::Battlefield);
@@ -15455,8 +15455,8 @@ fn r9l_game_v1(
             }
         }
         if let Some(angler) = angler {
-            if let R9lRouteV1::SpellReturn(name) = route {
-                return_angler_above_necromancy_v1(state, actor, necromancy, angler, name);
+            if let R9lRouteV1::SpellReturn(name, origin) = route {
+                return_angler_above_necromancy_v1(state, actor, necromancy, angler, name, origin);
             } else {
                 r11_flash_above_necromancy_v1(state, actor, necromancy, angler);
             }
@@ -15583,7 +15583,7 @@ fn r9l_facts_v1(
             | R9lRouteV1::CryptStifled
             | R9lRouteV1::Welded
             | R9lRouteV1::Guided
-            | R9lRouteV1::SpellReturn(_)
+            | R9lRouteV1::SpellReturn(..)
     );
     let history = &game.engine.event_history;
     let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
@@ -17957,6 +17957,7 @@ fn return_angler_above_necromancy_v1(
     necro: ObjectId,
     angler: ObjectId,
     name: &str,
+    origin: Zone,
 ) {
     let priority = |state: &GameState, decision: &Decision| {
         matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
@@ -17966,12 +17967,34 @@ fn return_angler_above_necromancy_v1(
     };
     run_until_v1(game, priority, |_, _| None);
     assert_eq!(game.objects.get(angler).zone, Zone::Graveyard);
-    let spell = put(game, actor, name, Zone::Hand);
+    let spell = put(game, actor, name, origin);
+    let destination = if origin == Zone::Graveyard {
+        let mage = put(game, actor, "Snapcaster Mage", Zone::Hand);
+        add_mana_v1(game, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        cast_v1(game, mage, &[]);
+        run_until_v1(game, priority, |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(spell)) =>
+            {
+                Some(Action::ChooseTarget(Target::Object(spell)))
+            }
+            _ => None,
+        });
+        assert!(crate::eternal_lurrus_v1::flashback_granted(
+            game,
+            spell,
+            game.objects.get(spell).zone_change_count
+        ));
+        Zone::Exile
+    } else {
+        assert_eq!(origin, Zone::Hand);
+        Zone::Graveyard
+    };
     let generic = if name == "Shallow Grave" { 1 } else { 2 };
     add_mana_v1(game, actor, &[(ManaColor::B, 1), (ManaColor::C, generic)]);
     cast_v1(game, spell, &[]);
     run_until_v1(game, priority, |_, _| None);
-    assert_eq!(game.objects.get(spell).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(spell).zone, destination);
     assert_eq!(game.objects.get(angler).zone, Zone::Battlefield);
     assert_eq!(game.objects.get(angler).controller, actor);
     let history = &game.engine.event_history;
@@ -17979,12 +18002,17 @@ fn return_angler_above_necromancy_v1(
     let cast = (0..history.len())
         .find(|&i| {
             matches!(history.get(i), Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
-            if receipt.spell == spell && receipt.controller == actor)
+                if receipt.spell == spell && receipt.controller == actor && receipt.origin_zone == origin)
         })
         .unwrap();
     assert!(
         moves(necro)[0] < cast && cast < moves(angler)[0] && moves(angler)[0] < moves(spell)[0]
     );
+    let departure = history.get(moves(spell)[0]);
+    assert!(matches!(
+        departure,
+        Some(CommittedEvent::ZoneChange { from: Zone::Stack, to, .. }) if *to == destination
+    ));
     let creature = crate::state::ObjectLinkV4 {
         object: angler,
         zone_change_count: game.objects.get(angler).zone_change_count,
@@ -18003,12 +18031,26 @@ fn return_angler_above_necromancy_v1(
 
 #[test]
 fn flat_v9_round12_eternal_shallow_grave_before_departed_necromancy() {
-    departed_necromancy_after_return_v1(R9lRouteV1::SpellReturn("Shallow Grave"), "Shallow Grave");
+    departed_necromancy_after_return_v1(
+        R9lRouteV1::SpellReturn("Shallow Grave", Zone::Hand),
+        "Shallow Grave",
+    );
+}
+
+#[test]
+fn flat_v9_round12h_eternal_flashback_before_departed_necromancy() {
+    departed_necromancy_after_return_v1(
+        R9lRouteV1::SpellReturn("Shallow Grave", Zone::Graveyard),
+        "Shallow Grave cast with Snapcaster Mage",
+    );
 }
 
 #[test]
 fn flat_v9_round12_eternal_corpse_dance_before_departed_necromancy() {
-    departed_necromancy_after_return_v1(R9lRouteV1::SpellReturn("Corpse Dance"), "Corpse Dance");
+    departed_necromancy_after_return_v1(
+        R9lRouteV1::SpellReturn("Corpse Dance", Zone::Hand),
+        "Corpse Dance",
+    );
 }
 
 /// Once both the Aura and the Image have left, the earlier Guide
@@ -18068,7 +18110,7 @@ fn departed_necromancy_after_return_v1(route: R9lRouteV1, label: &str) {
             r9_unrelated_row_v1(state, cast)
         })],
     );
-    if let R9lRouteV1::SpellReturn(spell) = route {
+    if let R9lRouteV1::SpellReturn(spell, _) = route {
         let response = (entered + 1..entry)
             .find(|&at| {
                 matches!(history.get(at), Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
