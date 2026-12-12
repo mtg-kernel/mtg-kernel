@@ -13251,3 +13251,701 @@ fn flat_v9_round9k_eternal_unrelated_lost_target() {
         true,
     );
 }
+
+/// Rulings 1369-1381: how Necromancy comes to return the Image in an R9L
+/// game, where the Phantasmal Image belongs to the other player, not to
+/// Necromancy's caster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R9lRouteV1 {
+    /// The owner's Animate Dead trigger waits for the Image; the owner's
+    /// Stifle targets Necromancy's trigger and the caster's Counterspell
+    /// counters the Stifle.
+    Countered,
+    /// The owner's Animate Dead trigger waits for the Image, with no answer.
+    Waiting,
+    /// No Animate Dead at all.
+    Direct,
+}
+
+/// Rulings 1369-1381: an R9L game played by actual actions in `actor`'s
+/// game with Springheart Nantuko bestowed on its Llanowar Elves and its
+/// Creeping Tar Pit, to idle after Necromancy's return of the Image as a
+/// copy of the animated Tar Pit. Necromancy's caster is `actor` when
+/// `returning` (floating {1}{G} for its Springheart payment, the Image then
+/// its only landfall) and the opponent otherwise (after `actor`'s one
+/// Forest landfall paid copy). The Image lies in the other player's
+/// graveyard, its owner's, and in `route`'s Animate Dead games the owner
+/// casts Animate Dead on it.
+/// - On the actor's turn: the opposing Animate Dead games (the actor
+///   animates Tar Pit and casts Animate Dead, and the opponent casts
+///   Necromancy with the trigger waiting) and the returning direct game
+///   (the actor animates Tar Pit and casts Necromancy).
+/// - On the opponent's next turn: the returning Animate Dead games (the
+///   opponent casts Animate Dead, the actor animates Tar Pit at its
+///   priority with the trigger waiting and then casts Necromancy) and the
+///   opposing direct game (the opponent casts Necromancy and the actor
+///   animates Tar Pit in response).
+///
+/// Returns the game, or why there is none, and the Image and Necromancy.
+fn r9l_game_v1(
+    actor: PlayerId,
+    returning: bool,
+    route: R9lRouteV1,
+) -> (Result<GameState, String>, [ObjectId; 2]) {
+    let opponent = actor.opponent();
+    let caster = if returning { actor } else { opponent };
+    let owner = caster.opponent();
+    let direct = route == R9lRouteV1::Direct;
+    let actor_turn = returning == direct;
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let tar_pit = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    let image = put(&mut state, owner, "Phantasmal Image", Zone::Graveyard);
+    let necromancy = put(&mut state, caster, "Necromancy", Zone::Hand);
+    let animate = (!direct).then(|| put(&mut state, owner, "Animate Dead", Zone::Hand));
+    let settled = continued_v1(&state, |state| {
+        let waiting = |state: &GameState, source: ObjectId| {
+            state.stack.iter().any(|item| {
+                item.source == source && item.kind == crate::state::StackItemKind::TriggeredAbility
+            })
+        };
+        let animated = |state: &GameState| {
+            engine::object_has_type(state, tar_pit, crate::card_def::CardType::Creature)
+        };
+        let animate_tar_pit = |state: &mut GameState| {
+            add_mana_v1(
+                state,
+                actor,
+                &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 1)],
+            );
+            activate_v1(state, tar_pit, 0, &[]);
+        };
+        add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+        act_v1(state, Action::CastSpell(nantuko));
+        assert!(matches!(next_v1(state), Decision::ChooseSpellMode { .. }));
+        act_v1(state, Action::ChooseSpellMode(1));
+        settle_choosing_v1(state, Some(elves));
+        if !returning {
+            springheart_landfall_v1(state, actor, false);
+        }
+        if actor_turn {
+            animate_tar_pit(state);
+            settle_choosing_v1(state, None);
+            if let Some(animate) = animate {
+                add_mana_v1(state, owner, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+                cast_v1(state, animate, &[Target::Object(image)]);
+            }
+        } else {
+            let turn = state.turn;
+            run_until_v1(
+                state,
+                |state, decision| {
+                    state.active_player == opponent
+                        && state.turn > turn
+                        && state.step == Step::Main1
+                        && idle_v1(state, decision)
+                },
+                |_, _| None,
+            );
+            if let Some(animate) = animate {
+                add_mana_v1(state, owner, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+                cast_v1(state, animate, &[Target::Object(image)]);
+                run_until_v1(
+                    state,
+                    |state, decision| {
+                        matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                            && waiting(state, animate)
+                    },
+                    |_, _| None,
+                );
+                animate_tar_pit(state);
+            }
+        }
+        if let Some(animate) = animate {
+            run_until_v1(
+                state,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == caster)
+                        && waiting(state, animate)
+                        && state.stack.len() == 1
+                        && animated(state)
+                        && state.objects.get(image).zone == Zone::Graveyard
+                },
+                |_, _| None,
+            );
+        }
+        add_mana_v1(state, caster, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
+        cast_v1(state, necromancy, &[]);
+        if direct && !returning {
+            run_until_v1(
+                state,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                        && state.stack.iter().any(|item| item.source == necromancy)
+                },
+                |_, _| None,
+            );
+            animate_tar_pit(state);
+        }
+        let aimed = std::cell::Cell::new(false);
+        run_until_v1(
+            state,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { .. })
+                    && waiting(state, necromancy)
+                    && animate.is_none_or(|animate| waiting(state, animate))
+                    && animated(state)
+            },
+            |_, decision| match decision {
+                Decision::ChooseTargets {
+                    spell,
+                    legal_targets,
+                    ..
+                } if *spell == necromancy && legal_targets.contains(&Target::Object(image)) => {
+                    aimed.set(true);
+                    Some(Action::ChooseTarget(Target::Object(image)))
+                }
+                _ => None,
+            },
+        );
+        if !aimed.get() || state.objects.get(image).zone != Zone::Graveyard {
+            return Err(format!(
+                "setup: Necromancy's trigger aimed at the Image {}, the Image {:?}",
+                aimed.get(),
+                state.objects.get(image).zone
+            ));
+        }
+        if route == R9lRouteV1::Countered {
+            let Some(trigger) = state
+                .stack
+                .iter()
+                .find(|item| {
+                    item.source == necromancy
+                        && item.kind == crate::state::StackItemKind::TriggeredAbility
+                })
+                .map(|item| item.v4.stack_item_id)
+            else {
+                return Err("setup: no waiting Necromancy trigger".into());
+            };
+            let stifle = put(state, owner, "Stifle", Zone::Hand);
+            add_mana_v1(state, owner, &[(ManaColor::U, 1)]);
+            cast_v1(state, stifle, &[Target::StackItem(trigger)]);
+            if !state
+                .stack
+                .iter()
+                .any(|item| item.source == stifle && item.targets == [Target::StackItem(trigger)])
+            {
+                return Err("setup: Stifle does not target Necromancy's trigger".into());
+            }
+            run_until_v1(
+                state,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == caster)
+                        && state.stack.iter().any(|item| item.source == stifle)
+                },
+                |_, _| None,
+            );
+            let counterspell = put(state, caster, "Counterspell", Zone::Hand);
+            add_mana_v1(state, caster, &[(ManaColor::U, 2)]);
+            cast_v1(state, counterspell, &[Target::Object(stifle)]);
+        }
+        if returning {
+            add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        }
+        entry_choosing_v1(state, image, tar_pit, idle_v1);
+        settle_choosing_v1(state, None);
+        Ok(())
+    });
+    (settled, [image, necromancy])
+}
+
+/// Rulings 1369-1381: the facts of an R9L game (`r9l_game_v1`, played on to
+/// the actor's next main phase), read from the actual history: the position
+/// of Necromancy's published cast (the row the edits use) and a summary, or
+/// the first fact that differs.
+/// - The earlier owner: every move onto the battlefield, in order: Nantuko
+///   from the stack (its bestow), in the opposing games the actor's Forest
+///   from its hand, in the Animate Dead games the Aura from the stack under
+///   the owner, Necromancy from the stack under its caster, and the Image
+///   from the owner's graveyard, its controller before the move the owner,
+///   who still owns it. No other entry.
+/// - The return: Necromancy's one published cast, by its caster, before its
+///   entry, with no step boundary from that cast to the Image's entry. In
+///   the Animate Dead games, Animate Dead's one cast by the owner and its
+///   trigger's one publication, bound to the Aura's entry by the owner,
+///   before Necromancy's cast; in the direct games no Animate Dead cast.
+///   Countered: Stifle's one cast by the owner after Necromancy's entry,
+///   Counterspell's by the caster after it, Stifle's move from the stack to
+///   the graveyard while Counterspell is still there, then Counterspell's,
+///   both before the Image's entry. No other cast and no copy-producer
+///   publication from the trigger's publication (in the direct games,
+///   Necromancy's entry) to the Image's entry.
+/// - The actual control, read apart from the owner: the Image's first move
+///   after its entry, from the battlefield to the graveyard under the
+///   caster, and Necromancy's first move after it, the same; the Image in a
+///   graveyard today.
+/// - The payment: one paid copy of the Elves, the actor's, whose receipt
+///   names an actor's Springheart Nantuko as its producer, created after
+///   the Image's entry in the returning games and before Necromancy's cast
+///   otherwise.
+fn r9l_facts_v1(
+    game: &GameState,
+    actor: PlayerId,
+    returning: bool,
+    route: R9lRouteV1,
+    [image, necromancy]: [ObjectId; 2],
+) -> Result<(usize, String), String> {
+    let opponent = actor.opponent();
+    let caster = if returning { actor } else { opponent };
+    let owner = caster.opponent();
+    let direct = route == R9lRouteV1::Direct;
+    let history = &game.engine.event_history;
+    let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
+    let casts_of = |printing: u16| -> Vec<(usize, crate::cast_identity_v1::ReceiptV1)> {
+        (0..history.len())
+            .filter_map(|at| match history.get(at) {
+                Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                    if game.objects.get(receipt.spell).card_def == printing =>
+                {
+                    Some((at, *receipt))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let moved = |object: ObjectId, at: usize, from: Zone, to: Zone| {
+        matches!(
+            history.get(at),
+            Some(CommittedEvent::ZoneChange { object: changed, from: was, to: is, .. })
+                if *changed == object && *was == from && *is == to
+        )
+    };
+    let entries: Vec<(usize, String, Zone, PlayerId)> = (0..history.len())
+        .filter_map(|at| match history.get(at) {
+            Some(CommittedEvent::ZoneChange {
+                object,
+                from,
+                to: Zone::Battlefield,
+                controller_before,
+            }) => {
+                let named = if *object == image {
+                    "the Image".to_string()
+                } else if *object == necromancy {
+                    "Necromancy".to_string()
+                } else {
+                    game.objects.get(*object).name.clone()
+                };
+                Some((at, named, *from, *controller_before))
+            }
+            _ => None,
+        })
+        .collect();
+    let shape: Vec<(String, Zone, PlayerId)> = entries
+        .iter()
+        .map(|(_, named, from, before)| (named.clone(), *from, *before))
+        .collect();
+    let mut expected = vec![("Springheart Nantuko".to_string(), Zone::Stack, actor)];
+    if !returning {
+        expected.push(("Forest".to_string(), Zone::Hand, actor));
+    }
+    if !direct {
+        expected.push(("Animate Dead".to_string(), Zone::Stack, owner));
+    }
+    expected.extend([
+        ("Necromancy".to_string(), Zone::Stack, caster),
+        ("the Image".to_string(), Zone::Graveyard, owner),
+    ]);
+    let live = game.objects.get(image);
+    if shape != expected || live.owner != owner {
+        return Err(format!(
+            "the battlefield entries {entries:?}, the Image's owner {:?}",
+            live.owner
+        ));
+    }
+    let entry = entries[entries.len() - 1].0;
+    let necromancy_entry = entries[entries.len() - 2].0;
+    let necromancy_casts = casts_of(card("Necromancy"));
+    let &[(necromancy_at, cast)] = necromancy_casts.as_slice() else {
+        return Err(format!(
+            "the published casts of Necromancy {necromancy_casts:?}"
+        ));
+    };
+    let animate_casts = casts_of(card("Animate Dead"));
+    let (start, animated) = if direct {
+        if !animate_casts.is_empty() {
+            return Err(format!(
+                "the published casts of Animate Dead {animate_casts:?}"
+            ));
+        }
+        (necromancy_entry, "no Animate Dead".to_string())
+    } else {
+        let &[(animate_at, animate)] = animate_casts.as_slice() else {
+            return Err(format!(
+                "the published casts of Animate Dead {animate_casts:?}"
+            ));
+        };
+        let aura_entry = entries[entries.len() - 3].0;
+        let published_list: Vec<usize> = (aura_entry + 1..entry)
+            .filter(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::CopyProducerAbilityPublishedV1 { publication })
+                        if publication.source.source == animate.spell
+                            && publication.evidence_at == aura_entry
+                            && publication.source.controller == owner
+                )
+            })
+            .collect();
+        let &[published] = published_list.as_slice() else {
+            return Err(format!(
+                "the Aura's trigger publications {published_list:?}"
+            ));
+        };
+        if animate.controller != owner || animate_at >= aura_entry || necromancy_at <= published {
+            return Err(format!(
+                "Animate Dead cast at {animate_at} by {:?}, the Aura's entry at {aura_entry}, \
+                 the trigger published at {published}; Necromancy cast at {necromancy_at}",
+                animate.controller
+            ));
+        }
+        (
+            published,
+            format!(
+                "Animate Dead cast at {animate_at} by {owner:?}, the Aura's entry at \
+                 {aura_entry}, its trigger published at {published}"
+            ),
+        )
+    };
+    if cast.controller != caster || necromancy_at >= necromancy_entry {
+        return Err(format!(
+            "Necromancy cast at {necromancy_at} by {:?}, its entry at {necromancy_entry}",
+            cast.controller
+        ));
+    }
+    let mut casts_expected = if direct {
+        Vec::new()
+    } else {
+        vec![necromancy_at, necromancy_at + 1]
+    };
+    let answer = if route == R9lRouteV1::Countered {
+        let stifle_casts = casts_of(card("Stifle"));
+        let counter_casts = casts_of(card("Counterspell"));
+        let (&[(stifle_at, stifle)], &[(counter_at, counter)]) =
+            (stifle_casts.as_slice(), counter_casts.as_slice())
+        else {
+            return Err(format!(
+                "the casts of Stifle {stifle_casts:?} and Counterspell {counter_casts:?}"
+            ));
+        };
+        let stifle_moves = r9e_moves_v1(game, stifle.spell, stifle_at..history.len());
+        let counter_moves = r9e_moves_v1(game, counter.spell, counter_at..history.len());
+        let (Some(&stifle_left), Some(&counter_left)) =
+            (stifle_moves.first(), counter_moves.first())
+        else {
+            return Err(format!(
+                "Stifle's moves {stifle_moves:?} and Counterspell's {counter_moves:?}"
+            ));
+        };
+        if stifle.controller != owner
+            || counter.controller != caster
+            || stifle_at <= necromancy_entry
+            || counter_at <= stifle_at
+            || stifle_left <= counter_at
+            || counter_left <= stifle_left
+            || counter_left >= entry
+            || !moved(stifle.spell, stifle_left, Zone::Stack, Zone::Graveyard)
+            || !moved(counter.spell, counter_left, Zone::Stack, Zone::Graveyard)
+        {
+            return Err(format!(
+                "Stifle cast at {stifle_at} by {:?}, its moves {stifle_moves:?}; Counterspell \
+                 cast at {counter_at} by {:?}, its moves {counter_moves:?}; the Image's entry at \
+                 {entry}",
+                stifle.controller, counter.controller
+            ));
+        }
+        casts_expected.extend([stifle_at, stifle_at + 1, counter_at, counter_at + 1]);
+        format!(
+            "Stifle cast at {stifle_at} by {owner:?}, Counterspell cast at {counter_at} by \
+             {caster:?}; Stifle off the stack at {stifle_left} while Counterspell was there, \
+             Counterspell at {counter_left}"
+        )
+    } else {
+        "no answer".to_string()
+    };
+    let find = |range: std::ops::Range<usize>, test: &dyn Fn(&CommittedEvent) -> bool| {
+        range
+            .filter(|&at| history.get(at).is_some_and(test))
+            .collect::<Vec<usize>>()
+    };
+    let casts = find(start + 1..entry, &|event| {
+        matches!(
+            event,
+            CommittedEvent::PublishedCastIdentityV1 { .. } | CommittedEvent::SpellCast { .. }
+        )
+    });
+    let publications = find(start + 1..entry, &|event| {
+        matches!(event, CommittedEvent::CopyProducerAbilityPublishedV1 { .. })
+    });
+    let boundaries = find(
+        necromancy_at..entry,
+        &crate::copy_entry_v1::is_step_boundary,
+    );
+    if casts != casts_expected || !publications.is_empty() || !boundaries.is_empty() {
+        return Err(format!(
+            "casts {casts:?} (expected {casts_expected:?}), publications {publications:?}, step \
+             boundaries {boundaries:?} before the Image's entry at {entry}"
+        ));
+    }
+    let image_moves = r9e_moves_v1(game, image, entry + 1..history.len());
+    let necromancy_moves = r9e_moves_v1(game, necromancy, entry + 1..history.len());
+    let under_caster = |first: Option<&usize>| {
+        first.is_some_and(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::ZoneChange {
+                    from: Zone::Battlefield,
+                    to: Zone::Graveyard,
+                    controller_before,
+                    ..
+                }) if *controller_before == caster
+            )
+        })
+    };
+    if !under_caster(image_moves.first())
+        || !under_caster(necromancy_moves.first())
+        || live.zone != Zone::Graveyard
+    {
+        return Err(format!(
+            "after the Image's entry at {entry}, the Image's moves {image_moves:?} and \
+             Necromancy's {necromancy_moves:?}, neither first from the battlefield to the \
+             graveyard under {caster:?}; today the Image {:?}",
+            live.zone
+        ));
+    }
+    let receipts = token_receipts_v1(game);
+    let &[(receipt_at, paid, created)] = receipts.as_slice() else {
+        return Err(format!("the paid copies {receipts:?}"));
+    };
+    let producer = &token_receipt_json_v1(game, paid)["producer"];
+    let paid_in_place = if returning {
+        created > entry
+    } else {
+        created < necromancy_at
+    };
+    if !paid_in_place
+        || game.objects.get(paid).card_def != card("Llanowar Elves")
+        || game.objects.get(paid).owner != actor
+        || producer["controller"] != serde_json::to_value(actor).unwrap()
+        || producer["card_def"].as_u64() != Some(u64::from(card("Springheart Nantuko")))
+    {
+        return Err(format!(
+            "the paid copy {paid:?} created at {created}, its receipt at {receipt_at} with the \
+             producer {producer}"
+        ));
+    }
+    let names: Vec<String> = (start + 1..entry)
+        .map(|at| r9e_row_name_v1(game, at))
+        .collect();
+    Ok((
+        necromancy_at,
+        format!(
+            "{animated}; Necromancy cast at {necromancy_at} by {caster:?}, onto the battlefield \
+             at {necromancy_entry}; {answer}; rows to the Image's entry at {entry} {names:?}; \
+             the Image from the graveyard of {owner:?}, its owner, its moves since \
+             {image_moves:?} and Necromancy's {necromancy_moves:?} from the battlefield under \
+             {caster:?}; the paid Elves copy {paid:?} created at {created}, receipt at \
+             {receipt_at}; today the Image {:?} at generation {}, owner {:?}; battlefield \
+             entries {shape:?}",
+            live.zone, live.zone_change_count, live.owner
+        ),
+    ))
+}
+
+/// Rulings 1369-1381: the verdicts of one R9L game (`returning`, `route`),
+/// labelled `name`, played on to the actor's next main phase.
+/// - Facts: `r9l_facts_v1`, one diagnostic verdict that never stops the
+///   test.
+/// - 1: the Metamorph copying the actor's one paid copy holds.
+/// - 2 (refused): an unexplained Green Insect token for the actor.
+/// - 3 (refused), in the returning games only: Necromancy's published cast
+///   replaced by an unrelated row: nothing then shows that Necromancy made
+///   the return, and the owner's control of the graveyard stands.
+/// - 4 (held): Necromancy's published cast rewritten unchanged.
+fn r9l_verdicts_v1(returning: bool, route: R9lRouteV1, name: &str, what: &str) {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let (settled, objects) = r9l_game_v1(actor, returning, route);
+    let next_main = settled.and_then(|game| {
+        continued_v1(&game, |state| {
+            let turn = state.turn;
+            run_until_v1(
+                state,
+                |state, decision| {
+                    state.active_player == actor
+                        && state.turn > turn
+                        && state.step == Step::Main1
+                        && idle_v1(state, decision)
+                },
+                |_, _| None,
+            );
+            Ok(())
+        })
+    });
+    let (position, line) = match &next_main {
+        Ok(game) => match r9l_facts_v1(game, actor, returning, route, objects) {
+            Ok((position, summary)) => (Some(position), format!("ok {name} facts: {summary}")),
+            Err(differs) => (None, format!("WRONG {name} facts: facts differ: {differs}")),
+        },
+        Err(reason) => (None, format!("WRONG {name} facts: not reached: {reason}")),
+    };
+    println!("{line}");
+    if line.starts_with("WRONG") {
+        wrong.push(line);
+    }
+    let finished = next_main.and_then(|game| {
+        let receipts = token_receipts_v1(&game);
+        let &[(_, paid, _)] = receipts.as_slice() else {
+            return Err(format!("setup: one paid copy: {receipts:?}"));
+        };
+        reanimated_v1(&game, actor, paid)
+    });
+    finished_verdicts_v1(
+        &mut wrong,
+        &format!("{name} 1: {what}, the Metamorph copying the actor's paid copy"),
+        &finished,
+        &[],
+    );
+    let unexplained: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, _: usize| {
+        let mut altered = game.clone();
+        crate::event::propose_and_commit(
+            &mut altered,
+            crate::event::ProposedEvent::create_token(insect_def, actor),
+        );
+        altered
+    };
+    let unrelated: &dyn Fn(&GameState, usize) -> GameState = &r9_unrelated_row_v1;
+    let unchanged: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| with_history_row_v1(game, at, |_| {});
+    let labels = [
+        format!("{name} 2: an unexplained Green Insect token for the actor"),
+        format!("{name} 3: Necromancy's published cast replaced by an unrelated row"),
+        format!("{name} 4: Necromancy's published cast rewritten unchanged"),
+    ];
+    let mut edits: Vec<R9eEditV1<'_>> = vec![(labels[0].as_str(), unexplained, true)];
+    if returning {
+        edits.push((labels[1].as_str(), unrelated, true));
+    }
+    edits.push((labels[2].as_str(), unchanged, false));
+    r9e_edit_verdicts_v1(&mut wrong, &finished, position, &edits);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Rulings 1369-1381, case 1: the opponent casts Animate Dead on its own
+/// Image; the actor's Necromancy targets that Image, the opponent's Stifle
+/// targets the trigger and the actor's Counterspell counters the Stifle.
+/// The actor's Necromancy returns the opponent's Image as its land, its
+/// only landfall, which pays for the copy of the Elves (`r9l_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9l_eternal_countered_stifle_returning_opponents_image() {
+    r9l_verdicts_v1(
+        true,
+        R9lRouteV1::Countered,
+        "countered stifle returning, the opponent's image",
+        "the actor's Counterspell countered the opponent's Stifle and the actor's Necromancy \
+         returned the opponent's Image as the actor's land while the opponent's Animate Dead \
+         waited, the actor's next turn",
+    );
+}
+
+/// Rulings 1369-1381, case 2: the actor, after one Forest landfall paid
+/// copy, casts Animate Dead on its own Image; the opponent's Necromancy
+/// targets that Image, the actor's Stifle targets the trigger and the
+/// opponent's Counterspell counters the Stifle. The opponent's Necromancy
+/// returns the actor's Image under the opponent; the actor's only landfall
+/// is its Forest (`r9l_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9l_eternal_countered_stifle_opposing_actors_image() {
+    r9l_verdicts_v1(
+        false,
+        R9lRouteV1::Countered,
+        "countered stifle opposing, the actor's image",
+        "the opponent's Counterspell countered the actor's Stifle and the opponent's Necromancy \
+         returned the actor's Image while the actor's Animate Dead waited, the actor's next turn",
+    );
+}
+
+/// Rulings 1369-1381, case 1 with no counter: as the countered case, with
+/// no Stifle and no Counterspell (`r9l_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9l_eternal_waiting_returning_opponents_image() {
+    r9l_verdicts_v1(
+        true,
+        R9lRouteV1::Waiting,
+        "waiting returning, the opponent's image",
+        "the actor's Necromancy returned the opponent's Image as the actor's land while the \
+         opponent's Animate Dead waited, the actor's next turn",
+    );
+}
+
+/// Rulings 1369-1381, case 2 with no counter: as the countered case, with
+/// no Stifle and no Counterspell (`r9l_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9l_eternal_waiting_opposing_actors_image() {
+    r9l_verdicts_v1(
+        false,
+        R9lRouteV1::Waiting,
+        "waiting opposing, the actor's image",
+        "the opponent's Necromancy returned the actor's Image while the actor's Animate Dead \
+         waited, the actor's next turn",
+    );
+}
+
+/// Rulings 1369-1381, case 1 with no Animate Dead: the actor animates Tar
+/// Pit and casts Necromancy, which returns the opponent's Image as the
+/// actor's land, its only landfall (`r9l_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9l_eternal_direct_returning_opponents_image() {
+    r9l_verdicts_v1(
+        true,
+        R9lRouteV1::Direct,
+        "direct returning, the opponent's image",
+        "the actor's Necromancy returned the opponent's Image as the actor's land, the actor's \
+         next turn",
+    );
+}
+
+/// Rulings 1369-1381, case 2 with no Animate Dead: after the actor's one
+/// Forest landfall paid copy, the opponent casts Necromancy on its turn,
+/// the actor animates Tar Pit in response, and Necromancy returns the
+/// actor's Image under the opponent (`r9l_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9l_eternal_direct_opposing_actors_image() {
+    r9l_verdicts_v1(
+        false,
+        R9lRouteV1::Direct,
+        "direct opposing, the actor's image",
+        "the opponent's Necromancy returned the actor's Image, the actor's next turn",
+    );
+}
