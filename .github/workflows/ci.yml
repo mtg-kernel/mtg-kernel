@@ -816,6 +816,7 @@ jobs:
             engine::t17_r15_a2_tests::eternal::highway_robbery_discard_ \
             engine::t17_r17_w1_tests::land_checkpoint_ \
             engine::t17_r13_preview_tests::quoted_target_walk_ \
+            engine::t17_r13_preview_tests::deprive_detached_ \
             engine::t17_r15_c1_tests::dungeon_removal_ \
             engine::t17_r15_c1_tests::undercity_venture_ \
             engine::t17_r15_c1_tests::attacking_creature_entry_ \

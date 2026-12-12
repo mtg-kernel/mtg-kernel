@@ -915,3 +915,74 @@ fn quoted_target_walk_stops_before_extending_a_sibling_prefix() {
         )
     });
 }
+
+#[test]
+fn deprive_detached_payment_stops_before_the_land_scan_and_retry() {
+    use crate::mana::ManaColor;
+    use crate::step_bound_v1::{late_reads_v1, with_bound_v1};
+
+    let mut state = world();
+    state.active_player = P1;
+    state.priority_player = P1;
+    let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
+    let spell = put(&mut state, P0, "Deprive", Zone::Hand);
+    let lands = [0, 1].map(|_| put(&mut state, P0, "Island", Zone::Battlefield));
+    state.players[P1.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+    issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+    issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Player(P0))).unwrap();
+    issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+    assert_eq!(state.stack.last().unwrap().source, bolt);
+
+    let def = &card_def::CARD_DEFS[state.objects.get(spell).card_def as usize];
+    let selected = spell_costs_v1::selected_spell_mana_costs_for_source_v1(
+        spell,
+        def,
+        (CastMethodV4::Normal, false, 0),
+        &[Target::Object(bolt)],
+        P0,
+        &state,
+    )
+    .unwrap();
+    let choices = selected
+        .component_choices_v1(def, CastMethodV4::Normal, P0, &state, &[lands[0]])
+        .unwrap();
+    let groups = choices
+        .chosen_by_group
+        .iter()
+        .map(Vec::as_slice)
+        .collect::<Vec<_>>();
+    let quote = |s: &GameState| {
+        selected.payment_plan_with_component_choices_v1(0, P0, spell, s, (0, 0), &groups, &[])
+    };
+
+    // The detached check starts at zero even with no live steps left.
+    start_at(&mut state, STEP_BOUND_V1);
+    let original = state.diagnostic_state_hash();
+    let plan = quote(&state).expect("a tapped Island can still be returned");
+    assert_eq!(plan.mana.taps.len(), 2);
+    assert_eq!(steps_since_decision_v1(&state), STEP_BOUND_V1);
+    assert_eq!(state.diagnostic_state_hash(), original);
+    let mut scratch = state.clone();
+    let spent = PreviewMeterV1::detached().run(&mut scratch, |s| plan.commit(s, P0, spell));
+    assert_eq!(spent, 2);
+    let cost = steps_since_decision_v1(&scratch);
+    assert!((1..=64).contains(&cost));
+    assert!(lands.iter().all(|&id| scratch.objects.get(id).tapped));
+
+    start_at(&mut state, 0);
+    let unspent = state.diagnostic_state_hash();
+    assert!(with_bound_v1(cost, || quote(&state)).is_some());
+    for limit in 0..cost {
+        late_reads_v1::take();
+        late_charges_v1::take();
+        assert!(
+            with_bound_v1(limit, || quote(&state)).is_none(),
+            "limit {limit}"
+        );
+        assert!(late_reads_v1::take().is_empty());
+        assert!(late_charges_v1::take().is_empty());
+        assert_eq!(steps_since_decision_v1(&state), 0);
+    }
+    assert_eq!(state.diagnostic_state_hash(), unspent);
+    assert!(lands.iter().all(|&id| !state.objects.get(id).tapped));
+}
