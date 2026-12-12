@@ -914,11 +914,9 @@ mod limited {
             })
             .collect::<Vec<_>>();
         assert_eq!(created.len(), 2);
-        let captured = |branch: &GameState| {
-            branch.engine.event_history.range_v2(start..).iter().any(|event| {
-                matches!(event, CommittedEvent::FaebloomJournalV43 { journal }
+        let captured = |event: &CommittedEvent| {
+            matches!(event, CommittedEvent::FaebloomJournalV43 { journal }
                     if matches!(journal.as_ref(), crate::faebloom_trick_v43::JournalV43::ReflexiveCaptured { .. }))
-            })
         };
         for (index, &created_id) in created.iter().enumerate() {
             let (fit, crossed) = resolve_at_bound(
@@ -926,8 +924,18 @@ mod limited {
                 trick,
                 |event| matches!(event, CommittedEvent::CreateToken { object, .. } if *object == created_id),
             );
-            assert!(captured(&fit));
-            assert!(!captured(&crossed));
+            assert!(fit
+                .engine
+                .event_history
+                .range_v2(start..)
+                .iter()
+                .any(captured));
+            assert!(!crossed
+                .engine
+                .event_history
+                .range_v2(start..)
+                .iter()
+                .any(captured));
             assert_eq!(
                 crossed
                     .engine
@@ -939,6 +947,7 @@ mod limited {
                 index + 1
             );
         }
+        resolve_at_bound(&state, trick, captured);
         resolve_at_bound(&state, trick, |event| {
             matches!(event, CommittedEvent::FaebloomJournalV43 { journal }
                 if matches!(journal.as_ref(), crate::faebloom_trick_v43::JournalV43::Collected { .. }))
