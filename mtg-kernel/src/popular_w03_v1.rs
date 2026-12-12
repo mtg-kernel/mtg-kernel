@@ -341,10 +341,7 @@ pub(crate) fn after_pool_clear(state: &mut GameState, next: Step) {
 const KETRAMOSE: &str = "Ketramose, the New Dawn";
 
 fn real_card(state: &GameState, id: ObjectId) -> bool {
-    let card = state.objects.get(id);
-    !card.v4.is_token
-        && card.spell_copy_origin.is_none()
-        && !crate::card_def::CARD_DEFS[card.card_def as usize].is_token
+    state.objects.get(id).is_physical_card()
 }
 
 pub(crate) fn cant_attack_or_block(state: &GameState, id: ObjectId) -> bool {

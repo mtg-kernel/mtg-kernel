@@ -642,12 +642,7 @@ pub(crate) fn replace_zone_change(state: &GameState, change: &mut event::ZoneCha
                 && link.zone_change_count == live.zone_change_count
                 && effect.current(state)
         });
-    let card = !live.v4.is_token
-        && live.spell_copy_origin.is_none()
-        && CARD_DEFS
-            .get(live.card_def as usize)
-            .is_some_and(|def| !def.is_token);
-    let willed = card
+    let willed = live.is_physical_card()
         && e5a
             .wills
             .iter()

@@ -307,6 +307,21 @@ pub(crate) fn snapshot_decks() -> Vec<SnapshotDeck> {
 }
 
 #[test]
+#[cfg(feature = "eternal-anonymous-copy-fixtures")]
+fn anonymous_metamorph_form_is_distinct_and_never_a_deck_card() {
+    let form = card_id_by_name("Nameless Metamorph Copy").unwrap();
+    assert_eq!(usize::from(form) + 1, CARD_DEFS.len());
+    assert_ne!(KERNEL_CARDDB_HASH, 0x3629_1805_5ae2_4c1d);
+    assert!(CARD_DEFS[usize::from(form)].object_name.is_empty());
+    assert!(matches!(preflight_fully_supported_deck(&[form]),
+        Err(DeckPreflightError::TokenInDeck { card_def, .. }) if card_def == form));
+    for sentinel in ["Face-down creature", "Face-down card"] {
+        assert_ne!(form, card_id_by_name(sentinel).unwrap());
+    }
+    assert!(card_id_by_name("Nameless Creature Copy Token").is_none());
+}
+
+#[test]
 fn eternal_registry_follows_the_pauper_and_standard_ids() {
     let pauper = registry_names("data/cards_v1.json");
     let standard = registry_names("data/standard/magezero_v1/cards_v1.json");
@@ -323,6 +338,12 @@ fn eternal_registry_follows_the_pauper_and_standard_ids() {
                 .iter()
                 .map(|value| value.as_str().unwrap().to_owned()),
         );
+        names
+    };
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    let eternal = {
+        let mut names = eternal;
+        names.extend(registry_names("data/eternal_v1/anonymous_copy_v1.json"));
         names
     };
     let expected: Vec<&String> = pauper.iter().chain(&standard).chain(&eternal).collect();

@@ -2092,6 +2092,15 @@ fn main() {
             data.cards.extend(eternal.cards);
             #[cfg(feature = "popular-202612-fixtures")]
             build_popular_v1::append(&repo_root, &mut data.cards);
+            #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+            {
+                // Keep both older ID spaces intact, including Popular's tokens.
+                let path = repo_root.join("data/eternal_v1/anonymous_copy_v1.json");
+                println!("cargo:rerun-if-changed={}", path.display());
+                let forms: CardsFile = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(forms.version, EXPECTED_SCHEMA_VERSION);
+                data.cards.extend(forms.cards);
+            }
         }
     }
 
@@ -4922,7 +4931,7 @@ fn object_name_for(name: &str) -> &str {
         return value;
     }
     match name {
-        "Nameless Creature Copy Token" => "",
+        "Nameless Creature Copy Token" | "Nameless Metamorph Copy" => "",
         "Ajani Cat Token" => "Cat Token",
         "Kykar Spirit Token" => "Spirit Token",
         "Dragon 5/5 Token" => "Dragon Token",
@@ -11420,11 +11429,17 @@ fn codegen(cards: &[CardJson]) -> String {
     if eternal_fixtures() {
         // `eternal-fixtures` builds: the Standard catalog plus
         // `data/eternal_v1/cards_v1.json`, versioned separately.
-        canon = String::from(if cfg!(feature = "popular-202612-fixtures") {
-            "kernel_carddb_popular_202612/v1\n"
-        } else {
-            "kernel_carddb_eternal/v1\n"
-        });
+        canon = String::from(
+            match (
+                cfg!(feature = "popular-202612-fixtures"),
+                cfg!(feature = "eternal-anonymous-copy-fixtures"),
+            ) {
+                (true, true) => "kernel_carddb_popular_202612/v2\n",
+                (false, true) => "kernel_carddb_eternal/v2\n",
+                (true, false) => "kernel_carddb_popular_202612/v1\n",
+                (false, false) => "kernel_carddb_eternal/v1\n",
+            },
+        );
     }
     if env::var_os("CARGO_FEATURE_LIMITED_FDN_FIXTURES").is_some() {
         canon.push_str("counter_target_spell_guard=bound_stack_spell_can_be_countered\n");

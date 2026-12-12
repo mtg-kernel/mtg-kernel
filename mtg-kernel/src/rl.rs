@@ -2345,7 +2345,11 @@ fn derive_seed(base_seed: u64, episode_id: u64, stream: u64) -> u64 {
 
 pub fn card_name(card_id: u16) -> String {
     let def = &CARD_DEFS[card_id as usize];
-    if def.name == crate::self_reflection_v1::ANONYMOUS_BLUEPRINT {
+    if matches!(
+        def.name,
+        crate::self_reflection_v1::ANONYMOUS_BLUEPRINT
+            | crate::eternal_vintage_v1::ANONYMOUS_METAMORPH
+    ) {
         def.object_name.to_string()
     } else {
         def.name.to_string()

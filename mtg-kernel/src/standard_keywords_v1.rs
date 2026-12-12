@@ -470,7 +470,7 @@ pub(crate) fn record_descended_zone_change_v1(state: &mut GameState, object: Obj
     ]
     .into_iter()
     .any(|card_type| def.has_type(card_type));
-    if to == Zone::Graveyard && !def.is_token && permanent_card {
+    if to == Zone::Graveyard && live.is_physical_card() && permanent_card {
         let owner = live.owner;
         let stamp = CreatureDeathTurnV1 {
             turn: state.turn_key_v1(),
