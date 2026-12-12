@@ -5499,7 +5499,8 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// the resolution is shown instead. The card is in that graveyard
 /// incarnation from the cast to the entry (no move between) and the spell
 /// on the stack at its cast generation at the entry. The spell's own next
-/// move, from the stack to the graveyard, ends that resolution. Between
+/// move off the stack ends that resolution. Flashback and replacement
+/// effects can send the spell to exile instead of the graveyard. Between
 /// the entry and that move, nothing else enters the battlefield, leaves the
 /// stack, is cast or is published (`return_interval_crossed_v1`), and there
 /// is exactly one life loss of the caster, of the card's printed mana value
@@ -5540,7 +5541,7 @@ fn spell_resolved_return_v1(
         history.get(resolved),
         Some(CommittedEvent::ZoneChange {
             from: Zone::Stack,
-            to: Zone::Graveyard,
+            to: Zone::Graveyard | Zone::Exile,
             ..
         })
     ) || (entry + 1..resolved).any(|i| return_interval_crossed_v1(history.get(i)))
