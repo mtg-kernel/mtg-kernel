@@ -214,18 +214,6 @@ fn indestructible(state: &GameState, object: ObjectId) -> bool {
     crate::engine::has_effective_keyword(state, object, Keywords::INDESTRUCTIBLE)
 }
 
-/// Destroys `objects` together (regeneration shields apply).
-fn destroy_all(state: &mut GameState, objects: Vec<ObjectId>) {
-    let destroyed = crate::effect::without_regenerated_v1(state, objects);
-    event::propose_and_commit_batch(
-        state,
-        destroyed
-            .into_iter()
-            .map(|object| ProposedEvent::zone_change(object, Zone::Graveyard))
-            .collect(),
-    );
-}
-
 // ---- Spell programs ---------------------------------------------------------------
 
 /// Pyroclasm: "Pyroclasm deals 2 damage to each creature."
@@ -572,7 +560,7 @@ pub(crate) fn execute(op: &S1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 })
                 .filter(|&object| !indestructible(state, object))
                 .collect::<Vec<_>>();
-            destroy_all(state, victims);
+            crate::effect::destroy_batch_with_regeneration_v1(state, victims);
         }
         S1aOpV1::MassacreV1 => {
             let creatures = battlefield(state)
@@ -676,7 +664,7 @@ fn destroy_artifacts(state: &mut GameState, limit: u16) {
         .filter(|&object| crate::engine::object_mana_value(state, object) <= limit)
         .filter(|&object| !indestructible(state, object))
         .collect::<Vec<_>>();
-    destroy_all(state, victims);
+    crate::effect::destroy_batch_with_regeneration_v1(state, victims);
 }
 
 /// Counters `item` without targeting it, if it is still a spell on the

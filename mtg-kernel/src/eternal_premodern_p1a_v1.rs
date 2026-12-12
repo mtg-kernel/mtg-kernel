@@ -520,9 +520,11 @@ pub(crate) fn destroy_batch(state: &mut GameState, objects: Vec<ObjectId>) {
                 && !crate::engine::has_effective_keyword(state, id, Keywords::INDESTRUCTIBLE)
         })
         .collect::<Vec<_>>();
+    let Ok(destroyed) = crate::effect::without_regenerated_v1(state, destroyed) else {
+        return;
+    };
     let events = destroyed
         .into_iter()
-        .filter(|&id| !crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, id))
         .map(|id| ProposedEvent::zone_change(id, Zone::Graveyard))
         .collect::<Vec<_>>();
     if !events.is_empty() {

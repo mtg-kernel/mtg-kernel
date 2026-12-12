@@ -534,8 +534,7 @@ fn pest_infestation_resolves(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
             victims.push(object);
         }
     }
-    let destroyed = crate::effect::without_regenerated_v1(state, victims);
-    crossed_v1(state)?;
+    let destroyed = crate::effect::without_regenerated_v1(state, victims)?;
     if !destroyed.is_empty() {
         crate::event::try_propose_and_commit_batch(
             state,

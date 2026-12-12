@@ -935,11 +935,7 @@ fn resolve_black_sun(state: &mut GameState, ctx: &ExecCtx) {
         .suppressed;
     suppressions.retain(|&(_, turn, _)| turn == now);
     suppressions.extend(entries);
-    let events = crate::effect::without_regenerated_v1(state, victims)
-        .into_iter()
-        .map(|id| ProposedEvent::zone_change(id, Zone::Graveyard))
-        .collect();
-    event::propose_and_commit_batch(state, events);
+    crate::effect::destroy_batch_with_regeneration_v1(state, victims);
 }
 
 pub fn deadly_cover_up() -> EffectOp {

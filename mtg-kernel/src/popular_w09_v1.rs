@@ -353,7 +353,8 @@ fn cull_small_nonlands(state: &mut GameState) -> Result<u16, String> {
         .filter(|&id| crate::engine::object_mana_value(state, id) <= 2)
         .filter(|&id| !crate::engine::has_effective_keyword(state, id, Keywords::INDESTRUCTIBLE))
         .collect();
-    let doomed = crate::effect::without_regenerated_v1(state, candidates);
+    let doomed = crate::effect::without_regenerated_v1(state, candidates)
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     if doomed.is_empty() {
         return Ok(0);
     }
