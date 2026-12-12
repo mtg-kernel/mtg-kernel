@@ -18,8 +18,12 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 9 stops card effects, linked entry and legacy damage replay on the first
+/// 10 stops card effects, linked entry and legacy damage replay on the first
 /// step overrun, before later choices, shuffles or history reads (#1133).
+///
+/// 9 resumes spell copies after discard, preserves the departing form and
+/// controller for copied damage sources and Parallax Wave, and checks
+/// granted waterbend payments against available mana sources (#945).
 ///
 /// 8 places the reflexive Guide of Souls trigger before priority after
 /// the energy payment, even when that payment emits no event (#1131).
@@ -44,7 +48,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 9;
+pub const ENGINE_RULES_VERSION_V1: u32 = 10;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

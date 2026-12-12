@@ -585,7 +585,7 @@ pub(crate) fn activation_allowed(
     if live.zone != Zone::Battlefield || live.v4.face_index != 0 {
         return false;
     }
-    crate::waterbend_v1::activation_allowed(state, source, ability_index)
+    crate::waterbend_v1::activation_allowed(state, source, name, ability_index)
 }
 
 // ---- Hooks: Badgermole Cub (earthbend & triggered mana ability) ---------------------

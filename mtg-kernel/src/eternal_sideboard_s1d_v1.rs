@@ -1036,14 +1036,16 @@ fn circle_sources(state: &GameState, mask: u8) -> Vec<ObjectLinkV4> {
                 }
             };
             match op {
-                // Wave captures its ability source immediately after departure,
-                // but keys the linked ledger by the preceding incarnation.
+                // Wave now captures the departing permanent. Older saves
+                // used its immediate successor outside the battlefield.
                 EternalOpV1::P1bV1(P1bOpV1::WaveReturnV1 { wave })
                     if wave.object == item.source
                         && source.source == item.source
-                        && source.zone != Zone::Battlefield
-                        && wave.zone_change_count.checked_add(1)
-                            == Some(source.zone_change_count)
+                        && (if source.zone == Zone::Battlefield {
+                            wave.zone_change_count == source.zone_change_count
+                        } else {
+                            wave.zone_change_count.checked_add(1) == Some(source.zone_change_count)
+                        })
                         && crate::engine::validated_stack_item_target_spec(item, state).is_ok() =>
                 {
                     for &(host, card) in &eternal.p1b.wave_exiles {

@@ -1059,6 +1059,139 @@ fn aang_airbend_spell_on_stack_uncounterable_and_copy() {
     );
 }
 
+/// The Aspirant has no printed activation. Cauldron grants Aang's local
+/// payment indices 0..=8 at host indices 1..=9.
+fn cauldron_grants_aang(state: &mut GameState) -> (ObjectId, ObjectId) {
+    let cauldron = put(state, P0, "Agatha's Soul Cauldron", Zone::Battlefield);
+    let host = put(state, P0, "Luminarch Aspirant", Zone::Battlefield);
+    let aang = put(state, P1, "Aang, Swift Savior", Zone::Graveyard);
+    activate(state, cauldron, 0, &[Target::Object(aang)]);
+    settle_choosing(state, host);
+    assert_eq!(zone(state, aang), Zone::Exile);
+    assert_eq!(state.objects.get(host).counters.plus1_plus1, 1);
+    assert!(state.objects.get(cauldron).tapped);
+    (host, aang)
+}
+
+fn borrowed_waterbend_choices(state: &mut GameState, host: ObjectId, count: u8) -> Vec<ObjectId> {
+    match next(state) {
+        Decision::ChooseCostTargets {
+            source,
+            cost_kind: engine::CostKind::TapPermanents,
+            remaining,
+            candidates,
+            ..
+        } if source == host && remaining == count => candidates,
+        other => panic!("expected {count} waterbend taps, got {other:?}"),
+    }
+}
+
+#[test]
+fn borrowed_waterbend_reserves_the_mox_for_mana_through_choices_and_restore() {
+    for taps in [1_u8, 2] {
+        let mut state = plains();
+        let (host, aang) = cauldron_grants_aang(&mut state);
+        let mox = put(&mut state, P0, "Mox Sapphire", Zone::Battlefield);
+        let bauble = put(&mut state, P0, "Mishra's Bauble", Zone::Battlefield);
+        let spare = put(&mut state, P0, "Jackal Pup", Zone::Battlefield);
+        pool(&mut state, P0, &[], 7 - taps);
+        activate(&mut state, host, 1 + taps, &[]);
+        let choices = borrowed_waterbend_choices(&mut state, host, taps);
+        assert_eq!(choices.len(), 3);
+        assert!([host, bauble, spare].iter().all(|id| choices.contains(id)));
+        assert!(engine::step(&mut state, Action::ChooseCostTarget(mox)).is_err());
+
+        if taps == 2 {
+            act(&mut state, Action::ChooseCostTarget(bauble));
+            let snapshot = serde_json::to_vec(&state).unwrap();
+            state = serde_json::from_slice(&snapshot).unwrap();
+            let choices = borrowed_waterbend_choices(&mut state, host, 1);
+            assert_eq!(choices.len(), 2);
+            assert!(choices.contains(&host) && choices.contains(&spare));
+
+            // A restored first tap of the Mox strands the mana payment.
+            let mut invalid: GameState = serde_json::from_slice(&snapshot).unwrap();
+            let pending = invalid.engine.pending_activation.as_mut().unwrap();
+            pending.object_cost_chosen[0].object = mox;
+            assert!(matches!(
+                engine::advance_until_decision(&mut invalid),
+                Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    source,
+                } if source == host
+            ));
+            assert!(invalid.stack.is_empty());
+            assert!(!invalid.objects.get(mox).tapped);
+            assert_eq!(invalid.players[0].mana_pool, state.players[0].mana_pool);
+        }
+
+        act(&mut state, Action::ChooseCostTarget(host));
+        priority(&mut state);
+        assert_eq!(state.players[0].mana_pool, [0; 6]);
+        assert!(state.objects.get(mox).tapped && state.objects.get(host).tapped);
+        assert_eq!(state.objects.get(bauble).tapped, taps == 2);
+        assert!(!state.objects.get(spare).tapped);
+        let item = &state.stack.last().unwrap().v4;
+        let grant = item.cauldron_grant.0.unwrap();
+        assert_eq!(grant.host.source, host);
+        assert_eq!(grant.donor.source, aang);
+        assert_eq!(grant.local_index, u16::from(taps));
+        let paid: Vec<_> = item.paid_cost_refs.iter().map(|r| r.object).collect();
+        assert_eq!(
+            paid,
+            if taps == 2 {
+                vec![bauble, host]
+            } else {
+                vec![host]
+            }
+        );
+        settled(&mut state);
+        assert_eq!(state.objects.get(host).v4.face_index, 0);
+        assert_eq!(zone(&state, aang), Zone::Exile);
+    }
+}
+
+#[test]
+fn borrowed_waterbend_omits_a_split_that_needs_the_same_mox_twice() {
+    let mut state = plains();
+    let (host, _) = cauldron_grants_aang(&mut state);
+    let mox = put(&mut state, P0, "Mox Sapphire", Zone::Battlefield);
+    pool(&mut state, P0, &[], 5);
+    // Host and Mox can tap, and the Mox could make the sixth mana.
+    // Only a third permanent makes both parts payable together.
+    assert!(!activatable(&mut state, host, 3));
+    let bauble = put(&mut state, P0, "Mishra's Bauble", Zone::Battlefield);
+    activate(&mut state, host, 3, &[]);
+    settled(&mut state);
+    assert!([host, bauble, mox]
+        .iter()
+        .all(|&id| state.objects.get(id).tapped));
+    assert_eq!(state.players[0].mana_pool, [0; 6]);
+}
+
+#[test]
+fn borrowed_waterbend_applies_zirda_before_counting_taps() {
+    let mut state = plains();
+    let (host, _) = cauldron_grants_aang(&mut state);
+    put(&mut state, P0, "Zirda, the Dawnwaker", Zone::Battlefield);
+    for _ in 0..5 {
+        put(&mut state, P0, "Jackal Pup", Zone::Battlefield);
+    }
+    // Seven permanents are available. The reduced cost of six can be paid
+    // entirely in taps, and the host's action 8 (seven taps) is out of range.
+    let mut with_mana = state.clone();
+    pool(&mut with_mana, P0, &[], 1);
+    assert!(!activatable(&mut with_mana, host, 8));
+    activate(&mut state, host, 7, &[]);
+    settle_first(&mut state);
+    let tapped = state.players[0]
+        .battlefield
+        .iter()
+        .filter(|&&id| state.objects.get(id).tapped)
+        .count();
+    assert_eq!(tapped, 7, "Cauldron plus six waterbend taps");
+}
+
 #[test]
 fn aang_waterbend_transform_and_back_face_attack_trigger() {
     let mut state = plains();
