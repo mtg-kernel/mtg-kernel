@@ -798,6 +798,7 @@ jobs:
           cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures,m5-driver-fixtures -- -D warnings
           # Check an effect payment above the ordinary pool limit.
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures mana::tests::direct_nonspell_payment_can_spend_both_mine_units_at_the_byte_limit
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures engine::t17_r13_x_cx1_tests::floodpits_drowner_ engine::t17_event_adapter_tests::resolution::tamiyo_ultimate_ engine::t17_event_adapter_tests::selections::chain_of_vapor_ engine::t17_r15_c1_tests::disruptor_flute_
           # Reuse the Eternal library binary for Storm restore, replay,
           # controller changes, infoset export and identity renumbering.
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures engine::tests::storm_ a_flusterstorm_copy_aimed_at_its_own_spell_restores_and_plays_on redirected_storm:: storm_copy_finalizations_export_and_restore
