@@ -17715,6 +17715,132 @@ fn flat_v9_round12_eternal_animate_dead_bound_elsewhere() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Round 13a of PR #1173 (rulings 1529-1538): that game, with the Angler
+/// destroyed in the actor's next turn, so the Aura falls and its pair is
+/// pruned before the restore. The Angler's return from the actor's
+/// graveyard came right after the opponent's Arbor, before anything else
+/// was cast, published, entered or left the stack. The opponent's Guide
+/// returns only from its controller's graveyard, so that return was Animate
+/// Dead's single one, and the Aura followed the Angler off the battlefield
+/// while the Arbor stayed. The actor never controlled the Arbor's return.
+#[test]
+fn flat_v9_round13_eternal_animate_dead_bound_elsewhere_pruned() {
+    let actor = PlayerId::P0;
+    let other = actor.opponent();
+    let main = |state: &GameState, decision: &Decision, player: PlayerId| {
+        state.active_player == player
+            && state.step == Step::Main1
+            && idle_v1(state, decision)
+            && matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == player)
+    };
+    let mut game = ready_v1(actor);
+    let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+    let nantuko = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    act_v1(&mut game, Action::CastSpell(nantuko));
+    act_v1(&mut game, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut game, Some(elves));
+    springheart_landfall_v1(&mut game, actor, false);
+
+    let angler = put(&mut game, actor, "Gurmag Angler", Zone::Graveyard);
+    let arbor = put(&mut game, other, "Dryad Arbor", Zone::Graveyard);
+    let aura = put(&mut game, actor, "Animate Dead", Zone::Hand);
+    let flash = put(&mut game, other, "Flash", Zone::Hand);
+    let guide = put(&mut game, other, "Karmic Guide", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut game, aura, &[Target::Object(angler)]);
+    run_until_v1(
+        &mut game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == other)
+                && state.stack.last().is_some_and(|item| {
+                    item.source == aura
+                        && item.kind == crate::state::StackItemKind::TriggeredAbility
+                })
+        },
+        |_, _| None,
+    );
+    add_mana_v1(&mut game, other, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    r10_flash_guide_v1(&mut game, other, aura, flash, guide, arbor);
+    settle_choosing_v1(&mut game, None);
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let entry = r9e_moves_v1(&game, arbor, 0..game.engine.event_history.len())[0];
+    let returned = r9e_moves_v1(&game, angler, 0..game.engine.event_history.len());
+    assert_eq!(returned.len(), 1);
+    assert!(created < entry && entry < returned[0]);
+    assert!(!game
+        .engine
+        .event_history
+        .iter()
+        .enumerate()
+        .any(|(at, row)| {
+            entry < at
+                && at < returned[0]
+                && matches!(
+                    row,
+                    CommittedEvent::ZoneChange {
+                        to: Zone::Battlefield,
+                        ..
+                    } | CommittedEvent::ZoneChange {
+                        from: Zone::Stack,
+                        ..
+                    } | CommittedEvent::PublishedCastIdentityV1 { .. }
+                        | CommittedEvent::SpellCast { .. }
+                        | CommittedEvent::CopyProducerAbilityPublishedV1 { .. }
+                )
+        }));
+    assert_eq!(game.eternal_v1.as_ref().unwrap().e7a.animated.len(), 1);
+
+    // The actor's next turn: Cast Down on the Angler.
+    run_until_v1(&mut game, |g, d| main(g, d, other), |_, _| None);
+    run_until_v1(&mut game, |g, d| main(g, d, actor), |_, _| None);
+    let removal = put(&mut game, actor, "Cast Down", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut game, removal, &[Target::Object(angler)]);
+    settle_choosing_v1(&mut game, None);
+    let history = &game.engine.event_history;
+    let boundary = (entry + 1..history.len())
+        .find(|&at| {
+            history
+                .get(at)
+                .is_some_and(crate::copy_entry_v1::is_step_boundary)
+        })
+        .unwrap();
+    assert!(returned[0] < boundary);
+    let died = r9e_moves_v1(&game, angler, boundary..history.len());
+    let fell = r9e_moves_v1(&game, aura, entry + 1..history.len());
+    assert_eq!((died.len(), fell.len()), (1, 1));
+    assert!(died[0] < fell[0]);
+    assert_eq!(game.objects.get(angler).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(aura).zone, Zone::Graveyard);
+    assert!(game.eternal_v1.as_ref().unwrap().e7a.animated.is_empty());
+    assert_eq!(game.objects.get(arbor).zone, Zone::Battlefield);
+    assert_eq!(game.objects.get(arbor).controller, other);
+
+    let mut wrong = Vec::new();
+    let finished = reanimated_v1(&game, actor, paid);
+    finished_verdicts_v1(
+        &mut wrong,
+        "opposing Guide above Animate Dead bound elsewhere, Angler gone after the step",
+        &finished,
+        &[("unexplained Insect", &|state| {
+            let mut altered = state.clone();
+            let insect =
+                crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN)
+                    .unwrap();
+            crate::event::propose_and_commit(
+                &mut altered,
+                crate::event::ProposedEvent::create_token(insect, actor),
+            );
+            altered
+        })],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Both spells can return the Arbor. The Crypt takes the Angler from
 /// the other graveyard while Necromancy's trigger is above Reanimate.
 /// Either the trigger loses its target and Reanimate succeeds, or the
@@ -20120,6 +20246,48 @@ enum DeltaSpellV1 {
     ReanimateArbor,
     Exhume,
     Ritual,
+    /// Round 13a (rulings 1529-1538): Dark Ritual above the waiting
+    /// trigger, then the Angler leaves after the step, so its pair is
+    /// pruned before the restore.
+    RitualPruned,
+    /// Round 13a: Emeritus of Ideation's prepared Ancestral Recall, cast
+    /// from exile above the waiting trigger in place of Dark Ritual, then
+    /// the same departure.
+    PreparedPruned,
+    /// Round 13a: that Recall cast above the waiting trigger after Stifle
+    /// resolves, before Animate Dead returns the Arbor.
+    PreparedResponse,
+    /// Round 13a: the caster's Recurring Nightmare later in that main phase
+    /// returns the caster's own creature card.
+    LaterNightmare,
+    /// Round 13a: the caster's Karmic Guide, cast later in that main phase,
+    /// returns that card instead.
+    LaterGuide,
+}
+
+impl DeltaSpellV1 {
+    /// A spell cast above Animate Dead's trigger after the Arbor's return.
+    fn waits(self) -> bool {
+        matches!(
+            self,
+            Self::Ritual | Self::RitualPruned | Self::PreparedPruned
+        )
+    }
+
+    /// The Angler leaves after the step.
+    fn prunes(self) -> bool {
+        matches!(self, Self::RitualPruned | Self::PreparedPruned)
+    }
+
+    /// Emeritus of Ideation enters prepared for the caster first.
+    fn prepares(self) -> bool {
+        matches!(self, Self::PreparedPruned | Self::PreparedResponse)
+    }
+
+    /// The caster's own creature card returns later in that main phase.
+    fn returns_own(self) -> bool {
+        matches!(self, Self::LaterNightmare | Self::LaterGuide)
+    }
 }
 
 #[test]
@@ -20156,6 +20324,79 @@ fn flat_v9_round12_eternal_ritual_before_animated_angler() {
         DeltaSpellV1::Ritual,
     );
 }
+
+/// Round 13a of PR #1173 (rulings 1529-1538): the Ritual game with the
+/// Angler gone after the step, so the pruned pair no longer decides the
+/// Arbor's return and the waiting Aura's evidence must.
+#[test]
+fn flat_v9_round13_eternal_ritual_before_pruned_angler() {
+    delta_arbor_return_v1(
+        "Flash",
+        &[(
+            "Guide returned Arbor, Ritual before Animate Dead returned Angler, pair pruned",
+            false,
+            true,
+        )],
+        DeltaSpellV1::RitualPruned,
+    );
+}
+
+/// Round 13a: a prepared Ancestral Recall in place of Dark Ritual. It
+/// leaves the stack by its own cast identity (`PrepareCopyCeasedV1`), with
+/// no move of its card.
+#[test]
+fn flat_v9_round13_eternal_prepared_recall_before_pruned_angler() {
+    delta_arbor_return_v1(
+        "Flash",
+        &[(
+            "Guide returned Arbor, prepared Recall before Animate Dead returned Angler, pair pruned",
+            false,
+            true,
+        )],
+        DeltaSpellV1::PreparedPruned,
+    );
+}
+
+/// Round 13a: the same Recall as a completed response before Animate Dead
+/// returns the Arbor in the stifled game.
+#[test]
+fn flat_v9_round13_eternal_prepared_recall_before_animated_arbor() {
+    delta_arbor_return_v1(
+        "Flash",
+        &[(
+            "Guide stifled, prepared Recall before Animate Dead returned Arbor, Delta",
+            true,
+            false,
+        )],
+        DeltaSpellV1::PreparedResponse,
+    );
+}
+
+/// Round 13a: in the stifled game the caster's Recurring Nightmare later
+/// returns the caster's own creature card. Its published target binds that
+/// return, so it is not Animate Dead's.
+#[test]
+fn flat_v9_round13_eternal_later_nightmare_after_animated_arbor() {
+    delta_arbor_return_v1(
+        "Flash",
+        &[("Guide stifled, later Nightmare and Delta", true, false)],
+        DeltaSpellV1::LaterNightmare,
+    );
+}
+
+/// Round 13a: the caster's Karmic Guide, cast later in that main phase,
+/// returns that card instead. Its trigger's target goes unrecorded, and an
+/// entry-trigger suppressor can keep a Guide's trigger from firing at all,
+/// so the records do not show that this return was not Animate Dead's.
+#[test]
+fn flat_v9_round13_eternal_later_guide_after_animated_arbor() {
+    delta_arbor_return_v1(
+        "Flash",
+        &[("Guide stifled, later Guide and Delta", true, false)],
+        DeltaSpellV1::LaterGuide,
+    );
+}
+
 /// The R11 departed-Arbor game for each case (its label, whether Stifle
 /// counters the response's trigger, and whether Animate Dead enchants the
 /// Angler rather than the Arbor), with the actor's Polluted Delta cracked
@@ -20181,9 +20422,35 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: De
     };
     let insect_def =
         crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    // A prepared copy's departure: the `PrepareCopyCeasedV1` row naming its
+    // own cast's identity, with no move of its card off the stack.
+    let ceased = |game: &GameState, copy: ObjectId| {
+        let history = &game.engine.event_history;
+        let cast = history
+            .iter()
+            .find_map(|row| match row {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == copy => {
+                    Some(receipt.stack_item_id)
+                }
+                _ => None,
+            })
+            .expect("the prepared copy's cast receipt");
+        assert!(!history.iter().any(|row| matches!(
+            row,
+            CommittedEvent::ZoneChange { object, from: Zone::Stack, .. } if *object == copy
+        )));
+        (0..history.len())
+            .find(|&at| {
+                matches!(history.get(at),
+                    Some(CommittedEvent::PrepareCopyCeasedV1 { stack_item_id }) if *stack_item_id == cast)
+            })
+            .expect("the prepared copy ceased by its cast identity")
+    };
     let mut wrong = Vec::new();
     for &(name, stifled, elsewhere) in cases {
         assert!(!(stifled && elsewhere));
+        assert!(!later.prunes() || elsewhere);
+        assert!(!(later.returns_own() || later == DeltaSpellV1::PreparedResponse) || stifled);
         let mut game = ready_v1(actor);
         let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
         let nantuko = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
@@ -20195,6 +20462,31 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: De
             springheart_landfall_v1(&mut game, actor, false);
         }
         run_until_v1(&mut game, |g, d| main(g, d, caster), |_, _| None);
+        // Emeritus of Ideation enters prepared for the caster, its Ancestral
+        // Recall copy waiting in exile.
+        let prepared = later.prepares().then(|| {
+            let emeritus = put(&mut game, caster, "Emeritus of Ideation", Zone::Hand);
+            add_mana_v1(&mut game, caster, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
+            cast_v1(&mut game, emeritus, &[]);
+            settle_choosing_v1(&mut game, None);
+            assert_eq!(game.objects.get(emeritus).zone, Zone::Battlefield);
+            game.exile
+                .iter()
+                .copied()
+                .find(|&id| game.objects.get(id).name == "Ancestral Recall")
+                .expect("Emeritus of Ideation enters prepared")
+        });
+        // The caster's own creature card, in its graveyard since before
+        // Animate Dead's cast, and Recurring Nightmare with its sacrifice.
+        let own = later
+            .returns_own()
+            .then(|| put(&mut game, caster, "Gurmag Angler", Zone::Graveyard));
+        let nightmare = (later == DeltaSpellV1::LaterNightmare).then(|| {
+            (
+                put(&mut game, caster, "Recurring Nightmare", Zone::Battlefield),
+                put(&mut game, caster, "Llanowar Elves", Zone::Battlefield),
+            )
+        });
         let delta = put(&mut game, actor, "Polluted Delta", Zone::Battlefield);
         let island = put(&mut game, actor, "Island", Zone::Library);
         let arbor = put(&mut game, actor, "Dryad Arbor", Zone::Graveyard);
@@ -20278,9 +20570,28 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: De
             add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
             None
         };
+        // A completed response after Stifle, before Animate Dead's return:
+        // the prepared Recall, which ceases rather than moving its card.
+        let response = (later == DeltaSpellV1::PreparedResponse).then(|| {
+            let stifle = counter.expect("Stifle first");
+            let copy = prepared.expect("the prepared Recall");
+            run_until_v1(
+                &mut game,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == caster)
+                        && state.objects.get(stifle).zone == Zone::Graveyard
+                        && state.objects.get(arbor).zone == Zone::Graveyard
+                        && state.stack.last().is_some_and(|item| item.source == waiting)
+                },
+                |_, _| None,
+            );
+            add_mana_v1(&mut game, caster, &[(ManaColor::U, 1)]);
+            cast_v1(&mut game, copy, &[Target::Player(caster)]);
+            copy
+        });
         // A response that has already finished leaves the Aura free to
         // return the Angler, even though the spell was cast after entry.
-        let ritual = (later == DeltaSpellV1::Ritual).then(|| {
+        let ritual = later.waits().then(|| {
             assert!(elsewhere);
             run_until_v1(
                 &mut game,
@@ -20291,6 +20602,11 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: De
                 },
                 |_, _| None,
             );
+            if let Some(copy) = prepared {
+                add_mana_v1(&mut game, caster, &[(ManaColor::U, 1)]);
+                cast_v1(&mut game, copy, &[Target::Player(caster)]);
+                return copy;
+            }
             let spell = put(&mut game, caster, "Dark Ritual", Zone::Hand);
             add_mana_v1(&mut game, caster, &[(ManaColor::B, 1)]);
             cast_v1(&mut game, spell, &[]);
@@ -20305,6 +20621,11 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: De
         if let Some(stifle) = counter {
             assert!(moves(&game, answer)[0] < moves(&game, stifle)[0]);
             assert!(moves(&game, stifle)[0] < entry);
+        }
+        if let Some(copy) = response {
+            let end = ceased(&game, copy);
+            let stifle = counter.unwrap();
+            assert!(*moves(&game, stifle).last().unwrap() < end && end < entry);
         }
         let host = if elsewhere {
             angler
@@ -20329,7 +20650,10 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: De
             if elsewhere {
                 assert!(entry < returned[0]);
                 if let Some(ritual) = ritual {
-                    let end = moves(&game, ritual)[0];
+                    let end = match prepared {
+                        Some(_) => ceased(&game, ritual),
+                        None => moves(&game, ritual)[0],
+                    };
                     assert!(entry < end && end < returned[0]);
                 }
             } else {
@@ -20390,6 +20714,42 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: De
                 game.objects.get(other).controller,
                 if exhume { actor } else { caster }
             );
+            assert_eq!(
+                game.objects.get(waiting).v4.attached_to,
+                Some(link(&game, arbor))
+            );
+        }
+        // Later in that main phase the caster returns its own creature card
+        // by Recurring Nightmare or by a cast Karmic Guide's trigger.
+        if let Some(own) = own {
+            run_until_v1(&mut game, |g, d| main(g, d, caster), |_, _| None);
+            let before = game.engine.event_history.len();
+            if let Some((nightmare, fodder)) = nightmare {
+                activate_v1(&mut game, nightmare, 0, &[Target::Object(own)]);
+                match next_v1(&mut game) {
+                    Decision::ChooseCostTargets { candidates, .. }
+                        if candidates.contains(&fodder) =>
+                    {
+                        act_v1(&mut game, Action::ChooseCostTarget(fodder));
+                    }
+                    other => panic!("expected Recurring Nightmare's sacrifice, got {other:?}"),
+                }
+                settle_choosing_v1(&mut game, None);
+                assert_eq!(game.objects.get(fodder).zone, Zone::Graveyard);
+                assert_eq!(game.objects.get(nightmare).zone, Zone::Hand);
+            } else {
+                let guide = put(&mut game, caster, "Karmic Guide", Zone::Hand);
+                add_mana_v1(&mut game, caster, &[(ManaColor::W, 2), (ManaColor::C, 3)]);
+                cast_v1(&mut game, guide, &[]);
+                settle_choosing_v1(&mut game, Some(own));
+                assert_eq!(game.objects.get(guide).zone, Zone::Battlefield);
+                assert!(before < moves(&game, guide)[0]);
+            }
+            let returned = moves(&game, own)[0];
+            assert!(entry < before && before < returned);
+            assert_eq!(game.objects.get(own).zone, Zone::Battlefield);
+            assert_eq!(game.objects.get(own).controller, caster);
+            // Still attached to the Arbor its own trigger returned.
             assert_eq!(
                 game.objects.get(waiting).v4.attached_to,
                 Some(link(&game, arbor))
@@ -20478,6 +20838,16 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: De
         cast_v1(&mut game, bolt, &[Target::Object(arbor)]);
         settle_choosing_v1(&mut game, None);
         assert_eq!(game.objects.get(arbor).zone, Zone::Graveyard);
+        // Then the Angler dies too, so the Aura falls and its pair is
+        // pruned before the restore.
+        if later.prunes() {
+            let host = angler.unwrap();
+            let removal = put(&mut game, actor, "Cast Down", Zone::Hand);
+            add_mana_v1(&mut game, actor, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+            cast_v1(&mut game, removal, &[Target::Object(host)]);
+            settle_choosing_v1(&mut game, None);
+            assert_eq!(game.objects.get(host).zone, Zone::Graveyard);
+        }
         let history = &game.engine.event_history;
         let boundary = (entry + 1..history.len())
             .find(|&at| {
@@ -20491,6 +20861,17 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: De
         assert!(boundary < killed);
         let fell = r9e_moves_v1(&game, waiting, entry + 1..history.len());
         match (host, elsewhere) {
+            (Some(host), true) if later.prunes() => {
+                // On the Angler its trigger returned through that step, it
+                // fell after the Angler died, and the pair is gone.
+                let died = r9e_moves_v1(&game, host, boundary..history.len());
+                assert_eq!(died.len(), 1);
+                assert_eq!(fell.len(), 1);
+                assert!(killed < died[0] && died[0] < fell[0]);
+                assert!(moves(&game, host)[0] < boundary);
+                assert_eq!(game.objects.get(waiting).zone, Zone::Graveyard);
+                assert!(game.eternal_v1.as_ref().unwrap().e7a.animated.is_empty());
+            }
             (Some(host), true) => {
                 // Still on the Angler its trigger returned in that step.
                 assert!(fell.is_empty());
@@ -20532,12 +20913,31 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: De
             );
             altered
         };
-        finished_verdicts_v1(
-            &mut wrong,
-            name,
-            &reanimated_v1(&game, actor, paid),
-            &[("unexplained Insect", &extra)],
-        );
+        let finished = reanimated_v1(&game, actor, paid);
+        if later == DeltaSpellV1::LaterGuide {
+            // Open (round 13a): this Guide's trigger target goes unrecorded,
+            // and an entry-trigger suppressor put in at instant speed
+            // (Doorkeeper Thrull) can stop a Guide's trigger outright, so the
+            // return stays possible for Animate Dead's waiting trigger and
+            // the actor stays possible for the Arbor. Genuine play is kept;
+            // the Insect is held until the suppressor read is ruled on.
+            finished_verdicts_v1(&mut wrong, name, &finished, &[]);
+            if let Ok(done) = &finished {
+                verdict_v1(
+                    &mut wrong,
+                    &format!("{name}: unexplained Insect, held while a later Guide is unread"),
+                    &extra(done),
+                    false,
+                );
+            }
+        } else {
+            finished_verdicts_v1(
+                &mut wrong,
+                name,
+                &finished,
+                &[("unexplained Insect", &extra)],
+            );
+        }
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
