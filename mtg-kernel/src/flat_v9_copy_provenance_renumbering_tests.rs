@@ -8839,6 +8839,153 @@ fn flat_v9_round9_eternal_reflection_insect() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Give a permanent a new definition after its relevant action. The host
+/// stays on the battlefield at the same generation throughout the equip.
+fn r10_aegis_after_action_v1(game: &mut GameState, actor: PlayerId, host: ObjectId) {
+    let link = live_link_v1(game, host);
+    let original = game.objects.get(host).card_def;
+    let elves = put(game, actor.opponent(), "Llanowar Elves", Zone::Battlefield);
+    let borrowed = game.objects.get(elves).card_def;
+    assert_ne!(original, borrowed);
+    assert_eq!(
+        madness_aegis_layer_v1(game, actor, host, elves),
+        "played to idle"
+    );
+    assert_eq!(live_link_v1(game, host), link);
+    assert_eq!(game.objects.get(host).zone, Zone::Battlefield);
+    assert_eq!(game.objects.get(host).card_def, borrowed);
+    assert!(crate::standard_cards_v1::had_card_def(
+        game,
+        host,
+        link.zone_change_count,
+        original
+    ));
+}
+
+#[test]
+fn flat_v9_round10_eternal_reflection_before_aegis() {
+    let actor = PlayerId::P0;
+    let (mut game, insects, definition) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut game, actor);
+    let receipts = token_receipts_v1(&game);
+    let [(_, paid, _)] = receipts.as_slice() else {
+        panic!("expected one paid copy, got {receipts:?}");
+    };
+    let (reflection, copy, _, tap) = r9_reflection_copying_v1(&mut game, actor, insects[0]);
+    assert_eq!(game.objects.get(copy).card_def, definition);
+    r10_aegis_after_action_v1(&mut game, actor, reflection);
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(
+        &mut wrong,
+        "Reflection copied the fallback Insect before the Aegis equip",
+        &reanimated_v1(&game, actor, *paid),
+        &[("the tap removed", &|g| r9_unrelated_row_v1(g, tap))],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round10_eternal_vaultborn_before_aegis() {
+    let actor = PlayerId::P0;
+    let (mut game, token) = vaultborn_token_v1(actor, actor);
+    let definition = game.objects.get(token).card_def;
+    let tyrant = game.players[actor.index()]
+        .graveyard
+        .iter()
+        .copied()
+        .find(|&id| game.objects.get(id).card_def == definition)
+        .expect("the original Tyrant after Wrath");
+    let old = live_link_v1(&game, tyrant);
+    let spell = put(&mut game, actor, "Reanimate", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::B, 1)]);
+    cast_v1(&mut game, spell, &[Target::Object(tyrant)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(
+        game.objects.get(tyrant).zone_change_count,
+        old.zone_change_count + 1
+    );
+    r10_aegis_after_action_v1(&mut game, actor, tyrant);
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(
+        &mut wrong,
+        "Vaultborn died before its later incarnation wore Aegis",
+        &reanimated_v1(&game, actor, token),
+        &[("the producer in hand", &|g| {
+            with_receipt_part_field_v1(g, token, ("producer", "zone"), serde_json::json!("Hand"))
+        })],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round10_eternal_unselected_paid_abilities() {
+    let actor = PlayerId::P0;
+    let (mut game, _, _) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut game, actor);
+    next_turn_landfall_v1(&mut game, actor);
+    let receipts = token_receipts_v1(&game);
+    let [(_, first, _), (_, second, _)] = receipts.as_slice() else {
+        panic!("expected two paid copies, got {receipts:?}");
+    };
+    reanimate_metamorph_copying_v1(&mut game, actor, *first);
+    next_turn_landfall_pending_v1(&mut game, actor);
+    let mut wrong = Vec::new();
+    verdict_v1(&mut wrong, "unselected paid copy unchanged", &game, false);
+    for (field, edit) in [
+        ("copied_end_step_sacrifices_v1", serde_json::json!(1)),
+        ("copied_nightmare_v1", serde_json::json!(true)),
+    ] {
+        let altered = with_receipt_part_field_v1(&game, *second, ("values", field), edit);
+        verdict_v1(
+            &mut wrong,
+            &format!("unselected paid copy with altered {field}"),
+            &altered,
+            true,
+        );
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round10_eternal_madness_disconnected_bounce() {
+    let actor = PlayerId::P0;
+    let mut base = ready_v1(actor);
+    let imp = put(&mut base, actor, "Kitchen Imp", Zone::Battlefield);
+    let copied = reanimated_v1(&base, actor, imp).expect("the retained Imp copy");
+    let (_, entry, generation, _) = madness_copy_record_v1(&copied, imp).unwrap();
+    let (outcome, aborted) =
+        unfunded_madness_attempt_v1(&copied, actor, imp, Some(entry), "bounce");
+    assert_eq!(outcome, "held");
+    let (game, offer, _) = aborted.unwrap();
+    let bounce = (entry + 1..offer).find(|&i| matches!(
+        game.engine.event_history.get(i),
+        Some(CommittedEvent::ZoneChange { object, from: Zone::Battlefield, to: Zone::Hand, .. }) if *object == imp
+    )).expect("the Imp returned to hand before its discard");
+    let rewind = |g: &GameState| crate::copy_entry_v1::zone_and_zcc_from(g, imp, entry + 1);
+    assert_eq!(rewind(&game), Some((Zone::Battlefield, generation)));
+    let altered = with_history_row_v1(&game, bounce, |row| {
+        row["ZoneChange"]["to"] = serde_json::json!("Library");
+    });
+    let mut wrong = Vec::new();
+    verdict_v1(&mut wrong, "genuine bounce then discard", &game, false);
+    verdict_v1(
+        &mut wrong,
+        "bounce to library then discard from hand",
+        &altered,
+        true,
+    );
+    madness_reading_verdict_v1(
+        &mut wrong,
+        "rewind across contradictory destinations",
+        "no continuous history",
+        match rewind(&altered) {
+            None => Ok("None".into()),
+            Some(pair) => Err(format!("unexpected rewind to {pair:?}")),
+        },
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Round 9, finding 6: the four-landfall game of round 8's finding 4 (the
 /// Metamorph copying the first paid copy, the fourth trigger pending). It
 /// holds; the second paid receipt's producer definition alone set to
