@@ -6218,9 +6218,23 @@ fn pride_copying_v1(state: &mut GameState, actor: PlayerId, token: ObjectId) -> 
 ///   distinct copy holds. Fractured Identity on the other, ordinary Green
 ///   Cat and the Chariot's copy of that plain token: the Metamorph copy
 ///   holds.
+/// - 24 to 26 (rulings 934-945, item 1): on that board before Fractured
+///   Identity, the actor's Metamorph copies the plain Green Cat the
+///   Mockingbird chose as its model, while the Bird remains: holds; after
+///   that Cat dies it still holds (the Mockingbird's own grant is no
+///   observation of its model); with the Metamorph's recorded copy and its
+///   live install both given the Mockingbird's grant it is refused.
+/// - 27 to 30 (item 2): label 5's Chariot game; Lightning Bolt kills the
+///   original Fractured Identity token, then Ocelot Pride copies the
+///   Chariot's output, the only eligible Elves that turn, into a distinct
+///   granted token, and no record names the Chariot's output as a copy
+///   source. The Metamorph taking the Pride's output holds while the
+///   Chariot's output remains, and, on another branch, after it dies too;
+///   there, with the Chariot trigger's final target row naming a crew Cat or
+///   the Mockingbird's entry application replaced, it is refused.
 ///
-/// Every check runs and prints its verdict (twenty-three); the test fails
-/// at the end on any wrong one.
+/// Every check runs and prints its verdict (thirty); the test fails at the
+/// end on any wrong one.
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
 fn flat_v9_round8_popular_inherited_grant() {
@@ -6632,6 +6646,165 @@ fn flat_v9_round8_popular_inherited_grant() {
         "Esika's Chariot copied the Fractured Identity token of the opponent's ordinary Green Cat",
         &reanimated_v1(&cat_plain, actor, ordinary_copy),
         &[],
+    );
+
+    // 24 to 26: the Mockingbird's own grant is no observation of its model.
+    let model_row = row_where(&cat_board, &|row| {
+        row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["host"]["object"].as_u64()
+            == Some(u64::from(cat_bird.0))
+    });
+    let bird_entry = serde_json::to_value(cat_board.engine.event_history.get(model_row).unwrap())
+        .unwrap()["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]
+        .clone();
+    let model = ObjectId(
+        u32::try_from(bird_entry["donor"]["object"].as_u64().expect("the model")).unwrap(),
+    );
+    assert!(
+        model != ordinary
+            && model != cat_bird
+            && cat_board.objects.get(model).v4.is_token
+            && cat_board.objects.get(model).card_def == cat_def
+            && !bird_granted_v1(&cat_board, model)
+            && bird_granted_v1(&cat_board, cat_bird)
+            && bird_entry["donor"]["zone_change_count"].as_u64()
+                == Some(u64::from(cat_board.objects.get(model).zone_change_count)),
+        "the Mockingbird's model: the first Green Cat token, plain, at its live generation"
+    );
+    let metamorph_copy_of = |game: &GameState, donor: ObjectId| {
+        (0..game.engine.event_history.len())
+            .rev()
+            .find_map(|at| {
+                let row = serde_json::to_value(game.engine.event_history.get(at).unwrap()).unwrap();
+                let copied = &row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"];
+                (copied["copy"]["copied"]["source"].as_u64() == Some(u64::from(donor.0))).then(
+                    || {
+                        let entrant = copied["entrant"]["source"].as_u64().unwrap();
+                        (at, ObjectId(u32::try_from(entrant).unwrap()))
+                    },
+                )
+            })
+            .expect("the Metamorph's copy record")
+    };
+    let model_copy = reanimated_v1(&cat_board, actor, model);
+    let label = "the actor's Metamorph copied the plain Green Cat the opponent's Mockingbird \
+                 chose as its model";
+    finished_verdicts_v1(&mut wrong, label, &model_copy, &[]);
+    let model_died = match &model_copy {
+        Ok(game) => {
+            let (_, metamorph) = metamorph_copy_of(game, model);
+            assert!(
+                metamorph != model
+                    && game.objects.get(metamorph).card_def == cat_def
+                    && !bird_granted_v1(game, metamorph)
+                    && !bird_granted_v1(game, model)
+                    && bird_granted_v1(game, cat_bird),
+                "a plain Metamorph copy of the plain model, the Bird still granted"
+            );
+            killed(game, model)
+        }
+        Err(reason) => Err(format!("not reached: {reason}")),
+    };
+    let given_grant: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let (row, metamorph) = metamorph_copy_of(game, model);
+        let mut altered = with_history_row_v1(game, row, |row| {
+            let mods = &mut row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]
+                ["values"]["mods"];
+            mods["added_subtypes"] = bird_entry["values"]["mods"]["added_subtypes"].clone();
+            mods["creature_grant_v1"] = bird_entry["values"]["mods"]["creature_grant_v1"].clone();
+        });
+        let installed: crate::eternal_cube_c8b_v1::C8bCopyModsV1 = serde_json::from_value(
+            serde_json::to_value(altered.engine.event_history.get(row).unwrap()).unwrap()
+                ["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]["values"]["mods"]
+                .clone(),
+        )
+        .unwrap();
+        let link = live_link_v1(&altered, metamorph);
+        let c8b = &mut altered.eternal_v1.as_mut().expect("the eternal state").c8b;
+        match c8b.copy_mods.iter_mut().find(|(host, _)| *host == link) {
+            Some(entry) => entry.1 = installed,
+            None => c8b.copy_mods.push((link, installed)),
+        }
+        altered
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        &format!("{label}, which then died"),
+        &model_died,
+        &[(
+            "the Metamorph's recorded copy and its live install given the Mockingbird's grant",
+            given_grant,
+        )],
+    );
+
+    // 27 to 30: a departed Chariot intermediate copied by Ocelot Pride.
+    let names_as_source = |game: &GameState, object: ObjectId| {
+        game.engine.event_history.iter().any(|event| {
+            let row = serde_json::to_value(event).unwrap();
+            let journal = &row["CopyEntryProvenanceV1"]["journal"];
+            ["EntryCopyApplied", "TokenCopyCreated"]
+                .iter()
+                .any(|kind| journal[kind]["donor"]["object"].as_u64() == Some(u64::from(object.0)))
+                || journal["SaheeliApplied"]["model"]["object"].as_u64()
+                    == Some(u64::from(object.0))
+                || row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]["copied"]
+                    ["source"]
+                    .as_u64()
+                    == Some(u64::from(object.0))
+        })
+    };
+    let mut relay = chariot_game.clone();
+    let bolt = put(&mut relay, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut relay, actor, &[(ManaColor::R, 1)]);
+    cast_v1(&mut relay, bolt, &[Target::Object(token)]);
+    settle_choosing_v1(&mut relay, None);
+    assert_ne!(
+        relay.objects.get(token).zone,
+        Zone::Battlefield,
+        "the original Fractured Identity token died"
+    );
+    let relayed = pride_copying_v1(&mut relay, actor, copy);
+    assert!(
+        relayed != copy
+            && relayed != token
+            && bird_granted_v1(&relay, relayed)
+            && bird_granted_v1(&relay, copy)
+            && token_receipts_v1(&relay).is_empty()
+            && !names_as_source(&relay, copy),
+        "the Pride's distinct granted output; no record names the Chariot's output as a source"
+    );
+    finished_verdicts_v1(
+        &mut wrong,
+        "Ocelot Pride copied the Chariot's output after the first source died; the Metamorph \
+         took the Pride's output",
+        &reanimated_v1(&relay, actor, relayed),
+        &[],
+    );
+    let gone = continued_v1(&relay, |game| {
+        let bolt = put(game, actor, "Lightning Bolt", Zone::Hand);
+        add_mana_v1(game, actor, &[(ManaColor::R, 1)]);
+        cast_v1(game, bolt, &[Target::Object(copy)]);
+        settle_choosing_v1(game, None);
+        if game.objects.get(copy).zone == Zone::Battlefield || names_as_source(game, copy) {
+            return Err("setup: the Chariot's output survived or is named as a source".into());
+        }
+        reanimate_metamorph_copying_v1(game, actor, relayed);
+        Ok(())
+    });
+    finished_verdicts_v1(
+        &mut wrong,
+        "Ocelot Pride copied the Chariot's output after the first source died; that output died \
+         too, then the Metamorph took the Pride's output",
+        &gone,
+        &[
+            (
+                "the Chariot trigger's final target row naming a crew Green Cat token",
+                cat_target,
+            ),
+            (
+                "the Mockingbird's entry application replaced by an unrelated row",
+                missing,
+            ),
+        ],
     );
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
