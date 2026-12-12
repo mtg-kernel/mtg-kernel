@@ -1268,10 +1268,11 @@ pub(crate) fn drive(
             let (rituals, breaches) = decode_splice(continuation.ctx.x_value);
             let red = usize::from(rituals).saturating_mul(3);
             if red > 0 {
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     ProposedEvent::mana_add(continuation.ctx.controller, vec![ManaColor::R; red]),
-                );
+                )
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             }
             for _ in 0..breaches {
                 continuation

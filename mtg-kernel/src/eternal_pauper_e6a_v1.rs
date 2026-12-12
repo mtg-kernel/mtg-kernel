@@ -851,7 +851,9 @@ pub(crate) fn execute(op: &E6aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::Creature) else {
                 return;
             };
-            event::propose_and_commit(state, ProposedEvent::tap(object));
+            if event::try_propose_and_commit(state, ProposedEvent::tap(object)).is_err() {
+                return;
+            }
             let artifacts = state.players[ctx.controller.index()]
                 .battlefield
                 .iter()
@@ -1080,13 +1082,14 @@ pub(crate) fn finish_selection(
             if bindings.is_empty() {
                 return Ok(false);
             }
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 bindings
                     .iter()
                     .map(|binding| ProposedEvent::zone_change(binding.object, Zone::Library))
                     .collect(),
-            );
+            )
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             state
                 .shuffle_library(player)
                 .map_err(|_| "Stream of Thought could not shuffle the library".to_string())?;
