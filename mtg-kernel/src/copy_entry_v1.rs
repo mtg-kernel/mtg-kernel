@@ -5674,7 +5674,9 @@ fn countered_landfall_v1(row: &CommittedEvent, controller: PlayerId) -> Option<S
 /// possibly unspent and whose unrecorded target could be this card (rulings
 /// 1353-1367): a possible controller never displaces another evidenced one.
 /// None otherwise (a stale trigger, the Aura gone, another controller, an
-/// unfinished response or a return outside any response shows nothing).
+/// unfinished response or a return outside any response shows nothing), or
+/// when its single return went to another card, by the retained pair or,
+/// once pruned, by the records (`animate_dead_spent_elsewhere_v1`).
 fn animate_dead_return_controller_v1(
     state: &GameState,
     card: (ObjectId, u32),
@@ -5775,6 +5777,12 @@ fn animate_dead_return_controller_v1(
                 {
                     return Some(Vec::new());
                 }
+            }
+            // With the pair pruned, the records can still show the single
+            // return spent on another card (round 13a). This entry then
+            // stands on its own evidence, as with a retained pair.
+            if animate_dead_spent_elsewhere_v1(state, at, receipt.spell, card.0, entry) {
+                return None;
             }
             // A response can spend a landfall by making a token or by
             // having the trigger countered in the same step. The Aura
@@ -5913,6 +5921,82 @@ fn response_return_left_aura_v1(
         }
         _ => state.objects.iter().any(|(object, _)| held(object, entry)),
     }
+}
+
+/// Whether Animate Dead's single return, its Aura `aura` cast at `cast_at`,
+/// went to another card after `card`'s entry at `entry`, once the exact
+/// pair is gone (round 13a of PR #1173). The first row after the entry that
+/// could stand for another return, cast or resolution
+/// (`return_interval_crossed_v1`), before any step boundary, is the return
+/// of a nonland creature card from the graveyard incarnation it lay in
+/// since the cast, so nothing recorded after the entry could have made it
+/// but a trigger still waiting there. Then the Aura's next move follows
+/// that card's departure, with no step boundary, cast or publication
+/// between, while `card`'s incarnation from the entry is still on the
+/// battlefield, as an Aura on that card and not on `card` falls. So
+/// `card`'s return was not Animate Dead's.
+fn animate_dead_spent_elsewhere_v1(
+    state: &GameState,
+    cast_at: usize,
+    aura: ObjectId,
+    card: ObjectId,
+    entry: usize,
+) -> bool {
+    let history = &state.engine.event_history;
+    let Some((Zone::Battlefield, entered)) = zone_and_zcc_at(state, card, entry) else {
+        return false;
+    };
+    let Some(left) = (entry + 1..history.len()).find(|&i| {
+        matches!(history.get(i), Some(CommittedEvent::ZoneChange { object, .. }) if *object == aura)
+    }) else {
+        return false;
+    };
+    let Some(returned) = (entry + 1..left).find(|&i| {
+        history.get(i).is_some_and(is_step_boundary) || return_interval_crossed_v1(history.get(i))
+    }) else {
+        return false;
+    };
+    let Some(CommittedEvent::ZoneChange {
+        object,
+        from: Zone::Graveyard,
+        to: Zone::Battlefield,
+        ..
+    }) = history.get(returned)
+    else {
+        return false;
+    };
+    let other = *object;
+    let lay = zone_and_zcc_at(state, other, cast_at);
+    if other == card
+        || !creature_card_v1(state, other)
+        || physical_printing_v1(state, other)
+            .is_none_or(|printing| definition_is_land_v1(printing, None))
+        || !matches!(lay, Some((Zone::Graveyard, _)))
+        || zone_and_zcc_before(state, other, returned) != lay
+    {
+        return false;
+    }
+    let Some((Zone::Battlefield, generation)) = zone_and_zcc_at(state, other, returned) else {
+        return false;
+    };
+    let Some(departed) = (returned + 1..left).find(|&i| {
+        matches!(history.get(i), Some(CommittedEvent::ZoneChange { object, .. }) if *object == other)
+    }) else {
+        return false;
+    };
+    zone_and_zcc_before(state, other, departed) == Some((Zone::Battlefield, generation))
+        && !(departed + 1..left).any(|i| {
+            history.get(i).is_some_and(|row| {
+                is_step_boundary(row)
+                    || matches!(
+                        row,
+                        CommittedEvent::PublishedCastIdentityV1 { .. }
+                            | CommittedEvent::SpellCast { .. }
+                            | CommittedEvent::CopyProducerAbilityPublishedV1 { .. }
+                    )
+            })
+        })
+        && zone_and_zcc_before(state, card, left) == Some((Zone::Battlefield, entered))
 }
 
 /// Whether the return of `card` (that graveyard incarnation) at `at` is
