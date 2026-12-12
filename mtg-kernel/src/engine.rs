@@ -21917,11 +21917,26 @@ fn advance_until_decision_historical(state: &mut GameState) -> Decision {
     })
 }
 
+/// Reconstruction charges belong to the open validation frame until
+/// `validate_metered_v1` returns. Check that frame before preflight turns
+/// a native refusal into a halt and discards its reason.
+fn preflight_replay_v1(
+    state: &GameState,
+    validate: impl FnOnce(&GameState) -> Result<(), String>,
+) -> Result<(), String> {
+    validate(state).inspect_err(|refusal| {
+        step_bound_v1::debug_assert_crossing_latched_in_budget_v1(
+            step_bound_v1::frame_meter_v1(state),
+            refusal,
+        );
+    })
+}
+
 /// The halt the driver's preflight records for a world whose saved state
 /// fails validation, in the order the checks run (`None`: all pass). Read
 /// only; [`advance_historical_preflight`] runs it in a metered frame.
 fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId)> {
-    if let Err(_error) = guarded_time_stop_validate_v1(state)
+    if let Err(_error) = preflight_replay_v1(state, guarded_time_stop_validate_v1)
         .and_then(|_| ordinary_cleanup_v1::validate(state))
         .and_then(|()| effect::genesis_wave_v1::validate_state(state))
         .and_then(|()| {
@@ -21958,7 +21973,11 @@ fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId
     if let Err(source) = validate_battlefield_pt(state) {
         return Some((UnsupportedMechanic::InvalidEffectContinuation, source));
     }
-    if native_validation_stage("drake", crate::drake_hatcher_v1::custody::validate(state)).is_err()
+    if native_validation_stage(
+        "drake",
+        preflight_replay_v1(state, crate::drake_hatcher_v1::custody::validate),
+    )
+    .is_err()
     {
         return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
@@ -21970,7 +21989,7 @@ fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId
     {
         return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
-    if let Err(_error) = crate::fiendish_panda_v1::validate_state(state) {
+    if let Err(_error) = preflight_replay_v1(state, crate::fiendish_panda_v1::validate_state) {
         #[cfg(test)]
         eprintln!("Panda prework validation rejected: {_error}");
         return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));

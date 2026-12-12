@@ -119,7 +119,70 @@ pub(super) fn recorded_order(
     if pending.circle_global_order {
         return check(Order::StampedCircleGlobal);
     }
-    check(Order::HallowOnly)
-        .or_else(|_| check(Order::CircleGlobal))
-        .or_else(|_| check(Order::SphereOjer))
+    legacy_order(check)
+}
+
+/// Each digest attempt has already checked its own replay budget in
+/// `as_recorded_in_replay`. Only an ordinary mismatch can justify trying
+/// another historical order, even when an unmetered replay owned its budget.
+fn legacy_order(mut check: impl FnMut(Order) -> Result<Order, String>) -> Result<Order, String> {
+    for order in [Order::HallowOnly, Order::CircleGlobal] {
+        match check(order) {
+            Err(refusal) if !crate::step_bound_v1::is_crossing_refusal_v1(&refusal) => {}
+            result => return result,
+        }
+    }
+    check(Order::SphereOjer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::step_bound_v1::{
+        INTERVAL_CROSSED_V1, LINKED_REPLAY_CROSSED_V1, RECONSTRUCTION_CROSSED_V1,
+    };
+
+    const ORDERS: [Order; 3] = [Order::HallowOnly, Order::CircleGlobal, Order::SphereOjer];
+
+    #[test]
+    fn a_crossing_ends_the_legacy_damage_order_search() {
+        for crossing in [
+            RECONSTRUCTION_CROSSED_V1,
+            LINKED_REPLAY_CROSSED_V1,
+            INTERVAL_CROSSED_V1,
+        ] {
+            for (i, stop) in ORDERS.into_iter().enumerate() {
+                let mut attempts = Vec::new();
+                let result = legacy_order(|order| {
+                    attempts.push(order);
+                    if order == stop {
+                        Err(crossing.into())
+                    } else {
+                        Err("different damage frontier".into())
+                    }
+                });
+                assert_eq!(attempts, ORDERS[..=i]);
+                assert_eq!(result.unwrap_err(), crossing);
+            }
+        }
+    }
+
+    #[test]
+    fn an_ordinary_mismatch_still_tries_the_next_legacy_order() {
+        for (i, matched) in ORDERS.into_iter().enumerate() {
+            let mut attempts = Vec::new();
+            let result = legacy_order(|order| {
+                attempts.push(order);
+                if order == matched {
+                    Ok(order)
+                } else {
+                    Err("different damage frontier".into())
+                }
+            });
+            assert_eq!(attempts, ORDERS[..=i]);
+            assert_eq!(result, Ok(matched));
+        }
+        let result = legacy_order(|order| Err(format!("{order:?}")));
+        assert_eq!(result, Err("SphereOjer".into()));
+    }
 }

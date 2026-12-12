@@ -6003,35 +6003,18 @@ fn commit_with_entry_batch_and_source_color(
         return;
     }
     if let Some(object) = entry_counter_object {
-        if crate::linked_aura_operation_v1::commit_entry_color(
-            state,
-            &entry_color_proposal,
-            object,
-            entry_history_index,
-        )
-        .and_then(|_| {
-            crate::linked_aura_operation_v1::commit_kinship_entry(
-                state,
-                &entry_color_proposal,
-                object,
-                entry_history_index,
-            )
-        })
-        .and_then(|_| {
-            crate::linked_aura_operation_v1::commit_mage_entry(
-                state,
-                &entry_color_proposal,
-                object,
-                entry_history_index,
-            )
-        })
-        .is_err()
-        {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                object,
-            ));
-            return;
+        match commit_linked_entry_v1(state, &entry_color_proposal, object, entry_history_index) {
+            Ok(()) => {}
+            Err(StopV1::Crossed(_)) => return,
+            Err(StopV1::Refused(_)) => {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "linked entry halt");
+                state.engine.halted = Some((
+                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    object,
+                ));
+                return;
+            }
         }
     }
     if crate::step_bound_v1::work_exceeded_v1(state) {
@@ -6286,6 +6269,22 @@ fn commit_with_entry_batch_and_source_color(
             halt_zone_pt_v1(state, source);
         }
     }
+}
+
+/// Classify an entry hook's refusal against the world that appended its
+/// receipt. The caller owns settlement, including carrying a preview's meter.
+fn commit_linked_entry_v1(
+    state: &mut GameState,
+    proposal: &ProposedEvent,
+    object: ObjectId,
+    entry: usize,
+) -> Result<(), StopV1> {
+    use crate::linked_aura_operation_v1 as linked;
+
+    linked::commit_entry_color(state, proposal, object, entry)
+        .and_then(|()| linked::commit_kinship_entry(state, proposal, object, entry))
+        .and_then(|()| linked::commit_mage_entry(state, proposal, object, entry))
+        .map_err(|refusal| crate::step_bound_v1::classify_refusal_v1(state, refusal))
 }
 
 fn initialize_materialized_entry_v1(
@@ -6665,29 +6664,18 @@ impl FinalZonePtPlanV1 {
                     )
                     .map_err(|_| object)?;
                 }
-                crate::linked_aura_operation_v1::commit_entry_color(
-                    scene,
-                    event,
-                    object,
-                    entry_index,
-                )
-                .and_then(|_| {
-                    crate::linked_aura_operation_v1::commit_kinship_entry(
-                        scene,
-                        event,
-                        object,
-                        entry_index,
-                    )
-                })
-                .and_then(|_| {
-                    crate::linked_aura_operation_v1::commit_mage_entry(
-                        scene,
-                        event,
-                        object,
-                        entry_index,
-                    )
-                })
-                .map_err(|_| object)?;
+                match commit_linked_entry_v1(scene, event, object, entry_index) {
+                    Ok(()) => {}
+                    Err(StopV1::Crossed(_)) => return Err(ObjectId(0)),
+                    Err(StopV1::Refused(_)) => {
+                        #[cfg(test)]
+                        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                            scene,
+                            "linked entry refusal",
+                        );
+                        return Err(object);
+                    }
+                }
                 if crossed(scene) {
                     return Err(ObjectId(0));
                 }
