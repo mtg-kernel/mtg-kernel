@@ -913,6 +913,18 @@ mod tests {
         advance_until_decision(&mut state);
         issue_and_step_for_test(&mut state, Action::CastSpell(host)).unwrap();
         copy_choice(&mut state, host, 2, 1);
+        // Review of PR #1173 at c1bcc9281, finding 3: immediately after the
+        // choice, the cast copy's authenticated modifications are the ones it
+        // installed, as in the noncast case below.
+        let link = ObjectLinkV4 {
+            object: host,
+            zone_change_count: state.objects.get(host).zone_change_count,
+        };
+        let installed = capture_battlefield_copiable_values(&state, host).unwrap();
+        assert_eq!(
+            authenticated_mods_for_link(&state, link, state.engine.event_history.len(), 0),
+            Some(installed.mods)
+        );
         assert_eq!(state.objects.get(host).card_def, id("Wall of Roots"));
         assert_eq!(state.objects.get(host).counters.plus1_plus1, 0);
         assert!(!state.objects.get(host).tapped);
