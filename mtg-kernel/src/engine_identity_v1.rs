@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 9 stops Tamiyo, Chain of Vapor, Disruptor Flute and Floodpits Drowner
-/// at the receipt that exceeds the step limit (#1133).
+/// 9 stops follow-up damage, shuffles, copy choices and bookkeeping when
+/// an off-pool effect reaches the first step beyond the limit (#1133).
 ///
 /// 8 places the reflexive Guide of Souls trigger before priority after
 /// the energy payment, even when that payment emits no event (#1131).
