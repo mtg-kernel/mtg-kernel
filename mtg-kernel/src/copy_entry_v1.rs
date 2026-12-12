@@ -3264,7 +3264,12 @@ fn token_copy_batch_v1(state: &GameState, at: usize) -> Option<std::ops::Range<u
 /// copied definition, face and modifications are structurally possible.
 /// Even an unselected singleton must agree with its token's native records
 /// of end-step sacrifices and Nightmare status. Those survive departure.
-/// Returns the batch.
+/// It must also agree with its token's installed modifications wherever
+/// those are visible and nothing can have rewritten them since the
+/// creation (`installed_values_since_v1`): the writer
+/// (`eternal_cube_c8b_v1::create_token_copy`) records what it captures
+/// from that token (round 11a of PR #1173, finding 5 of the review at
+/// dec9bec72, rulings 1455-1462). Returns the batch.
 fn token_copy_receipt_admissible_v1(
     state: &GameState,
     at: usize,
@@ -3295,12 +3300,70 @@ fn token_copy_receipt_admissible_v1(
                     values.copied_end_step_sacrifices_v1,
                     values.copied_nightmare_v1,
                 ))
+            && installed_values_since_v1(state, *token, *create_at)
+                .is_none_or(|installed| installed.mods == values.mods)
             && !history.iter().enumerate().any(|(i, other)| {
                 !batch.contains(&i)
                     && (event_uses_stack_item(other, *stack_item, false)
                         || token_copy_overlaps_v1(other, i, (at, *create_at), producer, donor))
             });
     admissible.then_some(batch)
+}
+
+/// The copiable values that the writer's capture
+/// (`capture_battlefield_copiable_values`) reads from the incarnation
+/// `link` now, when its modifications are still the ones that capture read
+/// at `from` (round 11a of PR #1173, finding 5 of the review at dec9bec72,
+/// rulings 1455-1462). Only a Saheeli, Sublime Artificer or Absorbing Man
+/// copy, an as-enters copy or a Phyrexian Metamorph copy installs a
+/// permanent's modifications or changes what the capture reads of them,
+/// and leaving the battlefield removes them; an Aegis or
+/// `eternal_legacy_e7a_v1` copy changes its definition, not them. So they
+/// stand while that incarnation is on the battlefield face up, no Saheeli
+/// or Absorbing Man copy covers it, no application of either ever named it
+/// as host, and no as-enters or Metamorph copy named it after `from`. None
+/// otherwise: a departed incarnation, an overlay or an overwritten value is
+/// no evidence of the earlier one.
+fn installed_values_since_v1(
+    state: &GameState,
+    link: ObjectLinkV4,
+    from: usize,
+) -> Option<CopiableValuesV1> {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let live = state.objects.try_get(link.object)?;
+    if live.zone != Zone::Battlefield
+        || live.zone_change_count != link.zone_change_count
+        || live.v4.face_down_v1.is_some()
+        || crate::eternal_cube_c8b_v1::has_saheeli_copy(state, link.object)
+        || crate::eternal_cube_c8c_v1::is_absorbing_copy(state, link.object)
+    {
+        return None;
+    }
+    let rewritten = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[
+            EventKindV1::CopyEntryProvenanceV1,
+            EventKindV1::MeddlingMageEntryV1,
+        ])
+        .any(|(at, event)| match event {
+            CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
+                ProvenanceV1::SaheeliApplied { host, .. }
+                | ProvenanceV1::AbsorbingCopyApplied { host, .. } => *host == link,
+                ProvenanceV1::EntryCopyApplied { host, .. } => *host == link && at > from,
+                _ => false,
+            },
+            CommittedEvent::MeddlingMageEntryV1 { journal } => matches!(
+                journal.as_ref(),
+                JournalV1::MetamorphCopied { entrant, .. }
+                    if entrant.source == link.object && at > from
+            ),
+            _ => false,
+        });
+    if rewritten {
+        return None;
+    }
+    capture_battlefield_copiable_values(state, link.object)
 }
 
 /// Whether a token-copy receipt's copied values are structurally possible,
@@ -4913,9 +4976,16 @@ fn springheart_paid_insect_claim_v1(state: &GameState, at: usize) -> Option<usiz
 /// as the writer records it, a landfall trigger of a Springheart Nantuko on
 /// the battlefield whose owner is the card's and whose recorded host is the
 /// donor, another object; the producer that incarnation and a Springheart
-/// Nantuko at the creation, the donor on the battlefield there. Nothing is
-/// authenticated recursively, and no attachment today and no later receipt
-/// is required.
+/// Nantuko at the creation, the donor on the battlefield there. The paid
+/// copy takes the values the writer captures from its donor
+/// (`eternal_cube_c8b_v1::try_execute`), so where the donor's installed
+/// values are visible with the recorded definition and face and nothing
+/// can have rewritten them since the creation
+/// (`installed_values_since_v1`), its modifications are the recorded ones:
+/// evidence independent of the token that survives its departure (round
+/// 11a of PR #1173, finding 5 of the review at dec9bec72, rulings
+/// 1455-1462). Nothing is authenticated recursively, and no attachment
+/// today and no later receipt is required.
 fn springheart_receipt_direct_v1(state: &GameState, at: usize) -> bool {
     let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) =
         state.engine.event_history.get(at)
@@ -4926,6 +4996,7 @@ fn springheart_receipt_direct_v1(state: &GameState, at: usize) -> bool {
         create_at,
         producer,
         donor,
+        values,
         ..
     } = journal.as_ref()
     else {
@@ -4952,6 +5023,10 @@ fn springheart_receipt_direct_v1(state: &GameState, at: usize) -> bool {
         )
         && zone_and_zcc_at(state, donor.object, *create_at)
             == Some((battlefield, donor.zone_change_count))
+        && installed_values_since_v1(state, *donor, *create_at).is_none_or(|installed| {
+            (installed.card_def, installed.face_index) != (values.card_def, values.face_index)
+                || installed.mods == values.mods
+        })
 }
 
 /// Whether a cast, an upkeep or an end step lies between a token's creation
