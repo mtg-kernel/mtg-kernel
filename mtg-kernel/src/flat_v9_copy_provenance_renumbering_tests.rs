@@ -9315,6 +9315,133 @@ fn flat_v9_round9_popular_three_steps_ahead_grant() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// The spell copying the Insect has a target row but no token receipt.
+/// That target is a Kitchen Imp under Saheeli in the witness, a Mind
+/// Stone in the control. In both games Coating targets the same Imp,
+/// which is then bounced, discarded to Looting and offered for Madness.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round10_popular_madness_after_copying_saheelis_host() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for is_host in [false, true] {
+        let (mut state, insects, insect_def) = springheart_on_its_insect_v1(actor, false);
+        next_turn_landfall_v1(&mut state, actor);
+        let receipts = token_receipts_v1(&state);
+        let &[(_, paid, _)] = receipts.as_slice() else {
+            panic!("one paid Insect: {receipts:?}");
+        };
+        let imp = put(&mut state, actor, "Kitchen Imp", Zone::Battlefield);
+        let generation = state.objects.get(imp).zone_change_count;
+        let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+        let coating = put(&mut state, actor, "Liquimetal Coating", Zone::Battlefield);
+        let saheeli = put(
+            &mut state,
+            actor,
+            "Saheeli, Sublime Artificer",
+            Zone::Battlefield,
+        );
+        crate::planeswalker_v1::add_loyalty_counters(&mut state, saheeli, 5);
+        activate_v1(&mut state, coating, 0, &[Target::Object(imp)]);
+        settle_choosing_v1(&mut state, None);
+        assert!(engine::object_has_type(
+            &state,
+            imp,
+            crate::card_def::CardType::Artifact
+        ));
+        let host = if is_host { imp } else { stone };
+        saheeli_copy_v1(&mut state, saheeli, host, insects[0]);
+        let (steps, copied) = r9_three_steps_copying_v1(&mut state, actor, host);
+        let (_, marks) = r9_cast_marks_v1(&state, steps);
+        let &[(marker, target)] = marks.as_slice() else {
+            panic!("one target: {marks:?}");
+        };
+        assert_eq!(target, host);
+        assert_eq!(state.objects.get(copied).card_def, insect_def);
+        assert_eq!(token_receipts_v1(&state).len(), 1);
+        let label = if is_host {
+            "copied Imp"
+        } else {
+            "unrelated Imp"
+        };
+        finished_verdicts_v1(
+            &mut wrong,
+            &format!("{label} before the bounce"),
+            &reanimated_v1(&state, actor, paid),
+            &[],
+        );
+
+        let (exiled, offer) = kitchen_imp_madness_offer_v1(&mut state, actor, imp, false);
+        assert_eq!(exiled, generation + 2);
+        assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+        act_v1(&mut state, Action::ChooseMadnessCast(true));
+        let live = state.objects.get(imp);
+        assert_eq!(
+            (live.zone, live.zone_change_count),
+            (Zone::Stack, exiled + 1)
+        );
+        assert!(state
+            .engine
+            .pending_cast
+            .as_ref()
+            .is_some_and(|cast| cast.spell == imp));
+        settle_choosing_v1(&mut state, None);
+        let live = state.objects.get(imp);
+        assert_eq!(
+            (live.zone, live.zone_change_count),
+            (Zone::Graveyard, generation + 4)
+        );
+        assert!(zone_changes_of_v1(&state, imp, offer).is_empty());
+        assert_eq!(casts_of_v1(&state, imp, offer), 0);
+        let (rows, harvester) = madness_rollbacks_v1(&state, imp);
+        assert_eq!(harvester, 0);
+        if is_host {
+            let evidence = match rows.as_slice() {
+                [(at, Zone::Graveyard, restored)]
+                    if *at >= offer && *restored == generation + 4 =>
+                {
+                    madness_rewinds_v1(
+                        &state,
+                        imp,
+                        &[
+                            ("offer", offer, (Zone::Exile, exiled)),
+                            ("target", marker + 1, (Zone::Battlefield, generation)),
+                        ],
+                    )
+                    .map(|()| format!("one reversal at {at}, both rewinds hold"))
+                }
+                _ => Err(format!("unexpected reversals {rows:?}")),
+            };
+            madness_reading_verdict_v1(
+                &mut wrong,
+                label,
+                "one reversal for the copied host",
+                evidence,
+            );
+        } else {
+            assert!(
+                rows.is_empty(),
+                "targeting the Imp alone records no reversal"
+            );
+        }
+
+        let finished = reanimated_v1(&state, actor, paid);
+        let missing: &dyn Fn(&GameState) -> GameState =
+            &|game| match madness_rollbacks_v1(game, imp).0.as_slice() {
+                [(at, _, _)] => r9_unrelated_row_v1(game, *at),
+                _ => game.clone(),
+            };
+        let edits = [("without the reversal", missing)];
+        finished_verdicts_v1(
+            &mut wrong,
+            label,
+            &finished,
+            if is_host { &edits } else { &[] },
+        );
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Both copies have the same target. The spell produces its token and
 /// leaves the stack before the attack trigger produces the other one.
 #[cfg(feature = "popular-202612-fixtures")]
