@@ -7974,6 +7974,9 @@ fn flat_v9_round9_popular_servo_temporary_copy() {
         "Saheeli, Sublime Artificer",
         Zone::Battlefield,
     );
+    // Rulings 1181-1191: her five starting loyalty counters, as the earlier
+    // Saheeli fixtures give her, so the real -2 can be activated.
+    crate::planeswalker_v1::add_loyalty_counters(&mut state, saheeli, 5);
     let servo = servo_from_cast_v1(&mut state, actor);
     let bird = r9_mockingbird_copying_v1(&mut state, actor, servo);
     saheeli_copy_v1(&mut state, saheeli, servo, bird);
@@ -8107,10 +8110,88 @@ fn flat_v9_round9_popular_servo_temporary_copy() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
-/// Round 9, finding 5: from the granted Fractured Identity Elves token,
-/// `actor`'s Esika's Chariot attacks on seven successive turns, each time
-/// copying the latest granted token (the opponent's life raised first so
-/// the game lasts). The Metamorph copying the fifth output holds (the prior
+/// Rulings 1181-1191: `actor`'s one Esika's Chariot `chariot`, crewed by
+/// its two Cats `cats` (the same three objects every turn), attacks at this
+/// main phase and its trigger copies `target`. Every search starts at the
+/// history before the crew activation (`r9_row_v1` finds the first match):
+/// this Chariot's new attack, then its trigger's target row naming `target`
+/// after the attack, then the new token's creation after that row. Returns
+/// the attack, the target row, the creation and the new token.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r9_chariot_reused_attack_v1(
+    state: &mut GameState,
+    actor: PlayerId,
+    chariot: ObjectId,
+    cats: [ObjectId; 2],
+    target: ObjectId,
+) -> (usize, usize, usize, ObjectId) {
+    let definition = state.objects.get(target).card_def;
+    let before = token_copies_v1(state, actor, definition);
+    let boundary = state.engine.event_history.len();
+    assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+    act_v1(state, Action::ActivateAbility(chariot, 0));
+    for cat in cats {
+        match next_v1(state) {
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(cat)) =>
+            {
+                act_v1(state, Action::ChooseEffectTarget(Target::Object(cat)));
+            }
+            other => panic!("expected the crew choice of {cat:?}, got {other:?}"),
+        }
+    }
+    match next_v1(state) {
+        Decision::ChooseEffectTargets {
+            can_finish: true, ..
+        } => act_v1(state, Action::FinishEffectSelection),
+        other => panic!("expected the crew to be complete, got {other:?}"),
+    }
+    settle_choosing_v1(state, None);
+    run_until_v1(
+        state,
+        |_, decision| matches!(decision, Decision::DeclareAttackers { .. }),
+        |_, _| None,
+    );
+    act_v1(state, Action::DeclareAttackers(vec![chariot]));
+    let targeted = std::cell::Cell::new(false);
+    run_until_v1(
+        state,
+        |state, decision| state.step == Step::Main2 && idle_v1(state, decision),
+        |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(target)) =>
+            {
+                targeted.set(true);
+                Some(Action::ChooseTarget(Target::Object(target)))
+            }
+            _ => None,
+        },
+    );
+    assert!(targeted.get(), "the Chariot's trigger targeted {target:?}");
+    let token = r9_new_copy_v1(&before, state, actor, definition);
+    let attack = r9_row_v1(state, boundary, |row| {
+        row["DeclaredAttacker"]["source"].as_u64() == Some(u64::from(chariot.0))
+    });
+    let marker = targeted_after_v1(state, attack, target);
+    let created = r9_row_v1(state, marker, |row| {
+        row["CreateToken"]["object"].as_u64() == Some(u64::from(token.0))
+    });
+    assert!(
+        boundary < attack && attack < marker && marker < created,
+        "this attack's rows in order: boundary {boundary}, attack {attack}, target row {marker}, \
+         creation {created}"
+    );
+    (attack, marker, created, token)
+}
+
+/// Round 9, finding 5, as corrected by rulings 1181-1191: from the granted
+/// Fractured Identity Elves token, `actor`'s one Esika's Chariot, crewed by
+/// the same two Cats, attacks on seven successive turns (normal untaps in
+/// between), each time copying the latest granted token (the opponent's
+/// life raised first so the game lasts). Each attack's rows are found from
+/// the history before its crew activation, in increasing positions, and the
+/// seven outputs are distinct Birds with flying (turn and row evidence
+/// printed). The Metamorph copying the fifth output holds (the prior
 /// shorter positive), and so does the one copying the seventh, also under
 /// B21: the ancestry is read from strictly earlier evidence, with no fixed
 /// depth. With the third attack's target row replaced by an unrelated row
@@ -8129,8 +8210,17 @@ fn flat_v9_round9_popular_chariot_generations() {
         }
     }
     let mut latest = fractured_identity_token_v1(&mut state, actor, fractured, bird, None);
-    let definition = state.objects.get(latest).card_def;
+    let chariot = put(&mut state, actor, "Esika's Chariot", Zone::Battlefield);
+    let cats = [
+        put(&mut state, actor, "Green Cat Token", Zone::Battlefield),
+        put(&mut state, actor, "Green Cat Token", Zone::Battlefield),
+    ];
+    for cat in cats {
+        state.objects.get_mut(cat).v4.is_token = true;
+    }
     let mut markers = Vec::new();
+    let mut outputs: Vec<ObjectId> = Vec::new();
+    let mut previous = 0;
     let mut fifth = None;
     for generation in 1..=7 {
         if generation > 1 {
@@ -8146,17 +8236,22 @@ fn flat_v9_round9_popular_chariot_generations() {
                 |_, _| None,
             );
         }
-        let before = token_copies_v1(&state, actor, definition);
-        let chariot = chariot_attack_copying_v1(&mut state, actor, latest);
-        let attack = r9_row_v1(&state, 0, |row| {
-            row["DeclaredAttacker"]["source"].as_u64() == Some(u64::from(chariot.0))
-        });
-        markers.push(targeted_after_v1(&state, attack, latest));
-        latest = r9_new_copy_v1(&before, &state, actor, definition);
-        assert!(
-            bird_granted_v1(&state, latest),
-            "generation {generation}: the Chariot's copy is a Bird with flying"
+        let (attack, marker, created, token) =
+            r9_chariot_reused_attack_v1(&mut state, actor, chariot, cats, latest);
+        println!(
+            "generations: {generation} on turn {}: attack at {attack}, target row at {marker} \
+             naming {latest:?}, creation at {created} of {token:?}",
+            state.turn
         );
+        assert!(
+            previous < attack && !outputs.contains(&token) && bird_granted_v1(&state, token),
+            "generation {generation}: a new attack after the previous creation, a new output, a \
+             Bird with flying"
+        );
+        previous = created;
+        markers.push(marker);
+        outputs.push(token);
+        latest = token;
         if generation == 5 {
             fifth = Some((state.clone(), latest));
         }
