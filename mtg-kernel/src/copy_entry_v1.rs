@@ -6056,6 +6056,127 @@ fn prepare_copy_cast_v1(
         .last()
 }
 
+/// Whether the row `at`, the departure from the stack of `spell`, cast
+/// before the row `after` where a return began to wait, shows Spellstutter
+/// Sprite's entry trigger countering that spell from below the waiting
+/// return, so that it left without resolving (round 13d of PR #1173,
+/// rulings 1600-1609). An ability writes no resolution row, so its counter
+/// is read from its target row. By history position and exact
+/// incarnation, never by identity number:
+/// - `spell`'s latest published cast before `at` lies before `after`, and
+///   `at` is that incarnation's departure: its move off the stack at that
+///   cast's stack generation, or a Prepare copy's cessation naming that
+///   cast's identity (`PrepareCopyCeasedV1`).
+/// - The latest `Targeted` row after `after` and before `at` names exactly
+///   that incarnation, and from it to `at` no row is a zone change, a cast,
+///   a publication or a step boundary.
+/// - Its targeting item is no published cast's (an ability's), and the
+///   latest row before it after `after` that could stand for another
+///   return, cast or resolution (`return_interval_crossed_v1`) is a
+///   Spellstutter Sprite's entry from the stack: the printing of its
+///   published cast, after `after` and at the stack generation it entered
+///   from, by the target row's controller. The Sprite stays on the
+///   battlefield at that generation until `at`, with no step boundary from
+///   its entry.
+///
+/// Anything else, a spell from below that resolved, a departure with no
+/// such target row, or another ability or card, shows nothing.
+fn countered_below_v1(state: &GameState, after: usize, at: usize, spell: ObjectId) -> bool {
+    countered_below_evidence_v1(state, after, at, spell).is_some()
+}
+
+fn countered_below_evidence_v1(
+    state: &GameState,
+    after: usize,
+    at: usize,
+    spell: ObjectId,
+) -> Option<()> {
+    let history = &state.engine.event_history;
+    let casts = move || {
+        history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .take_while(move |(position, _)| *position < at)
+            .filter_map(|(position, event)| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } => Some((position, receipt)),
+                _ => None,
+            })
+    };
+    let (cast_at, receipt) = casts().filter(|(_, cast)| cast.spell == spell).last()?;
+    let departs = match history.get(at)? {
+        CommittedEvent::ZoneChange {
+            object,
+            from: Zone::Stack,
+            ..
+        } => {
+            *object == spell
+                && zone_and_zcc_before(state, spell, at)
+                    == Some((Zone::Stack, receipt.stack_zone_change_count))
+        }
+        CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
+            *stack_item_id == receipt.stack_item_id
+        }
+        _ => false,
+    };
+    if cast_at >= after || !departs {
+        return None;
+    }
+    let targeted = (after + 1..at)
+        .rev()
+        .find(|&i| matches!(history.get(i), Some(CommittedEvent::Targeted { .. })))?;
+    let Some(CommittedEvent::Targeted {
+        target,
+        target_zone_change_count,
+        targeting_stack_item,
+        targeting_controller,
+    }) = history.get(targeted)
+    else {
+        return None;
+    };
+    if *target != spell
+        || *target_zone_change_count != receipt.stack_zone_change_count
+        || casts().any(|(_, cast)| cast.stack_item_id == *targeting_stack_item)
+        || history[targeted + 1..at].iter().any(|row| {
+            matches!(row, CommittedEvent::ZoneChange { .. })
+                || return_interval_crossed_v1(Some(row))
+                || is_step_boundary(row)
+        })
+    {
+        return None;
+    }
+    let entered = (after + 1..targeted)
+        .rev()
+        .find(|&i| return_interval_crossed_v1(history.get(i)))?;
+    let Some(CommittedEvent::ZoneChange {
+        object: sprite,
+        from: Zone::Stack,
+        to: Zone::Battlefield,
+        ..
+    }) = history.get(entered)
+    else {
+        return None;
+    };
+    let (Zone::Battlefield, generation) = zone_and_zcc_at(state, *sprite, entered)? else {
+        return None;
+    };
+    if zone_and_zcc_before(state, *sprite, at) != Some((Zone::Battlefield, generation))
+        || history[entered..at].iter().any(is_step_boundary)
+    {
+        return None;
+    }
+    let (sprite_cast, sprite_receipt) = casts()
+        .filter(|(position, cast)| cast.spell == *sprite && *position < entered)
+        .last()?;
+    let owner = state.objects.try_get(*sprite)?.owner;
+    let printing = card_id_by_name("Spellstutter Sprite")?;
+    (sprite_cast > after
+        && sprite_receipt.controller == *targeting_controller
+        && zone_and_zcc_before(state, *sprite, entered)
+            == Some((Zone::Stack, sprite_receipt.stack_zone_change_count))
+        && crate::cast_identity_v1::checked_printing(state, sprite_cast, sprite_receipt, owner)
+            == Ok(Some(printing)))
+    .then_some(())
+}
+
 /// Possible competing controllers, kept separate because only
 /// Necromancy needs a surviving Aura to make a return.
 struct ResponseReturnsV1 {
@@ -6132,7 +6253,8 @@ fn take_guide_return_v1(
 /// - Any other move off the stack lies within such a spell's resolution,
 ///   while it is still on the stack (a counter or a bounce); with none
 ///   there it is something below the trigger resolving first, so the
-///   trigger is stale or spent.
+///   trigger is stale or spent, unless Spellstutter Sprite's entry trigger
+///   countered it there (`countered_below_v1`, rulings 1600-1609).
 /// - A copy-producer publication after it is a response ability above the
 ///   trigger. One whose registered route returns a card from a graveyard
 ///   must be targeted and never name `card`: an untargeted graveyard return
@@ -6258,7 +6380,7 @@ fn completed_responses_v1(
                         };
                         entered.push((*object, generation, i, caster));
                     }
-                } else if open.is_empty() {
+                } else if open.is_empty() && !countered_below_v1(state, published, i, *object) {
                     return None;
                 }
             }
@@ -6274,7 +6396,9 @@ fn completed_responses_v1(
                     if counters && resolved {
                         countered.push(cast_at);
                     }
-                } else if open.is_empty() {
+                } else if open.is_empty()
+                    && !copy.is_some_and(|copy| countered_below_v1(state, published, i, copy))
+                {
                     return None;
                 }
             }
@@ -6762,6 +6886,9 @@ fn graveyard_spell_response_v1(
 ///   removed under a later spell counters nothing.
 /// - No spell from below the trigger left the stack with none cast after
 ///   the entry still there: had it resolved, the trigger had left first.
+///   Spellstutter Sprite's entry trigger countering it there is the one
+///   departure that leaves the trigger waiting (`countered_below_v1`,
+///   rulings 1600-1609).
 /// - No copy-producer publication whose registered route returns a card
 ///   from a graveyard names `object`: that ability could be the return.
 /// - Every spell cast after the entry left the stack before `entry`: the
@@ -6821,7 +6948,7 @@ fn unspent_entry_trigger_v1(
                     if counters && !open.iter().any(|&(_, later, _)| later > cast_at) {
                         possibly_spent = true;
                     }
-                } else if open.is_empty() {
+                } else if open.is_empty() && !countered_below_v1(state, entered, i, *moved) {
                     return None;
                 }
             }
@@ -6836,7 +6963,9 @@ fn unspent_entry_trigger_v1(
                     if counters && !open.iter().any(|&(_, later, _)| later > cast_at) {
                         possibly_spent = true;
                     }
-                } else if open.is_empty() {
+                } else if open.is_empty()
+                    && !copy.is_some_and(|copy| countered_below_v1(state, entered, i, copy))
+                {
                     return None;
                 }
             }
