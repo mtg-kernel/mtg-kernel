@@ -12374,7 +12374,11 @@ fn activation_total_mana_cost_with_x(
     let _ = x_value;
     // Waterbend taps pay part of that total; the rest is this ability's mana.
     #[cfg(feature = "eternal-fixtures")]
-    let total = crate::waterbend_v1::taps_paid(state, source, components, total);
+    let total = if waterbend.is_some() {
+        crate::waterbend_v1::taps_paid(components, total)
+    } else {
+        total
+    };
     Some(crate::standard_cards_v1::spend_as_any_color(
         state, player, source, total,
     ))
@@ -31306,7 +31310,11 @@ fn execute_resolving_program_in_scope(
             ctx,
             item.is_copy,
         );
-    if crystal_owner.is_none() && !effect::contains_player_choice(program) && !dredge {
+    if crystal_owner.is_none()
+        && !effect::contains_player_choice(program)
+        && !effect::copy_ends_in_discard(item, program)
+        && !dredge
+    {
         if let Some(owner) = native_row {
             if effect::execute_owned_native_row_v1(state, item, ctx, program, owner).is_err() {
                 state.engine.halted =
@@ -64109,8 +64117,8 @@ mod tests {
     }
 
     /// Review round 2, finding 3 and issue #974: waterbend pricing applies to
-    /// each waterbend card's own printed waterbend abilities only, not to any
-    /// granted ability or copied cost slice.
+    /// the actual printed waterbend ability, including via a live Cauldron
+    /// grant. Unrelated granted abilities and copied cost slices are excluded.
     #[cfg(feature = "eternal-fixtures")]
     #[test]
     fn waterbend_pricing_is_keyed_on_printed_abilities_for_all_waterbend_cards() {
