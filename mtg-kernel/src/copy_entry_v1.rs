@@ -5764,7 +5764,19 @@ fn unpublished_entry_return_v1(printing: u16) -> bool {
 /// trigger does nothing otherwise); and its trigger was neither spent nor
 /// kept from resolving there (`unspent_entry_trigger_v1`). Each such
 /// controller is possible, and together they rule out the graveyard's
-/// controller. None when there is none.
+/// controller. None when there is none; otherwise the controllers and
+/// whether the engine's own record binds the return.
+///
+/// That record (`eternal_cube_c5c_v1` `necromancies`, rulings 1406-1415)
+/// comes first where it still exists. Its pair naming that Necromancy
+/// incarnation and `object`'s incarnation from this entry binds the return
+/// to that trigger's controller alone, exact evidence that no weaker reading
+/// of control may widen. While that Necromancy incarnation is on the
+/// battlefield its record never lapses (it goes only with the leave
+/// trigger), so any other record (another card's, another generation's, one
+/// with no card) or none shows that its trigger did not return `object`.
+/// Once it has left, the record can be gone legitimately, and the reading
+/// below stands.
 ///
 /// A possible target of the trigger lost in between (rulings 1383-1393),
 /// or a completed ability counter (rulings 1394-1405), never proves the
@@ -5785,7 +5797,7 @@ fn entry_trigger_return_controllers_v1(
     object: ObjectId,
     entry: usize,
     entered_creature: &dyn Fn() -> bool,
-) -> Option<Vec<PlayerId>> {
+) -> Option<(Vec<PlayerId>, bool)> {
     let history = &state.engine.event_history;
     if !matches!(
         history.get(entry),
@@ -5806,6 +5818,19 @@ fn entry_trigger_return_controllers_v1(
         .rev()
         .find(|&i| history.get(i).is_some_and(is_step_boundary))
         .map_or(0, |boundary| boundary + 1);
+    // The incarnation `object` entered as, and the engine's records of
+    // Necromancy returns, each a pair of exact incarnations.
+    let entrant = match zone_and_zcc_at(state, object, entry) {
+        Some((Zone::Battlefield, entered_as)) => Some(ObjectLinkV4 {
+            object,
+            zone_change_count: entered_as,
+        }),
+        _ => None,
+    };
+    let records = state
+        .eternal_v1
+        .as_ref()
+        .map_or(&[][..], |eternal| eternal.c5c.necromancies.as_slice());
     // Controllers of a trigger that must have made the return, and of one
     // that may have where nothing attributes the return.
     let mut returned = Vec::new();
@@ -5819,9 +5844,7 @@ fn entry_trigger_return_controllers_v1(
                 .ok()
                 .flatten()
         });
-        if !printing.is_some_and(unpublished_entry_return_v1)
-            || returned.contains(&receipt.controller)
-        {
+        if !printing.is_some_and(unpublished_entry_return_v1) {
             continue;
         }
         let Some(entered) = (cast_at + 1..entry).find(|&i| {
@@ -5852,6 +5875,16 @@ fn entry_trigger_return_controllers_v1(
         let Some(unspent) = unspent_entry_trigger_v1(state, entered, object, entry) else {
             continue;
         };
+        let aura = ObjectLinkV4 {
+            object: receipt.spell,
+            zone_change_count: since,
+        };
+        if entrant.is_some_and(|entrant| records.contains(&(aura, Some(entrant)))) {
+            return Some((vec![receipt.controller], true));
+        }
+        if crate::state::battlefield_incarnation_holds(state, aura) {
+            continue;
+        }
         if unspent
             || departed_with_entry_return_v1(
                 state,
@@ -5861,13 +5894,15 @@ fn entry_trigger_return_controllers_v1(
                 receipt.controller,
             )
         {
-            returned.push(receipt.controller);
+            if !returned.contains(&receipt.controller) {
+                returned.push(receipt.controller);
+            }
         } else if !unattributed.contains(&receipt.controller) && entered_creature() {
             unattributed.push(receipt.controller);
         }
     }
     if !returned.is_empty() {
-        return Some(returned);
+        return Some((returned, false));
     }
     let Some(CommittedEvent::ZoneChange {
         controller_before, ..
@@ -5878,7 +5913,7 @@ fn entry_trigger_return_controllers_v1(
     if !unattributed.is_empty() && !unattributed.contains(controller_before) {
         unattributed.push(*controller_before);
     }
-    (!unattributed.is_empty()).then_some(unattributed)
+    (!unattributed.is_empty()).then_some((unattributed, false))
 }
 
 /// Whether the recorded departures right after `object`'s entry row `entry`
@@ -7291,8 +7326,9 @@ fn authenticated_mods_for_link(
                 // completed ability counter leaves the return of an entrant
                 // that entered as a creature unattributed, with it (rulings
                 // 1383-1393 and 1394-1405), or else the
-                // entry kept the controller before it; or, where every
-                // control change is
+                // entry kept the controller before it; or, unless the
+                // engine's own Necromancy record binds the return (rulings
+                // 1406-1415), where every control change is
                 // recorded, its observed control in that interval
                 // (`ControlFactsV1`, the live controller among the
                 // observations); elsewhere the live controller of that same
@@ -7312,24 +7348,30 @@ fn authenticated_mods_for_link(
                                             definition_is_creature_v1(card_def, face)
                                         })
                                 };
-                                entry_trigger_return_controllers_v1(state, land, lf_idx, &creature)
-                                    .map_or(controller_before == producer.controller, |returned| {
-                                        returned.contains(&producer.controller)
-                                    })
-                                    || match recorded_control.as_ref() {
-                                        Some(facts) => zone_and_zcc_at(state, land, lf_idx)
-                                            .is_some_and(|(_, generation)| {
-                                                facts.possible(
-                                                    (land, generation),
-                                                    lf_idx,
-                                                    producer.controller,
-                                                )
-                                            }),
-                                        None => {
-                                            live_entrant_controller_v1(state, land, lf_idx)
-                                                == Some(producer.controller)
+                                match entry_trigger_return_controllers_v1(
+                                    state, land, lf_idx, &creature,
+                                ) {
+                                    Some((bound, true)) => bound.contains(&producer.controller),
+                                    returned => {
+                                        returned.map_or(
+                                            controller_before == producer.controller,
+                                            |(returned, _)| returned.contains(&producer.controller),
+                                        ) || match recorded_control.as_ref() {
+                                            Some(facts) => zone_and_zcc_at(state, land, lf_idx)
+                                                .is_some_and(|(_, generation)| {
+                                                    facts.possible(
+                                                        (land, generation),
+                                                        lf_idx,
+                                                        producer.controller,
+                                                    )
+                                                }),
+                                            None => {
+                                                live_entrant_controller_v1(state, land, lf_idx)
+                                                    == Some(producer.controller)
+                                            }
                                         }
                                     }
+                                }
                             }
                         }
                     };
