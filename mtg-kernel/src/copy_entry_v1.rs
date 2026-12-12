@@ -5601,7 +5601,7 @@ fn reanimate_controller_v1(
             if !returns {
                 return None;
             }
-            spell_resolved_return_v1(state, at, receipt, card, entry, copies)?;
+            spell_resolved_return_v1(state, at, receipt, card, entry, Some(copies))?;
             Some(receipt.controller)
         })
 }
@@ -5648,8 +5648,12 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// so a card of mana value zero leaves no loss to show the resolution. Its
 /// return counts only when its printing is a creature card (Reanimate's
 /// legal target), the caster loses no life between the entry and that move,
-/// and the responses above it have finished by the entry. A positive
-/// mana value requires the identifying loss in that resolution.
+/// and the responses above it have finished by the entry: read here
+/// (`completed_responses_v1`) with `responses`, or, with None, by the
+/// caller's own scan of those rows (`unspent_entry_trigger_v1`, the spell
+/// its top open response, round 15h of PR #1173, rulings 1705-1712), so
+/// nothing reads them twice or recursively. A positive mana value requires
+/// the identifying loss in that resolution and never reads the responses.
 /// A landfall that already made a token while Reanimate waited is a
 /// separate resolution. Reanimate itself never creates tokens, and its
 /// own landfall can resolve only after the spell leaves the stack.
@@ -5659,7 +5663,7 @@ fn spell_resolved_return_v1(
     receipt: &crate::cast_identity_v1::ReceiptV1,
     card: (ObjectId, u32),
     entry: usize,
-    copies: &EntryCopiesV1,
+    responses: Option<&EntryCopiesV1>,
 ) -> Option<()> {
     let history = &state.engine.event_history;
     if zone_and_zcc_at(state, card.0, cast_at) != Some((Zone::Graveyard, card.1))
@@ -5706,6 +5710,9 @@ fn spell_resolved_return_v1(
     {
         return None;
     }
+    let Some(copies) = responses else {
+        return Some(());
+    };
     completed_responses_v1(
         state,
         cast_at + 1,
@@ -7549,16 +7556,28 @@ fn graveyard_spell_response_v1(
 /// published cast at `cast_at` of a printing whose registered route returns
 /// its target from a graveyard under its caster, and
 /// `spell_resolved_return_v1` for that exact incarnation, the spell on the
-/// stack at its cast generation, its caster's one identifying life loss and
-/// its own departure with no other return, cast or resolution between (one
-/// return only). A card of mana value zero leaves no loss, so it shows
-/// nothing here and `completed_responses_v1` is never read.
+/// stack at its cast generation, for a positive mana value its caster's one
+/// identifying life loss, and its own departure with no other return, cast
+/// or resolution between (one return only).
+///
+/// Round 15h of PR #1173 (rulings 1705-1712): a creature card of mana value
+/// zero (Walking Ballista) leaves no loss. Its return is shown by the same
+/// resolution with no life loss of the caster in it
+/// (`spell_resolved_return_v1` with no `responses`). The caller reads this
+/// only for its top open response, its own scan having read every row
+/// above the spell, and the spell must still leave the stack before the
+/// waiting return. So `completed_responses_v1` is never read here. Its
+/// graveyard target writes no `Targeted` row (`engine.rs`
+/// `log_final_targeting_events`), so only the card's unchanged graveyard
+/// incarnation from the cast to the entry is recorded. An unrecorded
+/// ability above the spell returning the card, the spell then leaving the
+/// stack unresolved with its target gone, leaves the same rows; either way
+/// the return lies above the waiting trigger.
 fn targeted_spell_response_v1(
     state: &GameState,
     cast_at: usize,
     card: (ObjectId, u32),
     entry: usize,
-    copies: &EntryCopiesV1,
 ) -> bool {
     let history = &state.engine.event_history;
     let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(cast_at) else {
@@ -7579,10 +7598,7 @@ fn targeted_spell_response_v1(
             targeted: true,
             under_owner: false,
         })
-    ) && physical_printing_v1(state, card.0)
-        .and_then(|printed| CARD_DEFS.get(usize::from(printed)))
-        .is_some_and(|definition| definition.mana_value > 0)
-        && spell_resolved_return_v1(state, cast_at, receipt, card, entry, copies).is_some()
+    ) && spell_resolved_return_v1(state, cast_at, receipt, card, entry, None).is_some()
 }
 
 /// A second Necromancy can resolve above a waiting return. Retain the
@@ -7687,9 +7703,10 @@ fn necromancy_can_explain_v1(
 ///   too is a possible lost target. An intervening Guide can likewise
 ///   explain one creature return from its controller's graveyard.
 ///   So can a second Necromancy or a resolving Shallow Grave or Corpse
-///   Dance, or a resolving targeted return spell of positive mana value
-///   (`targeted_spell_response_v1`, round 14l). In each case the trigger
-///   still needs independent departure evidence.
+///   Dance, or a resolving targeted return spell (`targeted_spell_response_v1`,
+///   round 14l; round 15h, of a card of mana value zero, the responses above
+///   it read by this scan). In each case the trigger still needs independent
+///   departure evidence.
 /// - A spell countering a target triggered ability (`ability_counter_v1`)
 ///   cast after the entry completes when it leaves the stack with no spell
 ///   cast after it still there, its departure and not its printing alone
@@ -7809,7 +7826,7 @@ fn unspent_entry_trigger_v1(
                         take_guide_return_v1(state, &mut guides, card)
                             || open.last().is_some_and(|&(_, cast_at, _)| {
                                 graveyard_spell_response_v1(state, cast_at, *moved, i)
-                                    || targeted_spell_response_v1(state, cast_at, card, i, copies)
+                                    || targeted_spell_response_v1(state, cast_at, card, i)
                             })
                     };
                     if creature_card_v1(state, *moved)
