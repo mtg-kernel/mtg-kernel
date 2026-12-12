@@ -4892,6 +4892,14 @@ fn entry_application_direct_v1(
     {
         return None;
     }
+    // The entry writer installs the prototype marker on this incarnation.
+    // A parked copy retains that evidence while the play query hides it.
+    if !host_still_same
+        && installed_values_since_v1(state, host, at)
+            .is_some_and(|installed| installed.prototyped != values.prototyped)
+    {
+        return None;
+    }
     // While the entry copy is the visible layer of that live incarnation (no
     // temporary or other copy over it), it installed exactly the recorded
     // definition and modifications (ruling of 22:28Z), and the recorded
@@ -4903,6 +4911,8 @@ fn entry_application_direct_v1(
         && !copy_layer_over_v1(state, host.object)
         && state.objects.try_get(host.object).is_some_and(|live| {
             live.card_def != values.card_def
+                || crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, host.object)
+                    != values.prototyped
                 || current_copy_mods(state, host).unwrap_or_default() != values.mods
                 || live.v4.copied_end_step_sacrifices_v1 != values.copied_end_step_sacrifices_v1
                 || live.v4.copied_nightmare_v1 != values.copied_nightmare_v1
