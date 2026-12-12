@@ -14675,6 +14675,10 @@ enum R9lRouteV1 {
     Waiting,
     /// No Animate Dead at all.
     Direct,
+    /// As `Direct`, and with Necromancy's trigger aimed at the Image the
+    /// caster's Tormod's Crypt exiles the caster's own graveyard, an
+    /// unrelated Gurmag Angler in it (rulings 1383-1393).
+    DirectLost,
 }
 
 /// Rulings 1369-1381: an R9L game played by actual actions in `actor`'s
@@ -14685,7 +14689,7 @@ enum R9lRouteV1 {
 /// its only landfall) and the opponent otherwise (after `actor`'s one
 /// Forest landfall paid copy). The Image lies in the other player's
 /// graveyard, its owner's, and in `route`'s Animate Dead games the owner
-/// casts Animate Dead on it.
+/// casts Animate Dead on it; `DirectLost` plays as `Direct`.
 /// - On the actor's turn: the opposing Animate Dead games (the actor
 ///   animates Tar Pit and casts Animate Dead, and the opponent casts
 ///   Necromancy with the trigger waiting) and the returning direct game
@@ -14705,7 +14709,7 @@ fn r9l_game_v1(
     let opponent = actor.opponent();
     let caster = if returning { actor } else { opponent };
     let owner = caster.opponent();
-    let direct = route == R9lRouteV1::Direct;
+    let direct = matches!(route, R9lRouteV1::Direct | R9lRouteV1::DirectLost);
     let actor_turn = returning == direct;
     let mut state = ready_v1(actor);
     let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
@@ -14714,6 +14718,10 @@ fn r9l_game_v1(
     let image = put(&mut state, owner, "Phantasmal Image", Zone::Graveyard);
     let necromancy = put(&mut state, caster, "Necromancy", Zone::Hand);
     let animate = (!direct).then(|| put(&mut state, owner, "Animate Dead", Zone::Hand));
+    let crypt = (route == R9lRouteV1::DirectLost).then(|| {
+        put(&mut state, caster, "Gurmag Angler", Zone::Graveyard);
+        put(&mut state, caster, "Tormod's Crypt", Zone::Battlefield)
+    });
     let settled = continued_v1(&state, |state| {
         let waiting = |state: &GameState, source: ObjectId| {
             state.stack.iter().any(|item| {
@@ -14827,6 +14835,9 @@ fn r9l_game_v1(
                 state.objects.get(image).zone
             ));
         }
+        if let Some(crypt) = crypt {
+            activate_v1(state, crypt, 0, &[Target::Player(caster)]);
+        }
         if route == R9lRouteV1::Countered {
             let Some(trigger) = state
                 .stack
@@ -14889,7 +14900,10 @@ fn r9l_game_v1(
 ///   Countered: Stifle's one cast by the owner after Necromancy's entry,
 ///   Counterspell's by the caster after it, Stifle's move from the stack to
 ///   the graveyard while Counterspell is still there, then Counterspell's,
-///   both before the Image's entry. No other cast and no copy-producer
+///   both before the Image's entry. `DirectLost`: the caster's Gurmag
+///   Angler's one move, from the caster's graveyard to exile, between
+///   Necromancy's entry and the Image's, and the Image unmoved in the
+///   owner's graveyard over that time. No other cast and no copy-producer
 ///   publication from the trigger's publication (in the direct games,
 ///   Necromancy's entry) to the Image's entry.
 /// - The actual control, read apart from the owner: the Image's first move
@@ -14910,7 +14924,7 @@ fn r9l_facts_v1(
     let opponent = actor.opponent();
     let caster = if returning { actor } else { opponent };
     let owner = caster.opponent();
-    let direct = route == R9lRouteV1::Direct;
+    let direct = matches!(route, R9lRouteV1::Direct | R9lRouteV1::DirectLost);
     let history = &game.engine.event_history;
     let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
     let casts_of = |printing: u16| -> Vec<(usize, crate::cast_identity_v1::ReceiptV1)> {
@@ -15080,6 +15094,42 @@ fn r9l_facts_v1(
             "Stifle cast at {stifle_at} by {owner:?}, Counterspell cast at {counter_at} by \
              {caster:?}; Stifle off the stack at {stifle_left} while Counterspell was there, \
              Counterspell at {counter_left}"
+        )
+    } else if route == R9lRouteV1::DirectLost {
+        let exiles: Vec<(usize, ObjectId)> = (0..history.len())
+            .filter_map(|at| match history.get(at) {
+                Some(CommittedEvent::ZoneChange {
+                    object,
+                    from: Zone::Graveyard,
+                    to: Zone::Exile,
+                    ..
+                }) if game.objects.get(*object).card_def == card("Gurmag Angler") => {
+                    Some((at, *object))
+                }
+                _ => None,
+            })
+            .collect();
+        let &[(exiled, angler)] = exiles.as_slice() else {
+            return Err(format!("the Angler's exiles {exiles:?}"));
+        };
+        let angler_moves = r9e_moves_v1(game, angler, 0..history.len());
+        let image_between = r9e_moves_v1(game, image, necromancy_entry..entry);
+        if game.objects.get(angler).owner != caster
+            || angler_moves != [exiled]
+            || exiled <= necromancy_entry
+            || exiled >= entry
+            || !image_between.is_empty()
+        {
+            return Err(format!(
+                "the Angler of {:?} exiled at {exiled}, its moves {angler_moves:?}; the Image's \
+                 moves {image_between:?} between Necromancy's entry at {necromancy_entry} and \
+                 its own at {entry}",
+                game.objects.get(angler).owner
+            ));
+        }
+        format!(
+            "the Angler of {caster:?} exiled from its graveyard at {exiled}, its only move; the \
+             Image unmoved from Necromancy's entry to its own"
         )
     } else {
         "no answer".to_string()
@@ -15357,5 +15407,45 @@ fn flat_v9_round9l_eternal_direct_opposing_actors_image() {
         R9lRouteV1::Direct,
         "direct opposing, the actor's image",
         "the opponent's Necromancy returned the actor's Image, the actor's next turn",
+    );
+}
+
+/// Rulings 1383-1393, the direct returning game with an unrelated loss: the
+/// actor animates Tar Pit and casts Necromancy, aims its trigger at the
+/// opponent's Image, and exiles its own graveyard, a Gurmag Angler in it,
+/// with Tormod's Crypt. Necromancy returns the Image as the actor's land,
+/// its only landfall, which pays for the copy of the Elves
+/// (`r9l_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9m_eternal_direct_lost_returning_opponents_image() {
+    r9l_verdicts_v1(
+        true,
+        R9lRouteV1::DirectLost,
+        "direct lost returning, the opponent's image",
+        "the actor's Tormod's Crypt exiled its own Angler and the actor's Necromancy returned the \
+         opponent's Image as the actor's land, the actor's next turn",
+    );
+}
+
+/// Rulings 1383-1393, the inverse: after the actor's one Forest landfall
+/// paid copy, the opponent casts Necromancy on its turn, the actor animates
+/// Tar Pit in response, the opponent aims the trigger at the actor's Image
+/// and exiles its own graveyard, a Gurmag Angler in it, with Tormod's Crypt.
+/// Necromancy returns the actor's Image under the opponent
+/// (`r9l_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9m_eternal_direct_lost_opposing_actors_image() {
+    r9l_verdicts_v1(
+        false,
+        R9lRouteV1::DirectLost,
+        "direct lost opposing, the actor's image",
+        "the opponent's Tormod's Crypt exiled its own Angler and the opponent's Necromancy \
+         returned the actor's Image, the actor's next turn",
     );
 }
