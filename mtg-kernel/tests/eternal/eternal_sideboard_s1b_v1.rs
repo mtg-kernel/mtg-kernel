@@ -4144,6 +4144,8 @@ mod anonymous_metamorph {
     fn physical_anonymous_copies_die_in_owner_chosen_order_and_count_for_descend() {
         let (mut state, metamorph, image, _) = physical_anonymous_copies();
         state.engine.runtime_rules = engine::RuntimeRulesV1::OWNER_ORDERED_GRAVEYARD_V1;
+        assert!(state.players[0].graveyard.is_empty());
+        assert!(!state.descended_v1.is_some_and(|d| d.players[P0.index()]));
         let pyroclasm = put(&mut state, P0, "Pyroclasm", Zone::Hand);
         pool(&mut state, P0, &[ManaColor::R], 1);
         cast(&mut state, pyroclasm, &[]);
@@ -4154,27 +4156,34 @@ mod anonymous_metamorph {
         } if legal_targets.len() == 2
             && legal_targets.contains(&Target::Object(metamorph))
             && legal_targets.contains(&Target::Object(image))));
-        assert!(!state.descended_v1.is_some_and(|d| d.players[P0.index()]));
+        // The owner orders actual arrivals. Both deaths and descend are
+        // already visible at this checkpoint, before the order is chosen.
+        assert_eq!(zone(&state, metamorph), Zone::Graveyard);
+        assert_eq!(zone(&state, image), Zone::Graveyard);
+        let arrived = state.descended_v1.expect("permanent cards arrived");
+        assert_eq!(arrived.turn.active_player, P0);
+        assert_eq!(arrived.turn.turn, state.turn);
+        assert!(arrived.players[P0.index()]);
         let mut restored = roundtrip_snapshot(&state);
         assert_eq!(next(&mut restored), order);
-        for branch in [&mut state, &mut restored] {
-            // Put Image below Metamorph, reversing their battlefield order.
-            act(branch, Action::ChooseEffectTarget(Target::Object(image)));
-            settled(branch);
-            assert_eq!(branch.players[0].graveyard, [pyroclasm, image, metamorph]);
-            for (card, name) in [
-                (image, "Phantasmal Image"),
-                (metamorph, "Phyrexian Metamorph"),
-            ] {
-                assert_eq!(zone(branch, card), Zone::Graveyard);
-                assert_eq!(branch.objects.get(card).card_def, id(name));
+        for [first, second] in [[image, metamorph], [metamorph, image]] {
+            let mut live = state.clone();
+            let mut loaded = restored.clone();
+            for branch in [&mut live, &mut loaded] {
+                act(branch, Action::ChooseEffectTarget(Target::Object(first)));
+                settled(branch);
+                assert_eq!(branch.players[0].graveyard, [pyroclasm, first, second]);
+                for (card, name) in [
+                    (image, "Phantasmal Image"),
+                    (metamorph, "Phyrexian Metamorph"),
+                ] {
+                    assert_eq!(zone(branch, card), Zone::Graveyard);
+                    assert_eq!(branch.objects.get(card).card_def, id(name));
+                }
+                assert_eq!(branch.descended_v1, Some(arrived));
             }
-            let descended = branch.descended_v1.expect("permanent cards died");
-            assert_eq!(descended.turn.active_player, P0);
-            assert_eq!(descended.turn.turn, branch.turn);
-            assert!(descended.players[P0.index()]);
+            assert_eq!(live.state_hash(), loaded.state_hash());
         }
-        assert_eq!(state.state_hash(), restored.state_hash());
     }
 
     #[test]
