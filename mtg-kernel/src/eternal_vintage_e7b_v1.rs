@@ -1425,7 +1425,7 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
                 );
             }
         }
-        E7bOpV1::ConsultationV1 { named } => consultation(state, ctx.controller, *named),
+        E7bOpV1::ConsultationV1 { named } => consultation(state, ctx.controller, *named)?,
         E7bOpV1::ExileTargetSpellsV1 => {
             for index in 0..ctx.targets.len() {
                 let Some(spell) = bound_target_in(ctx, state, index, Zone::Stack) else {
@@ -1455,7 +1455,7 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
             let Some(card) = graveyard_ability_source(ctx, state) else {
                 return Ok(());
             };
-            event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+            event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))?;
             if state.objects.get(card).zone == Zone::Exile {
                 crate::effect::execute(&creeping_chill(), ctx, state);
             }
@@ -1488,8 +1488,8 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
             if state.players[ctx.controller.index()].life < 1 {
                 return Ok(());
             }
-            event::propose_and_commit(state, ProposedEvent::life_payment(ctx.controller, 1));
-            event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Hand));
+            event::try_propose_and_commit(state, ProposedEvent::life_payment(ctx.controller, 1))?;
+            event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Hand))?;
         }
         E7bOpV1::AmalgamScheduleV1 => {
             let Some(contract) = ctx.ability_source_contract else {
@@ -1728,9 +1728,9 @@ fn schedule_end_step_return(
 /// reveal cards from the top of your library until you reveal a card with
 /// the chosen name. Put that card into your hand and exile all other cards
 /// revealed this way."
-fn consultation(state: &mut GameState, player: PlayerId, named: u16) {
+fn consultation(state: &mut GameState, player: PlayerId, named: u16) -> ChargeV1 {
     let Some(named_def) = CARD_DEFS.get(usize::from(named)) else {
-        return;
+        return Ok(());
     };
     let top_six = state.players[player.index()]
         .library
@@ -1739,14 +1739,16 @@ fn consultation(state: &mut GameState, player: PlayerId, named: u16) {
         .copied()
         .collect::<Vec<_>>();
     if !top_six.is_empty() {
-        event::propose_and_commit_batch(
+        event::try_propose_and_commit_batch(
             state,
             top_six
                 .into_iter()
                 .map(|card| ProposedEvent::zone_change(card, Zone::Exile))
                 .collect(),
-        );
+        )?;
     }
+    #[cfg(test)]
+    step_bound_v1::late_reads_v1::note_if_crossed(state, "Demonic Consultation library search");
     let library = state.players[player.index()].library.clone();
     let found = library.iter().position(|&card| {
         definition(state, card).is_some_and(|def| def.object_name == named_def.object_name)
@@ -1763,20 +1765,23 @@ fn consultation(state: &mut GameState, player: PlayerId, named: u16) {
         .filter(|&card| Some(card) != found.map(|position| library[position]))
         .collect::<Vec<_>>();
     if let Some(position) = found {
-        event::propose_and_commit(
+        event::try_propose_and_commit(
             state,
             ProposedEvent::zone_change_preserving_known_identity(library[position], Zone::Hand),
-        );
+        )?;
     }
     if !exiled.is_empty() {
-        event::propose_and_commit_batch(
+        #[cfg(test)]
+        step_bound_v1::late_reads_v1::note_if_crossed(state, "Demonic Consultation exile list");
+        event::try_propose_and_commit_batch(
             state,
             exiled
                 .into_iter()
                 .map(|card| ProposedEvent::zone_change(card, Zone::Exile))
                 .collect(),
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Ragavan: a Treasure token, then the top card of the opponent's library
@@ -2400,7 +2405,10 @@ pub(crate) fn finish_selection(
             if !link_live_in(state, binding_link(&card), Zone::Graveyard) {
                 return Ok(false);
             }
-            event::propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Exile));
+            event::try_propose_and_commit(
+                state,
+                ProposedEvent::zone_change(card.object, Zone::Exile),
+            )?;
             if state.objects.get(card.object).zone == Zone::Exile {
                 return_to_battlefield(state, ichorid, false);
             }
