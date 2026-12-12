@@ -2297,6 +2297,130 @@ fn careful_study_miracle_after_declining_dredge_keeps_one_riddler_adjustment() {
     assert_eq!(state.players[0].hand.len(), 1);
 }
 
+fn lutri_faithless_looting_discard(counter_original: bool) {
+    let mut state = plains();
+    let [first, second, third, fourth] = state.players[0].library[..4].try_into().unwrap();
+    let original = put(&mut state, P0, "Faithless Looting", Zone::Hand);
+    let lutri = put(&mut state, P0, "Lutri, the Spellchaser", Zone::Hand);
+    let held = put(&mut state, P0, "Island", Zone::Hand);
+    pool(
+        &mut state,
+        P0,
+        &[ManaColor::R, ManaColor::U, ManaColor::U],
+        1,
+    );
+    let counter = counter_original.then(|| {
+        pool(&mut state, P1, &[ManaColor::U; 2], 0);
+        put(&mut state, P1, "Counterspell", Zone::Hand)
+    });
+
+    cast(&mut state, original, &[]);
+    cast(&mut state, lutri, &[]);
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseTargets { player: P0, legal_targets, .. })
+            if legal_targets == [Target::Object(original)]
+    ));
+    act(&mut state, Action::ChooseTarget(Target::Object(original)));
+    priority(&mut state);
+    let [original_item, copy_item] = state.stack.as_slice() else {
+        panic!("expected Faithless Looting and its copy");
+    };
+    assert_eq!(original_item.source, original);
+    assert!(copy_item.is_copy);
+    let original_item = original_item.clone();
+    let copy_item = copy_item.clone();
+    let copy = copy_item.source;
+    assert_eq!(
+        state.objects.get(copy).spell_copy_origin.unwrap().parent,
+        original
+    );
+
+    if let Some(counter) = counter {
+        act(&mut state, Action::Pass);
+        cast(&mut state, counter, &[Target::Object(original)]);
+    }
+    let offer = Decision::Discard {
+        player: P0,
+        count: 2,
+        choices: vec![held, first, second],
+    };
+    assert_eq!(settle(&mut state), Some(offer.clone()));
+    assert_eq!(state.stack.last(), Some(&copy_item));
+    assert_eq!(state.players[0].draws_this_turn, 2);
+    let ceased = |state: &GameState| {
+        state
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| {
+                matches!(event, event::CommittedEvent::SpellCopyCeasedV1 { copy: source, .. }
+                if *source == copy)
+            })
+            .count()
+    };
+    assert_eq!(ceased(&state), 0);
+
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    assert_eq!(next(&mut restored), offer);
+    for branch in [&mut state, &mut restored] {
+        engine::step(branch, Action::Discard(vec![held, second])).unwrap();
+        priority(branch);
+        assert!(branch.engine.pending_discard.is_none());
+        assert_eq!(ceased(branch), 1);
+        assert!(branch.engine.event_history.iter().any(|event| matches!(
+            event,
+            event::CommittedEvent::SpellCopyCeasedV1 { copy: source, stack_item_id }
+                if *source == copy && *stack_item_id == copy_item.v4.stack_item_id
+        )));
+        assert!(!branch.exile.contains(&copy));
+        assert_eq!(branch.players[0].hand, [first]);
+        assert_eq!(branch.players[0].draws_this_turn, 2);
+        if counter_original {
+            assert!(branch.stack.is_empty());
+            assert_eq!(branch.players[0].graveyard, [original, held, second]);
+        } else {
+            assert_eq!(
+                branch.stack.as_slice(),
+                std::slice::from_ref(&original_item)
+            );
+            assert_eq!(branch.players[0].graveyard, [held, second]);
+            assert_eq!(
+                settle(branch),
+                Some(Decision::Discard {
+                    player: P0,
+                    count: 2,
+                    choices: vec![first, third, fourth],
+                })
+            );
+            engine::step(branch, Action::Discard(vec![first, third])).unwrap();
+            settled(branch);
+            assert_eq!(ceased(branch), 1);
+            assert_eq!(branch.players[0].hand, [fourth]);
+            assert_eq!(branch.players[0].draws_this_turn, 4);
+            assert_eq!(
+                branch.players[0].graveyard,
+                [held, second, first, third, original]
+            );
+        }
+    }
+    assert_eq!(
+        serde_json::to_value(&restored).unwrap(),
+        serde_json::to_value(&state).unwrap()
+    );
+}
+
+#[test]
+fn lutri_copied_faithless_looting_resumes_discard_before_original() {
+    lutri_faithless_looting_discard(false);
+}
+
+#[test]
+fn lutri_copied_faithless_looting_resumes_discard_after_original_is_countered() {
+    lutri_faithless_looting_discard(true);
+}
+
 #[test]
 fn lutri_copied_occult_epiphany_pauses_for_miracle_and_retains_x() {
     let mut state = game(&[
