@@ -7620,21 +7620,16 @@ fn authenticated_mods_for_link(
         // observed on it, when empty or supported by a possible Esika's
         // Chariot or Ocelot Pride source, refused otherwise (rulings
         // 905-933). Modifications it inherited beyond that grant stand
-        // only with a supporting Three Steps Ahead copy and the same grant
-        // (`inherited_token_mods_v1`, round 10d of PR #1173).
+        // only with a supporting Three Steps Ahead copy and the same grant,
+        // and only as every later copy taken from it recorded them
+        // (`receipt_free_token_mods_v1`, rounds 10d and 10h of PR #1173).
         #[cfg(feature = "popular-202612-fixtures")]
         {
             let grant = match fractured_identity_grant_v1(state, link, before, depth) {
                 Some(evidenced) => evidenced?,
                 None => copied_token_grant_v1(state, link, before, depth)?,
             };
-            let mut mods = C8bCopyModsV1::default();
-            grant.apply(&mut mods);
-            return match inherited_token_mods_v1(state, link, before, depth) {
-                Ok(None) => Some(mods),
-                Ok(Some(inherited)) => (inherited.creature_grant_v1 == grant).then_some(inherited),
-                Err(()) => None,
-            };
+            return receipt_free_token_mods_v1(state, link, before, grant, depth);
         }
         #[cfg(not(feature = "popular-202612-fixtures"))]
         return Some(C8bCopyModsV1::default());
@@ -7692,38 +7687,112 @@ fn authenticated_mods_for_link(
     Some(C8bCopyModsV1::default())
 }
 
-/// The copiable modifications observed on the receipt-free token `token`,
-/// created at `created` with `definition` (round 10d of PR #1173, finding 4
-/// of the review at dfb33c30d), observed as `observed_token_grant_v1`
-/// observes its grant: while that incarnation is on the battlefield with no
-/// copy layer over it, its own installed modifications (none while face
-/// down); otherwise the values that later copies taken from it with its
-/// definition record unchanged: a Phyrexian Metamorph copy naming it as
-/// copied, and a token receipt naming it as donor whose producer is not
-/// Vaultborn Tyrant (which adds the Artifact type). One taken while a
-/// Saheeli, Sublime Artificer application covered the token that turn (the
-/// latest on it, no upkeep since) records that application's values and is
-/// passed over, and an application failing its direct checks
-/// (`saheeli_application_direct_v1`) is a contradiction. Entry applications
-/// and Saheeli applications taking it as donor or model add their own
-/// modifications and observe nothing here. `Ok(None)` when nothing observes
-/// it, `Err(())` when observations disagree.
+/// What a later copy taken from a receipt-free token records of its
+/// copiable modifications (round 10h of PR #1173, rulings 1445-1454): the
+/// projection of them that the receiver preserves, as that receiver's own
+/// check reads them.
 #[cfg(feature = "popular-202612-fixtures")]
-fn observed_token_mods_v1(
+enum TokenModsSeenV1 {
+    /// Exactly these: the token's own installed modifications while that
+    /// incarnation is on the battlefield with no copy layer over it, a
+    /// Phyrexian Metamorph copy, or a token receipt other than Vaultborn
+    /// Tyrant's.
+    Exact(C8bCopyModsV1),
+    /// These with the Artifact type added: Vaultborn Tyrant's token receipt,
+    /// or a Saheeli, Sublime Artificer application taking the token as its
+    /// model (`validate_saheeli_provenance`).
+    WithArtifact(C8bCopyModsV1),
+    /// These with the Illusion subtype and the sacrifice added: a
+    /// Phantasmal Image's entry application.
+    Image(C8bCopyModsV1),
+    /// These with a creature copy rule's grant applied, which replaces the
+    /// donor's grant: a Mockingbird's entry application.
+    Granted(CreatureGrantV1, C8bCopyModsV1),
+    /// Only whether the Artifact type was added: an Absorbing Man copy
+    /// (`validate_absorbing_provenance`).
+    Artifact(bool),
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+impl TokenModsSeenV1 {
+    /// Whether a token with the modifications `mods` gives what this
+    /// receiver recorded. Never the reverse: a receiver's own additions are
+    /// not undone.
+    fn admits(&self, mods: &C8bCopyModsV1) -> bool {
+        match self {
+            Self::Exact(seen) => mods == seen,
+            Self::WithArtifact(seen) => {
+                let mut projected = mods.clone();
+                projected.added_artifact = true;
+                projected == *seen
+            }
+            Self::Image(seen) => {
+                let mut projected = mods.clone();
+                projected.merge_subtypes(&[Subtype::Illusion]);
+                projected.illusion_sacrifice = true;
+                projected == *seen
+            }
+            Self::Granted(grant, seen) => {
+                let mut projected = mods.clone();
+                grant.apply(&mut projected);
+                projected == *seen
+            }
+            Self::Artifact(added) => mods.added_artifact == *added,
+        }
+    }
+}
+
+/// The creation of the token `token` before `before`: its position,
+/// definition and controller.
+#[cfg(feature = "popular-202612-fixtures")]
+fn token_creation_v1(
+    state: &GameState,
+    token: ObjectId,
+    before: usize,
+) -> Option<(usize, u16, PlayerId)> {
+    let history = &state.engine.event_history;
+    (0..before.min(history.len())).find_map(|at| match history.get(at) {
+        Some(event::CommittedEvent::CreateToken {
+            object,
+            token_def,
+            controller,
+            ..
+        }) if *object == token => Some((at, *token_def, *controller)),
+        _ => None,
+    })
+}
+
+/// The receivers of the receipt-free token `token`, created at `created`
+/// with `definition` (rounds 10d and 10h of PR #1173): while that
+/// incarnation is on the battlefield with no copy layer over it and face
+/// up, its own installed modifications; and each later copy taken from it
+/// with its definition, by what that copy preserves (`TokenModsSeenV1`): a
+/// Phyrexian Metamorph copy naming it as copied, a token receipt naming it
+/// as donor, a Saheeli, Sublime Artificer application naming it as model,
+/// an entry application naming it as donor, by its kind
+/// (`entry_application_direct_v1`; Superior Spider-Man copies a graveyard
+/// card and preserves nothing of it), and an Absorbing Man copy naming it
+/// as donor. One taken while a Saheeli application covered the token that
+/// turn (the latest on it, no upkeep since) records that application's
+/// values and is passed over. `Err(())` when such an application fails its
+/// direct checks (`saheeli_application_direct_v1`) or an entry application
+/// fails its own.
+#[cfg(feature = "popular-202612-fixtures")]
+fn token_mods_seen_v1(
     state: &GameState,
     token: ObjectLinkV4,
     created: usize,
     definition: u16,
-) -> Result<Option<C8bCopyModsV1>, ()> {
+) -> Result<Vec<TokenModsSeenV1>, ()> {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let mut seen = Vec::new();
     if state.objects.try_get(token.object).is_some_and(|live| {
-        live.zone == Zone::Battlefield && live.zone_change_count == token.zone_change_count
+        live.zone == Zone::Battlefield
+            && live.zone_change_count == token.zone_change_count
+            && live.v4.face_down_v1.is_none()
     }) && !copy_layer_over_v1(state, token.object)
     {
-        if state.objects.get(token.object).v4.face_down_v1.is_some() {
-            return Ok(None);
-        }
-        return Ok(Some(
+        seen.push(TokenModsSeenV1::Exact(
             crate::eternal_cube_c8b_v1::active_copy_mods(state, token.object).unwrap_or_default(),
         ));
     }
@@ -7764,9 +7833,6 @@ fn observed_token_mods_v1(
         Ok(false)
     };
     let vaultborn = card_id_by_name(crate::eternal_cube_c8b_v1::VAULTBORN_TYRANT);
-    let preserved =
-        |values: &CopiableValuesV1| (values.card_def == definition).then(|| values.mods.clone());
-    let mut own: Option<C8bCopyModsV1> = None;
     for (at, event) in history
         .of_kinds_v2(&[
             EventKindV1::CopyEntryProvenanceV1,
@@ -7774,14 +7840,54 @@ fn observed_token_mods_v1(
         ])
         .filter(|(at, _)| *at > created)
     {
-        let observed = match event {
+        let receiver = match event {
             event::CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
                 ProvenanceV1::TokenCopyCreated {
                     donor,
                     producer,
                     values,
                     ..
-                } if *donor == token && Some(producer.card_def) != vaultborn => preserved(values),
+                } if *donor == token && values.card_def == definition => {
+                    Some(if Some(producer.card_def) == vaultborn {
+                        TokenModsSeenV1::WithArtifact(values.mods.clone())
+                    } else {
+                        TokenModsSeenV1::Exact(values.mods.clone())
+                    })
+                }
+                ProvenanceV1::SaheeliApplied { model, values, .. }
+                    if *model == token && values.card_def == definition =>
+                {
+                    Some(TokenModsSeenV1::WithArtifact(values.mods.clone()))
+                }
+                // Its kind is read only for one not taken under a Saheeli
+                // application.
+                ProvenanceV1::EntryCopyApplied {
+                    host,
+                    donor,
+                    values,
+                } if *donor == token && values.card_def == definition => {
+                    if !covered_at(at)? {
+                        match entry_application_direct_v1(state, at, *host, *donor, values)
+                            .ok_or(())?
+                        {
+                            EntryCopyKindV1::Creature(rule) => seen
+                                .push(TokenModsSeenV1::Granted(rule.grant(), values.mods.clone())),
+                            EntryCopyKindV1::PhantasmalImage => {
+                                seen.push(TokenModsSeenV1::Image(values.mods.clone()))
+                            }
+                            EntryCopyKindV1::SuperiorSpiderMan => {}
+                        }
+                    }
+                    continue;
+                }
+                ProvenanceV1::AbsorbingCopyApplied {
+                    donor,
+                    card_def,
+                    added_artifact,
+                    ..
+                } if *donor == token && *card_def == definition => {
+                    Some(TokenModsSeenV1::Artifact(*added_artifact))
+                }
                 _ => None,
             },
             event::CommittedEvent::MeddlingMageEntryV1 { journal } => match journal.as_ref() {
@@ -7790,111 +7896,180 @@ fn observed_token_mods_v1(
                         && copy.copied.zone_change_count == token.zone_change_count =>
                 {
                     match copy.values.as_ref() {
-                        Some(values) => preserved(values),
-                        None => (copy.copied.card_def == definition).then(C8bCopyModsV1::default),
+                        Some(values) => (values.card_def == definition)
+                            .then(|| TokenModsSeenV1::Exact(values.mods.clone())),
+                        None => (copy.copied.card_def == definition)
+                            .then(|| TokenModsSeenV1::Exact(C8bCopyModsV1::default())),
                     }
                 }
                 _ => None,
             },
             _ => None,
         };
-        let Some(observed) = observed else {
+        let Some(receiver) = receiver else {
             continue;
         };
         if covered_at(at)? {
             continue;
         }
-        match &own {
-            None => own = Some(observed),
-            Some(first) if *first != observed => return Err(()),
-            Some(_) => {}
-        }
+        seen.push(receiver);
     }
-    Ok(own)
+    Ok(seen)
 }
 
-/// The copiable modifications the receipt-free token `link` inherited
-/// beyond a creature grant, as of `before` (round 10d of PR #1173, finding
-/// 4 of the review at dfb33c30d). Of the receipt-free writers only Three
-/// Steps Ahead's copy mode copies its target's complete values
-/// (`popular_w06_v1::copy_target`, through
+/// The creation of `source` when, read at `at`, it is a plain receipt-free
+/// token as `grant_ancestry_v1` reads one (round 10h of PR #1173): a
+/// token's first incarnation created before `at`, with no receipt, no
+/// Fractured Identity creation and no copy application on it before `at`.
+#[cfg(feature = "popular-202612-fixtures")]
+fn plain_receipt_free_v1(
+    state: &GameState,
+    source: ObjectLinkV4,
+    at: usize,
+    depth: u8,
+) -> Option<(usize, u16, PlayerId)> {
+    if source.zone_change_count != 0 {
+        return None;
+    }
+    let creation = token_creation_v1(state, source.object, at)?;
+    (state
+        .objects
+        .try_get(source.object)
+        .is_some_and(|live| live.v4.is_token)
+        && token_copy_receipt_of_v1(state, source.object, at) == Some(None)
+        && fractured_identity_grant_v1(state, source, at, depth).is_none()
+        && !copy_applied_before_v1(state, source, at))
+    .then_some(creation)
+}
+
+/// The modifications that a Three Steps Ahead copy can have given the
+/// receipt-free creation `creation` (its position, definition and
+/// controller) by independent earlier evidence (round 10h of PR #1173,
+/// rulings 1445-1454). Each Three Steps Ahead cast (its publication's
+/// checked printing) that a recorded opportunity can have made into that
+/// creation, with its definition and for its controller
+/// (`receipt_free_copy_opportunities_v1`, `receipt_free_copy_definition_v1`),
+/// copied its exact final target's complete values just before the
+/// creation. A target that is a plain receipt-free token there
+/// (`plain_receipt_free_v1`) had the values of its own creation, which the
+/// search reads in turn, observed or not; any other target gives its
+/// modifications authenticated there (`authenticated_mods_for_link`, within
+/// its own depth bound). With `wanted`, only targets whose receivers all
+/// admit it (`token_mods_seen_v1`) are read through, and only `wanted` is
+/// returned, once found; else every value found, once. As in
+/// `grant_ancestry_v1` the search is a worklist with a visited set: each
+/// target was on the battlefield strictly before the creation copied from
+/// it, so positions strictly decrease along every path, each token is read
+/// once, and no authentication depth is spent per receipt-free generation.
+#[cfg(feature = "popular-202612-fixtures")]
+fn three_steps_origins_v1(
+    state: &GameState,
+    creation: (usize, u16, PlayerId),
+    wanted: Option<&C8bCopyModsV1>,
+    depth: u8,
+) -> Vec<C8bCopyModsV1> {
+    let mut found: Vec<C8bCopyModsV1> = Vec::new();
+    let Some(three_steps) = card_id_by_name("Three Steps Ahead") else {
+        return found;
+    };
+    let history = &state.engine.event_history;
+    let mut visited = std::collections::BTreeSet::new();
+    let mut pending = vec![creation];
+    while let Some((created, definition, controller)) = pending.pop() {
+        let targets: Vec<ObjectLinkV4> =
+            receipt_free_copy_opportunities_v1(state, created + 1, controller)
+                .iter()
+                .filter(|opportunity| {
+                    let three_steps_cast = matches!(
+                        history.get(opportunity.opens),
+                        Some(event::CommittedEvent::PublishedCastIdentityV1 { receipt })
+                            if receipt.stack_item_id == opportunity.identity
+                                && state.objects.try_get(receipt.spell).and_then(|spell| {
+                                    crate::cast_identity_v1::checked_printing(
+                                        state,
+                                        opportunity.opens,
+                                        receipt,
+                                        spell.owner,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                }) == Some(three_steps)
+                    );
+                    three_steps_cast
+                        && receipt_free_copy_definition_v1(state, opportunity, created, controller)
+                            == Some(definition)
+                })
+                .map(|opportunity| opportunity.target)
+                .collect();
+        for target in targets {
+            if let Some(origin) = plain_receipt_free_v1(state, target, created, depth) {
+                if !visited.insert(target.object) {
+                    continue;
+                }
+                let admitted = wanted.is_none_or(|wanted| {
+                    token_mods_seen_v1(state, target, origin.0, origin.1)
+                        .is_ok_and(|seen| seen.iter().all(|receiver| receiver.admits(wanted)))
+                });
+                if admitted {
+                    pending.push(origin);
+                }
+                continue;
+            }
+            let Some(mods) = authenticated_mods_for_link(state, target, created, depth + 1) else {
+                continue;
+            };
+            if wanted.is_none_or(|wanted| *wanted == mods) && !found.contains(&mods) {
+                found.push(mods);
+                if wanted.is_some() {
+                    return found;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The copiable modifications of the receipt-free token `link` as of
+/// `before`, whose creature grant is `grant` (rounds 10d and 10h of PR
+/// #1173: finding 4 of the review at dfb33c30d, rulings 1437-1454). Of the
+/// receipt-free writers only Three Steps Ahead's copy mode copies its
+/// target's complete values (`popular_w06_v1::copy_target`, through
 /// `eternal_cube_c8b_v1::create_token_copy` with no receipt). Reflection of
 /// Kiki-Jiki, Blue Sun's Twilight, Esika's Chariot and Ocelot Pride
 /// (`standard_cards_v1::try_create_token_copy`) and Fractured Identity copy
-/// a definition and a creature grant at most. `Ok(None)` when what is
-/// observed on the token (`observed_token_mods_v1`) is no more than a
-/// creature grant and its subtype: the plain default stands. Otherwise the
-/// observation selects and never supports itself. It stands only when a
-/// Three Steps Ahead cast (its publication's checked printing) that a
-/// recorded opportunity can have made into the token's creation, with its
-/// definition and for its controller (`receipt_free_copy_opportunities_v1`,
-/// `receipt_free_copy_definition_v1`), targeted a permanent whose
-/// authenticated modifications just before that creation are exactly the
-/// observed ones (`authenticated_mods_for_link`, one level deeper within its
-/// depth bound; the creation is strictly earlier than `before`, so each step
-/// reads an earlier position). A plain creation, a current value or a later
-/// copy's claim is no support: `Err(())`.
+/// a definition and a creature grant at most. A candidate stands only when
+/// every receiver of the token admits it (`token_mods_seen_v1`): first the
+/// plain default with that grant, which needs no support; else, with that
+/// grant, modifications that a Three Steps Ahead copy can have given its
+/// creation by independent earlier evidence, through receipt-free
+/// intermediates whose own receivers admit them too
+/// (`three_steps_origins_v1`). A receiver's record, a current value or a
+/// later demand alone supports nothing. None when no candidate stands or
+/// the receivers contradict their own checks.
 #[cfg(feature = "popular-202612-fixtures")]
-fn inherited_token_mods_v1(
+fn receipt_free_token_mods_v1(
     state: &GameState,
     link: ObjectLinkV4,
     before: usize,
+    grant: CreatureGrantV1,
     depth: u8,
-) -> Result<Option<C8bCopyModsV1>, ()> {
-    let history = &state.engine.event_history;
-    let Some((created, definition, controller)) =
-        (0..before.min(history.len())).find_map(|at| match history.get(at) {
-            Some(event::CommittedEvent::CreateToken {
-                object,
-                token_def,
-                controller,
-                ..
-            }) if *object == link.object => Some((at, *token_def, *controller)),
-            _ => None,
-        })
-    else {
-        return Ok(None);
+) -> Option<C8bCopyModsV1> {
+    let mut plain = C8bCopyModsV1::default();
+    grant.apply(&mut plain);
+    let Some(creation) = token_creation_v1(state, link.object, before) else {
+        return Some(plain);
     };
-    let Some(observed) = observed_token_mods_v1(state, link, created, definition)? else {
-        return Ok(None);
-    };
-    let mut granted = C8bCopyModsV1::default();
-    observed.creature_grant_v1.apply(&mut granted);
-    if observed == granted {
-        return Ok(None);
+    let seen = token_mods_seen_v1(state, link, creation.0, creation.1).ok()?;
+    if seen.iter().all(|receiver| receiver.admits(&plain)) {
+        return Some(plain);
     }
-    let three_steps = card_id_by_name("Three Steps Ahead").ok_or(())?;
-    let supported = receipt_free_copy_opportunities_v1(state, created + 1, controller)
-        .iter()
-        .filter(|opportunity| {
-            let three_steps_cast = matches!(
-                history.get(opportunity.opens),
-                Some(event::CommittedEvent::PublishedCastIdentityV1 { receipt })
-                    if receipt.stack_item_id == opportunity.identity
-                        && state.objects.try_get(receipt.spell).and_then(|spell| {
-                            crate::cast_identity_v1::checked_printing(
-                                state,
-                                opportunity.opens,
-                                receipt,
-                                spell.owner,
-                            )
-                            .ok()
-                            .flatten()
-                        }) == Some(three_steps)
-            );
-            three_steps_cast
-                && receipt_free_copy_definition_v1(state, opportunity, created, controller)
-                    == Some(definition)
+    three_steps_origins_v1(state, creation, None, depth)
+        .into_iter()
+        .find(|candidate| {
+            candidate.creature_grant_v1 == grant
+                && seen.iter().all(|receiver| receiver.admits(candidate))
+                && !three_steps_origins_v1(state, creation, Some(candidate), depth).is_empty()
         })
-        .any(|opportunity| {
-            authenticated_mods_for_link(state, opportunity.target, created, depth + 1).as_ref()
-                == Some(&observed)
-        });
-    if supported {
-        Ok(Some(observed))
-    } else {
-        Err(())
-    }
 }
 
 /// Checks that `mods` is a combination reachable from registered copy-modifier
