@@ -16653,7 +16653,14 @@ fn cast_target_prefix_is_payable(
     }
     completable_next_targets_for_controller_and_source(spec, targets, controller, source, state)
         .into_iter()
+        // A deeper quote can cross on the preceding sibling.
+        .take_while(|_| !meter.crossed())
         .any(|target| {
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_meter_crossed(
+                meter,
+                "target prefix extension",
+            );
             let mut extended = targets.to_vec();
             extended.push(target);
             cast_target_prefix_is_payable(
@@ -17082,6 +17089,8 @@ fn torch_mode_payable_v1(
         std::slice::from_ref(&cast_method)
     };
     let quote = |quote_state: &GameState, method: CastMethodV4, target: Target| {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_meter_crossed(meter, "Torch target quote");
         spell_costs_v1::selected_spell_quote_with_grant_v1(
             def,
             id,
@@ -17100,10 +17109,20 @@ fn torch_mode_payable_v1(
         )
         .is_some()
     };
-    if first
-        .iter()
-        .any(|&target| methods.iter().any(|&method| quote(state, method, target)))
-    {
+    let payable = |world: &GameState, methods: &[CastMethodV4]| {
+        for &target in &first {
+            for &method in methods {
+                if quote(world, method, target) {
+                    return true;
+                }
+                if meter.crossed() {
+                    return false;
+                }
+            }
+        }
+        false
+    };
+    if payable(state, methods) {
         return true;
     }
     if meter.crossed() {
@@ -17119,9 +17138,7 @@ fn torch_mode_payable_v1(
     }
     let mut projected = state.clone();
     crate::eternal_cards_v1::e3::set_free_quote(&mut projected, Some(id));
-    first
-        .iter()
-        .any(|&target| quote(&projected, CastMethodV4::Normal, target))
+    payable(&projected, &[CastMethodV4::Normal])
 }
 
 /// Returns the supported Omen definition for the current cast pipeline.
