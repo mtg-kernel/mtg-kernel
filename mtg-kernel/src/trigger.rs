@@ -7144,7 +7144,7 @@ pub(crate) fn per_turn_trigger_cap(condition: TriggerCondition) -> Option<u16> {
 /// Rewind this move and all later moves of the same object in the undrained
 /// batch. A flicker changes zones twice before the next trigger collection.
 /// Draws and casts move the physical card without a separate ZoneChange.
-fn generation_before_move(
+pub(crate) fn generation_before_move(
     source: ObjectId,
     live_generation: u32,
     from_move: &[CommittedEvent],

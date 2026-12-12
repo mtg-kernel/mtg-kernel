@@ -1532,6 +1532,103 @@ fn parallax_wave_fades_exiles_and_returns_its_cards() {
 }
 
 #[test]
+fn stolen_parallax_wave_returns_only_its_own_exiles_after_destruction_or_flicker_both_seats() {
+    use mtg_kernel::state::{AbilitySourceContractV4, StackItemKind};
+
+    for owner in [P0, P1] {
+        let thief = owner.opponent();
+        let mut state = islands();
+        state.active_player = owner;
+        state.priority_player = owner;
+        let wave = put(&mut state, owner, "Parallax Wave", Zone::Hand);
+        let commandeer = put(&mut state, thief, "Commandeer", Zone::Hand);
+        let seal = put(&mut state, owner, "Seal of Cleansing", Zone::Battlefield);
+        let elves = put(&mut state, owner, "Llanowar Elves", Zone::Battlefield);
+        let tog = put(&mut state, thief, "Psychatog", Zone::Battlefield);
+        pool(&mut state, owner, &[ManaColor::W; 2], 2);
+        cast(&mut state, wave, &[]);
+        act(&mut state, Action::Pass);
+        pool(&mut state, thief, &[ManaColor::U; 2], 5);
+        cast(&mut state, commandeer, &[Target::Object(wave)]);
+        settled(&mut state);
+        let stolen = AbilitySourceContractV4::capture(&state, wave);
+        assert_eq!(stolen.zone, Zone::Battlefield);
+        assert_eq!(stolen.owner, owner);
+        assert_eq!(stolen.controller, thief);
+
+        act(&mut state, Action::Pass);
+        activate(&mut state, wave, 0, &[Target::Object(elves)]);
+        settled(&mut state);
+        assert_eq!(zone(&state, elves), Zone::Exile);
+
+        for flicker in [false, true] {
+            let mut branch = state.clone();
+            if flicker {
+                // Two moves before collection, with control reverting on reentry.
+                let opalescence = put(&mut branch, owner, "Opalescence", Zone::Hand);
+                pool(&mut branch, owner, &[ManaColor::W; 2], 2);
+                cast(&mut branch, opalescence, &[]);
+                settled(&mut branch);
+                assert!(is_creature(&branch, wave));
+                let blink = put(&mut branch, thief, "Ephemerate", Zone::Hand);
+                pool(&mut branch, thief, &[ManaColor::W], 0);
+                act(&mut branch, Action::Pass);
+                cast(&mut branch, blink, &[]);
+                assert!(
+                    matches!(next(&mut branch), Decision::ChooseTargets { player, .. } if player == thief)
+                );
+                branch = serde_json::from_slice(&serde_json::to_vec(&branch).unwrap()).unwrap();
+                choose_target(&mut branch, Target::Object(wave));
+            } else {
+                activate(&mut branch, seal, 0, &[Target::Object(wave)]);
+            }
+            run_until(
+                &mut branch,
+                |s| {
+                    s.stack.last().is_some_and(|item| {
+                        item.source == wave && item.kind == StackItemKind::TriggeredAbility
+                    })
+                },
+                |_, _| None,
+            );
+            let trigger = branch.stack.last().unwrap();
+            assert_eq!(trigger.controller, thief);
+            assert_eq!(trigger.v4.ability_source_contract, Some(stolen));
+            assert_eq!(branch.objects.get(wave).controller, owner);
+            assert_eq!(zone(&branch, elves), Zone::Exile);
+            let mut restored: GameState =
+                serde_json::from_slice(&serde_json::to_vec(&branch).unwrap()).unwrap();
+            assert_eq!(branch.state_hash(), restored.state_hash());
+            for game in [&mut branch, &mut restored] {
+                if flicker {
+                    assert_eq!(zone(game, wave), Zone::Battlefield);
+                    assert_eq!(
+                        game.objects.get(wave).zone_change_count,
+                        stolen.zone_change_count + 2
+                    );
+                    // The new Wave can exile another creature in response. Its
+                    // link must survive resolution of the old Wave's trigger.
+                    activate(game, wave, 0, &[Target::Object(tog)]);
+                    settled(game);
+                    assert_eq!(zone(game, tog), Zone::Exile);
+                    assert_eq!(zone(game, elves), Zone::Battlefield);
+                    activate(game, seal, 0, &[Target::Object(wave)]);
+                    settled(game);
+                    assert_eq!(zone(game, tog), Zone::Battlefield);
+                    assert_eq!(game.objects.get(tog).controller, thief);
+                } else {
+                    settled(game);
+                }
+                assert!(game.players[owner.index()].graveyard.contains(&wave));
+                assert_eq!(zone(game, elves), Zone::Battlefield);
+                assert_eq!(game.objects.get(elves).controller, owner);
+            }
+            assert_eq!(branch.state_hash(), restored.state_hash());
+        }
+    }
+}
+
+#[test]
 fn parallax_wave_sacrifices_itself_when_it_cannot_fade() {
     let mut state = islands();
     let wave = put(&mut state, P0, "Parallax Wave", Zone::Hand);

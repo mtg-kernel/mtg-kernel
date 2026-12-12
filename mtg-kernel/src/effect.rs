@@ -10625,6 +10625,29 @@ fn validate_answered_choice_guard(
     Ok(())
 }
 
+fn is_eternal_spell_copy(item: &StackItem) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && item.kind == crate::state::StackItemKind::Spell
+        && item.is_copy
+}
+
+/// A physical spell can defer its zone change until the discard is paid.
+/// A copy must instead resume its resolution and cease exactly once.
+pub(crate) fn copy_ends_in_discard(item: &StackItem, program: &EffectOp) -> bool {
+    is_eternal_spell_copy(item)
+        && match program {
+            EffectOp::Sequence(ops) => matches!(ops.last(), Some(EffectOp::DiscardCards { .. })),
+            EffectOp::DiscardCards { .. } => true,
+            _ => false,
+        }
+}
+
+fn terminal_discard_waits(state: &GameState, pending: &EffectContinuation) -> bool {
+    is_eternal_spell_copy(&pending.resolving_item)
+        || (cfg!(feature = "eternal-fixtures")
+            && crate::eternal_vintage_e7b_v1::dredge::deferring_captures(state))
+}
+
 pub(super) fn definition_has_nonterminal_discard(
     state: &GameState,
     pending: &EffectContinuation,
@@ -11733,6 +11756,21 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
             return Err("miracle draw overlaps another active resolution input".into());
         }
         miracle_draw_remainder(state, pending, path, *drawn, *remaining, tail)?;
+        return Ok(());
+    }
+    // A draw can pause for Miracle with a discard still to run. Once the
+    // actual wait has been published, erasing the frame cannot pay it.
+    #[cfg(feature = "eternal-fixtures")]
+    if is_eternal_spell_copy(&pending.resolving_item)
+        && (state.engine.pending_discard.is_some()
+            || copy_has_unpaid_discard(state, pending.resolving_item.v4.stack_item_id))
+    {
+        let discard = state
+            .engine
+            .pending_discard
+            .as_ref()
+            .ok_or("spell copy lost its pending discard")?;
+        validate_resumable_discard_details(state, pending, discard)?;
         return Ok(());
     }
     if definition_has_nonterminal_discard(state, pending) {
@@ -19089,12 +19127,10 @@ fn drive_resumable_in_departure_scope_v1(
                     {
                         continue;
                     }
-                    // A terminal discard waits inside the resolution only
-                    // while a draw's captures are deferred, and only where
-                    // its validator can authenticate it.
+                    // Keep a copy on the stack until its discard is paid.
+                    // Deferred draw captures need the same checkpoint.
                     if !continuation.frames.is_empty()
-                        || (cfg!(feature = "eternal-fixtures")
-                            && crate::eternal_vintage_e7b_v1::dredge::deferring_captures(state)
+                        || (terminal_discard_waits(state, &continuation)
                             && resumable_discard_below(state, &continuation, &leaf, &path)
                                 .is_ok_and(|below| below.is_empty()))
                     {
@@ -19161,9 +19197,36 @@ fn drive_resumable_in_departure_scope_v1(
     )))
 }
 
-/// Authenticate the first supported nonterminal discard shape against its
-/// definition-owned root sequence. Every deferred instruction, the original
-/// hand incarnations and the resolving stack item must still agree.
+#[cfg(feature = "eternal-fixtures")]
+fn copy_has_unpaid_discard(state: &GameState, id: crate::ids::StackItemId) -> bool {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::ResolutionDiscardWaitsV1])
+        .any(|(_, event)| {
+            let event::CommittedEvent::ResolutionDiscardWaitsV1 {
+                stack_item_id,
+                player,
+                hand,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            *stack_item_id == id
+                && hand.len() == state.players[player.index()].hand.len()
+                && hand.iter().all(|link| {
+                    state.objects.try_get(link.object).is_some_and(|card| {
+                        card.zone == Zone::Hand
+                            && card.owner == *player
+                            && card.zone_change_count == link.zone_change_count
+                    })
+                })
+        })
+}
+
+/// Authenticate the discard against its definition-owned root program.
+/// The deferred instructions, original hand and resolving stack item must agree.
 pub(crate) fn validate_resumable_discard(
     state: &GameState,
     discard: &crate::engine::PendingDiscard,
@@ -19212,9 +19275,7 @@ fn validate_resumable_discard_details(
         return Err("resumable discard lost its definition-owned leaf".to_string());
     }
     let expected = resumable_discard_below(state, pending, leaf, path)?;
-    if (expected.is_empty()
-        && !(cfg!(feature = "eternal-fixtures")
-            && crate::eternal_vintage_e7b_v1::dredge::deferring_captures(state)))
+    if (expected.is_empty() && !terminal_discard_waits(state, pending))
         || pending.ctx.resolve_player(*player, state) != discard.player
         || *count != discard.count
         || original_hand.is_empty()
@@ -19254,7 +19315,7 @@ fn validate_resumable_discard_details(
 /// carry this resolution's receipt (`ResolutionDiscardWaitsV1`), committed
 /// when the interpreter reached it: a nested leaf (a chosen option, a
 /// condition's branch, an unpaid payment's branch, a loot's staged discard)
-/// or a `terminal` one, waiting only while a draw's captures are deferred.
+/// or a `terminal` one waiting for a copy or deferred draw captures.
 /// The program's shape does not prove that control reached either. A
 /// printed instruction of a root `Sequence` with more instructions after
 /// it keeps the shape-only rule that builds without Eternal programs share.

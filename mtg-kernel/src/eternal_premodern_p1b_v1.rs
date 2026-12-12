@@ -1768,7 +1768,7 @@ fn note_entries(state: &mut GameState, events: &[CommittedEvent]) {
 
 /// Permanents leaving the battlefield: Parallax Wave's return.
 fn note_departures(state: &mut GameState, events: &[CommittedEvent]) {
-    for event in events {
+    for (index, event) in events.iter().enumerate() {
         let CommittedEvent::ZoneChange {
             object,
             from: Zone::Battlefield,
@@ -1781,14 +1781,32 @@ fn note_departures(state: &mut GameState, events: &[CommittedEvent]) {
         let Some(live) = state.objects.try_get(object) else {
             continue;
         };
-        let departed = ObjectLinkV4 {
-            object,
-            zone_change_count: live.zone_change_count.saturating_sub(1),
-        };
         // "When this enchantment leaves the battlefield, each player returns
         // to the battlefield all cards they own exiled with it."
         if definition_name(state, object) == Some(PARALLAX_WAVE) && live.v4.face_index == 0 {
-            let source = AbilitySourceContractV4::capture(state, object);
+            // Control resets on departure and a flicker can already have
+            // returned the Wave. Bind both the trigger and its exile links
+            // to the battlefield incarnation that actually left.
+            let Some(zone_change_count) = crate::trigger::generation_before_move(
+                object,
+                live.zone_change_count,
+                &events[index..],
+            ) else {
+                continue;
+            };
+            let source = AbilitySourceContractV4 {
+                source: object,
+                card_def: live.card_def,
+                owner: live.owner,
+                controller: controller_before,
+                zone: Zone::Battlefield,
+                zone_change_count,
+                attached_to: None,
+            };
+            let departed = ObjectLinkV4 {
+                object,
+                zone_change_count,
+            };
             queue_trigger(
                 state,
                 source,
