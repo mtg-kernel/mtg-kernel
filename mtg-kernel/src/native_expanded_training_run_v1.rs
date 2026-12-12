@@ -3042,7 +3042,13 @@ fn run_native_expanded_training_observed_v1(
         if take_fail_before_complete_for_test_v1(index) {
             return Err("failpoint: before complete.json".into());
         }
-        let published = publish(&directory, "complete.json", &receipt)?;
+        // With `--pooled-stream-v1`, `complete.json` passes the batch's commit gate (E3 design
+        // v5 §7.3); without it, this is the plain publish.
+        let published =
+            crate::expanded_deck_training_v1::pooled_stream_v1::publish_iteration_complete_v1(
+                index as u64,
+                || publish(&directory, "complete.json", &receipt),
+            )?;
         if let Some(clock) = clock.as_deref_mut() {
             clock.published_v1(index);
         }
@@ -8020,5 +8026,233 @@ mod tests {
         ] {
             assert!(got.iter().any(|reason| reason == want), "{want}: {got:?}");
         }
+    }
+
+    /// Names the candidate run directory of the pooled trainer exit's child process. The run
+    /// configuration is `config.json` beside it, and the journal `candidate.journal` beside it.
+    const POOLED_TRAINER_EXIT_CHILD_ENV_V1: &str = "MTG_KERNEL_POOLED_TRAINER_EXIT_CHILD_V1";
+
+    /// Updates in the window (design v5) plus the successor iteration.
+    const POOLED_TRAINER_EXIT_ITERATIONS_V1: u64 = 17;
+
+    /// The pooled trainer exit's run: `parallel_two_iteration_config_v1`'s ordinary update
+    /// (GAE advantage value, no soft-Q, search or EX1 options) over 17 iterations of two
+    /// episodes each, on two collection and two preparation workers. Each iteration keeps the
+    /// helper's two seats (slot 0 starts as player 0, slot 1 as player 1) with its own seeds.
+    fn pooled_trainer_exit_config_v1(
+        label: &str,
+    ) -> (
+        crate::test_temp_dir_v1::TempTestDir,
+        NativeExpandedTrainingRunV1,
+    ) {
+        let (root, mut config) = parallel_two_iteration_config_v1(label);
+        let template = config.iterations[0].clone();
+        config.iterations = (0..POOLED_TRAINER_EXIT_ITERATIONS_V1)
+            .map(|iteration| {
+                let mut scheduled = template.clone();
+                for (slot, item) in scheduled.episodes.iter_mut().enumerate() {
+                    item.episode.id = format!("{label}-iter-{iteration}-slot-{slot}");
+                    item.episode.seed = 2_026_091_601 + iteration + 1_000 * slot as u64;
+                }
+                scheduled
+            })
+            .collect();
+        (root, config)
+    }
+
+    /// The M1b exit through the trainer (M1b design r13 §6, the §5.2 exit over v5's 16-update
+    /// window, with the successor): a 17-iteration trainer run with the pooled backend and an
+    /// in-process loopback actor at a measured half share, run in a child process
+    /// (`pooled_trainer_exit_child_v1`) because the backend is chosen once per process, meets
+    /// the continuation exit (`compare_stores_v1`) against an uninterrupted in-process run of
+    /// the same configuration at the same logical root. Both stores hold all 16 updates and
+    /// the successor iteration.
+    #[test]
+    fn pooled_trainer_run_meets_the_continuation_exit() {
+        use crate::pooled_store_exactness_v1::{compare_stores_v1, StoreV1};
+        let (root, config) = pooled_trainer_exit_config_v1("pooled-trainer-exit");
+        config.validate_v1().unwrap();
+        let iterations = POOLED_TRAINER_EXIT_ITERATIONS_V1 as usize;
+        assert_eq!(config.iterations.len(), iterations);
+        let logical_root = config.output_directory.clone();
+        fs::write(
+            logical_root.with_file_name("config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        // The reference is in-process: this process never selects the pooled backend.
+        assert!(crate::expanded_deck_training_v1::pooled_stream_v1::configured_v1().is_none());
+        let reference_result = run_native_expanded_training_v1(&config, None).unwrap();
+        assert_eq!(reference_result["complete"], true);
+        assert_eq!(reference_result["completed_iterations"], iterations);
+        let reference = root.join("run-reference");
+        fs::rename(&logical_root, &reference).unwrap();
+        // The candidate runs at the same logical root, in its own process.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "native_expanded_training_run_v1::tests::pooled_trainer_exit_child_v1",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(POOLED_TRAINER_EXIT_CHILD_ENV_V1, &logical_root)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The successor iteration is in both stores, so the exit covers it.
+        let successor = format!("iterations/{:06}/complete.json", iterations - 1);
+        assert!(reference.join(&successor).is_file());
+        assert!(logical_root.join(&successor).is_file());
+        assert!(!logical_root
+            .join(format!("iterations/{iterations:06}"))
+            .exists());
+        let comparison = compare_stores_v1(
+            &StoreV1 {
+                directory: reference.clone(),
+                provenance: None,
+            },
+            &StoreV1 {
+                directory: logical_root.clone(),
+                provenance: None,
+            },
+            &logical_root,
+        )
+        .unwrap();
+        if !comparison.passed() {
+            // Name each differing member of the first update receipt, to place the difference.
+            let members = |root: &Path| -> Value {
+                let path = root.join("iterations/000000/attempt-000000/update/update.json");
+                crate::pooled_store_exactness_v1::deterministic_members_v1(
+                    &serde_json::from_slice(&fs::read(path).unwrap()).unwrap(),
+                )
+            };
+            if let (Value::Object(want), Value::Object(got)) =
+                (members(&reference), members(&logical_root))
+            {
+                for key in want.keys().chain(got.keys()) {
+                    if want.get(key) != got.get(key) {
+                        let show = |value: Option<&Value>| {
+                            let text = value.map(Value::to_string).unwrap_or_default();
+                            text.chars().take(600).collect::<String>()
+                        };
+                        eprintln!(
+                            "update.json member {key}:\n  reference {}\n  candidate {}",
+                            show(want.get(key)),
+                            show(got.get(key))
+                        );
+                    }
+                }
+            }
+        }
+        assert!(comparison.passed(), "{:?}", comparison.differences);
+        assert!(comparison.files_compared > 0 && comparison.pins_resolved > 0);
+    }
+
+    /// The child of `pooled_trainer_run_meets_the_continuation_exit`: selects the pooled
+    /// backend for this process with remote play (one loopback actor of two workers, slot
+    /// affinity giving it exactly the odd slots, local play on), then runs the parent's
+    /// configuration into the candidate directory. Every iteration's `complete.json` passes
+    /// its batch's commit gate, and the journal (outside the run store) shows the actor played
+    /// exactly half of the slots. Skipped unless the parent set its environment variable.
+    #[test]
+    #[ignore = "run by pooled_trainer_run_meets_the_continuation_exit in a child process"]
+    fn pooled_trainer_exit_child_v1() {
+        use crate::expanded_deck_training_v1::pooled_receiver_v1::{
+            ReceiverHooksV1, ReceiverSettingsV1,
+        };
+        use crate::expanded_deck_training_v1::pooled_stream_v1::{
+            configure_for_test_v1, RemotePlayV1,
+        };
+        use crate::expanded_deck_training_v1::pooled_test_support_v1::{
+            loopback_peer_v1, pooled_test_config_v1, test_receiver_with_v1,
+        };
+        let Ok(candidate) = std::env::var(POOLED_TRAINER_EXIT_CHILD_ENV_V1) else {
+            return;
+        };
+        let candidate = PathBuf::from(candidate);
+        let config: NativeExpandedTrainingRunV1 =
+            serde_json::from_slice(&fs::read(candidate.with_file_name("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(config.output_directory, candidate);
+        assert!(!candidate.exists(), "the parent moved its reference away");
+        let journal_directory = candidate.with_file_name("candidate.journal");
+        assert!(!journal_directory.starts_with(&candidate));
+        let (pooled, journal) = pooled_test_config_v1(&journal_directory, "pooled-trainer-exit");
+        // The measured share (M1b design §6): slot affinity gives the actor exactly the odd
+        // slots of every batch and the local workers the even ones.
+        let receiver = test_receiver_with_v1(
+            &pooled,
+            &journal_directory,
+            ReceiverSettingsV1 {
+                version_wait_ms: 10_000,
+                ..ReceiverSettingsV1::default()
+            },
+            ReceiverHooksV1 {
+                slot_affinity: Some((2, 1)),
+                ..ReceiverHooksV1::default()
+            },
+        );
+        let peer = loopback_peer_v1(&receiver, "trainer", 2);
+        let pooled = pooled.with_remote_v1(RemotePlayV1 {
+            receiver,
+            peers: vec![std::sync::Arc::clone(&peer)],
+            local_play: true,
+        });
+        configure_for_test_v1(pooled).unwrap();
+        let result = run_native_expanded_training_v1(&config, None);
+        peer.close_v1(std::time::Duration::from_secs(5));
+        let result = result.unwrap();
+        let iterations = POOLED_TRAINER_EXIT_ITERATIONS_V1 as usize;
+        assert_eq!(result["complete"], true);
+        assert_eq!(result["completed_iterations"], iterations);
+        let records: Vec<Value> = fs::read_to_string(&journal)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // Every batch was opened, sealed and committed by this process's commit gate.
+        for phase in ["batch_open", "batch_sealed", "batch_committed"] {
+            let count = records.iter().filter(|r| r["kind"] == phase).count();
+            assert_eq!(count, iterations, "{phase}");
+        }
+        // One identity per slot of every batch; the actor's are exactly the odd slots.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut remote = 0;
+        for record in records.iter().filter(|r| r["kind"] == "identity") {
+            let batch = record["batch"].as_u64().unwrap();
+            let slot = record["slot"].as_u64().unwrap();
+            assert!(
+                seen.insert((batch, slot)),
+                "batch {batch} slot {slot} committed twice"
+            );
+            let by_actor = record["source"]
+                .as_str()
+                .is_some_and(|source| source.starts_with("Remote"));
+            assert_eq!(
+                by_actor,
+                slot % 2 == 1,
+                "batch {batch} slot {slot}: {record}"
+            );
+            remote += usize::from(by_actor);
+        }
+        let slots: usize = config
+            .iterations
+            .iter()
+            .map(|scheduled| scheduled.episodes.len())
+            .sum();
+        assert_eq!(seen.len(), slots);
+        assert_eq!(
+            remote * 2,
+            slots,
+            "the actor played exactly half of the slots"
+        );
+        eprintln!("pooled trainer exit: {remote} of {slots} slots played by the actor");
     }
 }
