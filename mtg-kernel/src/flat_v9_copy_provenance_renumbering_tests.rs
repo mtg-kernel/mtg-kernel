@@ -7084,3 +7084,1168 @@ fn mockingbird_cat_v1(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
     );
     (state, [ordinary, bird, fractured])
 }
+
+/// Round 9 of PR #1173 (rulings 999-1016, review at ce28b344f): the first
+/// history row at or after `from` whose JSON `test` accepts.
+fn r9_row_v1(state: &GameState, from: usize, test: impl Fn(&serde_json::Value) -> bool) -> usize {
+    (from..state.engine.event_history.len())
+        .find(|&at| {
+            test(&serde_json::to_value(state.engine.event_history.get(at).unwrap()).unwrap())
+        })
+        .expect("the evidence row")
+}
+
+/// The published cast identity of `spell` and the `Targeted` rows under it
+/// (position and target), in history order.
+fn r9_cast_marks_v1(
+    state: &GameState,
+    spell: ObjectId,
+) -> (crate::ids::StackItemId, Vec<(usize, ObjectId)>) {
+    let identity = state
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == spell => {
+                Some(receipt.stack_item_id)
+            }
+            _ => None,
+        })
+        .expect("the cast's published identity");
+    let marks = (0..state.engine.event_history.len())
+        .filter_map(|at| match state.engine.event_history.get(at) {
+            Some(CommittedEvent::Targeted {
+                target,
+                targeting_stack_item,
+                ..
+            }) if *targeting_stack_item == identity => Some((at, *target)),
+            _ => None,
+        })
+        .collect();
+    (identity, marks)
+}
+
+/// `state` with the history row at `at` replaced by an unrelated row.
+fn r9_unrelated_row_v1(state: &GameState, at: usize) -> GameState {
+    with_history_row_v1(state, at, |row| {
+        *row = serde_json::json!({"LifeGain": {"player": 1, "amount": 0}});
+    })
+}
+
+/// The new token copies of `definition` `actor` controls in `after` and not
+/// in `before`: exactly one.
+fn r9_new_copy_v1(
+    before: &[ObjectId],
+    after: &GameState,
+    actor: PlayerId,
+    definition: u16,
+) -> ObjectId {
+    let made: Vec<ObjectId> = token_copies_v1(after, actor, definition)
+        .into_iter()
+        .filter(|token| !before.contains(token))
+        .collect();
+    let [token] = made.as_slice() else {
+        panic!("one new token copy: {made:?}");
+    };
+    *token
+}
+
+/// Reflection of Kiki-Jiki (Fable of the Mirror-Breaker put onto `actor`'s
+/// battlefield and transformed) activates its ability, paying {1}, at
+/// `target`, and the copy is made. Asserts one new receipt-free token copy
+/// and the Reflection's `Tap` row after its `Targeted` row. Returns the
+/// Reflection, the copy and the positions of the target row and the tap.
+fn r9_reflection_copying_v1(
+    state: &mut GameState,
+    actor: PlayerId,
+    target: ObjectId,
+) -> (ObjectId, ObjectId, usize, usize) {
+    let definition = state.objects.get(target).card_def;
+    let before = token_copies_v1(state, actor, definition);
+    let fable = put(
+        state,
+        actor,
+        "Fable of the Mirror-Breaker",
+        Zone::Battlefield,
+    );
+    crate::event::propose_and_commit(
+        state,
+        crate::event::ProposedEvent::transform_in_place(fable, 1),
+    );
+    assert!(
+        engine::object_has_type(state, fable, crate::card_def::CardType::Creature),
+        "Fable of the Mirror-Breaker transformed into Reflection of Kiki-Jiki"
+    );
+    let from = state.engine.event_history.len();
+    add_mana_v1(state, actor, &[(ManaColor::R, 1)]);
+    activate_v1(state, fable, 0, &[Target::Object(target)]);
+    settle_choosing_v1(state, None);
+    let token = r9_new_copy_v1(&before, state, actor, definition);
+    let marker = r9_row_v1(state, from, |row| {
+        row["Targeted"]["target"].as_u64() == Some(u64::from(target.0))
+    });
+    let tap = r9_row_v1(state, from, |row| {
+        row["Tap"]["object"].as_u64() == Some(u64::from(fable.0))
+    });
+    assert!(
+        token_receipts_v1(state)
+            .iter()
+            .all(|&(_, named, _)| named != token),
+        "no receipt names the Reflection's copy"
+    );
+    (fable, token, marker, tap)
+}
+
+/// Round 9, finding 1. Phantasmal Image starts in the opponent's graveyard.
+/// `actor` bestows Springheart Nantuko on Llanowar Elves, animates Creeping
+/// Tar Pit and reanimates the opponent's Image, which enters under `actor`'s
+/// control as a copy of Tar Pit (a land: `actor`'s landfall), and `actor`
+/// pays for the copy of the Elves. The entry row's `controller_before` is
+/// the opponent (its graveyard). Returns the game, the Image, the paid copy
+/// and the opponent's Wasteland.
+fn r9_borrowed_image_v1(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
+    let opponent = actor.opponent();
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let tar_pit = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
+    let wasteland = put(&mut state, opponent, "Wasteland", Zone::Battlefield);
+    let image = put(&mut state, opponent, "Phantasmal Image", Zone::Graveyard);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    let elves_def = state.objects.get(elves).card_def;
+    let tar_pit_def = state.objects.get(tar_pit).card_def;
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(elves));
+    assert_eq!(
+        state
+            .objects
+            .get(nantuko)
+            .v4
+            .attached_to
+            .map(|link| link.object),
+        Some(elves),
+        "Nantuko bestowed on the Elves"
+    );
+    add_mana_v1(
+        &mut state,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 1)],
+    );
+    activate_v1(&mut state, tar_pit, 0, &[]);
+    settle_choosing_v1(&mut state, None);
+    assert!(
+        engine::object_has_type(&state, tar_pit, crate::card_def::CardType::Creature),
+        "Creeping Tar Pit animated"
+    );
+    let reanimate = put(&mut state, actor, "Reanimate", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::B, 1)]);
+    cast_v1(&mut state, reanimate, &[Target::Object(image)]);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    entry_choosing_v1(&mut state, image, tar_pit, |state, decision| {
+        matches!(decision, Decision::CastSpellOrPass { .. })
+            && state.stack.iter().any(|item| item.source == nantuko)
+    });
+    let live = state.objects.get(image);
+    assert!(
+        live.zone == Zone::Battlefield
+            && live.card_def == tar_pit_def
+            && live.controller == actor
+            && live.owner == opponent,
+        "the opponent's Image entered under the actor's control as a copy of Tar Pit"
+    );
+    let entry = *battlefield_entries_v1(&state, image)
+        .last()
+        .expect("the Image's entry");
+    assert!(
+        matches!(
+            state.engine.event_history.get(entry),
+            Some(CommittedEvent::ZoneChange { from: Zone::Graveyard, controller_before, .. })
+                if *controller_before == opponent
+        ),
+        "the entry row's controller_before is the opponent"
+    );
+    settle_choosing_v1(&mut state, None);
+    let receipts = token_receipts_v1(&state);
+    let [(_, paid, create_at)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    assert!(
+        *create_at > entry && state.objects.get(*paid).card_def == elves_def,
+        "the paid copy of the Elves, created after the Image's entry"
+    );
+    (state, [image, *paid, wasteland])
+}
+
+/// Round 9 (rulings 999-1016), finding 1: the borrowed Image's landfall.
+/// - Borrowed 1: while the Image is still a Tar Pit, the Metamorph copying
+///   the paid copy holds.
+/// - Borrowed 2 and 3: on the opponent's next turn it plays a Forest (a
+///   real opposing entry) and its Wasteland makes the Image leave (back to
+///   its owner); on `actor`'s next turn, with no further landfall, the
+///   Metamorph copying the paid copy holds: Reanimate's resolution put the
+///   Image onto the battlefield under `actor`'s control, whatever the
+///   entry's `controller_before` and the departed card's controller now.
+///   An unexplained Green Insect token for `actor` after it is refused: the
+///   opponent's own land entry funds none of `actor`'s outcomes.
+/// - Borrowed 4: the genuine game under B21 holds.
+///
+/// Every check runs and prints its verdict; the test fails at the end on any
+/// wrong one.
+#[test]
+fn flat_v9_round9_eternal_borrowed_image_landfall() {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut wrong = Vec::new();
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let (standing, [image, paid, wasteland]) = r9_borrowed_image_v1(actor);
+    finished_verdicts_v1(
+        &mut wrong,
+        "borrowed 1: the opponent's Image still a Tar Pit under the actor's control",
+        &reanimated_v1(&standing, actor, paid),
+        &[],
+    );
+    let departed = continued_v1(&standing, |game| {
+        let turn = game.turn;
+        run_until_v1(
+            game,
+            |state, decision| {
+                state.active_player == opponent
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        let forest = put(game, opponent, "Forest", Zone::Hand);
+        act_v1(game, Action::PlayLand(forest));
+        activate_v1(game, wasteland, 0, &[Target::Object(image)]);
+        settle_choosing_v1(game, None);
+        let live = game.objects.get(image);
+        if live.zone == Zone::Battlefield || live.controller != opponent {
+            return Err(format!(
+                "setup: the Image did not leave to its owner: {:?}, {:?}",
+                live.zone, live.controller
+            ));
+        }
+        let turn = game.turn;
+        run_until_v1(
+            game,
+            |state, decision| {
+                state.active_player == actor
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        Ok(())
+    });
+    let finished = departed.and_then(|game| reanimated_v1(&game, actor, paid));
+    let unexplained: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let mut altered = game.clone();
+        crate::event::propose_and_commit(
+            &mut altered,
+            crate::event::ProposedEvent::create_token(insect_def, actor),
+        );
+        altered
+    };
+    let label = "borrowed 2: the opponent played a land and its Wasteland made the Image leave";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[(
+            "borrowed 3: an unexplained Green Insect token for the actor after the opponent's \
+             own land entry",
+            unexplained,
+        )],
+    );
+    finished_b21_verdict_v1(&mut wrong, "borrowed 4: under B21", actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 9, finding 2 (Eternal route): Reflection of Kiki-Jiki, a
+/// receipt-free copy writer. The unattached Nantuko's fallback Insect, the
+/// bounce and Bestow onto it (`springheart_on_its_insect_v1`), then a turn
+/// later the second landfall and its paid copy of that Insect. Reflection
+/// of Kiki-Jiki copies the original Insect (a separate creation run), and
+/// the Metamorph copying the paid copy holds: the Reflection's resolution
+/// explains that run (two outcomes for two triggers). With the Reflection's
+/// `Tap` row replaced by an unrelated row (no source), or its target row
+/// naming the Insect's next generation (a wrong target), it is refused.
+#[test]
+fn flat_v9_round9_eternal_reflection_insect() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let (mut state, insects, insect_def) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let paid = *paid;
+    let (_, copy, marker, tap) = r9_reflection_copying_v1(&mut state, actor, insects[0]);
+    assert_eq!(
+        state.objects.get(copy).card_def,
+        insect_def,
+        "the Reflection's copy is a Green Insect token"
+    );
+    let no_source: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| r9_unrelated_row_v1(game, tap);
+    let wrong_target: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, marker, |row| {
+            let generation = row["Targeted"]["target_zone_change_count"]
+                .as_u64()
+                .unwrap();
+            row["Targeted"]["target_zone_change_count"] = (generation + 1).into();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "reflection: Reflection of Kiki-Jiki copied the original Insect after the paid copy",
+        &reanimated_v1(&state, actor, paid),
+        &[
+            (
+                "the Reflection's Tap row replaced by an unrelated row",
+                no_source,
+            ),
+            (
+                "the Reflection's target row naming the Insect's next generation",
+                wrong_target,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 9, finding 6: the four-landfall game of round 8's finding 4 (the
+/// Metamorph copying the first paid copy, the fourth trigger pending). It
+/// holds; the second paid receipt's producer definition alone set to
+/// Llanowar Elves, or to Vaultborn Tyrant (another recognized writer), is
+/// refused: its actual source and generation are still the Springheart
+/// Nantuko's, so the receipt is that writer's and faces its checks.
+#[test]
+fn flat_v9_round9_eternal_springheart_producer_definition() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
+    let (mut pending, _, _) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut pending, actor);
+    next_turn_landfall_v1(&mut pending, actor);
+    let receipts = token_receipts_v1(&pending);
+    assert_eq!(receipts.len(), 2, "two paid copies: {receipts:?}");
+    reanimate_metamorph_copying_v1(&mut pending, actor, receipts[0].1);
+    next_turn_landfall_pending_v1(&mut pending, actor);
+    let second = receipts[1].1;
+    let elves = card("Llanowar Elves");
+    let tyrant = card(crate::eternal_cube_c8b_v1::VAULTBORN_TYRANT);
+    let as_elves: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_receipt_part_field_v1(game, second, ("producer", "card_def"), elves.into())
+    };
+    let as_tyrant: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_receipt_part_field_v1(game, second, ("producer", "card_def"), tyrant.into())
+    };
+    let finished: Result<GameState, String> = Ok(pending);
+    finished_verdicts_v1(
+        &mut wrong,
+        "producer definition: four landfalls, the Metamorph copying the first paid copy, the \
+         fourth trigger pending",
+        &finished,
+        &[
+            (
+                "the second paid receipt's producer definition Llanowar Elves",
+                as_elves,
+            ),
+            (
+                "the second paid receipt's producer definition Vaultborn Tyrant",
+                as_tyrant,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 9, finding 7: Vaultborn Tyrant's death copy, owned and borrowed
+/// (the opponent's Tyrant reanimated by `actor`: owner and controller
+/// differ). Each holds; its receipt's producer zone alone set to the hand,
+/// its singleton receipt's copied end-step sacrifice count alone set to one,
+/// or its Nightmare flag alone set, is refused: the death row and the
+/// token's native ability and Nightmare entries contradict them.
+#[test]
+fn flat_v9_round9_eternal_vaultborn_receipt() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for owner in [actor, actor.opponent()] {
+        let (state, token) = vaultborn_token_v1(actor, owner);
+        let zone: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+            with_receipt_part_field_v1(game, token, ("producer", "zone"), serde_json::json!("Hand"))
+        };
+        let sacrifice: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+            with_receipt_part_field_v1(
+                game,
+                token,
+                ("values", "copied_end_step_sacrifices_v1"),
+                serde_json::json!(1),
+            )
+        };
+        let nightmare: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+            with_receipt_part_field_v1(
+                game,
+                token,
+                ("values", "copied_nightmare_v1"),
+                serde_json::json!(true),
+            )
+        };
+        let label = if owner == actor {
+            "vaultborn: Vaultborn Tyrant's death copy"
+        } else {
+            "vaultborn: the opponent's Vaultborn Tyrant, reanimated by the actor, died"
+        };
+        finished_verdicts_v1(
+            &mut wrong,
+            label,
+            &reanimated_v1(&state, actor, token),
+            &[
+                ("the receipt's producer zone the hand", zone),
+                (
+                    "the singleton receipt's copied end-step sacrifice count one",
+                    sacrifice,
+                ),
+                ("the singleton receipt's Nightmare flag", nightmare),
+            ],
+        );
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 9, finding 8: round 8's Pride and Image game, then Lightning Bolt
+/// targets the Image token after Pride copied it, and it leaves. The
+/// native histories still name no copied end-step ability or Nightmare
+/// entry for that incarnation (asserted and printed). The Metamorph copying
+/// the earlier paid Insect holds; with the Image token's entry application
+/// given one copied end-step sacrifice, or the Nightmare flag, each alone,
+/// it is refused.
+#[test]
+fn flat_v9_round9_eternal_departed_image_token_abilities() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let (pride_game, earlier, token) = image_token_pride_v1(actor);
+    let entry_at = entry_application_row_v1(&pride_game, token, 0);
+    let departed = continued_v1(&pride_game, |game| {
+        let bolt = put(game, actor, "Lightning Bolt", Zone::Hand);
+        add_mana_v1(game, actor, &[(ManaColor::R, 1)]);
+        cast_v1(game, bolt, &[Target::Object(token)]);
+        settle_choosing_v1(game, None);
+        if game.objects.get(token).zone == Zone::Battlefield {
+            return Err("setup: the Image token survived".into());
+        }
+        let native = game
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| match event {
+                CommittedEvent::CopiedTokenAbilitiesEnteredV1 { source, .. } => {
+                    source.source == token
+                }
+                CommittedEvent::NightmareCopyEnteredV1 { entry } => entry.source.source == token,
+                _ => false,
+            })
+            .count();
+        println!("departed Image token: native ability and Nightmare entries naming it {native}");
+        if native != 0 {
+            return Err(format!(
+                "setup: native entries name the Image token: {native}"
+            ));
+        }
+        Ok(())
+    });
+    let one_sacrifice: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, entry_at, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["values"]
+                ["copied_end_step_sacrifices_v1"] = serde_json::json!(1);
+        })
+    };
+    let nightmare: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, entry_at, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["values"]
+                ["copied_nightmare_v1"] = serde_json::json!(true);
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "departed image: Pride copied the Image token, then Lightning Bolt made it leave",
+        &departed.and_then(|game| reanimated_v1(&game, actor, earlier)),
+        &[
+            (
+                "the departed Image token's entry application with one copied end-step \
+                 sacrifice",
+                one_sacrifice,
+            ),
+            (
+                "the departed Image token's entry application with the Nightmare flag",
+                nightmare,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// `actor` casts Mockingbird with {U}, which enters as a copy of `model`:
+/// a Bird with flying. Returns the Mockingbird.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r9_mockingbird_copying_v1(state: &mut GameState, actor: PlayerId, model: ObjectId) -> ObjectId {
+    let bird = put(state, actor, "Mockingbird", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::U, 1)]);
+    cast_v1(state, bird, &[]);
+    let chose = std::cell::Cell::new(false);
+    run_until_v1(state, idle_v1, |state, decision| match decision {
+        Decision::ChooseEffectOption { source, .. } if *source == bird => {
+            let candidates =
+                crate::copy_entry_v1::creature_candidates(state, live_link_v1(state, bird))?;
+            let index = candidates
+                .iter()
+                .position(|&candidate| candidate == model)?;
+            chose.set(true);
+            Some(Action::ChooseEffectOption(
+                u16::try_from(index + 1).unwrap(),
+            ))
+        }
+        _ => None,
+    });
+    assert!(
+        chose.get()
+            && state.objects.get(bird).card_def == state.objects.get(model).card_def
+            && bird_granted_v1(state, bird),
+        "Mockingbird entered as a copy of its model, a Bird with flying"
+    );
+    bird
+}
+
+/// `actor` casts Three Steps Ahead in copy mode alone ({U} and {3}) at
+/// `target`, and it resolves. Returns the one new receipt-free token copy.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r9_three_steps_copying_v1(
+    state: &mut GameState,
+    actor: PlayerId,
+    target: ObjectId,
+) -> (ObjectId, ObjectId) {
+    let definition = state.objects.get(target).card_def;
+    let before = token_copies_v1(state, actor, definition);
+    let steps = put(state, actor, "Three Steps Ahead", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::U, 1), (ManaColor::C, 3)]);
+    cast_v1(state, steps, &[]);
+    assert!(
+        matches!(next_v1(state), Decision::ChooseSpellMode { .. }),
+        "Three Steps Ahead asks for its modes"
+    );
+    act_v1(state, Action::ChooseSpellMode(1));
+    match next_v1(state) {
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(target)) =>
+        {
+            act_v1(state, Action::ChooseTarget(Target::Object(target)));
+        }
+        other => panic!("expected Three Steps Ahead's copy target, got {other:?}"),
+    }
+    settle_choosing_v1(state, None);
+    let token = r9_new_copy_v1(&before, state, actor, definition);
+    assert!(
+        token_receipts_v1(state)
+            .iter()
+            .all(|&(_, named, _)| named != token),
+        "no receipt names Three Steps Ahead's copy"
+    );
+    (steps, token)
+}
+
+/// Round 9, finding 2 (Popular route, inherited grant): `actor`'s
+/// Mockingbird enters as its Llanowar Elves, and Three Steps Ahead in copy
+/// mode copies the Mockingbird: a receipt-free Elves token with the grant.
+/// The Metamorph copying it holds, also under B21; with Three Steps Ahead's
+/// target row replaced by an unrelated row, naming the plain Elves, or its
+/// publication naming Llanowar Elves as its printing, it is refused.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round9_popular_three_steps_ahead_grant() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let elves_def = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let bird = r9_mockingbird_copying_v1(&mut state, actor, elves);
+    let (steps, token) = r9_three_steps_copying_v1(&mut state, actor, bird);
+    assert!(
+        bird_granted_v1(&state, token),
+        "Three Steps Ahead's copy of the Mockingbird is a Bird with flying"
+    );
+    let (_, marks) = r9_cast_marks_v1(&state, steps);
+    let [(marker, named)] = marks.as_slice() else {
+        panic!("one target row: {marks:?}");
+    };
+    assert_eq!(*named, bird, "Three Steps Ahead targeted the Mockingbird");
+    let marker = *marker;
+    let publication = r9_row_v1(&state, 0, |row| {
+        row["PublishedCastIdentityV1"]["receipt"]["spell"].as_u64() == Some(u64::from(steps.0))
+    });
+    let no_target: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| r9_unrelated_row_v1(game, marker);
+    let plain_target: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let link = live_link_v1(game, elves);
+        with_history_row_v1(game, marker, |row| {
+            row["Targeted"]["target"] = link.object.0.into();
+            row["Targeted"]["target_zone_change_count"] = link.zone_change_count.into();
+        })
+    };
+    let other_printing: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, publication, |row| {
+            row["PublishedCastIdentityV1"]["receipt"]["public_identity"]["Known"]["card_def"] =
+                elves_def.into();
+        })
+    };
+    let finished = reanimated_v1(&state, actor, token);
+    let label = "three steps: Three Steps Ahead copied the actor's Mockingbird";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            (
+                "Three Steps Ahead's target row replaced by an unrelated row",
+                no_target,
+            ),
+            (
+                "Three Steps Ahead's target row naming the plain Elves",
+                plain_target,
+            ),
+            (
+                "Three Steps Ahead's publication naming Llanowar Elves as its printing",
+                other_printing,
+            ),
+        ],
+    );
+    finished_relabeled_verdict_v1(&mut wrong, label, actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 9, finding 2 (Popular route, Insect accounting): the game of
+/// `flat_v9_round9_eternal_reflection_insect` with Three Steps Ahead in copy
+/// mode copying the original Insect instead. The Metamorph copying the paid
+/// copy holds; with Three Steps Ahead's target row replaced by an unrelated
+/// row, it is refused (three outcomes for two triggers).
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round9_popular_three_steps_ahead_insect() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let (mut state, insects, _) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let paid = *paid;
+    let (steps, _) = r9_three_steps_copying_v1(&mut state, actor, insects[0]);
+    let (_, marks) = r9_cast_marks_v1(&state, steps);
+    let [(marker, _)] = marks.as_slice() else {
+        panic!("one target row: {marks:?}");
+    };
+    let marker = *marker;
+    let no_target: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| r9_unrelated_row_v1(game, marker);
+    finished_verdicts_v1(
+        &mut wrong,
+        "three steps insect: Three Steps Ahead copied the original Insect after the paid copy",
+        &reanimated_v1(&state, actor, paid),
+        &[(
+            "Three Steps Ahead's target row replaced by an unrelated row",
+            no_target,
+        )],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 9, finding 2 (Popular route, Reflection and an inherited grant):
+/// `actor`'s Mockingbird enters as its Llanowar Elves and Reflection of
+/// Kiki-Jiki copies it: a receipt-free Elves token with the grant (and
+/// haste). The Metamorph copying it the same turn holds; with the
+/// Reflection's `Tap` row replaced by an unrelated row, or its target row
+/// naming the plain Elves, it is refused.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round9_popular_reflection_grant() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let bird = r9_mockingbird_copying_v1(&mut state, actor, elves);
+    let (_, token, marker, tap) = r9_reflection_copying_v1(&mut state, actor, bird);
+    assert!(
+        bird_granted_v1(&state, token),
+        "the Reflection's copy of the Mockingbird is a Bird with flying"
+    );
+    let no_source: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| r9_unrelated_row_v1(game, tap);
+    let plain_target: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let link = live_link_v1(game, elves);
+        with_history_row_v1(game, marker, |row| {
+            row["Targeted"]["target"] = link.object.0.into();
+            row["Targeted"]["target_zone_change_count"] = link.zone_change_count.into();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "reflection grant: Reflection of Kiki-Jiki copied the actor's Mockingbird",
+        &reanimated_v1(&state, actor, token),
+        &[
+            (
+                "the Reflection's Tap row replaced by an unrelated row",
+                no_source,
+            ),
+            (
+                "the Reflection's target row naming the plain Elves",
+                plain_target,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// The opponent's main phase: it casts Fractured Identity at `target`
+/// (`actor`'s token), which resolves. Returns the opponent's one new token.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r9_opponent_exiles_v1(
+    state: &mut GameState,
+    actor: PlayerId,
+    target: ObjectId,
+) -> Result<ObjectId, String> {
+    let opponent = actor.opponent();
+    let definition = state.objects.get(target).card_def;
+    let turn = state.turn;
+    run_until_v1(
+        state,
+        |state, decision| {
+            state.active_player == opponent
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    let before = token_copies_v1(state, opponent, definition);
+    let fractured = put(state, opponent, "Fractured Identity", Zone::Hand);
+    add_mana_v1(
+        state,
+        opponent,
+        &[(ManaColor::W, 1), (ManaColor::U, 1), (ManaColor::C, 3)],
+    );
+    cast_v1(state, fractured, &[Target::Object(target)]);
+    settle_choosing_v1(state, None);
+    if state.objects.get(target).zone != Zone::Exile {
+        return Err("setup: the second Fractured Identity did not exile its target".into());
+    }
+    Ok(r9_new_copy_v1(&before, state, opponent, definition))
+}
+
+/// Round 9, finding 3: round 8's inherited-grant label 5 (`actor`'s Esika's
+/// Chariot copied the granted Fractured Identity Elves token). Before any
+/// named copy observes the Chariot output, the opponent's Fractured
+/// Identity exiles it and the opponent creates a new Elves token, a Bird
+/// with flying. The opponent's Metamorph copying that token holds, also
+/// under B21; with the Chariot trigger's target row, or the Mockingbird's
+/// entry application, replaced by an unrelated row, it is refused. The
+/// plain chain (Fractured Identity on the plain Elves, the Chariot's copy,
+/// the opponent's Fractured Identity) holds.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round9_popular_fractured_identity_intermediate() {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut wrong = Vec::new();
+    let (board, [elves, bird, fractured]) = mockingbird_elves_v1(actor);
+    let applied = r9_row_v1(&board, 0, |row| {
+        row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["host"]["object"].as_u64()
+            == Some(u64::from(bird.0))
+    });
+    // The chain: Fractured Identity on `first`, the Chariot's copy of that
+    // token, then the opponent's Fractured Identity on the Chariot's copy.
+    let chain = |first: ObjectId| {
+        let mut game = board.clone();
+        let token = fractured_identity_token_v1(&mut game, actor, fractured, first, None);
+        let chariot = chariot_attack_copying_v1(&mut game, actor, token);
+        let definition = game.objects.get(token).card_def;
+        let copy = token_copies_v1(&game, actor, definition)
+            .into_iter()
+            .find(|&copy| copy != token)
+            .expect("the Chariot's copy");
+        let attack = r9_row_v1(&game, 0, |row| {
+            row["DeclaredAttacker"]["source"].as_u64() == Some(u64::from(chariot.0))
+        });
+        let marker = targeted_after_v1(&game, attack, token);
+        let made = continued_v1(&game, |game| {
+            r9_opponent_exiles_v1(game, actor, copy).map(|_| ())
+        });
+        let last = made.as_ref().ok().map(|game| {
+            *token_copies_v1(game, opponent, definition)
+                .last()
+                .expect("the opponent's token")
+        });
+        (made, last, marker)
+    };
+    let (granted, last, marker) = chain(bird);
+    if let (Ok(game), Some(last)) = (&granted, last) {
+        assert!(
+            bird_granted_v1(game, last),
+            "the opponent's new token is a Bird with flying"
+        );
+    }
+    let finished = match (granted, last) {
+        (Ok(game), Some(last)) => reanimated_v1(&game, opponent, last),
+        (Err(reason), _) => Err(reason),
+        (Ok(_), None) => Err("setup: no opponent token".into()),
+    };
+    let no_target: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| r9_unrelated_row_v1(game, marker);
+    let no_origin: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| r9_unrelated_row_v1(game, applied);
+    let label = "intermediate: the opponent's Fractured Identity exiled the Chariot's granted copy";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            (
+                "the Chariot trigger's target row replaced by an unrelated row",
+                no_target,
+            ),
+            (
+                "the Mockingbird's entry application replaced by an unrelated row",
+                no_origin,
+            ),
+        ],
+    );
+    finished_relabeled_verdict_v1(&mut wrong, label, opponent, &finished);
+    let (plain, last, _) = chain(elves);
+    let plain_finished = match (plain, last) {
+        (Ok(game), Some(last)) => reanimated_v1(&game, opponent, last),
+        (Err(reason), _) => Err(reason),
+        (Ok(_), None) => Err("setup: no opponent token".into()),
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "intermediate: the plain chain",
+        &plain_finished,
+        &[],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 9, finding 4: a Servo from Saheeli, Sublime Artificer's
+/// noncreature-spell trigger; `actor`'s Mockingbird enters as a copy of it
+/// (a Bird-granted Servo); Saheeli's -2 makes the original Servo a copy of
+/// the Mockingbird until end of turn, and Phantasmal Image enters copying
+/// the original Servo during that effect (its entry application records the
+/// grant). After cleanup the Servo is ordinary again.
+/// - Servo 1: the Metamorph copying the ordinary Servo holds.
+/// - Servo 2 to 4: Lightning Bolt then kills the Servo. The Image's
+///   observation lies under Saheeli's effect and the Metamorph's after it,
+///   so they may disagree: holds (2). The Image's entry application without
+///   the grant contradicts the effect it was taken under: refused (3). Under
+///   B21 it holds (4).
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round9_popular_servo_temporary_copy() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let mut state = ready_v1(actor);
+    let saheeli = put(
+        &mut state,
+        actor,
+        "Saheeli, Sublime Artificer",
+        Zone::Battlefield,
+    );
+    let servo = servo_from_cast_v1(&mut state, actor);
+    let bird = r9_mockingbird_copying_v1(&mut state, actor, servo);
+    saheeli_copy_v1(&mut state, saheeli, servo, bird);
+    assert!(
+        bird_granted_v1(&state, servo),
+        "the original Servo is a copy of the Bird-granted Servo"
+    );
+    let image = put(&mut state, actor, "Phantasmal Image", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut state, image, &[]);
+    entry_choosing_v1(&mut state, image, servo, idle_v1);
+    assert!(
+        bird_granted_v1(&state, image),
+        "the Image copied the Servo under Saheeli's effect, with the grant"
+    );
+    let image_entry =
+        entry_application_row_v1(&state, image, state.objects.get(image).zone_change_count);
+    let turn = state.turn;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    assert!(
+        !bird_granted_v1(&state, servo),
+        "after cleanup the Servo is ordinary again"
+    );
+    let copied = reanimated_v1(&state, actor, servo);
+    finished_verdicts_v1(
+        &mut wrong,
+        "servo 1: the Metamorph copying the ordinary Servo",
+        &copied,
+        &[],
+    );
+    let departed = copied.and_then(|game| {
+        continued_v1(&game, |game| {
+            let bolt = put(game, actor, "Lightning Bolt", Zone::Hand);
+            add_mana_v1(game, actor, &[(ManaColor::R, 1)]);
+            cast_v1(game, bolt, &[Target::Object(servo)]);
+            settle_choosing_v1(game, None);
+            if game.objects.get(servo).zone == Zone::Battlefield {
+                return Err("setup: the Servo survived".into());
+            }
+            Ok(())
+        })
+    });
+    let ungranted: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, image_entry, |row| {
+            if let Some(mods) = row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]
+                ["values"]["mods"]
+                .as_object_mut()
+            {
+                mods.remove("creature_grant_v1");
+            }
+        })
+    };
+    let label = "servo 2: Lightning Bolt killed the Servo after the Metamorph copied it";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &departed,
+        &[(
+            "servo 3: the Image's entry application under Saheeli's effect without the grant",
+            ungranted,
+        )],
+    );
+    finished_relabeled_verdict_v1(&mut wrong, "servo 4: under B21", actor, &departed);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 9, finding 5: from the granted Fractured Identity Elves token,
+/// `actor`'s Esika's Chariot attacks on seven successive turns, each time
+/// copying the latest granted token (the opponent's life raised first so
+/// the game lasts). The Metamorph copying the fifth output holds (the prior
+/// shorter positive), and so does the one copying the seventh, also under
+/// B21: the ancestry is read from strictly earlier evidence, with no fixed
+/// depth. With the third attack's target row replaced by an unrelated row
+/// (a broken earlier link), the Metamorph copying the seventh is refused.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round9_popular_chariot_generations() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let (board, [_, bird, fractured]) = mockingbird_elves_v1(actor);
+    let mut state = board.clone();
+    state.players[actor.opponent().index()].life = 100;
+    for seat in [actor, actor.opponent()] {
+        for _ in 0..8 {
+            put(&mut state, seat, "Forest", Zone::Library);
+        }
+    }
+    let mut latest = fractured_identity_token_v1(&mut state, actor, fractured, bird, None);
+    let definition = state.objects.get(latest).card_def;
+    let mut markers = Vec::new();
+    let mut fifth = None;
+    for generation in 1..=7 {
+        if generation > 1 {
+            let turn = state.turn;
+            run_until_v1(
+                &mut state,
+                |state, decision| {
+                    state.active_player == actor
+                        && state.turn > turn
+                        && state.step == Step::Main1
+                        && idle_v1(state, decision)
+                },
+                |_, _| None,
+            );
+        }
+        let before = token_copies_v1(&state, actor, definition);
+        let chariot = chariot_attack_copying_v1(&mut state, actor, latest);
+        let attack = r9_row_v1(&state, 0, |row| {
+            row["DeclaredAttacker"]["source"].as_u64() == Some(u64::from(chariot.0))
+        });
+        markers.push(targeted_after_v1(&state, attack, latest));
+        latest = r9_new_copy_v1(&before, &state, actor, definition);
+        assert!(
+            bird_granted_v1(&state, latest),
+            "generation {generation}: the Chariot's copy is a Bird with flying"
+        );
+        if generation == 5 {
+            fifth = Some((state.clone(), latest));
+        }
+    }
+    let (fifth_game, fifth_token) = fifth.expect("the fifth generation");
+    finished_verdicts_v1(
+        &mut wrong,
+        "generations: the Metamorph copying the fifth Chariot output",
+        &reanimated_v1(&fifth_game, actor, fifth_token),
+        &[],
+    );
+    let third = markers[2];
+    let broken: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| r9_unrelated_row_v1(game, third);
+    let finished = reanimated_v1(&state, actor, latest);
+    let label = "generations: the Metamorph copying the seventh Chariot output";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[(
+            "the third attack's target row replaced by an unrelated row",
+            broken,
+        )],
+    );
+    finished_relabeled_verdict_v1(&mut wrong, label, actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 9, finding 9: Fractured Identity's original target row, bound to
+/// its publication. Direct (at the Mockingbird), redirected by `actor`'s
+/// Misdirection (from the plain Elves to the Mockingbird), and redirected
+/// by the opponent's Misdirection (from the plain Elves to the Mockingbird,
+/// the redirect row the opponent's). Each genuine game holds; with only the
+/// original target row's `targeting_controller` set to the opponent, each is
+/// refused.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round9_popular_fractured_identity_marker() {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut wrong = Vec::new();
+    let elves_def = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
+    let (board, [elves, bird, fractured]) = mockingbird_elves_v1(actor);
+    let mut direct = board.clone();
+    let direct_token = fractured_identity_token_v1(&mut direct, actor, fractured, bird, None);
+    let mut redirected = board.clone();
+    let redirected_token =
+        fractured_identity_token_v1(&mut redirected, actor, fractured, elves, Some(bird));
+    let mut opposing = board.clone();
+    let before = token_copies_v1(&opposing, actor, elves_def);
+    add_mana_v1(
+        &mut opposing,
+        actor,
+        &[(ManaColor::W, 1), (ManaColor::U, 1), (ManaColor::C, 3)],
+    );
+    cast_v1(&mut opposing, fractured, &[Target::Object(elves)]);
+    let misdirection = put(&mut opposing, opponent, "Misdirection", Zone::Hand);
+    add_mana_v1(
+        &mut opposing,
+        opponent,
+        &[(ManaColor::U, 2), (ManaColor::C, 3)],
+    );
+    run_until_v1(
+        &mut opposing,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player, castable_spells, .. }
+                if *player == opponent && castable_spells.contains(&misdirection))
+                && state
+                    .stack
+                    .last()
+                    .is_some_and(|item| item.source == fractured)
+        },
+        |_, _| None,
+    );
+    act_v1(&mut opposing, Action::CastSpell(misdirection));
+    let retargeted = std::cell::Cell::new(false);
+    run_until_v1(&mut opposing, idle_v1, |_, decision| match decision {
+        Decision::ChooseCastMode { .. } => {
+            Some(Action::ChooseCastMode(crate::engine::CastMode::Normal))
+        }
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(fractured)) =>
+        {
+            Some(Action::ChooseTarget(Target::Object(fractured)))
+        }
+        Decision::ChooseEffectTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(bird)) =>
+        {
+            retargeted.set(true);
+            Some(Action::ChooseEffectTarget(Target::Object(bird)))
+        }
+        _ => None,
+    });
+    assert!(
+        retargeted.get() && opposing.objects.get(bird).zone == Zone::Exile,
+        "the opponent's Misdirection redirected Fractured Identity to its Mockingbird"
+    );
+    let opposing_token = r9_new_copy_v1(&before, &opposing, actor, elves_def);
+    for (label, game, token, redirect_controller) in [
+        ("marker: direct", &direct, direct_token, None),
+        (
+            "marker: redirected by the actor's Misdirection",
+            &redirected,
+            redirected_token,
+            Some(actor),
+        ),
+        (
+            "marker: redirected by the opponent's Misdirection",
+            &opposing,
+            opposing_token,
+            Some(opponent),
+        ),
+    ] {
+        let (_, marks) = r9_cast_marks_v1(game, fractured);
+        let original = marks.first().expect("the original target row").0;
+        if let Some(controller) = redirect_controller {
+            let last = marks.last().expect("the redirect row").0;
+            let recorded = match game.engine.event_history.get(last) {
+                Some(CommittedEvent::Targeted {
+                    targeting_controller,
+                    ..
+                }) => *targeting_controller,
+                other => panic!("the redirect row: {other:?}"),
+            };
+            println!(
+                "{label}: target rows {marks:?}, the redirect row's controller {recorded:?} \
+                 (the redirecting player {controller:?})"
+            );
+            assert!(
+                original < last,
+                "{label}: the original row, then the redirect row"
+            );
+        }
+        let contradicted: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+            with_history_row_v1(game, original, |row| {
+                row["Targeted"]["targeting_controller"] = serde_json::json!(opponent.index());
+            })
+        };
+        finished_verdicts_v1(
+            &mut wrong,
+            label,
+            &reanimated_v1(game, actor, token),
+            &[(
+                "the original target row's targeting controller the opponent",
+                contradicted,
+            )],
+        );
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
