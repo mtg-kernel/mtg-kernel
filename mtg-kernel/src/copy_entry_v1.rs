@@ -2392,7 +2392,7 @@ fn validate_absorbing_provenance(
     // Casts published before its first target or after it resolved are
     // ordered by their history positions alone, and none shares its
     // identity (`stack_item_collides_in_history`).
-    if !donor_def_and_face_match(state, donor, at, card_def, face_index, depth + 1) {
+    if !donor_def_and_face_match(state, donor, at, card_def, face_index, None, depth + 1) {
         return false;
     }
     authenticated_mods_for_link(state, donor, at, depth + 1)
@@ -2430,7 +2430,7 @@ pub(crate) fn absorbing_form_at_payment(
 ) -> bool {
     before <= state.engine.event_history.len()
         && has_unexpired_absorbing_before(state, host, before)
-        && donor_def_and_face_match(state, host, before, card_def, 0, 0)
+        && donor_def_and_face_match(state, host, before, card_def, 0, None, 0)
 }
 
 /// A token can have a printed card's definition. Its creation still
@@ -2457,6 +2457,7 @@ fn donor_def_and_face_match(
     at: usize,
     card_def: u16,
     face_index: u8,
+    prototyped: Option<bool>,
     depth: u8,
 ) -> bool {
     if depth > 8 || face_index > 1 {
@@ -2530,8 +2531,9 @@ fn donor_def_and_face_match(
             && face_after_transforms_between(state, donor.object, *abs_face, abs_at + 1, at)
                 == Some(face_index);
     }
-    // If `donor` had an `EntryCopyApplied` (Phantasmal Image / Superior
-    // Spider-Man) before `at`, bind `card_def` and `face_index` to that entry copy.
+    // A receiver that captured prototype status also witnesses this
+    // entry copy after its donor leaves. The intervening Saheeli and
+    // Absorbing Man layers have their own branches above.
     let entry = history.iter().enumerate().rev().find_map(|(i, ev)| {
         let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
             return None;
@@ -2543,6 +2545,7 @@ fn donor_def_and_face_match(
     });
     if let Some((entry_at, entry_values)) = entry {
         if entry_values.card_def != card_def
+            || prototyped.is_some_and(|expected| expected != entry_values.prototyped)
             || face_after_transforms_between(
                 state,
                 donor.object,
@@ -2870,6 +2873,7 @@ fn validate_saheeli_provenance(
         saheeli_at,
         values.card_def,
         values.face_index,
+        Some(values.prototyped),
         depth + 1,
     ) {
         return false;
@@ -5399,10 +5403,9 @@ fn fractured_identity_grant_v1(
         object: *exiled,
         zone_change_count: generation,
     };
-    if ![0, 1]
-        .into_iter()
-        .any(|face| donor_def_and_face_match(state, link, exiled_at, definition, face, depth + 1))
-    {
+    if ![0, 1].into_iter().any(|face| {
+        donor_def_and_face_match(state, link, exiled_at, definition, face, None, depth + 1)
+    }) {
         return Some(None);
     }
     let evidenced = authenticated_mods_for_link(state, link, exiled_at, depth + 1)
@@ -8637,6 +8640,7 @@ fn authenticated_mods_for_link(
                 at,
                 values.card_def,
                 values.face_index,
+                Some(values.prototyped),
                 depth + 1,
             ) {
                 return None;
@@ -8766,6 +8770,7 @@ fn authenticated_mods_for_link(
                     died_at,
                     values.card_def,
                     values.face_index,
+                    Some(values.prototyped),
                     depth + 1,
                 ) {
                     return None;
@@ -8794,6 +8799,7 @@ fn authenticated_mods_for_link(
                         *create_at,
                         values.card_def,
                         values.face_index,
+                        Some(values.prototyped),
                         depth + 1,
                     )
                 {
@@ -10114,6 +10120,7 @@ pub(crate) fn validate_completed_copy(
             entry,
             copy.copied.card_def,
             face_index,
+            Some(prototyped),
             0,
         ) {
             return false;
