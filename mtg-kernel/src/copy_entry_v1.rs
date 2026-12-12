@@ -7619,7 +7619,9 @@ fn authenticated_mods_for_link(
         // when that evidence contradicts it (finding 3); else the grant
         // observed on it, when empty or supported by a possible Esika's
         // Chariot or Ocelot Pride source, refused otherwise (rulings
-        // 905-933).
+        // 905-933). Modifications it inherited beyond that grant stand
+        // only with a supporting Three Steps Ahead copy and the same grant
+        // (`inherited_token_mods_v1`, round 10d of PR #1173).
         #[cfg(feature = "popular-202612-fixtures")]
         {
             let grant = match fractured_identity_grant_v1(state, link, before, depth) {
@@ -7628,7 +7630,11 @@ fn authenticated_mods_for_link(
             };
             let mut mods = C8bCopyModsV1::default();
             grant.apply(&mut mods);
-            return Some(mods);
+            return match inherited_token_mods_v1(state, link, before, depth) {
+                Ok(None) => Some(mods),
+                Ok(Some(inherited)) => (inherited.creature_grant_v1 == grant).then_some(inherited),
+                Err(()) => None,
+            };
         }
         #[cfg(not(feature = "popular-202612-fixtures"))]
         return Some(C8bCopyModsV1::default());
@@ -7684,6 +7690,211 @@ fn authenticated_mods_for_link(
     }
 
     Some(C8bCopyModsV1::default())
+}
+
+/// The copiable modifications observed on the receipt-free token `token`,
+/// created at `created` with `definition` (round 10d of PR #1173, finding 4
+/// of the review at dfb33c30d), observed as `observed_token_grant_v1`
+/// observes its grant: while that incarnation is on the battlefield with no
+/// copy layer over it, its own installed modifications (none while face
+/// down); otherwise the values that later copies taken from it with its
+/// definition record unchanged: a Phyrexian Metamorph copy naming it as
+/// copied, and a token receipt naming it as donor whose producer is not
+/// Vaultborn Tyrant (which adds the Artifact type). One taken while a
+/// Saheeli, Sublime Artificer application covered the token that turn (the
+/// latest on it, no upkeep since) records that application's values and is
+/// passed over, and an application failing its direct checks
+/// (`saheeli_application_direct_v1`) is a contradiction. Entry applications
+/// and Saheeli applications taking it as donor or model add their own
+/// modifications and observe nothing here. `Ok(None)` when nothing observes
+/// it, `Err(())` when observations disagree.
+#[cfg(feature = "popular-202612-fixtures")]
+fn observed_token_mods_v1(
+    state: &GameState,
+    token: ObjectLinkV4,
+    created: usize,
+    definition: u16,
+) -> Result<Option<C8bCopyModsV1>, ()> {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    if state.objects.try_get(token.object).is_some_and(|live| {
+        live.zone == Zone::Battlefield && live.zone_change_count == token.zone_change_count
+    }) && !copy_layer_over_v1(state, token.object)
+    {
+        if state.objects.get(token.object).v4.face_down_v1.is_some() {
+            return Ok(None);
+        }
+        return Ok(Some(
+            crate::eternal_cube_c8b_v1::active_copy_mods(state, token.object).unwrap_or_default(),
+        ));
+    }
+    let history = &state.engine.event_history;
+    let covered_at = |at: usize| -> Result<bool, ()> {
+        for i in (created + 1..at).rev() {
+            match history.get(i) {
+                Some(event::CommittedEvent::UpkeepBegan { .. }) => return Ok(false),
+                Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) => {
+                    if let ProvenanceV1::SaheeliApplied {
+                        source,
+                        stack_item,
+                        host,
+                        model,
+                        values,
+                    } = journal.as_ref()
+                    {
+                        if *host == token {
+                            return if saheeli_application_direct_v1(
+                                state,
+                                i,
+                                *source,
+                                *stack_item,
+                                *host,
+                                *model,
+                                values,
+                            ) {
+                                Ok(true)
+                            } else {
+                                Err(())
+                            };
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    };
+    let vaultborn = card_id_by_name(crate::eternal_cube_c8b_v1::VAULTBORN_TYRANT);
+    let preserved =
+        |values: &CopiableValuesV1| (values.card_def == definition).then(|| values.mods.clone());
+    let mut own: Option<C8bCopyModsV1> = None;
+    for (at, event) in history
+        .of_kinds_v2(&[
+            EventKindV1::CopyEntryProvenanceV1,
+            EventKindV1::MeddlingMageEntryV1,
+        ])
+        .filter(|(at, _)| *at > created)
+    {
+        let observed = match event {
+            event::CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
+                ProvenanceV1::TokenCopyCreated {
+                    donor,
+                    producer,
+                    values,
+                    ..
+                } if *donor == token && Some(producer.card_def) != vaultborn => preserved(values),
+                _ => None,
+            },
+            event::CommittedEvent::MeddlingMageEntryV1 { journal } => match journal.as_ref() {
+                JournalV1::MetamorphCopied { copy, .. }
+                    if copy.copied.source == token.object
+                        && copy.copied.zone_change_count == token.zone_change_count =>
+                {
+                    match copy.values.as_ref() {
+                        Some(values) => preserved(values),
+                        None => (copy.copied.card_def == definition).then(C8bCopyModsV1::default),
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(observed) = observed else {
+            continue;
+        };
+        if covered_at(at)? {
+            continue;
+        }
+        match &own {
+            None => own = Some(observed),
+            Some(first) if *first != observed => return Err(()),
+            Some(_) => {}
+        }
+    }
+    Ok(own)
+}
+
+/// The copiable modifications the receipt-free token `link` inherited
+/// beyond a creature grant, as of `before` (round 10d of PR #1173, finding
+/// 4 of the review at dfb33c30d). Of the receipt-free writers only Three
+/// Steps Ahead's copy mode copies its target's complete values
+/// (`popular_w06_v1::copy_target`, through
+/// `eternal_cube_c8b_v1::create_token_copy` with no receipt). Reflection of
+/// Kiki-Jiki, Blue Sun's Twilight, Esika's Chariot and Ocelot Pride
+/// (`standard_cards_v1::try_create_token_copy`) and Fractured Identity copy
+/// a definition and a creature grant at most. `Ok(None)` when what is
+/// observed on the token (`observed_token_mods_v1`) is no more than a
+/// creature grant and its subtype: the plain default stands. Otherwise the
+/// observation selects and never supports itself. It stands only when a
+/// Three Steps Ahead cast (its publication's checked printing) that a
+/// recorded opportunity can have made into the token's creation, with its
+/// definition and for its controller (`receipt_free_copy_opportunities_v1`,
+/// `receipt_free_copy_definition_v1`), targeted a permanent whose
+/// authenticated modifications just before that creation are exactly the
+/// observed ones (`authenticated_mods_for_link`, one level deeper within its
+/// depth bound; the creation is strictly earlier than `before`, so each step
+/// reads an earlier position). A plain creation, a current value or a later
+/// copy's claim is no support: `Err(())`.
+#[cfg(feature = "popular-202612-fixtures")]
+fn inherited_token_mods_v1(
+    state: &GameState,
+    link: ObjectLinkV4,
+    before: usize,
+    depth: u8,
+) -> Result<Option<C8bCopyModsV1>, ()> {
+    let history = &state.engine.event_history;
+    let Some((created, definition, controller)) =
+        (0..before.min(history.len())).find_map(|at| match history.get(at) {
+            Some(event::CommittedEvent::CreateToken {
+                object,
+                token_def,
+                controller,
+                ..
+            }) if *object == link.object => Some((at, *token_def, *controller)),
+            _ => None,
+        })
+    else {
+        return Ok(None);
+    };
+    let Some(observed) = observed_token_mods_v1(state, link, created, definition)? else {
+        return Ok(None);
+    };
+    let mut granted = C8bCopyModsV1::default();
+    observed.creature_grant_v1.apply(&mut granted);
+    if observed == granted {
+        return Ok(None);
+    }
+    let three_steps = card_id_by_name("Three Steps Ahead").ok_or(())?;
+    let supported = receipt_free_copy_opportunities_v1(state, created + 1, controller)
+        .iter()
+        .filter(|opportunity| {
+            let three_steps_cast = matches!(
+                history.get(opportunity.opens),
+                Some(event::CommittedEvent::PublishedCastIdentityV1 { receipt })
+                    if receipt.stack_item_id == opportunity.identity
+                        && state.objects.try_get(receipt.spell).and_then(|spell| {
+                            crate::cast_identity_v1::checked_printing(
+                                state,
+                                opportunity.opens,
+                                receipt,
+                                spell.owner,
+                            )
+                            .ok()
+                            .flatten()
+                        }) == Some(three_steps)
+            );
+            three_steps_cast
+                && receipt_free_copy_definition_v1(state, opportunity, created, controller)
+                    == Some(definition)
+        })
+        .any(|opportunity| {
+            authenticated_mods_for_link(state, opportunity.target, created, depth + 1).as_ref()
+                == Some(&observed)
+        });
+    if supported {
+        Ok(Some(observed))
+    } else {
+        Err(())
+    }
 }
 
 /// Checks that `mods` is a combination reachable from registered copy-modifier
