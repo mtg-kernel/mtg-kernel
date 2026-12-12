@@ -17177,3 +17177,654 @@ fn flat_v9_round10d_popular_three_steps_saheeli_artifact() {
     );
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
+
+/// Round 10h of PR #1173 (rulings 1445-1454): `game` with the `Targeted`
+/// row at `at` naming `named`'s live incarnation.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r10h_retargeted_v1(game: &GameState, at: usize, named: ObjectId) -> GameState {
+    let link = live_link_v1(game, named);
+    with_history_row_v1(game, at, |row| {
+        row["Targeted"]["target"] = link.object.0.into();
+        row["Targeted"]["target_zone_change_count"] = link.zone_change_count.into();
+    })
+}
+
+/// Round 10h: `game` with the `Targeted` row at `at` naming `named`
+/// (`r10h_retargeted_v1`), then restored.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r10h_restored_v1(game: &GameState, at: usize, named: ObjectId) -> GameState {
+    let original = serde_json::to_value(game.engine.event_history.get(at).unwrap()).unwrap();
+    with_history_row_v1(&r10h_retargeted_v1(game, at, named), at, |row| {
+        *row = original;
+    })
+}
+
+/// Round 10h: the facts of the one entry application whose host is
+/// `host`: it names `token` as its donor and records Llanowar Elves with the
+/// added Artifact type and the modification `field` (the Illusion's
+/// sacrifice, or a creature grant). Returns its position and a summary, or
+/// how they differ.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r10h_entry_facts_v1(
+    game: &GameState,
+    host: ObjectId,
+    token: ObjectId,
+    field: &str,
+) -> Result<(usize, String), String> {
+    let history = &game.engine.event_history;
+    let elves = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
+    let rows: Vec<(usize, serde_json::Value)> = (0..history.len())
+        .filter_map(|at| {
+            let applied = serde_json::to_value(history.get(at).unwrap()).unwrap()
+                ["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]
+                .clone();
+            (applied["host"]["object"].as_u64() == Some(u64::from(host.0))).then_some((at, applied))
+        })
+        .collect();
+    let [(row, applied)] = rows.as_slice() else {
+        let at: Vec<usize> = rows.iter().map(|(at, _)| *at).collect();
+        return Err(format!("the entry applications of {host:?} at {at:?}"));
+    };
+    let mods = &applied["values"]["mods"];
+    if applied["donor"]["object"].as_u64() != Some(u64::from(token.0))
+        || applied["values"]["card_def"].as_u64() != Some(u64::from(elves))
+        || mods["added_artifact"].as_bool() != Some(true)
+        || matches!(
+            mods[field],
+            serde_json::Value::Null | serde_json::Value::Bool(false)
+        )
+    {
+        return Err(format!("the entry application at {row}: {applied}"));
+    }
+    Ok((
+        *row,
+        format!(
+            "the entry application at {row} names the token as its donor and records Llanowar \
+             Elves with the added Artifact type and {field}"
+        ),
+    ))
+}
+
+/// Round 10h: the facts of the one Absorbing Man copy record: it names
+/// `absorbing` as its host and `token` as its donor and records Llanowar
+/// Elves with the added Artifact type, and Absorbing Man is that Elves now.
+/// A summary, or how they differ.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r10h_absorbing_facts_v1(
+    game: &GameState,
+    absorbing: ObjectId,
+    token: ObjectId,
+) -> Result<String, String> {
+    let history = &game.engine.event_history;
+    let elves = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
+    let rows: Vec<(usize, serde_json::Value)> = (0..history.len())
+        .filter_map(|at| {
+            let applied = serde_json::to_value(history.get(at).unwrap()).unwrap()
+                ["CopyEntryProvenanceV1"]["journal"]["AbsorbingCopyApplied"]
+                .clone();
+            applied.is_object().then_some((at, applied))
+        })
+        .collect();
+    let [(row, applied)] = rows.as_slice() else {
+        let at: Vec<usize> = rows.iter().map(|(at, _)| *at).collect();
+        return Err(format!("Absorbing Man copy records at {at:?}"));
+    };
+    if applied["host"]["object"].as_u64() != Some(u64::from(absorbing.0))
+        || applied["donor"]["object"].as_u64() != Some(u64::from(token.0))
+        || applied["card_def"].as_u64() != Some(u64::from(elves))
+        || applied["added_artifact"].as_bool() != Some(true)
+        || game.objects.get(absorbing).card_def != elves
+        || engine::effective_name(game, absorbing) != "Absorbing Man"
+    {
+        return Err(format!("the Absorbing Man copy record at {row}: {applied}"));
+    }
+    Ok(format!(
+        "the Absorbing Man copy record at {row} names the token as its donor and records \
+         Llanowar Elves with the added Artifact type"
+    ))
+}
+
+/// Round 10h: plays on from `actor`'s turn. At the opponent's precombat
+/// main phase its Absorbing Man becomes a copy of `token`, then play
+/// reaches `actor`'s next main phase with that copy still applying. Why
+/// not, when it does not.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r10h_absorbing_turns_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    absorbing: ObjectId,
+    token: ObjectId,
+) -> Result<(), String> {
+    let opponent = actor.opponent();
+    let definition = game.objects.get(token).card_def;
+    let turn = game.turn;
+    run_until_v1(
+        game,
+        |state, decision| {
+            state.active_player == opponent
+                && idle_v1(state, decision)
+                && state.objects.get(absorbing).card_def == definition
+        },
+        |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(token)) =>
+            {
+                Some(Action::ChooseTarget(Target::Object(token)))
+            }
+            _ => None,
+        },
+    );
+    run_until_v1(
+        game,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    if game.objects.get(absorbing).card_def != definition {
+        return Err("setup: Absorbing Man's copy of the token did not last".into());
+    }
+    Ok(())
+}
+
+/// Round 10h: the facts of a chain of Three Steps Ahead copies: each cast
+/// in `links` (the spell and its copy) has one target row, naming `source`
+/// for the first and the copy before it after that, and each copy is a
+/// receipt-free Llanowar Elves token (`r10d_token_facts_v1`), an artifact by
+/// its installed added Artifact type alone when `artifact`, else plain.
+/// Returns the target rows and a summary, or how they differ.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r10h_chain_facts_v1(
+    game: &GameState,
+    source: ObjectId,
+    links: &[(ObjectId, ObjectId)],
+    artifact: bool,
+) -> Result<(Vec<usize>, String), String> {
+    let mut markers = Vec::new();
+    let mut named = source;
+    for (index, &(spell, copy)) in links.iter().enumerate() {
+        let (_, marks) = r9_cast_marks_v1(game, spell);
+        let [(marker, target)] = marks.as_slice() else {
+            return Err(format!("copy {}: target rows {marks:?}", index + 1));
+        };
+        if *target != named {
+            return Err(format!(
+                "copy {} targeted {target:?}, not {named:?}",
+                index + 1
+            ));
+        }
+        r10d_token_facts_v1(game, copy, artifact)
+            .map_err(|differs| format!("copy {}: {differs}", index + 1))?;
+        markers.push(*marker);
+        named = copy;
+    }
+    let kind = if artifact {
+        "artifacts by their installed added Artifact type alone"
+    } else {
+        "plain"
+    };
+    Ok((
+        markers,
+        format!(
+            "{} Three Steps Ahead copies, each of the permanent before, each cast with one target \
+             row, all receipt-free Llanowar Elves tokens, {kind}",
+            links.len()
+        ),
+    ))
+}
+
+/// Round 10h of PR #1173 (rulings 1445-1454; the selector gap of round
+/// 10d). As in round 10d, Saheeli, Sublime Artificer's -2 makes `actor`'s
+/// Mind Stone a copy of Llanowar Elves, an artifact in addition, and Three
+/// Steps Ahead copies Mind Stone: a receipt-free Elves token with the added
+/// Artifact type. Then one permanent alone copies that token: a Phantasmal
+/// Image, a Mockingbird or the opponent's Absorbing Man. The reanimated
+/// Phyrexian Metamorph copies that permanent, and its check reads the
+/// token's modifications as that permanent's record preserves them;
+/// Lightning Bolt then kills the token. The token's modifications stand by
+/// its supporting Three Steps Ahead copy, checked against what each
+/// receiver recorded, never by undoing a receiver's own additions.
+///
+/// - R10h facts 1: Saheeli's one application, Three Steps Ahead's one
+///   target row (Mind Stone) and its receipt-free artifact Elves token.
+/// - R10h facts 2, R10h 1 to 6: the Phantasmal Image's one entry
+///   application names the token, with the added Artifact type and the
+///   Illusion's sacrifice. The Metamorph copying the Image holds (1), and
+///   after Lightning Bolt killed the token (2). That departed game is
+///   refused with Three Steps Ahead's target row naming the plain Elves
+///   (3), holds with that row restored (4), is refused with Saheeli's
+///   application record replaced by an unrelated row (5), and holds under
+///   B21 (6).
+/// - R10h facts 3, R10h 7 to 10: the Mockingbird's one entry application
+///   names the token, with the added Artifact type and its Bird grant. The
+///   Metamorph copying the Mockingbird holds (7), and after the Bolt (8);
+///   refused with the target row naming the plain Elves (9), and holds with
+///   it restored (10).
+/// - R10h facts 4, R10h 11 to 14: at the opponent's precombat main phase
+///   its Absorbing Man becomes a copy of the token, recording the added
+///   Artifact type. On `actor`'s next turn the Metamorph copying Absorbing
+///   Man holds (11), and after the Bolt (12); refused with the target row
+///   naming the plain Elves (13), and holds with it restored (14).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round10h_popular_three_steps_departed_receivers() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let (mut state, [stone, elves]) = r10d_saheeli_stone_v1(actor);
+    let (steps, token) = r9_three_steps_copying_v1(&mut state, actor, stone);
+    let facts = r10d_facts_v1(&state, [stone, elves, steps, token]);
+    r10d_fact_v1(
+        &mut wrong,
+        "R10h facts 1",
+        facts
+            .as_ref()
+            .map(|(_, _, summary)| summary.clone())
+            .map_err(Clone::clone),
+    );
+    let evidence = facts
+        .ok()
+        .map(|(application, marker, _)| (application, marker));
+    let marker = evidence.map(|(_, marker)| marker);
+    let plain_target: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| r10h_retargeted_v1(game, at, elves);
+    let restored: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| r10h_restored_v1(game, at, elves);
+    let unrelated: &dyn Fn(&GameState, usize) -> GameState = &r9_unrelated_row_v1;
+    let departed = |finished: &Result<GameState, String>| {
+        finished
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|game| r10d_bolted_v1(game, actor, token))
+    };
+
+    // A Phantasmal Image copies the token.
+    let mut imaged = state.clone();
+    let image = put(&mut imaged, actor, "Phantasmal Image", Zone::Hand);
+    add_mana_v1(&mut imaged, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut imaged, image, &[]);
+    entry_choosing_v1(&mut imaged, image, token, idle_v1);
+    r10d_fact_v1(
+        &mut wrong,
+        "R10h facts 2",
+        r10h_entry_facts_v1(&imaged, image, token, "illusion_sacrifice")
+            .map(|(_, summary)| summary),
+    );
+    let image_finished = reanimated_v1(&imaged, actor, image);
+    finished_verdicts_v1(
+        &mut wrong,
+        "R10h 1: the Metamorph copying the Phantasmal Image of Three Steps Ahead's copy of Mind \
+         Stone, which Saheeli made Llanowar Elves",
+        &image_finished,
+        &[],
+    );
+    let image_departed = departed(&image_finished);
+    finished_verdicts_v1(
+        &mut wrong,
+        "R10h 2: that game after Lightning Bolt killed the token, which only the Image copied",
+        &image_departed,
+        &[],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &image_departed,
+        marker,
+        &[
+            (
+                "R10h 3: that departed game, Three Steps Ahead's target row naming the plain \
+                 Elves",
+                plain_target,
+                true,
+            ),
+            (
+                "R10h 4: that departed game, the target row naming the plain Elves, then restored",
+                restored,
+                false,
+            ),
+        ],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &image_departed,
+        evidence.map(|(application, _)| application),
+        &[(
+            "R10h 5: that departed game, Saheeli's application record replaced by an unrelated row",
+            unrelated,
+            true,
+        )],
+    );
+    finished_relabeled_verdict_v1(
+        &mut wrong,
+        "R10h 6: that departed game, rebuilt",
+        actor,
+        &image_departed,
+    );
+
+    // A Mockingbird copies the token.
+    let mut birded = state.clone();
+    let bird = r9_mockingbird_copying_v1(&mut birded, actor, token);
+    r10d_fact_v1(
+        &mut wrong,
+        "R10h facts 3",
+        r10h_entry_facts_v1(&birded, bird, token, "creature_grant_v1").map(|(_, summary)| summary),
+    );
+    let bird_finished = reanimated_v1(&birded, actor, bird);
+    finished_verdicts_v1(
+        &mut wrong,
+        "R10h 7: the Metamorph copying the Mockingbird that copied Three Steps Ahead's copy of \
+         Mind Stone, which Saheeli made Llanowar Elves",
+        &bird_finished,
+        &[],
+    );
+    let bird_departed = departed(&bird_finished);
+    finished_verdicts_v1(
+        &mut wrong,
+        "R10h 8: that game after Lightning Bolt killed the token, which only the Mockingbird \
+         copied",
+        &bird_departed,
+        &[],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &bird_departed,
+        marker,
+        &[
+            (
+                "R10h 9: that departed game, Three Steps Ahead's target row naming the plain Elves",
+                plain_target,
+                true,
+            ),
+            (
+                "R10h 10: that departed game, the target row naming the plain Elves, then restored",
+                restored,
+                false,
+            ),
+        ],
+    );
+
+    // The opponent's Absorbing Man copies the token.
+    let mut absorbing_game = state.clone();
+    let absorbing = put(
+        &mut absorbing_game,
+        actor.opponent(),
+        "Absorbing Man",
+        Zone::Battlefield,
+    );
+    let absorbed = continued_v1(&absorbing_game, |game| {
+        r10h_absorbing_turns_v1(game, actor, absorbing, token)
+    });
+    r10d_fact_v1(
+        &mut wrong,
+        "R10h facts 4",
+        absorbed
+            .as_ref()
+            .map_err(|reason| format!("not reached: {reason}"))
+            .and_then(|game| r10h_absorbing_facts_v1(game, absorbing, token)),
+    );
+    let absorbing_finished = absorbed
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|game| reanimated_v1(game, actor, absorbing));
+    finished_verdicts_v1(
+        &mut wrong,
+        "R10h 11: on the actor's next turn the Metamorph copying the opponent's Absorbing Man, \
+         which copied Three Steps Ahead's copy of Mind Stone, which Saheeli made Llanowar Elves",
+        &absorbing_finished,
+        &[],
+    );
+    let absorbing_departed = departed(&absorbing_finished);
+    finished_verdicts_v1(
+        &mut wrong,
+        "R10h 12: that game after Lightning Bolt killed the token, which only Absorbing Man \
+         copied",
+        &absorbing_departed,
+        &[],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &absorbing_departed,
+        marker,
+        &[
+            (
+                "R10h 13: that departed game, Three Steps Ahead's target row naming the plain \
+                 Elves",
+                plain_target,
+                true,
+            ),
+            (
+                "R10h 14: that departed game, the target row naming the plain Elves, then restored",
+                restored,
+                false,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 10h of PR #1173 (rulings 1445-1454): a receipt-free intermediate.
+/// As in round 10d, Saheeli's -2 makes `actor`'s Mind Stone a copy of
+/// Llanowar Elves, an artifact in addition, and Three Steps Ahead copies
+/// Mind Stone. A second Three Steps Ahead copies that first token before it
+/// departs, so the second token inherits the added Artifact type through
+/// the first, which nothing else copies or records. The reanimated
+/// Phyrexian Metamorph copies the second token. The first token's
+/// modifications are demanded downstream but stand only by its own
+/// supporting copy, found by a visited search through strictly earlier
+/// receipt-free creations that spends no authentication depth per
+/// generation.
+///
+/// - R10h facts 5, R10h 15 to 20: the two copies, each cast with one target
+///   row (Mind Stone, then the first copy), both receipt-free artifact Elves
+///   tokens. The Metamorph copying the second copy holds (15), and after
+///   Lightning Bolt killed the first copy (16). That departed game is
+///   refused with the first or the second Three Steps Ahead's target row
+///   naming the plain Elves (17, 18), holds with the first restored (19),
+///   and holds under B21 (20).
+/// - R10h facts 6, R10h 21 and 22: Three Steps Ahead copying a plain Elves,
+///   and a second copying that plain token. After the Bolt killed the first
+///   copy the Metamorph copying the second holds (21); with the second
+///   token's installed modifications and the Metamorph's values given the
+///   added Artifact type, refused (22): a demand downstream of an
+///   unobserved intermediate is no support.
+/// - R10h facts 7, R10h 23 to 25: ten Three Steps Ahead copies, each of the
+///   permanent before, from the Saheeli-modified Mind Stone. The Metamorph
+///   copying the tenth holds (23), and after the Bolt killed the first
+///   (24); with the first cast's target row naming the plain Elves, refused
+///   (25).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round10h_popular_three_steps_unobserved_intermediate() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let elves_def = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
+    let (mut state, [stone, elves]) = r10d_saheeli_stone_v1(actor);
+    let first = r9_three_steps_copying_v1(&mut state, actor, stone);
+    let second = r9_three_steps_copying_v1(&mut state, actor, first.1);
+    let facts = r10h_chain_facts_v1(&state, stone, &[first, second], true);
+    r10d_fact_v1(
+        &mut wrong,
+        "R10h facts 5",
+        facts
+            .as_ref()
+            .map(|(_, summary)| summary.clone())
+            .map_err(Clone::clone),
+    );
+    let markers = facts.ok().map(|(markers, _)| markers);
+    let marker = |index: usize| {
+        markers
+            .as_ref()
+            .and_then(|markers| markers.get(index).copied())
+    };
+    let plain_target: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| r10h_retargeted_v1(game, at, elves);
+    let restored: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| r10h_restored_v1(game, at, elves);
+    let finished = reanimated_v1(&state, actor, second.1);
+    finished_verdicts_v1(
+        &mut wrong,
+        "R10h 15: the Metamorph copying the second Three Steps Ahead copy, of the first, of Mind \
+         Stone, which Saheeli made Llanowar Elves",
+        &finished,
+        &[],
+    );
+    let departed = finished
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|game| r10d_bolted_v1(game, actor, first.1));
+    finished_verdicts_v1(
+        &mut wrong,
+        "R10h 16: that game after Lightning Bolt killed the first copy, which nothing else copied",
+        &departed,
+        &[],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &departed,
+        marker(0),
+        &[(
+            "R10h 17: that departed game, the first Three Steps Ahead's target row naming the \
+             plain Elves",
+            plain_target,
+            true,
+        )],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &departed,
+        marker(1),
+        &[(
+            "R10h 18: that departed game, the second Three Steps Ahead's target row naming the \
+             plain Elves",
+            plain_target,
+            true,
+        )],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &departed,
+        marker(0),
+        &[(
+            "R10h 19: that departed game, the first target row naming the plain Elves, then \
+             restored",
+            restored,
+            false,
+        )],
+    );
+    finished_relabeled_verdict_v1(
+        &mut wrong,
+        "R10h 20: that departed game, rebuilt",
+        actor,
+        &departed,
+    );
+
+    // A plain chain: Three Steps Ahead copying a plain Elves, then its copy.
+    let mut plain = ready_v1(actor);
+    let plain_elves = put(&mut plain, actor, "Llanowar Elves", Zone::Battlefield);
+    let plain_first = r9_three_steps_copying_v1(&mut plain, actor, plain_elves);
+    let plain_second = r9_three_steps_copying_v1(&mut plain, actor, plain_first.1);
+    r10d_fact_v1(
+        &mut wrong,
+        "R10h facts 6",
+        r10h_chain_facts_v1(&plain, plain_elves, &[plain_first, plain_second], false)
+            .map(|(_, summary)| summary),
+    );
+    let claimed = serde_json::to_value(crate::copy_entry_v1::CopiableValuesV1 {
+        card_def: elves_def,
+        face_index: 0,
+        mods: crate::eternal_cube_c8b_v1::C8bCopyModsV1 {
+            added_artifact: true,
+            ..Default::default()
+        },
+        copied_end_step_sacrifices_v1: 0,
+        copied_nightmare_v1: false,
+        prototyped: false,
+    })
+    .unwrap();
+    let plain_departed = reanimated_v1(&plain, actor, plain_second.1)
+        .and_then(|game| r10d_bolted_v1(&game, actor, plain_first.1));
+    let unchanged: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| game.clone();
+    let claim: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| r10d_claimed_v1(game, plain_second.1, &claimed, true);
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &plain_departed,
+        Some(0),
+        &[
+            (
+                "R10h 21: the Metamorph copying the second copy of a plain chain, after Lightning \
+                 Bolt killed the first copy",
+                unchanged,
+                false,
+            ),
+            (
+                "R10h 22: that departed game, the second token's installed modifications and the \
+                 Metamorph's values with the added Artifact type",
+                claim,
+                true,
+            ),
+        ],
+    );
+
+    // Ten generations of Three Steps Ahead copies.
+    let (mut long, [long_stone, long_elves]) = r10d_saheeli_stone_v1(actor);
+    let mut links = Vec::new();
+    let mut source = long_stone;
+    for _ in 0..10 {
+        let link = r9_three_steps_copying_v1(&mut long, actor, source);
+        source = link.1;
+        links.push(link);
+    }
+    let long_facts = r10h_chain_facts_v1(&long, long_stone, &links, true);
+    r10d_fact_v1(
+        &mut wrong,
+        "R10h facts 7",
+        long_facts
+            .as_ref()
+            .map(|(_, summary)| summary.clone())
+            .map_err(Clone::clone),
+    );
+    let long_marker = long_facts
+        .ok()
+        .and_then(|(markers, _)| markers.first().copied());
+    let long_finished = reanimated_v1(&long, actor, source);
+    finished_verdicts_v1(
+        &mut wrong,
+        "R10h 23: the Metamorph copying the tenth of ten Three Steps Ahead copies, each of the \
+         permanent before, from Mind Stone, which Saheeli made Llanowar Elves",
+        &long_finished,
+        &[],
+    );
+    let long_departed = long_finished
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|game| r10d_bolted_v1(game, actor, links[0].1));
+    finished_verdicts_v1(
+        &mut wrong,
+        "R10h 24: that game after Lightning Bolt killed the first copy",
+        &long_departed,
+        &[],
+    );
+    let long_plain_target: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| r10h_retargeted_v1(game, at, long_elves);
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &long_finished,
+        long_marker,
+        &[(
+            "R10h 25: the Metamorph copying the tenth copy, the first cast's target row naming the \
+             plain Elves",
+            long_plain_target,
+            true,
+        )],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
