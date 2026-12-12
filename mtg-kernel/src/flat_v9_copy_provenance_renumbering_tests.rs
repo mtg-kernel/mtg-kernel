@@ -15688,6 +15688,11 @@ enum R14aSpriteV1 {
     /// the Aura's controller's opponent; in the Reanimate game, the Aura's
     /// controller.
     AnsweredNecromancy(bool),
+    /// Round 15j of PR #1173 (rulings 1725-1732): as `AnsweredNecromancy`,
+    /// the answer a Faerie Mastermind cast with its own flash, which
+    /// resolves onto the battlefield under the active player before the
+    /// trigger returns the Sprite, and stays.
+    FlashedNecromancy(bool),
     /// Round 15g runs the same games with a cycling trigger instead.
     CycleDecree,
 }
@@ -15730,6 +15735,7 @@ fn r14a_setup_v1(
         }
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
+        | R14aSpriteV1::FlashedNecromancy(_)
         | R14aSpriteV1::Reanimate => {
             put(state, opponent, "Spellstutter Sprite", Zone::Graveyard);
         }
@@ -19948,7 +19954,10 @@ fn sprite_answered_v1(
 /// from that player's graveyard, returned by `player`'s Necromancy (its
 /// trigger aimed at the Sprite) or Reanimate. Round 15a (rulings
 /// 1689-1696): that trigger answered by the active player's Dark Ritual,
-/// which completes first (`R14aSpriteV1::AnsweredNecromancy`). Plays on to
+/// which completes first (`R14aSpriteV1::AnsweredNecromancy`). Round 15j
+/// (rulings 1725-1732): or by the active player's Faerie Mastermind, cast
+/// with its own flash, which resolves onto the battlefield first
+/// (`R14aSpriteV1::FlashedNecromancy`). Plays on to
 /// a priority with `waiting` holding again and neither `spell`, the Sprite,
 /// nor what delivered it (Necromancy's trigger included) on the stack,
 /// wherever the Sprite then is. Returns the Sprite and the legal targets its
@@ -19978,6 +19987,7 @@ fn sprite_delivered_v1(
     let sprite = match delivery {
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
+        | R14aSpriteV1::FlashedNecromancy(_)
         | R14aSpriteV1::Reanimate => game.players[player.opponent().index()]
             .graveyard
             .iter()
@@ -20017,7 +20027,9 @@ fn sprite_delivered_v1(
             cast_v1(game, show, &[]);
             Some(show)
         }
-        R14aSpriteV1::Necromancy(_) | R14aSpriteV1::AnsweredNecromancy(_) => {
+        R14aSpriteV1::Necromancy(_)
+        | R14aSpriteV1::AnsweredNecromancy(_)
+        | R14aSpriteV1::FlashedNecromancy(_) => {
             let necromancy = put(game, player, "Necromancy", Zone::Hand);
             add_mana_v1(game, player, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
             cast_v1(game, necromancy, &[]);
@@ -20032,7 +20044,8 @@ fn sprite_delivered_v1(
     };
     // Round 15a: at the active player's first priority with the Aura's
     // trigger on top, aimed at the Sprite, that player casts Dark Ritual.
-    if let (R14aSpriteV1::AnsweredNecromancy(_), Some(aura)) = (delivery, deliverer) {
+    // Round 15j: or Faerie Mastermind.
+    if let (Some(answer), Some(aura)) = (r15j_answer_name_v1(delivery), deliverer) {
         let responder = game.active_player;
         run_until_v1(
             game,
@@ -20060,9 +20073,13 @@ fn sprite_delivered_v1(
                 _ => None,
             },
         );
-        let ritual = put(game, responder, "Dark Ritual", Zone::Hand);
-        add_mana_v1(game, responder, &[(ManaColor::B, 1)]);
-        cast_v1(game, ritual, &[]);
+        let card = put(game, responder, answer, Zone::Hand);
+        if answer == "Faerie Mastermind" {
+            add_mana_v1(game, responder, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        } else {
+            add_mana_v1(game, responder, &[(ManaColor::B, 1)]);
+        }
+        cast_v1(game, card, &[]);
     }
     let offered = std::cell::RefCell::new(Vec::new());
     run_until_v1(
@@ -21819,6 +21836,7 @@ fn r14a_rows_v1(
         }
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
+        | R14aSpriteV1::FlashedNecromancy(_)
         | R14aSpriteV1::Reanimate => (Zone::Graveyard, controller.opponent()),
     };
     let (targeted, countered) =
@@ -21840,6 +21858,7 @@ fn r14a_rows_v1(
         }
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
+        | R14aSpriteV1::FlashedNecromancy(_)
         | R14aSpriteV1::Reanimate => {
             assert!(uncast, "no cast of the Sprite");
             r14j_returner_rows_v1(game, controller, delivery, sprite_entry);
@@ -21852,6 +21871,7 @@ fn r14a_rows_v1(
         | R14aSpriteV1::ShowAndTell
         | R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
+        | R14aSpriteV1::FlashedNecromancy(_)
         | R14aSpriteV1::Reanimate => assert_eq!(died, None, "the Sprite stayed"),
         R14aSpriteV1::Flash | R14aSpriteV1::Plague => {
             let died = died.expect("the Sprite left before its trigger targeted");
@@ -21916,7 +21936,8 @@ fn r14a_rows_v1(
 ///   engine's pair naming that Aura incarnation and the Sprite's entering
 ///   one (`eternal_cube_c5c_v1`, `necromancies`). Round 15a (rulings
 ///   1689-1696): answered, the Dark Ritual's rows by `r15a_answer_rows_v1`
-///   are the only such rows between.
+///   are the only such rows between. Round 15j (rulings 1725-1732): or the
+///   Faerie Mastermind's.
 /// - Reanimate: its latest published cast by `controller` before the
 ///   Sprite's entry, then, after the entry, the one life loss in the game,
 ///   of 2 (the Sprite's mana value) by `controller`, and Reanimate's one
@@ -21932,7 +21953,9 @@ fn r14j_returner_rows_v1(
 ) -> (ObjectId, [usize; 2]) {
     let history = &game.engine.event_history;
     let necromancy = match delivery {
-        R14aSpriteV1::Necromancy(_) | R14aSpriteV1::AnsweredNecromancy(_) => true,
+        R14aSpriteV1::Necromancy(_)
+        | R14aSpriteV1::AnsweredNecromancy(_)
+        | R14aSpriteV1::FlashedNecromancy(_) => true,
         R14aSpriteV1::Reanimate => false,
         other => panic!("{other:?} returns no Sprite"),
     };
@@ -21979,9 +22002,11 @@ fn r14j_returner_rows_v1(
             }) if *controller_before == controller
         ));
         // Round 15a: answered, only the Dark Ritual's rows lie between.
+        // Round 15j: or the Faerie Mastermind's.
         let quiet = match delivery {
-            R14aSpriteV1::AnsweredNecromancy(_) => {
-                let [answer, answered] = r15a_answer_rows_v1(game, [entered, sprite_entry]);
+            R14aSpriteV1::AnsweredNecromancy(_) | R14aSpriteV1::FlashedNecromancy(_) => {
+                let [answer, answered] =
+                    r15a_answer_rows_v1(game, delivery, [entered, sprite_entry]);
                 !crossed(entered + 1..answer) && !crossed(answered + 1..sprite_entry)
             }
             _ => !crossed(entered + 1..sprite_entry),
@@ -22125,7 +22150,8 @@ fn r14a_verdicts_v1(
 
 /// Round 14j of PR #1173 (rulings 1659-1668): `state` unchanged, or, for a
 /// responding Necromancy played through its cleanup
-/// (`R14aSpriteV1::Necromancy(true)`, round 15a also answered), played on to
+/// (`R14aSpriteV1::Necromancy(true)`, round 15a also answered, round 15j
+/// also flashed), played on to
 /// idle in the next turn's first main phase. Necromancy cast as though it
 /// had flash is sacrificed at the next cleanup, and its leave trigger has
 /// the returned Sprite's controller sacrifice it: the Aura's one move there,
@@ -22133,7 +22159,9 @@ fn r14a_verdicts_v1(
 fn r14j_cleaned_up_v1(mut state: GameState, delivery: R14aSpriteV1) -> GameState {
     if !matches!(
         delivery,
-        R14aSpriteV1::Necromancy(true) | R14aSpriteV1::AnsweredNecromancy(true)
+        R14aSpriteV1::Necromancy(true)
+            | R14aSpriteV1::AnsweredNecromancy(true)
+            | R14aSpriteV1::FlashedNecromancy(true)
     ) {
         return state;
     }
@@ -22203,6 +22231,9 @@ fn r14j_edit_v1(
 ///   Sprite's return, still on the stack above the trigger there, and its
 ///   published cast naming its next stack generation, so its departure is
 ///   not of that cast's incarnation.
+/// - Round 15j (rulings 1725-1732), answered by the active player's Faerie
+///   Mastermind: the same two edits of its entry and cast, and its entry
+///   under the other player, not its cast's controller.
 fn r14j_edits_v1(
     game: &GameState,
     delivery: R14aSpriteV1,
@@ -22210,7 +22241,10 @@ fn r14j_edits_v1(
 ) -> Vec<R14jEditV1> {
     if !matches!(
         delivery,
-        R14aSpriteV1::Necromancy(_) | R14aSpriteV1::AnsweredNecromancy(_) | R14aSpriteV1::Reanimate
+        R14aSpriteV1::Necromancy(_)
+            | R14aSpriteV1::AnsweredNecromancy(_)
+            | R14aSpriteV1::FlashedNecromancy(_)
+            | R14aSpriteV1::Reanimate
     ) {
         return Vec::new();
     }
@@ -22248,7 +22282,7 @@ fn r14j_edits_v1(
     // Round 15a: the answering Dark Ritual still on the stack at the return,
     // or its cast naming another stack generation than the one it left.
     if let R14aSpriteV1::AnsweredNecromancy(_) = delivery {
-        let [answer, answered] = r15a_answer_rows_v1(game, [at, sprite_entry]);
+        let [answer, answered] = r15a_answer_rows_v1(game, delivery, [at, sprite_entry]);
         edits.extend([
             r14j_edit_v1(
                 "the answering Ritual's departure moved after the Sprite's return",
@@ -22268,9 +22302,43 @@ fn r14j_edits_v1(
             ),
         ]);
     }
+    // Round 15j: the answering Faerie Mastermind still on the stack at the
+    // return, its cast naming another stack generation than the one it
+    // left, or its entry under the other player than its cast's.
+    if let R14aSpriteV1::FlashedNecromancy(_) = delivery {
+        let [answer, answered] = r15a_answer_rows_v1(game, delivery, [at, sprite_entry]);
+        let other = game.active_player.opponent();
+        edits.extend([
+            r14j_edit_v1(
+                "the answering Mastermind's entry moved after the Sprite's return",
+                move |state| with_history_row_moved_v1(state, answered, sprite_entry),
+            ),
+            r14j_edit_v1(
+                "the answering Mastermind's published cast naming its next stack generation",
+                move |state| {
+                    with_history_row_v1(state, answer, |row| {
+                        let named = &mut row["PublishedCastIdentityV1"]["receipt"]
+                            ["stack_zone_change_count"];
+                        if let Some(generation) = named.as_u64() {
+                            *named = (generation + 1).into();
+                        }
+                    })
+                },
+            ),
+            r14j_edit_v1(
+                "the answering Mastermind's entry under the other player",
+                move |state| {
+                    with_history_row_v1(state, answered, |row| {
+                        row["ZoneChange"]["controller_before"] = serde_json::json!(other);
+                    })
+                },
+            ),
+        ]);
+    }
     match delivery {
         R14aSpriteV1::Necromancy(after_cleanup)
-        | R14aSpriteV1::AnsweredNecromancy(after_cleanup) => {
+        | R14aSpriteV1::AnsweredNecromancy(after_cleanup)
+        | R14aSpriteV1::FlashedNecromancy(after_cleanup) => {
             edits.push(r14j_edit_v1(
                 "the responding Aura's entry moved after the Sprite's return",
                 move |state| with_history_row_moved_v1(state, at, sprite_entry),
@@ -22352,7 +22420,9 @@ fn r14a_departed_necromancy_v1(delivery: R14aSpriteV1, label: &str) {
     let pairs = &game.eternal_v1.as_ref().unwrap().c5c.necromancies;
     let responding = usize::from(matches!(
         delivery,
-        R14aSpriteV1::Necromancy(_) | R14aSpriteV1::AnsweredNecromancy(_)
+        R14aSpriteV1::Necromancy(_)
+            | R14aSpriteV1::AnsweredNecromancy(_)
+            | R14aSpriteV1::FlashedNecromancy(_)
     ));
     assert_eq!(pairs.len(), responding, "the Necromancy pairs: {pairs:?}");
     assert!(matches!(
@@ -22724,8 +22794,15 @@ fn flat_v9_round14j_eternal_teferi_reanimate_returns_opposing_sprite_below_reani
 /// has priority first once the trigger waits), its `SpellCast` row next, and
 /// its one move, from the stack to the graveyard, before the return, with no
 /// zone change, cast, publication or step boundary from the cast to that
-/// move. Returns the cast and the move.
-fn r15a_answer_rows_v1(game: &GameState, [entered, sprite_entry]: [usize; 2]) -> [usize; 2] {
+/// move. Round 15j (rulings 1725-1732): for `R14aSpriteV1::FlashedNecromancy`,
+/// of Faerie Mastermind, its one move from the stack onto the battlefield
+/// under the active player. Returns the cast and the move.
+fn r15a_answer_rows_v1(
+    game: &GameState,
+    delivery: R14aSpriteV1,
+    [entered, sprite_entry]: [usize; 2],
+) -> [usize; 2] {
+    let answer = r15j_answer_name_v1(delivery).expect("an answered Necromancy");
     let history = &game.engine.event_history;
     let casts: Vec<usize> = (entered + 1..sprite_entry)
         .filter(|&at| {
@@ -22741,7 +22818,7 @@ fn r15a_answer_rows_v1(game: &GameState, [entered, sprite_entry]: [usize; 2]) ->
     let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(cast) else {
         unreachable!()
     };
-    assert_eq!(game.objects.get(receipt.spell).name, "Dark Ritual");
+    assert_eq!(game.objects.get(receipt.spell).name, answer);
     assert_eq!(
         receipt.controller, game.active_player,
         "the active player answered"
@@ -22751,15 +22828,24 @@ fn r15a_answer_rows_v1(game: &GameState, [entered, sprite_entry]: [usize; 2]) ->
         Some(CommittedEvent::SpellCast { spell, .. }) if *spell == receipt.spell
     ));
     let [answered] = r9e_moves_v1(game, receipt.spell, 0..history.len())[..] else {
-        panic!("the answering Ritual left the stack once")
+        panic!("the answering {answer} left the stack once")
+    };
+    // Round 15j: the Mastermind resolves onto the battlefield under its
+    // caster, the active player.
+    let flashed = matches!(delivery, R14aSpriteV1::FlashedNecromancy(_));
+    let to = if flashed {
+        Zone::Battlefield
+    } else {
+        Zone::Graveyard
     };
     assert!(matches!(
         history.get(answered),
         Some(CommittedEvent::ZoneChange {
             from: Zone::Stack,
-            to: Zone::Graveyard,
+            to: left_for,
+            controller_before,
             ..
-        })
+        }) if *left_for == to && (!flashed || *controller_before == game.active_player)
     ));
     assert!(cast + 1 < answered && answered < sprite_entry);
     assert!(!(cast + 2..answered).any(|at| {
@@ -22775,16 +22861,20 @@ fn r15a_answer_rows_v1(game: &GameState, [entered, sprite_entry]: [usize; 2]) ->
 /// returned by a Necromancy whose trigger the active player answered, the
 /// verdict on the finished game with the answering Ritual's departure moved
 /// after the Sprite's return at `sprite_entry` (refused by `r14j_edits_v1`)
-/// and moved back to its place: held. Nothing for another delivery.
+/// and moved back to its place: held. Round 15j (rulings 1725-1732): the
+/// answering Faerie Mastermind's entry likewise. Nothing for another
+/// delivery.
 fn r15a_restored_verdict_v1(
     wrong: &mut Vec<String>,
     label: &str,
     (game, finished): (&GameState, &Result<GameState, String>),
     (delivery, [sprite_entry, targeted]): (R14aSpriteV1, [usize; 2]),
 ) {
-    if !matches!(delivery, R14aSpriteV1::AnsweredNecromancy(_)) {
-        return;
-    }
+    let moved = match delivery {
+        R14aSpriteV1::AnsweredNecromancy(_) => "the answering Ritual's departure",
+        R14aSpriteV1::FlashedNecromancy(_) => "the answering Mastermind's entry",
+        _ => return,
+    };
     let Some(CommittedEvent::Targeted {
         targeting_controller: controller,
         ..
@@ -22793,10 +22883,8 @@ fn r15a_restored_verdict_v1(
         unreachable!()
     };
     let (_, [_, entered]) = r14j_returner_rows_v1(game, *controller, delivery, sprite_entry);
-    let [_, answered] = r15a_answer_rows_v1(game, [entered, sprite_entry]);
-    let label = format!(
-        "{label}: the answering Ritual's departure moved after the Sprite's return and back"
-    );
+    let [_, answered] = r15a_answer_rows_v1(game, delivery, [entered, sprite_entry]);
+    let label = format!("{label}: {moved} moved after the Sprite's return and back");
     match finished {
         Ok(done) => {
             let pending = with_history_row_moved_v1(done, answered, sprite_entry);
@@ -22870,6 +22958,82 @@ fn flat_v9_round15a_eternal_answered_necromancy_below_reanimate_after_cleanup() 
         R14aSpriteV1::AnsweredNecromancy(true),
         "R15a the actor's Necromancy, answered by its own Dark Ritual, returned the opponent's \
          Sprite, countering Dark Ritual below Reanimate, after the responding Aura's cleanup",
+    );
+}
+
+/// Round 15j of PR #1173 (rulings 1725-1732): the card the active player
+/// answers a returning Necromancy's trigger with: Dark Ritual (round 15a)
+/// or Faerie Mastermind, cast with its own flash. None for another delivery.
+fn r15j_answer_name_v1(delivery: R14aSpriteV1) -> Option<&'static str> {
+    match delivery {
+        R14aSpriteV1::AnsweredNecromancy(_) => Some("Dark Ritual"),
+        R14aSpriteV1::FlashedNecromancy(_) => Some("Faerie Mastermind"),
+        _ => None,
+    }
+}
+
+/// Round 15j of PR #1173 (rulings 1725-1732): the R15a opposing Necromancy
+/// game, with the actor, the active player, answering that Necromancy's
+/// trigger, aimed at the actor's Sprite, with Faerie Mastermind, cast with
+/// its own flash, which resolves onto the battlefield under the actor
+/// first and stays. That entry is the latest one before the Sprite's
+/// return; the responding Aura's pair retained.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round15j_eternal_flashed_creature_above_opposing_necromancy_returns_sprite() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::FlashedNecromancy(false),
+        "R15j the opponent's Necromancy, answered by the actor's Faerie Mastermind, returned \
+         the actor's Sprite, countering Dark Ritual below Necromancy",
+    );
+}
+
+/// Round 15j: as above, played on through the responding Aura's cleanup
+/// sacrifice and its leave trigger's sacrifice of the Sprite.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round15j_eternal_flashed_creature_above_opposing_necromancy_after_cleanup() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::FlashedNecromancy(true),
+        "R15j the opponent's Necromancy, answered by the actor's Faerie Mastermind, returned \
+         the actor's Sprite, countering Dark Ritual below Necromancy, after the responding \
+         Aura's cleanup",
+    );
+}
+
+/// Round 15j: the R15a Reanimate game's Necromancy, with the actor
+/// answering its own Necromancy's trigger, aimed at the opponent's Sprite,
+/// with Faerie Mastermind, cast with its own flash, which resolves onto the
+/// battlefield under the actor first and stays; the responding Aura's pair
+/// retained.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round15j_eternal_flashed_creature_above_own_necromancy_below_reanimate() {
+    r14a_reanimate_v1(
+        R14aSpriteV1::FlashedNecromancy(false),
+        "R15j the actor's Necromancy, answered by its own Faerie Mastermind, returned the \
+         opponent's Sprite, countering Dark Ritual below Reanimate",
+    );
+}
+
+/// Round 15j: as above, played on through the responding Aura's cleanup
+/// sacrifice and its leave trigger's sacrifice of the Sprite.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round15j_eternal_flashed_creature_above_own_necromancy_after_cleanup() {
+    r14a_reanimate_v1(
+        R14aSpriteV1::FlashedNecromancy(true),
+        "R15j the actor's Necromancy, answered by its own Faerie Mastermind, returned the \
+         opponent's Sprite, countering Dark Ritual below Reanimate, after the responding \
+         Aura's cleanup",
     );
 }
 
