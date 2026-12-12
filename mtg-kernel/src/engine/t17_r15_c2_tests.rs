@@ -963,6 +963,73 @@ mod limited {
     }
 
     #[test]
+    fn fomo_untap_crossing_stops_before_granting_extra_combat() {
+        use crate::eternal_cards_v1::EternalOpV1;
+        use crate::eternal_cube_c9a_v1::C9aOpV1;
+        use crate::standard_cards_v1::StandardOpV1;
+
+        // The two printings live in separate catalogs. Use a paid Pole as the
+        // source contract for the real attack effect in the FDN fixture.
+        let (mut state, host, poles) = tapped_creature_with_fishing_poles();
+        for name in [
+            "Island",
+            "Llanowar Elves",
+            "Fishing Pole",
+            "Banishing Light",
+        ] {
+            put(&mut state, P0, name, Zone::Graveyard);
+        }
+        assert!(crate::eternal_cards_v1::controller_has_delirium(P0, &state));
+        let source = poles[0];
+        let target = Target::Object(host);
+        let mut ctx = ExecCtx::no_targets(source, P0);
+        ctx.ability_source_contract = Some(AbilitySourceContractV4::capture(&state, source));
+        ctx.targets.push(target);
+        ctx.target_contracts
+            .push(StackTargetContractV4::capture(&state, target));
+        let op = EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::C9aV1(
+            C9aOpV1::FomoAttackTriggerV1,
+        )));
+        let combats = |state: &GameState| {
+            state
+                .eternal_v1
+                .as_ref()
+                .map_or(0, |e| e.c9a.extra_combat_phases)
+        };
+        assert_eq!(combats(&state), 0);
+        for capture in [None, Some(poles[0]), Some(poles[1])] {
+            let ((fit, completed), (crossed, stopped)) = at_bound(
+                &state,
+                source,
+                |state| effect::try_execute_v1(&op, &ctx, state),
+                |event| match event {
+                    CommittedEvent::FishingPoleJournalV39 { journal } => match journal.as_ref() {
+                        JournalV39::Untapped { host: original, .. } => {
+                            capture.is_none() && original.source == host
+                        }
+                        JournalV39::Captured { pole, .. } => capture == Some(pole.source),
+                        _ => false,
+                    },
+                    _ => false,
+                },
+            );
+            completed.unwrap();
+            assert!(stopped.is_err());
+            assert!(!fit.objects.get(host).tapped);
+            assert!(!crossed.objects.get(host).tapped);
+            assert_eq!(combats(&fit), 1);
+            assert_eq!(combats(&crossed), 0);
+        }
+
+        // An uncrossed stun replacement still allows the additional combat.
+        state.objects.get_mut(host).counters.stun = 1;
+        effect::try_execute_v1(&op, &ctx, &mut state).unwrap();
+        assert!(state.objects.get(host).tapped);
+        assert_eq!(state.objects.get(host).counters.stun, 0);
+        assert_eq!(combats(&state), 1);
+    }
+
+    #[test]
     fn legolas_untap_crossing_stops_before_granting_reflexes() {
         // The two cards live in separate catalogs. Drive the real effect
         // directly against a metered untap, without adding a card to FDN.
@@ -1397,6 +1464,113 @@ mod eternal {
         deferred_sites_v1::take();
         let decision = answer_and_advance(state, action);
         (decision, deferred_sites_v1::take())
+    }
+
+    #[test]
+    fn suspend_exile_crossing_stops_before_time_counters_and_tracking() {
+        for (name, amount) in [("Gaea's Will", 4), ("Rift Sower", 2)] {
+            let mut state = world();
+            let card = put(&mut state, P0, name, Zone::Hand);
+            state.players[P0.index()].mana_pool[ManaColor::G.pool_index()] = 1;
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { activatable_abilities, .. }
+                    if activatable_abilities.contains(&(card, 0))
+            ));
+
+            let ((fit, completed), (crossed, stopped)) = at_bound(
+                &state,
+                card,
+                |branch| step(branch, Action::ActivateAbility(card, 0)),
+                zone_receipt(card, Zone::Hand, Zone::Exile),
+            );
+            completed.unwrap();
+            stopped.unwrap();
+            for branch in [&fit, &crossed] {
+                assert_eq!(branch.objects.get(card).zone, Zone::Exile);
+                assert_eq!(
+                    branch.players[P0.index()].mana_pool[ManaColor::G.pool_index()],
+                    0
+                );
+                assert!(branch.stack.is_empty());
+            }
+            let link = ObjectLinkV4 {
+                object: card,
+                zone_change_count: fit.objects.get(card).zone_change_count,
+            };
+            assert_eq!(fit.objects.get(card).v4.time_counters_v1, amount);
+            assert_eq!(fit.eternal_v1.as_ref().unwrap().e7a.suspended, [link]);
+            assert_eq!(crossed.objects.get(card).v4.time_counters_v1, 0);
+            assert!(crossed
+                .eternal_v1
+                .as_ref()
+                .is_none_or(|e| e.e7a.suspended.is_empty()));
+        }
+    }
+
+    #[test]
+    fn spider_man_copied_chapter_crossing_stops_before_reflexive_exile() {
+        use crate::eternal_cards_v1::EternalOpV1;
+        use crate::eternal_cube_c8b_v1::C8bOpV1;
+        use crate::standard_cards_v1::StandardOpV1;
+
+        let mut state = world();
+        let donor = put(&mut state, P1, "Summon: Bahamut", Zone::Graveyard);
+        let card = ObjectLinkV4 {
+            object: donor,
+            zone_change_count: state.objects.get(donor).zone_change_count,
+        };
+        let spider = put(&mut state, P0, "Superior Spider-Man", Zone::Hand);
+        let pool = &mut state.players[P0.index()].mana_pool;
+        pool[ManaColor::U.pool_index()] = 1;
+        pool[ManaColor::B.pool_index()] = 1;
+        pool[ManaColor::C.pool_index()] = 2;
+        cast(&mut state, spider);
+        before_resolution(&mut state, spider, StackItemKind::Spell, &[]);
+        step(&mut state, Action::Pass).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseEffectOption { source, option_count: 2, .. } if source == spider
+        ));
+
+        // The first chapter follows the copy receipt and precedes the reflexive trigger.
+        let ((fit, completed), (crossed, stopped)) = at_bound(
+            &state,
+            spider,
+            |state| step(state, Action::ChooseEffectOption(1)),
+            |event| {
+                matches!(event, CommittedEvent::SagaChapter { source, chapter: 1, .. }
+                if *source == spider)
+            },
+        );
+        completed.unwrap();
+        stopped.unwrap();
+        for branch in [&fit, &crossed] {
+            assert_eq!(branch.objects.get(spider).counters.lore, 1);
+            assert_eq!(branch.objects.get(donor).zone, Zone::Graveyard);
+            assert_eq!(
+                branch.objects.get(donor).zone_change_count,
+                card.zone_change_count
+            );
+            assert!(branch
+                .engine
+                .event_history
+                .range_v2(state.engine.event_history.len()..)
+                .iter()
+                .any(|event| matches!(event, CommittedEvent::CopyEntryProvenanceV1 { .. })));
+        }
+        let exile = EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::C8bV1(
+            C8bOpV1::SuperiorSpiderManExileV1 { card },
+        )));
+        assert!(fit
+            .engine
+            .pending_triggers
+            .iter()
+            .any(|trigger| trigger.source == spider && trigger.effect == exile));
+        assert_eq!(
+            crossed.engine.pending_triggers,
+            state.engine.pending_triggers
+        );
     }
 
     #[test]

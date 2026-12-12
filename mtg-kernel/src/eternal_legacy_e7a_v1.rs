@@ -3403,8 +3403,12 @@ fn suspend(
         Ok(false) => return Err("suspend's {G} is not payable".to_string()),
         Err(crossed) => return Err(crossed.into_native_v1()),
     }
-    event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile));
-    if state.objects.get(source).zone != Zone::Exile {
+    // A crossed exile still moved the card. The special-action boundary
+    // settles the charge before suspend can add counters or track the card.
+    if event::try_propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile))
+        .is_err()
+        || state.objects.get(source).zone != Zone::Exile
+    {
         return Ok(());
     }
     state.objects.get_mut(source).v4.time_counters_v1 = counters;
