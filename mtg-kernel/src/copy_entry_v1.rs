@@ -7061,16 +7061,18 @@ fn observed_token_grant_v1(
 /// creation gives its definition that grant (`grant_origin_recorded_v1`)
 /// and some token a recorded opportunity can have copied into that creation
 /// possibly had it (`copied_grant_supported_v1`). An observation alone
-/// creates no grant; with none, the default stands here. None refuses:
-/// retained copies that disagree, or an observed grant with no such
-/// support.
+/// creates no grant. With none, `Some(None)`: the grant is unobserved,
+/// which is no empty grant (round 11a of PR #1173, finding 4 of the review
+/// at dec9bec72, rulings 1455-1462), and `receipt_free_token_mods_v1`
+/// decides it. None refuses: retained copies that disagree, or an observed
+/// grant with no such support.
 #[cfg(feature = "popular-202612-fixtures")]
 fn copied_token_grant_v1(
     state: &GameState,
     token: ObjectLinkV4,
     before: usize,
     depth: u8,
-) -> Option<CreatureGrantV1> {
+) -> Option<Option<CreatureGrantV1>> {
     let history = &state.engine.event_history;
     let Some((created, definition, controller)) =
         (0..before.min(history.len())).find_map(|at| match history.get(at) {
@@ -7083,19 +7085,19 @@ fn copied_token_grant_v1(
             _ => None,
         })
     else {
-        return Some(CreatureGrantV1::default());
+        return Some(Some(CreatureGrantV1::default()));
     };
     let observed = match observed_token_grant_v1(state, token, created, definition) {
         Err(()) => return None,
-        Ok(None) => return Some(CreatureGrantV1::default()),
+        Ok(None) => return Some(None),
         Ok(Some(observed)) => observed,
     };
     if observed.is_empty() {
-        return Some(observed);
+        return Some(Some(observed));
     }
     (grant_origin_recorded_v1(state, created, definition, observed)
         && copied_grant_supported_v1(state, (created, definition, controller), observed, depth))
-    .then_some(observed)
+    .then_some(Some(observed))
 }
 
 /// Whether the copy source `source` possibly had the creature grant `grant`
@@ -7837,14 +7839,17 @@ fn authenticated_mods_for_link(
         // when that evidence contradicts it (finding 3); else the grant
         // observed on it, when empty or supported by a possible Esika's
         // Chariot or Ocelot Pride source, refused otherwise (rulings
-        // 905-933). Modifications it inherited beyond that grant stand
-        // only with a supporting Three Steps Ahead copy and the same grant,
-        // and only as every later copy taken from it recorded them
-        // (`receipt_free_token_mods_v1`, rounds 10d and 10h of PR #1173).
+        // 905-933). With no observation the grant is unobserved, never an
+        // empty one (round 11a of PR #1173, finding 4 of the review at
+        // dec9bec72). Modifications it inherited beyond that grant stand
+        // only with a supporting Three Steps Ahead copy and the same grant
+        // (or, unobserved, its source's own), and only as every later copy
+        // taken from it recorded them (`receipt_free_token_mods_v1`, rounds
+        // 10d, 10h and 11a of PR #1173).
         #[cfg(feature = "popular-202612-fixtures")]
         {
             let grant = match fractured_identity_grant_v1(state, link, before, depth) {
-                Some(evidenced) => evidenced?,
+                Some(evidenced) => Some(evidenced?),
                 None => copied_token_grant_v1(state, link, before, depth)?,
             };
             return receipt_free_token_mods_v1(state, link, before, grant, depth);
@@ -8264,16 +8269,30 @@ fn three_steps_origins_v1(
 /// (`three_steps_origins_v1`). A receiver's record, a current value or a
 /// later demand alone supports nothing. None when no candidate stands or
 /// the receivers contradict their own checks.
+///
+/// `grant` is None when nothing observes the token's grant (round 11a of
+/// PR #1173, finding 4 of the review at dec9bec72, rulings 1455-1462): the
+/// token departed or a copy layer covers it, and only receivers that
+/// replace a donor's grant with their own (a Mockingbird's entry
+/// application) or keep none of it took copies from it outside such a
+/// layer. An unobserved grant is no empty grant. The plain default
+/// with no grant is still tried first, as before; else a candidate keeps
+/// the grant of the source that independently supports it, and stands only
+/// when every receiver admits it with every field that receiver preserves.
+/// A later receiver's own grant, an overlay or another incarnation proves
+/// nothing of the token's.
 #[cfg(feature = "popular-202612-fixtures")]
 fn receipt_free_token_mods_v1(
     state: &GameState,
     link: ObjectLinkV4,
     before: usize,
-    grant: CreatureGrantV1,
+    grant: Option<CreatureGrantV1>,
     depth: u8,
 ) -> Option<C8bCopyModsV1> {
     let mut plain = C8bCopyModsV1::default();
-    grant.apply(&mut plain);
+    if let Some(grant) = grant {
+        grant.apply(&mut plain);
+    }
     let Some(creation) = token_creation_v1(state, link.object, before) else {
         return Some(plain);
     };
@@ -8284,7 +8303,7 @@ fn receipt_free_token_mods_v1(
     three_steps_origins_v1(state, creation, None, depth)
         .into_iter()
         .find(|candidate| {
-            candidate.creature_grant_v1 == grant
+            grant.is_none_or(|grant| candidate.creature_grant_v1 == grant)
                 && seen.iter().all(|receiver| receiver.admits(candidate))
                 && !three_steps_origins_v1(state, creation, Some(candidate), depth).is_empty()
         })
