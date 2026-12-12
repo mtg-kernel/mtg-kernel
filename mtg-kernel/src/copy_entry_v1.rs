@@ -3899,7 +3899,14 @@ pub(crate) fn validate_completed_copy(
     let Some(def) = CARD_DEFS.get(usize::from(copy.copied.card_def)) else {
         return false;
     };
-    if def.object_name.is_empty()
+    // A face-up Metamorph (or an Image that copied it) can itself be
+    // copied. The artifact modification is copiable. The donor's identity
+    // and exact modifications are still checked against its history below.
+    // A directly face-down donor remains unsupported on noncast entry.
+    let anonymous_artifact = def.name == crate::eternal_vintage_v1::ANONYMOUS_METAMORPH
+        && crate::self_reflection_v1::has_anonymous_creature_values(copy.copied.card_def)
+        && copy.values.as_ref().is_some_and(|v| v.mods.added_artifact);
+    if (def.object_name.is_empty() && !anonymous_artifact)
         || !(def.is_executable() || def.is_token)
         || def.name == crate::self_reflection_v1::ANONYMOUS_BLUEPRINT
     {

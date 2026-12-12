@@ -1149,21 +1149,26 @@ fn enter_anonymous_metamorph(state: &mut GameState, ctx: &ExecCtx) {
         halt(state, ctx.source);
         return;
     }
-    let pending = (live_link(state, ctx.source), def);
-    let c7a = &mut state.eternal_v1.get_or_insert_with(Default::default).c7a;
-    if c7a.pending_metamorph_copy.is_some() || c7a.pending_lifelink_entry.is_some() {
-        halt(state, ctx.source);
-        return;
-    }
-    c7a.pending_metamorph_copy = Some(pending);
-    if enter_battlefield(ctx, state).is_err() {
-        return;
-    }
-    // A replacement can divert the entry. Do not touch a crossed operation.
-    if let Some(eternal) = state.eternal_v1.as_mut() {
-        if eternal.c7a.pending_metamorph_copy == Some(pending) {
-            eternal.c7a.pending_metamorph_copy = None;
+    // Keep the one-shot entry instruction and its move in one transaction.
+    // An overrun carries its charge back without publishing a pending copy.
+    let result = crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+        let pending = (live_link(staged, ctx.source), def);
+        let c7a = &mut staged.eternal_v1.get_or_insert_with(Default::default).c7a;
+        if c7a.pending_metamorph_copy.is_some() || c7a.pending_lifelink_entry.is_some() {
+            return Err("another Metamorph entry is pending".into());
         }
+        c7a.pending_metamorph_copy = Some(pending);
+        enter_battlefield(ctx, staged)?;
+        // A replacement can divert the entry before the hook runs.
+        if let Some(eternal) = staged.eternal_v1.as_mut() {
+            if eternal.c7a.pending_metamorph_copy == Some(pending) {
+                eternal.c7a.pending_metamorph_copy = None;
+            }
+        }
+        Ok(())
+    });
+    if let Err(crate::step_bound_v1::StopV1::Refused(_)) = result {
+        halt(state, ctx.source);
     }
 }
 

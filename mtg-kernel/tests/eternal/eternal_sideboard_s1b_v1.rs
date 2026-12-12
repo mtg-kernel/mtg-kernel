@@ -3900,6 +3900,43 @@ mod anonymous_metamorph {
         assert_eq!(zone(&state, copy), Zone::Graveyard);
         assert_eq!(state.objects.get(copy).card_def, id("Phyrexian Metamorph"));
         assert_anonymous(&state, image);
+
+        // The donor for Reanimate is now the face-up Image. The original
+        // manifest still cannot be chosen directly by a noncast Metamorph.
+        let reanimate = put(&mut state, P0, "Reanimate", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::B], 0);
+        cast(&mut state, reanimate, &[Target::Object(copy)]);
+        assert!(
+            matches!(settle(&mut state), Some(Decision::ChooseEffectTargets {
+            source, legal_targets, ..
+        }) if source == copy && legal_targets.contains(&Target::Object(image)))
+        );
+        act(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(image)),
+        );
+        settled(&mut state);
+        let mut state = roundtrip_snapshot(&state);
+        assert_anonymous(&state, copy);
+        assert!(engine::has_effective_subtype(
+            &state,
+            copy,
+            mtg_kernel::card_def::Subtype::Illusion
+        ));
+        let mut changed = serde_json::to_value(&state).unwrap();
+        let receipt = changed["engine"]["event_history"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find_map(|row| {
+                row.get_mut("MeddlingMageEntryV1")?
+                    .get_mut("journal")?
+                    .get_mut("MetamorphCopied")
+            })
+            .unwrap();
+        receipt["copy"]["values"]["mods"]["added_artifact"] = false.into();
+        assert_copy_restore_refused(changed, Action::Pass);
+
         // One damage cannot kill the 2/2. Being targeted sacrifices the Image.
         let dart = put(&mut state, P0, "Lava Dart", Zone::Hand);
         pool(&mut state, P0, &[ManaColor::R], 0);
@@ -3907,6 +3944,7 @@ mod anonymous_metamorph {
         settled(&mut state);
         assert_eq!(zone(&state, image), Zone::Graveyard);
         assert_eq!(state.objects.get(image).card_def, id("Phantasmal Image"));
+        assert_anonymous(&state, copy);
         assert!(state.objects.get(donor).v4.face_down_v1.is_some());
     }
 }
