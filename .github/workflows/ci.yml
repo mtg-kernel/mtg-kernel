@@ -806,6 +806,15 @@ jobs:
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures mana::tests::direct_nonspell_payment_can_spend_both_mine_units_at_the_byte_limit
           # First overrun in a move, draw, token creation or redirected damage.
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
+            engine::t17_event_adapter_tests::resolution::incinerate_ \
+            engine::t17_event_adapter_tests::resolution::brushhopper_ \
+            engine::t17_event_adapter_tests::resolution::thief_of_existence_ \
+            engine::t17_event_adapter_tests::resolution::consultation_ \
+            engine::t17_event_adapter_tests::resolution::creeping_chill_ \
+            engine::t17_event_adapter_tests::resolution::master_of_death_ \
+            engine::t17_event_adapter_tests::selections::ringleader_ \
+            engine::t17_event_adapter_tests::selections::ice_tap_ \
+            engine::t17_event_adapter_tests::selections::ichorid_ \
             engine::t17_r13_x_cx1_tests::floodpits_drowner_ \
             engine::t17_event_adapter_tests::resolution::tamiyo_ultimate_ \
             engine::t17_event_adapter_tests::selections::chain_of_vapor_ \
