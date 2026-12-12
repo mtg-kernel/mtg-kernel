@@ -3872,7 +3872,7 @@ mod anonymous_metamorph {
     }
 
     #[cfg(feature = "eternal-anonymous-copy-fixtures")]
-    fn physical_anonymous_copies() -> (GameState, ObjectId, ObjectId) {
+    fn physical_anonymous_copies() -> (GameState, ObjectId, ObjectId, ObjectId) {
         let (mut state, copy, donor) = paid_choice(P0, "Suplex");
         act(
             &mut state,
@@ -3887,7 +3887,7 @@ mod anonymous_metamorph {
         let state = roundtrip_snapshot(&state);
         assert_anonymous(&state, copy);
         assert_anonymous(&state, image);
-        (state, copy, image)
+        (state, copy, image, donor)
     }
 
     #[cfg(feature = "eternal-anonymous-copy-fixtures")]
@@ -3920,7 +3920,7 @@ mod anonymous_metamorph {
     #[test]
     #[cfg(feature = "eternal-anonymous-copy-fixtures")]
     fn chariot_without_tokens_never_targets_the_physical_image() {
-        let (mut state, metamorph, image) = physical_anonymous_copies();
+        let (mut state, metamorph, image, _) = physical_anonymous_copies();
         let chariot = put(&mut state, P0, "Esika's Chariot", Zone::Battlefield);
         crew(&mut state, chariot, &[metamorph, image]);
         attack_with(&mut state, vec![chariot], |_, decision| {
@@ -3934,7 +3934,7 @@ mod anonymous_metamorph {
     #[test]
     #[cfg(feature = "eternal-anonymous-copy-fixtures")]
     fn chariot_can_copy_its_cats_but_neither_physical_anonymous_copy() {
-        let (mut state, metamorph, image) = physical_anonymous_copies();
+        let (mut state, metamorph, image, _) = physical_anonymous_copies();
         let (chariot, cats) = crew_chariot_on_next_turn(&mut state);
         let mut offered = false;
         attack_with(&mut state, vec![chariot], |s, decision| match decision {
@@ -4010,7 +4010,7 @@ mod anonymous_metamorph {
 
     #[cfg(feature = "eternal-anonymous-copy-fixtures")]
     fn nantuko_copy() -> (GameState, ObjectId, ObjectId, ObjectId) {
-        let (mut state, metamorph, image) = physical_anonymous_copies();
+        let (mut state, metamorph, image, _) = physical_anonymous_copies();
         let nantuko = put(&mut state, P0, "Springheart Nantuko", Zone::Hand);
         pool(&mut state, P0, &[ManaColor::G], 1);
         cast_mode(&mut state, nantuko, 1, &[Target::Object(metamorph)]);
@@ -4142,7 +4142,7 @@ mod anonymous_metamorph {
     #[test]
     #[cfg(feature = "eternal-anonymous-copy-fixtures")]
     fn physical_anonymous_copies_die_in_owner_chosen_order_and_count_for_descend() {
-        let (mut state, metamorph, image) = physical_anonymous_copies();
+        let (mut state, metamorph, image, _) = physical_anonymous_copies();
         state.engine.runtime_rules = engine::RuntimeRulesV1::OWNER_ORDERED_GRAVEYARD_V1;
         let pyroclasm = put(&mut state, P0, "Pyroclasm", Zone::Hand);
         pool(&mut state, P0, &[ManaColor::R], 1);
@@ -4180,7 +4180,7 @@ mod anonymous_metamorph {
     #[test]
     #[cfg(feature = "eternal-anonymous-copy-fixtures")]
     fn absorbing_man_copying_a_nameless_metamorph_can_pay_bargain() {
-        let (mut state, metamorph, _) = physical_anonymous_copies();
+        let (mut state, metamorph, _, _) = physical_anonymous_copies();
         let man = put(&mut state, P0, "Absorbing Man", Zone::Battlefield);
         let turn = state.turn;
         pass_until(&mut state, |s| {
@@ -4221,7 +4221,7 @@ mod anonymous_metamorph {
     #[test]
     #[cfg(feature = "eternal-anonymous-copy-fixtures")]
     fn saheeli_anonymous_vaultborn_token_can_pay_bargain_after_restore() {
-        let (mut state, metamorph, image) = physical_anonymous_copies();
+        let (mut state, metamorph, image, _) = physical_anonymous_copies();
         let tyrant = put(&mut state, P0, "Vaultborn Tyrant", Zone::Battlefield);
         let grasp = put(&mut state, P0, "Infernal Grasp", Zone::Hand);
         pool(&mut state, P0, &[ManaColor::B], 1);
@@ -4274,7 +4274,7 @@ mod anonymous_metamorph {
     #[test]
     #[cfg(feature = "eternal-anonymous-copy-fixtures")]
     fn image_keeps_the_anonymous_artifact_after_metamorph_leaves() {
-        let (mut state, copy, image) = physical_anonymous_copies();
+        let (mut state, copy, image, donor) = physical_anonymous_copies();
         assert!(!engine::objects_share_name(&state, copy, image));
         assert!(engine::has_effective_subtype(
             &state,
