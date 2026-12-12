@@ -345,6 +345,96 @@ mod limited {
     }
 
     #[test]
+    fn ajani_counter_crossing_stops_before_completing_the_loyalty_ability() {
+        use crate::ajani_full_v42::lifecycle::JournalV42;
+        let mut state = world();
+        let ajani = put(&mut state, P0, "Ajani, Caller of the Pride", Zone::Hand);
+        let elf = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+        state.players[P0.index()].mana_pool[ManaColor::W.pool_index()] = 3;
+        cast(&mut state, ajani);
+        before_resolution(&mut state, ajani, StackItemKind::Spell, &[]);
+        assert!(matches!(
+            answer_and_advance(&mut state, Action::Pass),
+            Decision::CastSpellOrPass { player: P0, .. }
+        ));
+        assert_eq!(state.objects.get(ajani).zone, Zone::Battlefield);
+        activate(&mut state, ajani, 0);
+        before_resolution(
+            &mut state,
+            ajani,
+            StackItemKind::ActivatedAbility,
+            &[Target::Object(elf)],
+        );
+        let item = state.stack.last().unwrap();
+        let closed = |e: &CommittedEvent| {
+            matches!(e, CommittedEvent::AjaniJournalV42 { journal }
+            if matches!(journal.as_ref(), JournalV42::Closed { .. }))
+        };
+        let operation = |e: &CommittedEvent| {
+            matches!(e, CommittedEvent::AjaniJournalV42 { journal }
+            if matches!(journal.as_ref(), JournalV42::Operation { .. }))
+        };
+        let start = state.engine.event_history.len();
+        for cut in 0..3 {
+            let (fit, crossed) = resolve_at_bound(&state, ajani, |e| match cut {
+                0 => {
+                    matches!(e, CommittedEvent::PlusOneCountersAdded { object, .. } if *object == elf)
+                }
+                1 => operation(e),
+                _ => closed(e),
+            });
+            for branch in [&fit, &crossed] {
+                assert_eq!(branch.objects.get(elf).counters.plus1_plus1, 1);
+            }
+            let complete = fit.engine.event_history.range_v2(start..);
+            assert!(complete.iter().any(operation) && complete.iter().any(closed));
+            let stopped = crossed.engine.event_history.range_v2(start..);
+            assert_eq!(stopped.iter().any(operation), cut >= 1);
+            assert_eq!(stopped.iter().any(closed), cut == 2);
+        }
+
+        // Countering the same paid activation writes its own operation and
+        // closure without placing a counter on the target.
+        for close in [false, true] {
+            let ((fit, removed), (crossed, stopped)) = at_bound(
+                &state,
+                ajani,
+                |branch| match counter_stack_item_by_id(branch, item.v4.stack_item_id) {
+                    Ok(removed) => removed,
+                    Err(crate::step_bound_v1::StopV1::Crossed(crossing)) => {
+                        assert_eq!(branch.engine.halted, None);
+                        crossing.settle_at(branch, ajani);
+                        None
+                    }
+                    Err(other) => panic!("unexpected counter refusal {other:?}"),
+                },
+                |e| if close { closed(e) } else { operation(e) },
+            );
+            assert_eq!(removed.as_ref(), Some(item));
+            assert!(stopped.is_none());
+            for branch in [&fit, &crossed] {
+                assert!(branch.stack.is_empty());
+                assert_eq!(branch.objects.get(elf).counters.plus1_plus1, 0);
+            }
+            assert!(fit
+                .engine
+                .event_history
+                .range_v2(start..)
+                .iter()
+                .any(closed));
+            assert_eq!(
+                crossed
+                    .engine
+                    .event_history
+                    .range_v2(start..)
+                    .iter()
+                    .any(closed),
+                close
+            );
+        }
+    }
+
+    #[test]
     fn ajani_cleanup_input_crossing_cannot_commit_the_second_receipt() {
         use crate::ajani_full_v42::lifecycle::JournalV42;
         use crate::engine::time_stop_v1::tests as paid;

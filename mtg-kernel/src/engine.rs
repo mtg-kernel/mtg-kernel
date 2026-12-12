@@ -31010,6 +31010,7 @@ fn counter_stack_item_in_zone(
     crate::librarian_activation_v1::record_countered(state, &item, librarian_counter_owner)?;
     if let Some(owner) = ajani_counter_owner {
         crate::ajani_full_v42::lifecycle::complete(state, owner, None)?;
+        crate::step_bound_v1::crossed_v1(state)?;
     }
     crate::krenko_v1::countered(state, krenko_counter_owner)?;
     crate::fishing_pole_v39::lifecycle::removed_input(state, fishing_counter_owner.as_ref(), true)?;
