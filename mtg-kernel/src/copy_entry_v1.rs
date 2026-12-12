@@ -5870,9 +5870,11 @@ fn response_return_left_aura_v1(
         .find(|&i| history.get(i).is_some_and(is_step_boundary));
     match boundary {
         Some(boundary) if left.is_none_or(|left| boundary < left) => {
-            // Track only casts since the first return. A spell below the
-            // original trigger need not have finished. A later spell must
-            // finish first even if it costs no life or has no target.
+            // Track only casts since the entry. Every response cast before
+            // it sat above the trigger and had left the stack by then
+            // (`completed_responses_v1`). A later spell must finish first
+            // even if it costs no life or has no target. A Prepare copy
+            // leaves by its own cast identity, with no move of its card.
             let mut open = std::collections::BTreeSet::new();
             (entry + 1..boundary).any(|i| {
                 match history.get(i) {
@@ -5881,6 +5883,11 @@ fn response_return_left_aura_v1(
                     }
                     Some(CommittedEvent::SpellCast { spell, .. }) => {
                         open.insert(*spell);
+                    }
+                    Some(CommittedEvent::PrepareCopyCeasedV1 { stack_item_id }) => {
+                        if let Some(copy) = prepare_copy_cast_v1(state, i, *stack_item_id) {
+                            open.remove(&copy);
+                        }
                     }
                     Some(CommittedEvent::ZoneChange {
                         object,
@@ -5902,6 +5909,32 @@ fn response_return_left_aura_v1(
         }
         _ => state.objects.iter().any(|(object, _)| held(object, entry)),
     }
+}
+
+/// The spell whose cast the `PrepareCopyCeasedV1 { stack_item_id }` row at
+/// `at` names: the latest cast receipt before it with that identity (round
+/// 13a of PR #1173). A Prepare copy, cast from exile, leaves the stack with
+/// no move of its card and records that departure by its own cast
+/// identity, never by the order of its number.
+fn prepare_copy_cast_v1(
+    state: &GameState,
+    at: usize,
+    stack_item_id: StackItemId,
+) -> Option<ObjectId> {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .take_while(|(position, _)| *position < at)
+        .filter_map(|(_, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt }
+                if receipt.stack_item_id == stack_item_id =>
+            {
+                Some(receipt.spell)
+            }
+            _ => None,
+        })
+        .last()
 }
 
 /// Possible competing controllers, kept separate because only
@@ -5975,7 +6008,8 @@ fn take_guide_return_v1(
 ///   one, as the live check of `validate_retained_abilities` requires.
 /// - Each spell cast after the publication (its published identity or its
 ///   bare `SpellCast`) leaves the stack before the entry: none is still
-///   outstanding above the trigger.
+///   outstanding above the trigger. A Prepare copy leaves by its own cast
+///   identity (`PrepareCopyCeasedV1`), with no move of its card.
 /// - Any other move off the stack lies within such a spell's resolution,
 ///   while it is still on the stack (a counter or a bounce); with none
 ///   there it is something below the trigger resolving first, so the
@@ -6104,6 +6138,22 @@ fn completed_responses_v1(
                             return None;
                         };
                         entered.push((*object, generation, i, caster));
+                    }
+                } else if open.is_empty() {
+                    return None;
+                }
+            }
+            // A Prepare copy, cast from exile, leaves the stack by its own
+            // cast identity with no move of its card, never entering.
+            CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
+                let copy = prepare_copy_cast_v1(state, i, *stack_item_id);
+                if let Some(at) =
+                    copy.and_then(|copy| open.iter().position(|(spell, ..)| *spell == copy))
+                {
+                    let (_, cast_at, _, counters, _) = open.remove(at);
+                    let resolved = !open.iter().any(|&(_, later, ..)| later > cast_at);
+                    if counters && resolved {
+                        countered.push(cast_at);
                     }
                 } else if open.is_empty() {
                     return None;
