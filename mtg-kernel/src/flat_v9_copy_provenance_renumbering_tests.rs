@@ -20113,3 +20113,664 @@ fn r11e_delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)]) {
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
+
+/// Round 12a of PR #1173 (rulings 1511-1518): `game` with `object`'s owner
+/// set to `owner`, nothing else changed.
+fn r12a_owned_by_v1(game: &GameState, object: ObjectId, owner: PlayerId) -> GameState {
+    let mut altered = game.clone();
+    altered.objects.get_mut(object).owner = owner;
+    altered
+}
+
+/// Round 12a: `game` saved to bytes and restored from them.
+fn r12a_round_trip_v1(game: &GameState) -> GameState {
+    serde_json::from_slice(&serde_json::to_vec(game).unwrap()).unwrap()
+}
+
+/// Round 12a: `game` with the receipt of `token` recording `prototyped`,
+/// its other values unchanged.
+fn r12a_prototyped_v1(game: &GameState, token: ObjectId, prototyped: bool) -> GameState {
+    let mut values = token_receipt_json_v1(game, token)["values"].clone();
+    values["prototyped"] = prototyped.into();
+    with_token_record_field_v1(game, token, "values", values)
+}
+
+/// Round 12a: the history position of the creation that the receipt of
+/// `token` names.
+fn r12a_created_at_v1(game: &GameState, token: ObjectId) -> Option<usize> {
+    token_receipt_json_v1(game, token)["create_at"]
+        .as_u64()
+        .and_then(|at| usize::try_from(at).ok())
+}
+
+/// Round 12a: the facts of the owner game: the creation that the receipt
+/// of `token` names was made for `actor`, who owns and controls `token`
+/// (generation 0) on the battlefield. A summary, or how they differ.
+fn r12a_owner_facts_v1(
+    game: &GameState,
+    actor: PlayerId,
+    token: ObjectId,
+) -> Result<String, String> {
+    let created_for =
+        r12a_created_at_v1(game, token).and_then(|at| match game.engine.event_history.get(at) {
+            Some(CommittedEvent::CreateToken {
+                object, controller, ..
+            }) if *object == token => Some(*controller),
+            _ => None,
+        });
+    let live = game.objects.get(token);
+    if created_for != Some(actor)
+        || live.owner != actor
+        || live.controller != actor
+        || live.zone != Zone::Battlefield
+        || live.zone_change_count != 0
+    {
+        return Err(format!(
+            "created for {created_for:?}, owner {:?}, controller {:?}, zone {:?}",
+            live.owner, live.controller, live.zone
+        ));
+    }
+    Ok(
+        "the second paid copy was created for the actor, who owns and controls it on the \
+         battlefield"
+            .to_string(),
+    )
+}
+
+/// Round 12a of PR #1173 (rulings 1511-1518; finding 6 of the review at
+/// ffb7a3db2): an unselected paid token's owner, in the round 11a game:
+/// two landfalls on later turns each make one paid copy of the Green
+/// Insect that Springheart Nantuko is bestowed on, and the reanimated
+/// Phyrexian Metamorph copies the first. The creation makes the token's
+/// owner the controller its `CreateToken` row records (`event.rs`), and
+/// nothing reassigns an owner, so a save whose token another player owns
+/// contradicts its retained creation, live or departed.
+///
+/// - R12a facts 1: the second paid copy was created for the actor, who
+///   owns and controls it on the battlefield.
+/// - R12a 1 (held): the genuine game.
+/// - R12a 2 (refused) and 3 (held): the second, unselected live token owned
+///   by the opponent, its controller, creation and receipt unchanged; then
+///   restored.
+/// - R12a 4 (held) and 5 (refused): the genuine game and that altered one,
+///   each saved to bytes and restored.
+/// - R12a 6 (held): that game after Lightning Bolt killed the second paid
+///   copy.
+/// - R12a 7 (refused) and 8 (held): that departed game with the second
+///   token owned by the opponent; then restored.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round12a_eternal_unselected_token_owner() {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut wrong = Vec::new();
+    let (mut state, _, _) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut state, actor);
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, first, _), (_, second, _)] = receipts.as_slice() else {
+        panic!("expected two paid copies, got {receipts:?}");
+    };
+    let (first, second) = (*first, *second);
+    let finished = reanimated_v1(&state, actor, first);
+    r11a_fact_v1(
+        &mut wrong,
+        "R12a facts 1",
+        finished
+            .as_ref()
+            .map_err(|reason| format!("not reached: {reason}"))
+            .and_then(|game| r12a_owner_facts_v1(game, actor, second)),
+    );
+    let unchanged: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| game.clone();
+    let disowned: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| r12a_owned_by_v1(game, second, opponent);
+    let restored: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, _: usize| {
+        r12a_owned_by_v1(&r12a_owned_by_v1(game, second, opponent), second, actor)
+    };
+    let saved: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| r12a_round_trip_v1(game);
+    let disowned_saved: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| r12a_round_trip_v1(&r12a_owned_by_v1(game, second, opponent));
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        Some(0),
+        &[
+            (
+                "R12a 1: the Metamorph copying the first paid copy, the second unselected and \
+                 live",
+                unchanged,
+                false,
+            ),
+            (
+                "R12a 2: that game, the second token owned by the opponent",
+                disowned,
+                true,
+            ),
+            (
+                "R12a 3: that game, the second token owned by the opponent, then restored",
+                restored,
+                false,
+            ),
+            ("R12a 4: that game saved and restored", saved, false),
+            (
+                "R12a 5: that game, the second token owned by the opponent, saved and restored",
+                disowned_saved,
+                true,
+            ),
+        ],
+    );
+    let departed = finished
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|game| r11a_bolted_v1(game, actor, second));
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &departed,
+        Some(0),
+        &[
+            (
+                "R12a 6: that game after Lightning Bolt killed the second paid copy",
+                unchanged,
+                false,
+            ),
+            (
+                "R12a 7: that departed game, the second token owned by the opponent",
+                disowned,
+                true,
+            ),
+            (
+                "R12a 8: that departed game, the second token owned by the opponent, then \
+                 restored",
+                restored,
+                false,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 12a: `actor` casts Boulderbranch Golem, prototyped ({3}{G}, a
+/// green 3/3) or normally ({7}, a colorless 6/5), choosing that mode if
+/// asked, and the game plays on until idle, its life gain resolved.
+/// Returns the Golem.
+fn r12a_golem_v1(state: &mut GameState, actor: PlayerId, prototyped: bool) -> ObjectId {
+    use crate::engine::CastMode;
+    let golem = put(state, actor, "Boulderbranch Golem", Zone::Hand);
+    let mode = if prototyped {
+        CastMode::Alternative
+    } else {
+        CastMode::Normal
+    };
+    let mana: &[(ManaColor, u8)] = if prototyped {
+        &[(ManaColor::G, 1), (ManaColor::C, 3)]
+    } else {
+        &[(ManaColor::C, 7)]
+    };
+    add_mana_v1(state, actor, mana);
+    cast_v1(state, golem, &[]);
+    run_until_v1(state, idle_v1, |_, decision| {
+        matches!(decision, Decision::ChooseCastMode { .. }).then_some(Action::ChooseCastMode(mode))
+    });
+    assert_eq!(state.objects.get(golem).zone, Zone::Battlefield);
+    assert_eq!(
+        crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, golem),
+        prototyped,
+        "the Golem's prototype status"
+    );
+    golem
+}
+
+/// Round 12a: Springheart Nantuko bestowed on a Boulderbranch Golem cast
+/// prototyped or normally; a paid landfall copy of the Golem this turn and
+/// another on `actor`'s next turn, singleton batches each with its own
+/// receipt; then the reanimated Phyrexian Metamorph copies the first in
+/// that turn. Returns that game or why there is none, the Golem and the
+/// two paid copies.
+fn r12a_golem_copies_v1(
+    actor: PlayerId,
+    prototyped: bool,
+) -> (Result<GameState, String>, ObjectId, ObjectId, ObjectId) {
+    let mut state = ready_v1(actor);
+    let golem = r12a_golem_v1(&mut state, actor, prototyped);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(golem));
+    assert_eq!(
+        state
+            .objects
+            .get(nantuko)
+            .v4
+            .attached_to
+            .map(|link| link.object),
+        Some(golem),
+        "Nantuko bestowed on the Golem"
+    );
+    springheart_landfall_v1(&mut state, actor, false);
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, first, _), (_, second, _)] = receipts.as_slice() else {
+        panic!("expected two paid Golem copies, got {receipts:?}");
+    };
+    let (first, second) = (*first, *second);
+    (reanimated_v1(&state, actor, first), golem, first, second)
+}
+
+/// Round 12a: the facts of a paid Golem game: the receipt of `token` names
+/// `donor` as its donor and records `prototyped`; `token` (generation 0)
+/// and `donor` are on the battlefield face up, owned and controlled by
+/// `actor`, each prototyped exactly when `prototyped`; and no upkeep began
+/// after the creation. A summary, or how they differ.
+fn r12a_golem_facts_v1(
+    game: &GameState,
+    actor: PlayerId,
+    token: ObjectId,
+    donor: ObjectId,
+    prototyped: bool,
+) -> Result<String, String> {
+    let receipt = token_receipt_json_v1(game, token);
+    let standing = |object: ObjectId| {
+        let live = game.objects.get(object);
+        live.zone == Zone::Battlefield
+            && live.v4.face_down_v1.is_none()
+            && live.owner == actor
+            && live.controller == actor
+            && crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(game, object) == prototyped
+    };
+    let quiet = r12a_created_at_v1(game, token).is_some_and(|from| {
+        !game
+            .engine
+            .event_history
+            .iter()
+            .enumerate()
+            .any(|(at, row)| at > from && matches!(row, CommittedEvent::UpkeepBegan { .. }))
+    });
+    if receipt["donor"]["object"].as_u64() != Some(u64::from(donor.0))
+        || receipt["values"]["prototyped"].as_bool().unwrap_or(false) != prototyped
+        || game.objects.get(token).zone_change_count != 0
+        || !standing(token)
+        || !standing(donor)
+        || !quiet
+    {
+        return Err(format!("the second paid copy's receipt: {receipt}"));
+    }
+    Ok(format!(
+        "the second receipt names the Golem as its donor and records prototyped {prototyped}; \
+         its token and the Golem are on the battlefield face up under their owner, each \
+         prototyped {prototyped}, and no upkeep began after the creation"
+    ))
+}
+
+/// Round 12a: `game` after Cast Down from `actor` destroyed `target`, or
+/// why there is none: the engine's halt (a refusal of genuine play) or a
+/// setup failure (`r11a_bolted_v1`, for a creature Lightning Bolt does not
+/// kill).
+fn r12a_cast_down_v1(
+    game: &GameState,
+    actor: PlayerId,
+    target: ObjectId,
+) -> Result<GameState, String> {
+    let mut destroyed = game.clone();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cast_down = put(&mut destroyed, actor, "Cast Down", Zone::Hand);
+        add_mana_v1(
+            &mut destroyed,
+            actor,
+            &[(ManaColor::B, 1), (ManaColor::C, 1)],
+        );
+        cast_v1(&mut destroyed, cast_down, &[Target::Object(target)]);
+        settle_choosing_v1(&mut destroyed, None);
+    })) {
+        Ok(()) if destroyed.objects.get(target).zone == Zone::Battlefield => {
+            Err("setup: Cast Down's target survived".into())
+        }
+        Ok(()) => Ok(destroyed),
+        Err(payload) => {
+            let text = panic_text_v1(payload.as_ref());
+            let first = text.lines().next().unwrap_or_default().to_string();
+            Err(match destroyed.engine.halted {
+                Some(halt) => format!("the departure halted ({halt:?}; {first})"),
+                None => format!("setup panic, not a halt: {first}"),
+            })
+        }
+    }
+}
+
+/// Round 12a: `game` played on to the opponent's next main phase, where
+/// the opponent casts Dack Fayden and its -2 gains control of `target`, an
+/// artifact, or why there is none: the engine's halt or a setup failure.
+fn r12a_dack_took_v1(
+    game: &GameState,
+    actor: PlayerId,
+    target: ObjectId,
+) -> Result<GameState, String> {
+    let opponent = actor.opponent();
+    let mut taken = game.clone();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let turn = taken.turn;
+        run_until_v1(
+            &mut taken,
+            |state, decision| {
+                state.active_player == opponent
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+                    && matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == opponent)
+            },
+            |_, _| None,
+        );
+        let dack = put(&mut taken, opponent, "Dack Fayden", Zone::Hand);
+        add_mana_v1(
+            &mut taken,
+            opponent,
+            &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
+        );
+        cast_v1(&mut taken, dack, &[]);
+        settle_choosing_v1(&mut taken, None);
+        activate_v1(&mut taken, dack, 1, &[Target::Object(target)]);
+        settle_choosing_v1(&mut taken, None);
+    })) {
+        Ok(()) if taken.objects.get(target).controller != opponent => {
+            Err("setup: Dack Fayden did not take the target".into())
+        }
+        Ok(()) => Ok(taken),
+        Err(payload) => {
+            let text = panic_text_v1(payload.as_ref());
+            let first = text.lines().next().unwrap_or_default().to_string();
+            Err(match taken.engine.halted {
+                Some(halt) => format!("the control change halted ({halt:?}; {first})"),
+                None => format!("setup panic, not a halt: {first}"),
+            })
+        }
+    }
+}
+
+/// Round 12a of PR #1173 (rulings 1511-1518; finding 5 of the review at
+/// ffb7a3db2): an unselected paid receipt's prototype status. Springheart
+/// Nantuko is bestowed on a Boulderbranch Golem cast normally; a landfall
+/// this turn and one on the actor's next turn each make one paid copy of
+/// the Golem, and the reanimated Phyrexian Metamorph copies the first in
+/// that next turn. The writer records the prototype status it captures
+/// from each new token, which takes its donor's. A token or donor marked
+/// prototyped now, with nothing able to have rewritten it since the
+/// creation, was marked at the capture; one unmarked now was unmarked then
+/// unless a turn began since, whose start drops the mark of a permanent
+/// then phased out without a record. The owner of a token stays its
+/// creation's controller when another player takes control of it.
+///
+/// - R12a facts 2: the second receipt names the Golem as its donor and
+///   records it unprototyped; its token and the Golem are on the
+///   battlefield face up under their owner, neither prototyped, and no
+///   upkeep began after the creation.
+/// - R12a 9 (held): the genuine game.
+/// - R12a 10 (refused) and 11 (held): the second receipt's values
+///   prototyped, which neither its live token nor the Golem is; then
+///   restored.
+/// - R12a 12 (held) and 13 (refused): the genuine game and that altered
+///   one, each saved to bytes and restored.
+/// - R12a 14 (held): that game after Cast Down destroyed the second paid
+///   copy.
+/// - R12a 15 (refused) and 16 (held): that departed game with the second
+///   receipt's values prototyped, which the Golem, live and never
+///   rewritten, is not; then restored.
+/// - R12a facts 3: on the opponent's next turn its Dack Fayden's -2 took
+///   control of the second paid copy, which the actor still owns.
+/// - R12a 17 (held): that game, the token's controller changed.
+/// - R12a 18 (refused) and 19 (held): that game with the second token
+///   owned by the opponent, now its controller; then restored.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round12a_eternal_unselected_golem_prototype() {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut wrong = Vec::new();
+    let (finished, golem, _, second) = r12a_golem_copies_v1(actor, false);
+    r11a_fact_v1(
+        &mut wrong,
+        "R12a facts 2",
+        finished
+            .as_ref()
+            .map_err(|reason| format!("not reached: {reason}"))
+            .and_then(|game| r12a_golem_facts_v1(game, actor, second, golem, false)),
+    );
+    let unchanged: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| game.clone();
+    let flipped: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| r12a_prototyped_v1(game, second, true);
+    let restored: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, _: usize| {
+        r12a_prototyped_v1(&r12a_prototyped_v1(game, second, true), second, false)
+    };
+    let saved: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| r12a_round_trip_v1(game);
+    let flipped_saved: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| r12a_round_trip_v1(&r12a_prototyped_v1(game, second, true));
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        Some(0),
+        &[
+            (
+                "R12a 9: the Metamorph copying the first paid Golem copy, the second \
+                 unselected and live",
+                unchanged,
+                false,
+            ),
+            (
+                "R12a 10: that game, the second receipt's values prototyped",
+                flipped,
+                true,
+            ),
+            (
+                "R12a 11: that game, the second receipt's values prototyped, then restored",
+                restored,
+                false,
+            ),
+            ("R12a 12: that game saved and restored", saved, false),
+            (
+                "R12a 13: that game, the second receipt's values prototyped, saved and \
+                 restored",
+                flipped_saved,
+                true,
+            ),
+        ],
+    );
+    let departed = finished
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|game| r12a_cast_down_v1(game, actor, second));
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &departed,
+        Some(0),
+        &[
+            (
+                "R12a 14: that game after Cast Down destroyed the second paid copy",
+                unchanged,
+                false,
+            ),
+            (
+                "R12a 15: that departed game, the second receipt's values prototyped",
+                flipped,
+                true,
+            ),
+            (
+                "R12a 16: that departed game, the second receipt's values prototyped, then \
+                 restored",
+                restored,
+                false,
+            ),
+        ],
+    );
+    let taken = finished
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|game| r12a_dack_took_v1(game, actor, second));
+    r11a_fact_v1(
+        &mut wrong,
+        "R12a facts 3",
+        taken
+            .as_ref()
+            .map_err(|reason| format!("not reached: {reason}"))
+            .and_then(|game| {
+                let live = game.objects.get(second);
+                if live.zone == Zone::Battlefield
+                    && live.owner == actor
+                    && live.controller == opponent
+                {
+                    Ok(
+                        "the opponent controls the second paid copy on the battlefield, and the \
+                        actor still owns it"
+                            .to_string(),
+                    )
+                } else {
+                    Err(format!(
+                        "owner {:?}, controller {:?}, zone {:?}",
+                        live.owner, live.controller, live.zone
+                    ))
+                }
+            }),
+    );
+    let disowned: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| r12a_owned_by_v1(game, second, opponent);
+    let restored_owner: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, _: usize| {
+        r12a_owned_by_v1(&r12a_owned_by_v1(game, second, opponent), second, actor)
+    };
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &taken,
+        Some(0),
+        &[
+            (
+                "R12a 17: that game after the opponent's Dack Fayden took control of the \
+                 second paid copy",
+                unchanged,
+                false,
+            ),
+            (
+                "R12a 18: that game, the second token owned by the opponent, its controller",
+                disowned,
+                true,
+            ),
+            (
+                "R12a 19: that game, the second token owned by the opponent, its controller, \
+                 then restored",
+                restored_owner,
+                false,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 12a of PR #1173 (rulings 1511-1518; finding 5 of the review at
+/// ffb7a3db2): the legitimate prototype. As in the unprototyped game, but
+/// the Golem is cast prototyped ({3}{G}), so each paid copy is a prototyped
+/// token whose receipt records it.
+///
+/// - R12a facts 4: the second receipt names the Golem as its donor and
+///   records it prototyped; its token and the Golem are on the battlefield
+///   face up under their owner, both prototyped, and no upkeep began after
+///   the creation.
+/// - R12a 20 (held): the genuine game.
+/// - R12a 21 (refused) and 22 (held): the second receipt's values
+///   unprototyped, which its live token and the Golem contradict; then
+///   restored.
+/// - R12a 23 (held): the genuine game saved to bytes and restored.
+/// - R12a 24 (held): that game after Cast Down destroyed the second paid
+///   copy.
+/// - R12a 25 (refused) and 26 (held): that departed game with the second
+///   receipt's values unprototyped, which the prototyped Golem, live and
+///   never rewritten, contradicts; then restored.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round12a_eternal_prototyped_golem_copy() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let (finished, golem, _, second) = r12a_golem_copies_v1(actor, true);
+    r11a_fact_v1(
+        &mut wrong,
+        "R12a facts 4",
+        finished
+            .as_ref()
+            .map_err(|reason| format!("not reached: {reason}"))
+            .and_then(|game| r12a_golem_facts_v1(game, actor, second, golem, true)),
+    );
+    let unchanged: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| game.clone();
+    let unflipped: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| r12a_prototyped_v1(game, second, false);
+    let restored: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, _: usize| {
+        r12a_prototyped_v1(&r12a_prototyped_v1(game, second, false), second, true)
+    };
+    let saved: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| r12a_round_trip_v1(game);
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        Some(0),
+        &[
+            (
+                "R12a 20: the Metamorph copying the first prototyped Golem copy, the second \
+                 unselected and live",
+                unchanged,
+                false,
+            ),
+            (
+                "R12a 21: that game, the second receipt's values unprototyped",
+                unflipped,
+                true,
+            ),
+            (
+                "R12a 22: that game, the second receipt's values unprototyped, then restored",
+                restored,
+                false,
+            ),
+            ("R12a 23: that game saved and restored", saved, false),
+        ],
+    );
+    let departed = finished
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|game| r12a_cast_down_v1(game, actor, second));
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &departed,
+        Some(0),
+        &[
+            (
+                "R12a 24: that game after Cast Down destroyed the second paid copy",
+                unchanged,
+                false,
+            ),
+            (
+                "R12a 25: that departed game, the second receipt's values unprototyped",
+                unflipped,
+                true,
+            ),
+            (
+                "R12a 26: that departed game, the second receipt's values unprototyped, then \
+                 restored",
+                restored,
+                false,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
