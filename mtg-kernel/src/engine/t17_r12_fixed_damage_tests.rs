@@ -710,3 +710,362 @@ fn firebrand_resumed_removal_receipt_crossing_stops_the_resumed_tail_both_seats(
         assert_bound_halt(&what, &mut crossed, fire);
     }
 }
+
+/// Pay both loyalty costs through the driver, then exercise the native
+/// counter primitive. Chandra goes first so her journal is nonempty when
+/// the engine checks the later Kaito item for a Chandra publication.
+#[test]
+fn countered_loyalty_receipt_stops_before_the_next_finish_hook_both_seats() {
+    use crate::effect::{chandra_flameshaper_v1::JournalV74, kaito_cunning_v75::JournalV75};
+    use crate::engine::time_stop_v1::tests::{cast, finish, next, priority, ready};
+    use crate::step_bound_v1::late_reads_v1;
+
+    for caster in SEATS {
+        let mut state = ready(caster);
+        for (name, mana, index) in [
+            ("Chandra, Flameshaper", 7, 0),
+            ("Kaito, Cunning Infiltrator", 3, 1),
+        ] {
+            let what = format!("{caster:?} countered {name}");
+            let source = cast(&mut state, caster, name, &[], mana);
+            finish(&mut state);
+            priority(&mut state, caster);
+            step(&mut state, Action::ActivateAbility(source, index)).unwrap();
+            assert!(
+                matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == caster)
+            );
+            let item = state.stack.last().unwrap().clone();
+            assert_eq!(item.source, source);
+            assert_eq!(item.kind, StackItemKind::ActivatedAbility);
+            assert_eq!(item.v4.activated_ability_index, Some(index));
+            let id = item.v4.stack_item_id;
+            let runs = at_receipt(
+                &what,
+                &state,
+                |world| {
+                    late_reads_v1::take();
+                    let result = counter_stack_item_by_id(world, id);
+                    (result, late_reads_v1::take())
+                },
+                |event| match event {
+                    CommittedEvent::ChandraFlameshaperV74 { journal } if index == 0 => matches!(
+                        journal.as_ref(),
+                        JournalV74::NotResolved { countered: true, publication }
+                            if matches!(state.engine.event_history.get(*publication as usize),
+                                Some(CommittedEvent::ChandraFlameshaperV74 { journal })
+                                if matches!(journal.as_ref(), JournalV74::Published { item: row, .. } if row.as_ref() == &item))
+                    ),
+                    CommittedEvent::KaitoCunningV75 { journal } if index == 1 => matches!(
+                        journal.as_ref(),
+                        JournalV75::NotResolved { countered: true, item: row } if row.as_ref() == &item
+                    ),
+                    _ => false,
+                },
+            );
+            assert!(
+                matches!(&runs.fit_out.0, Ok(Some(row)) if row == &item),
+                "{what}"
+            );
+            assert!(runs.fit.stack.is_empty(), "{what}");
+            let mut crossed = runs.crossed;
+            let (result, reads) = runs.crossed_out;
+            assert!(reads.is_empty(), "{what}: late reads {reads:?}");
+            let Err(StopV1::Crossed(crossing)) = result else {
+                panic!("{what}: expected a typed crossing");
+            };
+            assert!(crossed.stack.is_empty(), "{what}");
+            assert_eq!(crossed.engine.halted, None, "{what}");
+            assert_eq!(crossing.settle_at(&mut crossed, source), Some(source));
+            assert_bound_halt(&what, &mut crossed, source);
+
+            // Keep the ordinary journal for the next paid activation.
+            assert_eq!(
+                counter_stack_item_by_id(&mut state, id).unwrap(),
+                Some(item)
+            );
+        }
+    }
+}
+
+/// A paid Ranger activation owns a live color capture below the damage
+/// ability. Use the native color-change operation for setup since the FDN
+/// registry does not include Alter Reality. The lower capture would survive
+/// a late retain(), so observe the scan as well as the resulting state.
+#[test]
+fn firebrand_and_heartfire_stop_before_scanning_a_lower_color_capture() {
+    use crate::mana::ManaColor;
+    use crate::step_bound_v1::late_reads_v1;
+    use crate::text_color_change_v1::{apply_change, captured_color};
+
+    for caster in SEATS {
+        for name in ["Fanatical Firebrand", "Heartfire Immolator"] {
+            let what = format!("{caster:?} {name} above Ranger");
+            let mut state = ready_state_for(caster);
+            let forest = put(&mut state, caster, "Forest", Zone::Battlefield);
+            let ranger = put(&mut state, caster, "Quirion Ranger", Zone::Battlefield);
+            let source = put(&mut state, caster, name, Zone::Battlefield);
+            let target = put(
+                &mut state,
+                caster.opponent(),
+                "Shivan Dragon",
+                Zone::Battlefield,
+            );
+            put(&mut state, caster, "Mountain", Zone::Battlefield);
+            assert!(apply_change(
+                &mut state,
+                ranger,
+                ranger,
+                ManaColor::G,
+                ManaColor::U
+            ));
+
+            for action in [
+                Action::ActivateAbility(ranger, 0),
+                Action::ChooseTarget(Target::Object(ranger)),
+                // The driver pays the sole eligible Forest automatically.
+                Action::ActivateAbility(source, 0),
+                Action::ChooseTarget(Target::Object(target)),
+            ] {
+                advance_until_decision(&mut state);
+                step(&mut state, action).unwrap();
+            }
+            pass_both(&mut state, &what);
+            assert_eq!(state.objects.get(forest).zone, Zone::Hand);
+            assert_eq!(state.objects.get(source).zone, Zone::Graveyard);
+            let [lower, upper] = state.stack.as_slice() else {
+                panic!("{what}: expected both paid activations");
+            };
+            assert_eq!((lower.source, upper.source), (ranger, source));
+            let capture = lower.v4.stack_item_id;
+            let damage = upper.v4.stack_item_id;
+            assert_eq!(captured_color(&state, capture, ManaColor::G), ManaColor::U);
+
+            let runs = at_receipt(
+                &what,
+                &state,
+                |world| {
+                    late_reads_v1::take();
+                    let decision = advance_until_decision_in_driver_v1(world);
+                    (decision, late_reads_v1::take())
+                },
+                |event| {
+                    if name == "Fanatical Firebrand" {
+                        removed(source, OutcomeV3::Resolved)(event)
+                    } else {
+                        matches!(event, CommittedEvent::SourcePowerActivationFinishedV1 { stack_item_id } if *stack_item_id == damage)
+                    }
+                },
+            );
+            assert!(matches!(runs.fit_out.0, Decision::CastSpellOrPass { .. }));
+            assert_eq!(runs.fit.stack.as_slice(), std::slice::from_ref(lower));
+            let mut crossed = runs.crossed;
+            let (decision, reads) = runs.crossed_out;
+            assert_eq!(decision, bound_halt(source), "{what}");
+            assert!(reads.is_empty(), "{what}: late reads {reads:?}");
+            assert_eq!(crossed.stack.as_slice(), std::slice::from_ref(lower));
+            assert_eq!(
+                captured_color(&crossed, capture, ManaColor::G),
+                ManaColor::U
+            );
+            assert_bound_halt(&what, &mut crossed, source);
+        }
+    }
+}
+
+fn frenzied_targeted_attack_for_receipts(
+    caster: PlayerId,
+    what: &str,
+) -> (GameState, ObjectId, ObjectId, ObjectId) {
+    let mut state = ready_state_for(caster);
+    // As in the genuine attack fixture, drive declaration and target selection.
+    // Allocate a library card first so the Goblin cannot be the halt sentinel.
+    put(&mut state, caster.opponent(), "Forest", Zone::Library);
+    let source = put(&mut state, caster, "Frenzied Goblin", Zone::Battlefield);
+    let target = put(
+        &mut state,
+        caster.opponent(),
+        "Llanowar Elves",
+        Zone::Battlefield,
+    );
+    let bolt = put(&mut state, caster, "Lightning Bolt", Zone::Hand);
+
+    for _ in 0..20 {
+        match advance_until_decision(&mut state) {
+            Decision::DeclareAttackers { eligible, .. } => {
+                assert!(eligible.contains(&source), "{what}");
+                step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
+                break;
+            }
+            Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+            other => panic!("{what}: expected priority or declaration, got {other:?}"),
+        }
+    }
+    assert!(
+        matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseTargets { player, spell, legal_targets, .. }
+                if player == caster && spell == source && legal_targets.contains(&Target::Object(target))
+        ),
+        "{what}: expected the attack trigger's target choice"
+    );
+    step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    state.players[caster.index()].mana_pool[ManaColor::R.pool_index()] = 2;
+    assert!(
+        matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { player, .. } if player == caster
+        ),
+        "{what}: expected priority after placing the attack trigger"
+    );
+    (state, source, target, bolt)
+}
+
+#[test]
+fn frenzied_unstarted_removal_and_completion_receipt_crossings_stop_both_seats() {
+    use crate::effect::FrenziedGoblinOutcomeV1::{Countered, NoLegalTarget};
+
+    for caster in SEATS {
+        for outcome in [Countered, NoLegalTarget] {
+            let what = format!("{caster:?} Frenzied Goblin {outcome:?}");
+            let (mut origin, source, target, bolt) =
+                frenzied_targeted_attack_for_receipts(caster, &what);
+            let item = origin.stack.last().unwrap().clone();
+            assert_eq!(item.source, source, "{what}");
+            assert_eq!(item.kind, StackItemKind::TriggeredAbility, "{what}");
+            assert_eq!(item.targets.as_slice(), &[Target::Object(target)], "{what}");
+            let publication_history_index = item.v4.frenzied_goblin_publication_v1.0.unwrap();
+            assert!(
+                matches!(
+                    origin.engine.event_history.get(publication_history_index as usize),
+                    Some(CommittedEvent::FrenziedGoblinPublishedV1 { publication })
+                        if publication.item.as_ref() == &item
+                ),
+                "{what}: the genuine placement receipt is missing"
+            );
+
+            let red = ManaColor::R.pool_index();
+            if outcome == NoLegalTarget {
+                // Resolve a real Bolt above the trigger, leaving red available
+                // for the optional payment the illegal target must prevent.
+                issue_and_step_for_test(&mut origin, Action::CastSpell(bolt)).unwrap();
+                assert!(
+                    matches!(
+                        advance_until_decision(&mut origin),
+                        Decision::ChooseTargets { legal_targets, .. }
+                            if legal_targets.contains(&Target::Object(target))
+                    ),
+                    "{what}: expected the Bolt's target choice"
+                );
+                step(&mut origin, Action::ChooseTarget(Target::Object(target))).unwrap();
+                pass_both(&mut origin, &what);
+                assert!(
+                    matches!(
+                        advance_until_decision(&mut origin),
+                        Decision::CastSpellOrPass { .. }
+                    ),
+                    "{what}: expected priority after the Bolt"
+                );
+                assert_eq!(origin.objects.get(bolt).zone, Zone::Graveyard, "{what}");
+                assert_eq!(origin.objects.get(target).zone, Zone::Graveyard, "{what}");
+                assert_eq!(origin.players[caster.index()].mana_pool[red], 1, "{what}");
+                pass_both(&mut origin, &what);
+            }
+            assert_eq!(
+                origin.stack.as_slice(),
+                std::slice::from_ref(&item),
+                "{what}"
+            );
+
+            let removal = CommittedEvent::FrenziedGoblinRemovalV1 {
+                publication_history_index,
+                item: Box::new(item.clone()),
+                outcome,
+            };
+            let completion = CommittedEvent::FrenziedGoblinCompletedV1 {
+                publication_history_index,
+                outcome,
+            };
+            for receipt in [&removal, &completion] {
+                let case = format!("{what} {:?}", receipt.kind_v1());
+                let runs = at_receipt(
+                    &case,
+                    &origin,
+                    |state| {
+                        if outcome == Countered {
+                            counter_stack_item_by_id(state, item.v4.stack_item_id).map(|removed| {
+                                assert_eq!(removed.as_ref(), Some(&item), "{case}");
+                                None
+                            })
+                        } else {
+                            Ok(Some(advance_until_decision_in_driver_v1(state)))
+                        }
+                    },
+                    |event| event == receipt,
+                );
+                if outcome == Countered {
+                    assert!(matches!(runs.fit_out, Ok(None)), "{case}");
+                } else {
+                    assert!(
+                        matches!(runs.fit_out, Ok(Some(Decision::CastSpellOrPass { .. }))),
+                        "{case}"
+                    );
+                }
+                assert!(
+                    new_events(&origin, &runs.fit)
+                        .windows(2)
+                        .any(|pair| pair[0] == removal && pair[1] == completion),
+                    "{case}"
+                );
+
+                let mut crossed = runs.crossed;
+                assert_eq!(crossed.engine.event_history.last(), Some(receipt), "{case}");
+                assert_eq!(
+                    crossed
+                        .engine
+                        .event_history
+                        .common_prefix_len_v2(&runs.fit.engine.event_history),
+                    crossed.engine.event_history.len(),
+                    "{case}: history through the crossing differs from the exact fit"
+                );
+                for world in [&runs.fit, &crossed] {
+                    assert!(world.stack.is_empty(), "{case}");
+                    assert!(world.engine.pending_effect.is_none(), "{case}");
+                    assert_eq!(
+                        world.objects.get(source),
+                        origin.objects.get(source),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        world.objects.get(target),
+                        origin.objects.get(target),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        world.players[caster.index()].mana_pool,
+                        origin.players[caster.index()].mana_pool,
+                        "{case}"
+                    );
+                }
+                assert_eq!(
+                    crossed.engine.priority_passes, origin.engine.priority_passes,
+                    "{case}"
+                );
+                match runs.crossed_out {
+                    Err(StopV1::Crossed(crossing)) if outcome == Countered => {
+                        assert_eq!(crossed.engine.halted, None, "{case}");
+                        assert_eq!(
+                            crossing.settle_at(&mut crossed, source),
+                            Some(source),
+                            "{case}"
+                        );
+                    }
+                    Ok(Some(decision)) if outcome == NoLegalTarget => {
+                        assert_eq!(decision, bound_halt(source), "{case}");
+                    }
+                    other => panic!("{case}: expected a bound crossing, got {other:?}"),
+                }
+                assert_bound_halt(&case, &mut crossed, source);
+            }
+        }
+    }
+}

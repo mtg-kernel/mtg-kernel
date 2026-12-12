@@ -796,8 +796,45 @@ jobs:
           # the test build and the small targets.
           cargo clippy --release --locked -p mtg-kernel --lib --features eternal-fixtures -- -D warnings
           cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures,m5-driver-fixtures -- -D warnings
+          # Check that countering, retargeting, accepting a draw count or
+          # revealing a card cannot continue past the step bound.
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
+            engine::t17_r15_c1_tests::arcane_denial_ \
+            engine::t17_r15_c1_tests::portent_retarget_crime_ \
+            engine::t17_r16_h2_tests::ad_nauseam_
           # Check an effect payment above the ordinary pool limit.
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures mana::tests::direct_nonspell_payment_can_spend_both_mine_units_at_the_byte_limit
+          # First overrun in a move, draw, token creation or redirected damage.
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
+            engine::t17_r13_x_cx1_tests::floodpits_drowner_ \
+            engine::t17_event_adapter_tests::resolution::tamiyo_ultimate_ \
+            engine::t17_event_adapter_tests::selections::chain_of_vapor_ \
+            engine::t17_r15_c1_tests::disruptor_flute_ \
+            engine::t17_draw_continuation_tests::shanna_payment_ \
+            engine::t17_r15_a2_tests::eternal::upkeep_initiative_ \
+            engine::t17_r15_a2_tests::eternal::galvanic_relay_exile_ \
+            engine::t17_r15_a2_tests::eternal::highway_robbery_discard_ \
+            engine::t17_r17_w1_tests::land_checkpoint_ \
+            engine::t17_r13_preview_tests::quoted_target_walk_ \
+            engine::t17_r13_preview_tests::deprive_detached_ \
+            engine::t17_r15_c1_tests::dungeon_removal_ \
+            engine::t17_r15_c1_tests::undercity_venture_ \
+            engine::t17_r15_c1_tests::attacking_creature_entry_ \
+            engine::t17_r15_c1_tests::venture_return_ \
+            engine::t17_r15_c1_tests::commandeer_ \
+            engine::t17_r15_c1_tests::knowledge_ \
+            engine::t17_r15_c1_tests::portent_paid_ \
+            engine::t17_r15_c2_tests::eternal::nacatl_avenger_crossing_ \
+            engine::t17_r15_c2_tests::eternal::suspend_exile_ \
+            engine::t17_r15_c2_tests::eternal::spider_man_copied_chapter_ \
+            engine::t17_event_adapter_tests::resolution::rancid_earth_ \
+            engine::t17_event_adapter_tests::resolution::sagittars_volley_ \
+            engine::t17_event_adapter_tests::resolution::haunting_echoes_ \
+            engine::t17_event_adapter_tests::resolution::processor_stops_ \
+            engine::t17_event_adapter_tests::resolution::nomads_split_ \
+            engine::t17_event_adapter_tests::resolution::room_entry_stops_ \
+            engine::t17_r15_c1_tests::token_standstill_crossings_ \
+            engine::t17_event_adapter_tests::selections::beseech_stops_
           # Reuse the Eternal library binary for Storm restore, replay,
           # controller changes, infoset export and identity renumbering.
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures engine::tests::storm_ a_flusterstorm_copy_aimed_at_its_own_spell_restores_and_plays_on redirected_storm:: storm_copy_finalizations_export_and_restore

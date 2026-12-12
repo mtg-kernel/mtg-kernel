@@ -805,3 +805,90 @@ fn step_bound_restored_halted_banner_checkpoint_keeps_its_halt_when_its_reissue_
         assert_eq!(restored.engine.halted, Some(earlier));
     }
 }
+
+/// The first color commitment is live unless Aberration requires a discarded
+/// final PT scene. Catch a mistaken refusal before the replay settles the halt.
+#[test]
+fn step_bound_paid_banner_entry_crosses_in_live_and_projected_commits() {
+    use crate::linked_aura_operation_v1::take_bound_work_counts_v1;
+    use crate::step_bound_v1::{late_writes_v1, steps_since_decision_v1, STEP_BOUND_V1};
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for projected in [false, true] {
+            let mut state = ready(actor);
+            if projected {
+                // Keep the opponent's Aberration alive through priority.
+                put(&mut state, actor, "Forest", Zone::Graveyard);
+                put(
+                    &mut state,
+                    actor.opponent(),
+                    "Consuming Aberration",
+                    Zone::Battlefield,
+                );
+            }
+            let banner = announce(&mut state, actor, "Heraldic Banner");
+            for _ in 0..16 {
+                let decision = engine::advance_until_decision(&mut state);
+                if matches!(decision, Decision::ChooseEntryColorV36 { player, .. } if player == actor)
+                {
+                    break;
+                }
+                quiet(&mut state, decision);
+            }
+            assert!(linked_aura_operation_v1::has_pending(&state));
+            assert_eq!(
+                event::has_potential_aberration_battlefield_v1(&state),
+                projected
+            );
+            let answer = |prior| {
+                let mut branch = state.clone();
+                set_prior_steps(&mut branch, prior);
+                take_bound_work_counts_v1();
+                late_writes_v1::take();
+                engine::step(&mut branch, Action::ChooseEffectOption(2)).unwrap();
+                let writes = late_writes_v1::take();
+                assert!(!writes.contains(&"linked entry halt"), "{writes:?}");
+                assert!(!writes.contains(&"linked entry refusal"), "{writes:?}");
+                (branch, take_bound_work_counts_v1())
+            };
+
+            let (control, counts) = answer(0);
+            let (at, crossed) = counts.first_banner_charge.expect("paid Banner commitment");
+            let total = steps_since_decision_v1(&control);
+            assert!(!crossed && at > 0 && at < total && total < STEP_BOUND_V1);
+            assert_eq!(counts.banner_charges, 1 + u64::from(projected));
+            assert_eq!(control.engine.halted, None);
+            assert_eq!(control.objects.get(banner).zone, Zone::Battlefield);
+            let (fits, counts) = answer(STEP_BOUND_V1 - total);
+            assert_eq!(counts.banner_charges, 1 + u64::from(projected));
+            assert_eq!(steps_since_decision_v1(&fits), STEP_BOUND_V1);
+            assert_eq!(fits, control);
+
+            let (mut stopped, counts) = answer(STEP_BOUND_V1 + 1 - at);
+            assert_eq!(counts.first_banner_charge, Some((STEP_BOUND_V1 + 1, true)));
+            assert_eq!(counts.banner_charges, 1);
+            assert_eq!(steps_since_decision_v1(&stopped), STEP_BOUND_V1 + 1);
+            let history = &stopped.engine.event_history;
+            if projected {
+                assert_eq!(stopped.objects.get(banner).zone, Zone::Stack);
+                assert!(!history.iter().any(|event| matches!(
+                    event,
+                    CommittedEvent::BannerEntryColorCommittedV1 { .. }
+                )));
+            } else {
+                assert!(matches!(history.last(),
+                    Some(CommittedEvent::BannerEntryColorCommittedV1 { entered })
+                    if entered.object.source == banner));
+            }
+            let mechanic = engine::UnsupportedMechanic::StepBoundExceeded;
+            assert_eq!(stopped.engine.halted, Some((mechanic, banner)));
+            assert_eq!(
+                engine::advance_until_decision(&mut stopped),
+                Decision::Halted {
+                    mechanic,
+                    source: banner
+                }
+            );
+        }
+    }
+}

@@ -3,8 +3,6 @@ use crate::effect::{EffectFrame, EffectOp, ExecCtx};
 use crate::event::{CommittedEvent as E, DamageProposed, ReplacementEffectKind};
 use crate::event_history_v1::EventKindV1;
 use crate::state::{AbilitySourceContractV4, GameObject, GameState, StackItem, Target, Zone};
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CaptureV38 {
@@ -110,7 +108,7 @@ pub(crate) fn capture(
         .push(E::TwinflameFieryCaptureV38 {
             capture: Box::new(row),
         })
-        .defer_crossing_v1();
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     Ok(())
 }
 pub(crate) fn damage(
@@ -182,6 +180,7 @@ pub(crate) fn finish(
         let at = u32::try_from(state.engine.event_history.len())
             .map_err(|_| "Fiery installation index exceeds u32")?;
         crate::event::install_exile_if_dies(state, original.source, ctx.target_contracts[0]);
+        crate::step_bound_v1::crossed_native_v1(state)?;
         if !matches!(
             state.engine.event_history.get(at as usize),
             Some(E::ExileIfDiesReplacementInstalledV1 { .. })
@@ -207,7 +206,7 @@ pub(crate) fn finish(
         .push(E::TwinflameFieryFinishedV38 {
             operation: Box::new(row),
         })
-        .defer_crossing_v1();
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     Ok(())
 }
 pub(crate) fn validate_finish(

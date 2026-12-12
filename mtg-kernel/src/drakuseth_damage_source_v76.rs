@@ -582,14 +582,15 @@ pub(crate) fn finish_crystal_owned(
         })
         .ok_or("Drakuseth Crystal final boundary absent")?;
     let at = state.engine.event_history.len();
-    append(
+    try_append(
         state,
         JournalV76::CrystalResolved {
             publication: owner.publication,
             boundary,
             item: Box::new(item.clone()),
         },
-    );
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     validate_crystal_completion(state, at, owner.publication, boundary, item)
 }
 pub(crate) fn validate_state(state: &GameState) -> Result<(), String> {

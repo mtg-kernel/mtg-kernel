@@ -2989,7 +2989,7 @@ fn try_execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
             }
         }
         E5bOpV1::AjaniTokenThenDamageV1 => {
-            crate::effect::execute(&create_cat_warrior(), ctx, state);
+            crate::effect::try_execute_v1(&create_cat_warrior(), ctx, state)?;
             if controls_other_red_permanent(state, controller, ctx.source) {
                 if let Some(source) = ctx.ability_source_contract {
                     queue_trigger(state, source, controller, E5bOpV1::AjaniDamageV1);

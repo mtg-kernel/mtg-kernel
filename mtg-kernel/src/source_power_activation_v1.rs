@@ -265,16 +265,18 @@ pub(crate) fn validate_item(state: &GameState, item: &StackItem) -> Result<(), S
     Ok(())
 }
 
-pub(crate) fn finish(state: &mut GameState, item: &StackItem) {
+pub(crate) fn finish(state: &mut GameState, item: &StackItem) -> crate::step_bound_v1::ChargeV1 {
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "source power finish");
     if is_program(item.inline_effect.as_ref()) {
         state
             .engine
             .event_history
             .push(CommittedEvent::SourcePowerActivationFinishedV1 {
                 stack_item_id: item.v4.stack_item_id,
-            })
-            .defer_crossing_v1();
+            })?;
     }
+    Ok(())
 }
 
 const SOURCE_POWER_KINDS: [EventKindV1; 3] = [

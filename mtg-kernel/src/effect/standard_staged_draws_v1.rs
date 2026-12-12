@@ -32,6 +32,8 @@ pub(crate) fn draws(op: &EffectOp) -> bool {
 
 /// The same condition `staged::enter_generated` uses to record the entry.
 fn stages(state: &GameState, drawer: PlayerId) -> bool {
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "standard draw replacement lookup");
     cfg!(feature = "eternal-fixtures")
         && (crate::eternal_vintage_e7b_v1::dredge::may_need_draw_choice(state, drawer)
             || crate::eternal_legacy_e5b_v1::next_draw_may_offer_miracle(state, drawer))

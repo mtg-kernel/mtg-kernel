@@ -2949,8 +2949,12 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         EternalOpV1::EnterRoomV1 { .. } => halt(state, ctx.source),
         EternalOpV1::RevealUntilCreatureAttackingV1 => {
-            if reveal_until_creature_attacking(state, ctx.controller).is_err() {
-                halt(state, ctx.source);
+            match reveal_until_creature_attacking(state, ctx.controller) {
+                Ok(()) => {}
+                Err(StopV1::Crossed(crossed)) => {
+                    crossed.settle_at(state, ctx.source);
+                }
+                Err(StopV1::Refused(_)) => halt(state, ctx.source),
             }
         }
         EternalOpV1::WinIfLibraryEmptyV1 => {
@@ -4073,7 +4077,7 @@ fn raph_and_mikey_attack() -> EffectOp {
 /// "Reveal cards from the top of your library until you reveal a creature
 /// card. Put that card onto the battlefield tapped and attacking and the
 /// rest on the bottom of your library in a random order."
-fn reveal_until_creature_attacking(state: &mut GameState, player: PlayerId) -> Result<(), String> {
+fn reveal_until_creature_attacking(state: &mut GameState, player: PlayerId) -> Result<(), StopV1> {
     let library = state.players[player.index()].library.clone();
     let found = library.iter().position(|&card| {
         crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(printed(state, card))
@@ -4086,10 +4090,10 @@ fn reveal_until_creature_attacking(state: &mut GameState, player: PlayerId) -> R
         .collect::<Vec<_>>();
     if let Some(index) = found {
         let creature = library[index];
-        event::propose_and_commit(
+        event::try_propose_and_commit(
             state,
             ProposedEvent::zone_change(creature, Zone::Battlefield),
-        );
+        )?;
         if state.objects.get(creature).zone == Zone::Battlefield {
             state.objects.get_mut(creature).tapped = true;
             let is_creature = crate::engine::object_has_type(state, creature, CardType::Creature);
@@ -4109,5 +4113,5 @@ fn reveal_until_creature_attacking(state: &mut GameState, player: PlayerId) -> R
             }
         }
     }
-    bottom_in_random_order(state, player, &rest)
+    bottom_in_random_order(state, player, &rest).map_err(StopV1::from)
 }

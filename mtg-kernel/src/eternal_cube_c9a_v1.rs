@@ -1587,6 +1587,11 @@ pub(crate) fn execute(op: &C9aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
             if state.objects.get(creature).tapped {
                 let _ = crate::engine::attempt_untap(state, creature);
+                // A stun counter can replace the untap without preventing
+                // the extra combat. Only a crossed charge ends this effect.
+                if crate::step_bound_v1::work_exceeded_v1(state) {
+                    return;
+                }
             }
             let c9a = c9a_state(state);
             c9a.extra_combat_phases = c9a.extra_combat_phases.saturating_add(1);

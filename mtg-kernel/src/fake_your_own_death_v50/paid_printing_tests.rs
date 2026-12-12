@@ -1164,6 +1164,80 @@ fn actual_paid_fake_power_and_gained_death_ability_expire_at_real_cleanup() {
 }
 
 #[test]
+fn copy_target_input_and_targeting_marker_each_stop_publication() {
+    use crate::event_history_v1::StepBudgetV1;
+    use crate::step_bound_v1::{
+        late_charges_v1, late_reads_v1, late_writes_v1, steps_since_decision_v1,
+        with_resolving_source_v1, STEP_BOUND_V1,
+    };
+
+    let actor = PlayerId::P0;
+    let (mut paid, spell, inherited) = paid(actor, actor);
+    let other = put(
+        &mut paid,
+        actor.opponent(),
+        "Llanowar Elves",
+        Zone::Battlefield,
+    );
+    let (source, id) = engine::copy_spell_for(&mut paid, spell, actor.opponent()).unwrap();
+    let start = paid.engine.event_history.len();
+    for choice in [None, Some(Target::Object(other))] {
+        // Input, targeting marker, then final publication. Each is a charge.
+        for room in 0..=3 {
+            let mut game = paid.clone();
+            game.engine.event_history.set_step_budget_v1(StepBudgetV1 {
+                steps: STEP_BOUND_V1 - room,
+                ..StepBudgetV1::default()
+            });
+            late_charges_v1::take();
+            late_charges_v1::take_crossings();
+            late_writes_v1::take();
+            late_reads_v1::take();
+            with_resolving_source_v1(&mut game, spell, |state| {
+                engine::finish_spell_copy_targets(state, id, choice).unwrap();
+            });
+            let crossed = room < 3;
+            assert_eq!(
+                steps_since_decision_v1(&game),
+                STEP_BOUND_V1 + u64::from(crossed)
+            );
+            assert_eq!(late_charges_v1::take_crossings(), u64::from(crossed));
+            assert!(late_charges_v1::take().is_empty());
+            assert!(late_writes_v1::take().is_empty());
+            assert!(late_reads_v1::take().is_empty());
+            assert_eq!(
+                game.engine.halted,
+                crossed.then_some((engine::UnsupportedMechanic::StepBoundExceeded, spell))
+            );
+            let copy = game.stack.last().unwrap();
+            assert_eq!(copy.source, source);
+            let target = choice
+                .filter(|_| room != 0)
+                .unwrap_or(Target::Object(inherited));
+            assert_eq!(copy.targets, [target]);
+            let history = &game.engine.event_history;
+            assert_eq!(history.len() - start, (room as usize + 1).min(3));
+            assert!(
+                matches!(history.get(start), Some(CommittedEvent::FakeJournalV50 { journal })
+                if matches!(journal.as_ref(), spell_custody::JournalV50::CopyTargetInput { .. }))
+            );
+            if room >= 1 {
+                assert!(matches!(history.get(start + 1),
+                    Some(CommittedEvent::Targeted { target: object, targeting_stack_item, .. })
+                        if *targeting_stack_item == id && Target::Object(*object) == target));
+            }
+            if room >= 2 {
+                assert!(
+                    matches!(history.last(), Some(CommittedEvent::FakeJournalV50 { journal })
+                    if matches!(journal.as_ref(), spell_custody::JournalV50::Published { item }
+                        if item.as_ref() == copy))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn actual_paid_fake_copied_spell_publication_retargets_and_restores_without_losing_birth() {
     for actor in [PlayerId::P0, PlayerId::P1] {
         let (mut state, spell, original_target) = paid(actor, actor);

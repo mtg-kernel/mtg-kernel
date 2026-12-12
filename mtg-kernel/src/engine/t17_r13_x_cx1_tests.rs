@@ -353,3 +353,135 @@ fn seasoned_cryomancer_discard_crossing_stops_before_reflexive_trigger() {
     assert_eq!(fit.players[P0.index()].hand, vec![keep]);
     assert_c6b_discard_stopped(&state, &crossed, cards);
 }
+
+#[test]
+fn floodpits_drowner_tap_crossing_stops_before_stun_counter() {
+    let mut state = world();
+    let target = put(&mut state, P1, "Cenote Scout", Zone::Battlefield);
+    let source = put(&mut state, P0, "Floodpits Drowner", Zone::Hand);
+    state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+    issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+    pass_for_resolution(&mut state, source, StackItemKind::Spell);
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets == vec![Target::Object(target)]
+    ));
+    step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    pass_for_resolution(&mut state, source, StackItemKind::TriggeredAbility);
+    assert!(!state.objects.get(target).tapped);
+    let (fit, crossed) = at_bound(
+        &state,
+        source,
+        |event| matches!(event, CommittedEvent::Tap { object } if *object == target),
+    );
+    assert!(fit.objects.get(target).tapped);
+    assert_eq!(fit.objects.get(target).counters.stun, 1);
+    assert!(crossed.objects.get(target).tapped);
+    assert_eq!(crossed.objects.get(target).counters.stun, 0);
+}
+
+#[test]
+fn floodpits_drowner_move_crossings_stop_before_any_owner_shuffles() {
+    use crate::environment_randomization_v2::PhysicalOwnerV2;
+    use crate::step_bound_v1::{
+        late_reads_v1,
+        receipt_tests_v1::{scoped_watch_move, MOVE_CHARGE},
+    };
+
+    let ordinals = |state: &GameState| {
+        let rng = state.environment_randomization_v2().unwrap();
+        [PhysicalOwnerV2::P0, PhysicalOwnerV2::P1].map(|owner| rng.next_live_shuffle_ordinal(owner))
+    };
+    let island = card_def::card_id_by_name("Island").unwrap();
+    for (owner, expected) in [(P0, [1, 0]), (P1, [1, 1])] {
+        let mut state = GameState::new_from_libraries_environment_v2(
+            &[island; 3],
+            &[island; 3],
+            crate::rl::card_name,
+            17,
+        );
+        state.step = Step::Main1;
+        let source = put(&mut state, P0, "Floodpits Drowner", Zone::Battlefield);
+        let target = put(&mut state, owner, "Cenote Scout", Zone::Battlefield);
+        state.objects.get_mut(target).counters.stun = 1;
+        state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets == vec![Target::Object(target)]
+        ));
+        step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        pass_for_resolution(&mut state, source, StackItemKind::ActivatedAbility);
+        assert!(state.objects.get(source).tapped);
+        assert!(state.players[0].mana_pool.iter().all(|&mana| mana == 0));
+        assert_eq!(ordinals(&state), [0, 0]);
+
+        // Observe the move even when the staged transaction rolls back.
+        let run = |card, spent| {
+            let mut branch = state.clone();
+            start_at(&mut branch, spent);
+            let _watch = scoped_watch_move(card, Zone::Battlefield, Zone::Library);
+            late_charges_v1::take_crossings();
+            late_charges_v1::take();
+            late_reads_v1::take();
+            late_writes_v1::take();
+            let decision = advance_until_decision_in_driver_v1(&mut branch);
+            let count = steps_since_decision_v1(&branch);
+            assert_eq!(
+                late_charges_v1::take_crossings(),
+                u64::from(count > STEP_BOUND_V1)
+            );
+            assert!(late_charges_v1::take().is_empty());
+            assert!(late_reads_v1::take().is_empty());
+            assert!(late_writes_v1::take().is_empty());
+            (branch, decision, MOVE_CHARGE.get())
+        };
+        let (pilot, priority, first) = run(target, 0);
+        assert!(matches!(priority, Decision::CastSpellOrPass { .. }));
+        assert_eq!(ordinals(&pilot), expected);
+        assert!(pilot.players[0].library.contains(&source));
+        assert!(pilot.players[owner.index()].library.contains(&target));
+        let total = steps_since_decision_v1(&pilot);
+        let (fit, finished, _) = run(source, STEP_BOUND_V1 - total);
+        assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
+        assert_eq!(finished, priority);
+        assert_eq!(ordinals(&fit), expected);
+        assert_eq!(fit, pilot);
+
+        let (first, target_crossed) = first.unwrap();
+        let (second, source_crossed) = run(source, 0).2.unwrap();
+        assert!(!target_crossed && !source_crossed && first < second);
+        for (card, ordinal) in [(target, first), (source, second)] {
+            // A later charge can still halt after this move fits exactly.
+            let (_, _, receipt) = run(card, STEP_BOUND_V1 - ordinal);
+            assert_eq!(receipt, Some((STEP_BOUND_V1, false)));
+            let spent = STEP_BOUND_V1 + 1 - ordinal;
+            let (crossed, stop, receipt) = run(card, spent);
+            assert_eq!(receipt, Some((STEP_BOUND_V1 + 1, true)));
+            assert_eq!(steps_since_decision_v1(&crossed), STEP_BOUND_V1 + 1);
+            assert_eq!(
+                stop,
+                Decision::Halted {
+                    mechanic: UnsupportedMechanic::StepBoundExceeded,
+                    source,
+                }
+            );
+            assert_eq!(ordinals(&crossed), [0, 0]);
+            for player in [P0, P1] {
+                let p = player.index();
+                assert_eq!(crossed.players[p].library, state.players[p].library);
+            }
+            for id in [source, target] {
+                assert_eq!(crossed.objects.get(id), state.objects.get(id));
+            }
+            if card == target {
+                // Watch the same crossing for a source move inside the discarded copy.
+                assert_eq!(run(source, spent).2, None);
+            }
+        }
+    }
+}

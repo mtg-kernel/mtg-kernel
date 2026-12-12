@@ -1,8 +1,6 @@
 //! FDN161: optional exact-source Hand-only base-cost alternative.
 //! Source history remains native mutable-world structure, not caller authority.
 use super::*;
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -114,7 +112,7 @@ fn append_options(
     controller: PlayerId,
     source: AbilitySourceContractV4,
     paid: bool,
-) -> ChoiceV1 {
+) -> Result<ChoiceV1, BoundCrossedV1> {
     let options = OptionsV1 {
         hand: StackSourceContractV4::capture(state, spell, CastMethodV4::Normal),
         source,
@@ -125,14 +123,16 @@ fn append_options(
     state
         .engine
         .event_history
-        .push(CommittedEvent::OmniscienceCastOptionsV1 { options })
-        .defer_crossing_v1();
-    ChoiceV1 {
+        .push(CommittedEvent::OmniscienceCastOptionsV1 { options })?;
+    Ok(ChoiceV1 {
         options_history_index: index,
         free: if paid { None } else { Some(true) },
-    }
+    })
 }
-pub(super) fn seed_quote(state: &mut GameState, quote: QuoteV1) -> ChoiceV1 {
+pub(super) fn seed_quote(
+    state: &mut GameState,
+    quote: QuoteV1,
+) -> Result<ChoiceV1, BoundCrossedV1> {
     assert!(
         hand(state, quote.spell, quote.controller)
             && active_source(state, quote.controller) == Some(quote.source),
@@ -140,9 +140,14 @@ pub(super) fn seed_quote(state: &mut GameState, quote: QuoteV1) -> ChoiceV1 {
     );
     append_options(state, quote.spell, quote.controller, quote.source, false)
 }
-pub(super) fn seed(state: &mut GameState, spell: ObjectId, player: PlayerId) -> Option<ChoiceV1> {
-    let (source, paid) = quoted_offer(state, spell, player)?;
-    Some(append_options(state, spell, player, source, paid))
+pub(super) fn seed(
+    state: &mut GameState,
+    spell: ObjectId,
+    player: PlayerId,
+) -> Result<Option<ChoiceV1>, BoundCrossedV1> {
+    quoted_offer(state, spell, player)
+        .map(|(source, paid)| append_options(state, spell, player, source, paid))
+        .transpose()
 }
 
 /// Read-only quote for one already-offered native CastSpell action.
@@ -327,7 +332,7 @@ pub(super) fn answer(state: &mut GameState, p: &PendingCast, index: u16) -> Resu
 pub(super) fn record_finalized(
     state: &mut GameState,
     p: &PendingCast,
-) -> Result<Option<u64>, String> {
+) -> Result<Option<u64>, StopV1> {
     let Some(choice) = p.omniscience_v1 else {
         return Ok(None);
     };
@@ -349,8 +354,7 @@ pub(super) fn record_finalized(
             choice,
             source: p.source_contract,
             stack_item_id,
-        })
-        .defer_crossing_v1();
+        })?;
     Ok(Some(index))
 }
 /// The native paid receipt also outlives a physical spell for its Storm

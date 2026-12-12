@@ -934,6 +934,7 @@ pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<
                 })?;
             }
             apply_copied_entry_effects(state, entering, copied_def, 0);
+            crate::step_bound_v1::crossed_native_v1(state)?;
             // Reflexive trigger: "When you do, exile that card."
             let controller = state.objects.get(entering).controller;
             let source = AbilitySourceContractV4::capture(state, entering);

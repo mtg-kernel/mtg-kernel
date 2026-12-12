@@ -1922,13 +1922,18 @@ pub(crate) fn drive(
                 return Ok(false);
             };
             let returner = state.objects.get(target).controller;
-            crate::effect::execute(
+            crate::effect::try_execute_v1(
                 &EffectOp::MoveObject {
                     object: ObjectRef::Target(0),
                     to_zone: Zone::Hand,
                 },
                 &ctx,
                 state,
+            )?;
+            #[cfg(test)]
+            crate::step_bound_v1::late_reads_v1::note_if_crossed(
+                state,
+                "Chain of Vapor sacrifice eligibility",
             );
             if crate::eternal_cube_c9c_v1::opponent_effect_cant_cause_discard_or_sacrifice(
                 state,
@@ -1965,10 +1970,16 @@ pub(crate) fn drive(
             let Some(spell) = bound_target_in(&ctx, state, 0, Zone::Stack) else {
                 return Ok(false);
             };
-            let Some(item) = crate::engine::gain_control_of_spell_v1(state, spell, controller)
-            else {
+            let item = crate::engine::gain_control_of_spell_v1(state, spell, controller);
+            crate::step_bound_v1::crossed_v1(state)?;
+            let Some(item) = item else {
                 return Ok(false);
             };
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Commandeer retarget dispatch",
+            );
             stage_retarget_slot(state, continuation, item, 0, Vec::new(), path)
                 .map_err(StopV1::from)
         }
@@ -2297,14 +2308,24 @@ pub(crate) fn finish_selection(
             {
                 return Err("Chain of Vapor's land left its controller".into());
             }
-            event::log_sacrifice(state, land.object);
-            event::propose_and_commit(
+            event::log_sacrifice_owned(state, land.object, None)?;
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Chain of Vapor land move",
+            );
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change(land.object, Zone::Graveyard),
-            );
+            )?;
             // "If the player does, they may copy this spell and may choose a
             // new target for that copy": choosing no target declines the
             // copy, whose only target (the returned permanent) is gone.
+            #[cfg(test)]
+            crate::step_bound_v1::late_reads_v1::note_if_crossed(
+                state,
+                "Chain of Vapor copy targets",
+            );
             let candidates = crate::engine::legal_spell_targets_for_v1(
                 state,
                 TargetSpec::NonlandPermanent,

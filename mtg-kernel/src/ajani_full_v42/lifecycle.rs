@@ -545,6 +545,11 @@ pub(crate) fn complete(
             boost,
         },
     );
+    // Both a resolution and a counter can end the interval at either
+    // receipt. Leave settlement to the caller that owns the stack action.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     append(
         state,
         JournalV42::Closed {
@@ -552,6 +557,9 @@ pub(crate) fn complete(
             operation,
         },
     );
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     validate_state(state)
 }
 fn eligible_boosts_before(state: &GameState, boundary: u64) -> Vec<UntilEndOfTurnEffect> {
@@ -613,6 +621,9 @@ pub(crate) fn cleanup(state: &mut GameState) -> Result<(), String> {
                 boosts: boosts.clone(),
             },
         );
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
     }
     append(
         state,

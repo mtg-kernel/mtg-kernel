@@ -2,8 +2,6 @@
 //! No optional payment or alternative printed-cost semantics are introduced.
 use super::*;
 use crate::event_history_v1::EventKindV1;
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 pub(super) const SACRIFICE: &[CostComponent] = &[CostComponent::SacrificeControlled {
@@ -263,7 +261,10 @@ pub(super) fn paid_choice(
         paid_creature,
     }))
 }
-pub(super) fn record_paid(state: &mut GameState, source: StackSourceContractV4) {
+pub(super) fn record_paid(
+    state: &mut GameState,
+    source: StackSourceContractV4,
+) -> step_bound_v1::ChargeV1 {
     if let Some(choice) = source
         .finalized_cast_binding
         .and_then(|binding| binding.mandatory_additional_cost)
@@ -282,9 +283,9 @@ pub(super) fn record_paid(state: &mut GameState, source: StackSourceContractV4) 
                         .expect("validated finalized mandatory cast retains its actual row")
                         .clone(),
                 ),
-            })
-            .defer_crossing_v1();
+            })?;
     }
+    Ok(())
 }
 pub(super) fn validate_finalized(
     state: &GameState,
@@ -411,8 +412,10 @@ pub(crate) fn require_legacy_supported(
 pub(super) fn record_input(
     state: &mut GameState,
     pending: &PendingCast,
-) -> Option<(usize, StackItemId)> {
-    pending.mandatory_additional_cost?;
+) -> Result<Option<(usize, StackItemId)>, BoundCrossedV1> {
+    if pending.mandatory_additional_cost.is_none() {
+        return Ok(None);
+    }
     let original = state
         .stack
         .iter()
@@ -427,9 +430,8 @@ pub(super) fn record_input(
         .push(CommittedEvent::MandatoryCastPaymentInputV1 {
             pending: Box::new(pending.clone()),
             item: Box::new(original),
-        })
-        .defer_crossing_v1();
-    Some((index, stack_item_id))
+        })?;
+    Ok(Some((index, stack_item_id)))
 }
 
 /// Actual payment may pause at an immediate linked-Aura owner choice. The

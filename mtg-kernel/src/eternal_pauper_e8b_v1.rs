@@ -1083,16 +1083,24 @@ pub(crate) fn execute(op: &E8bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E8bOpV1::RancidEarthV1 => {
             let threshold = state.players[ctx.controller.index()].graveyard.len() >= 7;
-            if bound_target_in(ctx, state, 0, Zone::Battlefield).is_some() {
-                crate::effect::execute(
+            if bound_target_in(ctx, state, 0, Zone::Battlefield).is_some()
+                && crate::effect::try_execute_v1(
                     &EffectOp::DestroyObject {
                         object: ObjectRef::Target(0),
                     },
                     ctx,
                     state,
-                );
+                )
+                .is_err()
+            {
+                return;
             }
             if threshold {
+                #[cfg(test)]
+                crate::step_bound_v1::late_reads_v1::note_if_crossed(
+                    state,
+                    "Rancid Earth damage scan",
+                );
                 damage_each_creature_and_player(state, ctx.source, 1);
             }
         }

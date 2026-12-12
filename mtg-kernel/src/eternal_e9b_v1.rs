@@ -37,7 +37,7 @@ use crate::standard_cards_v1::{
     StandardChosenActionV1, StandardOpV1, StandardPermanentFilterV1, StandardTargetV1,
 };
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, StackItemKind, Target, Zone};
-use crate::step_bound_v1::{crossed_v1, StopV1};
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -2356,14 +2356,14 @@ pub(crate) mod targets {
 }
 
 // Only the authenticated native copy route retains this serialized predecessor.
-pub(crate) fn resolve_denial_legacy(ctx: &ExecCtx, state: &mut GameState) {
+pub(crate) fn resolve_denial_legacy(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(spell) = bound_target_in(ctx, state, 0, Zone::Stack) else {
-        return;
+        return Ok(());
     };
     let Some(player) = spell_controller(state, spell) else {
-        return;
+        return Ok(());
     };
-    crate::effect::execute(
+    crate::effect::try_execute_v1(
         &EffectOp::Conditional {
             cond: EffectCond::TargetSpellCanBeCountered(0),
             then: Box::new(EffectOp::MoveObject {
@@ -2374,7 +2374,7 @@ pub(crate) fn resolve_denial_legacy(ctx: &ExecCtx, state: &mut GameState) {
         },
         ctx,
         state,
-    );
+    )?;
     let record = DenialDrawV1 {
         card: ctx.source,
         controller: ctx.controller,
@@ -2383,4 +2383,5 @@ pub(crate) fn resolve_denial_legacy(ctx: &ExecCtx, state: &mut GameState) {
         active: state.active_player,
     };
     e9b_state(state).denial_draws.push(record);
+    Ok(())
 }

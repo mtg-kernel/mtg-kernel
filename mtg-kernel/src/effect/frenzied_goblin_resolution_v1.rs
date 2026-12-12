@@ -707,7 +707,7 @@ pub(crate) fn complete_unstarted(
     state: &mut GameState,
     item: &StackItem,
     outcome: FrenziedGoblinOutcomeV1,
-) -> Result<(), String> {
+) -> Result<(), crate::step_bound_v1::StopV1> {
     if !owns_item(item) {
         return Ok(());
     }
@@ -740,16 +740,14 @@ pub(crate) fn complete_unstarted(
             publication_history_index: publication,
             item: Box::new(item.clone()),
             outcome,
-        })
-        .defer_crossing_v1();
+        })?;
     state
         .engine
         .event_history
         .push(CommittedEvent::FrenziedGoblinCompletedV1 {
             publication_history_index: publication,
             outcome,
-        })
-        .defer_crossing_v1();
+        })?;
     Ok(())
 }
 pub(crate) fn record_payment(state: &mut GameState, ctx: &ExecCtx) -> Result<(), String> {

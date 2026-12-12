@@ -791,7 +791,11 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
             return;
         }
         if effect == CreatureEffectV1::FloodpitsTapStun {
-            crate::event::propose_and_commit(state, crate::event::ProposedEvent::tap(target));
+            if crate::event::try_propose_and_commit(state, crate::event::ProposedEvent::tap(target))
+                .is_err()
+            {
+                return;
+            }
             let count = match crate::doubling_season_v48::counter_amount(
                 state,
                 target,
@@ -838,7 +842,7 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
         owners.dedup();
         // Round 21 (A1): every exit carries the staged work back.
         let shuffled = crate::step_bound_v1::staged_transaction_v1(state, |staged| {
-            crate::event::propose_and_commit_batch(
+            crate::event::try_propose_and_commit_batch(
                 staged,
                 objects
                     .iter()
@@ -849,7 +853,7 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
                         )
                     })
                     .collect(),
-            );
+            )?;
             for owner in owners {
                 if staged.shuffle_library(owner).is_err() {
                     return Err("library shuffle refused".into());

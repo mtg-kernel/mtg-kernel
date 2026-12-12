@@ -467,14 +467,20 @@ pub(crate) fn execute(op: &P3fOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             let start = state.engine.event_history.len();
-            crate::effect::execute(
+            if crate::effect::try_execute_v1(
                 &EffectOp::CreateToken {
                     token_def,
                     controller: PlayerRef::Controller,
                 },
                 ctx,
                 state,
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Processor token history");
             let created = state
                 .engine
                 .event_history

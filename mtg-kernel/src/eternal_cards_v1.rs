@@ -2307,14 +2307,14 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) ->
             let count = owned_draws_v1::half_library_count(
                 state.players[ctx.controller.index()].library.len(),
             );
-            crate::effect::execute(
+            crate::effect::try_execute_v1(
                 &EffectOp::DrawCards {
                     player: PlayerRef::Controller,
                     count,
                 },
                 ctx,
                 state,
-            );
+            )?;
             owned_draws_v1::remove_maximum_hand_size(state, ctx.controller);
         }
         EternalOpV1::OwnedDrawCompletedV1 { .. } => {

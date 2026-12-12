@@ -180,6 +180,149 @@ fn abort_checkpoint_names_dead_gone_after_it_returns_to_the_graveyard() {
     assert_checkpoint_charge();
 }
 
+fn check_land_checkpoint(
+    state: &GameState,
+    land: ObjectId,
+    observer: ObjectId,
+    action: Action,
+) -> (GameState, GameState) {
+    use crate::event_history_v1::ProcessingSourceV1;
+    let play = matches!(action, Action::PlayLand(_));
+    let (from, to, tail) = if play {
+        (Zone::Hand, Zone::Battlefield, 1)
+    } else {
+        // The mana receipt precedes the first state-based action pass.
+        (Zone::Battlefield, Zone::Graveyard, 2)
+    };
+    let run = |steps| {
+        let mut branch = state.clone();
+        start_at(&mut branch, steps);
+        let _watch = scoped_watch_move(land, from, to);
+        if play {
+            // The pending land-entry payment already names the right land
+            // when there is no outer source. Exercise source precedence too.
+            step_bound_v1::with_processing_object_v1(&mut branch, observer, |world| {
+                step(world, action.clone()).unwrap();
+                assert_eq!(
+                    world
+                        .engine
+                        .event_history
+                        .step_budget_v1()
+                        .processing_source,
+                    Some(ProcessingSourceV1::Known(observer))
+                );
+            });
+        } else {
+            step(&mut branch, action.clone()).unwrap();
+        }
+        assert_eq!(
+            branch
+                .engine
+                .event_history
+                .step_budget_v1()
+                .processing_source,
+            None
+        );
+        (branch, MOVE_CHARGE.get().expect("the land moved"))
+    };
+    let (pilot, (move_step, move_crossed)) = run(0);
+    assert!(!move_crossed);
+    let cost = steps_since_decision_v1(&pilot);
+    assert_eq!(cost, move_step + tail);
+    let (fit, charge) = run(STEP_BOUND_V1 - cost);
+    assert_eq!(charge, (STEP_BOUND_V1 - tail, false));
+    assert_eq!(fit.engine.halted, None);
+    assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
+    assert_eq!(fit, pilot);
+    assert_eq!(fit.engine.pending_triggers.len(), 1);
+    assert_eq!(fit.engine.pending_triggers[0].source, observer);
+
+    late_writes_v1::take();
+    late_charges_v1::take();
+    let (mut crossed, charge) = run(STEP_BOUND_V1 + 1 - cost);
+    assert_eq!(charge, (STEP_BOUND_V1 + 1 - tail, false));
+    assert_eq!(steps_since_decision_v1(&crossed), STEP_BOUND_V1 + 1);
+    assert_eq!(
+        advance_until_decision(&mut crossed),
+        Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source: land
+        }
+    );
+    assert_eq!(crossed.objects.get(land).zone, to);
+    assert_eq!(crossed.engine.event_history, fit.engine.event_history);
+    assert!(crossed.engine.pending_triggers.is_empty());
+    assert_checkpoint_charge();
+    (fit, crossed)
+}
+
+#[test]
+fn land_checkpoint_attributes_back_face_entry_to_the_land_over_an_outer_source() {
+    let mut state = world();
+    let city = put(&mut state, P0, "City of Traitors", Zone::Battlefield);
+    let land = put(&mut state, P0, "Sink into Stupor", Zone::Hand);
+    assert!(matches!(advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { land_drops, .. } if land_drops.contains(&land)));
+    let (fit, crossed) = check_land_checkpoint(&state, land, city, Action::PlayLand(land));
+    for branch in [&fit, &crossed] {
+        assert_eq!(branch.players[P0.index()].lands_played_this_turn, 1);
+        assert_eq!(branch.objects.get(land).v4.face_index, 1);
+    }
+}
+
+#[test]
+fn land_checkpoint_attributes_rain_of_filth_to_the_sacrificed_land() {
+    let mut state = world();
+    let titania = put(
+        &mut state,
+        P0,
+        "Titania, Protector of Argoth",
+        Zone::Battlefield,
+    );
+    let land = put(&mut state, P0, "Island", Zone::Battlefield);
+    let rain = put(&mut state, P0, "Rain of Filth", Zone::Hand);
+    state.players[P0.index()].mana_pool[ManaColor::B.pool_index()] = 1;
+    for action in [Action::CastSpell(rain), Action::Pass, Action::Pass] {
+        issue_and_step_for_test(&mut state, action).unwrap();
+    }
+    let decision = advance_until_decision(&mut state);
+    let index = crate::eternal_legacy_e8a_v1::statics::rain_ability_index(&state, land).unwrap();
+    assert!(
+        matches!(decision, Decision::CastSpellOrPass { activatable_abilities, .. }
+        if activatable_abilities.contains(&(land, index)))
+    );
+    let action = Action::ActivateAbility(land, index);
+    let (fit, crossed) = check_land_checkpoint(&state, land, titania, action.clone());
+    let black = ManaColor::B.pool_index();
+    for branch in [&fit, &crossed] {
+        assert_eq!(branch.players[P0.index()].mana_pool[black], 1);
+        assert!(branch.stack.is_empty());
+    }
+    for marker in [true, false] {
+        let (_, stopped) = super::t17_r15_b_tests::at_live_receipt(
+            &state,
+            land,
+            |world| step(world, action.clone()).unwrap(),
+            |event| {
+                if marker {
+                    matches!(event, CommittedEvent::Sacrificed { object, .. } if *object == land)
+                } else {
+                    matches!(event, CommittedEvent::ZoneChange { object, to: Zone::Graveyard, .. } if *object == land)
+                }
+            },
+        );
+        assert_eq!(
+            stopped.objects.get(land).zone,
+            if marker {
+                Zone::Battlefield
+            } else {
+                Zone::Graveyard
+            }
+        );
+        assert_eq!(stopped.players[P0.index()].mana_pool[black], 0);
+    }
+}
+
 fn assert_checkpoint_charge() {
     let site = late_charges_v1::crossing_site().expect("the crossing charged a step");
     assert!(site.contains("step_bound_v1.rs:"), "crossed at {site}");

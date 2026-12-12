@@ -916,3 +916,18 @@ fn genuine_paid_liliana_zombie_copy_uses_distinct_native_permit_and_raw_partial_
 
 #[path = "chandra_owner_v74_tests.rs"]
 pub(crate) mod owner_v74_tests;
+
+#[test]
+fn chandra_crystal_completion_stops_at_the_bound() {
+    let p = PlayerId::P0;
+    let mut s = ready(p);
+    cast(&mut s, p, "Twinflame Tyrant", &[], 5);
+    finish(&mut s);
+    let c = walker(&mut s, p);
+    let recipient = put(&mut s, p.opponent(), "Shivan Dragon", Zone::Battlefield);
+    activate(&mut s, p, c, 2, &[Target::Object(recipient); 8]);
+    crate::effect::crystal_prevention_v1::assert_owner_receipt_stops(
+        &s,
+        |event| matches!(event,E::ChandraFlameshaperV74{journal} if matches!(journal.as_ref(),JournalV74::Completed{..})),
+    );
+}
