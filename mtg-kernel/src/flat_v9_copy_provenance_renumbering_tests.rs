@@ -9457,9 +9457,14 @@ fn flat_v9_round10_popular_three_steps_in_response_to_chariot() {
     let actor = PlayerId::P0;
     let (mut state, [paid, chariot, insect, _], insect_def, before) =
         chariot_waiting_to_copy_v1(actor);
-    let attack = row_where(&state, &|row| {
-        row["DeclaredAttacker"]["source"].as_u64() == Some(u64::from(chariot.0))
-    });
+    let attack = state
+        .engine
+        .event_history
+        .iter()
+        .position(|row| {
+            matches!(row, CommittedEvent::DeclaredAttacker { source, .. } if *source == chariot)
+        })
+        .expect("Chariot attacked");
     let trigger = targeted_after_v1(&state, attack, insect);
     let steps = cast_three_steps_copy_v1(&mut state, actor, insect);
     run_until_v1(
