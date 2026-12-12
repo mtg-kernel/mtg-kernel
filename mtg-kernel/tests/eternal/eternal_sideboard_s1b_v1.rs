@@ -3964,7 +3964,7 @@ mod anonymous_metamorph {
     }
 
     #[cfg(feature = "eternal-anonymous-copy-fixtures")]
-    fn assert_donor_after_restore(mut state: GameState, donor: ObjectId) {
+    fn assert_donor_after_restore(mut state: GameState, donor: ObjectId, token: ObjectId) {
         let host = put(&mut state, P0, "Phyrexian Metamorph", Zone::Graveyard);
         let spell = put(&mut state, P0, "Reanimate", Zone::Hand);
         pool(&mut state, P0, &[ManaColor::B], 0);
@@ -3986,18 +3986,52 @@ mod anonymous_metamorph {
         ));
         assert_anonymous(&restored, host);
 
+        if donor != token {
+            assert_anonymous(&restored, donor);
+            let mut changed = serde_json::to_value(&state).unwrap();
+            let entry = changed["engine"]["event_history"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .filter_map(|row| row.get_mut("CopyEntryProvenanceV1"))
+                .filter_map(|row| row.get_mut("journal")?.get_mut("EntryCopyApplied"))
+                .find(|row| row["host"]["object"] == donor.0)
+                .unwrap();
+            assert_eq!(entry["donor"]["object"], token.0);
+            assert_eq!(entry["values"]["mods"]["illusion_sacrifice"], true);
+            assert!(entry["values"]["mods"].get("added_artifact").is_none());
+            entry["donor"]["zone_change_count"] = 1.into();
+            assert_copy_restore_refused(changed, Action::Pass);
+        }
+
         // The second token has no separate artifact modifier. Its creation
-        // must still identify the same form as the saved donor.
+        // must still identify the same form, even through an intervening Image.
         let mut changed = serde_json::to_value(&state).unwrap();
         let creation = changed["engine"]["event_history"]
             .as_array_mut()
             .unwrap()
             .iter_mut()
             .filter_map(|row| row.get_mut("CreateToken"))
-            .find(|row| row["object"] == donor.0)
+            .find(|row| row["object"] == token.0)
             .unwrap();
         creation["token_def"] = id("Green Cat Token").into();
         assert_copy_restore_refused(changed, Action::Pass);
+    }
+
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn image_of_chariot_token(mut state: GameState, token: ObjectId) {
+        let image = put(&mut state, P0, "Phantasmal Image", Zone::Hand);
+        let index = [P0, P1]
+            .into_iter()
+            .flat_map(|p| state.players[p.index()].battlefield.iter().copied())
+            .filter(|&object| engine::object_has_type(&state, object, CardType::Creature))
+            .position(|object| object == token)
+            .unwrap();
+        pool(&mut state, P0, &[ManaColor::U], 1);
+        cast(&mut state, image, &[]);
+        settle_option(&mut state, u16::try_from(index + 1).unwrap());
+        assert_anonymous(&state, image);
+        assert_donor_after_restore(roundtrip_snapshot(&state), image, token);
     }
 
     #[cfg(feature = "eternal-anonymous-copy-fixtures")]
@@ -4051,7 +4085,8 @@ mod anonymous_metamorph {
             assert!(engine::effective_names(&state, obj).is_empty());
             assert_eq!(power_toughness(&state, obj), (2, 2));
         }
-        assert_donor_after_restore(state.clone(), second);
+        assert_donor_after_restore(state.clone(), second, second);
+        image_of_chariot_token(state.clone(), second);
         let demand = put(&mut state, P0, "Demand Answers", Zone::Hand);
         pool(&mut state, P0, &[ManaColor::R], 1);
         cast_mode(&mut state, demand, 0, &[]);
