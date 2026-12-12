@@ -19202,3 +19202,203 @@ fn flat_v9_round11a_popular_two_mockingbirds_departed_three_steps_donor() {
     );
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
+
+/// Round 11a of PR #1173 (rulings 1455-1462): prints a facts line and
+/// records it when wrong (`r10d_fact_v1`, outside the Popular fixtures).
+fn r11a_fact_v1(wrong: &mut Vec<String>, label: &str, facts: Result<String, String>) {
+    let line = match facts {
+        Ok(summary) => format!("ok {label}: {summary}"),
+        Err(differs) => format!("WRONG {label}: facts differ: {differs}"),
+    };
+    println!("{line}");
+    if line.starts_with("WRONG") {
+        wrong.push(line);
+    }
+}
+
+/// Round 11a: `game` after Lightning Bolt from `actor` killed `target`, or
+/// why there is none: the engine's halt (a refusal of genuine play) or a
+/// setup failure (`r10d_bolted_v1`, outside the Popular fixtures).
+fn r11a_bolted_v1(
+    game: &GameState,
+    actor: PlayerId,
+    target: ObjectId,
+) -> Result<GameState, String> {
+    let mut bolted = game.clone();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let bolt = put(&mut bolted, actor, "Lightning Bolt", Zone::Hand);
+        add_mana_v1(&mut bolted, actor, &[(ManaColor::R, 1)]);
+        cast_v1(&mut bolted, bolt, &[Target::Object(target)]);
+        settle_choosing_v1(&mut bolted, None);
+    })) {
+        Ok(()) if bolted.objects.get(target).zone == Zone::Battlefield => {
+            Err("setup: the Bolt's target survived".into())
+        }
+        Ok(()) => Ok(bolted),
+        Err(payload) => {
+            let text = panic_text_v1(payload.as_ref());
+            let first = text.lines().next().unwrap_or_default().to_string();
+            Err(match bolted.engine.halted {
+                Some(halt) => format!("the departure halted ({halt:?}; {first})"),
+                None => format!("setup panic, not a halt: {first}"),
+            })
+        }
+    }
+}
+
+/// Round 11a: the facts of the paid game: `token`'s receipt names `donor`
+/// as its donor and records no modifications, and `token` (generation 0)
+/// and `donor` are on the battlefield face up, not artifacts, with nothing
+/// installed. A summary, or how they differ.
+fn r11a_paid_facts_v1(
+    game: &GameState,
+    token: ObjectId,
+    donor: ObjectId,
+) -> Result<String, String> {
+    let receipt = token_receipt_json_v1(game, token);
+    let mods = &receipt["values"]["mods"];
+    let none_recorded = mods.is_null() || mods.as_object().is_some_and(|map| map.is_empty());
+    let unmodified = |object: ObjectId| {
+        let live = game.objects.get(object);
+        live.zone == Zone::Battlefield
+            && live.v4.face_down_v1.is_none()
+            && !engine::object_has_type(game, object, crate::card_def::CardType::Artifact)
+            && crate::eternal_cube_c8b_v1::current_copy_mods(game, live_link_v1(game, object))
+                .unwrap_or_default()
+                .is_empty()
+    };
+    if receipt["donor"]["object"].as_u64() != Some(u64::from(donor.0))
+        || !none_recorded
+        || game.objects.get(token).zone_change_count != 0
+        || !unmodified(token)
+        || !unmodified(donor)
+    {
+        return Err(format!("the second paid copy's receipt: {receipt}"));
+    }
+    Ok(
+        "the second receipt names the Insect as its donor and records no modifications; its \
+         token and the Insect are on the battlefield face up, not artifacts, with nothing \
+         installed"
+            .to_string(),
+    )
+}
+
+/// Round 11a of PR #1173 (rulings 1455-1462; finding 5 of the review at
+/// dec9bec72): an unselected paid receipt's modifications, in Eternal
+/// without Popular. As in round 10, two landfalls on later turns each make
+/// one paid copy of the fallback Green Insect that Springheart Nantuko is
+/// bestowed on, each a singleton batch with its own receipt, and the
+/// reanimated Phyrexian Metamorph copies the first. The writer
+/// (`eternal_cube_c8b_v1::create_token_copy`) records the values it reads
+/// from each new token (`capture_battlefield_copiable_values`), which a
+/// paid copy takes from the creature it copies. Only the first receipt is
+/// compared with its donor's authenticated values. The second is read by
+/// the checks every Springheart receipt faces, which compare its
+/// modifications with nothing but itself.
+///
+/// - R11a facts 4: the second receipt names the Insect as its donor and
+///   records no modifications; its token and the Insect are live, face up
+///   and not artifacts, with nothing installed.
+/// - R11a 12 (held): the genuine game.
+/// - R11a 13 (refused) and 14 (held): the second receipt's values with the
+///   added Artifact type, which its live token, never rewritten, does not
+///   have; then restored.
+/// - R11a 15 (held): that game after Lightning Bolt killed the second paid
+///   copy, whose installed modifications are then gone.
+/// - R11a 16 (refused) and 17 (held): that departed game with the second
+///   receipt's values given the added Artifact type, which the Insect it
+///   copied, live and never rewritten, does not have; then restored.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round11a_eternal_unselected_paid_modifications() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let (mut state, insects, _) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut state, actor);
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, first, _), (_, second, _)] = receipts.as_slice() else {
+        panic!("expected two paid copies, got {receipts:?}");
+    };
+    let (first, second) = (*first, *second);
+    let finished = reanimated_v1(&state, actor, first);
+    r11a_fact_v1(
+        &mut wrong,
+        "R11a facts 4",
+        finished
+            .as_ref()
+            .map_err(|reason| format!("not reached: {reason}"))
+            .and_then(|game| r11a_paid_facts_v1(game, second, insects[0])),
+    );
+    let original = token_receipt_json_v1(&state, second)["values"].clone();
+    let mut artifact_values = original.clone();
+    artifact_values["mods"]["added_artifact"] = true.into();
+    let unchanged: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| game.clone();
+    let artifact: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, _: usize| {
+        with_token_record_field_v1(game, second, "values", artifact_values.clone())
+    };
+    let restored: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, _: usize| {
+        with_token_record_field_v1(
+            &with_token_record_field_v1(game, second, "values", artifact_values.clone()),
+            second,
+            "values",
+            original.clone(),
+        )
+    };
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        Some(0),
+        &[
+            (
+                "R11a 12: the Metamorph copying the first paid copy, the second unselected and \
+                 live",
+                unchanged,
+                false,
+            ),
+            (
+                "R11a 13: that game, the second receipt's values with the added Artifact type",
+                artifact,
+                true,
+            ),
+            (
+                "R11a 14: that game, the second receipt's values with the added Artifact type, \
+                 then restored",
+                restored,
+                false,
+            ),
+        ],
+    );
+    let departed = finished
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|game| r11a_bolted_v1(game, actor, second));
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &departed,
+        Some(0),
+        &[
+            (
+                "R11a 15: that game after Lightning Bolt killed the second paid copy",
+                unchanged,
+                false,
+            ),
+            (
+                "R11a 16: that departed game, the second receipt's values with the added \
+                 Artifact type",
+                artifact,
+                true,
+            ),
+            (
+                "R11a 17: that departed game, the second receipt's values with the added \
+                 Artifact type, then restored",
+                restored,
+                false,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
