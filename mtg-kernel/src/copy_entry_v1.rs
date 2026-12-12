@@ -6980,18 +6980,14 @@ fn graveyard_spell_response_v1(
     }) if *spell == receipt.spell)
 }
 
-/// A second Necromancy can resolve above a waiting return. Its spell
-/// leaves the stack before its trigger returns a card. The retained pair
-/// identifies exactly one response and the graveyard incarnation it used.
-fn paired_necromancy_response_v1(
+/// A second Necromancy can resolve above a waiting return. Retain the
+/// responding Aura's exact entry until a graveyard card returns. Its
+/// attachment record can disappear when its cleanup sacrifice resolves.
+fn necromancy_response_v1(
     state: &GameState,
     cast_at: usize,
     entered: usize,
-) -> Option<(ObjectId, u32)> {
-    let records = &state.eternal_v1.as_ref()?.c5c.necromancies;
-    if records.is_empty() {
-        return None;
-    }
+) -> Option<ObjectLinkV4> {
     let history = &state.engine.event_history;
     let CommittedEvent::PublishedCastIdentityV1 { receipt } = history.get(cast_at)? else {
         return None;
@@ -7022,17 +7018,45 @@ fn paired_necromancy_response_v1(
     let (Zone::Battlefield, since) = zone_and_zcc_at(state, *object, entered)? else {
         return None;
     };
-    let aura = ObjectLinkV4 {
+    Some(ObjectLinkV4 {
         object: *object,
         zone_change_count: since,
+    })
+}
+
+/// The Aura's trigger needs a live source when it returns the card. A
+/// surviving pair identifies its one host. After the Aura leaves, the
+/// original entry and the return still have to name the same incarnations.
+fn necromancy_can_explain_v1(
+    state: &GameState,
+    aura: ObjectLinkV4,
+    entered: usize,
+    (card, generation): (ObjectId, u32),
+    returned: usize,
+) -> bool {
+    if zone_and_zcc_before(state, aura.object, returned)
+        != Some((Zone::Battlefield, aura.zone_change_count))
+        || zone_and_zcc_at(state, card, entered) != Some((Zone::Graveyard, generation))
+    {
+        return false;
+    }
+    let Some(eternal) = state.eternal_v1.as_ref() else {
+        return false;
     };
-    let (_, Some(host)) = records.iter().find(|(link, _)| *link == aura)? else {
-        return None;
-    };
-    let (Zone::Graveyard, generation) = zone_and_zcc_at(state, host.object, entered)? else {
-        return None;
-    };
-    (generation.checked_add(1)? == host.zone_change_count).then_some((host.object, generation))
+    if let Some((_, host)) = eternal
+        .c5c
+        .necromancies
+        .iter()
+        .find(|(link, _)| *link == aura)
+    {
+        return host.is_some_and(|host| {
+            host.object == card && generation.checked_add(1) == Some(host.zone_change_count)
+        });
+    }
+    !crate::state::battlefield_incarnation_holds(state, aura)
+        && state.engine.event_history[returned + 1..].iter().any(|row| {
+            matches!(row, CommittedEvent::ZoneChange { object, from: Zone::Battlefield, .. } if *object == aura.object)
+        })
 }
 
 /// Whether the entry trigger of a Necromancy that entered at the row
@@ -7057,9 +7081,9 @@ fn paired_necromancy_response_v1(
 ///   1426-1436); the card could still have been its unrecorded target, so it
 ///   too is a possible lost target. An intervening Guide can likewise
 ///   explain one creature return from its controller's graveyard.
-///   So can a second Necromancy's exact pair or a resolving Shallow
-///   Grave or Corpse Dance. In each case
-///   the trigger still needs the independent departure evidence.
+///   So can a second Necromancy or a resolving Shallow Grave or Corpse
+///   Dance. In each case the trigger still needs independent departure
+///   evidence.
 /// - A spell countering a target triggered ability (`ability_counter_v1`)
 ///   cast after the entry completes when it leaves the stack with no spell
 ///   cast after it still there, its departure and not its printing alone
@@ -7093,9 +7117,9 @@ fn unspent_entry_trigger_v1(
     // Whether a possible target left its graveyard for another zone, or a
     // completed ability counter possibly countered the trigger.
     let mut possibly_spent = false;
-    // Graveyard incarnations named by response publications or by a
-    // responding Necromancy's exact pair. Each accounts for one return.
+    // Each response can account for at most one return.
     let mut targeted: Vec<(ObjectId, u32)> = Vec::new();
+    let mut necromancies = Vec::new();
     let mut guides = Vec::new();
     for i in entered + 1..entry {
         let event = history.get(i)?;
@@ -7126,8 +7150,8 @@ fn unspent_entry_trigger_v1(
             } => {
                 if let Some(at) = open.iter().position(|&(spell, ..)| spell == *moved) {
                     let (_, cast_at, counters) = open.remove(at);
-                    if let Some(card) = paired_necromancy_response_v1(state, cast_at, i) {
-                        targeted.push(card);
+                    if let Some(aura) = necromancy_response_v1(state, cast_at, i) {
+                        necromancies.push((aura, i));
                     }
                     if counters && !open.iter().any(|&(_, later, _)| later > cast_at) {
                         possibly_spent = true;
@@ -7167,6 +7191,12 @@ fn unspent_entry_trigger_v1(
                         false
                     } else if let Some(at) = targeted.iter().position(|target| *target == card) {
                         targeted.remove(at);
+                        true
+                    } else if let Some(at) = necromancies.iter().rposition(|&(aura, since)| {
+                        !open.iter().any(|&(_, later, _)| later > since)
+                            && necromancy_can_explain_v1(state, aura, since, card, i)
+                    }) {
+                        necromancies.remove(at);
                         true
                     } else {
                         take_guide_return_v1(state, &mut guides, card)
