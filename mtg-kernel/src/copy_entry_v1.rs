@@ -3358,7 +3358,7 @@ fn token_copy_receipt_admissible_v1(
 /// permanent's modifications or changes what the capture reads of them,
 /// and leaving the battlefield removes them; an Aegis or
 /// `eternal_legacy_e7a_v1` copy changes its definition, not them. So they
-/// stand while that incarnation is on the battlefield face up, no Saheeli
+/// stand while that battlefield incarnation remains face up (even phased out), no Saheeli
 /// or Absorbing Man copy covers it, no application of either ever named it
 /// as host, and no as-enters or Metamorph copy named it after `from`. None
 /// otherwise: a departed incarnation, an overlay or an overwritten value is
@@ -3370,8 +3370,7 @@ fn installed_values_since_v1(
 ) -> Option<CopiableValuesV1> {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
     let live = state.objects.try_get(link.object)?;
-    if live.zone != Zone::Battlefield
-        || live.zone_change_count != link.zone_change_count
+    if !crate::state::battlefield_incarnation_holds(state, link)
         || live.v4.face_down_v1.is_some()
         || crate::eternal_cube_c8b_v1::has_saheeli_copy(state, link.object)
         || crate::eternal_cube_c8c_v1::is_absorbing_copy(state, link.object)
@@ -3402,7 +3401,16 @@ fn installed_values_since_v1(
     if rewritten {
         return None;
     }
-    capture_battlefield_copiable_values(state, link.object)
+    let mut installed = capture_battlefield_copiable_values(state, link.object)?;
+    // Phasing leaves this incarnation's installed modifications and PF2c
+    // marker in place. The play query deliberately hides that marker.
+    if live.zone == Zone::Command {
+        installed.prototyped = state
+            .eternal_v1
+            .as_ref()
+            .is_some_and(|eternal| eternal.pf2c.prototyped_permanents.contains(&link));
+    }
+    Some(installed)
 }
 
 /// Whether a token-copy receipt's copied values are structurally possible,
