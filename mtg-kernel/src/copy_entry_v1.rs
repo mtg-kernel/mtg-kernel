@@ -6069,13 +6069,17 @@ fn prepare_copy_cast_v1(
 ///   cast's identity (`PrepareCopyCeasedV1`).
 /// - The latest `Targeted` row after `after` and before `at` naming exactly
 ///   that incarnation for an item that is no published cast's (an
-///   ability's) is bound to the Sprite's entry: the latest row before it
-///   after `after` that could stand for another return, cast or resolution
-///   (`return_interval_crossed_v1`) is a Spellstutter Sprite's entry from
-///   the stack, the printing of its published cast, after `after` and at
-///   the stack generation it entered from, by the target row's controller.
-///   The Sprite is still on the battlefield at that generation at the
-///   target row, with no step boundary from its entry to `at`.
+///   ability's) is bound to a Spellstutter Sprite's entry after `after`
+///   (`sprite_entry_row_v1`), with no step boundary from it to `at`. From
+///   the stack, the entry is of the printing of its published cast after
+///   `after`, at the stack generation it entered from, by the target row's
+///   controller. With no cast (round 14a, rulings 1630-1639: Aether Vial,
+///   Flash), it is of an incarnation with that printing, its controller
+///   before the move the target row's. The trigger is captured as the
+///   Sprite enters and survives its leaving before the trigger targets
+///   (Engineered Plague, Flash's sacrifice), so only the entry binds it.
+///   The target row's identity can be that trigger's
+///   (`sprite_trigger_identity_v1`).
 /// - Responses to the trigger complete first (round 13e, rulings
 ///   1610-1619): every spell cast after the target row leaves the stack
 ///   before `at`, by a move at its own cast generation or a cessation naming
@@ -6134,7 +6138,7 @@ fn countered_below_evidence_v1(
     // The latest target row naming exactly that incarnation for an item
     // that is no published cast (an ability's); a response's own target row
     // names something else.
-    let (targeted, targeting_controller) =
+    let (targeted, targeting_controller, ability) =
         (after + 1..at).rev().find_map(|i| match history.get(i) {
             Some(CommittedEvent::Targeted {
                 target,
@@ -6145,27 +6149,26 @@ fn countered_below_evidence_v1(
                 && *target_zone_change_count == receipt.stack_zone_change_count
                 && !casts().any(|(_, cast)| cast.stack_item_id == *targeting_stack_item) =>
             {
-                Some((i, *targeting_controller))
+                Some((i, *targeting_controller, *targeting_stack_item))
             }
             _ => None,
         })?;
-    let entered = (after + 1..targeted)
-        .rev()
-        .find(|&i| return_interval_crossed_v1(history.get(i)))?;
+    let entered = sprite_entry_row_v1(state, after, targeted, spell)?;
     let Some(CommittedEvent::ZoneChange {
         object: sprite,
-        from: Zone::Stack,
+        from,
         to: Zone::Battlefield,
-        ..
+        controller_before,
     }) = history.get(entered)
     else {
         return None;
     };
-    let (Zone::Battlefield, generation) = zone_and_zcc_at(state, *sprite, entered)? else {
+    let (Zone::Battlefield, _) = zone_and_zcc_at(state, *sprite, entered)? else {
         return None;
     };
-    // Bound at its trigger's targeting; it may leave after that.
-    if zone_and_zcc_before(state, *sprite, targeted) != Some((Zone::Battlefield, generation))
+    // Bound at its entry, the trigger may target after the Sprite left
+    // (round 14a); its target row's identity can be the trigger's.
+    if !sprite_trigger_identity_v1(state, ability, entered)
         || history[entered..at].iter().any(is_step_boundary)
     {
         return None;
@@ -6234,6 +6237,13 @@ fn countered_below_evidence_v1(
     if !responses.is_empty() {
         return None;
     }
+    // An entry no cast made (Aether Vial, Flash): its incarnation's
+    // printing, under the target row's controller.
+    if *from != Zone::Stack {
+        return (*controller_before == targeting_controller
+            && object_was_named_on_battlefield_at(state, *sprite, "Spellstutter Sprite", entered))
+        .then_some(());
+    }
     let (sprite_cast, sprite_receipt) = casts()
         .filter(|(position, cast)| cast.spell == *sprite && *position < entered)
         .last()?;
@@ -6246,6 +6256,91 @@ fn countered_below_evidence_v1(
         && crate::cast_identity_v1::checked_printing(state, sprite_cast, sprite_receipt, owner)
             == Ok(Some(printing)))
     .then_some(())
+}
+
+/// The row where the Spellstutter Sprite whose trigger targets at the row
+/// `targeted` entered, after the row `after` (round 14a of PR #1173,
+/// rulings 1630-1639): the latest row between them that could stand for
+/// another return, cast or resolution (`return_interval_crossed_v1`), if it
+/// is an entry onto the battlefield. A move off the battlefield is no such
+/// row, so the Sprite may leave before its trigger targets (Engineered
+/// Plague, Flash's sacrifice).
+///
+/// A spell that puts the Sprite in from elsewhere than the stack leaves the
+/// stack only after that entry (Flash): that latest row may be the one
+/// departure, not onto the battlefield, of a spell other than `spell`,
+/// published after `after` and on the stack at that cast's generation from
+/// the entry to the departure; the entry is then the latest such row before
+/// it, from elsewhere than the stack. Anything else shows no entry.
+fn sprite_entry_row_v1(
+    state: &GameState,
+    after: usize,
+    targeted: usize,
+    spell: ObjectId,
+) -> Option<usize> {
+    let history = &state.engine.event_history;
+    let mut crossed = (after + 1..targeted)
+        .rev()
+        .filter(|&i| return_interval_crossed_v1(history.get(i)));
+    let latest = crossed.next()?;
+    let resolving = match history.get(latest)? {
+        CommittedEvent::ZoneChange {
+            to: Zone::Battlefield,
+            ..
+        } => return Some(latest),
+        CommittedEvent::ZoneChange {
+            object,
+            from: Zone::Stack,
+            ..
+        } if *object != spell => *object,
+        _ => return None,
+    };
+    let entered = crossed.next()?;
+    let uncast = matches!(
+        history.get(entered),
+        Some(CommittedEvent::ZoneChange {
+            from,
+            to: Zone::Battlefield,
+            ..
+        }) if *from != Zone::Stack
+    );
+    let cast = history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .take_while(|(position, _)| *position < entered)
+        .filter_map(|(position, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == resolving => {
+                Some((position, receipt.stack_zone_change_count))
+            }
+            _ => None,
+        })
+        .last();
+    let on_stack = cast.is_some_and(|(cast_at, generation)| {
+        cast_at > after
+            && zone_and_zcc_before(state, resolving, entered) == Some((Zone::Stack, generation))
+            && zone_and_zcc_before(state, resolving, latest) == Some((Zone::Stack, generation))
+    });
+    (uncast && on_stack).then_some(entered)
+}
+
+/// Whether `ability`, the identity of the target row of the Spellstutter
+/// Sprite trigger whose Sprite entered at the row `entered`, can be that
+/// trigger's (round 14a of PR #1173, review of e4f95849c, finding 7): an
+/// identity the allocator issued, positive and at most its last
+/// (`engine.rs` `next_stack_item_id`), that no record owns
+/// (`event_uses_stack_item`; target and crime rows only name it), and that
+/// no target or crime row names before the entry, when the trigger did not
+/// yet exist. Not by its order among other identities, which renumbering
+/// changes, and with no source read from the target row, which records
+/// none.
+fn sprite_trigger_identity_v1(state: &GameState, ability: StackItemId, entered: usize) -> bool {
+    ability.0 > 0
+        && ability.0 <= state.engine.next_stack_item_id
+        && state
+            .engine
+            .event_history
+            .iter()
+            .enumerate()
+            .all(|(i, event)| !event_uses_stack_item(event, ability, i >= entered))
 }
 
 /// Possible competing controllers, kept separate because only
