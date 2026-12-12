@@ -19944,11 +19944,28 @@ fn flat_v9_round11e_eternal_delta_insect_after_departed_arbor() {
     );
 }
 
+#[test]
+fn flat_v9_round12_eternal_reanimated_angler_after_animated_arbor() {
+    for (response, name) in [
+        ("Flash", "Guide stifled, later Reanimate and Delta"),
+        (
+            "Necromancy",
+            "Necromancy stifled, later Reanimate and Delta",
+        ),
+    ] {
+        delta_arbor_return_v1(response, &[(name, true, false)], true);
+    }
+}
+
 /// The R11 departed-Arbor game for each case (its label, whether Stifle
 /// counters the response's trigger, and whether Animate Dead enchants the
 /// Angler rather than the Arbor), with the actor's Polluted Delta cracked
 /// for an Insect in the caster's main phase after the Arbor's return.
 fn r11e_delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)]) {
+    delta_arbor_return_v1(response, cases, false);
+}
+
+fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], reanimate_angler: bool) {
     let actor = PlayerId::P0;
     let caster = actor.opponent();
     let main = |game: &GameState, decision: &Decision, player: PlayerId| {
@@ -20106,6 +20123,27 @@ fn r11e_delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)]) {
             let left = moves(&game, waiting)[1];
             assert!(entry < left && left < created);
         }
+        if reanimate_angler {
+            assert!(stifled && !elsewhere);
+            let angler = angler.unwrap();
+            run_until_v1(&mut game, |g, d| main(g, d, caster), |_, _| None);
+            let spell = put(&mut game, caster, "Reanimate", Zone::Hand);
+            add_mana_v1(&mut game, caster, &[(ManaColor::B, 1)]);
+            let before = game.engine.event_history.len();
+            cast_v1(&mut game, spell, &[Target::Object(angler)]);
+            settle_choosing_v1(&mut game, None);
+            let returned = moves(&game, angler)[0];
+            let resolved = moves(&game, spell)[0];
+            assert!(entry < before && before < returned && returned < resolved);
+            assert!(game.engine.event_history[returned + 1..resolved].iter().any(|row| {
+                matches!(row, CommittedEvent::LifeLoss { player, amount: 7 } if *player == caster)
+            }));
+            assert_eq!(game.objects.get(angler).controller, caster);
+            assert_eq!(
+                game.objects.get(waiting).v4.attached_to,
+                Some(link(&game, arbor))
+            );
+        }
         // Later in that main phase the actor cracks Polluted Delta, and
         // the Island's landfall makes a Green Insect.
         run_until_v1(
@@ -20217,7 +20255,12 @@ fn r11e_delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)]) {
                 assert_eq!(game.objects.get(waiting).zone, Zone::Graveyard);
                 assert!(game.eternal_v1.as_ref().unwrap().e7a.animated.is_empty());
                 assert!(killed < fell[0]);
-                assert_eq!(game.objects.get(angler.unwrap()).zone, Zone::Graveyard);
+                let zone = if reanimate_angler {
+                    Zone::Battlefield
+                } else {
+                    Zone::Graveyard
+                };
+                assert_eq!(game.objects.get(angler.unwrap()).zone, zone);
             }
             (None, _) => assert!(fell[0] < created),
         }
