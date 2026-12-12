@@ -478,6 +478,12 @@ pub enum ProposedEvent {
     Transform(TransformProposed),
     LifeLossWideV59(WideLifeProposedV59),
     LifeGainWideV59(WideLifeProposedV59),
+    #[cfg(feature = "popular-202612-fixtures")]
+    RestrictedManaAdd {
+        player: PlayerId,
+        units: Vec<crate::mana::RestrictedManaUnitV1>,
+        touched_by: Vec<ReplacementId>,
+    },
 }
 
 impl ProposedEvent {
@@ -786,6 +792,8 @@ impl ProposedEvent {
             ProposedEvent::Draw(e) => &e.touched_by,
             ProposedEvent::Tap(e) => &e.touched_by,
             ProposedEvent::ManaAdd(e) => &e.touched_by,
+            #[cfg(feature = "popular-202612-fixtures")]
+            ProposedEvent::RestrictedManaAdd { touched_by, .. } => touched_by,
             ProposedEvent::CreateToken(e) => &e.touched_by,
             ProposedEvent::Transform(e) => &e.touched_by,
         }
@@ -803,6 +811,8 @@ impl ProposedEvent {
             ProposedEvent::Draw(e) => &mut e.touched_by,
             ProposedEvent::Tap(e) => &mut e.touched_by,
             ProposedEvent::ManaAdd(e) => &mut e.touched_by,
+            #[cfg(feature = "popular-202612-fixtures")]
+            ProposedEvent::RestrictedManaAdd { touched_by, .. } => touched_by,
             ProposedEvent::CreateToken(e) => &mut e.touched_by,
             ProposedEvent::Transform(e) => &mut e.touched_by,
         };
@@ -7508,6 +7518,17 @@ fn materialize_event_v1(
                 player: m.player,
                 colors: m.colors,
             }
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        ProposedEvent::RestrictedManaAdd { player, units, .. } => {
+            // The receipt itself can cross the step bound. Install the units
+            // in their final pool before publishing it, just like ManaAdd.
+            let colors = units.iter().map(|unit| unit.color).collect();
+            state.players[player.index()]
+                .restricted_mana_pool
+                .0
+                .extend(units);
+            CommittedEvent::ManaAdded { player, colors }
         }
         ProposedEvent::CreateToken(t) => {
             let token_def = &crate::card_def::CARD_DEFS[t.token_def as usize];

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const HEAD: &str = "Head of the Hunt";
 const BEZA: &str = "Beza, the Bounding Spring";
-const TABLET: &str = "Tablet of Discovery";
+pub(crate) const TABLET: &str = "Tablet of Discovery";
 const THOR: &str = "Thor, God of Thunder";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -122,6 +122,7 @@ pub enum OpV1 {
     TabletMill,
     ThorExile,
     ThorDamage { mana_value: Option<u16> },
+    TabletRestrictedRed,
 }
 
 fn op(value: OpV1) -> EffectOp {
@@ -304,6 +305,17 @@ pub(crate) fn execute(value: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
             ));
         }
         OpV1::TabletMill => mill_and_grant(state, ctx),
+        OpV1::TabletRestrictedRed => {
+            let unit = tablet_red_unit(state, ctx.source);
+            event::propose_and_commit(
+                state,
+                ProposedEvent::RestrictedManaAdd {
+                    player: ctx.controller,
+                    units: vec![unit; 2],
+                    touched_by: Vec::new(),
+                },
+            );
+        }
         OpV1::ThorExile => {
             let Some(&Target::Object(card)) = ctx.targets.first() else {
                 return;
@@ -404,45 +416,37 @@ pub(crate) fn tablet_choice(state: &GameState, source: ObjectId, choices: &[Mana
     choices.contains(&ManaColor::R) && tablet(state, source)
 }
 
+// The explicit red choice remains available even when the bare tap cannot fit.
+pub(crate) fn tablet_single_fits(state: &GameState, player: PlayerId) -> bool {
+    state.players[player.index()].mana_pool[ManaColor::R.pool_index()] < u8::MAX
+}
+
 pub(crate) fn tablet_double_mana() -> EffectOp {
     EffectOp::Sequence(vec![
         EffectOp::TapObject {
             object: crate::effect::ObjectRef::ThisSource,
         },
-        EffectOp::AddMana {
-            player: crate::effect::PlayerRef::Controller,
-            colors: vec![ManaColor::R; 2],
-        },
+        op(OpV1::TabletRestrictedRed),
     ])
 }
 
-pub(crate) fn restrict_red(state: &mut GameState, player: PlayerId, source: ObjectId, count: u8) {
-    let unit = RestrictedManaUnitV1 {
+fn tablet_red_unit(state: &GameState, source: ObjectId) -> RestrictedManaUnitV1 {
+    RestrictedManaUnitV1 {
         color: ManaColor::R,
         restriction: crate::card_def::ManaSpendRestrictionDef::InstantOrSorcerySpellV1,
         source: live_link(state, source),
         source_card_def: state.objects.get(source).card_def,
-    };
-    let seat = &mut state.players[player.index()];
-    seat.mana_pool[ManaColor::R.pool_index()] -= count;
-    seat.restricted_mana_pool
-        .0
-        .extend(std::iter::repeat_n(unit, usize::from(count)));
+    }
 }
 
-// Each automatic double tap pays at least one unit. As for Eldrazi Temple,
-// the unspent part of the second unit keeps its restriction.
+// Bind only surviving units. The planner has already distinguished these
+// from the starting pool and from other sources' red mana.
 pub(crate) fn restrict_tablet_surplus(state: &mut GameState, player: PlayerId, plan: &PaymentPlan) {
-    let r = ManaColor::R.pool_index();
-    let mut remaining = plan.surplus[r].saturating_sub(plan.pool_used[r]);
-    for &(source, color) in &plan.taps {
-        if remaining == 0 {
-            break;
-        }
-        if color == ManaColor::R && tablet(state, source) {
-            restrict_red(state, player, source, 1);
-            remaining -= 1;
-        }
+    for &source in &plan.tablet_surplus {
+        let unit = tablet_red_unit(state, source);
+        let seat = &mut state.players[player.index()];
+        seat.mana_pool[ManaColor::R.pool_index()] -= 1;
+        seat.restricted_mana_pool.0.push(unit);
     }
 }
 

@@ -2226,9 +2226,9 @@ impl PreparedSpellPaymentV1 {
     pub(super) fn mana_by_color(&self, state: &GameState, player: PlayerId) -> [u8; 6] {
         let plan = &self.mana.mana;
         let mut counts = plan.pool_used;
-        for &(_, color) in &plan.taps {
+        for &(id, color) in &plan.taps {
             let slot = &mut counts[color.pool_index()];
-            *slot = slot.saturating_add(1);
+            *slot = slot.saturating_add(plan.tap_amount(id));
         }
         for &index in &plan.restricted_pool_used {
             if let Some(unit) = state.players[player.index()]

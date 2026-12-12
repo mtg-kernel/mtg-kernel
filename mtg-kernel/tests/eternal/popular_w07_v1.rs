@@ -3,6 +3,7 @@
 
 use mtg_kernel::card_def::{card_id_by_name, Keywords, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, Decision, OptionalCostChoice};
+use mtg_kernel::event::CommittedEvent;
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
@@ -501,6 +502,408 @@ fn tablet_leftover_red_can_pay_for_a_sorcery_but_not_a_permanent() {
     assert_eq!(s.players[0].restricted_mana_pool.0.len(), 1);
     assert!(!castable(&mut s, artifact));
     assert!(castable(&mut s, chain));
+}
+
+fn assert_tablet_mana(state: &GameState, tablet: ObjectId, ordinary: u8, restricted: usize) {
+    use mtg_kernel::card_def::ManaSpendRestrictionDef;
+    use mtg_kernel::mana::RestrictedManaUnitV1;
+    use mtg_kernel::state::ObjectLinkV4;
+
+    let mut expected = [0; 6];
+    expected[ManaColor::R.pool_index()] = ordinary;
+    assert_eq!(state.players[0].mana_pool, expected);
+    let red = RestrictedManaUnitV1 {
+        color: ManaColor::R,
+        restriction: ManaSpendRestrictionDef::InstantOrSorcerySpellV1,
+        source: ObjectLinkV4 {
+            object: tablet,
+            zone_change_count: state.objects.get(tablet).zone_change_count,
+        },
+        source_card_def: id(TABLET),
+    };
+    assert_eq!(
+        state.players[0].restricted_mana_pool.0,
+        vec![red; restricted]
+    );
+}
+
+#[test]
+fn tablet_floating_red_pays_the_pip_and_leaves_one_restricted_red() {
+    let mut s = plains();
+    let tablet = put(&mut s, P0, TABLET, Zone::Battlefield);
+    let strike = put(&mut s, P0, "Lightning Strike", Zone::Hand);
+    let star = put(&mut s, P0, "Chromatic Star", Zone::Hand);
+    let bolt = put(&mut s, P0, "Lightning Bolt", Zone::Hand);
+    pool(&mut s, P0, &[ManaColor::R], 0);
+
+    cast(&mut s, strike, &[Target::Player(P1)]);
+    settled(&mut s);
+    assert!(s.objects.get(tablet).tapped);
+    assert_tablet_mana(&s, tablet, 0, 1);
+    assert!(!castable(&mut s, star));
+    assert!(engine::step(&mut s, Action::CastSpell(star)).is_err());
+    cast(&mut s, bolt, &[Target::Player(P1)]);
+    settled(&mut s);
+    assert_eq!(life(&s, P1), 14);
+    assert_tablet_mana(&s, tablet, 0, 0);
+}
+
+#[test]
+fn tablet_ordinary_and_wide_generic_payments_keep_the_surplus_and_events() {
+    use CommittedEvent::{ManaAdded, Tap};
+
+    // Exsanguinate is FDN-only. Day of Black Sun has the same {X}{B}{B}
+    // cost here. At X = 255, floating red plus the double tap reaches 256.
+    for (x, floating) in [(2, 1), (255, 254)] {
+        let mut s = plains();
+        let tablet = put(&mut s, P0, TABLET, Zone::Battlefield);
+        let spell = put(&mut s, P0, "Day of Black Sun", Zone::Hand);
+        let bolt = put(&mut s, P0, "Lightning Bolt", Zone::Hand);
+        pool(&mut s, P0, &[ManaColor::B; 2], 0);
+        s.players[0].mana_pool[ManaColor::R.pool_index()] = floating;
+
+        cast_with_x(&mut s, spell, x, &[]);
+        assert_eq!(s.stack.last().unwrap().v4.x_value, x);
+        assert!(s.objects.get(tablet).tapped);
+        assert_tablet_mana(&s, tablet, 0, 1);
+        let events: Vec<_> = s
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| matches!(event, Tap { .. } | ManaAdded { .. }))
+            .cloned()
+            .collect();
+        let red = ManaAdded {
+            player: P0,
+            colors: vec![ManaColor::R],
+        };
+        assert_eq!(events, [Tap { object: tablet }, red.clone(), red]);
+        settled(&mut s);
+        cast(&mut s, bolt, &[Target::Player(P1)]);
+        settled(&mut s);
+        assert_eq!(life(&s, P1), 17);
+        assert_tablet_mana(&s, tablet, 0, 0);
+    }
+}
+
+fn assert_tablet_payment(s: &GameState, spell: ObjectId, tablet: ObjectId, total: u16) {
+    let records = &s.eternal_v1.as_ref().unwrap().vintage.cast_mana;
+    let record = records.iter().find(|r| r.spell.object == spell).unwrap();
+    assert_eq!(
+        record.spell.zone_change_count,
+        s.objects.get(spell).zone_change_count
+    );
+    assert_eq!(record.total, total);
+    assert!(record.colored);
+    let mut taps = Vec::new();
+    let mut added = Vec::new();
+    for event in &s.engine.event_history {
+        match event {
+            CommittedEvent::Tap { object } => taps.push(*object),
+            CommittedEvent::ManaAdded { player: P0, colors } => added.extend_from_slice(colors),
+            _ => {}
+        }
+    }
+    assert_eq!(taps, [tablet]);
+    assert_eq!(added, [ManaColor::R; 2]);
+}
+
+#[test]
+fn tablet_mixed_payments_keep_orchard_triggers_and_wild_growth_mana() {
+    // Sphere raises X to X + 1 generic. The land pays the second black
+    // pip and Tablet pays two generic in both the ordinary and wide plans.
+    for x in [2_u16, 255] {
+        for orchard in [false, true] {
+            let mut s = plains();
+            let land = put(
+                &mut s,
+                P0,
+                if orchard {
+                    "Forbidden Orchard"
+                } else {
+                    "Swamp"
+                },
+                Zone::Battlefield,
+            );
+            if !orchard {
+                let aura = put(&mut s, P0, "Wild Growth", Zone::Hand);
+                pool(&mut s, P0, &[ManaColor::G], 0);
+                cast(&mut s, aura, &[Target::Object(land)]);
+                settled(&mut s);
+                assert_eq!(s.objects.get(aura).v4.attached_to.unwrap().object, land);
+            }
+            let tablet = put(&mut s, P0, TABLET, Zone::Battlefield);
+            put(&mut s, P1, "Sphere of Resistance", Zone::Battlefield);
+            let spell = put(&mut s, P0, "Day of Black Sun", Zone::Hand);
+            pool(&mut s, P0, &[ManaColor::B], 0);
+            s.players[0].mana_pool[ManaColor::R.pool_index()] = (x - 1) as u8;
+            cast_with_x(&mut s, spell, x, &[]);
+            assert!(s.objects.get(land).tapped && s.objects.get(tablet).tapped);
+            assert_eq!(s.stack[0].source, spell);
+            assert_eq!(s.stack[0].v4.x_value, x);
+            assert!(s.players[0].restricted_mana_pool.is_empty());
+            let mut expected = [0; 6];
+            expected[ManaColor::G.pool_index()] = u8::from(!orchard);
+            assert_eq!(s.players[0].mana_pool, expected);
+            if orchard {
+                // Observe the Spirit before the sweeper resolves.
+                assert_eq!(s.stack.len(), 2);
+                assert_eq!(s.stack[1].source, land);
+                act(&mut s, Action::Pass);
+                act(&mut s, Action::Pass);
+                assert!(matches!(next(&mut s), Decision::CastSpellOrPass { .. }));
+                assert_eq!(s.stack.len(), 1);
+                assert!(s.players[1].battlefield.iter().any(|&object| s
+                    .objects
+                    .get(object)
+                    .card_def
+                    == id("Colorless Spirit Token")));
+            }
+            settled(&mut s);
+            assert_eq!(zone(&s, spell), Zone::Graveyard);
+        }
+    }
+}
+
+#[test]
+fn tablet_memory_deluge_looks_at_four_after_both_red_pay_generic() {
+    for explicit in [false, true] {
+        let mut s = plains();
+        let tablet = put(&mut s, P0, TABLET, Zone::Battlefield);
+        let spell = put(&mut s, P0, "Memory Deluge", Zone::Hand);
+        pool(&mut s, P0, &[ManaColor::U; 2], 0);
+        if explicit {
+            act(
+                &mut s,
+                Action::ActivateManaAbilityChoice(tablet, ManaColor::R),
+            );
+        }
+        cast(&mut s, spell, &[]);
+        assert!(matches!(next(&mut s), Decision::CastSpellOrPass { .. }));
+        assert_tablet_payment(&s, spell, tablet, 4);
+        assert_tablet_mana(&s, tablet, 0, 0);
+        assert_eq!(s.stack.last().unwrap().v4.mana_spent.0, 4);
+        let top = s.players[0].library[..4].to_vec();
+        for (i, card) in [top[0], top[3]].into_iter().enumerate() {
+            let Some(Decision::ChooseEffectTargets {
+                min_targets: 2,
+                max_targets: 2,
+                legal_targets,
+                selected_count,
+                ..
+            }) = settle(&mut s)
+            else {
+                panic!("expected Memory Deluge selection")
+            };
+            assert_eq!(usize::from(selected_count), i);
+            assert_eq!(legal_targets.len(), 4 - i);
+            assert!(legal_targets.contains(&Target::Object(card)));
+            act(&mut s, Action::ChooseEffectTarget(Target::Object(card)));
+        }
+        settled(&mut s);
+        assert_eq!(zone(&s, top[0]), Zone::Hand);
+        assert_eq!(zone(&s, top[3]), Zone::Hand);
+    }
+}
+
+fn cast_max_spree(s: &mut GameState, spell: ObjectId, target: ObjectId, maximum: u16) {
+    cast(s, spell, &[]);
+    let mut chose_count = false;
+    let mut targeted = false;
+    for _ in 0..3 {
+        match next(s) {
+            Decision::ChooseEffectOption { option_count, .. } => {
+                assert_eq!(option_count, maximum + 1);
+                chose_count = true;
+                act(s, Action::ChooseEffectOption(maximum));
+            }
+            Decision::ChooseTargets { .. } => {
+                targeted = true;
+                choose_target(s, Target::Object(target));
+            }
+            Decision::CastSpellOrPass { .. } => break,
+            other => panic!("unexpected Spree cast decision {other:?}"),
+        }
+    }
+    assert!(chose_count && targeted);
+}
+
+#[test]
+fn tablet_shattering_spree_offers_255_replications_and_pays_the_tax() {
+    for explicit in [false, true] {
+        let mut s = plains();
+        let tablet = put(&mut s, P0, TABLET, Zone::Battlefield);
+        let sphere = put(&mut s, P1, "Sphere of Resistance", Zone::Battlefield);
+        let spell = put(&mut s, P0, "Shattering Spree", Zone::Hand);
+        s.players[0].mana_pool[ManaColor::R.pool_index()] = 255;
+        if explicit {
+            act(
+                &mut s,
+                Action::ActivateManaAbilityChoice(tablet, ManaColor::R),
+            );
+        }
+        // 256 colored pips plus the Sphere's generic tax. The last two
+        // units come from the same tap when paying automatically.
+        cast_max_spree(&mut s, spell, sphere, 255);
+        assert_tablet_payment(&s, spell, tablet, 257);
+        assert_tablet_mana(&s, tablet, 0, 0);
+    }
+}
+
+#[test]
+fn tablet_skips_an_overflowing_growth_tap_but_keeps_a_payable_replication() {
+    // The Mountain is first in the payment order. Without the tax its
+    // bonus would overflow green. With the tax, spending one green first
+    // leaves room for the triggered unit.
+    for (red, taxed, maximum) in [(254, false, 255), (253, false, 254), (254, true, 255)] {
+        let mut s = plains();
+        let mountain = put(&mut s, P0, "Mountain", Zone::Battlefield);
+        let growth = put(&mut s, P0, "Wild Growth", Zone::Hand);
+        pool(&mut s, P0, &[ManaColor::G], 0);
+        cast(&mut s, growth, &[Target::Object(mountain)]);
+        settled(&mut s);
+        let tablet = put(&mut s, P0, TABLET, Zone::Battlefield);
+        let target = put(
+            &mut s,
+            P1,
+            if taxed {
+                "Sphere of Resistance"
+            } else {
+                "Mind Stone"
+            },
+            Zone::Battlefield,
+        );
+        let spell = put(&mut s, P0, "Shattering Spree", Zone::Hand);
+        s.players[0].mana_pool[ManaColor::R.pool_index()] = red;
+        s.players[0].mana_pool[ManaColor::G.pool_index()] = 255;
+        cast_max_spree(&mut s, spell, target, maximum);
+        assert_eq!(s.objects.get(mountain).tapped, taxed);
+        assert!(s.objects.get(tablet).tapped);
+        assert_eq!(s.players[0].mana_pool[ManaColor::G.pool_index()], 255);
+        assert_eq!(s.players[0].mana_pool[ManaColor::R.pool_index()], 0);
+        assert_eq!(
+            s.players[0].restricted_mana_pool.0.len(),
+            usize::from(taxed)
+        );
+    }
+}
+
+#[test]
+fn tablet_earthquake_uses_all_256_red_whether_floated_or_paid_automatically() {
+    for floating in [253_u8, 254, 255] {
+        for explicit in [false, true] {
+            let mut s = plains();
+            let tablet = put(&mut s, P0, TABLET, Zone::Battlefield);
+            let spell = put(&mut s, P0, "Earthquake", Zone::Hand);
+            s.players[0].mana_pool[ManaColor::R.pool_index()] = floating;
+            if explicit {
+                act(
+                    &mut s,
+                    Action::ActivateManaAbilityChoice(tablet, ManaColor::R),
+                );
+                assert_tablet_mana(&s, tablet, floating, 2);
+            }
+
+            // Earthquake costs {X}{R}. With 253 already floating, X = 254
+            // exhausts the pool. With 254 or 255, the menu reaches X = 255.
+            let x = (u16::from(floating) + 1).min(255);
+            act(&mut s, Action::CastSpell(spell));
+            assert!(matches!(
+                next(&mut s),
+                Decision::ChooseEffectOption { option_count, .. } if option_count == x + 1
+            ));
+            act(&mut s, Action::ChooseEffectOption(x));
+            let _ = next(&mut s);
+            assert_eq!(s.stack.last().unwrap().v4.x_value, x);
+            assert!(s.objects.get(tablet).tapped);
+            assert_tablet_payment(&s, spell, tablet, x + 1);
+            // Already-floating restricted red is spent first. Autopay
+            // spends the ordinary pool before tapping for the final unit.
+            let excess = floating == 255;
+            assert_tablet_mana(
+                &s,
+                tablet,
+                u8::from(excess && explicit),
+                usize::from(excess && !explicit),
+            );
+        }
+    }
+}
+
+#[test]
+fn tablet_second_tap_owns_the_surplus_after_spending_the_first_double() {
+    for float_first in [false, true] {
+        let mut s = plains();
+        let first = put(&mut s, P0, TABLET, Zone::Battlefield);
+        let second = put(&mut s, P0, TABLET, Zone::Battlefield);
+        let spell = put(&mut s, P0, "Breath Weapon", Zone::Hand);
+        if float_first {
+            act(
+                &mut s,
+                Action::ActivateManaAbilityChoice(first, ManaColor::R),
+            );
+            assert_tablet_mana(&s, first, 0, 2);
+        }
+        // The first tap pays {R} and one generic whether it was activated
+        // explicitly or by the planner. The remaining red belongs to the second.
+        cast(&mut s, spell, &[]);
+        settled(&mut s);
+        let taps: Vec<_> = s
+            .engine
+            .event_history
+            .iter()
+            .filter_map(|event| match event {
+                CommittedEvent::Tap { object } => Some(*object),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(taps, [first, second]);
+        assert_tablet_mana(&s, second, 0, 1);
+    }
+}
+
+#[test]
+fn tablet_manual_taps_preserve_floating_red_near_the_pool_limit() {
+    use mtg_kernel::state::{AbilityKindV4, AbilityUseV4};
+
+    for (floating, double) in [(254, false), (254, true), (255, true)] {
+        let mut s = plains();
+        let tablet = put(&mut s, P0, TABLET, Zone::Battlefield);
+        s.players[0].mana_pool[ManaColor::R.pool_index()] = floating;
+        let action = if double {
+            Action::ActivateManaAbilityChoice(tablet, ManaColor::R)
+        } else {
+            Action::ActivateManaAbility(tablet)
+        };
+        act(&mut s, action);
+        assert!(s.engine.halted.is_none());
+        assert!(s.stack.is_empty());
+        let source = s.objects.get(tablet);
+        assert!(source.tapped);
+        assert_eq!(
+            source.v4.ability_uses_this_turn,
+            [AbilityUseV4 {
+                ability_kind: AbilityKindV4::Mana,
+                ability_index: u16::from(double),
+                uses: 1,
+            }]
+        );
+        assert_eq!(
+            &s.engine.event_history[..],
+            &[
+                CommittedEvent::Tap { object: tablet },
+                CommittedEvent::ManaAdded {
+                    player: P0,
+                    colors: vec![ManaColor::R; if double { 2 } else { 1 }],
+                },
+            ]
+        );
+        if double {
+            assert_tablet_mana(&s, tablet, floating, 2);
+        } else {
+            assert_tablet_mana(&s, tablet, 255, 0);
+        }
+    }
 }
 
 fn cast_with_x(state: &mut GameState, spell: ObjectId, x: u16, targets: &[Target]) {
