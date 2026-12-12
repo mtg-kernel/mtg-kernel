@@ -17631,6 +17631,82 @@ fn competing_arbor_return_with_counter_v1(
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Animate Dead spent its only return on the Angler. The opponent
+/// returned their own Arbor above it. Neither supplied our second landfall.
+#[test]
+fn flat_v9_round12_eternal_animate_dead_bound_elsewhere() {
+    let actor = PlayerId::P0;
+    let other = actor.opponent();
+    let mut game = ready_v1(actor);
+    let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+    let nantuko = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    act_v1(&mut game, Action::CastSpell(nantuko));
+    act_v1(&mut game, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut game, Some(elves));
+    springheart_landfall_v1(&mut game, actor, false);
+
+    let angler = put(&mut game, actor, "Gurmag Angler", Zone::Graveyard);
+    let arbor = put(&mut game, other, "Dryad Arbor", Zone::Graveyard);
+    let aura = put(&mut game, actor, "Animate Dead", Zone::Hand);
+    let flash = put(&mut game, other, "Flash", Zone::Hand);
+    let guide = put(&mut game, other, "Karmic Guide", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut game, aura, &[Target::Object(angler)]);
+    run_until_v1(
+        &mut game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == other)
+                && state.stack.last().is_some_and(|item| {
+                    item.source == aura
+                        && item.kind == crate::state::StackItemKind::TriggeredAbility
+                })
+        },
+        |_, _| None,
+    );
+    add_mana_v1(&mut game, other, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    r10_flash_guide_v1(&mut game, other, aura, flash, guide, arbor);
+    settle_choosing_v1(&mut game, None);
+
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let moved = |id| r9e_moves_v1(&game, id, 0..game.engine.event_history.len())[0];
+    assert!(created < moved(aura) && moved(aura) < moved(arbor) && moved(arbor) < moved(angler));
+    assert_eq!(game.objects.get(arbor).controller, other);
+    assert_eq!(game.objects.get(angler).controller, actor);
+    let link = |object| crate::state::ObjectLinkV4 {
+        object,
+        zone_change_count: game.objects.get(object).zone_change_count,
+    };
+    assert_eq!(game.objects.get(aura).v4.attached_to, Some(link(angler)));
+    assert_eq!(
+        game.eternal_v1.as_ref().unwrap().e7a.animated,
+        vec![(link(aura), link(angler))]
+    );
+
+    let mut wrong = Vec::new();
+    let finished = reanimated_v1(&game, actor, paid);
+    finished_verdicts_v1(
+        &mut wrong,
+        "opposing Guide above Animate Dead bound elsewhere",
+        &finished,
+        &[("unexplained Insect", &|state| {
+            let mut altered = state.clone();
+            let insect =
+                crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN)
+                    .unwrap();
+            crate::event::propose_and_commit(
+                &mut altered,
+                crate::event::ProposedEvent::create_token(insect, actor),
+            );
+            altered
+        })],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Both spells can return the Arbor. The Crypt takes the Angler from
 /// the other graveyard while Necromancy's trigger is above Reanimate.
 /// Either the trigger loses its target and Reanimate succeeds, or the
