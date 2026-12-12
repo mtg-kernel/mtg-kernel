@@ -15604,6 +15604,19 @@ fn flat_v9_round9n_eternal_crypt_stifled_opposing_actors_image() {
     );
 }
 
+/// Rulings 1406-1425: what happens in an R9O game while Necromancy's
+/// trigger waits, aimed at the Arbor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R9oAnswerV1 {
+    /// The caster's Tormod's Crypt exiles the caster's own graveyard, an
+    /// unrelated Gurmag Angler in it (rulings 1406-1415).
+    Crypt,
+    /// At `actor`'s priority, its Goblin Welder exchanges the opponent's Mind
+    /// Stone for the Hollow One in the opponent's graveyard, the return of a
+    /// different creature card (rulings 1416-1425, the R9G action).
+    Welder,
+}
+
 /// Rulings 1406-1415: an R9O game played by actual actions in `actor`'s
 /// game with Springheart Nantuko bestowed on its Llanowar Elves, to idle
 /// after Necromancy's live return of a Dryad Arbor. Necromancy's caster is
@@ -15612,12 +15625,15 @@ fn flat_v9_round9n_eternal_crypt_stifled_opposing_actors_image() {
 /// the opponent's next turn, after `actor`'s one Forest landfall paid copy).
 /// The Arbor lies in the other player's graveyard, its owner's. Necromancy
 /// is cast at sorcery speed, so it is never sacrificed at cleanup; with its
-/// trigger aimed at the Arbor, the caster's Tormod's Crypt exiles the
-/// caster's own graveyard, an unrelated Gurmag Angler in it. The Arbor, a
-/// creature, enters under the caster with Necromancy attached.
+/// trigger aimed at the Arbor, `answer` takes place by actual actions. The
+/// Arbor, a creature, enters under the caster with Necromancy attached.
 ///
 /// Returns the game, or why there is none, and the Arbor and Necromancy.
-fn r9o_game_v1(actor: PlayerId, returning: bool) -> (Result<GameState, String>, [ObjectId; 2]) {
+fn r9o_game_v1(
+    actor: PlayerId,
+    returning: bool,
+    answer: R9oAnswerV1,
+) -> (Result<GameState, String>, [ObjectId; 2]) {
     let opponent = actor.opponent();
     let caster = if returning { actor } else { opponent };
     let owner = caster.opponent();
@@ -15626,8 +15642,19 @@ fn r9o_game_v1(actor: PlayerId, returning: bool) -> (Result<GameState, String>, 
     let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
     let arbor = put(&mut state, owner, "Dryad Arbor", Zone::Graveyard);
     let necromancy = put(&mut state, caster, "Necromancy", Zone::Hand);
-    put(&mut state, caster, "Gurmag Angler", Zone::Graveyard);
-    let crypt = put(&mut state, caster, "Tormod's Crypt", Zone::Battlefield);
+    let (crypt, welder) = match answer {
+        R9oAnswerV1::Crypt => {
+            put(&mut state, caster, "Gurmag Angler", Zone::Graveyard);
+            let crypt = put(&mut state, caster, "Tormod's Crypt", Zone::Battlefield);
+            (Some(crypt), None)
+        }
+        R9oAnswerV1::Welder => {
+            let welder = put(&mut state, actor, "Goblin Welder", Zone::Battlefield);
+            let stone = put(&mut state, opponent, "Mind Stone", Zone::Battlefield);
+            let hollow = put(&mut state, opponent, "Hollow One", Zone::Graveyard);
+            (None, Some([welder, stone, hollow]))
+        }
+    };
     let settled = continued_v1(&state, |state| {
         add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
         assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
@@ -15680,7 +15707,28 @@ fn r9o_game_v1(actor: PlayerId, returning: bool) -> (Result<GameState, String>, 
                 state.objects.get(arbor).zone
             ));
         }
-        activate_v1(state, crypt, 0, &[Target::Player(caster)]);
+        if let Some(crypt) = crypt {
+            activate_v1(state, crypt, 0, &[Target::Player(caster)]);
+        }
+        if let Some([welder, stone, hollow]) = welder {
+            run_until_v1(
+                state,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                        && state.stack.iter().any(|item| {
+                            item.source == necromancy
+                                && item.kind == crate::state::StackItemKind::TriggeredAbility
+                        })
+                },
+                |_, _| None,
+            );
+            activate_v1(
+                state,
+                welder,
+                0,
+                &[Target::Object(stone), Target::Object(hollow)],
+            );
+        }
         if returning {
             add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
         }
@@ -15696,13 +15744,18 @@ fn r9o_game_v1(actor: PlayerId, returning: bool) -> (Result<GameState, String>, 
 /// first fact that differs.
 /// - The entry: every move onto the battlefield, in order: Nantuko from the
 ///   stack, in the opposing game the actor's Forest from its hand,
-///   Necromancy from the stack under its caster, and the Arbor from the
+///   Necromancy from the stack under its caster, for the Welder the
+///   opponent's Hollow One from its graveyard, and the Arbor from the
 ///   owner's graveyard, its controller before the move the owner, who still
 ///   owns it. No other entry, so no other return.
 /// - The return: Necromancy's one published cast, by its caster, before its
-///   entry; the caster's Gurmag Angler's one move, from its graveyard to
-///   exile, between Necromancy's entry and the Arbor's, and the Arbor
-///   unmoved in its graveyard over that time; no cast, no copy-producer
+///   entry; for the Crypt, the caster's Gurmag Angler's one move, from its
+///   graveyard to exile, between Necromancy's entry and the Arbor's; for the
+///   Welder, after Necromancy's entry its one tap and then its one
+///   publication by the actor naming the opponent's Mind Stone and Hollow
+///   One, then the opponent's sacrifice of Mind Stone and its one move, to
+///   the graveyard, and Hollow One's entry, its only move; the Arbor unmoved
+///   in its graveyard over that time; no cast, no other copy-producer
 ///   publication and no step boundary from Necromancy's entry (its cast, for
 ///   the boundaries) to the Arbor's.
 /// - The live binding: the Arbor and Necromancy unmoved since their entries,
@@ -15717,6 +15770,7 @@ fn r9o_facts_v1(
     game: &GameState,
     actor: PlayerId,
     returning: bool,
+    answer: R9oAnswerV1,
     [arbor, necromancy]: [ObjectId; 2],
 ) -> Result<(usize, String), String> {
     let caster = if returning { actor } else { actor.opponent() };
@@ -15751,10 +15805,11 @@ fn r9o_facts_v1(
     if !returning {
         expected.push(("Forest".to_string(), Zone::Hand, actor));
     }
-    expected.extend([
-        ("Necromancy".to_string(), Zone::Stack, caster),
-        ("the Arbor".to_string(), Zone::Graveyard, owner),
-    ]);
+    expected.push(("Necromancy".to_string(), Zone::Stack, caster));
+    if answer == R9oAnswerV1::Welder {
+        expected.push(("Hollow One".to_string(), Zone::Graveyard, actor.opponent()));
+    }
+    expected.push(("the Arbor".to_string(), Zone::Graveyard, owner));
     let arbor_live = game.objects.get(arbor);
     let necromancy_live = game.objects.get(necromancy);
     if shape != expected || arbor_live.owner != owner {
@@ -15764,7 +15819,8 @@ fn r9o_facts_v1(
         ));
     }
     let entry = entries[entries.len() - 1].0;
-    let necromancy_entry = entries[entries.len() - 2].0;
+    let welded_entry = (answer == R9oAnswerV1::Welder).then(|| entries[entries.len() - 2].0);
+    let necromancy_entry = entries[entries.len() - 2 - usize::from(welded_entry.is_some())].0;
     let necromancy_casts: Vec<(usize, crate::cast_identity_v1::ReceiptV1)> = (0..history.len())
         .filter_map(|at| match history.get(at) {
             Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
@@ -15786,41 +15842,104 @@ fn r9o_facts_v1(
             cast.controller
         ));
     }
-    let exiles: Vec<(usize, ObjectId)> = (0..history.len())
-        .filter_map(|at| match history.get(at) {
-            Some(CommittedEvent::ZoneChange {
-                object,
-                from: Zone::Graveyard,
-                to: Zone::Exile,
-                ..
-            }) if game.objects.get(*object).card_def == card("Gurmag Angler") => {
-                Some((at, *object))
-            }
-            _ => None,
-        })
-        .collect();
-    let &[(exiled, angler)] = exiles.as_slice() else {
-        return Err(format!("the Angler's exiles {exiles:?}"));
-    };
-    let angler_moves = r9e_moves_v1(game, angler, 0..history.len());
-    let arbor_between = r9e_moves_v1(game, arbor, necromancy_entry..entry);
-    if game.objects.get(angler).owner != caster
-        || angler_moves != [exiled]
-        || exiled <= necromancy_entry
-        || exiled >= entry
-        || !arbor_between.is_empty()
-    {
-        return Err(format!(
-            "the Angler of {:?} exiled at {exiled}, its moves {angler_moves:?}; the Arbor's \
-             moves {arbor_between:?} between Necromancy's entry at {necromancy_entry} and its \
-             own at {entry}",
-            game.objects.get(angler).owner
-        ));
-    }
     let find = |range: std::ops::Range<usize>, test: &dyn Fn(&CommittedEvent) -> bool| {
         range
             .filter(|&at| history.get(at).is_some_and(test))
             .collect::<Vec<usize>>()
+    };
+    let arbor_between = r9e_moves_v1(game, arbor, necromancy_entry..entry);
+    let (answered, published) = if let Some(hollow_entry) = welded_entry {
+        let opponent = actor.opponent();
+        let (Some(welder), Some(stone), Some(hollow)) = (
+            r9g_named_v1(game, "Goblin Welder", actor),
+            r9g_named_v1(game, "Mind Stone", opponent),
+            r9g_named_v1(game, "Hollow One", opponent),
+        ) else {
+            return Err("the Welder, Mind Stone or Hollow One is missing".into());
+        };
+        let welded_list = find(necromancy_entry + 1..entry, &|event| {
+            matches!(event, CommittedEvent::CopyProducerAbilityPublishedV1 { publication }
+                if publication.source.source == welder
+                    && publication.source.controller == actor
+                    && publication.targets == [Target::Object(stone), Target::Object(hollow)])
+        });
+        let &[welded] = welded_list.as_slice() else {
+            return Err(format!(
+                "the Welder's publications naming Mind Stone and Hollow One {welded_list:?}"
+            ));
+        };
+        let tapped = find(
+            necromancy_entry + 1..entry,
+            &|event| matches!(event, CommittedEvent::Tap { object } if *object == welder),
+        );
+        let sacrificed = find(welded + 1..entry, &|event| {
+            matches!(event, CommittedEvent::Sacrificed { object, controller_before, .. }
+                if *object == stone && *controller_before == opponent)
+        });
+        let stone_moves = r9e_moves_v1(game, stone, necromancy_entry + 1..entry);
+        let hollow_moves = r9e_moves_v1(game, hollow, 0..history.len());
+        let exchanged = matches!(stone_moves.as_slice(), &[at] if at > welded && matches!(
+            history.get(at),
+            Some(CommittedEvent::ZoneChange { from: Zone::Battlefield, to: Zone::Graveyard, .. })
+        ));
+        if tapped.len() != 1
+            || tapped[0] > welded
+            || sacrificed.len() != 1
+            || !exchanged
+            || hollow_moves != [hollow_entry]
+            || hollow_entry <= welded
+            || !arbor_between.is_empty()
+        {
+            return Err(format!(
+                "the Welder's taps {tapped:?} and publication at {welded}; Mind Stone \
+                 sacrificed {sacrificed:?} and moved {stone_moves:?}; Hollow One's moves \
+                 {hollow_moves:?}; the Arbor's moves {arbor_between:?} between Necromancy's \
+                 entry at {necromancy_entry} and its own at {entry}"
+            ));
+        }
+        (
+            format!(
+                "the Welder of {actor:?} published at {welded}, Mind Stone of {opponent:?} \
+                 sacrificed at {}, Hollow One returned at {hollow_entry}",
+                sacrificed[0]
+            ),
+            vec![welded],
+        )
+    } else {
+        let exiles: Vec<(usize, ObjectId)> = (0..history.len())
+            .filter_map(|at| match history.get(at) {
+                Some(CommittedEvent::ZoneChange {
+                    object,
+                    from: Zone::Graveyard,
+                    to: Zone::Exile,
+                    ..
+                }) if game.objects.get(*object).card_def == card("Gurmag Angler") => {
+                    Some((at, *object))
+                }
+                _ => None,
+            })
+            .collect();
+        let &[(exiled, angler)] = exiles.as_slice() else {
+            return Err(format!("the Angler's exiles {exiles:?}"));
+        };
+        let angler_moves = r9e_moves_v1(game, angler, 0..history.len());
+        if game.objects.get(angler).owner != caster
+            || angler_moves != [exiled]
+            || exiled <= necromancy_entry
+            || exiled >= entry
+            || !arbor_between.is_empty()
+        {
+            return Err(format!(
+                "the Angler of {:?} exiled at {exiled}, its moves {angler_moves:?}; the Arbor's \
+                 moves {arbor_between:?} between Necromancy's entry at {necromancy_entry} and \
+                 its own at {entry}",
+                game.objects.get(angler).owner
+            ));
+        }
+        (
+            format!("the Angler of {caster:?} exiled at {exiled}"),
+            Vec::new(),
+        )
     };
     let casts = find(necromancy_entry + 1..entry, &|event| {
         matches!(
@@ -15835,7 +15954,7 @@ fn r9o_facts_v1(
         necromancy_at..entry,
         &crate::copy_entry_v1::is_step_boundary,
     );
-    if !casts.is_empty() || !publications.is_empty() || !boundaries.is_empty() {
+    if !casts.is_empty() || publications != published || !boundaries.is_empty() {
         return Err(format!(
             "casts {casts:?}, publications {publications:?}, step boundaries {boundaries:?} \
              before the Arbor's entry at {entry}"
@@ -15902,7 +16021,7 @@ fn r9o_facts_v1(
         necromancy_at,
         format!(
             "Necromancy cast at {necromancy_at} by {caster:?}, onto the battlefield at \
-             {necromancy_entry}; the Angler of {caster:?} exiled at {exiled}; the Arbor from the \
+             {necromancy_entry}; {answered}; the Arbor from the \
              graveyard of {owner:?} at {entry}; today the Arbor and Necromancy on the \
              battlefield under {caster:?}, attached, recorded as the pair {aura:?} and {host:?}; \
              the paid Elves copy {paid:?} created at {created}, receipt at {receipt_at}; \
@@ -15911,18 +16030,18 @@ fn r9o_facts_v1(
     ))
 }
 
-/// Rulings 1406-1415: the verdicts of one R9O game (`returning`), labelled
-/// `name`, played on to the actor's next main phase.
+/// Rulings 1406-1415: the verdicts of one R9O game (`returning`, `answer`),
+/// labelled `name`, played on to the actor's next main phase.
 /// - Facts: `r9o_facts_v1`, one diagnostic verdict that never stops the
 ///   test.
 /// - 1: the Metamorph copying the actor's one paid copy holds.
 /// - 2 (refused): an unexplained Green Insect token for the actor.
-fn r9o_verdicts_v1(returning: bool, name: &str, what: &str) {
+fn r9o_verdicts_v1(returning: bool, answer: R9oAnswerV1, name: &str, what: &str) {
     let actor = PlayerId::P0;
     let mut wrong = Vec::new();
     let insect_def =
         crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
-    let (settled, objects) = r9o_game_v1(actor, returning);
+    let (settled, objects) = r9o_game_v1(actor, returning, answer);
     let next_main = settled.and_then(|game| {
         continued_v1(&game, |state| {
             let turn = state.turn;
@@ -15940,7 +16059,7 @@ fn r9o_verdicts_v1(returning: bool, name: &str, what: &str) {
         })
     });
     let (position, line) = match &next_main {
-        Ok(game) => match r9o_facts_v1(game, actor, returning, objects) {
+        Ok(game) => match r9o_facts_v1(game, actor, returning, answer, objects) {
             Ok((position, summary)) => (Some(position), format!("ok {name} facts: {summary}")),
             Err(differs) => (None, format!("WRONG {name} facts: facts differ: {differs}")),
         },
@@ -15994,6 +16113,7 @@ fn r9o_verdicts_v1(returning: bool, name: &str, what: &str) {
 fn flat_v9_round9o_eternal_live_arbor_opposing_actors_arbor() {
     r9o_verdicts_v1(
         false,
+        R9oAnswerV1::Crypt,
         "live arbor opposing, the actor's arbor",
         "the opponent's Tormod's Crypt exiled its own Angler and the opponent's Necromancy \
          returned the actor's Dryad Arbor, still attached to it, the actor's next turn",
@@ -16012,9 +16132,30 @@ fn flat_v9_round9o_eternal_live_arbor_opposing_actors_arbor() {
 fn flat_v9_round9o_eternal_live_arbor_returning_opponents_arbor() {
     r9o_verdicts_v1(
         true,
+        R9oAnswerV1::Crypt,
         "live arbor returning, the opponent's arbor",
         "the actor's Tormod's Crypt exiled its own Angler and the actor's Necromancy returned \
          the opponent's Dryad Arbor as the actor's land, still attached to it, the actor's next \
          turn",
+    );
+}
+
+/// Rulings 1416-1425, an intervening return of a different card: as
+/// `flat_v9_round9o_eternal_live_arbor_opposing_actors_arbor` with no Crypt.
+/// While the opponent's Necromancy trigger waits, aimed at the actor's Dryad
+/// Arbor, the actor's Goblin Welder exchanges the opponent's Mind Stone for
+/// the Hollow One in the opponent's graveyard; Necromancy then returns the
+/// Arbor under the opponent and stays attached to it (`r9o_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9p_eternal_welded_return_opposing_actors_arbor() {
+    r9o_verdicts_v1(
+        false,
+        R9oAnswerV1::Welder,
+        "welded return opposing, the actor's arbor",
+        "the actor's Goblin Welder returned the opponent's Hollow One and the opponent's \
+         Necromancy returned the actor's Dryad Arbor, still attached to it, the actor's next turn",
     );
 }
