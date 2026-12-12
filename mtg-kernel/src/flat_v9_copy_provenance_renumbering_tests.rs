@@ -8014,13 +8014,71 @@ fn flat_v9_round9_popular_servo_temporary_copy() {
         &[],
     );
     let departed = copied.and_then(|game| {
+        // The Metamorph that copied the Servo (its retained copy record).
+        let metamorph = game.engine.event_history.iter().find_map(|event| match event {
+            CommittedEvent::MeddlingMageEntryV1 { journal } => match journal.as_ref() {
+                crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1::MetamorphCopied {
+                    entrant,
+                    copy,
+                    ..
+                } if copy.copied.source == servo => Some(entrant.source),
+                _ => None,
+            },
+            _ => None,
+        });
+        // Rulings 1063-1068: this continuation's own Bolt sequence, read at
+        // the first return after the Servo leaves, before idle is assumed or
+        // a panic classified (as round 8's label 25). A retained refusal
+        // there is the verdict's reason.
+        let departure = |game: &GameState, after: &str| -> Result<(), String> {
+            let retained =
+                crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained(game);
+            let abilities = crate::event::validate_copied_token_abilities_v1(game);
+            let checkpoint = crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(game);
+            println!(
+                "servo 2: the Servo left at the return of {after}: zone {:?}, retained check                  {retained:?}, copied token abilities {abilities:?}, entry checkpoint in flight                  {checkpoint}",
+                game.objects.get(servo).zone
+            );
+            retained.map_err(|error| {
+                format!("the retained check refused the Servo's departure: {error}")
+            })
+        };
         continued_v1(&game, |game| {
+            let Some(metamorph) = metamorph else {
+                return Err("setup: no retained Metamorph copy of the Servo".into());
+            };
             let bolt = put(game, actor, "Lightning Bolt", Zone::Hand);
             add_mana_v1(game, actor, &[(ManaColor::R, 1)]);
             cast_v1(game, bolt, &[Target::Object(servo)]);
+            let mut departed = false;
+            for _ in 0..400 {
+                let decision = engine::advance_until_decision(game);
+                if game.objects.get(servo).zone != Zone::Battlefield {
+                    departure(game, "an advance")?;
+                    departed = true;
+                    break;
+                }
+                if matches!(decision, Decision::Halted { .. }) {
+                    return Err(format!("setup: halted before the Servo left: {decision:?}"));
+                }
+                if let Err(error) = engine::step(game, first_answer_v1(&decision)) {
+                    return Err(format!("setup: {error}"));
+                }
+                if game.objects.get(servo).zone != Zone::Battlefield {
+                    departure(game, "a step")?;
+                    departed = true;
+                    break;
+                }
+            }
+            if !departed {
+                return Err("setup: the Servo never left".into());
+            }
             settle_choosing_v1(game, None);
-            if game.objects.get(servo).zone == Zone::Battlefield {
-                return Err("setup: the Servo survived".into());
+            if game.objects.get(servo).zone == Zone::Battlefield
+                || game.objects.get(image).zone != Zone::Battlefield
+                || game.objects.get(metamorph).zone != Zone::Battlefield
+            {
+                return Err("setup: the Servo did not leave, or the Image or Metamorph left".into());
             }
             Ok(())
         })
