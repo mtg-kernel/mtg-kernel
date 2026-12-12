@@ -242,16 +242,180 @@ mod limited {
                 assert_eq!(crossed.objects.get(card).zone, Zone::Battlefield);
                 assert_eq!(crossed.engine.muldrotha_v1.0.unwrap().selected, Some(0));
             } else {
-                let published = |branch: &GameState| {
-                    branch.engine.event_history.iter()
-                    .any(|event| matches!(event, CommittedEvent::SpellCast { spell, .. } if *spell == card))
-                };
-                assert!(published(&fit));
-                assert!(!published(&crossed));
+                assert!(published(&fit, card));
+                assert!(!published(&crossed, card));
                 assert_eq!(crossed.objects.get(card).zone, Zone::Stack);
                 assert_eq!(tapped(&crossed, P0), tapped(&state, P0) + 1);
             }
         }
+    }
+
+    fn published(state: &GameState, card: ObjectId) -> bool {
+        state
+            .engine
+            .event_history
+            .iter()
+            .any(|event| matches!(event, CommittedEvent::SpellCast { spell, .. } if *spell == card))
+    }
+
+    #[test]
+    fn omniscience_and_eaten_alive_stop_before_payment_binding_or_publication() {
+        let mut state = world();
+        put(&mut state, P0, "Omniscience", Zone::Battlefield);
+        let own = put(&mut state, P0, "Axgard Cavalry", Zone::Battlefield);
+        let target = put(&mut state, P1, "Axgard Cavalry", Zone::Battlefield);
+        let spell = put(&mut state, P0, "Eaten Alive", Zone::Hand);
+        let black = ManaColor::B.pool_index();
+        state.players[P0.index()].mana_pool[black] = 5;
+        assert!(
+            matches!(advance_until_decision(&mut state), Decision::CastSpellOrPass { castable_spells, .. }
+            if castable_spells.contains(&spell))
+        );
+        let ((_, offered), (unannounced, stopped)) = at_bound(
+            &state,
+            spell,
+            |state| answer_and_advance(state, Action::CastSpell(spell)),
+            |event| matches!(event, CommittedEvent::OmniscienceCastOptionsV1 { .. }),
+        );
+        assert_eq!(stopped, bound_halt(spell));
+        assert!(unannounced.stack.is_empty());
+        assert_eq!(unannounced.objects.get(spell).zone, Zone::Hand);
+        assert_eq!(
+            offered,
+            Decision::ChooseEffectOption {
+                player: P0,
+                source: spell,
+                option_count: 2
+            }
+        );
+
+        step(&mut state, Action::CastSpell(spell)).unwrap();
+        assert_eq!(advance_until_decision(&mut state), offered);
+        // Omniscience waives the printed cost. Eaten Alive still needs the
+        // additional payment, with both the sacrifice and mana options live.
+        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        assert!(
+            matches!(advance_until_decision(&mut state), Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(target)))
+        );
+        step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        assert_eq!(advance_until_decision(&mut state), offered);
+        for stage in 0..3 {
+            let ((fit, completed), (crossed, stopped)) = at_bound(
+                &state,
+                spell,
+                |state| answer_and_advance(state, Action::ChooseEffectOption(1)),
+                |event| {
+                    matches!(
+                        (stage, event),
+                        (0, CommittedEvent::MandatoryCastPaymentInputV1 { .. })
+                            | (1, CommittedEvent::OmniscienceCastSelectedV1 { .. })
+                            | (2, CommittedEvent::MandatoryCastPaymentV1 { .. })
+                    )
+                },
+            );
+            assert!(matches!(
+                completed,
+                Decision::CastSpellOrPass { player: P0, .. }
+            ));
+            assert_eq!(fit.players[P0.index()].mana_pool[black], 1);
+            assert_eq!(fit.objects.get(own).zone, Zone::Battlefield);
+            assert!(published(&fit, spell));
+            assert_eq!(stopped, bound_halt(spell));
+            assert_eq!(
+                crossed.players[P0.index()].mana_pool[black],
+                if stage == 0 { 5 } else { 1 }
+            );
+            assert_eq!(
+                crossed
+                    .objects
+                    .get(spell)
+                    .v4
+                    .finalized_cast_binding
+                    .is_some(),
+                stage == 2
+            );
+            assert!(!published(&crossed, spell));
+        }
+    }
+
+    #[test]
+    fn greatwurm_graveyard_payment_stops_on_either_side_of_the_six_debits() {
+        let mut state = world();
+        let donor = put(&mut state, P0, "Axgard Cavalry", Zone::Battlefield);
+        state.objects.get_mut(donor).counters.plus1_plus1 = 6;
+        let spell = put(&mut state, P0, "Quilled Greatwurm", Zone::Graveyard);
+        let green = ManaColor::G.pool_index();
+        state.players[P0.index()].mana_pool[green] = 6;
+        cast(&mut state, spell);
+        for selected in 0..6 {
+            assert_eq!(
+                advance_until_decision(&mut state),
+                Decision::ChooseEffectOption {
+                    player: P0,
+                    source: spell,
+                    option_count: 1
+                }
+            );
+            if selected < 5 {
+                step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+            }
+        }
+        for paid in [false, true] {
+            let ((fit, _), (crossed, stopped)) = at_bound(
+                &state,
+                spell,
+                |state| answer_and_advance(state, Action::ChooseEffectOption(0)),
+                |event| {
+                    matches!(
+                        (paid, event),
+                        (false, CommittedEvent::GreatwurmCounterInputV1 { .. })
+                            | (true, CommittedEvent::GreatwurmCounterPaymentV1 { .. })
+                    )
+                },
+            );
+            assert!(published(&fit, spell));
+            assert_eq!(fit.objects.get(donor).counters.plus1_plus1, 0);
+            assert_eq!(fit.players[P0.index()].mana_pool[green], 0);
+            assert_eq!(stopped, bound_halt(spell));
+            assert_eq!(
+                crossed.objects.get(donor).counters.plus1_plus1,
+                if paid { 0 } else { 6 }
+            );
+            assert_eq!(
+                crossed.players[P0.index()].mana_pool[green],
+                if paid { 0 } else { 6 }
+            );
+            assert!(!published(&crossed, spell));
+        }
+    }
+
+    #[test]
+    fn edict_mana_crossing_stops_before_the_spell_is_published() {
+        let mut state = world();
+        let edict = put(&mut state, P0, "Blasphemous Edict", Zone::Hand);
+        let black = ManaColor::B.pool_index();
+        state.players[P0.index()].mana_pool[black] = 5;
+        cast(&mut state, edict);
+        let ((fit, _), (crossed, stopped)) = at_bound(
+            &state,
+            edict,
+            advance_until_decision_in_driver_v1,
+            |event| {
+                matches!(event, CommittedEvent::BlasphemousEdictReceiptV1 { journal }
+                if matches!(journal.as_ref(), crate::edict_receipts_v1::JournalV1::ManaCommitted { .. }))
+            },
+        );
+        assert!(published(&fit, edict));
+        assert_eq!(stopped, bound_halt(edict));
+        assert_eq!(crossed.players[P0.index()].mana_pool[black], 0);
+        assert!(!published(&crossed, edict));
+        assert!(crossed
+            .objects
+            .get(edict)
+            .v4
+            .finalized_cast_binding
+            .is_none());
     }
 
     #[test]

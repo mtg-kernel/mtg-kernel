@@ -42098,11 +42098,18 @@ fn materialize_begin_cast_with_quote_v1(
     });
     let target_spec = def.target_spec;
     let omniscience_choice = if let Some(quote) = quote {
-        Some(omniscience_cast_v1::seed_quote(state, quote))
+        omniscience_cast_v1::seed_quote(state, quote).map(Some)
     } else if forced_cast_method.is_none() {
         omniscience_cast_v1::seed(state, spell_id, player)
     } else {
-        None
+        Ok(None)
+    };
+    let omniscience_choice = match omniscience_choice {
+        Ok(choice) => choice,
+        Err(crossed) => {
+            crossed.settle_at(state, spell_id);
+            return;
+        }
     };
     let sphinx_lore_choice = if forced_cast_method.is_none() && muldrotha_announcement.is_none() {
         match sphinx_lore_cast_v1::seed(state, spell_id, player) {
@@ -42762,8 +42769,17 @@ fn finalize_owned_cast(
     let source = pending.spell;
     step_bound_v1::with_processing_object_v1(state, source, |state| {
         let result = finalize_owned_cast_in_scope(state, pending, cast_method, discarded, payment);
-        stop_crossed_at_v1(state, source);
-        result
+        match result {
+            Err(StopV1::Crossed(crossed)) => {
+                crossed.settle_at(state, source);
+                Ok(())
+            }
+            other => {
+                // Legacy payment and publication hooks can still defer a crossing.
+                stop_crossed_at_v1(state, source);
+                other.map_err(StopV1::into_native_v1)
+            }
+        }
     })
 }
 
@@ -42773,7 +42789,7 @@ fn finalize_owned_cast_in_scope(
     cast_method: CastMethodV4,
     discarded: Vec<ObjectId>,
     mut payment: spell_costs_v1::PreparedSpellPaymentV1,
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
     let edict_input = if crate::edict_receipts_v1::is_printing(pending.source_contract.card_def) {
         Some((
@@ -42807,8 +42823,8 @@ fn finalize_owned_cast_in_scope(
         None
     };
     crate::standard_cards_v1::clear_payment_sources(state);
-    let mandatory_payment_input = mandatory_cast_cost_v1::record_input(state, &pending);
-    let greatwurm_payment_input = greatwurm_cast_v1::record_input(state, &pending);
+    let mandatory_payment_input = mandatory_cast_cost_v1::record_input(state, &pending)?;
+    let greatwurm_payment_input = greatwurm_cast_v1::record_input(state, &pending)?;
     #[cfg(feature = "eternal-fixtures")]
     let delve_exiled = payment.delve_exiled().to_vec();
     #[cfg(feature = "eternal-fixtures")]
@@ -42855,6 +42871,7 @@ fn finalize_owned_cast_in_scope(
             quoted,
             mana_spent,
         )?;
+        step_bound_v1::crossed_v1(state)?;
     }
     // Lavinia, Azorius Renegade: a spell cast with no mana spent.
     #[cfg(feature = "eternal-fixtures")]
@@ -42865,23 +42882,9 @@ fn finalize_owned_cast_in_scope(
         mana_spent,
     );
     let greatwurm_payment_v1 = greatwurm_cast_v1::record_paid(state, greatwurm_payment_input)?;
-    let sphinx_lore_cast_v1 = match sphinx_lore_cast_v1::record_finalized(state, &pending) {
-        Ok(receipt) => receipt,
-        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
-            crossed.settle_at(state, pending.spell);
-            return Ok(());
-        }
-        Err(crate::step_bound_v1::StopV1::Refused(error)) => return Err(error),
-    };
+    let sphinx_lore_cast_v1 = sphinx_lore_cast_v1::record_finalized(state, &pending)?;
     let omniscience_cast_v1 = omniscience_cast_v1::record_finalized(state, &pending)?;
-    match muldrotha_v1::record_cast(state, &pending) {
-        Ok(()) => {}
-        Err(StopV1::Crossed(crossed)) => {
-            crossed.settle_at(state, pending.spell);
-            return Ok(());
-        }
-        Err(StopV1::Refused(error)) => return Err(error),
-    }
+    muldrotha_v1::record_cast(state, &pending)?;
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_lurrus_v1::note_colors_spent(state, pending.spell, colors_spent);
     #[cfg(feature = "eternal-fixtures")]
@@ -43152,7 +43155,7 @@ fn finalize_owned_cast_in_scope(
     item.v4.cast_method = Some(cast_method);
     item.v4.source_contract = Some(finalized_source_contract);
     debug_assert_eq!(item.v4.stack_item_id, stack_item_id);
-    mandatory_cast_cost_v1::record_paid(state, finalized_source_contract);
+    mandatory_cast_cost_v1::record_paid(state, finalized_source_contract)?;
     tinybones_v72::paid(state, finalized_source_contract, stack_item_id);
     // Targeting validation re-authenticates a targeted spell's Storm
     // trigger against the cast history, which gains this cast only with its
