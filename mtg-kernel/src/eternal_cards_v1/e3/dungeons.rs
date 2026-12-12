@@ -416,10 +416,11 @@ pub(super) fn resolve_acererak_enters(
         zone_change_count: source.zone_change_count,
     };
     if super::link_live(state, acererak, Zone::Battlefield) {
-        event::propose_and_commit(
+        event::try_propose_and_commit(
             state,
             ProposedEvent::zone_change(acererak.object, Zone::Hand),
-        );
+        )
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     }
     venture(state, continuation, path)
 }

@@ -818,6 +818,8 @@ jobs:
             engine::t17_r13_preview_tests::quoted_target_walk_ \
             engine::t17_r15_c1_tests::dungeon_removal_ \
             engine::t17_r15_c1_tests::undercity_venture_ \
+            engine::t17_r15_c1_tests::attacking_creature_entry_ \
+            engine::t17_r15_c1_tests::venture_return_ \
             engine::t17_r15_c2_tests::eternal::nacatl_avenger_crossing_ \
             engine::t17_r15_c2_tests::eternal::suspend_exile_ \
             engine::t17_r15_c2_tests::eternal::spider_man_copied_chapter_ \

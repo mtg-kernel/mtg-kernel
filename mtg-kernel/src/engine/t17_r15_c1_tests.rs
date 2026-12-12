@@ -407,6 +407,65 @@ fn disruptor_flute_entry_crossing_stops_before_recording_the_name() {
 }
 
 #[test]
+fn venture_return_crossing_stops_before_offering_the_dungeon() {
+    let mut state = world();
+    let acererak = cast_acererak(&mut state);
+    final_pass(&mut state, acererak, |s| {
+        s.objects.get(acererak).zone == Zone::Battlefield
+    });
+    let ((fit, offered), (crossed, stopped)) = at_bound(
+        &state,
+        acererak,
+        |s| answer_and_advance(s, Action::Pass),
+        |event| move_receipt(event, acererak, Zone::Battlefield, Zone::Hand),
+    );
+    assert!(
+        matches!(offered, Decision::ChooseEffectOption { source, option_count: 3, .. } if source == acererak)
+    );
+    assert_eq!(fit.objects.get(acererak).zone, Zone::Hand);
+    assert_eq!(stopped, bound_halt(acererak));
+    assert_eq!(crossed.objects.get(acererak).zone, Zone::Hand);
+    assert!(crossed.players[P0.index()].dungeon.dungeon_id.is_none());
+}
+
+#[test]
+fn attacking_creature_entry_crossing_stops_before_tapping_and_randomizing() {
+    let mut state = world();
+    let source = put(
+        &mut state,
+        P0,
+        "Raph & Mikey, Troublemakers",
+        Zone::Battlefield,
+    );
+    let creature = put(&mut state, P0, "Street Wraith", Zone::Library);
+    let library = &mut state.players[P0.index()].library;
+    let last = library.len() - 1;
+    library.swap(2, last);
+    let original = library.clone();
+    attack(&mut state, &[source]);
+    final_pass(&mut state, source, |_| true);
+    let ((fit, _), (crossed, stopped)) = at_bound(
+        &state,
+        source,
+        |s| answer_and_advance(s, Action::Pass),
+        |event| move_receipt(event, creature, Zone::Library, Zone::Battlefield),
+    );
+    assert!(fit.objects.get(creature).tapped);
+    assert!(fit.engine.combat.attackers.contains(&creature));
+    assert_eq!(
+        &fit.players[P0.index()].library[..original.len() - 3],
+        &original[3..]
+    );
+    assert_ne!(fit.legacy_rng(), state.legacy_rng());
+    assert_eq!(stopped, bound_halt(source));
+    assert_eq!(crossed.objects.get(creature).zone, Zone::Battlefield);
+    assert!(!crossed.objects.get(creature).tapped);
+    assert_eq!(crossed.engine.combat.attackers, [source]);
+    assert_eq!(&crossed.players[P0.index()].library[..2], &original[..2]);
+    assert_eq!(crossed.legacy_rng(), state.legacy_rng());
+}
+
+#[test]
 fn dungeon_entry_receipt_crossing_keeps_the_prior_room_marker() {
     let mut state = world();
     let acererak = cast_acererak(&mut state);
