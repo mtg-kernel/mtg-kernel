@@ -6513,8 +6513,9 @@ fn departed_with_entry_return_v1(
 /// A response cast above the waiting trigger can itself put the top
 /// creature of its caster's graveyard onto the battlefield (Shallow Grave
 /// or Corpse Dance). Require the checked spell on the stack at the return
-/// and its own departure before another return, spell or step. This gives
-/// it at most one return even after the delayed exile record is consumed.
+/// and its own departure before another return, spell or step. Buyback
+/// can return it to hand and flashback sends it to exile. It can explain
+/// at most one return even after the delayed exile record is consumed.
 fn graveyard_spell_response_v1(
     state: &GameState,
     cast_at: usize,
@@ -6556,7 +6557,7 @@ fn graveyard_spell_response_v1(
     matches!(next, Some(CommittedEvent::ZoneChange {
         object: spell,
         from: Zone::Stack,
-        to: Zone::Graveyard | Zone::Hand,
+        to: Zone::Graveyard | Zone::Hand | Zone::Exile,
         ..
     }) if *spell == receipt.spell)
 }
