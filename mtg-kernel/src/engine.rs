@@ -41864,7 +41864,7 @@ fn try_play_land(
         .lands_played_this_turn
         .checked_add(1)
         .ok_or("native land-play count exceeds u8")?;
-    let tinybones_land = tinybones_v72::begin_play(state, id, player, true);
+    let tinybones_land = tinybones_v72::begin_play(state, id, player, true)?;
     let ctx = ExecCtx::no_targets(id, player);
     #[cfg(feature = "popular-202612-fixtures")]
     let modal = crate::popular_w05_v1::pathway_entry(state, id, player, chosen_color);
@@ -41909,8 +41909,7 @@ fn try_play_land(
     muldrotha_v1::record_land(state, muldrotha_land)?;
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c9b_v1::finish_graveyard_land_play(state, serra_land, id);
-    tinybones_v72::record_land(state, tinybones_land, id);
-    step_bound_v1::crossed_v1(state)?;
+    tinybones_v72::record_land(state, tinybones_land, id)?;
     state.objects.get_mut(id).v4.chosen_color = chosen_color;
     state.players[player.index()].lands_played_this_turn = next_land_count;
     #[cfg(feature = "eternal-fixtures")]
@@ -42085,7 +42084,13 @@ fn materialize_begin_cast_with_quote_v1(
         && !is_adventure_exile
         && !is_plotted
     {
-        tinybones_v72::begin_play(state, spell_id, player, false)
+        match tinybones_v72::begin_play(state, spell_id, player, false) {
+            Ok(play) => play,
+            Err(crossed) => {
+                crossed.settle_at(state, spell_id);
+                return;
+            }
+        }
     } else {
         None
     };
@@ -42444,8 +42449,12 @@ fn materialize_begin_cast_with_quote_v1(
         },
     });
 
-    crate::effect::harvester_v1::record_cast(state, source_contract);
-    tinybones_v72::announced(state, source_contract, stack_item_id);
+    if let Err(crossed) = crate::effect::harvester_v1::record_cast(state, source_contract)
+        .and_then(|()| tinybones_v72::announced(state, source_contract, stack_item_id))
+    {
+        crossed.settle_at(state, spell_id);
+        return;
+    }
     state.engine.pending_cast = Some(PendingCast {
         omniscience_v1: omniscience_choice,
         sphinx_lore_v1: sphinx_lore_choice.map(|(c, _)| c),
@@ -43156,7 +43165,7 @@ fn finalize_owned_cast_in_scope(
     item.v4.source_contract = Some(finalized_source_contract);
     debug_assert_eq!(item.v4.stack_item_id, stack_item_id);
     mandatory_cast_cost_v1::record_paid(state, finalized_source_contract)?;
-    tinybones_v72::paid(state, finalized_source_contract, stack_item_id);
+    tinybones_v72::paid(state, finalized_source_contract, stack_item_id)?;
     // Targeting validation re-authenticates a targeted spell's Storm
     // trigger against the cast history, which gains this cast only with its
     // SpellCast event; count the cast together with that event.

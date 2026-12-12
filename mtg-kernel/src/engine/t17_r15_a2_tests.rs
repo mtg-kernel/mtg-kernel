@@ -714,7 +714,7 @@ mod limited {
         assert!(crossed.stack.is_empty());
     }
 
-    fn tinybones_discard() -> (GameState, ObjectId, ObjectId) {
+    fn tinybones_discard(name: &str) -> (GameState, ObjectId, ObjectId) {
         let mut state = world(P0);
         let tinybones = put(&mut state, P0, "Tinybones, Bauble Burglar", Zone::Hand);
         cast(
@@ -736,7 +736,7 @@ mod limited {
             },
             None,
         );
-        let victim = put(&mut state, P1, "Forest", Zone::Hand);
+        let victim = put(&mut state, P1, name, Zone::Hand);
         put(&mut state, P1, "Mountain", Zone::Hand);
         state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 3;
         state.players[P0.index()].mana_pool[ManaColor::B.pool_index()] = 1;
@@ -753,9 +753,95 @@ mod limited {
         (state, tinybones, victim)
     }
 
+    fn stashed_for_play(name: &str) -> (GameState, ObjectId) {
+        let (mut state, _, victim) = tinybones_discard(name);
+        step(&mut state, Action::Discard(vec![victim])).unwrap();
+        state.players[P0.index()].mana_pool[ManaColor::G.pool_index()] = 1;
+        finish(&mut state, None);
+        assert_eq!(state.objects.get(victim).zone, Zone::Exile);
+        assert_eq!(state.objects.get(victim).counters.stash, 1);
+        assert!(tinybones_v72::play_allowed(&state, victim, P0));
+        (state, victim)
+    }
+
+    #[test]
+    fn tinybones_land_receipts_stop_before_entry_or_using_the_land_drop() {
+        let (state, card) = stashed_for_play("Forest");
+        for entered in [false, true] {
+            let (fit, crossed) = at_bound(
+                &state,
+                card,
+                |state| answer_and_advance(state, Action::PlayLand(card)),
+                |event| {
+                    matches!(event, CommittedEvent::TinybonesV72 { journal }
+                    if matches!((entered, journal.as_ref()), (false, JournalV72::Play(_))
+                        | (true, JournalV72::Land { .. })))
+                },
+            );
+            assert_eq!(fit.objects.get(card).zone, Zone::Battlefield);
+            assert_eq!(fit.objects.get(card).controller, P0);
+            assert_eq!(fit.objects.get(card).owner, P1);
+            assert_eq!(fit.players[P0.index()].lands_played_this_turn, 1);
+            assert_eq!(crossed.players[P0.index()].lands_played_this_turn, 0);
+            assert_eq!(
+                crossed.objects.get(card).zone,
+                if entered {
+                    Zone::Battlefield
+                } else {
+                    Zone::Exile
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn stashed_creature_stops_at_each_cast_receipt_including_harvester() {
+        let (state, card) = stashed_for_play("Llanowar Elves");
+        for stage in 0..4 {
+            let (fit, crossed) = at_bound(
+                &state,
+                card,
+                |state| answer_and_advance(state, Action::CastSpell(card)),
+                |event| match event {
+                    CommittedEvent::HarvesterCastAnnouncedV1 { cast } => {
+                        stage == 1 && cast.source == card
+                    }
+                    CommittedEvent::TinybonesV72 { journal } => matches!(
+                        (stage, journal.as_ref()),
+                        (0, JournalV72::Play(_))
+                            | (2, JournalV72::Announced { .. })
+                            | (3, JournalV72::Paid { .. })
+                    ),
+                    _ => false,
+                },
+            );
+            let published = |branch: &GameState| {
+                branch.engine.event_history.iter()
+                .any(|event| matches!(event, CommittedEvent::SpellCast { spell, .. } if *spell == card))
+            };
+            assert!(published(&fit));
+            assert_eq!(fit.objects.get(card).controller, P0);
+            assert_eq!(fit.objects.get(card).owner, P1);
+            assert_eq!(
+                fit.players[P0.index()].mana_pool[ManaColor::G.pool_index()],
+                0
+            );
+            assert!(!published(&crossed));
+            assert!(crossed.engine.pending_cast.is_none());
+            assert_eq!(
+                crossed.objects.get(card).zone,
+                if stage == 0 { Zone::Exile } else { Zone::Stack }
+            );
+            assert_eq!(
+                crossed.players[P0.index()].mana_pool[ManaColor::G.pool_index()],
+                u8::from(stage != 3)
+            );
+        }
+    }
+
     #[test]
     fn tinybones_discard_receipt_stops_before_waiting_triggers() {
-        let (state, tinybones, victim) = tinybones_discard();
+        let (state, tinybones, victim) = tinybones_discard("Forest");
         let (fit, crossed) = at_bound(
             &state,
             tinybones,
@@ -775,7 +861,7 @@ mod limited {
 
     #[test]
     fn tinybones_exile_and_stash_receipt_stop_the_resolution_tail() {
-        let (mut state, tinybones, victim) = tinybones_discard();
+        let (mut state, tinybones, victim) = tinybones_discard("Forest");
         step(&mut state, Action::Discard(vec![victim])).unwrap();
         at_stack(&mut state, tinybones, StackItemKind::TriggeredAbility);
         assert!(matches!(
