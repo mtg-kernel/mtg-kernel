@@ -1069,9 +1069,8 @@ fn any_object_named_on_battlefield_prior_to(state: &GameState, name: &str, at: u
     let Some(target_id) = card_id_by_name(name) else {
         return false;
     };
-    let matches_def = |id: ObjectId, live: &crate::state::GameObject, zcc: u32| -> bool {
-        live.card_def == target_id
-            || crate::standard_cards_v1::had_card_def(state, id, zcc, target_id)
+    let matches_def = |id: ObjectId, _live: &crate::state::GameObject, zcc: u32| -> bool {
+        incarnation_had_card_def_v1(state, id, zcc, target_id)
     };
     if state.objects.iter().any(|(id, live)| {
         matches!(
@@ -1128,13 +1127,12 @@ pub(crate) fn validate_ability_countered_receipt(
                 && state.objects.try_get(producer.source).is_some_and(|live| {
                     live.owner == producer.owner
                         && live.zone_change_count >= producer.zone_change_count
-                        && (live.card_def == producer.card_def
-                            || crate::standard_cards_v1::had_card_def(
-                                state,
-                                producer.source,
-                                producer.zone_change_count,
-                                producer.card_def,
-                            ))
+                        && incarnation_had_card_def_v1(
+                            state,
+                            producer.source,
+                            producer.zone_change_count,
+                            producer.card_def,
+                        )
                 })
                 && object_was_link_on_battlefield_prior_to(state, link, at)
         }
@@ -1222,19 +1220,10 @@ pub(crate) fn validate_ability_countered_receipt(
                 else {
                     return false;
                 };
-                let Some(live) = state.objects.try_get(*object) else {
-                    return false;
-                };
                 matches!(
                     zone_and_zcc_before(state, *object, i),
                     Some((crate::state::Zone::Battlefield, zcc))
-                        if live.card_def == vaultborn_id
-                            || crate::standard_cards_v1::had_card_def(
-                                state,
-                                *object,
-                                zcc,
-                                vaultborn_id,
-                            )
+                        if incarnation_had_card_def_v1(state, *object, zcc, vaultborn_id)
                 )
             })
         }
@@ -1783,11 +1772,18 @@ pub(crate) fn zone_and_zcc_from(
                     // (the prestate of a Madness cast requires a madness
                     // cost); any other pair contradicts the nearest
                     // evidence (rulings 1039-1048 on PR #1173).
+                    // The card in exile is its physical printing, whatever a
+                    // later incarnation's copy layer shows today (rulings
+                    // 1053-1062).
                     let madness = origin == Zone::Exile
                         && zone == Zone::Graveyard
-                        && crate::card_def::CARD_DEFS
-                            .get(usize::from(live.card_def))
-                            .is_some_and(|def| def.madness_cost.is_some());
+                        && (if live.v4.is_token {
+                            Some(live.card_def)
+                        } else {
+                            physical_printing_v1(state, object)
+                        })
+                        .and_then(|printing| crate::card_def::CARD_DEFS.get(usize::from(printing)))
+                        .is_some_and(|def| def.madness_cost.is_some());
                     if origin != zone && !madness {
                         return None;
                     }
@@ -1902,11 +1898,7 @@ fn object_was_named_on_battlefield_at(
     let Some((crate::state::Zone::Battlefield, zcc_at)) = zone_and_zcc_at(state, object, at) else {
         return false;
     };
-    let Some(live) = state.objects.try_get(object) else {
-        return false;
-    };
-    live.card_def == target_id
-        || crate::standard_cards_v1::had_card_def(state, object, zcc_at, target_id)
+    incarnation_had_card_def_v1(state, object, zcc_at, target_id)
 }
 
 fn any_permanent_named_on_battlefield_at(
@@ -1918,15 +1910,14 @@ fn any_permanent_named_on_battlefield_at(
     let Some(target_id) = card_id_by_name(name) else {
         return false;
     };
-    state.objects.iter().any(|(id, live)| {
+    state.objects.iter().any(|(id, _)| {
         if Some(id) == exclude {
             return false;
         }
         let Some((crate::state::Zone::Battlefield, zcc_at)) = zone_and_zcc_at(state, id, at) else {
             return false;
         };
-        live.card_def == target_id
-            || crate::standard_cards_v1::had_card_def(state, id, zcc_at, target_id)
+        incarnation_had_card_def_v1(state, id, zcc_at, target_id)
     })
 }
 
@@ -2222,16 +2213,33 @@ fn turn_window_containing(state: &GameState, at: usize) -> (usize, usize) {
     (start, end)
 }
 
-fn link_could_have_card_def(state: &GameState, link: ObjectLinkV4, card_def: u16) -> bool {
-    state.objects.try_get(link.object).is_some_and(|live| {
+/// Whether the incarnation `generation` of `object` possibly had
+/// `card_def` (rulings 1053-1062 on PR #1173): while that incarnation is the
+/// live one, its live definition; after a generation change, for a nontoken
+/// card, its physical printing (`physical_printing_v1`, which no copy layer
+/// of the later incarnation changes) and never today's definition, which a
+/// later incarnation's copy layer can borrow; and for any incarnation a
+/// definition a copy effect recorded for it
+/// (`standard_cards_v1::had_card_def`).
+pub(crate) fn incarnation_had_card_def_v1(
+    state: &GameState,
+    object: ObjectId,
+    generation: u32,
+    card_def: u16,
+) -> bool {
+    let Some(live) = state.objects.try_get(object) else {
+        return false;
+    };
+    let own = if live.zone_change_count == generation || live.v4.is_token {
         live.card_def == card_def
-            || crate::standard_cards_v1::had_card_def(
-                state,
-                link.object,
-                link.zone_change_count,
-                card_def,
-            )
-    })
+    } else {
+        physical_printing_v1(state, object) == Some(card_def)
+    };
+    own || crate::standard_cards_v1::had_card_def(state, object, generation, card_def)
+}
+
+fn link_could_have_card_def(state: &GameState, link: ObjectLinkV4, card_def: u16) -> bool {
+    incarnation_had_card_def_v1(state, link.object, link.zone_change_count, card_def)
 }
 
 /// The checks of an Absorbing Man copy record at `at` that read the record
@@ -6231,15 +6239,12 @@ fn donor_land_animated_at_entry(
             }
             zone_and_zcc_at(state, host.object, at)
                 == Some((crate::state::Zone::Battlefield, host.zone_change_count))
-                && state.objects.try_get(host.object).is_some_and(|live| {
-                    live.card_def == *card_def
-                        || crate::standard_cards_v1::had_card_def(
-                            state,
-                            host.object,
-                            host.zone_change_count,
-                            *card_def,
-                        )
-                })
+                && incarnation_had_card_def_v1(
+                    state,
+                    host.object,
+                    host.zone_change_count,
+                    *card_def,
+                )
         })
 }
 
@@ -6283,8 +6288,7 @@ fn donor_type_granted_at_entry(
                     else {
                         return false;
                     };
-                    let is_aura = live.card_def == aura_id
-                        || crate::standard_cards_v1::had_card_def(state, id, zcc_at, aura_id);
+                    let is_aura = incarnation_had_card_def_v1(state, id, zcc_at, aura_id);
                     is_aura
                         && (!donor_same_incarnation
                             || live.zone != crate::state::Zone::Battlefield
