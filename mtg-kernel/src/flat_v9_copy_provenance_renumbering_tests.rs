@@ -16902,6 +16902,7 @@ fn flat_v9_round10a_eternal_welded_direct_returning_opponents_image() {
 /// there is none, and the Arbor.
 fn r10a_reanimated_arbor_v1(
     actor: PlayerId,
+    origin: Zone,
     respond: bool,
 ) -> (Result<GameState, String>, ObjectId) {
     let opponent = actor.opponent();
@@ -16916,7 +16917,18 @@ fn r10a_reanimated_arbor_v1(
         assert!(matches!(next_v1(state), Decision::ChooseSpellMode { .. }));
         act_v1(state, Action::ChooseSpellMode(1));
         settle_choosing_v1(state, Some(elves));
-        let reanimate = put(state, actor, "Reanimate", Zone::Hand);
+        let reanimate = put(state, actor, "Reanimate", origin);
+        if origin == Zone::Graveyard {
+            let mage = put(state, actor, "Snapcaster Mage", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+            cast_v1(state, mage, &[]);
+            settle_choosing_v1(state, Some(reanimate));
+            assert!(crate::eternal_lurrus_v1::flashback_granted(
+                state,
+                reanimate,
+                state.objects.get(reanimate).zone_change_count
+            ));
+        }
         add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
         cast_v1(state, reanimate, &[Target::Object(arbor)]);
         if respond {
@@ -18157,7 +18169,7 @@ fn flat_v9_round11_eternal_guide_before_bound_necromancy() {
 #[test]
 fn flat_v9_round10_eternal_ritual_before_zero_value_return() {
     let actor = PlayerId::P0;
-    let (result, arbor) = r10a_reanimated_arbor_v1(actor, true);
+    let (result, arbor) = r10a_reanimated_arbor_v1(actor, Zone::Hand, true);
     let game = result.expect("Arbor returned and departed after the paid copy");
     let history = &game.engine.event_history;
     let cast = |name: &str| {
@@ -18244,7 +18256,7 @@ fn flat_v9_round10a_eternal_reanimate_zero_value_arbor() {
     let mut wrong = Vec::new();
     let insect_def =
         crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
-    let (departed, arbor) = r10a_reanimated_arbor_v1(actor, false);
+    let (departed, arbor) = r10a_reanimated_arbor_v1(actor, Zone::Hand, false);
     let (evidence, line) = match &departed {
         Ok(game) => match r10a_arbor_facts_v1(game, actor, arbor) {
             Ok((cast_at, resolved, summary)) => (
@@ -20933,10 +20945,9 @@ fn r12a_dack_took_v1(
 /// the Golem, and the reanimated Phyrexian Metamorph copies the first in
 /// that next turn. The writer records the prototype status it captures
 /// from each new token, which takes its donor's. A token or donor marked
-/// prototyped now, with nothing able to have rewritten it since the
-/// creation, was marked at the capture; one unmarked now was unmarked then
-/// unless a turn began since, whose start drops the mark of a permanent
-/// then phased out without a record. The owner of a token stays its
+/// prototyped at capture keeps that mark across phasing, including a turn
+/// start. With no intervening change to its installed values, an unmarked
+/// permanent was unmarked at capture too. A token's owner stays its
 /// creation's controller when another player takes control of it.
 ///
 /// - R12a facts 2: the second receipt names the Golem as its donor and
@@ -21349,5 +21360,80 @@ fn flat_v9_round12j_eternal_prototype_through_vision_charm() {
             }
         }
     }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Snapcaster grants Reanimate flashback. The Arbor is back in its owner's
+/// graveyard at restore, so only the spent spell explains the paid copy.
+#[test]
+fn flat_v9_round12k_eternal_reanimate_arbor_with_flashback() {
+    let actor = PlayerId::P0;
+    let (result, arbor) = r10a_reanimated_arbor_v1(actor, Zone::Graveyard, false);
+    let game = result.expect("the Arbor left after the paid landfall");
+    let history = &game.engine.event_history;
+    let (cast_at, spell) = history
+        .iter()
+        .enumerate()
+        .find_map(|(at, row)| match row {
+            CommittedEvent::PublishedCastIdentityV1 { receipt }
+                if game.objects.get(receipt.spell).name == "Reanimate"
+                    && receipt.origin_zone == Zone::Graveyard
+                    && receipt.controller == actor =>
+            {
+                Some((at, receipt.spell))
+            }
+            _ => None,
+        })
+        .expect("Reanimate cast from the graveyard");
+    let moves = r9e_moves_v1(&game, spell, cast_at..history.len());
+    let &[resolved] = moves.as_slice() else {
+        panic!("unexpected Reanimate moves {moves:?}");
+    };
+    assert!(matches!(
+        history.get(resolved),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Exile,
+            ..
+        })
+    ));
+    let arbor_moves = r9e_moves_v1(&game, arbor, cast_at..history.len());
+    let &[entered, left] = arbor_moves.as_slice() else {
+        panic!("unexpected Arbor moves {arbor_moves:?}");
+    };
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("expected one paid copy, got {receipts:?}");
+    };
+    assert!(cast_at < entered && entered < resolved && resolved < created && created < left);
+    assert!(!history[entered + 1..resolved]
+        .iter()
+        .any(|row| matches!(row, CommittedEvent::LifeLoss { .. })));
+    let mut wrong = Vec::new();
+    let label = "flashed-back Reanimate on the opponent's Arbor";
+    let finished = reanimated_v1(&game, actor, paid);
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            ("missing exile departure", &|state| {
+                r9_unrelated_row_v1(state, resolved)
+            }),
+            ("extra Insect", &|state| {
+                let mut altered = state.clone();
+                let insect = crate::card_def::card_id_by_name(
+                    crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN,
+                )
+                .unwrap();
+                crate::event::propose_and_commit(
+                    &mut altered,
+                    crate::event::ProposedEvent::create_token(insect, actor),
+                );
+                altered
+            }),
+        ],
+    );
+    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
