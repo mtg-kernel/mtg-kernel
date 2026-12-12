@@ -14682,6 +14682,11 @@ enum R9lRouteV1 {
     /// As `DirectLost`, and the owner's Stifle counters the Crypt's ability,
     /// so the Angler stays (rulings 1394-1405).
     CryptStifled,
+    /// As `Direct`, and with Necromancy's trigger aimed at the Image, at
+    /// `actor`'s priority, its Goblin Welder exchanges the owner's Mind Stone
+    /// for the Hollow One in the owner's graveyard (rulings 1426-1436, the
+    /// R9P action).
+    Welded,
 }
 
 /// Rulings 1369-1381: an R9L game played by actual actions in `actor`'s
@@ -14692,7 +14697,8 @@ enum R9lRouteV1 {
 /// its only landfall) and the opponent otherwise (after `actor`'s one
 /// Forest landfall paid copy). The Image lies in the other player's
 /// graveyard, its owner's, and in `route`'s Animate Dead games the owner
-/// casts Animate Dead on it; `DirectLost` and `CryptStifled` play as `Direct`.
+/// casts Animate Dead on it; `DirectLost`, `CryptStifled` and `Welded` play
+/// as `Direct`.
 /// - On the actor's turn: the opposing Animate Dead games (the actor
 ///   animates Tar Pit and casts Animate Dead, and the opponent casts
 ///   Necromancy with the trigger waiting) and the returning direct game
@@ -14714,7 +14720,7 @@ fn r9l_game_v1(
     let owner = caster.opponent();
     let direct = matches!(
         route,
-        R9lRouteV1::Direct | R9lRouteV1::DirectLost | R9lRouteV1::CryptStifled
+        R9lRouteV1::Direct | R9lRouteV1::DirectLost | R9lRouteV1::CryptStifled | R9lRouteV1::Welded
     );
     let actor_turn = returning == direct;
     let mut state = ready_v1(actor);
@@ -14727,6 +14733,12 @@ fn r9l_game_v1(
     let crypt = matches!(route, R9lRouteV1::DirectLost | R9lRouteV1::CryptStifled).then(|| {
         put(&mut state, caster, "Gurmag Angler", Zone::Graveyard);
         put(&mut state, caster, "Tormod's Crypt", Zone::Battlefield)
+    });
+    let welder = (route == R9lRouteV1::Welded).then(|| {
+        let welder = put(&mut state, actor, "Goblin Welder", Zone::Battlefield);
+        let stone = put(&mut state, owner, "Mind Stone", Zone::Battlefield);
+        let hollow = put(&mut state, owner, "Hollow One", Zone::Graveyard);
+        [welder, stone, hollow]
     });
     let settled = continued_v1(&state, |state| {
         let waiting = |state: &GameState, source: ObjectId| {
@@ -14885,6 +14897,22 @@ fn r9l_game_v1(
                 }
             }
         }
+        if let Some([welder, stone, hollow]) = welder {
+            run_until_v1(
+                state,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                        && waiting(state, necromancy)
+                },
+                |_, _| None,
+            );
+            activate_v1(
+                state,
+                welder,
+                0,
+                &[Target::Object(stone), Target::Object(hollow)],
+            );
+        }
         if route == R9lRouteV1::Countered {
             let Some(trigger) = state
                 .stack
@@ -14955,13 +14983,21 @@ fn r9l_game_v1(
 ///   under the caster (its cost), then Stifle's one cast by the owner and
 ///   its move from the stack to the graveyard, both before the Image's
 ///   entry; the caster's Angler never moved and still in its graveyard, and
-///   the Image unmoved over that time. No other cast and no copy-producer
-///   publication from the trigger's publication (in the direct games,
-///   Necromancy's entry) to the Image's entry.
+///   the Image unmoved over that time. `Welded`: after Necromancy's entry
+///   the Welder's one tap and then its one publication, by the actor,
+///   naming the owner's Mind Stone and Hollow One; the owner's one
+///   sacrifice of Mind Stone and its one move, to the graveyard, after that
+///   publication; and Hollow One's only move, its entry from the owner's
+///   graveyard, after it and before the Image's; the Image unmoved over that
+///   time. No other cast and no other copy-producer publication from the
+///   trigger's publication (in the direct games, Necromancy's entry) to the
+///   Image's entry.
 /// - The actual control, read apart from the owner: the Image's first move
 ///   after its entry, from the battlefield to the graveyard under the
 ///   caster, and Necromancy's first move after it, the same; the Image in a
-///   graveyard today.
+///   graveyard today. `Welded`: Necromancy's departure before the Image's,
+///   and no record of Necromancy's (`eternal_cube_c5c_v1`, `necromancies`)
+///   left today.
 /// - The payment: one paid copy of the Elves, the actor's, whose receipt
 ///   names an actor's Springheart Nantuko as its producer, created after
 ///   the Image's entry in the returning games and before Necromancy's cast
@@ -14978,7 +15014,7 @@ fn r9l_facts_v1(
     let owner = caster.opponent();
     let direct = matches!(
         route,
-        R9lRouteV1::Direct | R9lRouteV1::DirectLost | R9lRouteV1::CryptStifled
+        R9lRouteV1::Direct | R9lRouteV1::DirectLost | R9lRouteV1::CryptStifled | R9lRouteV1::Welded
     );
     let history = &game.engine.event_history;
     let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
@@ -15032,10 +15068,11 @@ fn r9l_facts_v1(
     if !direct {
         expected.push(("Animate Dead".to_string(), Zone::Stack, owner));
     }
-    expected.extend([
-        ("Necromancy".to_string(), Zone::Stack, caster),
-        ("the Image".to_string(), Zone::Graveyard, owner),
-    ]);
+    expected.push(("Necromancy".to_string(), Zone::Stack, caster));
+    if route == R9lRouteV1::Welded {
+        expected.push(("Hollow One".to_string(), Zone::Graveyard, owner));
+    }
+    expected.push(("the Image".to_string(), Zone::Graveyard, owner));
     let live = game.objects.get(image);
     if shape != expected || live.owner != owner {
         return Err(format!(
@@ -15044,7 +15081,8 @@ fn r9l_facts_v1(
         ));
     }
     let entry = entries[entries.len() - 1].0;
-    let necromancy_entry = entries[entries.len() - 2].0;
+    let welded_entry = (route == R9lRouteV1::Welded).then(|| entries[entries.len() - 2].0);
+    let necromancy_entry = entries[entries.len() - 2 - usize::from(welded_entry.is_some())].0;
     let necromancy_casts = casts_of(card("Necromancy"));
     let &[(necromancy_at, cast)] = necromancy_casts.as_slice() else {
         return Err(format!(
@@ -15108,6 +15146,7 @@ fn r9l_facts_v1(
     } else {
         vec![necromancy_at, necromancy_at + 1]
     };
+    let mut publications_expected = Vec::new();
     let answer = if route == R9lRouteV1::Countered {
         let stifle_casts = casts_of(card("Stifle"));
         let counter_casts = casts_of(card("Counterspell"));
@@ -15246,6 +15285,64 @@ fn r9l_facts_v1(
              {owner:?}, off the stack at {stifle_left}; the Angler never moved and the Image \
              unmoved from Necromancy's entry to its own"
         )
+    } else if let Some(hollow_entry) = welded_entry {
+        let (Some(welder), Some(stone), Some(hollow)) = (
+            r9g_named_v1(game, "Goblin Welder", actor),
+            r9g_named_v1(game, "Mind Stone", owner),
+            r9g_named_v1(game, "Hollow One", owner),
+        ) else {
+            return Err("the Welder, Mind Stone or Hollow One is missing".into());
+        };
+        let within = |test: &dyn Fn(&CommittedEvent) -> bool| -> Vec<usize> {
+            (necromancy_entry + 1..entry)
+                .filter(|&at| history.get(at).is_some_and(test))
+                .collect()
+        };
+        let welded_list = within(&|event| {
+            matches!(event, CommittedEvent::CopyProducerAbilityPublishedV1 { publication }
+                if publication.source.source == welder
+                    && publication.source.controller == actor
+                    && publication.targets == [Target::Object(stone), Target::Object(hollow)])
+        });
+        let &[welded] = welded_list.as_slice() else {
+            return Err(format!(
+                "the Welder's publications naming Mind Stone and Hollow One {welded_list:?}"
+            ));
+        };
+        let tapped =
+            within(&|event| matches!(event, CommittedEvent::Tap { object } if *object == welder));
+        let sacrificed = within(&|event| {
+            matches!(event, CommittedEvent::Sacrificed { object, controller_before, .. }
+                if *object == stone && *controller_before == owner)
+        });
+        let stone_moves = r9e_moves_v1(game, stone, necromancy_entry + 1..entry);
+        let hollow_moves = r9e_moves_v1(game, hollow, 0..history.len());
+        let image_between = r9e_moves_v1(game, image, necromancy_entry..entry);
+        if tapped.len() != 1
+            || tapped[0] > welded
+            || sacrificed.len() != 1
+            || sacrificed[0] < welded
+            || !matches!(stone_moves.as_slice(), &[at] if at > welded
+                && moved(stone, at, Zone::Battlefield, Zone::Graveyard))
+            || hollow_moves != [hollow_entry]
+            || hollow_entry <= welded
+            || !image_between.is_empty()
+        {
+            return Err(format!(
+                "the Welder's taps {tapped:?} and publication at {welded}; Mind Stone \
+                 sacrificed {sacrificed:?} and moved {stone_moves:?}; Hollow One's moves \
+                 {hollow_moves:?}; the Image's moves {image_between:?} between Necromancy's entry \
+                 at {necromancy_entry} and its own at {entry}"
+            ));
+        }
+        publications_expected.push(welded);
+        format!(
+            "the Welder of {actor:?} tapped at {} and published at {welded} naming Mind Stone \
+             and Hollow One; Mind Stone of {owner:?} sacrificed at {} and moved at {}, Hollow \
+             One returned at {hollow_entry}, its only move; the Image unmoved from \
+             Necromancy's entry to its own; no Necromancy record today",
+            tapped[0], sacrificed[0], stone_moves[0]
+        )
     } else {
         "no answer".to_string()
     };
@@ -15267,7 +15364,7 @@ fn r9l_facts_v1(
         necromancy_at..entry,
         &crate::copy_entry_v1::is_step_boundary,
     );
-    if casts != casts_expected || !publications.is_empty() || !boundaries.is_empty() {
+    if casts != casts_expected || publications != publications_expected || !boundaries.is_empty() {
         return Err(format!(
             "casts {casts:?} (expected {casts_expected:?}), publications {publications:?}, step \
              boundaries {boundaries:?} before the Image's entry at {entry}"
@@ -15298,6 +15395,22 @@ fn r9l_facts_v1(
              graveyard under {caster:?}; today the Image {:?}",
             live.zone
         ));
+    }
+    if route == R9lRouteV1::Welded {
+        let records: Vec<_> = game
+            .eternal_v1
+            .as_ref()
+            .map_or(Vec::new(), |eternal| eternal.c5c.necromancies.clone())
+            .into_iter()
+            .filter(|(aura, _)| aura.object == necromancy)
+            .collect();
+        if necromancy_moves[0] >= image_moves[0] || !records.is_empty() {
+            return Err(format!(
+                "Necromancy's first move after the Image's entry at {}, the Image's at {}; the \
+                 records of Necromancy's today {records:?}",
+                necromancy_moves[0], image_moves[0]
+            ));
+        }
     }
     let receipts = token_receipts_v1(game);
     let &[(receipt_at, paid, created)] = receipts.as_slice() else {
@@ -15348,6 +15461,9 @@ fn r9l_facts_v1(
 ///   replaced by an unrelated row: nothing then shows that Necromancy made
 ///   the return, and the owner's control of the graveyard stands.
 /// - 4 (held): Necromancy's published cast rewritten unchanged.
+/// - 5 (refused), in the `Welded` game only: the Welder's publication
+///   naming Mind Stone twice: no return slot then accounts for Hollow One's
+///   return, so it could be this trigger's (rulings 1426-1436).
 fn r9l_verdicts_v1(returning: bool, route: R9lRouteV1, name: &str, what: &str) {
     let actor = PlayerId::P0;
     let mut wrong = Vec::new();
@@ -15405,16 +15521,40 @@ fn r9l_verdicts_v1(returning: bool, route: R9lRouteV1, name: &str, what: &str) {
     let unrelated: &dyn Fn(&GameState, usize) -> GameState = &r9_unrelated_row_v1;
     let unchanged: &dyn Fn(&GameState, usize) -> GameState =
         &|game: &GameState, at: usize| with_history_row_v1(game, at, |_| {});
+    let stone_twice: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, _: usize| {
+        let history = &game.engine.event_history;
+        let welder = crate::card_def::card_id_by_name("Goblin Welder");
+        let welded = (0..history.len())
+            .find(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::CopyProducerAbilityPublishedV1 { publication })
+                        if Some(publication.source.card_def) == welder
+                )
+            })
+            .expect("the Welder's publication");
+        with_history_row_v1(game, welded, |row| {
+            let targets = &mut row["CopyProducerAbilityPublishedV1"]["publication"]["targets"];
+            targets[1] = targets[0].clone();
+        })
+    };
     let labels = [
         format!("{name} 2: an unexplained Green Insect token for the actor"),
         format!("{name} 3: Necromancy's published cast replaced by an unrelated row"),
         format!("{name} 4: Necromancy's published cast rewritten unchanged"),
+        format!(
+            "{name} 5: the Welder's publication naming Mind Stone twice, Hollow One's return \
+             in no return slot"
+        ),
     ];
     let mut edits: Vec<R9eEditV1<'_>> = vec![(labels[0].as_str(), unexplained, true)];
     if returning {
         edits.push((labels[1].as_str(), unrelated, true));
     }
     edits.push((labels[2].as_str(), unchanged, false));
+    if route == R9lRouteV1::Welded {
+        edits.push((labels[3].as_str(), stone_twice, true));
+    }
     r9e_edit_verdicts_v1(&mut wrong, &finished, position, &edits);
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
@@ -16158,4 +16298,402 @@ fn flat_v9_round9p_eternal_welded_return_opposing_actors_arbor() {
         "the actor's Goblin Welder returned the opponent's Hollow One and the opponent's \
          Necromancy returned the actor's Dryad Arbor, still attached to it, the actor's next turn",
     );
+}
+
+/// Rulings 1426-1436, finding 2: as
+/// `flat_v9_round9l_eternal_direct_returning_opponents_image`, and while
+/// the actor's Necromancy trigger waits, aimed at the opponent's Image, the
+/// actor's Goblin Welder exchanges the opponent's Mind Stone for the Hollow
+/// One in the opponent's graveyard (the R9P action). Necromancy then returns
+/// the Image as the actor's land, its only landfall, which pays for the copy
+/// of the Elves; Necromancy falls off that land and its leave trigger has
+/// the actor sacrifice the Image, so no Necromancy record remains
+/// (`r9l_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round10a_eternal_welded_direct_returning_opponents_image() {
+    r9l_verdicts_v1(
+        true,
+        R9lRouteV1::Welded,
+        "welded direct returning, the opponent's image",
+        "the actor's Goblin Welder returned the opponent's Hollow One and the actor's Necromancy \
+         returned the opponent's Image as the actor's land, the actor's next turn",
+    );
+}
+
+/// Rulings 1426-1436, finding 1: `actor` bestows Springheart Nantuko on its
+/// Llanowar Elves and reanimates the opponent's Dryad Arbor, a creature card
+/// of mana value zero, so Reanimate writes no life loss
+/// (`eternal_legacy_e7a_v1` `ReanimateV1` loses life only when it is
+/// positive). The Arbor enters under `actor`'s control, a land: `actor`'s
+/// landfall pays for the copy of the Elves. Lightning Bolt from `actor` then
+/// kills the Arbor, back to its owner's graveyard. Returns the game, or why
+/// there is none, and the Arbor.
+fn r10a_reanimated_arbor_v1(actor: PlayerId) -> (Result<GameState, String>, ObjectId) {
+    let opponent = actor.opponent();
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    let arbor = put(&mut state, opponent, "Dryad Arbor", Zone::Graveyard);
+    let departed = continued_v1(&state, |state| {
+        add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+        act_v1(state, Action::CastSpell(nantuko));
+        assert!(matches!(next_v1(state), Decision::ChooseSpellMode { .. }));
+        act_v1(state, Action::ChooseSpellMode(1));
+        settle_choosing_v1(state, Some(elves));
+        let reanimate = put(state, actor, "Reanimate", Zone::Hand);
+        add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
+        cast_v1(state, reanimate, &[Target::Object(arbor)]);
+        add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        settle_choosing_v1(state, None);
+        let live = state.objects.get(arbor);
+        if live.zone != Zone::Battlefield || live.controller != actor {
+            return Err(format!(
+                "setup: the Arbor {:?} under {:?} after Reanimate",
+                live.zone, live.controller
+            ));
+        }
+        let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
+        add_mana_v1(state, actor, &[(ManaColor::R, 1)]);
+        cast_v1(state, bolt, &[Target::Object(arbor)]);
+        settle_choosing_v1(state, None);
+        let live = state.objects.get(arbor);
+        if live.zone != Zone::Graveyard || live.controller != opponent {
+            return Err(format!(
+                "setup: the Arbor {:?} under {:?} after Lightning Bolt",
+                live.zone, live.controller
+            ));
+        }
+        Ok(())
+    });
+    (departed, arbor)
+}
+
+/// Rulings 1426-1436, finding 1: the facts of the reanimated Arbor game
+/// (`r10a_reanimated_arbor_v1`), read from the actual history: the positions
+/// of Reanimate's published cast and of its move off the stack (the rows the
+/// edits use) and a summary, or the first fact that differs.
+/// - The printing: the Arbor's is Dryad Arbor, a creature card of mana value
+///   zero.
+/// - The entry: every move onto the battlefield, in order: Nantuko from the
+///   stack (its bestow) and the Arbor from the opponent's graveyard, its
+///   controller before the move the opponent, who still owns it.
+/// - The return: Reanimate's one published cast, by the actor, before the
+///   entry, and no `Targeted` row before the entry naming the Arbor or of
+///   that cast's identity; no move of the spell from its cast to the entry,
+///   and its next move after the entry from the stack to the graveyard; from
+///   the cast to that move no other cast, publication, entry or move off the
+///   stack (`r9e_interferes_v1`; the spell's own `SpellCast` aside), and no
+///   life loss at all.
+/// - The departure: one paid copy of the Elves, the actor's, whose receipt
+///   names an actor's Springheart Nantuko as its producer, created after
+///   that move; Lightning Bolt's one published cast, by the actor, after
+///   that creation; the Arbor's one move after its entry, after that cast,
+///   from the battlefield to the graveyard under the actor; today in its
+///   owner's graveyard under its owner.
+fn r10a_arbor_facts_v1(
+    game: &GameState,
+    actor: PlayerId,
+    arbor: ObjectId,
+) -> Result<(usize, usize, String), String> {
+    let opponent = actor.opponent();
+    let history = &game.engine.event_history;
+    let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
+    let live = game.objects.get(arbor);
+    let printing = &crate::card_def::CARD_DEFS[usize::from(live.card_def)];
+    if live.card_def != card("Dryad Arbor")
+        || printing.mana_value != 0
+        || !printing.has_type(crate::card_def::CardType::Creature)
+    {
+        return Err(format!(
+            "the Arbor's printing {}, mana value {}",
+            printing.name, printing.mana_value
+        ));
+    }
+    let entries: Vec<(usize, String, Zone, PlayerId)> = (0..history.len())
+        .filter_map(|at| match history.get(at) {
+            Some(CommittedEvent::ZoneChange {
+                object,
+                from,
+                to: Zone::Battlefield,
+                controller_before,
+            }) => {
+                let named = if *object == arbor {
+                    "the Arbor".to_string()
+                } else {
+                    game.objects.get(*object).name.clone()
+                };
+                Some((at, named, *from, *controller_before))
+            }
+            _ => None,
+        })
+        .collect();
+    let shape: Vec<(String, Zone, PlayerId)> = entries
+        .iter()
+        .map(|(_, named, from, before)| (named.clone(), *from, *before))
+        .collect();
+    let expected = vec![
+        ("Springheart Nantuko".to_string(), Zone::Stack, actor),
+        ("the Arbor".to_string(), Zone::Graveyard, opponent),
+    ];
+    if shape != expected || live.owner != opponent {
+        return Err(format!(
+            "the battlefield entries {entries:?}, the Arbor's owner {:?}",
+            live.owner
+        ));
+    }
+    let entry = entries[1].0;
+    let casts_of = |name: &str| -> Vec<(usize, crate::cast_identity_v1::ReceiptV1)> {
+        (0..history.len())
+            .filter_map(|at| match history.get(at) {
+                Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                    if game.objects.get(receipt.spell).card_def == card(name) =>
+                {
+                    Some((at, *receipt))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let reanimates = casts_of("Reanimate");
+    let &[(cast_at, cast)] = reanimates.as_slice() else {
+        return Err(format!("the published casts of Reanimate {reanimates:?}"));
+    };
+    let marks: Vec<usize> = (0..entry)
+        .filter(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::Targeted { target, targeting_stack_item, .. })
+                    if *target == arbor || *targeting_stack_item == cast.stack_item_id
+            )
+        })
+        .collect();
+    let before = r9e_moves_v1(game, cast.spell, cast_at..entry);
+    let after = r9e_moves_v1(game, cast.spell, entry + 1..history.len());
+    let Some(&resolved) = after.first() else {
+        return Err("Reanimate never left the stack".into());
+    };
+    let others: Vec<usize> = (cast_at + 1..resolved)
+        .filter(|&at| {
+            at != entry
+                && r9e_interferes_v1(history.get(at))
+                && !matches!(history.get(at), Some(CommittedEvent::SpellCast { spell, .. })
+                    if *spell == cast.spell)
+        })
+        .collect();
+    let losses: Vec<usize> = (cast_at + 1..resolved)
+        .filter(|&at| matches!(history.get(at), Some(CommittedEvent::LifeLoss { .. })))
+        .collect();
+    if cast.controller != actor
+        || cast_at >= entry
+        || !marks.is_empty()
+        || !before.is_empty()
+        || !matches!(
+            history.get(resolved),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                to: Zone::Graveyard,
+                ..
+            })
+        )
+        || !others.is_empty()
+        || !losses.is_empty()
+    {
+        return Err(format!(
+            "Reanimate cast at {cast_at} by {:?}, Targeted rows {marks:?}, its moves {before:?} \
+             before the Arbor's entry at {entry} and {after:?} after it; other rows {others:?} \
+             and life losses {losses:?} before it left the stack",
+            cast.controller
+        ));
+    }
+    let receipts = token_receipts_v1(game);
+    let &[(receipt_at, paid, created)] = receipts.as_slice() else {
+        return Err(format!("the paid copies {receipts:?}"));
+    };
+    let producer = &token_receipt_json_v1(game, paid)["producer"];
+    let bolts = casts_of("Lightning Bolt");
+    let &[(bolt_at, bolt)] = bolts.as_slice() else {
+        return Err(format!("the published casts of Lightning Bolt {bolts:?}"));
+    };
+    let arbor_after = r9e_moves_v1(game, arbor, entry + 1..history.len());
+    let &[left] = arbor_after.as_slice() else {
+        return Err(format!("the Arbor's moves after its entry {arbor_after:?}"));
+    };
+    if created <= resolved
+        || game.objects.get(paid).card_def != card("Llanowar Elves")
+        || game.objects.get(paid).owner != actor
+        || producer["controller"] != serde_json::to_value(actor).unwrap()
+        || producer["card_def"].as_u64() != Some(u64::from(card("Springheart Nantuko")))
+        || bolt.controller != actor
+        || bolt_at <= created
+        || left <= bolt_at
+        || !matches!(
+            history.get(left),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Battlefield,
+                to: Zone::Graveyard,
+                controller_before,
+                ..
+            }) if *controller_before == actor
+        )
+        || live.zone != Zone::Graveyard
+        || live.controller != opponent
+    {
+        return Err(format!(
+            "the paid copy {paid:?} created at {created}, its receipt at {receipt_at} with the \
+             producer {producer}; Lightning Bolt cast at {bolt_at} by {:?}; the Arbor's \
+             departure at {left}: {:?}; today {:?} under {:?}",
+            bolt.controller,
+            history.get(left),
+            live.zone,
+            live.controller
+        ));
+    }
+    let names: Vec<String> = (cast_at + 1..resolved)
+        .map(|at| r9e_row_name_v1(game, at))
+        .collect();
+    Ok((
+        cast_at,
+        resolved,
+        format!(
+            "Dryad Arbor of mana value 0, a creature card; Reanimate cast at {cast_at} by \
+             {actor:?}, the Arbor from the graveyard of {opponent:?} at {entry}, Reanimate from \
+             the stack to the graveyard at {resolved}, rows between {names:?}, no life loss; the \
+             paid Elves copy {paid:?} created at {created}, receipt at {receipt_at}; Lightning \
+             Bolt cast at {bolt_at}, the Arbor to the graveyard at {left} under {actor:?}; today \
+             under {:?}, owner {:?}",
+            live.controller, live.owner
+        ),
+    ))
+}
+
+/// Rulings 1426-1436, finding 1: the reanimated Arbor game
+/// (`r10a_reanimated_arbor_v1`).
+/// - Zero value arbor facts: `r10a_arbor_facts_v1`, one diagnostic verdict
+///   that never stops the test.
+/// - Zero value arbor 1: the Metamorph copying the paid copy holds:
+///   Reanimate's published cast, the Arbor's graveyard incarnation from that
+///   cast to the entry, the spell's whole stay on the stack showing that
+///   return alone and its move off the stack, with no life loss for a
+///   creature card of mana value zero, put the Arbor onto the battlefield
+///   under the actor's control, whatever the entry's `controller_before` and
+///   the departed card's controller now.
+/// - Zero value arbor 2 (refused): a life loss of 1 for the actor inserted
+///   just before Reanimate leaves the stack, which no return of a card of
+///   mana value zero writes.
+/// - Zero value arbor 3 (refused): Reanimate's published cast under the
+///   opponent's control.
+/// - Zero value arbor 4 (refused): an unexplained Green Insect token for the
+///   actor.
+/// - Zero value arbor 5 (held): Reanimate's published cast rewritten
+///   unchanged.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round10a_eternal_reanimate_zero_value_arbor() {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut wrong = Vec::new();
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let (departed, arbor) = r10a_reanimated_arbor_v1(actor);
+    let (evidence, line) = match &departed {
+        Ok(game) => match r10a_arbor_facts_v1(game, actor, arbor) {
+            Ok((cast_at, resolved, summary)) => (
+                Some((cast_at, resolved)),
+                format!("ok zero value arbor facts: {summary}"),
+            ),
+            Err(differs) => (
+                None,
+                format!("WRONG zero value arbor facts: facts differ: {differs}"),
+            ),
+        },
+        Err(reason) => (
+            None,
+            format!("WRONG zero value arbor facts: not reached: {reason}"),
+        ),
+    };
+    println!("{line}");
+    if line.starts_with("WRONG") {
+        wrong.push(line);
+    }
+    let finished = departed.and_then(|game| {
+        let receipts = token_receipts_v1(&game);
+        let &[(_, paid, _)] = receipts.as_slice() else {
+            return Err(format!("setup: one paid copy: {receipts:?}"));
+        };
+        reanimated_v1(&game, actor, paid)
+    });
+    finished_verdicts_v1(
+        &mut wrong,
+        "zero value arbor 1: Reanimate returned the opponent's Dryad Arbor with no life loss and \
+         Lightning Bolt killed it, the Metamorph copying the paid copy",
+        &finished,
+        &[],
+    );
+    let loss: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, at: usize| {
+        with_history_row_inserted_v1(
+            game,
+            at,
+            serde_json::to_value(CommittedEvent::LifeLoss {
+                player: actor,
+                amount: 1,
+            })
+            .unwrap(),
+        )
+    };
+    let opposing: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, at: usize| {
+        with_history_row_v1(game, at, |row| {
+            row["PublishedCastIdentityV1"]["receipt"]["controller"] =
+                serde_json::to_value(opponent).unwrap();
+        })
+    };
+    let unexplained: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, _: usize| {
+        let mut altered = game.clone();
+        crate::event::propose_and_commit(
+            &mut altered,
+            crate::event::ProposedEvent::create_token(insect_def, actor),
+        );
+        altered
+    };
+    let unchanged: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| with_history_row_v1(game, at, |_| {});
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        evidence.map(|(_, resolved)| resolved),
+        &[(
+            "zero value arbor 2: a life loss of 1 for the actor inserted just before Reanimate \
+             leaves the stack",
+            loss,
+            true,
+        )],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        evidence.map(|(cast_at, _)| cast_at),
+        &[
+            (
+                "zero value arbor 3: Reanimate's published cast under the opponent's control",
+                opposing,
+                true,
+            ),
+            (
+                "zero value arbor 4: an unexplained Green Insect token for the actor",
+                unexplained,
+                true,
+            ),
+            (
+                "zero value arbor 5: Reanimate's published cast rewritten unchanged",
+                unchanged,
+                false,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
