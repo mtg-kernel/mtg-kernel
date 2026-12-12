@@ -8404,10 +8404,12 @@ fn flat_v9_round9b_popular_reflection_departed_model() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
-/// `actor` casts Blue Sun's Twilight with exactly {R}{R} and five more mana
-/// at `target`, choosing the largest X offered (five), and it resolves: at
-/// X five or more it makes a receipt-free token copy. Returns the spell,
-/// the copy and the target row's position.
+/// `actor` casts Blue Sun's Twilight ({X}{U}{U}) with {U}{U} and five more
+/// mana at `target`, announcing X exactly five against the issued options
+/// (which start at the target's mana value, as `cast_twilight` in
+/// `tests/standard/standard_magezero_family_ef_v1.rs` reads them), and it
+/// resolves: at X five or more it makes a receipt-free token copy. Returns
+/// the spell, the copy and the target row's position.
 fn r9b_blue_sun_copying_v1(
     state: &mut GameState,
     actor: PlayerId,
@@ -8416,7 +8418,7 @@ fn r9b_blue_sun_copying_v1(
     let definition = state.objects.get(target).card_def;
     let before = token_copies_v1(state, actor, definition);
     let spell = put(state, actor, "Blue Sun's Twilight", Zone::Hand);
-    add_mana_v1(state, actor, &[(ManaColor::R, 2), (ManaColor::C, 5)]);
+    add_mana_v1(state, actor, &[(ManaColor::U, 2), (ManaColor::C, 5)]);
     let from = state.engine.event_history.len();
     assert!(
         matches!(next_v1(state), Decision::CastSpellOrPass { castable_spells, .. }
@@ -8425,6 +8427,7 @@ fn r9b_blue_sun_copying_v1(
     );
     act_v1(state, Action::CastSpell(spell));
     let targeted = std::cell::Cell::new(false);
+    let announced_five = std::cell::Cell::new(false);
     run_until_v1(state, idle_v1, |state, decision| match decision {
         Decision::ChooseTargets { legal_targets, .. }
             if legal_targets.contains(&Target::Object(target)) =>
@@ -8439,11 +8442,25 @@ fn r9b_blue_sun_copying_v1(
                 .as_ref()
                 .is_some_and(|pending| pending.spell == spell) =>
         {
-            Some(Action::ChooseEffectOption(*option_count - 1))
+            let minimum = crate::card_def::CARD_DEFS
+                [usize::from(state.objects.get(target).card_def)]
+            .mana_value;
+            let option = 5u16
+                .checked_sub(minimum)
+                .expect("the target's mana value is at most five");
+            assert!(
+                option < *option_count,
+                "X five is offered: options from {minimum}, {option_count} of them"
+            );
+            announced_five.set(true);
+            Some(Action::ChooseEffectOption(option))
         }
         _ => None,
     });
-    assert!(targeted.get(), "Blue Sun's Twilight targeted {target:?}");
+    assert!(
+        targeted.get() && announced_five.get(),
+        "Blue Sun's Twilight targeted {target:?} and announced X five"
+    );
     let token = r9_new_copy_v1(&before, state, actor, definition);
     let marker = r9_row_v1(state, from, |row| {
         row["Targeted"]["target"].as_u64() == Some(u64::from(target.0))
