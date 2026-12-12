@@ -16331,7 +16331,10 @@ fn flat_v9_round10a_eternal_welded_direct_returning_opponents_image() {
 /// landfall pays for the copy of the Elves. Lightning Bolt from `actor` then
 /// kills the Arbor, back to its owner's graveyard. Returns the game, or why
 /// there is none, and the Arbor.
-fn r10a_reanimated_arbor_v1(actor: PlayerId) -> (Result<GameState, String>, ObjectId) {
+fn r10a_reanimated_arbor_v1(
+    actor: PlayerId,
+    respond: bool,
+) -> (Result<GameState, String>, ObjectId) {
     let opponent = actor.opponent();
     let mut state = ready_v1(actor);
     let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
@@ -16347,6 +16350,22 @@ fn r10a_reanimated_arbor_v1(actor: PlayerId) -> (Result<GameState, String>, Obje
         let reanimate = put(state, actor, "Reanimate", Zone::Hand);
         add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
         cast_v1(state, reanimate, &[Target::Object(arbor)]);
+        if respond {
+            let ritual = put(state, actor, "Dark Ritual", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
+            run_until_v1(
+                state,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                        && state
+                            .stack
+                            .last()
+                            .is_some_and(|item| item.source == reanimate)
+                },
+                |_, _| None,
+            );
+            cast_v1(state, ritual, &[]);
+        }
         add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
         settle_choosing_v1(state, None);
         let live = state.objects.get(arbor);
@@ -16570,6 +16589,68 @@ fn r10a_arbor_facts_v1(
     ))
 }
 
+/// A response that leaves the stack before the zero-value return does
+/// not supply the landfall. Losing its departure leaves it above Reanimate.
+#[test]
+fn flat_v9_round10_eternal_ritual_before_zero_value_return() {
+    let actor = PlayerId::P0;
+    let (result, arbor) = r10a_reanimated_arbor_v1(actor, true);
+    let game = result.expect("Arbor returned and departed after the paid copy");
+    let history = &game.engine.event_history;
+    let cast = |name: &str| {
+        let definition = crate::card_def::card_id_by_name(name).unwrap();
+        history
+            .iter()
+            .enumerate()
+            .find_map(|(at, event)| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.controller == actor
+                        && game.objects.get(receipt.spell).card_def == definition =>
+                {
+                    Some((at, receipt.spell))
+                }
+                _ => None,
+            })
+            .expect("the published cast")
+    };
+    let (start, reanimate) = cast("Reanimate");
+    let (response, ritual) = cast("Dark Ritual");
+    let moved = |card, origin, destination| {
+        history
+            .iter()
+            .position(|event| {
+                matches!(event, CommittedEvent::ZoneChange { object, from, to, .. }
+                if *object == card && *from == origin && *to == destination)
+            })
+            .expect("the expected zone change")
+    };
+    let left = moved(ritual, Zone::Stack, Zone::Graveyard);
+    let end = moved(reanimate, Zone::Stack, Zone::Graveyard);
+    let entry = moved(arbor, Zone::Graveyard, Zone::Battlefield);
+    assert!(start < response && response < left && left < entry && entry < end);
+    assert!(!history[entry + 1..end]
+        .iter()
+        .any(|event| matches!(event, CommittedEvent::LifeLoss { .. })));
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}");
+    };
+    assert!(end < created);
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(
+        &mut wrong,
+        "Ritual finished while Reanimate waited for the Arbor",
+        &reanimated_v1(&game, actor, paid),
+        &[
+            ("unfinished response", &|game| {
+                r9_unrelated_row_v1(game, left)
+            }),
+            ("unfinished return", &|game| r9_unrelated_row_v1(game, end)),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Rulings 1426-1436, finding 1: the reanimated Arbor game
 /// (`r10a_reanimated_arbor_v1`).
 /// - Zero value arbor facts: `r10a_arbor_facts_v1`, one diagnostic verdict
@@ -16600,7 +16681,7 @@ fn flat_v9_round10a_eternal_reanimate_zero_value_arbor() {
     let mut wrong = Vec::new();
     let insect_def =
         crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
-    let (departed, arbor) = r10a_reanimated_arbor_v1(actor);
+    let (departed, arbor) = r10a_reanimated_arbor_v1(actor, false);
     let (evidence, line) = match &departed {
         Ok(game) => match r10a_arbor_facts_v1(game, actor, arbor) {
             Ok((cast_at, resolved, summary)) => (
