@@ -15400,6 +15400,10 @@ enum R9lRouteV1 {
     /// 13g (rulings 1620-1629): the answer may kill a permanent, the Sprite
     /// included (`R13eAnswerV1::BoltKills`).
     SpriteAnswered(R13eAnswerV1),
+    /// Round 14a of PR #1173 (rulings 1630-1639): as `SpriteBelow(false)`,
+    /// with the earlier spell named by `r14a_below_name_v1` and the owner's
+    /// Sprite delivered by `R14aSpriteV1` (`sprite_delivered_v1`).
+    SpriteDelivered(R14aSpriteV1),
 }
 
 /// Round 13e of PR #1173 (rulings 1610-1619): a spell answering
@@ -15453,6 +15457,76 @@ fn r13g_setup_v1(
     }
 }
 
+/// Round 14a of PR #1173 (rulings 1630-1639): how Spellstutter Sprite comes
+/// onto the battlefield above the waiting return and counters the earlier
+/// spell (`sprite_delivered_v1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R14aSpriteV1 {
+    /// Cast from the hand, as in round 13d with Dark Ritual below the
+    /// return.
+    Cast,
+    /// Put from the hand, uncast, by its controller's Aether Vial at two
+    /// charge counters (the Sprite's mana value), there from setup.
+    Vial,
+    /// Put from the hand, uncast, by its controller's Flash, which then
+    /// sacrifices it (its second option) and leaves the stack, all before
+    /// the trigger targets. A second Spellstutter Sprite of that player's,
+    /// there from setup, keeps one Faerie, so Dark Ritual stays a legal
+    /// target.
+    Flash,
+    /// Cast from the hand and killed by the state-based check, with an
+    /// Engineered Plague naming Faerie there from setup, before the trigger
+    /// targets. No Faerie remains, so the earlier spell is Mox Diamond, of
+    /// mana value zero.
+    Plague,
+}
+
+/// Round 14a: the setup for `delivery`: `sprite_controller`'s Aether Vial
+/// with two charge counters, its second Sprite, or `opponent`'s Engineered
+/// Plague with Faerie chosen (`statics::answer_entry_choice`).
+fn r14a_setup_v1(
+    state: &mut GameState,
+    (sprite_controller, opponent): (PlayerId, PlayerId),
+    delivery: R14aSpriteV1,
+) {
+    match delivery {
+        R14aSpriteV1::Cast => {}
+        R14aSpriteV1::Vial => {
+            let vial = put(state, sprite_controller, "Aether Vial", Zone::Battlefield);
+            state.objects.get_mut(vial).counters.charge = 2;
+        }
+        R14aSpriteV1::Flash => {
+            put(
+                state,
+                sprite_controller,
+                "Spellstutter Sprite",
+                Zone::Battlefield,
+            );
+        }
+        R14aSpriteV1::Plague => {
+            use crate::eternal_premodern_p3b_v1::statics;
+            put(state, opponent, "Engineered Plague", Zone::Battlefield);
+            let faerie = statics::plague_type_options()
+                .iter()
+                .position(|subtype| subtype.same_subtype_as(crate::card_def::Subtype::Faerie))
+                .expect("Faerie among the Plague's options");
+            assert_eq!(
+                statics::answer_entry_choice(state, u16::try_from(faerie).unwrap()),
+                Ok(true),
+                "the Plague chose Faerie"
+            );
+        }
+    }
+}
+
+/// Round 14a: the earlier spell below the return for `delivery`.
+fn r14a_below_name_v1(delivery: R14aSpriteV1) -> &'static str {
+    match delivery {
+        R14aSpriteV1::Plague => "Mox Diamond",
+        _ => "Dark Ritual",
+    }
+}
+
 /// Rulings 1369-1381: an R9L game played by actual actions in `actor`'s
 /// game with Springheart Nantuko bestowed on its Llanowar Elves and its
 /// Creeping Tar Pit, to idle after Necromancy's return of the Image as a
@@ -15462,7 +15536,8 @@ fn r13g_setup_v1(
 /// Forest landfall paid copy). The Image lies in the other player's
 /// graveyard, its owner's, and in `route`'s Animate Dead games the owner
 /// casts Animate Dead on it; `DirectLost`, `CryptStifled`, `Welded`,
-/// `Prepared`, `SpriteBelow` and `SpriteAnswered` play as `Direct`.
+/// `Prepared`, `SpriteBelow`, `SpriteAnswered` and `SpriteDelivered` play
+/// as `Direct`.
 /// - On the actor's turn: the opposing Animate Dead games (the actor
 ///   animates Tar Pit and casts Animate Dead, and the opponent casts
 ///   Necromancy with the trigger waiting) and the returning direct game
@@ -15493,6 +15568,7 @@ fn r9l_game_v1(
             | R9lRouteV1::Prepared
             | R9lRouteV1::SpriteBelow(..)
             | R9lRouteV1::SpriteAnswered(..)
+            | R9lRouteV1::SpriteDelivered(..)
     );
     let actor_turn = returning == direct;
     let mut state = ready_v1(actor);
@@ -15530,6 +15606,14 @@ fn r9l_game_v1(
             r13g_setup_v1(&mut state, (owner, owner), kill)
         }
         _ => None,
+    };
+    // Round 14a: what delivers the owner's Sprite, and the earlier spell.
+    let below_name = match route {
+        R9lRouteV1::SpriteDelivered(delivery) => {
+            r14a_setup_v1(&mut state, (owner, caster), delivery);
+            r14a_below_name_v1(delivery)
+        }
+        _ => "Dark Ritual",
     };
     let settled = continued_v1(&state, |state| {
         let waiting = |state: &GameState, source: ObjectId| {
@@ -15630,18 +15714,22 @@ fn r9l_game_v1(
         let below_prepared = match route {
             R9lRouteV1::SpriteBelow(prepared_below) => Some(prepared_below),
             R9lRouteV1::SpriteAnswered(_) => Some(true),
+            R9lRouteV1::SpriteDelivered(_) => Some(false),
             _ => None,
         };
         let below = if let Some(prepared_below) = below_prepared {
             let spell = match prepared {
                 Some(copy) if prepared_below => copy,
-                _ => put(state, caster, "Dark Ritual", Zone::Hand),
+                _ => put(state, caster, below_name, Zone::Hand),
             };
             if prepared_below {
                 add_mana_v1(state, caster, &[(ManaColor::U, 1)]);
                 cast_v1(state, spell, &[Target::Player(caster)]);
             } else {
-                add_mana_v1(state, caster, &[(ManaColor::B, 1)]);
+                // Mox Diamond costs nothing.
+                if below_name == "Dark Ritual" {
+                    add_mana_v1(state, caster, &[(ManaColor::B, 1)]);
+                }
                 cast_v1(state, spell, &[]);
             }
             run_until_v1(
@@ -15781,6 +15869,9 @@ fn r9l_game_v1(
                     sprite_answered_v1(state, (owner, caster), trigger_on_top, spell, |state| {
                         r13e_answer_v1(state, caster, answer, bolt_target)
                     })
+                }
+                R9lRouteV1::SpriteDelivered(delivery) => {
+                    sprite_delivered_v1(state, owner, trigger_on_top, spell, delivery)
                 }
                 _ => sprite_counters_spell_v1(state, owner, trigger_on_top, spell),
             };
@@ -18903,6 +18994,92 @@ fn sprite_answered_v1(
     (sprite, offered.into_inner())
 }
 
+/// Round 14a of PR #1173 (rulings 1630-1639): as
+/// `sprite_counters_spell_v1`, with `player`'s Sprite delivered by
+/// `delivery` (`R14aSpriteV1`): cast, put from its hand by its Aether Vial
+/// or by Flash (which sacrifices it), or cast and killed by Engineered
+/// Plague. Plays on to a priority with `waiting` holding again and neither
+/// `spell`, the Sprite, nor what delivered it on the stack, wherever the
+/// Sprite then is. Returns the Sprite and the legal targets its trigger
+/// offered (none if no choice was asked).
+fn sprite_delivered_v1(
+    game: &mut GameState,
+    player: PlayerId,
+    waiting: impl Fn(&GameState) -> bool,
+    spell: ObjectId,
+    delivery: R14aSpriteV1,
+) -> (ObjectId, Vec<Target>) {
+    let on_stack =
+        |state: &GameState, source: ObjectId| state.stack.iter().any(|item| item.source == source);
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == player)
+                && waiting(state)
+                && on_stack(state, spell)
+        },
+        |_, _| None,
+    );
+    let sprite = put(game, player, "Spellstutter Sprite", Zone::Hand);
+    let deliverer = match delivery {
+        R14aSpriteV1::Cast | R14aSpriteV1::Plague => {
+            add_mana_v1(game, player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+            cast_v1(game, sprite, &[]);
+            None
+        }
+        R14aSpriteV1::Vial => {
+            let vial = game.players[player.index()]
+                .battlefield
+                .iter()
+                .copied()
+                .find(|&object| game.objects.get(object).name == "Aether Vial")
+                .expect("the Aether Vial");
+            activate_v1(game, vial, 0, &[]);
+            Some(vial)
+        }
+        R14aSpriteV1::Flash => {
+            let flash = put(game, player, "Flash", Zone::Hand);
+            add_mana_v1(game, player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+            cast_v1(game, flash, &[]);
+            Some(flash)
+        }
+    };
+    let offered = std::cell::RefCell::new(Vec::new());
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && waiting(state)
+                && !on_stack(state, sprite)
+                && !on_stack(state, spell)
+                && deliverer.is_none_or(|deliverer| !on_stack(state, deliverer))
+        },
+        |_, decision| match decision {
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if deliverer.is_some() && legal_targets.contains(&Target::Object(sprite)) =>
+            {
+                Some(Action::ChooseEffectTarget(Target::Object(sprite)))
+            }
+            // Flash: sacrifice it rather than pay.
+            Decision::ChooseEffectOption { source, .. }
+                if delivery == R14aSpriteV1::Flash && deliverer == Some(*source) =>
+            {
+                Some(Action::ChooseEffectOption(1))
+            }
+            Decision::ChooseTargets {
+                spell: source,
+                legal_targets,
+                ..
+            } if *source == sprite => {
+                *offered.borrow_mut() = legal_targets.clone();
+                Some(Action::ChooseTarget(Target::Object(spell)))
+            }
+            _ => None,
+        },
+    );
+    (sprite, offered.into_inner())
+}
+
 /// Round 13e: `responder` casts `answer` at its priority: Dark Ritual, or
 /// Lightning Bolt at `bolt_target`. Round 13g: Lightning Bolt at
 /// `bolt_target` (the Kitchen Imp) or at the Sprite whose trigger waits on
@@ -19151,18 +19328,25 @@ fn sprite_counter_rows_v1(
     let [sprite_entry] = r9e_moves_v1(game, sprite, 0..history.len())[..] else {
         panic!("the Sprite entered once")
     };
-    let (targeted, countered) =
-        sprite_entry_counter_rows_v1(game, controller, sprite_entry, spell, prepared);
+    let (targeted, countered) = sprite_entry_counter_rows_v1(
+        game,
+        controller,
+        (sprite_entry, Zone::Stack),
+        spell,
+        prepared,
+    );
     (sprite_entry, targeted, countered)
 }
 
 /// Rounds 13d to 13g: as `sprite_counter_rows_v1` from the Sprite's entry
 /// at `sprite_entry`, whatever its later moves (round 13g: the answer may
-/// kill it). Returns the trigger's target row and the counter.
+/// kill it). Round 14a (rulings 1630-1639): that entry is from `from`, the
+/// hand for a Sprite no cast put there. Returns the trigger's target row
+/// and the counter.
 fn sprite_entry_counter_rows_v1(
     game: &GameState,
     controller: PlayerId,
-    sprite_entry: usize,
+    (sprite_entry, from): (usize, Zone),
     (spell, identity, generation): (ObjectId, crate::ids::StackItemId, u32),
     prepared: bool,
 ) -> (usize, usize) {
@@ -19170,11 +19354,11 @@ fn sprite_entry_counter_rows_v1(
     assert!(matches!(
         history.get(sprite_entry),
         Some(CommittedEvent::ZoneChange {
-            from: Zone::Stack,
+            from: entered_from,
             to: Zone::Battlefield,
             controller_before,
             ..
-        }) if *controller_before == controller
+        }) if *entered_from == from && *controller_before == controller
     ));
     let targeted = (sprite_entry + 1..history.len())
         .find(|&at| matches!(history.get(at), Some(CommittedEvent::Targeted { .. })))
@@ -19425,7 +19609,7 @@ fn r13d_reanimate_above_v1(
     actor: PlayerId,
     prepared: bool,
 ) -> (Result<GameState, String>, [ObjectId; 2]) {
-    let (game, [arbor, reanimate, _]) = reanimate_above_sprite_v1(actor, prepared, None);
+    let (game, [arbor, reanimate, _]) = reanimate_above_sprite_v1(actor, prepared, None, None);
     (game, [arbor, reanimate])
 }
 
@@ -19435,13 +19619,17 @@ fn r13d_reanimate_above_v1(
 /// trigger resolves (Lightning Bolt at the opponent's Gurmag Angler, which
 /// survives). Round 13g (rulings 1620-1629): the Bolt kills the opponent's
 /// Kitchen Imp, or the actor's own Sprite while a second Sprite of the
-/// actor's, there from setup, keeps the counter legal. Returns the game, or
-/// why there is none, the Arbor, Reanimate and the Angler or the Imp (or
-/// the Arbor again, with neither).
+/// actor's, there from setup, keeps the counter legal. Round 14a (rulings
+/// 1630-1639): with a `delivery` (and no answer, nothing prepared), the
+/// actor's Sprite is delivered by it (`sprite_delivered_v1`) above
+/// Reanimate, the earlier spell named by `r14a_below_name_v1`. Returns the
+/// game, or why there is none, the Arbor, Reanimate and the Angler or the
+/// Imp (or the Arbor again, with neither).
 fn reanimate_above_sprite_v1(
     actor: PlayerId,
     prepared: bool,
     answer: Option<R13eAnswerV1>,
+    delivery: Option<R14aSpriteV1>,
 ) -> (Result<GameState, String>, [ObjectId; 3]) {
     let opponent = actor.opponent();
     let mut state = ready_v1(actor);
@@ -19461,6 +19649,13 @@ fn reanimate_above_sprite_v1(
         )),
         Some(R13eAnswerV1::BoltKills(kill)) => r13g_setup_v1(&mut state, (opponent, actor), kill),
         _ => None,
+    };
+    let below_name = match delivery {
+        Some(delivery) => {
+            r14a_setup_v1(&mut state, (actor, opponent), delivery);
+            r14a_below_name_v1(delivery)
+        }
+        None => "Dark Ritual",
     };
     let departed = continued_v1(&state, |state| {
         add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
@@ -19493,8 +19688,11 @@ fn reanimate_above_sprite_v1(
                 copy
             }
             None => {
-                let ritual = put(state, actor, "Dark Ritual", Zone::Hand);
-                add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
+                let ritual = put(state, actor, below_name, Zone::Hand);
+                // Mox Diamond costs nothing.
+                if below_name == "Dark Ritual" {
+                    add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
+                }
                 cast_v1(state, ritual, &[]);
                 ritual
             }
@@ -19513,18 +19711,22 @@ fn reanimate_above_sprite_v1(
         add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
         cast_v1(state, reanimate, &[Target::Object(arbor)]);
         let reanimate_on_top = |state: &GameState| on_top(state, reanimate);
-        let (_, offered) = match answer {
-            Some(answer) => {
+        let (_, offered) = match (answer, delivery) {
+            (Some(answer), _) => {
                 sprite_answered_v1(state, (actor, actor), reanimate_on_top, spell, |state| {
                     r13e_answer_v1(state, actor, answer, bolt_target)
                 })
             }
-            None => sprite_counters_spell_v1(state, actor, reanimate_on_top, spell),
+            (None, Some(delivery)) => {
+                sprite_delivered_v1(state, actor, reanimate_on_top, spell, delivery)
+            }
+            (None, None) => sprite_counters_spell_v1(state, actor, reanimate_on_top, spell),
         };
-        if !offered.is_empty()
-            && !(offered.contains(&Target::Object(spell))
-                && offered.contains(&Target::Object(reanimate)))
-        {
+        // With no Faerie left (Engineered Plague), Reanimate's mana value of
+        // one is too high.
+        let reanimate_offered =
+            delivery == Some(R14aSpriteV1::Plague) || offered.contains(&Target::Object(reanimate));
+        if !offered.is_empty() && !(offered.contains(&Target::Object(spell)) && reanimate_offered) {
             return Err(format!("setup: the Sprite's trigger offered {offered:?}"));
         }
         add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
@@ -19808,7 +20010,8 @@ fn flat_v9_round13e_eternal_bolt_answers_sprite_below_necromancy() {
 fn r13e_reanimate_v1(answer: R13eAnswerV1, label: &str) {
     let actor = PlayerId::P0;
     let opponent = actor.opponent();
-    let (result, [arbor, reanimate, angler]) = reanimate_above_sprite_v1(actor, true, Some(answer));
+    let (result, [arbor, reanimate, angler]) =
+        reanimate_above_sprite_v1(actor, true, Some(answer), None);
     let game = result.expect("the Sprite countered the prepared Recall after the answer");
     let history = &game.engine.event_history;
     let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
@@ -19980,7 +20183,7 @@ fn r13g_rows_v1(
     let sprite_moves = r9e_moves_v1(game, sprite, 0..history.len());
     let (&sprite_entry, later) = sprite_moves.split_first().expect("the Sprite entered");
     let (targeted, countered) =
-        sprite_entry_counter_rows_v1(game, controller, sprite_entry, spell, true);
+        sprite_entry_counter_rows_v1(game, controller, (sprite_entry, Zone::Stack), spell, true);
     let (cast, bolt) = (targeted + 1..countered)
         .find_map(|at| match history.get(at) {
             Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
@@ -20291,7 +20494,7 @@ fn r13g_reanimate_v1(kill: R13gKillV1, label: &str) {
     let actor = PlayerId::P0;
     let opponent = actor.opponent();
     let (result, [arbor, reanimate, _]) =
-        reanimate_above_sprite_v1(actor, true, Some(R13eAnswerV1::BoltKills(kill)));
+        reanimate_above_sprite_v1(actor, true, Some(R13eAnswerV1::BoltKills(kill)), None);
     let game = result.expect("the Sprite countered the prepared Recall after the Bolt's kill");
     let history = &game.engine.event_history;
     let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
@@ -20419,6 +20622,452 @@ fn flat_v9_round13g_eternal_bolt_kills_sprite_second_faerie_below_reanimate() {
     r13g_reanimate_v1(
         R13gKillV1::Sprite,
         "R13g Lightning Bolt killed the Sprite, a second Sprite remaining, below Reanimate",
+    );
+}
+
+/// Round 14a of PR #1173 (rulings 1630-1639): the rows of the counter of
+/// `spell` (Dark Ritual or Mox Diamond, cast with that identity to that
+/// stack incarnation) by `controller`'s Sprite delivered by `delivery`, by
+/// position. The Sprite is the one that moved (a second Sprite from setup
+/// never does):
+/// - Cast: its one published cast, by `controller`, then its one move, from
+///   the stack onto the battlefield.
+/// - Aether Vial: its one move, from the hand onto the battlefield, and no
+///   cast of it.
+/// - Flash: Flash's one published cast, by `controller`, then the Sprite's
+///   entry from the hand and its sacrifice, to the graveyard under
+///   `controller`, then Flash's one move, from the stack to the graveyard,
+///   all before the trigger's target row; no cast of the Sprite.
+/// - Engineered Plague: its one published cast, by `controller`, then its
+///   entry from the stack and its death, to the graveyard under
+///   `controller`, before the trigger's target row.
+///
+/// The target row and the counter as in `sprite_entry_counter_rows_v1`.
+/// The target row's identity is one the allocator issued (positive, at
+/// most `next_stack_item_id`), no published cast's, and named by no target
+/// or crime row before the entry. Returns the entry, the target row and the
+/// counter.
+fn r14a_rows_v1(
+    game: &GameState,
+    controller: PlayerId,
+    delivery: R14aSpriteV1,
+    spell: (ObjectId, crate::ids::StackItemId, u32),
+) -> [usize; 3] {
+    let history = &game.engine.event_history;
+    let moved: Vec<(ObjectId, Vec<usize>)> = game
+        .objects
+        .iter()
+        .filter(|(_, live)| live.name == "Spellstutter Sprite")
+        .map(|(object, _)| (object, r9e_moves_v1(game, object, 0..history.len())))
+        .filter(|(_, moves)| !moves.is_empty())
+        .collect();
+    let [(sprite, moves)] = moved.as_slice() else {
+        panic!("one Sprite moved: {moved:?}")
+    };
+    let sprite = *sprite;
+    let (sprite_entry, died) = match moves.as_slice() {
+        &[entry] => (entry, None),
+        &[entry, died] => (entry, Some(died)),
+        other => panic!("the Sprite's moves: {other:?}"),
+    };
+    let from = match delivery {
+        R14aSpriteV1::Cast | R14aSpriteV1::Plague => Zone::Stack,
+        R14aSpriteV1::Vial | R14aSpriteV1::Flash => Zone::Hand,
+    };
+    let (targeted, countered) =
+        sprite_entry_counter_rows_v1(game, controller, (sprite_entry, from), spell, false);
+    let uncast = !history.iter().any(|row| match row {
+        CommittedEvent::PublishedCastIdentityV1 { receipt } => receipt.spell == sprite,
+        CommittedEvent::SpellCast { spell: cast, .. } => *cast == sprite,
+        _ => false,
+    });
+    match delivery {
+        R14aSpriteV1::Cast | R14aSpriteV1::Plague => {
+            let (cast, cast_spell, ..) = r13d_cast_v1(game, controller, "Spellstutter Sprite");
+            assert_eq!(cast_spell, sprite);
+            assert!(cast < sprite_entry);
+        }
+        R14aSpriteV1::Vial | R14aSpriteV1::Flash => assert!(uncast, "no cast of the Sprite"),
+    }
+    match delivery {
+        R14aSpriteV1::Cast | R14aSpriteV1::Vial => assert_eq!(died, None, "the Sprite stayed"),
+        R14aSpriteV1::Flash | R14aSpriteV1::Plague => {
+            let died = died.expect("the Sprite left before its trigger targeted");
+            assert!(matches!(
+                history.get(died),
+                Some(CommittedEvent::ZoneChange {
+                    from: Zone::Battlefield,
+                    to: Zone::Graveyard,
+                    controller_before,
+                    ..
+                }) if *controller_before == controller
+            ));
+            assert!(died < targeted);
+        }
+    }
+    if delivery == R14aSpriteV1::Flash {
+        let (cast, flash, ..) = r13d_cast_v1(game, controller, "Flash");
+        let [left] = r9e_moves_v1(game, flash, 0..history.len())[..] else {
+            panic!("Flash left the stack once")
+        };
+        assert!(matches!(
+            history.get(left),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                to: Zone::Graveyard,
+                ..
+            })
+        ));
+        assert!(cast < sprite_entry && died.is_some_and(|died| died < left) && left < targeted);
+    }
+    let Some(CommittedEvent::Targeted {
+        targeting_stack_item: ability,
+        ..
+    }) = history.get(targeted)
+    else {
+        unreachable!()
+    };
+    assert!(
+        ability.0 > 0 && ability.0 <= game.engine.next_stack_item_id,
+        "an issued identity: {ability:?}"
+    );
+    assert!(!history.iter().any(|row| matches!(
+        row,
+        CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.stack_item_id == *ability
+    )));
+    assert!(!history[0..sprite_entry].iter().any(|row| matches!(
+        row,
+        CommittedEvent::Targeted { targeting_stack_item, .. }
+            | CommittedEvent::CrimeCommitted { targeting_stack_item, .. }
+            if targeting_stack_item == ability
+    )));
+    [sprite_entry, targeted, countered]
+}
+
+/// Round 14a: the verdicts on `game`'s Metamorph copying the paid copy
+/// `paid`, labelled `label`, with the Sprite's entry at `sprite_entry` and
+/// its trigger's target row at `targeted`.
+/// - Held: the genuine game, and the target row removed and restored.
+/// - Refused: the target row's identity zero, or one past the allocator
+///   (`next_stack_item_id`): identities never issued (review of e4f95849c,
+///   finding 7). The target row naming the countered card's next
+///   incarnation. The Sprite's entry moved after the target row (the
+///   trigger then aimed before its Sprite entered). The published cast at
+///   `cast` replaced by an unrelated row (`what`).
+///
+/// Then the B21 rebuild.
+fn r14a_verdicts_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    (game, actor, paid): (&GameState, PlayerId, ObjectId),
+    [sprite_entry, targeted]: [usize; 2],
+    (what, cast): (&str, usize),
+) {
+    let original = serde_json::to_value(game.engine.event_history.get(targeted).unwrap()).unwrap();
+    let with_identity = |state: &GameState, identity: u64| {
+        with_history_row_v1(state, targeted, |row| {
+            row["Targeted"]["targeting_stack_item"] = identity.into();
+        })
+    };
+    let zero = |state: &GameState| with_identity(state, 0);
+    let beyond = |state: &GameState| with_identity(state, state.engine.next_stack_item_id + 1);
+    let next_incarnation = |state: &GameState| {
+        with_history_row_v1(state, targeted, |row| {
+            let named = &mut row["Targeted"]["target_zone_change_count"];
+            if let Some(generation) = named.as_u64() {
+                *named = (generation + 1).into();
+            }
+        })
+    };
+    let late_entry = |state: &GameState| with_history_row_moved_v1(state, sprite_entry, targeted);
+    let uncast = |state: &GameState| r9_unrelated_row_v1(state, cast);
+    let finished = reanimated_v1(game, actor, paid);
+    let edits: [GameEditV1<'_>; 5] = [
+        (
+            "the Sprite trigger's target row with the identity zero",
+            &zero,
+        ),
+        (
+            "the Sprite trigger's target row with an identity past the allocator",
+            &beyond,
+        ),
+        (
+            "the Sprite trigger's target row naming the countered card's next incarnation",
+            &next_incarnation,
+        ),
+        (
+            "the Sprite's entry moved after its trigger's target row",
+            &late_entry,
+        ),
+        (what, &uncast),
+    ];
+    finished_verdicts_v1(wrong, label, &finished, &edits);
+    let restored_label = format!("{label}: the Sprite trigger's target row removed and restored");
+    match &finished {
+        Ok(done) => {
+            let restored =
+                with_history_row_v1(&r9_unrelated_row_v1(done, targeted), targeted, |row| {
+                    *row = original.clone();
+                });
+            verdict_v1(wrong, &restored_label, &restored, false);
+        }
+        Err(reason) => {
+            let line = format!("WRONG {restored_label}: not reached: {reason}");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
+    finished_b21_verdict_v1(wrong, &format!("{label}: under B21"), actor, &finished);
+}
+
+/// Round 14a of PR #1173 (rulings 1630-1639): the direct returning R9L game
+/// with `r14a_below_name_v1(delivery)` below Necromancy
+/// (`R9lRouteV1::SpriteDelivered`). The opponent's Sprite comes in by
+/// `delivery` above the waiting trigger, and its trigger counters the
+/// earlier spell, its only legal target. Necromancy then returns the Image
+/// as in R13d.
+///
+/// - Facts, by history position only: the R13d facts, with the Sprite's
+///   rows by `r14a_rows_v1`.
+/// - Verdicts: `r14a_verdicts_v1`.
+fn r14a_departed_necromancy_v1(delivery: R14aSpriteV1, label: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (settled, [image, necro]) = r9l_game_v1(actor, true, R9lRouteV1::SpriteDelivered(delivery));
+    let game = settled.expect("the delivered Sprite countered the earlier spell");
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [entry, left] = moves(image)[..] else {
+        panic!("the Image entered and left")
+    };
+    let [entered, departed] = moves(necro)[..] else {
+        panic!("Necromancy entered and left")
+    };
+    assert!(entered < entry && entry < departed && departed < left);
+    assert!(game
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .c5c
+        .necromancies
+        .is_empty());
+    assert!(matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Graveyard,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == opponent
+    ));
+    for at in [departed, left] {
+        assert!(matches!(history.get(at), Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield, controller_before, ..
+        }) if *controller_before == actor));
+    }
+    let (below_cast, below, below_identity, below_generation) =
+        r13d_cast_v1(&game, actor, r14a_below_name_v1(delivery));
+    let (necro_cast, necro_spell, ..) = r13d_cast_v1(&game, actor, "Necromancy");
+    assert_eq!(necro_spell, necro);
+    let [sprite_entry, targeted, countered] = r14a_rows_v1(
+        &game,
+        opponent,
+        delivery,
+        (below, below_identity, below_generation),
+    );
+    assert!(
+        below_cast < necro_cast
+            && necro_cast < entered
+            && entered < sprite_entry
+            && countered < entry
+    );
+    assert!(!history[necro_cast..=left]
+        .iter()
+        .any(crate::copy_entry_v1::is_step_boundary));
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    assert!(entry < created);
+    let mut wrong = Vec::new();
+    r14a_verdicts_v1(
+        &mut wrong,
+        label,
+        (&game, actor, paid),
+        [sprite_entry, targeted],
+        (
+            "Necromancy's published cast replaced by an unrelated row",
+            necro_cast,
+        ),
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 14a of PR #1173 (rulings 1630-1639): the R13d zero-value Reanimate
+/// game with `r14a_below_name_v1(delivery)` below Reanimate
+/// (`reanimate_above_sprite_v1`). The actor's Sprite comes in by `delivery`
+/// above Reanimate, and its trigger counters the earlier spell. Reanimate
+/// then returns the Arbor as in R13d.
+///
+/// - Facts, by history position only: the R13d facts, with the Sprite's
+///   rows by `r14a_rows_v1`.
+/// - Verdicts: `r14a_verdicts_v1`.
+fn r14a_reanimate_v1(delivery: R14aSpriteV1, label: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (result, [arbor, reanimate, _]) =
+        reanimate_above_sprite_v1(actor, false, None, Some(delivery));
+    let game = result.expect(
+        "the delivered Sprite countered the earlier spell and Reanimate returned the Arbor",
+    );
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [entry, killed] = moves(arbor)[..] else {
+        panic!("the Arbor entered and died")
+    };
+    assert!(matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Graveyard,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == opponent
+    ));
+    assert!(matches!(
+        history.get(killed),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield,
+            to: Zone::Graveyard,
+            controller_before,
+            ..
+        }) if *controller_before == actor
+    ));
+    let (below_cast, below, below_identity, below_generation) =
+        r13d_cast_v1(&game, actor, r14a_below_name_v1(delivery));
+    let (reanimate_cast, reanimate_spell, ..) = r13d_cast_v1(&game, actor, "Reanimate");
+    assert_eq!(reanimate_spell, reanimate);
+    let [sprite_entry, targeted, countered] = r14a_rows_v1(
+        &game,
+        actor,
+        delivery,
+        (below, below_identity, below_generation),
+    );
+    let [resolved] = moves(reanimate)[..] else {
+        panic!("Reanimate left the stack once")
+    };
+    assert!(matches!(
+        history.get(resolved),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Graveyard,
+            ..
+        })
+    ));
+    assert!(
+        below_cast < reanimate_cast
+            && reanimate_cast < sprite_entry
+            && countered < entry
+            && entry < resolved
+    );
+    assert!(!history
+        .iter()
+        .any(|row| matches!(row, CommittedEvent::LifeLoss { .. })));
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    assert!(resolved < created && created < killed);
+    let mut wrong = Vec::new();
+    r14a_verdicts_v1(
+        &mut wrong,
+        label,
+        (&game, actor, paid),
+        [sprite_entry, targeted],
+        (
+            "Reanimate's published cast replaced by an unrelated row",
+            reanimate_cast,
+        ),
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 14a: the opponent's Sprite cast as in round 13d, Dark Ritual
+/// below Necromancy, under the identity controls.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round14a_eternal_cast_sprite_below_necromancy() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::Cast,
+        "R14a cast Sprite countered Dark Ritual below Necromancy",
+    );
+}
+
+/// Round 14a: the opponent's Aether Vial puts its Sprite in, uncast, Dark
+/// Ritual below Necromancy (review of e4f95849c, finding 3).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round14a_eternal_vial_sprite_below_necromancy() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::Vial,
+        "R14a Aether Vial's Sprite countered Dark Ritual below Necromancy",
+    );
+}
+
+/// Round 14a: the opponent's Sprite, cast, dies to the actor's Engineered
+/// Plague before its trigger targets, Mox Diamond below Necromancy.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round14a_eternal_plague_kills_sprite_before_targeting_below_necromancy() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::Plague,
+        "R14a Sprite dead to Engineered Plague countered Mox Diamond below Necromancy",
+    );
+}
+
+/// Round 14a: the actor's Sprite cast as in round 13d, Dark Ritual below
+/// Reanimate, under the identity controls.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round14a_eternal_cast_sprite_below_reanimate() {
+    r14a_reanimate_v1(
+        R14aSpriteV1::Cast,
+        "R14a cast Sprite countered Dark Ritual below Reanimate",
+    );
+}
+
+/// Round 14a: the actor's Aether Vial puts its Sprite in, uncast, Dark
+/// Ritual below Reanimate (review of e4f95849c, finding 3).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round14a_eternal_vial_sprite_below_reanimate() {
+    r14a_reanimate_v1(
+        R14aSpriteV1::Vial,
+        "R14a Aether Vial's Sprite countered Dark Ritual below Reanimate",
+    );
+}
+
+/// Round 14a: the actor's Flash puts its Sprite in and sacrifices it before
+/// its trigger targets, a second Sprite remaining, Dark Ritual below
+/// Reanimate.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round14a_eternal_flash_sacrifices_sprite_before_targeting_below_reanimate() {
+    r14a_reanimate_v1(
+        R14aSpriteV1::Flash,
+        "R14a Sprite sacrificed to Flash countered Dark Ritual below Reanimate",
     );
 }
 
