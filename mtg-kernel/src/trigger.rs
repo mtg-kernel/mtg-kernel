@@ -5231,14 +5231,15 @@ fn sba_fixed_point_with_protected_triggers(
         // damage regenerates instead when it has a shield.
         #[cfg(feature = "eternal-fixtures")]
         if !dying.is_empty() {
-            let mut regenerated = false;
-            dying.retain(|&id| {
-                let shielded =
-                    crate::eternal_vintage_e7b_v1::statics::regenerate_from_damage(state, id);
-                regenerated |= shielded;
-                !shielded
-            });
-            changed |= regenerated;
+            let before = dying.len();
+            if crate::effect::retain_unregenerated_v1(&mut dying, |id| {
+                crate::eternal_vintage_e7b_v1::statics::regenerate_from_damage(state, id)
+            })
+            .is_err()
+            {
+                return true;
+            }
+            changed |= dying.len() != before;
         }
         let ordered_graveyard = crate::graveyard_order_v1::enabled(state);
         if ordered_graveyard {

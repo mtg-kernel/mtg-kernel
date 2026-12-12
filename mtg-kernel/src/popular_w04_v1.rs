@@ -998,15 +998,7 @@ pub(crate) fn ultima_destroy(state: &mut GameState) {
                 && !crate::engine::has_effective_keyword(state, id, Keywords::INDESTRUCTIBLE)
         })
         .collect();
-    let destroyed = crate::effect::without_regenerated_v1(state, victims);
-    event::propose_and_commit_batch(
-        state,
-        destroyed
-            .into_iter()
-            .map(|id| ProposedEvent::zone_change(id, Zone::Graveyard))
-            .collect(),
-    );
-    if !crate::step_bound_v1::work_exceeded_v1(state) {
+    if crate::effect::try_destroy_batch_with_regeneration_v1(state, victims).is_ok() {
         // CR 724.1a. Triggers waiting when the turn ends cease to exist.
         drop(crate::trigger::capture_triggers_without_sba(state));
     }

@@ -1129,9 +1129,8 @@ fn resolve_elspeth_minus_three(ctx: &ExecCtx, state: &mut GameState) {
     if crate::engine::has_effective_keyword(state, target, Keywords::INDESTRUCTIBLE) {
         return;
     }
-    let destroyed = crate::effect::without_regenerated_v1(state, vec![target]);
-    if let Some(victim) = destroyed.into_iter().next() {
-        event::propose_and_commit(state, ProposedEvent::zone_change(victim, Zone::Graveyard));
+    if let Ok(false) = crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, target) {
+        event::propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Graveyard));
     }
 }
 
@@ -1206,9 +1205,8 @@ fn resolve_grist_minus_two_destroy(ctx: &ExecCtx, state: &mut GameState) {
     if crate::engine::has_effective_keyword(state, target, Keywords::INDESTRUCTIBLE) {
         return;
     }
-    let destroyed = crate::effect::without_regenerated_v1(state, vec![target]);
-    if let Some(victim) = destroyed.into_iter().next() {
-        event::propose_and_commit(state, ProposedEvent::zone_change(victim, Zone::Graveyard));
+    if let Ok(false) = crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, target) {
+        event::propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Graveyard));
     }
 }
 

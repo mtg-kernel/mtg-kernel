@@ -1363,19 +1363,7 @@ pub(crate) fn execute(op: &S1dOpV1, ctx: &ExecCtx, state: &mut GameState) {
                         )
                 })
                 .collect::<Vec<_>>();
-            let mut destroyed = Vec::new();
-            for object in candidates {
-                if !crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, object) {
-                    destroyed.push(object);
-                }
-            }
-            event::propose_and_commit_batch(
-                state,
-                destroyed
-                    .into_iter()
-                    .map(|object| ProposedEvent::zone_change(object, Zone::Graveyard))
-                    .collect(),
-            );
+            crate::effect::destroy_batch_with_regeneration_v1(state, candidates);
         }
         S1dOpV1::CryptIncursionV1 => {
             let Some(&Target::Player(player)) = ctx.targets.first() else {

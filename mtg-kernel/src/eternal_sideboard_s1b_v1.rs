@@ -1253,11 +1253,14 @@ fn destroy_batch(state: &mut GameState, objects: Vec<ObjectId>) {
     for id in objects {
         if state.objects.get(id).zone != Zone::Battlefield
             || crate::engine::has_effective_keyword(state, id, Keywords::INDESTRUCTIBLE)
-            || crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, id)
         {
             continue;
         }
-        events.push(ProposedEvent::zone_change(id, Zone::Graveyard));
+        match crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, id) {
+            Ok(true) => {}
+            Ok(false) => events.push(ProposedEvent::zone_change(id, Zone::Graveyard)),
+            Err(_) => return,
+        }
     }
     if !events.is_empty() {
         event::propose_and_commit_batch(state, events);

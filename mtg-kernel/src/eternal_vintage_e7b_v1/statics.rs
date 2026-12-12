@@ -13,6 +13,7 @@ use super::{
 use crate::card_def::{CardType, Keywords, CARD_DEFS};
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Zone};
+use crate::step_bound_v1::BoundCrossedV1;
 
 const COLLECTOR_OUPHE: &str = "Collector Ouphe";
 const HOLLOW_ONE: &str = "Hollow One";
@@ -330,17 +331,21 @@ pub fn add_regeneration_shield(state: &mut GameState, creature: ObjectId) {
 /// Regeneration's replacement (701.15b): "The next time this creature would
 /// be destroyed this turn, instead tap it, remove all damage from it, and
 /// remove it from combat." Uses one shield and returns `true` when
-/// `creature` regenerated instead of being destroyed.
-pub(crate) fn regenerate_instead(state: &mut GameState, creature: ObjectId) -> bool {
+/// `creature` regenerated instead of being destroyed. If the tap crosses
+/// the bound, keep the spent shield and tap, and stop the whole sweep.
+pub(crate) fn regenerate_instead(
+    state: &mut GameState,
+    creature: ObjectId,
+) -> Result<bool, BoundCrossedV1> {
     let Some(live) = state.objects.try_get(creature) else {
-        return false;
+        return Ok(false);
     };
     if live.zone != Zone::Battlefield {
-        return false;
+        return Ok(false);
     }
     // Incinerate and Smother: "It can't be regenerated." (wave P1a)
     if crate::eternal_premodern_p1a_v1::statics::cant_be_regenerated(state, creature) {
-        return false;
+        return Ok(false);
     }
     let link = live_link(state, creature);
     let Some(position) = read_state(state).and_then(|e7b| {
@@ -348,23 +353,26 @@ pub(crate) fn regenerate_instead(state: &mut GameState, creature: ObjectId) -> b
             .iter()
             .position(|(shielded, turn)| *shielded == link && turn.current(state))
     }) else {
-        return false;
+        return Ok(false);
     };
     e7b_state(state).shields.remove(position);
     if !state.objects.get(creature).tapped {
-        crate::event::propose_and_commit(state, crate::event::ProposedEvent::tap(creature));
+        crate::event::try_propose_and_commit(state, crate::event::ProposedEvent::tap(creature))?;
     }
     let live = state.objects.get_mut(creature);
     live.damage = 0;
     live.v4.deathtouch_damage = false;
     state.engine.combat.remove_from_combat(creature);
-    true
+    Ok(true)
 }
 
 /// The lethal-damage state-based action (704.5g/h) destroys: a creature
 /// with toughness above zero dying to damage regenerates instead when it
 /// has a shield. `true` when it regenerated.
-pub(crate) fn regenerate_from_damage(state: &mut GameState, creature: ObjectId) -> bool {
+pub(crate) fn regenerate_from_damage(
+    state: &mut GameState,
+    creature: ObjectId,
+) -> Result<bool, BoundCrossedV1> {
     if !state
         .objects
         .try_get(creature)
@@ -372,7 +380,7 @@ pub(crate) fn regenerate_from_damage(state: &mut GameState, creature: ObjectId) 
         || !is_creature(state, creature)
         || crate::engine::effective_toughness(state, creature) <= 0
     {
-        return false;
+        return Ok(false);
     }
     regenerate_instead(state, creature)
 }
