@@ -6700,41 +6700,175 @@ fn flat_v9_round8_popular_inherited_grant() {
                     && bird_granted_v1(game, cat_bird),
                 "a plain Metamorph copy of the plain model, the Bird still granted"
             );
-            killed(game, model)
+            // Rulings 946-957, item 3: this continuation's own Bolt sequence,
+            // read at the first return after the Cat leaves, before idle is
+            // assumed or a panic classified. A retained refusal there is the
+            // verdict's reason.
+            let departure = |game: &GameState, after: &str| -> Result<(), String> {
+                let retained =
+                    crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained(game);
+                let abilities = crate::event::validate_copied_token_abilities_v1(game);
+                let checkpoint =
+                    crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(game);
+                println!(
+                    "label 25: the Cat left at the return of {after}: zone {:?}, retained check \
+                     {retained:?}, copied token abilities {abilities:?}, entry checkpoint in \
+                     flight {checkpoint}",
+                    game.objects.get(model).zone
+                );
+                retained.map_err(|error| {
+                    format!("the retained check refused the Cat's departure: {error}")
+                })
+            };
+            continued_v1(game, |game| {
+                let bolt = put(game, actor, "Lightning Bolt", Zone::Hand);
+                add_mana_v1(game, actor, &[(ManaColor::R, 1)]);
+                cast_v1(game, bolt, &[Target::Object(model)]);
+                let mut departed = false;
+                for _ in 0..400 {
+                    let decision = engine::advance_until_decision(game);
+                    if game.objects.get(model).zone != Zone::Battlefield {
+                        departure(game, "an advance")?;
+                        departed = true;
+                        break;
+                    }
+                    if matches!(decision, Decision::Halted { .. }) {
+                        return Err(format!("setup: halted before the Cat left: {decision:?}"));
+                    }
+                    if let Err(error) = engine::step(game, first_answer_v1(&decision)) {
+                        return Err(format!("setup: {error}"));
+                    }
+                    if game.objects.get(model).zone != Zone::Battlefield {
+                        departure(game, "a step")?;
+                        departed = true;
+                        break;
+                    }
+                }
+                if !departed {
+                    return Err("setup: the Cat never left".into());
+                }
+                settle_choosing_v1(game, None);
+                if game.objects.get(model).zone == Zone::Battlefield
+                    || game.objects.get(cat_bird).zone != Zone::Battlefield
+                    || game.objects.get(metamorph).zone != Zone::Battlefield
+                {
+                    return Err(
+                        "setup: the Cat did not leave, or the Bird or Metamorph left".into(),
+                    );
+                }
+                Ok(())
+            })
         }
         Err(reason) => Err(format!("not reached: {reason}")),
     };
-    let given_grant: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+    let label = format!("{label}, which then died");
+    finished_verdicts_v1(&mut wrong, &label, &model_died, &[]);
+    // Rulings 946-957, items 1 and 2: the plain Cat's copy records no values
+    // (the menu keeps only nondefault ones); the edit gives the prepared and
+    // final Metamorph rows the same complete values, the Bird's own (the Cat's
+    // definition and face with exactly the grant and its subtype), and the
+    // live install those modifications. `installed_values_match` must accept
+    // it, so `validate_completed_copy` (true on the genuine game) is the check
+    // that refuses it.
+    let bird_values = bird_entry["values"].clone();
+    let mut grant_keys: Vec<&String> = bird_values["mods"]
+        .as_object()
+        .map(|mods| mods.keys().collect())
+        .unwrap_or_default();
+    grant_keys.sort();
+    assert!(
+        bird_values["card_def"].as_u64() == Some(u64::from(cat_def))
+            && bird_values["face_index"].as_u64() == Some(0)
+            && bird_values["copied_end_step_sacrifices_v1"].as_u64() == Some(0)
+            && bird_values["copied_nightmare_v1"].as_bool() == Some(false)
+            && bird_values["prototyped"].as_bool() == Some(false)
+            && grant_keys == ["added_subtypes", "creature_grant_v1"],
+        "the Bird's values: the Cat's definition and face with exactly the grant and its \
+         subtype: {bird_values}"
+    );
+    let metamorph_record = |game: &GameState, row: usize| match game.engine.event_history.get(row) {
+        Some(CommittedEvent::MeddlingMageEntryV1 { journal }) => match journal.as_ref() {
+            crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1::MetamorphCopied {
+                entry_history_index,
+                entrant,
+                copy,
+            } => (*entry_history_index, *entrant, copy.clone()),
+            other => panic!("not a Metamorph copy record: {other:?}"),
+        },
+        other => panic!("not a Metamorph copy record: {other:?}"),
+    };
+    let with_grant = |game: &GameState| {
         let (row, metamorph) = metamorph_copy_of(game, model);
-        let mut altered = with_history_row_v1(game, row, |row| {
-            let mods = &mut row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]
-                ["values"]["mods"];
-            mods["added_subtypes"] = bird_entry["values"]["mods"]["added_subtypes"].clone();
-            mods["creature_grant_v1"] = bird_entry["values"]["mods"]["creature_grant_v1"].clone();
+        let copy = serde_json::to_value(game.engine.event_history.get(row).unwrap()).unwrap()
+            ["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]
+            .clone();
+        let prepared =
+            usize::try_from(copy["prepared_at"].as_u64().expect("the prepared receipt")).unwrap();
+        let prepared_copy = serde_json::to_value(game.engine.event_history.get(prepared).unwrap())
+            .unwrap()["MeddlingMageEntryV1"]["journal"]["NoncastCopyPrepared"]["copy"]
+            .clone();
+        assert!(
+            copy["values"].is_null()
+                && prepared_copy == copy
+                && metamorph_record(game, row).0 == prepared + 1
+                && row == prepared + 2,
+            "the genuine plain copy: the prepared and final rows equal, without values, around \
+             the entry: {copy}"
+        );
+        let mut altered = with_history_row_v1(game, prepared, |prepared_row| {
+            prepared_row["MeddlingMageEntryV1"]["journal"]["NoncastCopyPrepared"]["copy"]
+                ["values"] = bird_values.clone();
         });
-        let installed: crate::eternal_cube_c8b_v1::C8bCopyModsV1 = serde_json::from_value(
-            serde_json::to_value(altered.engine.event_history.get(row).unwrap()).unwrap()
-                ["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]["values"]["mods"]
-                .clone(),
-        )
-        .unwrap();
+        altered = with_history_row_v1(&altered, row, |final_row| {
+            final_row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]["values"] =
+                bird_values.clone();
+        });
+        let installed: crate::eternal_cube_c8b_v1::C8bCopyModsV1 =
+            serde_json::from_value(bird_values["mods"].clone()).unwrap();
         let link = live_link_v1(&altered, metamorph);
         let c8b = &mut altered.eternal_v1.as_mut().expect("the eternal state").c8b;
         match c8b.copy_mods.iter_mut().find(|(host, _)| *host == link) {
             Some(entry) => entry.1 = installed,
             None => c8b.copy_mods.push((link, installed)),
         }
-        altered
+        (altered, row)
     };
-    finished_verdicts_v1(
-        &mut wrong,
-        &format!("{label}, which then died"),
-        &model_died,
-        &[(
-            "the Metamorph's recorded copy and its live install given the Mockingbird's grant",
-            given_grant,
-        )],
+    let given_label = format!(
+        "{label}: the Metamorph's recorded copy and its live install given the Mockingbird's grant"
     );
+    match &model_died {
+        Ok(game) => {
+            let (altered, row) = with_grant(game);
+            let (entry, _, genuine) = metamorph_record(game, row);
+            let (altered_entry, entrant, granted) = metamorph_record(&altered, row);
+            let genuine_valid =
+                crate::copy_entry_v1::validate_completed_copy(game, &genuine, entry);
+            let installed =
+                crate::copy_entry_v1::installed_values_match(&altered, entrant, &granted);
+            let altered_valid =
+                crate::copy_entry_v1::validate_completed_copy(&altered, &granted, altered_entry);
+            println!(
+                "label 26: validate_completed_copy genuine {genuine_valid}, altered \
+                 {altered_valid}; installed_values_match altered {installed}"
+            );
+            if genuine_valid && installed && !altered_valid && altered_entry == entry {
+                verdict_v1(&mut wrong, &given_label, &altered, true);
+            } else {
+                let line = format!(
+                    "WRONG {given_label}: not isolated: validate_completed_copy genuine \
+                     {genuine_valid}, altered {altered_valid}; installed_values_match altered \
+                     {installed}"
+                );
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
+        Err(reason) => {
+            let line = format!("WRONG {given_label}: not reached: {reason}");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
 
     // 27 to 30: a departed Chariot intermediate copied by Ocelot Pride.
     let names_as_source = |game: &GameState, object: ObjectId| {
