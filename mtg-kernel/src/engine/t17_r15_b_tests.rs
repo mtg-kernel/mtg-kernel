@@ -1074,6 +1074,13 @@ mod limited {
                 );
             }
         };
+        let (_, removed) = at_live_receipt(&state, source, resolve, |event| {
+            matches!(event, CommittedEvent::RavenousRemovedV1 { .. })
+        });
+        assert!(removed.stack.is_empty());
+        assert_eq!(removed.players[P0.index()].hand.len(), hand);
+        assert_eq!(removed.objects.get(source).counters.soul, 0);
+
         let (fit, draw) = at_live_receipt(&state, source, resolve, |event| {
             matches!(
                 event,

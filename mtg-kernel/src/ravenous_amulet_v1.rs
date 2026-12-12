@@ -488,7 +488,9 @@ fn remove_owned(
             }),
         })
     {
-        crossed.settle_at(state, owner.item.source);
+        // A counter can have a different source from the removed ability.
+        // Preserve the ability's halt source and propagate the same error.
+        crate::engine::stop_crossed_at_v1(state, owner.item.source);
         return Err(crossed.into());
     }
     Ok(index)
