@@ -15408,6 +15408,8 @@ fn r9l_game_v1(
         if let Some(crypt) = crypt {
             activate_v1(state, crypt, 0, &[Target::Player(caster)]);
             if route == R9lRouteV1::CryptStifled {
+                // The target choice is pending until Advance publishes the ability.
+                assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
                 let ability = state
                     .stack
                     .iter()
