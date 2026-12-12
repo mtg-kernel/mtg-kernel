@@ -5745,8 +5745,8 @@ fn animate_dead_return_controller_v1(
 ///   from the cast to the entry. The Aura's trigger cannot wait across a
 ///   step boundary, so the Aura stays past the next one only on such a
 ///   card that left that graveyard incarnation for the battlefield first.
-///   A separate Reanimate resolution with its recorded life loss or
-///   an exact Necromancy pair accounts for its own return only.
+///   A spell cast above the waiting trigger must leave the stack
+///   before that trigger can return the other card.
 ///
 /// An Aura still on the battlefield at the next step boundary with no
 /// such return was attached by its own trigger's return of `card`.
@@ -5780,9 +5780,8 @@ fn response_return_left_aura_v1(
             )
             && zone_and_zcc_before(state, object, at) == zone_and_zcc_at(state, object, cast_at)
     };
-    // A later return can explain why the Aura stayed only if another
-    // writer did not already account for it. A zero-value Reanimate
-    // lacks the identifying loss and is not conclusive here.
+    // The return can also be attributed directly, for instance when a
+    // Necromancy pair survives or Reanimate recorded its life loss.
     let independent = |object: ObjectId, at: usize| {
         if matches!(
             entry_trigger_return_controllers_v1(state, object, at, copies),
@@ -5803,16 +5802,34 @@ fn response_return_left_aura_v1(
         .find(|&i| history.get(i).is_some_and(is_step_boundary));
     match boundary {
         Some(boundary) if left.is_none_or(|left| boundary < left) => {
+            // Track only casts since the first return. A spell below the
+            // original trigger need not have finished. A later spell must
+            // finish first even if it costs no life or has no target.
+            let mut open = std::collections::BTreeSet::new();
             (entry + 1..boundary).any(|i| {
-                matches!(
-                    history.get(i),
+                match history.get(i) {
+                    Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => {
+                        open.insert(receipt.spell);
+                    }
+                    Some(CommittedEvent::SpellCast { spell, .. }) => {
+                        open.insert(*spell);
+                    }
+                    Some(CommittedEvent::ZoneChange {
+                        object,
+                        from: Zone::Stack,
+                        ..
+                    }) => {
+                        open.remove(object);
+                    }
                     Some(CommittedEvent::ZoneChange {
                         object,
                         from: Zone::Graveyard,
                         to: Zone::Battlefield,
                         ..
-                    }) if held(*object, i) && !independent(*object, i)
-                )
+                    }) => return open.is_empty() && held(*object, i) && !independent(*object, i),
+                    _ => {}
+                }
+                false
             })
         }
         _ => state.objects.iter().any(|(object, _)| held(object, entry)),
