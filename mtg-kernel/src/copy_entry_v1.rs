@@ -5443,13 +5443,21 @@ fn animate_dead_return_controller_v1(
 ///   trigger is stale or spent.
 /// - A copy-producer publication after it is a response ability above the
 ///   trigger. One whose registered route returns a card from a graveyard
-///   must target its graveyard card, and never `card`: an untargeted
-///   graveyard return (another Animate Dead trigger) or one naming `card`
-///   could be the return at the entry.
-/// - A return from a graveyard names a card such a response publication
-///   targeted (each target explains one return) or lies within an
-///   outstanding spell's resolution; any other could be this trigger's own
-///   return, so one Aura never explains two.
+///   must be targeted and never name `card`: an untargeted graveyard return
+///   (another Animate Dead trigger) or one naming `card` could be the return
+///   at the entry. Only its return slot (`graveyard_target_slot_v1`), a
+///   card in a graveyard at that generation when published, explains one
+///   later return of that incarnation (rulings 1269-1280).
+/// - A spell cast after it whose printing's own entry trigger returns a
+///   graveyard card with no publication (`unpublished_entry_return_v1`,
+///   Necromancy) and that entered the battlefield from the stack explains
+///   one later return, while that incarnation is still on the battlefield,
+///   of a card in a graveyard at the same generation since that entry.
+/// - Any other return from a graveyard lies within an outstanding spell's
+///   resolution; otherwise it could be this trigger's own return, so one
+///   Aura never explains two.
+/// - At the entry no such returning permanent is left unmatched: its
+///   unrecorded target could be `card`.
 ///
 /// A move onto the battlefield from another zone is no Animate Dead return
 /// and needs no explanation. Abilities write no resolution rows, so an
@@ -5461,8 +5469,15 @@ fn completed_responses_v1(
     entry: usize,
 ) -> bool {
     let history = &state.engine.event_history;
-    let mut open: Vec<ObjectId> = Vec::new();
-    let mut targeted: Vec<ObjectId> = Vec::new();
+    // Spells cast after the publication still on the stack, each with
+    // whether its printing returns a graveyard card from its own entry.
+    let mut open: Vec<(ObjectId, bool)> = Vec::new();
+    // Such spells that entered from the stack: the permanent, its
+    // battlefield generation and its entry; each explains one return.
+    let mut entered: Vec<(ObjectId, u32, usize)> = Vec::new();
+    // Return-slot targets of response publications, at their graveyard
+    // generation then; each explains one return.
+    let mut targeted: Vec<(ObjectId, u32)> = Vec::new();
     for i in published + 1..entry {
         let Some(event) = history.get(i) else {
             return false;
@@ -5472,22 +5487,37 @@ fn completed_responses_v1(
         }
         match event {
             CommittedEvent::PublishedCastIdentityV1 { receipt } => {
-                if !open.contains(&receipt.spell) {
-                    open.push(receipt.spell);
+                if !open.iter().any(|&(spell, _)| spell == receipt.spell) {
+                    let returns = state.objects.try_get(receipt.spell).is_some_and(|live| {
+                        crate::cast_identity_v1::checked_printing(state, i, receipt, live.owner)
+                            .ok()
+                            .flatten()
+                            .is_some_and(unpublished_entry_return_v1)
+                    });
+                    open.push((receipt.spell, returns));
                 }
             }
             CommittedEvent::SpellCast { spell, .. } => {
-                if !open.contains(spell) {
-                    open.push(*spell);
+                if !open.iter().any(|(open_spell, _)| open_spell == spell) {
+                    open.push((*spell, false));
                 }
             }
             CommittedEvent::ZoneChange {
                 object,
                 from: Zone::Stack,
+                to,
                 ..
             } => {
-                if open.contains(object) {
-                    open.retain(|spell| spell != object);
+                if let Some(at) = open.iter().position(|(spell, _)| spell == object) {
+                    let (_, returns) = open.remove(at);
+                    if returns && *to == Zone::Battlefield {
+                        let Some((Zone::Battlefield, generation)) =
+                            zone_and_zcc_at(state, *object, i)
+                        else {
+                            return false;
+                        };
+                        entered.push((*object, generation, i));
+                    }
                 } else if open.is_empty() {
                     return false;
                 }
@@ -5498,8 +5528,26 @@ fn completed_responses_v1(
                 to: Zone::Battlefield,
                 ..
             } => {
-                if let Some(at) = targeted.iter().position(|target| target == object) {
+                let generation = match zone_and_zcc_before(state, *object, i) {
+                    Some((Zone::Graveyard, generation)) => Some(generation),
+                    _ => None,
+                };
+                let by_slot = generation.and_then(|generation| {
+                    targeted
+                        .iter()
+                        .position(|&target| target == (*object, generation))
+                });
+                let by_entry = generation.and_then(|generation| {
+                    entered.iter().position(|&(permanent, since, entered_at)| {
+                        zone_and_zcc_before(state, permanent, i) == Some((Zone::Battlefield, since))
+                            && zone_and_zcc_at(state, *object, entered_at)
+                                == Some((Zone::Graveyard, generation))
+                    })
+                });
+                if let Some(at) = by_slot {
                     targeted.remove(at);
+                } else if let Some(at) = by_entry {
+                    entered.remove(at);
                 } else if open.is_empty() {
                     return false;
                 }
@@ -5511,24 +5559,54 @@ fn completed_responses_v1(
                     ..
                 }) = registered_route(publication.source.card_def)
                 {
-                    if !by_target || publication.targets.contains(&Target::Object(card)) {
+                    let slot = if by_target {
+                        graveyard_target_slot_v1(publication.source.card_def)
+                            .and_then(|slot| publication.targets.get(slot))
+                    } else {
+                        None
+                    };
+                    let Some(Target::Object(returned)) = slot else {
+                        return false;
+                    };
+                    if publication.targets.contains(&Target::Object(card)) {
                         return false;
                     }
-                    targeted.extend(
-                        publication
-                            .targets
-                            .iter()
-                            .filter_map(|target| match target {
-                                Target::Object(object) => Some(*object),
-                                _ => None,
-                            }),
-                    );
+                    if let Some((Zone::Graveyard, generation)) =
+                        zone_and_zcc_at(state, *returned, i)
+                    {
+                        targeted.push((*returned, generation));
+                    }
                 }
             }
             _ => {}
         }
     }
-    open.is_empty()
+    open.is_empty() && entered.is_empty()
+}
+
+/// The target slot whose card a registered targeted graveyard-return
+/// ability returns (rulings 1269-1280): Goblin Welder sacrifices target 0
+/// and returns target 1 (`eternal_legacy_e7a_v1` `goblin_welder_effect`);
+/// Recurring Nightmare returns target 0
+/// (`eternal_cube_c5c_v1::nightmare_return`). None for any other.
+fn graveyard_target_slot_v1(card_def: u16) -> Option<usize> {
+    match CARD_DEFS.get(usize::from(card_def))?.name {
+        "Goblin Welder" => Some(1),
+        "Recurring Nightmare" => Some(0),
+        _ => None,
+    }
+}
+
+/// Whether `printing` is a permanent spell whose own entry trigger puts a
+/// target creature card from a graveyard onto the battlefield and writes no
+/// copy-producer publication (rulings 1269-1280): Necromancy
+/// (`eternal_cube_c5c_v1` `necromancy_resolve_enters`), which may be cast as
+/// though it had flash, so it can answer a waiting trigger.
+fn unpublished_entry_return_v1(printing: u16) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && CARD_DEFS
+            .get(usize::from(printing))
+            .is_some_and(|definition| definition.name == "Necromancy")
 }
 
 /// The live controller of `object` when it can stand for the controller its
