@@ -6067,17 +6067,23 @@ fn prepare_copy_cast_v1(
 ///   `at` is that incarnation's departure: its move off the stack at that
 ///   cast's stack generation, or a Prepare copy's cessation naming that
 ///   cast's identity (`PrepareCopyCeasedV1`).
-/// - The latest `Targeted` row after `after` and before `at` names exactly
-///   that incarnation, and from it to `at` no row is a zone change, a cast,
-///   a publication or a step boundary.
-/// - Its targeting item is no published cast's (an ability's), and the
-///   latest row before it after `after` that could stand for another
-///   return, cast or resolution (`return_interval_crossed_v1`) is a
-///   Spellstutter Sprite's entry from the stack: the printing of its
-///   published cast, after `after` and at the stack generation it entered
-///   from, by the target row's controller. The Sprite stays on the
-///   battlefield at that generation until `at`, with no step boundary from
-///   its entry.
+/// - The latest `Targeted` row after `after` and before `at` naming exactly
+///   that incarnation for an item that is no published cast's (an
+///   ability's) is bound to the Sprite's entry: the latest row before it
+///   after `after` that could stand for another return, cast or resolution
+///   (`return_interval_crossed_v1`) is a Spellstutter Sprite's entry from
+///   the stack, the printing of its published cast, after `after` and at
+///   the stack generation it entered from, by the target row's controller.
+///   The Sprite stays on the battlefield at that generation until `at`,
+///   with no step boundary from its entry.
+/// - Responses to the trigger complete first (round 13e, rulings
+///   1610-1619): every spell cast after the target row leaves the stack
+///   before `at`, by a move at its own cast generation or a cessation naming
+///   its identity, and nothing else leaves the stack there. A response's
+///   own target row names something else. Nothing leaves the battlefield
+///   there and no target row names the Sprite: either could lower the
+///   Faerie count, which the rows do not record, and the trigger might then
+///   have done nothing.
 ///
 /// Anything else, a spell from below that resolved, a departure with no
 /// such target row, or another ability or card, shows nothing.
@@ -6120,29 +6126,24 @@ fn countered_below_evidence_v1(
     if cast_at >= after || !departs {
         return None;
     }
-    let targeted = (after + 1..at)
-        .rev()
-        .find(|&i| matches!(history.get(i), Some(CommittedEvent::Targeted { .. })))?;
-    let Some(CommittedEvent::Targeted {
-        target,
-        target_zone_change_count,
-        targeting_stack_item,
-        targeting_controller,
-    }) = history.get(targeted)
-    else {
-        return None;
-    };
-    if *target != spell
-        || *target_zone_change_count != receipt.stack_zone_change_count
-        || casts().any(|(_, cast)| cast.stack_item_id == *targeting_stack_item)
-        || history[targeted + 1..at].iter().any(|row| {
-            matches!(row, CommittedEvent::ZoneChange { .. })
-                || return_interval_crossed_v1(Some(row))
-                || is_step_boundary(row)
-        })
-    {
-        return None;
-    }
+    // The latest target row naming exactly that incarnation for an item
+    // that is no published cast (an ability's); a response's own target row
+    // names something else.
+    let (targeted, targeting_controller) =
+        (after + 1..at).rev().find_map(|i| match history.get(i) {
+            Some(CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                targeting_controller,
+            }) if *target == spell
+                && *target_zone_change_count == receipt.stack_zone_change_count
+                && !casts().any(|(_, cast)| cast.stack_item_id == *targeting_stack_item) =>
+            {
+                Some((i, *targeting_controller))
+            }
+            _ => None,
+        })?;
     let entered = (after + 1..targeted)
         .rev()
         .find(|&i| return_interval_crossed_v1(history.get(i)))?;
@@ -6163,13 +6164,70 @@ fn countered_below_evidence_v1(
     {
         return None;
     }
+    // Responses to the trigger: spells cast after its target row, each
+    // with its cast identity and stack generation once published, still on
+    // the stack.
+    let mut responses: Vec<(ObjectId, Option<(StackItemId, u32)>)> = Vec::new();
+    for i in targeted + 1..at {
+        match history.get(i)? {
+            CommittedEvent::PublishedCastIdentityV1 { receipt: cast } => {
+                let identity = Some((cast.stack_item_id, cast.stack_zone_change_count));
+                match responses
+                    .iter_mut()
+                    .find(|(response, _)| *response == cast.spell)
+                {
+                    Some(response) => response.1 = identity,
+                    None => responses.push((cast.spell, identity)),
+                }
+            }
+            CommittedEvent::SpellCast { spell: cast, .. } => {
+                if !responses.iter().any(|(response, _)| response == cast) {
+                    responses.push((*cast, None));
+                }
+            }
+            // Only a response leaves the stack, at its own cast generation.
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                ..
+            } => {
+                let index = responses
+                    .iter()
+                    .position(|(response, _)| response == object)?;
+                if responses[index].1.is_some_and(|(_, generation)| {
+                    zone_and_zcc_before(state, *object, i) != Some((Zone::Stack, generation))
+                }) {
+                    return None;
+                }
+                responses.remove(index);
+            }
+            CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
+                let index = responses.iter().position(|(_, cast)| {
+                    cast.is_some_and(|(identity, _)| identity == *stack_item_id)
+                })?;
+                responses.remove(index);
+            }
+            // A permanent leaving the battlefield, or a response aimed at the
+            // Sprite, could lower the Faerie count the rows do not record,
+            // and the trigger might then have done nothing.
+            CommittedEvent::ZoneChange {
+                from: Zone::Battlefield,
+                ..
+            } => return None,
+            CommittedEvent::Targeted { target, .. } if target == sprite => return None,
+            _ => {}
+        }
+    }
+    if !responses.is_empty() {
+        return None;
+    }
     let (sprite_cast, sprite_receipt) = casts()
         .filter(|(position, cast)| cast.spell == *sprite && *position < entered)
         .last()?;
     let owner = state.objects.try_get(*sprite)?.owner;
     let printing = card_id_by_name("Spellstutter Sprite")?;
     (sprite_cast > after
-        && sprite_receipt.controller == *targeting_controller
+        && sprite_receipt.controller == targeting_controller
         && zone_and_zcc_before(state, *sprite, entered)
             == Some((Zone::Stack, sprite_receipt.stack_zone_change_count))
         && crate::cast_identity_v1::checked_printing(state, sprite_cast, sprite_receipt, owner)
