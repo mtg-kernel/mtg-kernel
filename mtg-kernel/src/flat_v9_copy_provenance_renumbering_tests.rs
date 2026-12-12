@@ -5039,13 +5039,9 @@ fn spider_man_strix_returned_v1(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
     (state, [spider, strix, elves])
 }
 
-/// Test B's genuine Chariot game (`springheart_insect_with_chariot_copy_v1`)
-/// with Giver of Runes on `actor`'s battlefield: after the Chariot's attack
-/// trigger targets the fallback Insect, Giver of Runes gives the crewed
-/// Chariot protection from colorless in response, and both resolve, the
-/// trigger copying the Insect. Returns the game, the paid copy, the
-/// Chariot, the fallback Insect and Giver of Runes.
-fn springheart_chariot_with_giver_v1(actor: PlayerId) -> (GameState, [ObjectId; 4]) {
+/// The Chariot has attacked and targeted the original Insect. The actor
+/// has priority to respond before the trigger makes its copy.
+fn chariot_waiting_to_copy_v1(actor: PlayerId) -> (GameState, [ObjectId; 4], u16, usize) {
     let (mut state, nantuko, insect, insect_def) = springheart_insect_v1(actor);
     let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
     add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
@@ -5128,6 +5124,23 @@ fn springheart_chariot_with_giver_v1(actor: PlayerId) -> (GameState, [ObjectId; 
         targeted.get(),
         "the Chariot's trigger targeted the fallback Insect"
     );
+    (
+        state,
+        [paid, chariot, insect, giver],
+        insect_def,
+        insects_before,
+    )
+}
+
+/// Test B's genuine Chariot game (`springheart_insect_with_chariot_copy_v1`)
+/// with Giver of Runes on `actor`'s battlefield: after the Chariot's attack
+/// trigger targets the fallback Insect, Giver of Runes gives the crewed
+/// Chariot protection from colorless in response, and both resolve, the
+/// trigger copying the Insect. Returns the game, the paid copy, the
+/// Chariot, the fallback Insect and Giver of Runes.
+fn springheart_chariot_with_giver_v1(actor: PlayerId) -> (GameState, [ObjectId; 4]) {
+    let (mut state, [paid, chariot, insect, giver], insect_def, insects_before) =
+        chariot_waiting_to_copy_v1(actor);
     giver_protection_v1(&mut state, giver, chariot, GIVER_COLORLESS_V1);
     run_until_v1(
         &mut state,
@@ -9189,16 +9202,9 @@ fn r9_mockingbird_copying_v1(state: &mut GameState, actor: PlayerId, model: Obje
     bird
 }
 
-/// `actor` casts Three Steps Ahead in copy mode alone ({U} and {3}) at
-/// `target`, and it resolves. Returns the one new receipt-free token copy.
+/// Cast Three Steps Ahead in copy mode. Leave the stack to the caller.
 #[cfg(feature = "popular-202612-fixtures")]
-fn r9_three_steps_copying_v1(
-    state: &mut GameState,
-    actor: PlayerId,
-    target: ObjectId,
-) -> (ObjectId, ObjectId) {
-    let definition = state.objects.get(target).card_def;
-    let before = token_copies_v1(state, actor, definition);
+fn cast_three_steps_copy_v1(state: &mut GameState, actor: PlayerId, target: ObjectId) -> ObjectId {
     let steps = put(state, actor, "Three Steps Ahead", Zone::Hand);
     add_mana_v1(state, actor, &[(ManaColor::U, 1), (ManaColor::C, 3)]);
     cast_v1(state, steps, &[]);
@@ -9215,6 +9221,20 @@ fn r9_three_steps_copying_v1(
         }
         other => panic!("expected Three Steps Ahead's copy target, got {other:?}"),
     }
+    steps
+}
+
+/// `actor` casts Three Steps Ahead in copy mode alone ({U} and {3}) at
+/// `target`, and it resolves. Returns the one new receipt-free token copy.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r9_three_steps_copying_v1(
+    state: &mut GameState,
+    actor: PlayerId,
+    target: ObjectId,
+) -> (ObjectId, ObjectId) {
+    let definition = state.objects.get(target).card_def;
+    let before = token_copies_v1(state, actor, definition);
+    let steps = cast_three_steps_copy_v1(state, actor, target);
     settle_choosing_v1(state, None);
     let token = r9_new_copy_v1(&before, state, actor, definition);
     assert!(
@@ -9289,6 +9309,74 @@ fn flat_v9_round9_popular_three_steps_ahead_grant() {
                 "Three Steps Ahead's publication naming Llanowar Elves as its printing",
                 other_printing,
             ),
+        ],
+    );
+    finished_relabeled_verdict_v1(&mut wrong, label, actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Both copies have the same target. The spell produces its token and
+/// leaves the stack before the attack trigger produces the other one.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round10_popular_three_steps_in_response_to_chariot() {
+    let actor = PlayerId::P0;
+    let (mut state, [paid, chariot, insect, _], insect_def, before) =
+        chariot_waiting_to_copy_v1(actor);
+    let attack = row_where(&state, &|row| {
+        row["DeclaredAttacker"]["source"].as_u64() == Some(u64::from(chariot.0))
+    });
+    let trigger = targeted_after_v1(&state, attack, insect);
+    let steps = cast_three_steps_copy_v1(&mut state, actor, insect);
+    run_until_v1(
+        &mut state,
+        |state, decision| state.step == Step::Main2 && idle_v1(state, decision),
+        |_, _| None,
+    );
+    let (identity, marks) = r9_cast_marks_v1(&state, steps);
+    let &[(spell, target)] = marks.as_slice() else {
+        panic!("one Three Steps Ahead target row: {marks:?}");
+    };
+    assert!(matches!(
+        state.engine.event_history.get(trigger),
+        Some(CommittedEvent::Targeted { targeting_stack_item, .. })
+            if *targeting_stack_item != identity
+    ));
+    assert_eq!(target, insect);
+    let history = &state.engine.event_history;
+    let copies: Vec<usize> = (trigger + 1..history.len())
+        .filter(|&at| {
+            matches!(history.get(at),
+                Some(CommittedEvent::CreateToken { token_def, controller, .. })
+                    if *token_def == insect_def && *controller == actor)
+        })
+        .collect();
+    let &[early, late] = copies.as_slice() else {
+        panic!("two new Insects: {copies:?}");
+    };
+    assert!(attack < trigger && trigger < spell && spell < early);
+    assert!((early + 1..late).any(|at| {
+        matches!(history.get(at), Some(CommittedEvent::ZoneChange {
+            object, from: Zone::Stack, to: Zone::Graveyard, ..
+        }) if *object == steps)
+    }));
+    assert_eq!(token_copies_v1(&state, actor, insect_def).len(), before + 2);
+    assert_eq!(token_receipts_v1(&state).len(), 1);
+
+    let mut wrong = Vec::new();
+    let label = "Three Steps Ahead copied the Insect before the Chariot";
+    let finished = reanimated_v1(&state, actor, paid);
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            ("without the spell target", &|game| {
+                r9_unrelated_row_v1(game, spell)
+            }),
+            ("without the trigger target", &|game| {
+                r9_unrelated_row_v1(game, trigger)
+            }),
         ],
     );
     finished_relabeled_verdict_v1(&mut wrong, label, actor, &finished);
