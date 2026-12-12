@@ -21202,3 +21202,56 @@ fn flat_v9_round12a_eternal_prototyped_golem_copy() {
     );
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
+
+/// A Golem's definition is for a physical card. The two paid copies
+/// nevertheless remain token objects, even after Cast Down.
+#[test]
+fn flat_v9_round12i_eternal_paid_token_identity() {
+    let actor = PlayerId::P0;
+    let (copy, donor, _, second) = r12a_golem_copies_v1(actor, false);
+    let game = copy.expect("the first paid Golem was copied");
+    let at = r12a_created_at_v1(&game, second).expect("second token creation");
+    let creation = game.engine.event_history.get(at).unwrap();
+    assert!(matches!(
+        creation,
+        CommittedEvent::CreateToken { object, token_def, .. }
+            if *object == second && *token_def == game.objects.get(donor).card_def
+    ));
+    assert!(!game.objects.get(donor).v4.is_token);
+    let departed = r12a_cast_down_v1(&game, actor, second).expect("second token destroyed");
+    let mut wrong = Vec::new();
+    for (name, state) in [
+        ("on the battlefield", &game),
+        ("after Cast Down", &departed),
+    ] {
+        assert!(state.objects.get(second).v4.is_token);
+        verdict_v1(&mut wrong, &format!("paid Golem {name}"), state, false);
+        let mut changed = state.clone();
+        changed.objects.get_mut(second).v4.is_token = false;
+        verdict_v1(
+            &mut wrong,
+            &format!("token flag removed {name}"),
+            &changed,
+            true,
+        );
+        changed.objects.get_mut(second).v4.is_token = true;
+        verdict_v1(
+            &mut wrong,
+            &format!("token flag restored {name}"),
+            &changed,
+            false,
+        );
+        let repeated = with_history_row_inserted_v1(
+            state,
+            state.engine.event_history.len(),
+            serde_json::to_value(creation).unwrap(),
+        );
+        verdict_v1(
+            &mut wrong,
+            &format!("same object created twice {name}"),
+            &repeated,
+            true,
+        );
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
