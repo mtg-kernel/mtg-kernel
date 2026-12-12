@@ -7331,7 +7331,6 @@ fn flat_v9_round8_popular_fractured_identity_grant() {
 /// full reversal of every stack identity it names keeps passing
 /// `validate_retained`, and each rebuilt session offers the live menu
 /// (`assert_renumbered_copy_entries_hold_v1` without its record edits).
-#[cfg(feature = "popular-202612-fixtures")]
 fn assert_relabeled_game_holds_v1(label: &str, actor: PlayerId, state: &GameState) {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
 
@@ -23910,6 +23909,51 @@ fn flat_v9_round14b_eternal_selected_paid_token_identity() {
         );
     }
     finished_b21_verdict_v1(&mut wrong, "selected paid Golem", actor, &copy);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Image's own entry record and its still-installed prototype status
+/// must agree even when Metamorph's values agree with the live Image.
+#[test]
+fn flat_v9_round14d_eternal_image_installed_prototype() {
+    use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let mut state = ready_v1(actor);
+        let golem = r12a_golem_v1(&mut state, actor, prototype);
+        let image = put(&mut state, actor, "Phantasmal Image", Zone::Hand);
+        add_mana_v1(&mut state, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        cast_v1(&mut state, image, &[]);
+        entry_choosing_v1(&mut state, image, golem, idle_v1);
+        let link = live_link_v1(&state, image);
+        let game = reanimated_v1(&state, actor, image).expect("Metamorph copied Image");
+        assert_eq!(live_link_v1(&game, image), link);
+        assert_eq!(game.objects.get(image).zone, Zone::Battlefield);
+        assert_eq!(
+            game.objects.get(image).card_def,
+            game.objects.get(golem).card_def
+        );
+        assert_eq!(is_prototyped_permanent(&game, image), prototype);
+        let at = entry_application_row_v1(&game, image, link.zone_change_count);
+        let set = |game: &GameState, mark: bool| {
+            with_history_row_v1(game, at, |row| {
+                let values =
+                    &mut row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["values"];
+                assert_eq!(values["prototyped"].as_bool().unwrap_or(false), !mark);
+                values["prototyped"] = mark.into();
+            })
+        };
+        let label = format!("Image prototype={prototype}");
+        verdict_v1(&mut wrong, &label, &game, false);
+        let changed = set(&game, !prototype);
+        verdict_v1(&mut wrong, &format!("{label} reversed"), &changed, true);
+        let restored = set(&changed, prototype);
+        verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        b21_verdict_v1(&mut wrong, &label, || {
+            assert_relabeled_game_holds_v1(&label, actor, &game);
+        });
+    }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
