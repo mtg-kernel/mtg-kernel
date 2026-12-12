@@ -1108,9 +1108,12 @@ pub(crate) fn validate_ability_countered_receipt(
     stack_item: crate::ids::StackItemId,
     kind: &CounteredAbilityKindV1,
 ) -> bool {
+    // Springheart's landfall has no targets. A spell can target that
+    // trigger, but the trigger can never own a targeting or crime row.
+    let allow_targeted = !matches!(kind, CounteredAbilityKindV1::SpringheartLandfall { .. });
     if at >= state.engine.event_history.len()
         || !stack_item_in_bounds(state, stack_item, None)
-        || stack_item_collides_in_history(state, stack_item, at, true)
+        || stack_item_collides_in_history(state, stack_item, at, allow_targeted)
     {
         return false;
     }
