@@ -3414,17 +3414,7 @@ fn springheart_external_insect_credits_v1(
 ) -> usize {
     let history = &state.engine.event_history;
     let row = |at: usize| history.get(at).filter(|_| at < end);
-    let battlefield = crate::state::Zone::Battlefield;
-    let claimed: std::collections::BTreeSet<usize> = history
-        .iter()
-        .filter_map(|event| match event {
-            event::CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
-                ProvenanceV1::TokenCopyCreated { create_at, .. } => Some(*create_at),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
+    let claimed = token_copy_claims_v1(state);
     let creditable = |run: &[usize]| {
         if run.iter().any(|at| claimed.contains(at)) {
             return false;
@@ -3470,6 +3460,133 @@ fn springheart_external_insect_credits_v1(
         .filter(|run| creditable(run.as_slice()))
         .filter_map(|run| run.first().copied())
         .collect();
+    let chariot = chariot_opportunities_v1(state, end, controller);
+    let mut used_attacks = std::collections::BTreeSet::new();
+    let mut used_identities = std::collections::BTreeSet::new();
+    let mut chariot_credited = std::collections::BTreeSet::new();
+    for &first in &firsts {
+        // The Chariot rechecks the target's control and copies its
+        // definition as it resolves (`chariot_target_definition_v1`).
+        let pick = chariot
+            .iter()
+            .filter(|opportunity| {
+                !used_attacks.contains(&opportunity.attack)
+                    && !used_identities.contains(&opportunity.identity)
+                    && chariot_target_definition_v1(state, opportunity, first, controller)
+                        == Some(insect)
+            })
+            .min_by_key(|opportunity| opportunity.window);
+        if let Some(pick) = pick {
+            used_attacks.insert(pick.attack);
+            used_identities.insert(pick.identity);
+            chariot_credited.insert(first);
+        }
+    }
+    let mut credits = chariot_credited.len();
+
+    // Ocelot Pride resolutions, per end step of `controller`.
+    if !city_blessed_v1(state, controller) {
+        return credits;
+    }
+    // The tokens created from `from` up to `start` that are Green Insects at
+    // `start` (`pride_source_v1`), counted up to `cap`.
+    let eligible = |from: usize, start: usize, cap: usize| {
+        (from..start)
+            .filter(|&at| {
+                pride_source_v1(state, end, controller, at, start)
+                    .is_some_and(|(_, definition)| definition == insect)
+            })
+            .take(cap)
+            .count()
+    };
+    for end_step in 0..end {
+        if !matches!(
+            row(end_step),
+            Some(event::CommittedEvent::BeginningEndStep { active_player, .. })
+                if *active_player == controller
+        ) {
+            continue;
+        }
+        let next_turn = (end_step + 1..end)
+            .find(|&at| matches!(row(at), Some(event::CommittedEvent::UpkeepBegan { .. })))
+            .unwrap_or(end);
+        // The runs a resolution here could explain; an empty window is
+        // skipped before any other evidence is examined.
+        let window_runs: Vec<usize> = firsts
+            .iter()
+            .copied()
+            .filter(|first| {
+                end_step < *first && *first < next_turn && !chariot_credited.contains(first)
+            })
+            .collect();
+        let Some(&last_run) = window_runs.last() else {
+            continue;
+        };
+        let Some((upkeep, prides)) = pride_end_step_v1(state, end, controller, end_step) else {
+            continue;
+        };
+        // A start after the last run explains none.
+        let mut requests = std::collections::BTreeSet::new();
+        let starts: Vec<usize> = (end_step + 1..last_run)
+            .filter(|&at| pride_fresh_cat_v1(state, end, controller, at, &claimed, &mut requests))
+            .collect();
+        credits += springheart_pride_selection_v1(&window_runs, &starts, prides, |start, cap| {
+            eligible(upkeep, start, cap)
+        });
+    }
+    credits
+}
+
+/// The creation positions any `TokenCopyCreated` receipt claims, valid or
+/// not, over the whole history.
+fn token_copy_claims_v1(state: &GameState) -> std::collections::BTreeSet<usize> {
+    state
+        .engine
+        .event_history
+        .iter()
+        .filter_map(|event| match event {
+            event::CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
+                ProvenanceV1::TokenCopyCreated { create_at, .. } => Some(*create_at),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// A possible Esika's Chariot trigger of one attack
+/// (`chariot_opportunities_v1`): the attack, its trigger's final target row
+/// (`marker`) and identity, the target's incarnation and creator, the
+/// first and last rows marking targets under that identity, and the end of
+/// the attack's window.
+struct ChariotOpportunityV1 {
+    attack: usize,
+    marker: usize,
+    identity: StackItemId,
+    target: ObjectId,
+    generation: u32,
+    creator: PlayerId,
+    marked: (usize, usize),
+    window: usize,
+}
+
+/// The possible Esika's Chariot triggers of `controller` from the rows
+/// before `end`, as `springheart_external_insect_credits_v1` describes
+/// them, shared with `copied_token_grant_v1` (rulings 905-917 on PR #1173):
+/// a `DeclaredAttacker` of `controller` naming an Esika's Chariot on the
+/// battlefield at that incarnation, and in its window (to the next upkeep
+/// or end step) a `Targeted` row of `controller` that is the last one under
+/// its identity, an identity possibly allocated and owning no other record,
+/// naming a token created earlier, on the battlefield at the marked
+/// generation and possibly `controller`'s there.
+fn chariot_opportunities_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+) -> Vec<ChariotOpportunityV1> {
+    let history = &state.engine.event_history;
+    let row = |at: usize| history.get(at).filter(|_| at < end);
+    let battlefield = crate::state::Zone::Battlefield;
     let next_boundary = |from: usize| {
         (from + 1..end)
             .find(|&at| {
@@ -3527,16 +3644,6 @@ fn springheart_external_insect_credits_v1(
     };
 
     // Chariot opportunities, each a possible trigger of one attack.
-    struct ChariotOpportunity {
-        attack: usize,
-        marker: usize,
-        identity: StackItemId,
-        target: ObjectId,
-        generation: u32,
-        creator: PlayerId,
-        marked: (usize, usize),
-        window: usize,
-    }
     let mut chariot = Vec::new();
     for attack in 0..end {
         let Some(event::CommittedEvent::DeclaredAttacker {
@@ -3595,7 +3702,7 @@ fn springheart_external_insect_credits_v1(
                     .iter()
                     .any(|event| event_uses_stack_item(event, *targeting_stack_item, true))
             {
-                chariot.push(ChariotOpportunity {
+                chariot.push(ChariotOpportunityV1 {
                     attack,
                     marker,
                     identity: *targeting_stack_item,
@@ -3608,60 +3715,71 @@ fn springheart_external_insect_credits_v1(
             }
         }
     }
-    let mut used_attacks = std::collections::BTreeSet::new();
-    let mut used_identities = std::collections::BTreeSet::new();
-    let mut chariot_credited = std::collections::BTreeSet::new();
-    for &first in &firsts {
-        // The Chariot rechecks the target's control as it resolves, so the
-        // target is possibly `controller`'s just before the run as well.
-        let pick = chariot
-            .iter()
-            .filter(|opportunity| {
-                opportunity.marker < first
-                    && first < opportunity.window
-                    && !used_attacks.contains(&opportunity.attack)
-                    && !used_identities.contains(&opportunity.identity)
-                    && zone_and_zcc_before(state, opportunity.target, first)
-                        == Some((battlefield, opportunity.generation))
-                    && may_control_at_v1(
-                        state,
-                        (opportunity.target, opportunity.generation),
-                        first - 1,
-                        controller,
-                        Some(opportunity.creator),
-                    )
-                    // The trigger's identity marks targets only between its
-                    // attack and the copy it resolves into (finding 4).
-                    && opportunity.attack < opportunity.marked.0
-                    && opportunity.marked.1 < first
-                    // The Chariot copies the target's definition as it
-                    // resolves (finding 1).
-                    && token_def_at_v1(state, opportunity.target, first) == Some(insect)
-            })
-            .min_by_key(|opportunity| opportunity.window);
-        if let Some(pick) = pick {
-            used_attacks.insert(pick.attack);
-            used_identities.insert(pick.identity);
-            chariot_credited.insert(first);
-        }
-    }
-    let mut credits = chariot_credited.len();
+    chariot
+}
 
-    // Ocelot Pride resolutions, per end step of `controller`.
-    let blessed = state
+/// The definition the target of `opportunity` has just before the creation
+/// at `first` (`token_def_at_v1`: the Chariot copies the live definition as
+/// it resolves), when that opportunity can explain it: its target row
+/// before `first` within the attack's window, the target there at the
+/// marked generation and possibly `controller`'s just before (the Chariot
+/// rechecks control), and its identity marking targets only between the
+/// attack and `first` (round 7 of PR #1173, findings 1 and 4). None
+/// otherwise.
+fn chariot_target_definition_v1(
+    state: &GameState,
+    opportunity: &ChariotOpportunityV1,
+    first: usize,
+    controller: PlayerId,
+) -> Option<u16> {
+    if opportunity.marker < first
+        && first < opportunity.window
+        && zone_and_zcc_before(state, opportunity.target, first)
+            == Some((crate::state::Zone::Battlefield, opportunity.generation))
+        && may_control_at_v1(
+            state,
+            (opportunity.target, opportunity.generation),
+            first - 1,
+            controller,
+            Some(opportunity.creator),
+        )
+        && opportunity.attack < opportunity.marked.0
+        && opportunity.marked.1 < first
+    {
+        token_def_at_v1(state, opportunity.target, first)
+    } else {
+        None
+    }
+}
+
+/// Whether `controller` has the city's blessing, a permanent designation
+/// read live (necessary for Ocelot Pride's copies, with no assumption about
+/// when it was acquired).
+fn city_blessed_v1(state: &GameState, controller: PlayerId) -> bool {
+    state
         .eternal_v1
         .as_ref()
         .and_then(|eternal| eternal.e5b.city_blessing.get(controller.index()).copied())
-        .unwrap_or(false);
-    if !blessed {
-        return credits;
-    }
+        .unwrap_or(false)
+}
+
+/// Whether the creation at `at` (before `end`) is possibly an Ocelot Pride
+/// resolution's own new Cat: a Cat Token creation for `controller` that no
+/// receipt claims (`claimed`), and, for a creation request (V48), the first
+/// of that request (`requests` holds those seen), which exists before it
+/// and asks for a Cat for `controller` that is not explicitly a copy.
+fn pride_fresh_cat_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+    at: usize,
+    claimed: &std::collections::BTreeSet<usize>,
+    requests: &mut std::collections::BTreeSet<u64>,
+) -> bool {
+    let history = &state.engine.event_history;
+    let row = |position: usize| history.get(position).filter(|_| position < end);
     let cat_token = card_id_by_name("Cat Token");
-    // Whether the creation at `at` is possibly a resolution's own new Cat: a
-    // Cat Token creation for `controller` that no receipt claims, and, for a
-    // creation request (V48), the first of that request, which exists before
-    // it and asks for a Cat for `controller` that is not explicitly a copy.
-    let fresh_cat = |at: usize, requests: &mut std::collections::BTreeSet<u64>| match row(at) {
+    match row(at) {
         Some(event::CommittedEvent::CreateToken {
             token_def,
             controller: created_for,
@@ -3698,97 +3816,84 @@ fn springheart_external_insect_credits_v1(
             }
         }
         _ => false,
-    };
-    // The tokens created from `from` up to `start` that are Green Insects at
-    // `start` (`token_def_at_v1`: the Pride copies each token's definition
-    // as it resolves; round 7, finding 1), on the battlefield then at their
-    // first generation and possibly `controller`'s, counted up to `cap`.
-    let eligible = |from: usize, start: usize, cap: usize| {
-        (from..start)
-            .filter(|&at| match row(at) {
-                Some(event::CommittedEvent::CreateToken {
-                    object,
-                    controller: creator,
-                    ..
-                }) => {
-                    zone_and_zcc_at(state, *object, start) == Some((battlefield, 0))
-                        && token_def_at_v1(state, *object, start) == Some(insect)
-                        && may_control_at_v1(state, (*object, 0), start, controller, Some(*creator))
-                }
-                _ => false,
-            })
-            .take(cap)
-            .count()
-    };
-    for end_step in 0..end {
-        if !matches!(
-            row(end_step),
-            Some(event::CommittedEvent::BeginningEndStep { active_player, .. })
-                if *active_player == controller
-        ) {
-            continue;
-        }
-        let next_turn = (end_step + 1..end)
-            .find(|&at| matches!(row(at), Some(event::CommittedEvent::UpkeepBegan { .. })))
-            .unwrap_or(end);
-        // The runs a resolution here could explain; an empty window is
-        // skipped before any other evidence is examined.
-        let window_runs: Vec<usize> = firsts
-            .iter()
-            .copied()
-            .filter(|first| {
-                end_step < *first && *first < next_turn && !chariot_credited.contains(first)
-            })
-            .collect();
-        let Some(&last_run) = window_runs.last() else {
-            continue;
-        };
-        let upkeep = (0..end_step)
-            .rev()
-            .find(|&at| matches!(row(at), Some(event::CommittedEvent::UpkeepBegan { .. })))
-            .unwrap_or(0);
-        let gained = (upkeep..end_step).any(|at| {
-            matches!(
-                row(at),
-                Some(event::CommittedEvent::LifeGain { player, amount })
-                    if *player == controller && *amount > 0
-            )
-        });
-        if !gained {
-            continue;
-        }
-        let prides = state
-            .objects
-            .iter()
-            .filter(|(object, _)| {
-                object_was_named_on_battlefield_at(state, *object, "Ocelot Pride", end_step)
-                    && zone_and_zcc_at(state, *object, end_step).is_some_and(
-                        |(zone, generation)| {
-                            zone == battlefield
-                                && may_control_at_v1(
-                                    state,
-                                    (*object, generation),
-                                    end_step,
-                                    controller,
-                                    None,
-                                )
-                        },
-                    )
-            })
-            .count();
-        if prides == 0 {
-            continue;
-        }
-        // A start after the last run explains none.
-        let mut requests = std::collections::BTreeSet::new();
-        let starts: Vec<usize> = (end_step + 1..last_run)
-            .filter(|&at| fresh_cat(at, &mut requests))
-            .collect();
-        credits += springheart_pride_selection_v1(&window_runs, &starts, prides, |start, cap| {
-            eligible(upkeep, start, cap)
-        });
     }
-    credits
+}
+
+/// The Ocelot Pride evidence of `controller`'s end step at `end_step`
+/// (rows before `end`): the turn's upkeep and the number of Ocelot Prides
+/// possibly `controller`'s on the battlefield there, when `controller`
+/// gained life that turn before the end step began (the trigger's
+/// condition) and there is at least one.
+fn pride_end_step_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+    end_step: usize,
+) -> Option<(usize, usize)> {
+    let history = &state.engine.event_history;
+    let row = |at: usize| history.get(at).filter(|_| at < end);
+    let battlefield = crate::state::Zone::Battlefield;
+    let upkeep = (0..end_step)
+        .rev()
+        .find(|&at| matches!(row(at), Some(event::CommittedEvent::UpkeepBegan { .. })))
+        .unwrap_or(0);
+    let gained = (upkeep..end_step).any(|at| {
+        matches!(
+            row(at),
+            Some(event::CommittedEvent::LifeGain { player, amount })
+                if *player == controller && *amount > 0
+        )
+    });
+    if !gained {
+        return None;
+    }
+    let prides = state
+        .objects
+        .iter()
+        .filter(|(object, _)| {
+            object_was_named_on_battlefield_at(state, *object, "Ocelot Pride", end_step)
+                && zone_and_zcc_at(state, *object, end_step).is_some_and(|(zone, generation)| {
+                    zone == battlefield
+                        && may_control_at_v1(
+                            state,
+                            (*object, generation),
+                            end_step,
+                            controller,
+                            None,
+                        )
+                })
+        })
+        .count();
+    (prides > 0).then_some((upkeep, prides))
+}
+
+/// The token created at `at` (before `end`) and its definition at `start`
+/// (`token_def_at_v1`: an Ocelot Pride resolution beginning with its Cat at
+/// `start` copies each token's definition as it resolves; round 7 of PR
+/// #1173, finding 1), when it is on the battlefield at `start` at its first
+/// generation and possibly `controller`'s there. None otherwise.
+fn pride_source_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+    at: usize,
+    start: usize,
+) -> Option<(ObjectId, u16)> {
+    let Some(event::CommittedEvent::CreateToken {
+        object,
+        controller: creator,
+        ..
+    }) = state.engine.event_history.get(at).filter(|_| at < end)
+    else {
+        return None;
+    };
+    if zone_and_zcc_at(state, *object, start) == Some((crate::state::Zone::Battlefield, 0))
+        && may_control_at_v1(state, (*object, 0), start, controller, Some(*creator))
+    {
+        token_def_at_v1(state, *object, start).map(|definition| (*object, definition))
+    } else {
+        None
+    }
 }
 
 /// The most of `runs` that at most `prides` chosen resolution `starts`
@@ -4814,29 +4919,34 @@ fn springheart_bestow_target_v1(
         })
 }
 
-/// The creature grant a receipt-free token took from Fractured Identity
-/// (review of PR #1173 at c1bcc9281, finding 3), from recorded evidence
-/// only, never the token's live modifications: the token's creation before
-/// `before`; just before it in the same resolution (no other move, other
-/// creation, cast, upkeep or end step between; the batch's own creations
-/// excepted), the exile of a battlefield permanent controlled by the
-/// creating player's opponent ("each player other than its controller");
-/// that incarnation named before the exile by a `Targeted` row under the
-/// published cast of a Fractured Identity card; the permanent possibly of
-/// the token's definition there (`donor_def_and_face_match`); and the grant
-/// in its modifications as authenticated at the exile
+/// The creature grant a receipt-free token took from a Fractured Identity
+/// resolution (review of PR #1173 at c1bcc9281, finding 3, and rulings
+/// 905-917), from recorded evidence only, never the token's live
+/// modifications. The resolution is shown by: the token's creation before
+/// `before`; just before it (no other move, other creation, cast, upkeep or
+/// end step between; the batch's own creations excepted) the exile of a
+/// battlefield permanent controlled by the creating player's opponent
+/// ("each player other than its controller"); and a published cast whose
+/// checked printing (`cast_identity_v1::checked_printing`) is Fractured
+/// Identity, still on the stack at its cast generation at the exile and at
+/// the creation (no earlier exit), whose last `Targeted` row before the
+/// exile (its final target, a retarget included; the original target row
+/// may precede the publication) names that incarnation. None when no such
+/// resolution is shown: the token is not Fractured Identity's. Once it is,
+/// the token's definition must be one that permanent possibly had there
+/// (`donor_def_and_face_match`) and its grant is the one in that
+/// permanent's modifications as authenticated at the exile
 /// (`authenticated_mods_for_link`, which checks its entry application), as
-/// Fractured Identity's copy template captures it. None when any part is
-/// missing or contradictory, or the grant is empty: the plain token
-/// default. The other receipt-free copy writers record no link from the
-/// creation to its source (#1166).
+/// Fractured Identity's copy template captures it: `Some(Some(grant))`,
+/// possibly empty, or `Some(None)` when that contradicts the evidence (the
+/// token is then refused, never given the default).
 #[cfg(feature = "popular-202612-fixtures")]
 fn fractured_identity_grant_v1(
     state: &GameState,
     token: ObjectLinkV4,
     before: usize,
     depth: u8,
-) -> Option<CreatureGrantV1> {
+) -> Option<Option<CreatureGrantV1>> {
     let history = &state.engine.event_history;
     let fractured = card_id_by_name("Fractured Identity")?;
     let (created, definition, controller) =
@@ -4889,49 +4999,207 @@ fn fractured_identity_grant_v1(
     else {
         return None;
     };
-    let casts: Vec<StackItemId> = history[..exiled_at]
-        .iter()
-        .filter_map(|event| match event {
-            event::CommittedEvent::PublishedCastIdentityV1 { receipt }
-                if state
-                    .objects
-                    .try_get(receipt.spell)
-                    .is_some_and(|spell| spell.card_def == fractured) =>
-            {
-                Some(receipt.stack_item_id)
-            }
-            _ => None,
-        })
-        .collect();
-    let targeted = !casts.is_empty()
-        && history[..exiled_at].iter().any(|event| {
-            matches!(
-                event,
-                event::CommittedEvent::Targeted {
-                    target,
-                    target_zone_change_count,
-                    targeting_stack_item,
-                    ..
-                } if target == exiled
-                    && *target_zone_change_count == generation
-                    && casts.contains(targeting_stack_item)
-            )
+    if *exiled == token.object || controller != controller_before.opponent() {
+        return None;
+    }
+    let resolving = history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .take_while(|(at, _)| *at < exiled_at)
+        .any(|(at, event)| {
+            let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = event else {
+                return false;
+            };
+            let on_stack = |position: usize| {
+                zone_and_zcc_before(state, receipt.spell, position)
+                    == Some((Zone::Stack, receipt.stack_zone_change_count))
+            };
+            state.objects.try_get(receipt.spell).is_some_and(|spell| {
+                crate::cast_identity_v1::checked_printing(state, at, receipt, spell.owner)
+                    == Ok(Some(fractured))
+            }) && on_stack(exiled_at)
+                && on_stack(created)
+                && last_target_before_v1(state, receipt.stack_item_id, exiled_at)
+                    == Some((*exiled, generation))
         });
+    if !resolving {
+        return None;
+    }
     let link = ObjectLinkV4 {
         object: *exiled,
         zone_change_count: generation,
     };
-    if *exiled == token.object
-        || controller != controller_before.opponent()
-        || !targeted
-        || ![0, 1].into_iter().any(|face| {
-            donor_def_and_face_match(state, link, exiled_at, definition, face, depth + 1)
+    if ![0, 1]
+        .into_iter()
+        .any(|face| donor_def_and_face_match(state, link, exiled_at, definition, face, depth + 1))
+    {
+        return Some(None);
+    }
+    Some(
+        authenticated_mods_for_link(state, link, exiled_at, depth + 1)
+            .map(|mods| mods.creature_grant_v1),
+    )
+}
+
+/// The target and its generation named by the last `Targeted` row of
+/// `identity` before `before`: the final target a spell or ability with one
+/// target resolves with, after any retarget.
+#[cfg(feature = "popular-202612-fixtures")]
+fn last_target_before_v1(
+    state: &GameState,
+    identity: StackItemId,
+    before: usize,
+) -> Option<(ObjectId, u32)> {
+    state.engine.event_history[..before]
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            event::CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                ..
+            } if *targeting_stack_item == identity => Some((*target, *target_zone_change_count)),
+            _ => None,
         })
+}
+
+/// Whether a copy record before `before` gives `definition` a nonempty
+/// creature grant: an entry application, a token receipt, a Saheeli
+/// application or a Phyrexian Metamorph copy (the records with copiable
+/// values). With none, no token of that definition can have inherited a
+/// grant, and `copied_token_grant_v1` looks no further.
+#[cfg(feature = "popular-202612-fixtures")]
+fn grant_origin_recorded_v1(state: &GameState, before: usize, definition: u16) -> bool {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let granted = |values: &CopiableValuesV1| {
+        values.card_def == definition && !values.mods.creature_grant_v1.is_empty()
+    };
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[
+            EventKindV1::CopyEntryProvenanceV1,
+            EventKindV1::MeddlingMageEntryV1,
+        ])
+        .take_while(|(at, _)| *at < before)
+        .any(|(_, event)| match event {
+            event::CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
+                ProvenanceV1::EntryCopyApplied { values, .. }
+                | ProvenanceV1::TokenCopyCreated { values, .. }
+                | ProvenanceV1::SaheeliApplied { values, .. } => granted(values),
+                _ => false,
+            },
+            event::CommittedEvent::MeddlingMageEntryV1 { journal } => matches!(
+                journal.as_ref(),
+                JournalV1::MetamorphCopied { copy, .. }
+                    if copy.values.as_ref().is_some_and(granted)
+            ),
+            _ => false,
+        })
+}
+
+/// The creature grant a receipt-free token copy inherited through Esika's
+/// Chariot or Ocelot Pride (rulings 905-917 on PR #1173), both of which copy
+/// the source's grant (`standard_cards_v1::try_create_token_copy`), from
+/// recorded evidence only, never the token's live modifications. The token
+/// is created before `before` with the definition of a card, not a token
+/// (a token definition can be a new token, whose default stands), and a
+/// copy record before it gives that definition a grant
+/// (`grant_origin_recorded_v1`). Its possible sources are every token that
+/// a recorded opportunity can have copied into that creation, with the
+/// same checks as Springheart's trigger conservation: an Esika's Chariot
+/// trigger's final target (`chariot_opportunities_v1`,
+/// `chariot_target_definition_v1`) or, at that player's end step with a
+/// life gain, Ocelot Prides and the city's blessing, a token created that
+/// turn before a resolution's Cat (`pride_end_step_v1`, `pride_fresh_cat_v1`,
+/// `pride_source_v1`), each on the battlefield and possibly that player's
+/// there and of the token's definition at the copy. The grant is given only
+/// when there is at least one such source and every one has that same
+/// nonempty grant in its modifications as authenticated at the copy
+/// (`authenticated_mods_for_link`, one level deeper); a source without one,
+/// with another, or unauthenticated leaves the default. No record links a
+/// creation to its source (#1166), so two possible sources with different
+/// grants stay undecided.
+#[cfg(feature = "popular-202612-fixtures")]
+fn copied_token_grant_v1(
+    state: &GameState,
+    token: ObjectLinkV4,
+    before: usize,
+    depth: u8,
+) -> Option<CreatureGrantV1> {
+    let history = &state.engine.event_history;
+    let (created, definition, controller) =
+        (0..before.min(history.len())).find_map(|at| match history.get(at) {
+            Some(event::CommittedEvent::CreateToken {
+                object,
+                token_def,
+                controller,
+                ..
+            }) if *object == token.object => Some((at, *token_def, *controller)),
+            _ => None,
+        })?;
+    if CARD_DEFS
+        .get(usize::from(definition))
+        .is_none_or(|def| def.is_token)
+        || !grant_origin_recorded_v1(state, created, definition)
     {
         return None;
     }
-    let grant = authenticated_mods_for_link(state, link, exiled_at, depth + 1)?.creature_grant_v1;
-    (!grant.is_empty()).then_some(grant)
+    let end = created + 1;
+    let mut sources = std::collections::BTreeSet::new();
+    for opportunity in chariot_opportunities_v1(state, end, controller) {
+        if chariot_target_definition_v1(state, &opportunity, created, controller)
+            == Some(definition)
+        {
+            sources.insert(opportunity.target);
+        }
+    }
+    if city_blessed_v1(state, controller) {
+        let claimed = token_copy_claims_v1(state);
+        for end_step in 0..created {
+            if !matches!(
+                history.get(end_step),
+                Some(event::CommittedEvent::BeginningEndStep { active_player, .. })
+                    if *active_player == controller
+            ) || (end_step + 1..created).any(|at| {
+                matches!(
+                    history.get(at),
+                    Some(event::CommittedEvent::UpkeepBegan { .. })
+                )
+            }) {
+                continue;
+            }
+            let Some((upkeep, _)) = pride_end_step_v1(state, end, controller, end_step) else {
+                continue;
+            };
+            let mut requests = std::collections::BTreeSet::new();
+            for start in end_step + 1..created {
+                if !pride_fresh_cat_v1(state, end, controller, start, &claimed, &mut requests) {
+                    continue;
+                }
+                sources.extend(
+                    (upkeep..start)
+                        .filter_map(|at| pride_source_v1(state, end, controller, at, start))
+                        .filter(|&(_, copied)| copied == definition)
+                        .map(|(source, _)| source),
+                );
+            }
+        }
+    }
+    let mut grants = sources.into_iter().map(|source| {
+        authenticated_mods_for_link(
+            state,
+            ObjectLinkV4 {
+                object: source,
+                zone_change_count: 0,
+            },
+            created,
+            depth + 1,
+        )
+        .map(|mods| mods.creature_grant_v1)
+    });
+    let first = grants.next()??;
+    (!first.is_empty() && grants.all(|grant| grant == Some(first))).then_some(first)
 }
 
 /// Computes the exact authenticated `C8bCopyModsV1` for `link` as of `before`
@@ -5371,13 +5639,21 @@ fn authenticated_mods_for_link(
             return None;
         }
         // A receipt-free token: the plain token default, or the creature
-        // grant its Fractured Identity creation evidences (finding 3).
+        // grant a Fractured Identity resolution evidences, exactly, refused
+        // when that evidence contradicts it (finding 3); else the grant
+        // every possible Esika's Chariot or Ocelot Pride source shares
+        // (rulings 905-917).
         #[cfg(feature = "popular-202612-fixtures")]
-        if let Some(grant) = fractured_identity_grant_v1(state, link, before, depth) {
+        {
+            let grant = match fractured_identity_grant_v1(state, link, before, depth) {
+                Some(evidenced) => evidenced?,
+                None => copied_token_grant_v1(state, link, before, depth).unwrap_or_default(),
+            };
             let mut mods = C8bCopyModsV1::default();
             grant.apply(&mut mods);
             return Some(mods);
         }
+        #[cfg(not(feature = "popular-202612-fixtures"))]
         return Some(C8bCopyModsV1::default());
     }
 
