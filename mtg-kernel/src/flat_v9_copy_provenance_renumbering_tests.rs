@@ -25823,6 +25823,90 @@ fn flat_v9_round14c_eternal_parked_token_prototype() {
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
+
+/// Round 15c of PR #1173. A phased Metamorph keeps the prototype
+/// it installed on entry, including under a temporary Saheeli copy.
+#[test]
+fn flat_v9_round15c_eternal_phased_metamorph_prototype() {
+    use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let (copy, _, first, _) = r12a_golem_copies_v1(actor, prototype);
+        let base = copy.expect("Metamorph copied the first paid Golem");
+        let recipient = base
+            .engine
+            .event_history
+            .iter()
+            .find_map(|event| {
+                let CommittedEvent::MeddlingMageEntryV1 { journal } = event else {
+                    return None;
+                };
+                match journal.as_ref() {
+                    JournalV1::MetamorphCopied { entrant, copy, .. }
+                        if copy.copied.source == first =>
+                    {
+                        assert_eq!(
+                            copy.values.as_ref().is_some_and(|v| v.prototyped),
+                            prototype
+                        );
+                        Some(entrant.source)
+                    }
+                    _ => None,
+                }
+            })
+            .expect("the Metamorph receipt");
+        let link = live_link_v1(&base, recipient);
+        assert_eq!(is_prototyped_permanent(&base, recipient), prototype);
+        for overlay in [false, true] {
+            let mut game = base.clone();
+            if overlay {
+                let saheeli = put(&mut game, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+                let model = put(&mut game, actor, "Mind Stone", Zone::Battlefield);
+                add_mana_v1(
+                    &mut game,
+                    actor,
+                    &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
+                );
+                cast_v1(&mut game, saheeli, &[]);
+                settle_choosing_v1(&mut game, None);
+                saheeli_copy_v1(&mut game, saheeli, recipient, model);
+                assert!(!is_prototyped_permanent(&game, recipient));
+            }
+            phase_token_with_charm_v1(&mut game, actor, recipient);
+            assert!(crate::state::battlefield_incarnation_holds(&game, link));
+            assert!(!is_prototyped_permanent(&game, recipient));
+            let label = format!("R15c phased Metamorph prototype={prototype}, Saheeli={overlay}");
+            verdict_v1(&mut wrong, &label, &game, false);
+            let mut altered = game.clone();
+            let pf = &mut altered.eternal_v1.as_mut().unwrap().pf2c;
+            let markers = if overlay {
+                &mut pf.saheeli_prev_prototyped
+            } else {
+                &mut pf.prototyped_permanents
+            };
+            let saved = markers.clone();
+            assert_eq!(markers.contains(&link), prototype);
+            if prototype {
+                markers.retain(|&m| m != link);
+            } else {
+                markers.push(link);
+            }
+            verdict_v1(&mut wrong, &format!("{label} reversed"), &altered, true);
+            let pf = &mut altered.eternal_v1.as_mut().unwrap().pf2c;
+            if overlay {
+                pf.saheeli_prev_prototyped = saved;
+            } else {
+                pf.prototyped_permanents = saved;
+            }
+            verdict_v1(&mut wrong, &format!("{label} restored"), &altered, false);
+            finished_b21_verdict_v1(&mut wrong, &label, actor, &Ok(game));
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Vision Charm hides the token through the opponent's untap. The copy and
 /// its original prototype status must still agree at the next visible turn.
 #[test]
